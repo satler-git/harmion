@@ -29,7 +29,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -146,7 +145,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                 onSettings = viewModel::openSettings,
                 onCreate = { createOpen = true },
             )
-        state.editing -> key(open.id) {
+        else -> key(open.id) {
             EditorScreen(
                 page = open,
                 index = state.index,
@@ -157,10 +156,10 @@ fun FolioApp(viewModel: FolioViewModel) {
                 externalChange = state.externalChange,
                 deletedRemotely = state.deletedRemotely,
                 onChange = viewModel::updateBody,
+                onOpen = viewModel::openSaving,
                 onDone = viewModel::done,
             )
         }
-        else -> key(open.id) { PageScreen(open, state, viewModel::back, viewModel::open, viewModel::edit) }
     }
     if (createOpen) {
         CreatePageDialog(
@@ -500,90 +499,6 @@ private fun Tag(text: String) {
 }
 
 @Composable
-private fun PageScreen(
-    page: Page,
-    state: FolioViewModel.State,
-    onBack: () -> Unit,
-    onOpen: (String) -> Unit,
-    onEdit: () -> Unit,
-) {
-    val index = state.index
-    val related = remember(page.id, index) { index.related(page.id) }
-    val backlinks = remember(page.id, index) { index.backlinks(page.id) }
-
-    Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            BackButton(onBack)
-            if (state.status == FolioViewModel.Status.Failed) {
-                Text(
-                    text = stringResource(R.string.state_unavailable),
-                    color = FolioColors.OnSurfaceVariant,
-                    fontSize = 12.sp,
-                )
-            }
-            Spacer(Modifier.weight(1f))
-            Text(
-                text = stringResource(R.string.action_edit),
-                color = FolioColors.Primary,
-                fontSize = 13.sp,
-                modifier = Modifier
-                    .clickable(role = Role.Button, onClick = onEdit)
-                    .padding(horizontal = 12.dp, vertical = 12.dp),
-            )
-        }
-        LazyColumn(state = rememberLazyListState(), modifier = Modifier.fillMaxSize()) {
-            item {
-                Column(modifier = Modifier.padding(horizontal = 20.dp)) {
-                    Text(
-                        text = page.title.ifEmpty { stringResource(R.string.untitled) },
-                        style = MaterialTheme.typography.titleLarge,
-                        color = FolioColors.OnSurface,
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
-                    if (page.updatedAt > 0) {
-                        Text(
-                            text = longDate(page.updatedAt),
-                            color = FolioColors.Outline,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(top = 6.dp),
-                        )
-                    }
-                    if (page.conflicts.isNotEmpty() || page.deletedConflict) {
-                        Text(
-                            text = stringResource(R.string.label_conflict),
-                            color = FolioColors.OnSurfaceVariant,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(top = 6.dp),
-                        )
-                    }
-                    SelectionContainer {
-                        Column(modifier = Modifier.padding(top = 14.dp)) {
-                            DocumentBody(page, index, onOpen)
-                        }
-                    }
-                    if (related.isNotEmpty()) {
-                        SectionTitle(stringResource(R.string.section_related))
-                        for (entry in related) {
-                            RelatedRow(entry, index, onOpen)
-                        }
-                    }
-                    if (backlinks.isNotEmpty()) {
-                        SectionTitle(stringResource(R.string.section_backlinks))
-                        for (source in backlinks.take(INLINE_BACKLINKS)) {
-                            SimpleRow(source, onOpen)
-                        }
-                    }
-                    Spacer(Modifier.height(40.dp))
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun BackButton(onBack: () -> Unit) {
     val label = stringResource(R.string.action_back)
     Column(
@@ -705,7 +620,6 @@ private fun SimpleRow(page: Page, onOpen: (String) -> Unit) {
 }
 
 private val shortFormatter: DateTimeFormatter = DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT)
-private val longFormatter: DateTimeFormatter = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM)
 private val monthFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy年M月", Locale.getDefault())
 
 private fun zoned(micros: Long) = Instant.ofEpochMilli(micros / 1000).atZone(ZoneId.systemDefault())
@@ -713,8 +627,6 @@ private fun zoned(micros: Long) = Instant.ofEpochMilli(micros / 1000).atZone(Zon
 private fun shortDate(micros: Long): String =
     if (micros <= 0) "" else shortFormatter.format(zoned(micros))
 
-private fun longDate(micros: Long): String =
-    if (micros <= 0) "" else longFormatter.format(zoned(micros))
 
 private fun monthLabel(micros: Long): String =
     if (micros <= 0) "" else monthFormatter.format(zoned(micros))
@@ -759,6 +671,7 @@ private fun EditorScreen(
     externalChange: Boolean,
     deletedRemotely: Boolean,
     onChange: (String) -> Unit,
+    onOpen: (String) -> Unit,
     onDone: () -> Unit,
 ) {
     var baseBody by remember(editSession) { mutableStateOf(draft) }
@@ -773,6 +686,8 @@ private fun EditorScreen(
     var editingTable by remember { mutableStateOf<Pair<DocBlock.Table, String>?>(null) }
     var tableError by remember { mutableStateOf(false) }
     val host = remember(page, baseBody) { page.copy(body = baseBody) }
+    val related = remember(page.id, index) { index.related(page.id) }
+    val backlinks = remember(page.id, index) { index.backlinks(page.id) }
     val initialFocus = remember { FocusRequester() }
     val initialText = segments.indexOfLast { it is TextSegment }
     LaunchedEffect(editSession) {
@@ -798,6 +713,8 @@ private fun EditorScreen(
                 externalChange -> stringResource(R.string.state_changed_elsewhere)
                 saveFailed -> stringResource(R.string.state_save_failed)
                 tableError -> stringResource(R.string.state_table_stale)
+                page.conflicts.isNotEmpty() || page.deletedConflict ->
+                    stringResource(R.string.label_conflict)
                 else -> null
             }
             if (notice != null) {
@@ -912,7 +829,7 @@ private fun EditorScreen(
                                     embed = block,
                                     host = host,
                                     index = index,
-                                    onOpen = {},
+                                    onOpen = onOpen,
                                     depth = 0,
                                     path = setOf(host.id),
                                     interactive = false,
@@ -921,6 +838,19 @@ private fun EditorScreen(
                         }
                 }
             }
+            if (related.isNotEmpty()) {
+                SectionTitle(stringResource(R.string.section_related))
+                for (entry in related) {
+                    RelatedRow(entry, index, onOpen)
+                }
+            }
+            if (backlinks.isNotEmpty()) {
+                SectionTitle(stringResource(R.string.section_backlinks))
+                for (source in backlinks.take(INLINE_BACKLINKS)) {
+                    SimpleRow(source, onOpen)
+                }
+            }
+            Spacer(Modifier.height(40.dp))
         }
         editingTable?.let { (table, bodyAtOpen) ->
             TableEditorDialog(

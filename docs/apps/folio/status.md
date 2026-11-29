@@ -231,17 +231,20 @@ ancestor) and the candidates are intentionally not persisted across restart.
   as 削除されました.
 - Conflict resolution lives in the node app (C-11); the Folio app only labels
   the conflict and has no entry point to that screen yet.
-- The reading view renders the shared document model: tables (inline links and
-  `\|`), code and embeds render as widgets. `#section` embeds show only that
-  section; `#^block` references show ブロック参照は未対応. Unresolved id
+- The shared document renderer (used for embedded pages) renders the model:
+  tables (inline links and `\|`), code and embeds render as widgets. The
+  top-level page opens directly in the editor; there is no reading view or edit
+  button. Related and backlinks follow the body. `#section` embeds show only
+  that section; `#^block` references show ブロック参照は未対応. Unresolved id
   references show 参照不可: deleted, forbidden and out-of-subscription pages
   cannot be told apart until the node is probed (C-11).
 - Embeds are always expanded; collapse/⋯ and the depth-3 "open as page" cap
   action are not implemented. A cap click opens the target page but does not
   scroll to its heading. The per-page expansion budget and block-level
   virtualization are not implemented; parsed pages are cached (16).
-- Code has no syntax highlighting. Query and interpreter embeds show their
-  source markers only.
+- The page body still looks like source: Markdown markers are tinted, not
+  rendered, and are not hidden outside the cursor. D-30 live preview is the
+  first remaining editor gap.
 - The editor keeps the whole body as one document and splits only at tables,
   embeds and code fences: text runs (headings, lists, quotes) are separate
   fields, code fences are monospace source-field widgets, tables open the cell
@@ -256,21 +259,23 @@ ancestor) and the candidates are intentionally not persisted across restart.
   edits use the cell-range write-back; empty padding added for ragged rows is
   ignored unless filled or its alignment changes. Structural/alignment edits
   rewrite the table with LF and no indentation. Code has a simple
-  keyword/string/comment/number highlighter in the editor and reading view;
+  keyword/string/comment/number highlighter in the editor and embedded pages;
   focus-dependent code rendering, embed editing (depth 2), cursor-dependent
   marker hiding and conflict handling are not implemented. A new table/embed/
   code typed into a text run becomes a widget only after a table save or
   reopening the editor. Rotation discards an open table dialog's unsaved
-  changes.
+  changes. The title is set at creation and is not editable yet.
 - External changes disable opening or saving the table editor, but the text
   draft still auto-saves; resolution stays in the node app (C-11).
 
-Implemented on 2026-11-29: the reading view's shared-model renderer, section
-filtering, inline table cells, the table editor (cell write-back plus row,
-column and alignment editing), the page back stack and the parse cache. The
-editor now keeps text runs continuous and places tables, embeds and code fences
-as widgets, with widget-owned separators and editable empty runs at both ends.
-Code has a simple keyword/string/comment/number highlighter.
+Implemented on 2026-11-29: the shared-model renderer for embedded pages,
+section filtering, inline table cells, the table editor (cell write-back plus
+row, column and alignment editing), the page back stack and the parse cache. A
+page opens directly in the editor (no reading/edit button); related and
+backlinks follow the body. The editor keeps text runs continuous and places
+tables, embeds and code fences as widgets, with widget-owned separators and
+editable empty runs at both ends. Code has a simple
+keyword/string/comment/number highlighter.
 
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
 save was in flight, and `[[id:<hex>|<label>]]` / `#fragment` link resolution.

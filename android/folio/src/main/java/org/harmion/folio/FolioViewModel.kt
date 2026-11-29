@@ -221,18 +221,36 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     fun open(id: String) {
         saveJob?.cancel()
         val state = _state.value
+        val page = state.index.page(id) ?: return
         _state.value = state.copy(
             open = id,
             history = pushHistory(state.open, id, state.history),
-            editing = false,
-            draft = null,
-            editToken = null,
+            editing = true,
+            draft = page.body,
+            editToken = page.token,
+            editSession = state.editSession + 1,
             saving = false,
             finishing = false,
             saveFailed = false,
             externalChange = false,
             deletedRemotely = false,
         )
+    }
+
+    /** Opens a linked page after flushing the current draft; on failure the page stays. */
+    fun openSaving(id: String) {
+        val state = _state.value
+        val page = state.current
+        val text = state.draft
+        val token = state.editToken
+        if (!state.editing || page == null || text == null || token == null || text == page.body) {
+            open(id)
+            return
+        }
+        saveJob?.cancel()
+        viewModelScope.launch {
+            if (save(page.id, token, text, retryToken = true)) open(id)
+        }
     }
 
     /**
@@ -276,7 +294,6 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 val created = page.copy(updatedAt = System.currentTimeMillis() * 1000)
                 publish(_state.value.pages.filterNot { it.id == created.id } + created)
                 open(created.id)
-                edit()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -286,21 +303,6 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = _state.value.copy(creating = false)
             }
         }
-    }
-
-    /** Pins the edit token for the whole session; a remote update cannot silently replace the basis. */
-    fun edit() {
-        val page = _state.value.current ?: return
-        _state.value = _state.value.copy(
-            editing = true,
-            editSession = _state.value.editSession + 1,
-            draft = page.body,
-            editToken = page.token,
-            finishing = false,
-            saveFailed = false,
-            externalChange = false,
-            deletedRemotely = false,
-        )
     }
 
     fun done() {
@@ -335,6 +337,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             finishing = false,
             saveFailed = false,
         )
+        back()
     }
 
     fun updateBody(text: String) {
@@ -410,19 +413,38 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             done()
             return
         }
+        saveJob?.cancel()
         val state = _state.value
         val previous = state.history.lastOrNull()
-        _state.value = state.copy(
-            open = previous,
-            history = if (previous == null) emptyList() else state.history.dropLast(1),
-            draft = null,
-            editToken = null,
-            saving = false,
-            finishing = false,
-            saveFailed = false,
-            externalChange = false,
-            deletedRemotely = false,
-        )
+        val page = previous?.let(state.index::page)
+        if (page == null) {
+            _state.value = state.copy(
+                open = null,
+                history = emptyList(),
+                editing = false,
+                draft = null,
+                editToken = null,
+                saving = false,
+                finishing = false,
+                saveFailed = false,
+                externalChange = false,
+                deletedRemotely = false,
+            )
+        } else {
+            _state.value = state.copy(
+                open = page.id,
+                history = state.history.dropLast(1),
+                editing = true,
+                draft = page.body,
+                editToken = page.token,
+                editSession = state.editSession + 1,
+                saving = false,
+                finishing = false,
+                saveFailed = false,
+                externalChange = false,
+                deletedRemotely = false,
+            )
+        }
     }
 
     override fun onCleared() {
