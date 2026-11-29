@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-11-28
+最終更新: 2026-11-30
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md#L79) は入口だけを持つ。
 
@@ -10,6 +10,12 @@
 - `状態` は **要件 / 設計 / 実装済み / 手順 / 計画 / 記録** の6語だけを使う。
 - 作業の番号は [roadmap.md](roadmap.md) の ID（`D-` 決定、`S-` スパイク、`W-`/`M-`/`L-`/`C-`/`A-`/`P-`/`T-` 作業）で参照する。
 - **`Phase` という語は使わない。** 旧文書の Phase 番号は互いに衝突しており、どれを指すか一意でない。
+
+## 計画
+
+| 文書 | 内容 | 状態 |
+|---|---|---|
+| [roadmap.md](roadmap.md) | 決定・作業項目・ゲート（作業 ID の正本） | 計画 |
 
 ## core — 基盤
 
@@ -43,11 +49,11 @@
 | [mote/hud.md](apps/mote/hud.md) | デスクトップ HUD の実装計画 | 実装済み |
 | [mote/hud-install.md](apps/mote/hud-install.md) | HUD の導入 | 手順 |
 | [folio/requirements.md](apps/folio/requirements.md) | Folio の要件（v1 草案） | 要件 |
-| [folio/design.md](apps/folio/design.md) | GUI の刷新とフレームワーク判断 | 実装済み |
+| [folio/design.md](apps/folio/design.md) | Desktop GUI の刷新とフレームワーク判断 | 実装済み |
 | [folio/composition.md](apps/folio/composition.md) | 参照表示と合成編集の現状整理 | 記録 |
 | [folio/daily-note.md](apps/folio/daily-note.md) | デイリーノートの要件 | 要件 |
 | [folio/android-design.md](apps/folio/android-design.md) | Folio Android の画面設計 | 設計 |
-| [folio/status.md](apps/folio/status.md) | Folio の実装状況 | 実装状況 |
+| [folio/status.md](apps/folio/status.md) | Folio の実装状況（唯一の実装状況） | 実装済み |
 
 Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書は実装開始時に作る。
 
@@ -106,3 +112,5 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | `docs/harmion-admin-design.md` | `docs/ops/admin.md` |
 | `docs/*.png` | `docs/assets/{mote,wiki,admin}/` |
 | `docs/*.fig`, `docs/*.html` | `docs/assets/source/` |
+
+2026-11-30 に Folio の要件・設計・実装状況を突き合わせ、実装状況を [apps/folio/status.md](apps/folio/status.md) に集約した。要件の古い決定（GUI を編集面にしない、ローカル検索索引、タグ属性など）は roadmap の決定に合わせて改訂した。

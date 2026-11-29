@@ -1,8 +1,10 @@
 # Folio GUI refresh
 
-Last updated: 2026-11-24
+状態: 実装済み / 対象: Folio Desktop GUI
+最終更新: 2026-11-30
+正となる実装: [apps/wiki-gui](../../../apps/wiki-gui)
 
-The previous v5 mockup (`docs/wiki-ui-design.html`) was serviceable but not good: four
+The previous v5 mockup ([HTML](../../assets/source/wiki-ui-design.html) / [PNG](../../assets/wiki/wiki-ui-design.png)) was serviceable but not good: four
 permanent columns at 11–13 px, a bottom shelf that covered the article, and an inspector
 that squeezed the reading width. This pass replaces the shell's visual system and reading
 layout rather than adding more chrome on top of it. A second pass added Material Symbols,
@@ -156,40 +158,18 @@ its app-specific highlighter.
 `wiki-gui` renders any of these states offscreen for documentation and review:
 
 ```sh
-target/debug/wiki-gui --snapshot docs/wiki-gui-home.png
-target/debug/wiki-gui --search --query 記録 --snapshot docs/wiki-gui-search.png
-target/debug/wiki-gui --shelf --snapshot docs/wiki-gui-shelf.png
-target/debug/wiki-gui --info --snapshot docs/wiki-gui-info.png
-target/debug/wiki-gui --outline --snapshot docs/wiki-gui-outline.png
-target/debug/wiki-gui --shortcuts --snapshot docs/wiki-gui-shortcuts.png
-target/debug/wiki-gui --tab 1 --snapshot docs/wiki-gui-tab2.png
-target/debug/wiki-gui --empty --snapshot docs/wiki-gui-empty.png
-target/debug/wiki-gui --page "Markdown 見本" --snapshot docs/wiki-gui-markdown.png
-target/debug/wiki-gui --width 1280 --height 800 --snapshot docs/wiki-gui-1280.png
+target/debug/wiki-gui --snapshot docs/assets/wiki/wiki-gui-home.png
+target/debug/wiki-gui --search --query 記録 --snapshot docs/assets/wiki/wiki-gui-search.png
+target/debug/wiki-gui --shelf --snapshot docs/assets/wiki/wiki-gui-shelf.png
+target/debug/wiki-gui --info --snapshot docs/assets/wiki/wiki-gui-info.png
+target/debug/wiki-gui --outline --snapshot docs/assets/wiki/wiki-gui-outline.png
+target/debug/wiki-gui --shortcuts --snapshot docs/assets/wiki/wiki-gui-shortcuts.png
+target/debug/wiki-gui --tab 1 --snapshot docs/assets/wiki/wiki-gui-tab2.png
+target/debug/wiki-gui --empty --snapshot docs/assets/wiki/wiki-gui-empty.png
+target/debug/wiki-gui --page "Markdown 見本" --snapshot docs/assets/wiki/wiki-gui-markdown.png
+target/debug/wiki-gui --width 1280 --height 800 --snapshot docs/assets/wiki/wiki-gui-1280.png
 ```
 
-## Still open
+## Remaining work
 
-- Keyboard focus is partial: the active tab and the focused outline row now draw rings, and
-  Ctrl+Tab / Ctrl+3 / arrows / Enter work. Sidebar rows, backlinks and the tab overflow menu
-  are still pointer-first.
-- Session restore covers tabs, active tab, scroll offset and active heading, but not the
-  library/inspector state. Following many links still creates many tabs; Ctrl+Tab reaches
-  them, but there is no visual overflow menu.
-- Fenced code is now coloured by `anti-webui-code` (tree-sitter, 14 languages); the old
-  hand-written highlighter remains only for ledger/hledger, which tree-sitter does not cover.
-- The Markdown split is line-based: setext headings, fences nested in lists and blockquote
-  headings are rendered by `markdown_view` but do not appear in the outline. A real block
-  scanner (or the upstream heading-anchor API) is the next correctness step.
-- Neovim position sync is one-way: outline and fragment navigation call
-  `:WikiGoTo <id> <line>` in the editor. The reverse direction (Neovim -> GUI) needs an
-  `editor_state` RPC, debouncing, and must yield to edits and conflicts; pixel-perfect
-  scroll sync is deliberately out of scope.
-- Tabs still use the compact pill treatment and the 2-hop shelf is still a three-column
-  grid; both are candidates for the next visual pass.
-- Destructive delete has a confirm step but no undo.
-- Linux screen readers need an app-side AccessKit/AT-SPI bridge.
-- No local image/SVG rendering in the article yet.
-
-See [implementation status](status.md) for verification and remaining
-app gaps.
+Implementation gaps and known limits are in [status.md](status.md#3-desktop-gui).

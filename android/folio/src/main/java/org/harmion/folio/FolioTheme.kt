@@ -31,6 +31,9 @@ object FolioColors {
     val CodeString = Color(0xFFA8D8A0)
     val CodeComment = Color(0xFF7F7A8E)
     val CodeNumber = Color(0xFFE5B567)
+    val CodeType = Color(0xFF7DCFFF)
+    val CodeFunction = Color(0xFF82AAFF)
+    val CodeKey = Color(0xFF7DCFFF)
 }
 
 private val scheme = darkColorScheme(

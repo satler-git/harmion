@@ -34,6 +34,9 @@ private const val CONNECT_TIMEOUT_MS = 8_000L
 private const val SNAPSHOT_TIMEOUT_MS = 20_000L
 private const val DEBOUNCE_MS = 700L
 
+/** The node does not stamp app writes, so the app keeps `wiki.updated_at` current. */
+private fun nowMicros(): Long = System.currentTimeMillis() * 1000
+
 class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     enum class Status { Connecting, AwaitingApproval, Denied, Failed, Ready }
@@ -387,6 +390,91 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    /**
+     * Opens the page before or after the current daily. A missing day is created
+     * from the configured daily template, so the arrows keep working across a
+     * gap. The current draft is flushed first; a failed flush leaves the page.
+     */
+    fun openDay(days: Long) {
+        val state = _state.value
+        if (state.finishing) return
+        val page = state.current ?: return
+        val date = dailyDate(page) ?: return
+        val targetDate = date.plusDays(days)
+        val title = targetDate.toString()
+        state.pages.firstOrNull { titlesMatch(it.title, title) }?.let {
+            openSaving(it.id)
+            return
+        }
+        val template = state.dailyTemplateId?.let(state.index::page)
+        val body = template?.let { renderTemplate(it.body, title, targetDate) } ?: ""
+        createSaving(
+            title = title,
+            body = body,
+            attributes = mapOf("template" to "daily", "date" to title),
+        )
+    }
+
+    /**
+     * Renames a page by writing `wiki.title`. Daily pages are period identifiers
+     * and are not renamed here. The draft is saved in the same edit so the title
+     * and body cannot diverge.
+     */
+    fun rename(title: String) {
+        val state = _state.value
+        if (!state.editing || state.finishing || state.externalChange) return
+        val page = state.current ?: return
+        val trimmed = title.trim()
+        if (trimmed.isEmpty() || trimmed == page.title) return
+        if (dailyDate(page) != null) return
+        if (state.pages.any { it.id != page.id && titlesMatch(it.title, trimmed) }) return
+        val token = state.editToken ?: return
+        val text = state.draft ?: page.body
+        _state.value = state.copy(finishing = true, saving = true, saveFailed = false)
+        viewModelScope.launch {
+            save(
+                page.id,
+                token,
+                text,
+                retryToken = true,
+                attributes = mapOf("title" to trimmed, "updated_at" to nowMicros()),
+                attributeNamespace = WIKI,
+            )
+            _state.value = _state.value.copy(finishing = false, saving = false)
+        }
+    }
+
+    /**
+     * Creates a page from the editor after flushing the current draft. Opening a
+     * suggestion from the link completion bar must not drop the last keystrokes.
+     */
+    fun createSaving(
+        title: String,
+        body: String = "",
+        attributes: Map<String, String> = emptyMap(),
+    ) {
+        val state = _state.value
+        val page = state.current
+        val text = state.draft
+        val token = state.editToken
+        if (!state.editing || state.finishing || state.externalChange ||
+            page == null || text == null || token == null || text == page.body
+        ) {
+            create(title, body, attributes)
+            return
+        }
+        saveJob?.cancel()
+        _state.value = state.copy(finishing = true, saving = true, saveFailed = false)
+        viewModelScope.launch {
+            if (save(page.id, token, text, retryToken = true)) {
+                _state.value = _state.value.copy(finishing = false, saving = false)
+                create(title, body, attributes)
+            } else {
+                _state.value = _state.value.copy(finishing = false, saving = false)
+            }
+        }
+    }
+
     private fun recordRecent(id: String) {
         val ids = updatedRecents(_state.value.recentIds, id)
         _state.value = _state.value.copy(recentIds = ids)
@@ -513,7 +601,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 val result = withContext(Dispatchers.IO) {
                     live.createContent(
                         body = body,
-                        attributes = mapOf("title" to trimmed) + attributes,
+                        attributes =
+                            mapOf("title" to trimmed, "updated_at" to nowMicros()) + attributes,
                         kinds = listOf(WIKI),
                         contentId = id,
                         namespace = WIKI,
@@ -628,28 +717,57 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             }
         fun forOpen(): Boolean = current() && _state.value.open == pageId
         fun applied(): Boolean = forOpen() || (allowClosed && current())
+        val touchesWiki = attributes.isEmpty() || attributeNamespace == WIKI
+        val writeNamespace = if (touchesWiki) WIKI else attributeNamespace
+        val writeAttributes =
+            if (touchesWiki) attributes + ("updated_at" to nowMicros()) else attributes
         return try {
             val result =
                 live.editContent(
                     pageId,
                     token,
                     body = text,
-                    attributes = attributes,
-                    namespace = attributeNamespace,
+                    attributes = writeAttributes,
+                    namespace = writeNamespace,
                 )
             val view = result.view
             if (view == null) {
+                // The node accepted the save but omitted the view because the
+                // response would exceed its size limit. That is not a deletion:
+                // keep the stored body and refresh the token on the next edit.
+                if (result.viewError != null) Log.i("Folio", "save view omitted: ${result.viewError}")
                 if (forOpen()) {
                     _state.value =
                         _state.value.copy(
                             saving = false,
-                            saveFailed = true,
-                            deletedRemotely = true,
+                            saveFailed = false,
+                            deletedRemotely = false,
+                            savedBody = text,
+                            status =
+                                if (_state.value.status == Status.Failed) {
+                                    Status.Ready
+                                } else {
+                                    _state.value.status
+                                },
                         )
                 }
-                return false
+                val pending = pendingDraft
+                if (pending != null && pending.pageId == pageId && pending.body == text) {
+                    pendingDraft = null
+                    withContext(Dispatchers.IO) { drafts.clear() }
+                }
+                return applied()
             }
-            val saved = pageFrom(view)
+            val saved =
+                pageFrom(view)?.let {
+                    // If the read view omits updated_at, keep the page in the
+                    // right month locally until the next save round-trips it.
+                    if (it.updatedAt <= 0) {
+                        it.copy(updatedAt = System.currentTimeMillis() * 1000)
+                    } else {
+                        it
+                    }
+                }
             if (saved == null) {
                 if (forOpen()) {
                     _state.value = _state.value.copy(saving = false, saveFailed = true)
@@ -675,6 +793,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                         saveFailed = false,
                         savedBody = saved.body,
                         editToken = saved.token.ifEmpty { token },
+                        // A successful write proves the node is reachable even
+                        // when the live subscription had reported a failure.
+                        status = if (state.status == Status.Failed) Status.Ready else state.status,
                     )
             } else if (allowClosed) {
                 val state = _state.value

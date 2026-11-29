@@ -1,6 +1,7 @@
 package org.harmion.folio
 
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -54,5 +55,51 @@ class OutlinerTest {
     fun `backspace elsewhere is left to the field`() {
         assertNull(backspaceOutdent("  - a", TextRange(3)))
         assertNull(backspaceOutdent("plain", TextRange(0)))
+    }
+
+    @Test
+    fun `bullet toggles the cursor line`() {
+        val added = toggleBulletLines(TextFieldValue("hello", TextRange(5)))
+        assertEquals("- hello", added.text)
+        assertEquals(7, added.selection.start)
+
+        val removed = toggleBulletLines(TextFieldValue("- hello", TextRange(7)))
+        assertEquals("hello", removed.text)
+        assertEquals(5, removed.selection.start)
+    }
+
+    @Test
+    fun `bullet keeps the indent and removes ordered markers`() {
+        assertEquals("  - a", toggleBulletLines(TextFieldValue("  a", TextRange(3))).text)
+        assertEquals("  a", toggleBulletLines(TextFieldValue("  - a", TextRange(5))).text)
+        assertEquals("a", toggleBulletLines(TextFieldValue("1. a", TextRange(4))).text)
+    }
+
+    @Test
+    fun `bullet converts a mixed multi-line selection`() {
+        val result = toggleBulletLines(TextFieldValue("- a\nb\n\nc", TextRange(0, 10)))
+        assertEquals("- a\n- b\n\n- c", result.text)
+    }
+
+    @Test
+    fun `bullet removes every marker when the whole selection is a list`() {
+        val result = toggleBulletLines(TextFieldValue("- a\n  - b", TextRange(0, 10)))
+        assertEquals("a\n  b", result.text)
+    }
+
+    @Test
+    fun `quote toggles the selected lines`() {
+        val quoted = toggleQuoteLines(TextFieldValue("a\nb", TextRange(0, 3)))
+        assertEquals("> a\n> b", quoted.text)
+
+        val plain = toggleQuoteLines(quoted)
+        assertEquals("a\nb", plain.text)
+    }
+
+    @Test
+    fun `quote keeps indentation and normalizes a mixed selection`() {
+        val mixed = toggleQuoteLines(TextFieldValue("  > a\n  b", TextRange(0, 9)))
+        assertEquals("  > a\n  > b", mixed.text)
+        assertEquals("  a\n  b", toggleQuoteLines(mixed).text)
     }
 }

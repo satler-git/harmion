@@ -1,393 +1,181 @@
-# Folio implementation status
+# Folio の実装状況
 
-Last updated: 2026-11-29
+状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-11-30
+正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)、[apps/wiki-lsp](../../../apps/wiki-lsp)、[apps/wiki/nvim](../../../apps/wiki/nvim)
 
-## Design
+Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は閲覧と外部 Neovim での編集、Android は本文のその場編集まで実装済み。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は Desktop の領域編集（W-9）、原子保存（C-8・W-10）、購読の追従（W-4）、標準検索 API（C-10）、競合解決への導線（C-11）。
 
-The v5 mockup ([HTML](../../assets/source/wiki-ui-design.html) / [PNG](../../assets/wiki/wiki-ui-design.png)) is superseded by
-the refreshed shell and reading surface in [Folio GUI refresh](design.md). The
-refresh keeps the feature set but changes the visual system and layout: serif display
-type, a content-first reading block (article + 目次 rail), a separate on-demand
-ページ情報 inspector, and an explicit 2-hop shelf. Screenshots: [home](../../assets/wiki/wiki-gui-home.png),
-[search](../../assets/wiki/wiki-gui-search.png), [shelf](../../assets/wiki/wiki-gui-shelf.png),
-[inspector](../../assets/wiki/wiki-gui-info.png), [outline](../../assets/wiki/wiki-gui-outline.png),
-[shortcuts](../../assets/wiki/wiki-gui-shortcuts.png), [Markdown](../../assets/wiki/wiki-gui-markdown.png),
-[empty](../../assets/wiki/wiki-gui-empty.png), [1440 with properties](../../assets/wiki/wiki-gui-1440-info.png).
+この文書が Folio の実装状況の唯一の場所。要件は [requirements.md](requirements.md)、Desktop の設計は [design.md](design.md)、Android の設計は [android-design.md](android-design.md)、取り込みと合成の整理は [composition.md](composition.md)、デイリーは [daily-note.md](daily-note.md) を参照する。
 
-- Reading block: library 264 + `article (max 800) + 目次 (176)` centred as a unit;
-  the rail hides when the remaining block would be narrower than 900 px, then `Ctrl+3`
-  opens a standalone 目次 panel
-- Inspector is a 360 px on-demand column (Ctrl+I), hidden by default; it has only
-  `リンク` / `ページ情報`, so 目次 and properties never share a segmented control
-- 2-hop shelf is click/`Ctrl+Alt+L`, not hover; only its 36 px handle is visible
-- Tabs, backlink footer, rich inline Markdown, copyable code blocks
-- Ctrl shortcuts: `Ctrl+K` search, `Ctrl+E` Neovide, `Ctrl+I` info,
-  `Ctrl+N` new, `Ctrl+P` quick open, `Ctrl+W` close tab, `Ctrl+[`/`Ctrl+]`
-  history, `Ctrl+1`/`Ctrl+2`/`Ctrl+3` inspector mode, `Ctrl+\` sidebar,
-  `Ctrl+Alt+L` 2-hop shelf, `?` shortcut sheet
-- Code snippets must be syntax highlighted (FR-55)
+## 1. 概要
 
-## Framework decision
+| 面 | 状態 | できること | 主な制約 |
+|---|---|---|---|
+| `crates/wiki-core` | 実装済み | リンク・`!` フェンス・取り込み・見出し・正規形・文書ブロックの解析 | UI を持たない |
+| `apps/wiki-server` | 実装済み | ローカル JSON-RPC、保存、スニペット変換、取り込み、解釈、検索、エクスポート | `import` を除くノード書き込みは動く。原子保存なし |
+| Desktop GUI | 実装済み（閲覧） | シェル、検索、タブ、目次、ページ情報、2-hop、Markdown、Neovim 連携、オフラインキャッシュ | **本文のインライン編集は無い**（W-9） |
+| Android | 実装済み（編集） | ホーム、一覧、検索、ページ面（関連・リンク元・リンク先）、デイリー生成と前日/翌日、タイトル変更、プロパティ、本文編集、本文リンクのタップ、折りたたみ・上下移動、undo/redo、表、埋め込み、下書き | デイリー合成・ドラッグ並べ替え・競合解決の入口などが未 |
+| `apps/wiki-lsp` | 実装済み | 診断・定義・参照・補完・hover | 書き込みをしない |
+| `apps/wiki/nvim` | 実装済み | `wiki://` バッファ、保存、自動保存、LSP 起動 | 位置同期は GUI → Neovim の一方向 |
 
-Stay on the pinned AntiWebUI revision. The audit found no framework capability that
-blocks the Folio UI; the visible gaps were app code (hand-written Markdown, no link
-routing, always-open inspector) or unused APIs (`markdown`, SVG images, popups). See [the refresh document](design.md#framework-decision) for the
-comparison and the maintenance caveat (git-only pin, single maintainer).
-
-## Implemented and verified
+## 2. 共有基盤
 
 ### `crates/wiki-core`
 
-- `!` fence parsing, preset/language/kinds, canonical `preset|kinds||id`
-- `[[target|label]]`, `![[target]]`, `![provider(args)]`
-- Markdown outline extraction, code-fence masking
-- Link index: outgoing, backlinks, 2-hop suggestions
-- 19 unit tests pass
+- `!` フェンスの解析（preset・language・kinds、正規形 `preset|kinds||id`）、`[[target|label]]`、`![[target]]`、`![provider(args)]`、`!{{ query }}`。
+- Markdown の見出し抽出、コードフェンスのマスク、リンク索引（outgoing・backlinks・2-hop）。
+- 文書ブロックモデル `Document` / `Block`（行範囲・バイト範囲・表セル・埋め込み）。Desktop は crate を直接、Android は FFI で使う。
+- 37 テストが通る（2026-11-29）。
 
 ### `apps/wiki-server`
 
-- Local-first Unix-socket JSON-RPC; existing `list/open/workspace/search/save`
-- Atomic JSON persistence (`serve --data PATH`, 0600), in-memory fixtures by default
-- `status`, `create_page`, `create_snippet`, `convert_fence`, `delete`,
-  `transclude`, `export`, `conflicts`
-- `workspace` returns page, before/after, snippet, outline, links,
-  related snippets, recent, page info
-- `save --auto-convert` creates snippets for loose `!` fences and canonicalizes
-  the host; the Neovim plugin rewrites the buffer after conversion
-- `provider_list`/`provider_call` implement local `wiki/backlinks`,
-  `wiki/outline` and `wiki/transclude`; platform registration is separate
-- Dev-only `--node DIR` snapshot using `harmion-client::Client::from_directory`
-  (admin secret). `save` is body-only and refuses if the node body changed since
-  the snapshot; create/convert/delete still return 501.
-- 64 + 3 tests pass (unit + socket integration); client 7
+- Unix socket の JSON-RPC。`list` / `open` / `workspace` / `search` / `save` / `status` / `create_page` / `create_snippet` / `convert_fence` / `delete` / `update_meta` / `transclude` / `export` / `import` / `conflicts` / `provider_list` / `provider_call`。
+- 取り込みは深さ3と循環打ち切りを検査し、見出しと正規形フェンスを展開する。表示できる範囲はノードのスナップショット（アプリに見える Content）に従う。
+- `!` フェンスは保存時に snippet へ抽出し、ホストを正規形へ置き換える。`save --auto-convert` は複数のフェンスを順に処理する。
+- `wiki/backlinks` / `wiki/outline` / `wiki/transclude` をローカル provider として実装。プラットフォームへの登録は接続時に別途行う。
+- OAuth の統合接続、refresh token のローテーション、`<node>/credentials.json`（0600）への保存。`serve --node` はノードのスナップショットを使い、`save` は本文が変わっていないときだけ通す。
+- 検索は読み込み済み Content に対する SQLite FTS5（trigram・NFKC）。ノード側にも本文とタイトルの FTS5 索引が入ったが、App API の `search` は未公開（C-10）。
+- 64 unit + 3 socket integration テストが通る（2026-11-29）。
+- 制約:
+  - `import` はノード backend の書き込み許可リスト外で 501（W-1a）。
+  - 取り込みの1ページあたり展開量（文字数・件数）の上限は未実装。深さと循環だけを検査する。
+  - ホストと snippet の保存は1回にならない（W-10、C-8）。
+  - アプリからの kind / 削除競合の解決はできない（所有者・管理のみ）。
+  - node backend の実書き込みはコード上は動くが、実ノードでの回帰テストが無い。
+  - 読みは起動時スナップショット。変更の通知は `watch` の long-poll で、Subscribe の追従は未接続（W-4）。
 
-### `apps/wiki-lsp`
+### `apps/wiki-lsp` と `apps/wiki/nvim`
 
-- stdio LSP; `wiki://<id>` virtual documents; Content-Length framing
-- diagnostics, definition, references, completion, hover
-- Server unavailable still yields local diagnostics
-- Unit tests pass; live probe against `wiki-server` confirmed initialize,
-  diagnostics, definition to `wiki://p-goals`, references, completion
-- No write path and no credentials/tokens
+- stdio LSP。`wiki://<id>` の仮想文書、Content-Length framing、diagnostics / definition / references / completion / hover。サーバが無くてもローカルの診断だけ返す。
+- Neovim は `:WikiOpen` / `:WikiNew` / `:WikiSave` / `:WikiList` / `:WikiSearch` / `:WikiWorkspace` / `:WikiTitle` / `:WikiTags` / `:WikiDelete` / `:WikiLspStart` / `:WikiGoTo` / `:WikiConflict` / `:WikiResolve`。`BufWriteCmd`、1.5秒のデバウンス自動保存、swap file からの復旧、LSP の自動起動。headless テストがある。
+- 書き込み経路と資格情報は持たない（LSP）。
 
-### `apps/folio/nvim`
+## 3. Desktop GUI
 
-- `:WikiOpen`, `:WikiNew`, `:WikiSave`, `:WikiList`, `:WikiSearch`,
-  `:WikiWorkspace`, `:WikiTitle`, `:WikiTags`, `:WikiDelete`, `:WikiLspStart`
-- `wiki://<id>` buffers, `BufWriteCmd`, 1.5s debounced autosave,
-  swap-file recovery, LSP auto-start
-- Headless tests cover open/save, auto-convert, new page, autosave, metadata
-  and delete
+閲覧面は [design.md](design.md) の刷新版。旧 v5 モックアップは置き換え済み。
 
-## GUI
+### 動くもの
 
-- Refreshed shell is implemented in AntiWebUI: pinned library header, a centred reading
-  block (`article ≤800 + 目次 176`), a separate on-demand ページ情報 inspector, explicit
-  2-hop shelf, palette, shortcut cheat sheet and the Neovide manager.
-- 目次 and ページ情報 are independent surfaces. Ctrl+3 collapses/restores the rail when it
-  fits, or opens a floating 目次 panel when it does not; Esc closes the topmost layer.
-- A wiki with no pages gets a real welcome state with retry/create guidance; fixtures are
-  snapshot-only, and the status bar no longer labels an empty wiki as a built-in sample.
-- Tab clicks and links to already-open pages switch the article; each tab keeps its own
-  scroll offset and active heading (persisted across launches), `Ctrl+Tab` cycles tabs with
-  a focus ring, and Space/PageUp/PageDown scroll the article without a pointer.
-- Search highlights matched text in titles and excerpts. The editor watcher polls the
-  active page revision every 2s while Neovide is attached and refreshes the article in
-  place without losing the scroll position. Outline clicks land the
-  heading below the top edge and scrolling updates the active outline entry. Outline and
-  fragment navigation also send `WikiGoTo` to Neovim, so the editor buffer and cursor
-  follow the GUI (one-way; see the gaps).
-- Reading surface: IBM Plex Sans JP + Noto Serif CJK JP, 800 px article,
-  inline bold/italic/strike/code/links, clickable `[[wiki links]]`, backlinks
-  footer, code copy button, quieter tables/quotes.
-- Material Symbols Outlined icons (one subset font per used glyph), tooltips
-  with shortcuts, and right-click menus on tabs, page/snippet rows, links,
-  2-hop rows and the article. Copy actions show a toast.
-- Prose, lists, tables and quotes go through `markdown_view`; headings, code, embeds,
-  transclusions and interpreters stay app-rendered so outline anchors and the code copy
-  button survive. Fenced code is coloured by `anti-webui-code` (tree-sitter, 14
-  languages); ledger/hledger keeps the app-specific highlighter.
-- `?` opens a shortcut cheat sheet; `Ctrl+\` toggles the library and `Ctrl+3` toggles the
-  目次 rail/panel. Tooltips carry the chords of icon-only controls.
-- The property panel shows aliases, a clickable backlink count opens links, and the
-  article header/footer expose backlinks instead of hiding them.
-- Offscreen snapshots are documented with `--snapshot`, `--search`, `--shelf`,
-  `--info`, `--outline`, `--shortcuts`, `--empty`, `--tab`, `--page`, `--width` and
-  `--height`; the 1600x1000 and 1280x800 layouts were both rendered.
-- New page is wired through `create_page` and `Ctrl+N`; suggestions choose
-  distinct via groups.
-- `cargo test -p harmion-wiki-gui` (8 passed, 1 ignored) and
-  `cargo clippy -p harmion-wiki-gui --all-targets --no-deps -- -D warnings`
-  pass.
+- 固定ヘッダ付きのライブラリ、`article（最大800）+ 目次（176）` を中央に置く読み面、オンデマンドの 360 px ページ情報、明示操作の 2-hop シェルフ。
+- タブ、戻る・進む、各タブのスクロール位置とアクティブ見出しの復元、`Ctrl+Tab` の巡回、キーボードスクロール。
+- 検索はサーバの検索を使い、タイトルと抜粋の一致を強調する。パレット、ショートカット一覧（`?`）。
+- 目次とページ情報を分離。目次は幅が足りなければ浮動パネルへ切り替わる。
+- Markdown は散文・リスト・表・引用を `markdown_view`、見出し・コード・埋め込み・取り込み・解釈をアプリ描画にする。`[[...]]` はクリックで解決し、コードは tree-sitter で着色、コピー操作付き。
+- ページ情報は aliases、バックリンク数、プロパティを出す。本文末にバックリンク。
+- 2-hop はバックリンク経由の候補を出し、行から直接開ける。共通リンク数による重み付けは Android のみ。
+- Neovim は外部プロセス。`Ctrl+E` など明示操作で開き、`titlestring` で GUI がウィンドウを特定する。編集中は2秒ごとに revision を見て、スクロール位置を保ったまま本文を差し替える。目次・断片リンクは `:WikiGoTo` で Neovim へ送る。
+- キャッシュは 0600。サーバが落ちると `オフラインキャッシュ` を表示して読み続ける。`watch` の 20秒 long-poll で更新を取り、切断後は再接続する。
+- 競合は保存・更新・削除を revision で検査する。GUI は競合の項目を表示する。stale な保存を dirty のまま残し、2-way diff と `:WikiConflict` / `:WikiResolve` を提供するのは Neovim プラグイン側。フィールド候補（body / title / tags / aliases）はサーバが返す。
+- `wiki-server connect` による OAuth 接続、refresh、資格情報の保存。`--node` の開発用アダプタは本文差分を検査して書き込む。
+- スナップショット: `--snapshot`、`--search` / `--query`、`--shelf`、`--info`、`--outline`、`--shortcuts`、`--empty`、`--tab`、`--page`、`--width`、`--height`。
 
-## Implemented against a real node
+### できないこと・未確認
 
-- The `--node` adapter performs real create/edit/convert/delete with a body-diff
-  guard; integrated connect, refresh-token rotation and the 0600 credential
-  store are implemented.
-- SQLite FTS5/trigram search with NFKC normalization and tag queries; the export
-  tree can be re-imported without duplicate Content.
-- GUI keeps a 0600 offline cache, long-polls the `watch` endpoint, reconnects,
-  and supports revision-checked delete and a Neovim conflict diff.
-- Interpreter streaming v1 is implemented: >64 items, chunked input, 128 MiB
-  explicit limit, cancellation and tests.
+- **本文のインライン編集が無い。** 編集は外部 Neovim。D-17・D-28 の「GUI も編集する」は未実装で、W-9 の残り。
+- 取り込みは読むだけで、その場から取り込み先を編集する導線が無い（W-9）。取り込みの解除はキャップのメニューから行える。
+- 3-way マージは無い（2-way diff + 手動マージ）。kind / 削除競合はアプリから解決できない（W-6）。
+- 更新は 20秒 long-poll。WebSocket の push と再起動をまたぐ追従は無い（W-4）。
+- ローカルの画像・SVG を表示しない（W-5）。
+- オフラインでは取り込みを解決できない（`参照を解決できません` と表示する）。購読キャッシュからの解決は未実装。
+- キーボードフォーカスはタブと目次行まで。サイドバー・バックリンク・タブのオーバーフローはポインタ前提。
+- Markdown の分割は行単位。setext 見出しやリスト内のフェンスは描画されても目次に出ない。
+- Neovim → GUI のスクロール報告は無い（`editor_state` RPC 待ち）。
+- セッション復元はタブ・スクロール位置・アクティブ見出しまで。ライブラリとページ情報の開閉は復元しない。タブが多いときのオーバーフローメニューも無い。
+- 削除は確認ありだが undo が無い。タブの形と 2-hop シェルフの見た目は次の視覚調整の候補。
+- Desktop の 2-hop は共通リンク数で重み付けしない（D-40 の重み付けは Android のみ）。
+- 1万ページ・50MB の実測（起動・表示・検索）は未実施。
+- Linux のスクリーンリーダーは AccessKit / AT-SPI のブリッジが要る。
+- 8 テストが通り、1件（実 Neovide を開く）は ignored（2026-11-29）。テストは Markdown の分割・ハイライト・Neovide 起動が中心で、シェル・タブ・検索の UI はスナップショットで確認している。
 
-## Platform gaps / honest limits
+## 4. Android
 
-- Reads are still a startup snapshot. The GUI long-polls `watch` (20s), applies
-  updates on the UI thread, reconnects, and keeps an offline cache of
-  summaries/workspaces. A WebSocket push path is not used.
-- **Bulk `import` is not wired to the node backend**: `import` is outside the
-  node write allowlist (`apps/wiki-server/src/store.rs`), so importing an
-  existing Scrapbox/Obsidian export into a node-backed wiki returns 501. Use the
-  JSON backend, or extend the allowlist.
-- **No app-level kind/delete conflict resolution**; those are owner/admin only.
-- No atomic host+snippet save; fence conversion is two saves and reports partial
-  failure.
-- Interpreter output streaming remains out of scope.
-- Git commit signing may be skipped when the GPG passphrase is unavailable.
+`android/folio`（`dev.satler.folio`）。Compose。画面設計は [android-design.md](android-design.md)。
 
-## Remaining app gaps
+### 動くもの
 
-- Updates use a 20s long-poll `watch`; there is no WebSocket push or resume
-  backfill across a node restart.
-- Conflict merge is a 2-way diff; no common-ancestor 3-way merge.
+| 機能 | 実装 |
+|---|---|
+| 接続・承認・購読・索引・競合の解析 | `FolioViewModel.kt`、`Page.kt` |
+| ホーム（デイリーのカード・最近・すべて）・すべてのページ（更新順/大きい順/孤立のセグメント、月見出し、リンク数）・ドロワー（アイコン付き、ホーム）・最後に開いたページの復帰 | `FolioApp.kt`、`FolioViewModel.kt`、`RecentStore.kt` |
+| 検索（購読済みページの即時検索、ページ/本文のグループ、Markdown 記号を除いた抜粋、空ページ、『X』を作る） | `Search.kt`、`FolioApp.kt` |
+| ページ面（大きなタイトル、日付・関連・リンク元のメタ行、関連/リンク元/リンク先、全件シート、未作成リンクの作成） | `PageChrome.kt`、`FolioApp.kt` |
+| デイリー（今日のデイリー、設定の雛形、ISO 日付タイトル、`wiki.template=daily` / `wiki.date`、前日/翌日。無い日は雛形から生成） | `SettingsStore.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
+| タイトル変更（`wiki.title`。デイリーの期間タイトルは変更しない） | `FolioViewModel.kt`、`PageChrome.kt` |
+| 雛形から作る（一覧・プレビュー、`{title}` / `{today}` / `{yesterday}` と strftime 風の書式） | `Template.kt`、`FolioApp.kt` |
+| プロパティ（折りたたみ、`user.*` の追加・編集・削除、`wiki.template` / `wiki.date` は読み取り専用） | `Page.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
+| アバウト（バージョン、AboutLibraries とネイティブのライセンス） | `build.gradle.kts`、`FolioApp.kt` |
+| エディタ（文書1本、テキスト連続＋表/コード/埋め込みのウィジェット、下書きの即時保存・デバウンス・失敗表示・遠隔更新の検知） | `EditorDocument.kt`、`EditorTextRun.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
+| エディタの常設ツールバー（選択時は書式、カーソル時は折りたたみ・上下移動、undo/redo） | `EditorTextRun.kt`、`EditorHistory.kt`、`FolioApp.kt` |
+| アウトライナー（点のタップで折りたたみ、ツールバーと Alt+↑/↓ で兄弟内を上下移動） | `OutlineEdit.kt`、`LivePreview.kt`、`FolioApp.kt` |
+| 本文リンクのタップ（解決済みは開く、未作成は作る。コード内のリンクは除外） | `EditorTextRun.kt`、`OutlineEdit.kt` |
+| 文書全体の undo/redo（本文。Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y） | `EditorHistory.kt`、`FolioApp.kt` |
+| インラインのライブプレビュー（見出し・強調・コード・リンク・リスト・引用。カーソル行は生、他行は記号を隠す） | `LivePreview.kt` |
+| 引用（ツールバーで `>` を切替、編集中は ▎、読み面は左罫線） | `Outliner.kt`、`DocumentView.kt`、`LivePreview.kt` |
+| コードブロック（言語ラベル、行番号、コピー、行背景、フォーカス外のフェンス非表示、Highlights の18言語 + ledger） | `CodeHighlight.kt`、`CodeBlock.kt`、`FolioApp.kt` |
+| リストの Enter 継続・空項目のアウトデント、Tab/Shift+Tab、行頭 Backspace（設定で Enter 継続を無効化） | `ListContinuation.kt`、`Outliner.kt`、`FolioApp.kt` |
+| 表エディタ（セル範囲の書き戻し、行・列・整列） | `TableEdit.kt`、`TableEditor.kt` |
+| 埋め込みのキャップ（折りたたみ／開く、ページで開く、取り込みを解除、冒頭プレビュー、深さ3・循環の表示） | `DocumentView.kt`、`FolioApp.kt` |
+| `[[` の補完（ページタイトル・『X』を作る）とツールバーの書式（太字・リンク・見出し・箇条書き・インデント/アウトデント） | `Completion.kt`、`Outliner.kt`、`EditorTextRun.kt`、`FolioApp.kt` |
+| 設定（デイリーの雛形、本文の文字の大きさ、箇条書きの自動継続、ノードの状態、アバウト） | `SettingsStore.kt`、`BodyTextSize.kt`、`FolioApp.kt` |
+| 保存時の `wiki.updated_at` 更新（一覧の月見出し・日付表示のため）と、`view` が `null` の保存を削除と扱わない修正 | `FolioViewModel.kt`、SDK `Session.kt` |
+| 下書きの永続化と復帰 | `DraftStore.kt` |
 
-- Cache/subscription follow-up, offline snapshot and permission-loss handling (FR-19, FR-23).
-- Conflict candidates/manual merge UI (FR-25) and deletion confirmation (FR-26).
-- Import, block references, snapshots and layout presets (FR-29, FR-31, FR-35, FR-52).
-- 10k-page FTS5 performance and Japanese 2-character search (FR-21).
-- Provider uniqueness/replacement and registration approval (FR-43, FR-44).
-- GUI: keyboard focus rings on rows/tabs, local image/SVG embeds, AccessKit/AT-SPI.
-- Markdown segmentation is line-based: setext headings and fences nested in lists render
-  but do not reach the outline. A block scanner or the upstream heading-anchor API is the
-  next correctness step.
-- The watch loop flips the source to offline when the server connection drops, instead of
-  claiming a live connection while calls fail.
-- Neovim position sync is one-way: the GUI calls `:WikiGoTo <id> <line>` when the outline or
-  a fragment link is used. Neovim -> GUI scroll reporting still needs an `editor_state` RPC
-  and must yield to edits and conflicts.
-- Visual pass still owed for tab shape/overflow and the three-column 2-hop shelf.
+- 175 unit テストが通る（21クラス、2026-11-30）。CI は `:folio:lintDebug` も実行する。テストは純粋関数が中心で、`FolioViewModel` の保存・競合・下書きの経路とダイアログの UI テストは無い。
 
-## Next
+### できないこと・未確認
 
-1. Wire the full OAuth connect/refresh path and real-node save/conflict tests.
-2. Add subscription catch-up and the offline cache.
-3. Add the streaming interpreter contract and provider registration.
-4. Fill the app gaps above, starting with transclusion rendering and conflicts.
+- デイリーのセクション合成（`literal` / `include` / `collection` / `computed`）、週次・月次は未実装。`!{{ query }}` はマーカー表示だけ。
+- 解釈（`![provider(...)]`）はマーカー表示だけで、結果を描画しない。
+- Folio アプリからノードアプリの競合画面を開く入口が無い（C-11）。競合の表示と自動保存の停止までは動く。ノードアプリ側にはフィールド候補・本文版・3-way マージ案の画面がある。
+- 購読ビューに更新 ID が無いため、古い保存の遅延エコーを遠隔更新と誤認し得る。下書きは1スロットだけで、ノードが遠隔更新後に受理した保存はアプリから取り消せない。
+- 検索は購読範囲のローカル検索。ノードの `search` は未接続（C-10）。Query 相当のフィルター（§24）は無い。
+- ノードが落ちていると購読済みの本文を読めない（永続キャッシュが無い。D-43）。
+- アプリ内で雛形を作る・印を付ける入口が無い。雛形はノード側で作る。
+- 添付画像・PDF は未対応（C-9 の後）。
+- 表・コード・埋め込みのウィジェットは、テキスト行に新しく書いただけでは保存か再オープンまでウィジェットにならない。表ダイアログの未保存内容は回転で失われる。
+- `#^block` 参照は未対応。補完のキーボード操作、`![[` / `!{{` の補完は未実装または未確認。
+- アウトライナーのドラッグ並べ替えは未実装（上下移動のみ）。複数項目にまたがる選択範囲の移動も未対応。
+- 折りたたみは1つのテキスト欄内の部分木だけ。表・埋め込みをまたぐ部分木は畳めない。
+- undo は本文のみで、プロパティ・折りたたみ状態・ページ移動は対象外。
+- コードの着色は `dev.snipme:highlights`（Apache-2.0）に委譲している。Rust/Kotlin/Java/Python/JavaScript/TypeScript/C/C++/C#/Go/Swift/Ruby/PHP/Bash/Dart/Perl/CoffeeScript と、JavaScript 文法を使う JSON に対応する。HTML/CSS/SQL/YAML/TOML はライブラリ非対応のためプレーンテキスト。`ledger`/`hledger` はライブラリに文法がないため、日付・状態・勘定科目・金額・`;` コメントだけの小さな専用ハイライタで補っている。コードブロックはフォーカス外ではフェンスを隠した CodeView、フォーカス中は生のフェンス付き CodeEditor を出す。高さが変わらないよう、CodeView はフェンス分の余白を確保する。
+- アプリが保存したページは `wiki.updated_at` を書くが、それ以前に作られたページは日付が無く、一覧の月見出しが平坦になる。
+- 実機の IME 挙動と、ダイアログ・Home の UI テストは未整備。
 
-## Conflict and delete flow
+## 5. 残作業（roadmap の ID）
 
-`save`, `update_meta` and `delete` are revision-checked. A stale save keeps the
-buffer dirty and records the current server body; `:WikiConflict` opens a
-side-by-side diff for manual merge. The GUI delete action requires a second
-click and sends the displayed revision. This is a 2-way manual flow, not a
-3-way merge against a common ancestor.
+| ID | 内容 | 状態 |
+|---|---|---|
+| W-9 | 領域つきエディタで複数 Content を1枚として編集する | Android の文書エディタは実装済み。Desktop のインライン編集と、取り込み先をその場で編集する導線が残る |
+| W-10 | snippet 変換の1回保存化 | 未着手。C-8 の後 |
+| C-8 | 複数 Content のバッチ受理（原子性） | 未着手 |
+| W-4 | 起動時スナップショットをやめ、Subscribe に繋ぐ | Desktop は `watch` の long-poll のまま。Android は SDK の購読を使う |
+| W-5 | 添付画像・SVG の埋め込み表示 | 未着手 |
+| W-6 | 3-way マージ、アプリからの kind/delete 競合解決 | 未着手 |
+| C-10 | 標準検索 API | ノードの FTS5 索引は実装済み。App API とアプリの接続が未 |
+| C-11 | ノードアプリの競合解決画面 | ノードアプリ側の画面（フィールド候補・本文版・3-way マージ案）は実装済み。Folio から開く入口と使い勝手の強化が残る |
+| C-9 | 添付（画像の CAS） | 未着手 |
 
-## Functional UI evidence
+Android 側の残り（デイリーの合成、アウトライナーのドラッグ並べ替え、添付、競合の入口）は、上の W-9・C-9・C-11 と C-10 に属する。個別の作業項目に分けるかは roadmap で決める。
 
-The GUI is no longer a static mock: the sidebar lists every page, tag chips
-filter pages/snippets, search uses the server, tabs load workspaces, outline
-entries scroll the article, links/2-hop rows open Content, new/rename/tags/
-delete/conflict routes call the server, and Markdown headings/lists/tables/
-quotes/code plus embeds/transclusions/interpreter panels are rendered from
-Content data. [Home](../../assets/wiki/wiki-gui-home.png), [search](../../assets/wiki/wiki-gui-search.png),
-[shelf](../../assets/wiki/wiki-gui-shelf.png), [inspector](../../assets/wiki/wiki-gui-info.png) and
-[Markdown](../../assets/wiki/wiki-gui-markdown.png) snapshots show the refreshed shell.
+## 6. 決定と実装の差
 
-`target/debug/wiki-gui --page "Markdown 見本" --snapshot out.png` opens a page
-directly; the GUI polls every 2s, reconnects, and falls back to the 0600
-offline cache with an `オフラインキャッシュ` label. Add `--info` or `--shelf`
-to capture the drawer and shelf states, and `--width/--height` for a
-non-default viewport.
+| 決定 | 実装 |
+|---|---|
+| D-17・D-28: GUI と Android が領域つきエディタを持つ | Android は実装済み。Desktop は未実装（W-9） |
+| D-30: 編集は描画しながら行う | Android のライブプレビューは実装済み。Desktop は閲覧のみ |
+| D-33: 保存をユーザーに意識させない | Android は自動保存。Desktop の編集は Neovim 側の保存 |
+| D-34: 深さ2まで編集、3は読み取り専用 | Android は深さ3まで展開し、深さ4で「深すぎる」。取り込み先のその場編集は未実装 |
+| D-42: 競合の解決はノードアプリで行う | 解決画面への入口が未実装（C-11） |
+| D-25: 検索はノードの1実装 | 索引はノードにあるが、App API が未公開（C-10） |
 
-## UI/editor pass
+## 7. 確認方法
 
-The GUI is split into `ui`, `toolbar`, `shelf`, and `palette` modules plus the
-existing `neovide`/`highlight` modules. Tabs only switch views; opening Neovide
-is explicit (`Ctrl+E` or the Neovide control), so browsing no longer focuses or
-launches the editor. Sidebar All/Recent modes, sidebar collapse, centered
-search with arrow-key selection, 2-hop keyboard selection, aligned 30 px
-toolbar controls, larger hit targets, pointer cursors, and an explicit shelf
-close control were added.
+```sh
+nix develop --command cargo test -p harmion-wiki-core -p harmion-wiki-server -p harmion-wiki-lsp
+nix develop --command cargo test -p harmion-wiki-gui
 
-Neovim receives absolute `WIKI_SERVER_CMD`, `WIKI_LSP_CMD`, `WIKI_SOCKET`, and
-the dedicated server socket. The plugin honors those env values, sets
-`titlestring = "Harmion Folio — <title>"`, and the GUI focuses that titled
-Neovide window only after an explicit edit request.
+nix develop .#android --command bash -lc \
+  'cd android && gradle :folio:testDebugUnitTest :folio:assembleDebug'
+```
 
-## Field conflict candidates
-
-`save` and `update_meta` conflicts now record transient field candidates:
-body/title/tags/aliases with `current`, `provided`, and both revisions. The
-`conflicts` RPC returns them; Neovim's `:WikiConflict` shows the body diff and
-names the conflicting fields, and `:WikiResolve` saves the manually merged
-buffer with the current revision. This is still a 2-way merge (no common
-ancestor) and the candidates are intentionally not persisted across restart.
-
-## Known issues in the Android app (2026-11-29)
-
-- A save whose `view` is `null` (response too large, not deletion) is reported
-  as 削除されました.
-- Conflict resolution lives in the node app (C-11); the Folio app only labels
-  the conflict and has no entry point to that screen yet.
-- The shared document renderer (used for embedded pages) renders the model:
-  tables (inline links and `\|`), code and embeds render as widgets. The
-  top-level page opens directly in the editor; there is no reading view or edit
-  button. Related and backlinks follow the body. `#section` embeds show only
-  that section; `#^block` references show ブロック参照は未対応. Unresolved id
-  references show 参照不可: deleted, forbidden and out-of-subscription pages
-  cannot be told apart until the node is probed (C-11).
-- Embeds render with a cap: the ⋯ toggles 折りたたむ / 開く and offers
-  ページで開く (including the depth-3 cap). A collapsed embed shows the first
-  two lines plus 開く as local state, never written to the Content. A cap click
-  opens the target page but does not scroll to its heading. The per-page
-  expansion budget and block-level virtualization are not implemented; parsed
-  pages are cached (16); the depth-2 in-place editing, the snippet header and
-  the ⋯ 解除 action are pending.
-- The inline live preview renders headings, bold, italic, inline code,
-  links, list markers and quotes; the focused field's cursor line stays raw
-  with tinted markers, while other lines and unfocused fields hide the
-  markers (inactive bullets show ・, ordered items their number, quotes ▎).
-  Intraword `_` and `*` surrounded by spaces stay literal; a composing IME
-  line is drawn plain. The editor's Home moves to the source line start before
-  a hidden heading and is consumed there, so a second Home does not jump past
-  the markers; a selection collapses to the line start of its lower bound,
-  while Shift/Ctrl Home keep Compose's behaviour. The visible content's tap
-  maps to the character (not the marker). The whole cursor line is raw rather
-  than only the marker under the caret; link tapping and the table/code fence
-  cursor switch are not implemented. Enter continues a list (the indent and
-  marker are inherited, ordered items increment, an empty item outdents; the
-  settings switch can turn it off). Tab/Shift+Tab indents or outdents the
-  selected lines and their deeper descendants; Backspace at a list line's
-  start outdents one level (or removes the marker at the top). The bullet tap
-  collapse, reordering (§19) and the §14 indent/outdent toolbar are not
-  implemented.
-  Nested emphasis, escapes, long-document performance and the deprecated
-  VisualTransformation path remain. The rendering of the empty/second-line
-  headings is covered by unit tests, but Home itself has no UI test, and
-  real-device IME behaviour is still unverified.
-- The editor keeps the whole body as one document and splits only at tables,
-  embeds and code fences: text runs (headings, lists, quotes) are separate
-  fields, code fences are monospace source-field widgets, tables open the cell
-  editor, embeds render read-only. The line break before a widget belongs to the
-  widget and empty text runs exist above/below leading and trailing widgets, so
-  a widget cannot be joined to the preceding line.
-  A table save reconciles field by field: a field whose text is unchanged keeps
-  its cursor and selection; a field whose source changed takes the new text, so
-  a table edit cannot leave stale text behind. There is no document-level undo.
-  Table rows, columns and alignment can be edited in the table dialog (row and
-  column adds are appended, deletes remove the last; the header stays). Cell
-  edits use the cell-range write-back; empty padding added for ragged rows is
-  ignored unless filled or its alignment changes. Structural/alignment edits
-  rewrite the table with LF and no indentation. Code has a simple
-  keyword/string/comment/number highlighter in the editor and embedded pages;
-  focus-dependent code rendering, embed editing (depth 2), marker-level
-  show/hide and conflict handling are not implemented. A new table/embed/
-  code typed into a text run becomes a widget only after a table save or
-  reopening the editor. Rotation discards an open table dialog's unsaved
-  changes. The title is set at creation and is not editable yet.
-- Page properties sit under the title: collapsed as `プロパティ N` (hidden when
-  none), expanded into key/value rows. `user.*` can be added, edited and
-  removed from the section or the page menu (⋯); the save carries the current
-  draft body and the attribute. `wiki.template` / `wiki.date` are read-only and
-  other apps' attributes stay hidden. Values are strings only (no type switch or
-  key completion); the property dialog has no UI test, and scripted entry in the
-  headless emulator is unreliable because the IME pans the dialog. Dailies used
-  to write `wiki.wiki.template` / `wiki.wiki.date` (double namespace); those
-  legacy attributes are not shown, while new dailies write `template` / `date`
-  in the wiki namespace.
-- Typing `[[` opens a completion above the IME: page titles (prefix first,
-  empty/template tags) and 『X』を作る when no exact title exists; tapping one
-  inserts `[[Title]]` and keeps the cursor after the brackets. Selecting text
-  shows 太字 / リンク / 見出し, which wrap the selection or toggle the heading
-  marker. The completion bar sits at the bottom rather than beside the caret,
-  offers `[[` only (not `![[` / `!{{`), and has no keyboard navigation. A
-  long-press in the emulator shows the platform's selection menu, so the
-  custom bar is unit-tested but not visually confirmed there.
-- An external change stops autosave, the completion save and link-navigation's
-  save, and the back is held until the banner's 読み直す / 上書き is chosen. A
-  save is applied to the editor only when its ticket, page and edit epoch are
-  still current; a completion that cannot apply returns false, so done and
-  openSaving keep the page, and a stale save no longer clears the pending
-  draft. The 410 token refresh compares the page's own base, re-checks the
-  epoch after the get and before the resend, and updates the index only for a
-  current page. A pending draft's page is watched by publish too, so a remote
-  change advances the epoch and stops the replay; the retry applies to the
-  closed page only while it is current. When the subscription no longer
-  contains the open page, the editor closes to the home and the list shows
-  削除されました (the draft is dropped; C-11). The echo test uses only the
-  latest saved body: a remote reversion to any older body is detected, while a
-  delayed echo of an older save can look like a remote change (the
-  subscription view has no update id). Conflict resolution in the node app
-  (C-11), a save the node accepted after a remote event had already arrived,
-  the single pending-draft slot, and the lack of an update id remain open.
-
-- ホームは最近と「今日のデイリー」を出し、アプリバーの虫眼鏡から検索する
-  （タイトル一致→本文一致→空ページ、抜粋、空クエリは最近、完全一致が
-  無ければ『X』を作る）。デイリーはタイトルが ISO 日付の普通のページで、
-  設定で選んだ雛形から変数を置換して作り、`wiki.template=daily` /
-  `wiki.date` を付ける。デイリーのセクション合成（literal/include/
-  collection/computed）・前日/翌日移動・週次/月次は未実装。全文検索の索引は
-  ノードの SQLite に FTS5 trigram で入った（本文と `wiki.title`、3文字以上は
-  trigram、1〜2文字は部分一致、条件・読み取りフィルター・Content ID 順）。
-  App API の `search` とアプリの接続はまだで、検索対象は購読範囲だけ。
-  すべてのページは更新順（月見出し）/大きい順/孤立を選べるが、種別の印は
-  雛形のタグだけ。ドロワーの「雛形から作る」はノードにある `template`
-  ページを一覧するだけで、アプリ内で雛形を作る/印を付ける入口は無い。
-  同期の状態は接続状態と再試行だけで、アカウントや端末の情報は出さない。
-  設定はデイリーの雛形・本文の文字の大きさ（小/中/大）・箇条書きの自動継続・
-  「Folio について」→ バージョンとライセンス（AboutLibraries の
-  `LibrariesContainer` で Gradle 依存の全文、Rust のネイティブメタデータは
-  `android/licenses` から収集）まで。自動継続の行はラベルごと切り替わる。
-  文字の大きさは本文だけで、見出しの体裁・コード・関連行は固定。コードの
-  折り返し・折りたたみの既定・索引の再構築・失敗した保存の再試行は未実装。
-  起動は最後に開いたページを復帰し、戻るとホームに返る。
-- 競合の残る経路: 古い保存の遅延エコーが遠隔更新に見える（購読ビューに
-  更新 ID が無い）、ノードが遠隔更新後に受理した保存はアプリから取り消せ
-  ない、pending draft は1スロットのみ。C-11 の解決 UI は未実装。
-
-Implemented on 2026-11-29: the shared-model renderer for embedded pages,
-section filtering, inline table cells, the table editor (cell write-back plus
-row, column and alignment editing), the page back stack and the parse cache. A
-page opens directly in the editor (no reading/edit button); related and
-backlinks follow the body. The editor keeps text runs continuous and places
-tables, embeds and code fences as widgets, with widget-owned separators and
-editable empty runs at both ends. Inline Markdown renders while editing:
-headings, bold, italic, inline code and link labels are drawn, the focused
-field's cursor line stays raw with tinted markers, other lines render, the
-offset mapping keeps the caret on the same source characters, and the line
-start stays reachable through a hidden heading marker. Code has a simple
-keyword/string/comment/number highlighter. Home lists the recently opened
-pages (falling back to the latest pages) and reopens the last opened page at
-launch; the drawer reaches すべてのページ (updated/links/orphans), 雛形から作る
-(a template picker with `{title}`/`{today}`/`{yesterday}` substitution) and
-同期の状態. Search opens from the home/all-pages app bar and matches the
-subscribed pages immediately: title matches, body matches with an excerpt,
-empty pages last, and 『X』を作る when no exact title exists. Today's daily is
-a page titled with the ISO date, created from the template chosen in settings
-(with `wiki.template=daily` and `wiki.date`), and the settings row picks that
-template.
-
-Polished on 2026-11-29: an 11/12/15/30 type scale, section headings aligned
-with the rows and marked as headings for accessibility, 15sp rows with 12sp
-metadata, the editor title at 15sp semibold with error-colored save and
-deletion notices, search match highlights (case-insensitive ranges), excerpts
-that keep the body's case and drop block markers, the properties section
-animating its expansion, IME padding on the dialogs, 24dp list bottom padding
-and 16sp drawer items. The page rows still show no updated date: the node's
-read view does not deliver `wiki.updated_at`, so `Page.updatedAt` stays 0 and
-the monthly grouping falls back to a flat list. The drawer has no icons (§18
-wants Material Symbols), the editor has no selection toolbar or `[[`
-completion yet, and a failed save shows in the header rather than as a
-snackbar (§10).
-
-Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
-save was in flight, `[[id:<hex>|<label>]]` / `#fragment` link resolution, the
-false 別の端末で更新されました shown after the app's own create/save echo, and
-the review findings on the live preview: intraword `_`/spaced `*`, line-start
-mapping, unfocused segments, IME composition, heading/inline style order, and
-autosave over a remote change. The external check compares the incoming body
-with the last saved body, delayed echoes of the app's own saves are ignored,
-and the index is rebuilt after every save.
-CI now runs `:folio:lintDebug` in addition to the unit tests and debug build.
+- 2026-11-30: core 37、server 64 + 3、LSP 21 + 1、GUI 8（1 ignored）、Android 175 が通る。

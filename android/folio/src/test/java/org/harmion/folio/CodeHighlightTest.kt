@@ -44,12 +44,48 @@ class CodeHighlightTest {
     }
 
     @Test
-    fun `unknown language still styles strings and numbers`() {
+    fun `go and javascript use the library grammars`() {
+        val go = highlightCode("func main() { // note\n\treturn }", "go")
+        assertEquals(FolioColors.CodeKeyword, styleAt(go, 0)?.color)
+        assertEquals(FolioColors.CodeComment, styleAt(go, go.text.indexOf("//"))?.color)
+
+        val json = highlightCode("{\"a\": 42}", "json")
+        assertEquals(FolioColors.CodeString, styleAt(json, 1)?.color)
+        assertEquals(FolioColors.CodeNumber, styleAt(json, json.text.indexOf("42"))?.color)
+    }
+
+    @Test
+    fun `block comments and triple strings cross lines`() {
+        val rust = highlightCode("/* one\n two */\nlet x = 1", "rust")
+        assertEquals(FolioColors.CodeComment, styleAt(rust, 2)?.color)
+        assertEquals(FolioColors.CodeComment, styleAt(rust, rust.text.indexOf("*/"))?.color)
+        assertEquals(FolioColors.CodeKeyword, styleAt(rust, rust.text.indexOf("let"))?.color)
+
+        val python = highlightCode("x = \"\"\"one\ntwo\"\"\"\ny = 2", "python")
+        assertEquals(FolioColors.CodeString, styleAt(python, python.text.indexOf("one"))?.color)
+        assertEquals(FolioColors.CodeString, styleAt(python, python.text.indexOf("two"))?.color)
+    }
+
+    @Test
+    fun `ledger directives dates accounts amounts and comments`() {
+        val text =
+            "2026-11-16 * 買い物\n  支出:食費  1,200 JPY\n  資産:現金  -1,200 JPY\n; note"
+        val annotated = highlightCode(text, "ledger")
+
+        assertEquals(FolioColors.CodeNumber, styleAt(annotated, text.indexOf("2026"))?.color)
+        assertEquals(FolioColors.CodeKeyword, styleAt(annotated, text.indexOf("*"))?.color)
+        assertEquals(FolioColors.CodeType, styleAt(annotated, text.indexOf("支出"))?.color)
+        assertEquals(FolioColors.CodeString, styleAt(annotated, text.indexOf("1,200"))?.color)
+        assertEquals(FolioColors.CodeNumber, styleAt(annotated, text.indexOf("-1,200"))?.color)
+        assertEquals(FolioColors.CodeComment, styleAt(annotated, text.indexOf("; note"))?.color)
+    }
+
+    @Test
+    fun `unknown language stays plain`() {
         val text = "x = \"a\" + 1\n"
         val annotated = highlightCode(text, "mystery")
 
-        assertEquals(FolioColors.CodeString, styleAt(annotated, text.indexOf("\"a\""))?.color)
-        assertEquals(FolioColors.CodeNumber, styleAt(annotated, text.indexOf("1"))?.color)
+        assertTrue(annotated.spanStyles.isEmpty())
         assertNull(styleAt(annotated, 0))
     }
 

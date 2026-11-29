@@ -14,6 +14,7 @@ okhttp = "4.12.1"
 zxingEmbedded = "4.3.0"
 glance = "1.2.0"
 aboutLibraries = "15.3.0"
+highlights = "1.0.0"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -36,6 +37,7 @@ zxing-embedded = { module = "com.journeyapps:zxing-android-embedded", version.re
 zxing-core = { module = "com.google.zxing:core", version = "3.5.3" }
 androidx-glance-appwidget = { module = "androidx.glance:glance-appwidget", version.ref = "glance" }
 aboutlibraries-compose-m3 = { module = "com.mikepenz:aboutlibraries-compose-m3", version.ref = "aboutLibraries" }
+highlights = { module = "dev.snipme:highlights-jvm", version.ref = "highlights" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

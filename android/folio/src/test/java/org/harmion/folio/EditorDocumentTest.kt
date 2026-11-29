@@ -7,6 +7,7 @@ import org.harmion.sdk.Document
 import org.harmion.sdk.TableCell
 import org.harmion.sdk.TableRow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -72,6 +73,37 @@ class EditorDocumentTest {
     @Test
     fun `text edits before the table move its content start`() {
         assertEquals(7, editorOffset(body, segments, listOf("before", "", "after"), 1))
+    }
+
+    @Test
+    fun `segment starts cover text runs and widgets`() {
+        val layout = layoutEditor(body, segments, listOf("p0", "", "p1\n"))
+        assertEquals(listOf(0, 3, 9), layout.segmentStarts.toList())
+        assertEquals(listOf(-1, 3, -1), layout.widgetStarts.toList())
+        assertEquals(13, editorSegmentStart(body, segments, listOf("before", "", "after"), 2))
+    }
+
+    @Test
+    fun `embed removal takes the whole line and its newline`() {
+        val body = "a\n![[B]]\nc"
+        val range = embedRemovalRange(body, body.indexOf("![[B]]"), "![[B]]".length)!!
+        assertEquals("a\nc", body.removeRange(range.first, range.last + 1))
+    }
+
+    @Test
+    fun `removing the last embed leaves the preceding line intact`() {
+        val body = "a\n![[B]]"
+        val range = embedRemovalRange(body, body.indexOf("![[B]]"), "![[B]]".length)!!
+        assertEquals("a\n", body.removeRange(range.first, range.last + 1))
+        assertNull(embedRemovalRange(body, -1, 3))
+    }
+
+    @Test
+    fun `an offset maps to the nearest editable segment`() {
+        assertEquals(0, textSegmentIndexForOffset(segments, 1))
+        assertEquals(0, textSegmentIndexForOffset(segments, 4))
+        assertEquals(2, textSegmentIndexForOffset(segments, 10))
+        assertNull(textSegmentIndexForOffset(emptyList(), 3))
     }
 
     @Test

@@ -67,6 +67,13 @@ class SearchTest {
     }
 
     @Test
+    fun `the excerpt strips inline markers`() {
+        val body = "Read [[Alpha|the note]] and **needle** with `code` and ~~old~~."
+        val hit = searchPages(listOf(page("a", "note", body)), "needle").single()
+        assertEquals("Read the note and needle with code and old.", hit.excerpt)
+    }
+
+    @Test
     fun `the result count is capped`() {
         val pages = (1..10).map { page("id$it", "Q$it", "body q") }
         assertEquals(3, searchPages(pages, "q", limit = 3).size)

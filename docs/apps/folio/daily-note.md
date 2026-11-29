@@ -1,11 +1,11 @@
 # デイリーノート — 要件
 
 状態: 要件 / 対象: Folio（+ Mote, Ledger）
-最終更新: 2026-11-29
-正となる実装: 未実装
+最終更新: 2026-11-30
+正となる実装: [android/folio](../../../android/folio)（デイリーの生成、前日/翌日移動、無い日の生成。セクション合成は未実装）
 
 その日の断片を1枚に集め、あとから読める形にする。Harmion のアプリ横断の合成点。
-関連: [参照表示と合成編集の整理](composition.md)、[Folio の要件](requirements.md)、[定期ノートの契約](../../core/requirements.md#L76-L85)。
+関連: [実装状況](status.md)、[参照表示と合成編集の整理](composition.md)、[Folio の要件](requirements.md)、[定期ノートの契約](../../core/requirements.md#35-定期ノートデイリー週次年次)。
 
 ## 1. 既存の記述（棚卸し）
 
@@ -13,14 +13,14 @@
 
 | 文書 | 箇所 | 内容 | 状態 |
 |---|---|---|---|
-| [Folio の要件](requirements.md#L91) | §3.3 Could | 「ページテンプレート、デイリーノート」 | **v1 対象外**として後回しにされていた |
-| [Folio の要件](requirements.md#L210-L217) | §5.2 | 参照表示 `![[id]]`。深さ3、権限で解決 | 実装済み |
-| [Folio の要件](requirements.md#L219-L232) | §5.3 | 編集可能な取り込み | 仕様のみ（未実装） |
-| [Folio の要件](requirements.md#L234-L276) | §5.4 | `!` フェンス → snippet | 実装済み |
-| [Folio の要件](requirements.md#L277-L344) | §5.5 | Interpreter の表示 | 実装済み |
-| [core の要件](../../core/requirements.md#L76-L85) | §3.5 | `wiki.template` / `wiki.date`。定期ノートは `wiki` kind | 決定済み |
-| [Mote の要件](../mote/requirements.md#L176-L188) | §2.2 | Inbox 型のタイムライン。恒久 KB ではなく中間 | 実装済み |
-| [roadmap](../../roadmap.md) | D-7, D-15, D-19, W-3, M-4, U-1 | 決定と未決 | — |
+| [Folio の要件](requirements.md#3-スコープ) | §3.1 v1 Must / FR-56・FR-57 | デイリーノートの生成とセクション合成 | 生成は実装済み。セクション合成は未実装 |
+| [Folio の要件](requirements.md#52-取り込みtransclusion) | §5.2 | 参照表示 `![[id]]`。深さ3、購読範囲で解決 | 実装済み |
+| [Folio の要件](requirements.md#53-編集可能な取り込み) | §5.3 | 編集可能な取り込み | Android のページ編集は実装済み。埋め込みのその場編集は未実装 |
+| [Folio の要件](requirements.md#54-埋め込みブロックとスニペット) | §5.4 | `!` フェンス → snippet | 実装済み |
+| [Folio の要件](requirements.md#55-解釈interpreter-call) | §5.5 | Interpreter の表示 | Desktop は実装済み。Android はマーカー表示のみ |
+| [core の要件](../../core/requirements.md#35-定期ノートデイリー週次年次) | §3.5 | `wiki.template` / `wiki.date`。定期ノートは `wiki` kind | 決定済み |
+| [Mote の要件](../mote/requirements.md#32-ホーム画面) | §3.2 | Inbox 型のタイムライン。恒久 KB ではなく中間 | 実装済み |
+| [roadmap](../../roadmap.md) | D-7, D-15, D-19, D-36, D-41, W-3, M-4, U-1 | 決定と未決 | — |
 
 ## 2. 新しい要件（2026-11-28）
 
@@ -41,7 +41,7 @@
 - ホーム（ライブラリ）の上部と、メニューに「今日のデイリーノート」への移動を置く。
 - その日のページが無ければ、テンプレートから生成する（§5）。
 - 前日・翌日への移動は、ページを開いた状態で提供する（Should）。
-- 「生成」と「移動」と「テンプレートの選択」の関係は未決（§9）。
+- 生成は明示操作（ホームとメニューの「今日のデイリー」）。前日・翌日への移動は Should。雛形は設定で選ぶ（D-41）。
 
 
 ## 3. セクションの4種
@@ -52,7 +52,7 @@
 |---|---|---|---|
 | 本文（literal） | このページ自身の body | そのまま | その場で編集。ページの body に保存 |
 | 取り込み（include） | 1つの Content | その本文 | その場で編集。元 Content に保存（§5.3） |
-| 一覧（collection） | 条件に合う複数の Content | ID 順のリスト（`sort=` で変更） | 読み取り専用。各項目を開いて元で編集 |
+| 一覧（collection） | 条件に合う複数の Content | ID 順のリスト（並び順の指定は未決） | 読み取り専用。各項目を開いて元で編集 |
 | 計算（computed） | Interpreter の結果 | 表示のみ | 再実行のみ |
 
 上の例との対応:
@@ -82,7 +82,7 @@
 
 - `!{{ ... }}` は **Folio 構文として解釈する**（D-29）。中身は Markdown として描画し、リンクも解決する。
 - 条件の書き方は仮。`kind=…`、`属性名 = 値`。`{today}` は**テンプレート変数**（§5）。
-- 並び順は既定で **Content ID 順**。`sort=` で並び順を指定できる（例: `sort=daily-exts.date`）。
+- 並び順は既定で **Content ID 順**。`sort=` で並び順を指定する予定だが、書式は未決（§9）。
 - 1件だけを差し込むときは `![[id]]`、条件でまとめて差し込むときは `!{{ ... }}`。
 - 解釈の結果は `![provider(args)]`（既存の §5.5）。`![[...]]` は Content の参照なので、この用途には使わない。
 - **合成結果は保存しない**（D-19）。ページに残るのは本体の本文と、この指示だけ。
@@ -93,7 +93,7 @@
 
 - 置換は**生成時**に行い、結果を通常の本文として保存する（表示時に毎回展開しない。そのページは特定の日のものだから）。
 - 雛形は `template, wiki` の Content として持つ（[android-design.md](android-design.md) §22。`template.name` / `template.for`）。ページの複製ではなく、**変数を置換して新しいページを作る**。
-- 生成物は `wiki.template` と `wiki.date` を持つ通常のページ（[定期ノートの契約](../../core/requirements.md#L76-L85)）。
+- 生成物は `wiki.template` と `wiki.date` を持つ通常のページ（[定期ノートの契約](../../core/requirements.md#35-定期ノートデイリー週次年次)）。
 
 変数と関数の候補（zk の `{{title}}` / `{{format-date now "%Y-%m-%d"}}` 相当）:
 
@@ -107,9 +107,9 @@
 未決:
 
 - 変数・関数の範囲（どこまで組めるか。条件分岐や繰り返しは入れるか）。
-- 記法（単一 `{}` / 二重 `{{}}` / それ以外）。
-- テンプレートの置き場所（専用 kind / `wiki.template=*-template` / ファイル）。
 - 週次・月次・プロジェクト別の雛形をどう切り替えるか。
+
+記法（単一 `{}`）と置き場所（`template, wiki` の Content）は決定済み（[android-design.md](android-design.md) §22・§25）。
 
 ## 6. 更新と保存
 
@@ -156,16 +156,14 @@
 |---|---|---|
 | 1 | 並び順の指定 | `sort=` の書式（属性名のみか、方向を含むか） |
 | 2 | collection の既定 | 当日の全 capture / 印（`capture.digest`）を付けたものだけ |
-| 3 | 合成の実行場所 | Folio のクライアント / Interpreter（`wiki/compose`） / 両方 |
+| 3 | 合成の実行場所 | Folio のクライアント（[composition.md](composition.md) §7 の方針）/ Interpreter（`wiki/compose`） / 両方 |
 | 4 | セクションの順序 | テンプレートが決める / 本文で手で並べる |
 | 5 | 「今日の支出」の出所 | Ledger は未実装。hledger の provider か、`kind=ledger` の一覧か |
 | 6 | 自動生成を v1 に入れるか | まず「開けば合成される」だけ / ページ自体も自動で作る |
-| 7 | オフライン時 | 購読キャッシュから collection を解決する / 「取得できません」と出す |
 | 8 | セクションの粒度 | 1セクション1出所 / 1セクションに複数の collection を許す |
-| 9–11 | テンプレートの置き場所・変数と関数・記法 | 決定（[android-design.md](android-design.md) §22・§25） |
 | 12 | 生成と移動の関係 | 移動時に無ければ作る / 生成は明示操作だけにする |
-| 13 | 雛形の選び方 | 設定で既定を1つ選ぶ / 生成のたびに選ぶ |
-| 14 | 雛形からの作成 | 検索・新規から選べるようにする / ドロワーのメニューに置く |
+
+解決済み: オフラインは購読キャッシュで読み書きする（D-43、#7）。テンプレートの置き場所・変数と関数・記法は [android-design.md](android-design.md) §22・§25（#9–11）。雛形は設定で既定を選び、ドロワーの「雛形から作る」からも作れる（#13–14）。
 
 ## 10. アプリの分担
 

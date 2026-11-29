@@ -23,25 +23,21 @@ import androidx.compose.ui.unit.sp
  * never leaves a previous field's last line raw. While the IME composes, the
  * cursor line stays plain source so the composition does not restyle per word.
  */
-fun livePreview(value: TextFieldValue, focused: Boolean = true): VisualTransformation =
+fun livePreview(
+    value: TextFieldValue,
+    focused: Boolean = true,
+    foldedStarts: Set<Int> = emptySet(),
+): VisualTransformation =
     LivePreview(
         activeLines = if (focused) activeLines(value) else emptySet(),
         composing = value.composition != null,
+        foldedStarts = foldedStarts,
     )
 
 private fun activeLines(value: TextFieldValue): Set<Int> {
-    val first = lineOf(value.text, value.selection.min)
-    val last = lineOf(value.text, value.selection.max)
+    val first = lineIndexOf(value.text, value.selection.min)
+    val last = lineIndexOf(value.text, value.selection.max)
     return if (first == last) setOf(first) else (first..last).toSet()
-}
-
-private fun lineOf(text: String, offset: Int): Int {
-    val limit = offset.coerceIn(0, text.length)
-    var line = 0
-    for (i in 0 until limit) {
-        if (text[i] == '\n') line++
-    }
-    return line
 }
 
 private data class Piece(
@@ -112,18 +108,46 @@ private fun headingStyle(level: Int): SpanStyle =
 private class LivePreview(
     private val activeLines: Set<Int>,
     private val composing: Boolean,
+    private val foldedStarts: Set<Int>,
 ) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {
         val source = text.text
         val builder = AnnotatedString.Builder()
         val originalToTransformed = IntArray(source.length + 1)
-        val transformedToOriginal = IntArray(source.length + 1)
+        val lineStarts = ArrayList<Int>()
+        var lineStartScan = 0
+        while (lineStartScan <= source.length) {
+            lineStarts += lineStartScan
+            val next = source.indexOf('\n', lineStartScan)
+            if (next < 0) break
+            lineStartScan = next + 1
+        }
+        val hiddenLines = hiddenLineIndices(source, foldedStarts)
+        val foldedLines =
+            foldedStarts
+                .mapNotNull { start ->
+                    val item = outlineItemAt(source, start) ?: return@mapNotNull null
+                    if (item.start != start || !outlineHasChildren(source, item)) {
+                        return@mapNotNull null
+                    }
+                    lineStarts.indexOf(start)
+                }
+                .toSet()
+        val transformedToOriginal = IntArray(source.length + foldedLines.size * 2 + 2)
         var visible = 0
         var lineStart = 0
         var lineIndex = 0
+        var endMapped = false
         while (lineStart <= source.length) {
             val lineEnd =
                 source.indexOf('\n', lineStart).let { if (it < 0) source.length else it }
+            if (lineIndex in hiddenLines) {
+                for (i in lineStart..lineEnd) originalToTransformed[i] = visible
+                if (lineEnd >= source.length) break
+                lineStart = lineEnd + 1
+                lineIndex++
+                continue
+            }
             val active = lineIndex in activeLines
             val plainActive = active && composing
             val line = source.substring(lineStart, lineEnd)
@@ -222,11 +246,19 @@ private class LivePreview(
                     contentVisibleEnd,
                 )
             }
+            if (lineIndex in foldedLines) {
+                originalToTransformed[lineEnd] = visible
+                val ellipsisStart = visible
+                builder.append(" …")
+                repeat(2) { transformedToOriginal[visible++] = lineEnd }
+                spans += StyledRange(ellipsisStart, visible, MARKER)
+                endMapped = lineEnd == source.length
+            }
             for (span in spans) {
                 builder.addStyle(span.style, span.start, span.end)
             }
             if (lineEnd < source.length) {
-                originalToTransformed[lineEnd] = visible
+                if (lineIndex !in foldedLines) originalToTransformed[lineEnd] = visible
                 transformedToOriginal[visible] = lineEnd
                 builder.append('\n')
                 visible++
@@ -234,8 +266,10 @@ private class LivePreview(
             lineStart = lineEnd + 1
             lineIndex++
         }
-        originalToTransformed[source.length] = visible
-        transformedToOriginal[visible] = source.length
+        if (!endMapped) {
+            originalToTransformed[source.length] = visible
+            transformedToOriginal[visible] = source.length
+        }
         return TransformedText(
             builder.toAnnotatedString(),
             object : OffsetMapping {

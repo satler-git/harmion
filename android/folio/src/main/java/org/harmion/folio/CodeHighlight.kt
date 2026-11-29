@@ -1,140 +1,193 @@
 package org.harmion.folio
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
+import dev.snipme.highlights.Highlights
+import dev.snipme.highlights.model.ColorHighlight
+import dev.snipme.highlights.model.SyntaxLanguage
+import dev.snipme.highlights.model.SyntaxTheme
 
 /**
- * A small language-aware highlighter: keywords, string literals, comments and
- * numbers. It never changes the text or its offsets, so it is safe as a
- * [VisualTransformation] over an editable field.
+ * Highlights fenced code with the Apache-2.0 `dev.snipme:highlights` engine.
+ * It is a small Kotlin lexer with grammars for the languages below, so Folio
+ * does not carry its own keyword tables. The source text is never changed.
+ *
+ * A fence line (` ``` ` / `~~~`) is blanked before analysis, with the same
+ * length, so the editable field's offsets stay identical while the fence
+ * itself is not coloured as code.
  */
 fun highlightCode(text: String, language: String): AnnotatedString {
-    val keywords = keywordsFor(language)
-    val hashComments =
-        language.lowercase() in
-            setOf("python", "py", "bash", "sh", "shell", "zsh", "yaml", "toml", "ruby", "perl")
+    if (isLedgerLanguage(language)) return highlightLedger(text)
+    val syntax = syntaxLanguage(language) ?: return AnnotatedString(text)
+    val highlights =
+        Highlights
+            .fromBuilder(
+                Highlights
+                    .Builder()
+                    .code(maskFenceLines(text))
+                    .language(syntax)
+                    .theme(FOLIO_THEME),
+            ).getHighlights()
     val builder = AnnotatedString.Builder(text)
+    for (highlight in highlights) {
+        if (highlight !is ColorHighlight) continue
+        val start = highlight.location.start.coerceIn(0, text.length)
+        val end = highlight.location.end.coerceIn(start, text.length)
+        if (start < end) {
+            builder.addStyle(SpanStyle(color = Color(highlight.rgb)), start, end)
+        }
+    }
+    return builder.toAnnotatedString()
+}
+
+private fun style(
+    builder: AnnotatedString.Builder,
+    start: Int,
+    end: Int,
+    color: Color,
+) {
+    if (end > start) builder.addStyle(SpanStyle(color = color), start, end)
+}
+
+private fun maskFenceLines(text: String): String {
+    if (text.indexOf("```") < 0 && text.indexOf("~~~") < 0) return text
+    val chars = text.toCharArray()
     var lineStart = 0
     while (lineStart <= text.length) {
         val newline = text.indexOf('\n', lineStart)
         val lineEnd = if (newline < 0) text.length else newline
         val line = text.substring(lineStart, lineEnd)
         val trimmed = line.trimStart()
-        if (!trimmed.startsWith("```") && !trimmed.startsWith("~~~")) {
-            styleLine(builder, line, lineStart, keywords, hashComments)
+        if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+            val from = lineStart + (line.length - trimmed.length)
+            for (i in from until lineEnd) chars[i] = ' '
         }
-        if (newline < 0) break
-        lineStart = newline + 1
+        if (lineEnd >= text.length) break
+        lineStart = lineEnd + 1
     }
-    return builder.toAnnotatedString()
+    return String(chars)
 }
 
-private fun styleLine(
-    builder: AnnotatedString.Builder,
-    line: String,
-    base: Int,
-    keywords: Set<String>,
-    hashComments: Boolean,
-) {
-    var i = 0
-    while (i < line.length) {
-        val ch = line[i]
-        when {
-            ch == '"' || ch == '\'' -> {
-                val end = stringEnd(line, i)
-                builder.addStyle(SpanStyle(color = FolioColors.CodeString), base + i, base + end)
-                i = end
-            }
-            ch == '/' && i + 1 < line.length && line[i + 1] == '/' -> {
-                builder.addStyle(SpanStyle(color = FolioColors.CodeComment), base + i, base + line.length)
-                i = line.length
-            }
-            ch == '#' && hashComments -> {
-                builder.addStyle(SpanStyle(color = FolioColors.CodeComment), base + i, base + line.length)
-                i = line.length
-            }
-            ch.isDigit() -> {
-                var end = i + 1
-                while (end < line.length && (line[end].isDigit() || line[end] == '.')) {
-                    end++
-                }
-                builder.addStyle(SpanStyle(color = FolioColors.CodeNumber), base + i, base + end)
-                i = end
-            }
-            ch.isLetter() || ch == '_' -> {
-                var end = i + 1
-                while (end < line.length && (line[end].isLetterOrDigit() || line[end] == '_')) {
-                    end++
-                }
-                if (line.substring(i, end) in keywords) {
-                    builder.addStyle(SpanStyle(color = FolioColors.CodeKeyword), base + i, base + end)
-                }
-                i = end
-            }
-            else -> i++
-        }
+private fun syntaxLanguage(language: String): SyntaxLanguage? =
+    when (language.trim().lowercase().removePrefix("language-").removePrefix(".")) {
+        "rust", "rs" -> SyntaxLanguage.RUST
+        "kotlin", "kt", "kts" -> SyntaxLanguage.KOTLIN
+        "java" -> SyntaxLanguage.JAVA
+        "python", "py" -> SyntaxLanguage.PYTHON
+        "javascript", "js", "jsx", "mjs", "cjs" -> SyntaxLanguage.JAVASCRIPT
+        "typescript", "ts", "tsx" -> SyntaxLanguage.TYPESCRIPT
+        "c", "h" -> SyntaxLanguage.C
+        "cpp", "c++", "cc", "cxx", "hpp", "hxx" -> SyntaxLanguage.CPP
+        "csharp", "cs", "c#" -> SyntaxLanguage.CSHARP
+        "go", "golang" -> SyntaxLanguage.GO
+        "swift" -> SyntaxLanguage.SWIFT
+        "ruby", "rb" -> SyntaxLanguage.RUBY
+        "php" -> SyntaxLanguage.PHP
+        "bash", "sh", "shell", "zsh", "fish" -> SyntaxLanguage.SHELL
+        "dart" -> SyntaxLanguage.DART
+        "perl", "pl" -> SyntaxLanguage.PERL
+        "coffeescript", "coffee" -> SyntaxLanguage.COFFEESCRIPT
+        // JSON has the same string/literal/number token classes as JavaScript.
+        "json" -> SyntaxLanguage.JAVASCRIPT
+        else -> null
     }
-}
 
-private fun stringEnd(line: String, start: Int): Int {
-    val quote = line[start]
-    var i = start + 1
-    while (i < line.length) {
-        if (line[i] == '\\' && i + 1 < line.length) {
-            i += 2
-            continue
-        }
-        if (line[i] == quote) return i + 1
-        i++
-    }
-    return line.length
-}
-
-private fun keywordsFor(language: String): Set<String> =
-    when (language.lowercase()) {
-        "rust" ->
-            setOf(
-                "fn", "let", "mut", "pub", "use", "mod", "struct", "enum", "impl", "trait",
-                "match", "if", "else", "loop", "while", "for", "in", "as", "const", "static",
-                "return", "true", "false", "self", "Self", "where", "type", "unsafe", "async",
-                "await", "move", "ref", "crate", "super",
-            )
-        "kotlin", "kt" ->
-            setOf(
-                "fun", "val", "var", "class", "object", "interface", "data", "sealed", "enum",
-                "when", "if", "else", "for", "while", "in", "is", "as", "return", "null", "true",
-                "false", "private", "public", "internal", "protected", "override", "open",
-                "companion", "init", "constructor", "this", "super", "by", "lateinit", "suspend",
-            )
-        "python", "py" ->
-            setOf(
-                "def", "class", "import", "from", "as", "if", "elif", "else", "for", "while",
-                "in", "return", "lambda", "yield", "try", "except", "finally", "with", "None",
-                "True", "False", "not", "and", "or", "pass", "break", "continue", "global",
-                "nonlocal", "assert", "del", "raise", "async", "await",
-            )
-        "javascript", "js", "typescript", "ts", "tsx", "jsx" ->
-            setOf(
-                "function", "const", "let", "var", "if", "else", "for", "while", "do", "return",
-                "class", "new", "this", "import", "export", "from", "default", "null", "true",
-                "false", "async", "await", "try", "catch", "finally", "throw", "typeof",
-                "instanceof", "extends", "implements", "interface", "type", "enum",
-            )
-        "bash", "sh", "shell", "zsh" ->
-            setOf(
-                "if", "then", "else", "elif", "fi", "for", "do", "done", "while", "until",
-                "case", "esac", "function", "in", "echo", "export", "local", "readonly",
-                "return", "exit", "set", "unset", "shift", "source",
-            )
-        "json" -> setOf("true", "false", "null")
-        else -> emptySet()
-    }
+private val FOLIO_THEME =
+    SyntaxTheme(
+        key = "folio",
+        code = FolioColors.CodeText.toArgb(),
+        keyword = FolioColors.CodeKeyword.toArgb(),
+        string = FolioColors.CodeString.toArgb(),
+        literal = FolioColors.CodeNumber.toArgb(),
+        comment = FolioColors.CodeComment.toArgb(),
+        metadata = FolioColors.CodeType.toArgb(),
+        multilineComment = FolioColors.CodeComment.toArgb(),
+        punctuation = FolioColors.CodeText.toArgb(),
+        mark = FolioColors.CodeText.toArgb(),
+    )
 
 /** Highlights a code field without changing its text or cursor offsets. */
 class CodeStyle(private val language: String) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText =
         TransformedText(highlightCode(text.text, language), OffsetMapping.Identity)
+}
+
+private fun isLedgerLanguage(language: String): Boolean =
+    language.trim().lowercase() in setOf("ledger", "hledger", "journal", "beancount")
+
+private val LEDGER_DATE = Regex("""^(\s*)(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})\b""")
+private val LEDGER_STATUS = Regex("""^(\s*)([!*])""")
+private val LEDGER_DIRECTIVE =
+    Regex(
+        """^(\s*)(account|alias|commodity|include|payee|tag|P|D|Y|N|C|A|apply|end|comment|test|assert|check|def|value|bucket)\b""",
+    )
+private val LEDGER_POSTING = Regex("""^(\s+)(\S.*?)(\s{2,})(.*)$""")
+private val LEDGER_NUMBER = Regex("""[-+]?(?:\d[\d,]*)(?:\.\d+)?""")
+private val LEDGER_COMMENT = Regex(""";.*$""")
+
+/**
+ * Ledger/hledger has no grammar in the Highlight library, but it is a required
+ * language for Folio. This is a deliberately small line grammar: dates, status
+ * flags, directives, posting accounts, amounts and `;` comments.
+ */
+private fun highlightLedger(text: String): AnnotatedString {
+    val source = maskFenceLines(text)
+    val builder = AnnotatedString.Builder(text)
+    var lineStart = 0
+    while (lineStart <= source.length) {
+        val newline = source.indexOf('\n', lineStart)
+        val lineEnd = if (newline < 0) source.length else newline
+        val line = source.substring(lineStart, lineEnd)
+        if (line.isNotBlank()) {
+            val comment = LEDGER_COMMENT.find(line)
+            val contentEnd = comment?.range?.first ?: line.length
+            val content = line.substring(0, contentEnd)
+            val date = LEDGER_DATE.find(content)
+            val directive = LEDGER_DIRECTIVE.find(content)
+            val posting = LEDGER_POSTING.find(content)
+            when {
+                date != null -> {
+                    val range = date.groups[2]!!.range
+                    style(builder, lineStart + range.first, lineStart + range.last + 1, FolioColors.CodeNumber)
+                    val afterDate = content.substring(range.last + 1)
+                    LEDGER_STATUS.find(afterDate)?.groups?.get(2)?.range?.let { status ->
+                        val at = lineStart + range.last + 1 + status.first
+                        style(builder, at, at + 1, FolioColors.CodeKeyword)
+                    }
+                }
+                directive != null -> {
+                    val range = directive.groups[2]!!.range
+                    style(builder, lineStart + range.first, lineStart + range.last + 1, FolioColors.CodeKeyword)
+                }
+                posting != null -> {
+                    val account = posting.groups[2]!!.range
+                    style(builder, lineStart + account.first, lineStart + account.last + 1, FolioColors.CodeType)
+                    val amountStart = posting.groups[4]!!.range.first
+                    val amount = content.substring(amountStart)
+                    val color =
+                        if (amount.trimStart().startsWith("-")) {
+                            FolioColors.CodeNumber
+                        } else {
+                            FolioColors.CodeString
+                        }
+                    for (number in LEDGER_NUMBER.findAll(amount)) {
+                        val start = lineStart + amountStart + number.range.first
+                        style(builder, start, start + number.value.length, color)
+                    }
+                }
+            }
+            if (comment != null) {
+                val start = lineStart + comment.range.first
+                style(builder, start, lineEnd, FolioColors.CodeComment)
+            }
+        }
+        if (lineEnd >= source.length) break
+        lineStart = lineEnd + 1
+    }
+    return builder.toAnnotatedString()
 }

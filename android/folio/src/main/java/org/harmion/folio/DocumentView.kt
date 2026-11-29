@@ -7,10 +7,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -146,13 +149,30 @@ private fun DocBlockView(
             )
 
         is DocBlock.Quote ->
-            Text(
-                text = inlineText(block.text, resolve, onOpen),
-                color = FolioColors.OnSurfaceVariant,
-                fontSize = 14.sp,
-                lineHeight = 24.sp,
-                modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
-            )
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min)
+                        .padding(start = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Box(
+                    modifier =
+                        Modifier
+                            .width(3.dp)
+                            .fillMaxHeight()
+                            .background(FolioColors.OutlineVariant, RoundedCornerShape(2.dp)),
+                )
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    text = inlineText(block.text, resolve, onOpen),
+                    color = FolioColors.OnSurfaceVariant,
+                    fontSize = 14.sp,
+                    lineHeight = 24.sp,
+                    modifier = Modifier.weight(1f),
+                )
+            }
 
         is DocBlock.Bullet ->
             Row(
@@ -207,29 +227,6 @@ private fun listMarker(marker: ListMarker): String =
         is ListMarker.Ordered -> "${marker.number}${marker.delimiter}"
     }
 
-@Composable
-private fun CodeView(text: String, language: String) {
-    Column(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .padding(vertical = 8.dp)
-                .background(FolioColors.Surface1, RoundedCornerShape(10.dp))
-                .padding(12.dp),
-    ) {
-        if (language.isNotEmpty()) {
-            Text(text = language, color = FolioColors.Outline, fontSize = 10.sp)
-        }
-        Text(
-            text = highlightCode(text, language),
-            color = FolioColors.CodeText,
-            fontSize = 12.sp,
-            lineHeight = 20.sp,
-            fontFamily = FontFamily.Monospace,
-            modifier = Modifier.padding(top = if (language.isEmpty()) 0.dp else 6.dp),
-        )
-    }
-}
 
 @Composable
 internal fun TableWidget(
@@ -333,20 +330,24 @@ internal fun EmbedWidget(
     depth: Int,
     path: Set<String>,
     interactive: Boolean = true,
+    onRemove: (() -> Unit)? = null,
 ) {
     when (embed) {
-        is DocEmbed.Page -> PageEmbed(embed, host, index, onOpen, depth, path, interactive)
-        is DocEmbed.Fence -> FenceEmbed(embed, index, onOpen, interactive)
+        is DocEmbed.Page ->
+            PageEmbed(embed, host, index, onOpen, depth, path, interactive, onRemove)
+        is DocEmbed.Fence -> FenceEmbed(embed, index, onOpen, interactive, onRemove)
         is DocEmbed.Query ->
             MarkerEmbed(
                 title = stringResource(R.string.embed_kind_query),
                 marker = "!{{ ${embed.text} }}",
+                onRemove = onRemove,
             )
         is DocEmbed.Interpreter ->
             MarkerEmbed(
                 title = embed.provider,
                 marker = "![${embed.provider}(${embed.args})]",
                 kind = stringResource(R.string.embed_kind_interpreter),
+                onRemove = onRemove,
             )
     }
 }
@@ -360,6 +361,7 @@ private fun PageEmbed(
     depth: Int,
     path: Set<String>,
     interactive: Boolean,
+    onRemove: (() -> Unit)? = null,
 ) {
     // `![[#section]]` refers to a section of the page it is written on.
     val fragmentOnly = embed.id == null && embed.title == null && embed.fragment != null
@@ -380,6 +382,7 @@ private fun PageEmbed(
         CapFrame(
             title = capTitle(embed),
             kind = stringResource(R.string.embed_kind_page),
+            onRemove = onRemove,
         ) {
             Text(
                 text = stringResource(message),
@@ -405,6 +408,7 @@ private fun PageEmbed(
         collapsed = collapsed,
         onToggle = if (!cycle && !tooDeep && !blockRef) { { collapsed = !collapsed } } else null,
         onOpenPage = if (interactive) { { onOpen(target.id) } } else null,
+        onRemove = onRemove,
     ) {
         when {
             cycle ->
@@ -443,12 +447,14 @@ private fun FenceEmbed(
     index: LinkIndex,
     onOpen: (String) -> Unit,
     interactive: Boolean,
+    onRemove: (() -> Unit)? = null,
 ) {
     val target = embed.spec.id?.let(index::page)
     if (embed.spec.id != null && target == null) {
         CapFrame(
             title = embed.spec.preset,
             kind = stringResource(R.string.embed_kind_snippet),
+            onRemove = onRemove,
         ) {
             Text(
                 text = stringResource(R.string.embed_unavailable),
@@ -468,6 +474,7 @@ private fun FenceEmbed(
         collapsed = collapsed,
         onToggle = { collapsed = !collapsed },
         onOpenPage = onClick,
+        onRemove = onRemove,
     ) {
         if (collapsed) {
             CollapsedPreview(target?.body ?: embed.body) { collapsed = false }
@@ -478,8 +485,13 @@ private fun FenceEmbed(
 }
 
 @Composable
-private fun MarkerEmbed(title: String, marker: String, kind: String = "") {
-    CapFrame(title = title, kind = kind) {
+private fun MarkerEmbed(
+    title: String,
+    marker: String,
+    kind: String = "",
+    onRemove: (() -> Unit)? = null,
+) {
+    CapFrame(title = title, kind = kind, onRemove = onRemove) {
         Text(
             text = marker,
             color = FolioColors.OnSurfaceVariant,
@@ -497,6 +509,7 @@ private fun CapFrame(
     collapsed: Boolean? = null,
     onToggle: (() -> Unit)? = null,
     onOpenPage: (() -> Unit)? = null,
+    onRemove: (() -> Unit)? = null,
     body: @Composable ColumnScope.() -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -535,7 +548,7 @@ private fun CapFrame(
                     modifier = Modifier.padding(start = 8.dp),
                 )
             }
-            if (onToggle != null || onOpenPage != null) {
+            if (onToggle != null || onOpenPage != null || onRemove != null) {
                 val menu = stringResource(R.string.action_menu)
                 Box {
                     Text(
@@ -581,6 +594,20 @@ private fun CapFrame(
                                 onClick = {
                                     menuOpen = false
                                     onOpenPage()
+                                },
+                            )
+                        }
+                        if (onRemove != null) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(R.string.action_remove_embed),
+                                        fontSize = 13.sp,
+                                    )
+                                },
+                                onClick = {
+                                    menuOpen = false
+                                    onRemove()
                                 },
                             )
                         }

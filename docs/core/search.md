@@ -1,8 +1,8 @@
 # 標準検索（Search）
 
 状態: 要件 / 対象: 基盤（node・SDK）+ Wiki + Mote
-最終更新: 2026-11-29
-正となる実装: 未実装（現行は [Query と Subscribe](requirements.md#61-読み出しと通知) のみ）
+最終更新: 2026-11-30
+正となる実装: 未実装（ノードの FTS5 索引は実装済み。App API の `search` が無い。C-10）
 
 複数のアプリが保存した Content を、覚えている語から探せるようにする。`Query` は条件で厳密に絞るためのもの、`Search` は語で探して関連度順に返すためのもの。まず全文検索を完成させ、意味検索は後回しにする（D-44）。
 
@@ -10,9 +10,9 @@
 
 | 項目 | 状態 |
 |---|---|
-| 基盤の Search | **無い**（草案のみ。[Wiki の要件](../apps/folio/requirements.md#L734-L758) §15 の「アプリ向け Search がない」） |
+| 基盤の Search | **無い**（草案のみ。[Wiki の要件](../apps/folio/requirements.md#15-harmion-本体への依存要望) §15 の「アプリ向け Search がない」） |
 | Query | 実装済み。条件 AST、カーソル、Read の適用 |
-| Wiki の検索 | 読み込み済み Content に対するローカル FTS5（trigram + NFKC）。起動時スナップショット内だけが対象 |
+| Wiki の検索 | wiki-server は読み込み済み Content をローカル FTS5（trigram + NFKC）で検索する。Android は購読済みページをメモリ上で走査する。ノードの FTS5 索引は未公開（C-10）。 |
 | Mote の検索 | 要件のみ（[Mote の検索](../apps/mote/search.md)）。実装は無い |
 
 ## 2. 契約（案）

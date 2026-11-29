@@ -33,7 +33,16 @@ sealed interface SubscriptionEvent {
     data object ResetRequired : SubscriptionEvent
 }
 
-data class SaveResult(val updateId: String, val view: JSONObject?)
+/**
+ * A save receipt. [view] is null when the node accepted the save but the read
+ * response exceeded its size limit; [viewError] then says why. A null view is
+ * not a deletion.
+ */
+data class SaveResult(
+    val updateId: String,
+    val view: JSONObject?,
+    val viewError: String? = null,
+)
 
 /** Non-secret identity of a node authorization. A new approval can change [clientId]. */
 data class AuthorizationIdentity(val clusterId: String, val nodeId: String, val clientId: String)
@@ -333,7 +342,11 @@ class HarmionSession internal constructor(
                 }
             val updateId = (response.opt("update_id") as? String)?.takeIf { it.isNotBlank() }
                 ?: throw HarmionException("invalid_response", "save response has no update_id")
-            SaveResult(updateId = updateId, view = response.optJSONObject("view"))
+            SaveResult(
+                updateId = updateId,
+                view = response.optJSONObject("view"),
+                viewError = response.optString("view_error").ifEmpty { null },
+            )
         }
 
     suspend fun createContent(

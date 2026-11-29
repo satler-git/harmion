@@ -1,6 +1,6 @@
 # ロードマップ
 
-状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-11-29
+状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-11-30
 正となる実装: 各項目の「根拠」列
 
 この文書は「何を作るか」ではなく「何を先に決め、何を先に使い始めるか」を持つ。順序は確定ではない。
@@ -19,17 +19,17 @@
 | D-4 | Pebble の経路 | watch → AppMessage → Mote(Android) → 既存の保存経路 | App API が loopback 限定なので watch からノードへ直結しない |
 | D-5 | Mote → Wiki の直結 | やらない。整理されていない Mote のデータは Wiki に入れない | 将来 `capture-copy` kind を追加し、整理済みのコピーだけを Wiki へ移す |
 | D-6 | Mote データの編集主体 | Wiki 側から Mote のデータを編集しない | 一方向（Mote → Wiki）を保つ。双方向同期を作らない |
-| D-7 | Wiki のデイリーノート | 作る。短文ストリームから選別して1本に統合し、Wiki へ入れる | [wiki-app-requirements.md](apps/folio/requirements.md#L91) では Could 扱い。v1 の範囲を広げる決定 |
+| D-7 | Wiki のデイリーノート | 作る。短文ストリームから選別して1本に統合し、Wiki へ入れる | [Folio の要件](apps/folio/requirements.md#3-スコープ) では当初 Could 扱いだった。v1 の範囲を広げる決定 |
 | D-8 | Ledger の計算 | 自宅 PC の Interpreter に置かない。hledger ライブラリをビルドして Android アプリにリンクする | [node の要件](apps/node/requirements.md#L555-L565) の「方式未決定」を決めた。計算は Interpreter の有無に依存せず、アプリが常に持つ。最初に通すのは GHC のクロスビルド（S-2） |
 | D-9 | Ledger の範囲 | journal の記入・閲覧に加え、グラフ/統計、レシート撮影 OCR、領収書メール取込、予算管理 | 台帳アプリではなく「記録＋取込＋集計」のアプリになる。取込は Agent 基盤（A-1）を共有 |
 | D-10 | takusu の接続 | 今はやらない。設計を先に詰める | 理由は原子性（§2.3）。`takusu-contracts::Storage` への差し替えは設計後 |
 | D-11 | 出荷/CI | 早期に固める | 実体はほぼ完成している（§2.4）。残りは小さく、アプリ追加の前提 |
 | D-12 | 既存ノート | Scrapbox ×2、Obsidian ×2（どれも小規模）。エクスポート後に Agent で整理を回す可能性がある | 取込は「変換」と「整理」の2段に分かれる（W-1 / W-2） |
 | D-13 | 取込時の整理 | 整理せず、そのまま入れる。整理は入れた後に本人または LLM が継続して行う | 取込で消さない・選ばない。削除の判断を取込に混ぜない（プライバシーと不可逆性のため） |
-| D-14 | frontmatter の行き先 | 本文から属性へ移す。`user` 名前空間に1キー1属性（[requirements.md](core/requirements.md#L55) §3.4） | 本文と属性の二重管理を作らない。条件検索をキー単位で行えるようにする |
+| D-14 | frontmatter の行き先 | 本文から属性へ移す。`user` 名前空間に1キー1属性（[core の要件](core/requirements.md#34-属性の名前空間) §3.4） | 本文と属性の二重管理を作らない。条件検索をキー単位で行えるようにする |
 | D-15 | 定期ノート | kind を分けず `wiki.template` + `wiki.date`。タイトルは期間の識別子（§3.5） | 日付リンクがそのまま解決する。過去の取込分と生成分を同じ列で扱う |
 | D-16 | MCP の優先度 | 整理の手段として選択肢には入るが、優先しない | A-3 は W-3 の後に置く。整理はまず機械的な候補列挙（W-2）で足りる |
-| D-17 | 編集面 | GUI にも Android にも領域つきエディタを持つ | Wiki 要件 §16 D5（GUI 内編集は行わない）を撤回する。Neovim の役割は定義し直す（[composition.md](apps/folio/composition.md)） |
+| D-17 | 編集面 | GUI にも Android にも領域つきエディタを持つ | Wiki 要件 §16 Q5（GUI 内編集は行わない）を撤回する。Neovim の役割は定義し直す（[composition.md](apps/folio/composition.md)） |
 | D-18 | 原子性 | 複数 Content のバッチ受理を入れる。保証はローカルのみ | 全却下を基本にする。§3.2 と §5.3 の「原子的に保存しない」を改訂する |
 | D-19 | 埋め込みの保存形 | 保存はマーカーのみ。展開結果は表示形 | 部品を編集してもホストの本文が変わらない＝偽の競合を作らない |
 | D-20 | 添付のバイト列 | SQLite の別テーブルに BLOB。レコードログには入れない | バックアップ・移行・GC を通常の Content と同じ道具で扱う（[attachments.md](core/attachments.md)） |
@@ -61,11 +61,11 @@
 ## 2. 現状（事実）
 
 - native / Android ノード / Mote は実使用に入っている。Wiki は定着していない。
-- Wiki の実装は資料より進んでいる。検索（FTS5 trigram + NFKC）、OAuth 統合接続、Neovim 連携は動作する。
+- Wiki の実装は資料より進んでいる。Desktop GUI（閲覧と Neovim 編集）、Android Folio（本文のその場編集、デイリー生成、プロパティ、検索）、共有基盤（取り込み、スニペット、provider、ストリーミング）が動く。
   node モードの `save` / `create_page` / `create_snippet` / `convert_fence` / `delete` / `update_meta` は使える
   （[store.rs:900](../apps/wiki-server/src/store.rs#L900)）。
-- 文書の古い記述: [apps/wiki/README.md](../apps/wiki/README.md) の「create/convert/delete は 501」、
-  [shipping.md](ops/shipping.md#L3) の「CI なし／Nix package なし」は、いずれも現状と合わない。
+- ノードの SQLite に本文とタイトルの FTS5 索引が入った（2026-11-29）。ただし App API の `search` は未公開で、アプリは購読範囲をローカル検索している（C-10）。
+- 実装状況の正本は [docs/apps/folio/status.md](apps/folio/status.md)。
 
 ### 2.1 Pebble の音声は電話側で処理される
 
@@ -89,7 +89,7 @@ OS キーボードの音声入力は Activity のフォーカスが要る。画�
 
 ### 2.3 複数 Content の原子性（takusu の懸念は仕様上の制約）
 
-[specification.md](core/requirements.md#L53) が「初期版では複数 Content をまたぐ原子的な更新を保証しない」と明記している。
+[core の要件](core/requirements.md#32-保存の契約) が「初期版では複数 Content をまたぐ原子的な更新を保証しない」と明記している。
 D-10 の判断は正しい。影響範囲は限られる。
 
 - 影響する: 1操作で複数 Content を整合させたいもの（takusu のエンティティ群、レシート1枚から journal＋予算＋勘定科目を作る処理）。
@@ -130,8 +130,8 @@ D-10 の判断は正しい。影響範囲は限られる。
 
 | ゲート | 意味 | 現状 |
 |---|---|---|
-| G1 | 毎日 Mote で記録し、週1回 Wiki で整理している | Mote は達成、Wiki が未達 |
-| G2 | スマホから Wiki に書ける（時計・デイリーノート経由でよい） | 未着手 |
+| G1 | 毎日 Mote で記録し、週1回 Wiki で整理している | Mote は達成、Wiki が未達（Folio の実装は進んでいる） |
+| G2 | スマホから Wiki に書ける（時計・デイリーノート経由でよい） | 実装済み（Android Folio。日常使用は未確認） |
 | G3 | 外部エージェントが grant 経由でデータを読める | 未着手 |
 | G4 | 2つ目のアプリが同じ基盤で動く（Ledger） | 方式決定済み、実装前 |
 
@@ -143,23 +143,23 @@ D-10 の判断は正しい。影響範囲は限られる。
 
 | ID | 項目 | サイズ | 前提 | 完了条件・根拠 |
 |---|---|---|---|---|
-| W-0 | 属性の名前空間と定期ノートの契約を決める | S | — | 完了（[requirements.md](core/requirements.md#L55) §3.4・§3.5）。`user` 名前空間と `wiki.template` / `wiki.date` |
+| W-0 | 属性の名前空間と定期ノートの契約を決める | S | — | 完了（[core の要件](core/requirements.md#34-属性の名前空間) §3.4・§3.5）。`user` 名前空間と `wiki.template` / `wiki.date` |
 | W-1a | `import` を node バックエンドへ配線 | S | — | node モードで 501 を返さない（[store.rs:825](../apps/wiki-server/src/store.rs#L825) の許可リスト）。部分失敗をレポートし、再実行で重複しない |
 | W-1b | 取込: Obsidian 2 vault（958ページ）と Scrapbox 2 プロジェクト（93ページ） | M | W-0, W-1a | リンク名→タイトル解決、frontmatter→`user.*`、定期ノートは `wiki.template` / `wiki.date` で最後に入れる。`.trash` / `Templates` / `tpl` は除外。`Attachment` の画像は C-9 の後に含める |
 | W-2 | 取込後の整理（リンク修復・重複統合・タグ付与） | M | A-1, D-13 | 取込はそのまま入れ、整理は継続的に行う。まず機械的な候補列挙から |
-| W-3 | デイリーノート | M | D-7, D-15, U-1 | 短文ストリームから選別 → 1本のページを生成 → Wiki へ。`wiki.template=daily` と `wiki.date` を書く。単一 Content の書込みなので原子性の制約を受けない |
-| W-4 | 鮮度: 起動時スナップショットをやめ、ノードの Subscribe に繋ぐ | S–M | — | [store.rs:120](../apps/wiki-server/src/store.rs#L120) の一括ロードを置き換える。ノード側の Subscribe/Resume は実装済み（[app-api.md](core/app-api.md#L113-L120)） |
+| W-3 | デイリーノート | M | D-7, D-15, U-1 | 雛形からの生成と「今日のデイリー」は Android で実装済み。短文ストリーム（Mote）から選別して1本にまとめる部分が残る（M-4）。`wiki.template=daily` と `wiki.date` を書く |
+| W-4 | 鮮度: 起動時スナップショットをやめ、ノードの Subscribe に繋ぐ | S–M | — | Android は SDK の購読を使う。Desktop は `watch` の long-poll のままで、[store.rs:120](../apps/wiki-server/src/store.rs#L120) の一括ロードを置き換える。ノード側の Subscribe/Resume は実装済み（[app-api.md](core/app-api.md#L113-L120)） |
 | W-5 | 添付画像・SVG の埋め込み表示 | S | — | GUI の既知ギャップ |
 | W-6 | 競合: 3-way マージ、アプリからの kind/delete 競合解決 | M | — | 複数端末で書く前に必要。それまでは後回し |
-| W-9 | 合成編集: 領域つきエディタで複数 Content を1枚として編集する（GUI と Android） | L | D-17, D-19, D-28 | 設計は [composition.md](apps/folio/composition.md) の未決1・8を決めてから。**Android を先に作り、GUI が続く**。Neovim は別 pane。§5.3 を書き換える |
-| W-10 | snippet 変換の1回保存化 | S | C-8 | `!` フェンス変換が今は2回の保存（[status.md](apps/folio/status.md#L145)）。バッチ受理に寄せる |
+| W-9 | 合成編集: 領域つきエディタで複数 Content を1枚として編集する（GUI と Android） | L | D-17, D-19, D-28 | Android の文書エディタ（表・埋め込み・下書き自動保存）は実装済み。残りは Desktop のインライン編集と、取り込み先をその場で編集する導線（[composition.md](apps/folio/composition.md)）。Neovim は別 pane |
+| W-10 | snippet 変換の1回保存化 | S | C-8 | `!` フェンス変換が今は2回の保存（[status.md](apps/folio/status.md#2-共有基盤)）。バッチ受理に寄せる |
 
 ### 4.2 Mote（G1・G2 の入力側）
 
 | ID | 項目 | サイズ | 前提 | 完了条件・根拠 |
 |---|---|---|---|---|
 | M-1 | OS 音声入力で日常運用を1週間試し、不足を記録する | S | D-1 | 不足が要件（背景・長時間・元音声）に戻るなら D-2 を見直す |
-| M-2 | 整形（LLM）と派生 Content | M | A-1, U-4 | 旧 Phase 4。`derived_from` の定義が前提（[mote-design.md](apps/mote/design.md) で未定義） |
+| M-2 | 整形（LLM）と派生 Content | M | A-1, U-4 | 旧 Mote の整形ステップ（roadmap の ID に置き換え済み）。`derived_from` の定義が前提（[mote-design.md](apps/mote/design.md) で未定義） |
 | M-3 | 検索 | S | — | 要件のみ（[mote-search-requirements.md](apps/mote/search.md)）、コード無し |
 | M-4 | デイリーノートへ追記する経路の実装 | M | U-1 | W-3 の入力側。Mote の Inbox とは別のストリームにする（D-7） |
 | M-5 | Pebble 連携: AppMessage 受信サービス、UUID 登録、短文 capture 生成、outbox 再利用 | M | S-1 | 切断・再送・認可エラー表示まで。watch に認可情報を置かない |
@@ -173,7 +173,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 | L-3 | グラフ・統計・予算 | M | L-1 | hledger の report を使い、描画だけアプリ側 |
 | L-4 | レシート撮影 → OCR → 候補 → 承認 → journal 追記 | M | A-2 | D-9。単一 Content への追記で原子性の制約を受けない |
 | L-5 | 領収書メールの自動取込 | M | A-2 | 取得経路（IMAP / Gmail API）と権限の設計が別途必要 |
-| L-6 | Wiki の ledger 表現との整合 | S | — | Wiki は `!` フェンス → snippet → `ledger/balance` の設計を持つ（[Wiki の要件](apps/folio/requirements.md#L275)）。**同じ Content 形式**にすること。計算はアプリが持ち、Interpreter の有無に依存させない |
+| L-6 | Wiki の ledger 表現との整合 | S | — | Wiki は `!` フェンス → snippet → `ledger/balance` の設計を持つ（[Folio の要件](apps/folio/requirements.md#54-埋め込みブロックとスニペット)）。**同じ Content 形式**にすること。計算はアプリが持ち、Interpreter の有無に依存させない |
 
 ### 4.4 認可・admin
 
@@ -186,9 +186,9 @@ D-10 の判断は正しい。影響範囲は限られる。
 | C-5 | パスキー（WebAuthn） | M | S-4 | `https://localhost` 移行が前提（RP ID に IP を使えない） |
 | C-6 | ノードの表示名 | S | — | Node ID の代わりに出す名前をノードごとに持つ。管理 UI・同期状態・membership 一覧で使う。まずローカル保存で始め、他ノードへ同期するかは決めない。無くても動くが、ノードが3台を超えると識別が効く |
 | C-7 | Write の前状態検査 | S | — | 実装は更新後の kind だけを検査する（[application.rs:629](../crates/node/src/application.rs#L629)）。仕様の「変更は変更前後」に合わせ、前状態が Filter 外の Content を後状態で当てにいく経路を塞ぐ |
-| C-8 | 複数 Content のバッチ受理（原子性） | L | D-18 | **全却下**（1件でも競合・権限違反なら何も書かない）。保証はローカル原子性のみ。protocol / node / store / SDK / 仕様 §3.2 と §5.3 の改訂を含む。W-9・W-10 の前提。2026-11-29: W-9 より先に着手する |
+| C-8 | 複数 Content のバッチ受理（原子性） | L | D-18 | **全却下**（1件でも競合・権限違反なら何も書かない）。保証はローカル原子性のみ。protocol / node / store / SDK / 仕様 §3.2 と §5.3 の改訂を含む。W-10 の前提。Android の文書エディタは先に実装され、原子保存は未着手 |
 | C-9 | 添付（画像の CAS） | L | — | **先に着手する**（まとめて添付したい）。既存スクショ 127件・45MB の移行のため。Content は参照、バイト列は SQLite の BLOB。PDF は対象外（[attachments.md](core/attachments.md)） |
-| C-10 | 標準検索 API | L | — | ノードに `search` を1つ足す（D-25）。全文検索を v1、意味検索は試作の後。Folio のローカル FTS5 と Mote の部分一致を置き換える（[search.md](core/search.md)） |
+| C-10 | 標準検索 API | L | — | ノードに `search` を1つ足す（D-25）。本文とタイトルの FTS5 索引は実装済みで、API が無い。全文検索を v1、意味検索は試作の後。Folio のローカル検索と Mote の部分一致を置き換える（[search.md](core/search.md)） |
 | C-11 | ノードアプリの競合解決画面を強化 | M | — | フィールドごとの候補選択・差分表示・解決後の再取得。Folio から開ける exported の入口（Intent）を付ける（D-42） |
 
 ### 4.5 Agent・LLM 基盤（G3）
@@ -205,7 +205,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 | ID | 項目 | サイズ | 前提 | 完了条件・根拠 |
 |---|---|---|---|---|
 | P-1 | 出荷: トリガーを `release-apps.toml` から導出、native package の文書更新 | S | — | アプリを増やす前の整備（§2.4） |
-| P-2 | ドキュメント再編（索引・ディレクトリ・状態ヘッダ） | S | — | [README.md](../README.md#L79) の索引は 39本中13本が漏れている |
+| P-2 | ドキュメント再編（索引・ディレクトリ・状態ヘッダ） | S | — | 完了（2026-11-30）: 索引・状態ヘッダ・Folio の実装状況を整理した（[docs/README.md](README.md)） |
 | T-1 | takusu の接続設計 | L | C-4 | D-10。`Storage` trait への差し替えは原子性の設計後（takusu リポジトリの `crates/takusu-contracts`） |
 
 ## 5. スパイク（順序より先に潰す）
@@ -222,7 +222,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 
 | Stage | 内容 | 期間感 |
 |---|---|---|
-| 1 | P-2（文書再編）、P-1（出荷の整備）、C-6（ノードの表示名）、S-1・S-2・S-3・S-4 | 1週間 |
+| 1 | P-1（出荷の整備）、C-6（ノードの表示名）、S-1・S-2・S-3・S-4 | 1週間 |
 | 2 | W-1a → W-1b → W-3（Wiki の定着＝G1）、M-1（OS 入力の実測） | 2–3週間 |
 | 3 | L-1 → L-2（S-2 が通った場合）、C-1 → C-2、A-1 | 3–4週間 |
 | 4 | W-2、M-2、A-2、L-4 | 3–4週間 |

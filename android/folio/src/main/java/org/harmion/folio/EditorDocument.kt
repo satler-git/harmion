@@ -92,8 +92,12 @@ private fun separatorStart(body: String, start: Int): Int {
     }
 }
 
-/** The assembled body and the content start of every widget segment. */
-data class EditorLayout(val body: String, val widgetStarts: IntArray)
+/** The assembled body plus each segment's content start and widget content start. */
+data class EditorLayout(
+    val body: String,
+    val widgetStarts: IntArray,
+    val segmentStarts: IntArray,
+)
 
 /**
  * Assembles the body from the fixed widget slices and the current text runs.
@@ -107,6 +111,7 @@ fun layoutEditor(
 ): EditorLayout {
     val out = StringBuilder()
     val starts = IntArray(segments.size) { -1 }
+    val segmentStarts = IntArray(segments.size) { -1 }
     segments.forEachIndexed { index, segment ->
         when (segment) {
             is TextSegment -> {
@@ -114,6 +119,7 @@ fun layoutEditor(
                 if (text.isNotEmpty() && out.isNotEmpty() && out[out.length - 1] != '\n') {
                     out.append('\n')
                 }
+                segmentStarts[index] = out.length
                 out.append(text)
             }
             is WidgetSegment -> {
@@ -121,6 +127,7 @@ fun layoutEditor(
                     out.append('\n')
                 }
                 starts[index] = out.length + segment.separatorLength
+                segmentStarts[index] = starts[index]
                 if (segment.separatorLength > 0) {
                     out.append(baseBody, segment.separatorStart, segment.start)
                 }
@@ -133,6 +140,7 @@ fun layoutEditor(
                 if (segment.separatorLength > 0) {
                     out.append(baseBody, segment.separatorStart, segment.start)
                 }
+                segmentStarts[index] = out.length
                 out.append(
                     texts.getOrElse(index) {
                         baseBody.substring(segment.start, segment.end)
@@ -141,11 +149,19 @@ fun layoutEditor(
             }
         }
     }
-    return EditorLayout(out.toString(), starts)
+    return EditorLayout(out.toString(), starts, segmentStarts)
 }
 
 fun assembleBody(baseBody: String, segments: List<EditorSegment>, texts: List<String>): String =
     layoutEditor(baseBody, segments, texts).body
+
+/** The segment's content start in the assembled body, after text edits. */
+fun editorSegmentStart(
+    baseBody: String,
+    segments: List<EditorSegment>,
+    texts: List<String>,
+    segmentIndex: Int,
+): Int = layoutEditor(baseBody, segments, texts).segmentStarts.getOrNull(segmentIndex) ?: -1
 
 /** The widget's content start in the assembled body, after text edits. */
 fun editorOffset(
@@ -154,3 +170,30 @@ fun editorOffset(
     texts: List<String>,
     segmentIndex: Int,
 ): Int = layoutEditor(baseBody, segments, texts).widgetStarts.getOrNull(segmentIndex) ?: -1
+
+/** The editable segment (text or code) that owns [offset], nearest one otherwise. */
+fun textSegmentIndexForOffset(segments: List<EditorSegment>, offset: Int): Int? {
+    val editable =
+        segments.indices.filter {
+            segments[it] is TextSegment || segments[it] is CodeSegment
+        }
+    if (editable.isEmpty()) return null
+    editable.firstOrNull { offset in segments[it].start..segments[it].end }?.let { return it }
+    return editable.lastOrNull { segments[it].end <= offset } ?: editable.first()
+}
+
+/**
+ * The line range to delete for an embed whose content starts at [start] and is
+ * [length] characters long. The preceding separator and the trailing newline
+ * are removed with the embed so no empty line is left behind.
+ */
+fun embedRemovalRange(body: String, start: Int, length: Int): IntRange? {
+    if (start < 0 || length <= 0 || start >= body.length) return null
+    val contentEnd = (start + length).coerceAtMost(body.length)
+    val lineStart =
+        body.lastIndexOf('\n', start - 1).let { if (it < 0) 0 else it + 1 }
+    val newline = body.indexOf('\n', contentEnd)
+    val lineEnd = if (newline < 0) body.length else newline + 1
+    if (lineEnd <= lineStart) return null
+    return lineStart until lineEnd
+}

@@ -21,6 +21,160 @@ private fun leadingWhitespace(text: String, lineStart: Int): String {
     return text.substring(lineStart, i)
 }
 
+private val LIST_PREFIX = Regex("""^([ \t]*)((?:[-*+])|(?:\d{1,9}[.)]))[ \t]+""")
+
+private data class LineEdit(val at: Int, val remove: Int, val insert: String)
+
+/**
+ * Turns the selected lines into a bullet list, or removes the list marker when
+ * every selected non-blank line already has one. Markers on selected lines are
+ * replaced by `- ` so a mixed selection becomes one list. The selection and
+ * cursor follow the text they were on.
+ */
+internal fun toggleBulletLines(value: TextFieldValue): TextFieldValue {
+    val text = value.text
+    val start = value.selection.min.coerceIn(0, text.length)
+    val end = value.selection.max.coerceIn(0, text.length)
+    val firstLine = lineStartOf(text, start)
+    val lastOffset =
+        if (end > start && text.getOrNull(end - 1) == '\n') end - 1 else end
+    val lastLine = lineStartOf(text, lastOffset)
+    val lines = mutableListOf<Pair<Int, Int>>()
+    var lineStart = firstLine
+    while (lineStart <= lastLine) {
+        val lineEnd = lineEndOf(text, lineStart)
+        lines += lineStart to lineEnd
+        if (lineEnd >= lastLine) break
+        lineStart = lineEnd + 1
+    }
+    val nonBlank = lines.filter { text.substring(it.first, it.second).isNotBlank() }
+    if (nonBlank.isEmpty()) return value
+    val allBulleted = nonBlank.all { LIST_PREFIX.containsMatchIn(text.substring(it.first, it.second)) }
+    val edits = ArrayList<LineEdit>()
+    for ((lineStartPos, lineEndPos) in lines) {
+        val line = text.substring(lineStartPos, lineEndPos)
+        val match = LIST_PREFIX.find(line) ?: continue
+        val indentLength = match.groups[1]?.value?.length ?: 0
+        val markerLength = match.range.last - match.range.first + 1 - indentLength
+        if (allBulleted) {
+            edits += LineEdit(lineStartPos + indentLength, markerLength, "")
+        } else if (match.groups[2]?.value != "-") {
+            edits += LineEdit(lineStartPos + indentLength, markerLength, "- ")
+        }
+    }
+    if (!allBulleted) {
+        for ((lineStartPos, lineEndPos) in lines) {
+            val line = text.substring(lineStartPos, lineEndPos)
+            if (line.isBlank() || LIST_PREFIX.containsMatchIn(line)) continue
+            val indent = line.indexOfFirst { it != ' ' && it != '\t' }.let { if (it < 0) line.length else it }
+            edits += LineEdit(lineStartPos + indent, 0, "- ")
+        }
+    }
+    if (edits.isEmpty()) return value
+    edits.sortBy { it.at }
+
+    fun map(offset: Int): Int {
+        var shift = 0
+        for (edit in edits) {
+            if (offset < edit.at) break
+            if (offset < edit.at + edit.remove) return edit.at + shift + edit.insert.length
+            shift += edit.insert.length - edit.remove
+        }
+        return offset + shift
+    }
+
+    val out = StringBuilder()
+    var cursor = 0
+    for (edit in edits) {
+        out.append(text, cursor, edit.at)
+        out.append(edit.insert)
+        cursor = edit.at + edit.remove
+    }
+    out.append(text, cursor, text.length)
+    return TextFieldValue(out.toString(), TextRange(map(start), map(end)))
+}
+
+private val QUOTE_PREFIX = Regex("""^([ \t]*)>[ \t]?""")
+
+/**
+ * Adds `> ` to the selected lines, or removes it when every selected non-blank
+ * line is already quoted. Indentation is kept and a mixed selection is
+ * normalized to one quote marker per line.
+ */
+internal fun toggleQuoteLines(value: TextFieldValue): TextFieldValue {
+    val text = value.text
+    val start = value.selection.min.coerceIn(0, text.length)
+    val end = value.selection.max.coerceIn(0, text.length)
+    val firstLine = lineStartOf(text, start)
+    val lastOffset =
+        if (end > start && text.getOrNull(end - 1) == '\n') end - 1 else end
+    val lastLine = lineStartOf(text, lastOffset)
+    val lines = mutableListOf<Pair<Int, Int>>()
+    var lineStart = firstLine
+    while (lineStart <= lastLine) {
+        val lineEnd = lineEndOf(text, lineStart)
+        lines += lineStart to lineEnd
+        if (lineEnd >= lastLine) break
+        lineStart = lineEnd + 1
+    }
+    val nonBlank = lines.filter { text.substring(it.first, it.second).isNotBlank() }
+    if (nonBlank.isEmpty()) return value
+    val allQuoted =
+        nonBlank.all {
+            QUOTE_PREFIX.containsMatchIn(text.substring(it.first, it.second))
+        }
+    val edits = ArrayList<LineEdit>()
+    for ((lineStartPos, lineEndPos) in lines) {
+        val line = text.substring(lineStartPos, lineEndPos)
+        if (line.isBlank()) continue
+        val match = QUOTE_PREFIX.find(line)
+        val indentLength =
+            match?.groups?.get(1)?.value?.length
+                ?: line.indexOfFirst { it != ' ' && it != '\t' }.let {
+                    if (it < 0) line.length else it
+                }
+        if (allQuoted) {
+            if (match != null) {
+                edits += LineEdit(
+                    at = lineStartPos + indentLength,
+                    remove = match.range.last + 1 - indentLength,
+                    insert = "",
+                )
+            }
+        } else if (match != null) {
+            edits += LineEdit(
+                at = lineStartPos + indentLength,
+                remove = match.range.last + 1 - indentLength,
+                insert = "> ",
+            )
+        } else {
+            edits += LineEdit(lineStartPos + indentLength, 0, "> ")
+        }
+    }
+    if (edits.isEmpty()) return value
+    edits.sortBy { it.at }
+
+    fun map(offset: Int): Int {
+        var shift = 0
+        for (edit in edits) {
+            if (offset < edit.at) break
+            if (offset < edit.at + edit.remove) return edit.at + shift + edit.insert.length
+            shift += edit.insert.length - edit.remove
+        }
+        return offset + shift
+    }
+
+    val out = StringBuilder()
+    var cursor = 0
+    for (edit in edits) {
+        out.append(text, cursor, edit.at)
+        out.append(edit.insert)
+        cursor = edit.at + edit.remove
+    }
+    out.append(text, cursor, text.length)
+    return TextFieldValue(out.toString(), TextRange(map(start), map(end)))
+}
+
 /**
  * Indents or outdents the selected lines and, after them, the following lines
  * indented deeper than the first selected line (android-design §14: the item and

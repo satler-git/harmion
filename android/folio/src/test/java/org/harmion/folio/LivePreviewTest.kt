@@ -116,6 +116,45 @@ class LivePreviewTest {
     }
 
     @Test
+    fun `a folded subtree is hidden with an ellipsis`() {
+        val source = "- a\n  - b\n  - c\n- d"
+        val folded =
+            livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
+                .filter(AnnotatedString(source))
+        assertEquals("・ a …\n- d", folded.text.text)
+    }
+
+    @Test
+    fun `a folded parent on the cursor line keeps its marker`() {
+        val source = "- a\n  - b\n- c"
+        val folded =
+            livePreview(TextFieldValue(source, TextRange(2)), foldedStarts = setOf(0))
+                .filter(AnnotatedString(source))
+        assertEquals("- a …\n・ c", folded.text.text)
+    }
+
+    @Test
+    fun `folding without children changes nothing`() {
+        val source = "- a\n- b"
+        val folded =
+            livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
+                .filter(AnnotatedString(source))
+        assertEquals("・ a\n- b", folded.text.text)
+    }
+
+    @Test
+    fun `a fold with a blank line keeps the next sibling visible`() {
+        val source = "- alpha\n1. beta\n\n  delta\n- epsilon\nlink"
+        val cursor = source.length
+        val folded =
+            livePreview(
+                TextFieldValue(source, TextRange(cursor)),
+                foldedStarts = setOf(source.indexOf("1. beta")),
+            ).filter(AnnotatedString(source))
+        assertEquals("・ alpha\n1. beta …\n・ epsilon\nlink", folded.text.text)
+    }
+
+    @Test
     fun `heading styles come before inline styles`() {
         val result = transformed("# a `b`\nx")
         assertTrue(result.text.spanStyles.any { it.item.fontSize == 24.sp })
