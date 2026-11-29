@@ -246,14 +246,17 @@ ancestor) and the candidates are intentionally not persisted across restart.
   links; the focused field's cursor line stays raw with tinted markers, while
   other lines and unfocused fields hide the markers. Intraword `_` and `*`
   surrounded by spaces stay literal; a composing IME line is drawn plain.
-  The editor's Home moves to the source line start before a hidden heading, and
-  the visible content's tap maps to the character (not the marker). The whole
-  cursor line is raw rather than only the marker under the caret; link tapping,
-  list and quote markers, and the table/code fence cursor switch are not
-  implemented. Nested emphasis, escapes, long-document performance and the
-  deprecated VisualTransformation path remain. The caret, line-start and
-  empty/second-line heading cases are covered by unit tests; real-device IME
-  behaviour is still unverified.
+  The editor's Home moves to the source line start before a hidden heading and
+  is consumed there, so a second Home does not jump past the markers; a
+  selection collapses to the line start of its lower bound, while Shift/Ctrl
+  Home keep Compose's behaviour. The visible content's tap maps to the
+  character (not the marker). The whole cursor line is raw rather than only the
+  marker under the caret; link tapping, list and quote markers, and the
+  table/code fence cursor switch are not implemented. Nested emphasis, escapes,
+  long-document performance and the deprecated VisualTransformation path
+  remain. The rendering of the empty/second-line headings is covered by unit
+  tests, but Home itself has no UI test, and real-device IME behaviour is still
+  unverified.
 - The editor keeps the whole body as one document and splits only at tables,
   embeds and code fences: text runs (headings, lists, quotes) are separate
   fields, code fences are monospace source-field widgets, tables open the cell
@@ -275,17 +278,19 @@ ancestor) and the candidates are intentionally not persisted across restart.
   reopening the editor. Rotation discards an open table dialog's unsaved
   changes. The title is set at creation and is not editable yet.
 - An external change stops autosave, the completion save and link-navigation's
-  save, and the back is held until the banner's 読み直す / 上書き is chosen. The
-  410 token refresh compares the fresh body and refuses to resend when it
-  differs; a save is tagged with a ticket and page id so a completion for
-  another page or an older save cannot overwrite the editor state. The pending
-  draft on disk carries its base body and its base is advanced after a save, so
-  a restart does not replay it over a changed page. The open body is no longer
-  treated as one of our echoes, so a remote reversion to it is detected; a
-  reversion to a body we saved earlier is still indistinguishable without an
-  update id. Conflict resolution in the node app (C-11), a save the node
-  accepted after a remote event was already in flight, and the known-body set's
-  memory bound remain open.
+  save, and the back is held until the banner's 読み直す / 上書き is chosen. A
+  save is applied to the editor only when its ticket, page and edit epoch are
+  still current, so a completion for another page, an older save, an
+  open/reload/finish, or a remote event detected during the save can no longer
+  overwrite the editor state. The 410 token refresh compares the page's own
+  base body, updates the index from the fresh page, and refuses to resend when
+  the body differs. The echo test uses only the latest saved body: a remote
+  reversion to any older body is detected, while a delayed echo of an older
+  save can look like a remote change (the subscription view has no update id).
+  A pending draft is surfaced on open/back, with the conflict banner when its
+  base no longer matches; the disk base advances only on a current save.
+  Conflict resolution in the node app (C-11), a save the node accepted after a
+  remote event had already arrived, and the lack of an update id remain open.
 
 Implemented on 2026-11-29: the shared-model renderer for embedded pages,
 section filtering, inline table cells, the table editor (cell write-back plus

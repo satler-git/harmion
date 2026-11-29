@@ -69,6 +69,8 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.res.stringResource
@@ -809,10 +811,12 @@ private fun EditorScreen(
                                     )
                                     .onPreviewKeyEvent { event ->
                                         if (event.type == KeyEventType.KeyDown &&
-                                            event.key == Key.MoveHome
+                                            event.key == Key.MoveHome &&
+                                            !event.isShiftPressed &&
+                                            !event.isCtrlPressed
                                         ) {
                                             val value = texts[segmentIndex]
-                                            val cursor = value.selection.start
+                                            val cursor = value.selection.min
                                             val from = cursor - 1
                                             val newline =
                                                 if (from < 0) {
@@ -821,16 +825,14 @@ private fun EditorScreen(
                                                     value.text.lastIndexOf('\n', from)
                                                 }
                                             val lineStart = newline + 1
-                                            if (cursor != lineStart) {
+                                            if (value.selection != TextRange(lineStart)) {
                                                 texts[segmentIndex] =
                                                     value.copy(
                                                         selection = TextRange(lineStart),
                                                         composition = null,
                                                     )
-                                                true
-                                            } else {
-                                                false
                                             }
+                                            true
                                         } else {
                                             false
                                         }
