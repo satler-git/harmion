@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -494,6 +495,49 @@ private fun monthLabel(micros: Long): String =
     if (micros <= 0) "" else monthFormatter.format(zoned(micros))
 
 @Composable
+private fun CodeEditor(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    readOnly: Boolean,
+    modifier: Modifier,
+) {
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        readOnly = readOnly,
+        modifier =
+            modifier
+                .padding(vertical = 8.dp)
+                .background(FolioColors.Surface1, RoundedCornerShape(10.dp))
+                .padding(12.dp),
+        textStyle =
+            TextStyle(
+                color = FolioColors.CodeText,
+                fontSize = 12.sp,
+                lineHeight = 20.sp,
+                fontFamily = FontFamily.Monospace,
+            ),
+        cursorBrush = SolidColor(FolioColors.Primary),
+    )
+}
+
+private fun initialTexts(
+    segments: List<EditorSegment>,
+    body: String,
+): SnapshotStateList<TextFieldValue> =
+    mutableStateListOf<TextFieldValue>().apply {
+        segments.forEach { segment ->
+            val text =
+                when (segment) {
+                    is TextSegment -> body.substring(segment.start, segment.end)
+                    is CodeSegment -> body.substring(segment.start, segment.end)
+                    is WidgetSegment -> ""
+                }
+            add(TextFieldValue(text, TextRange(text.length)))
+        }
+    }
+
+@Composable
 private fun EditorScreen(
     page: Page,
     index: LinkIndex,
@@ -507,31 +551,19 @@ private fun EditorScreen(
     onDone: () -> Unit,
 ) {
     var baseBody by remember(editSession) { mutableStateOf(draft) }
-    val document = remember(baseBody) { runCatching { Documents.parse(baseBody) }.getOrNull() }
-    val segments =
-        remember(baseBody) {
-            document?.let { editorSegments(it, baseBody) }
-                ?: listOf(TextSegment(0, baseBody.length))
-        }
-    val texts =
-        remember(segments) {
-            mutableStateListOf<TextFieldValue>().apply {
-                segments.forEach { segment ->
-                    val text =
-                        if (segment is TextSegment) {
-                            baseBody.substring(segment.start, segment.end)
-                        } else {
-                            ""
-                        }
-                    add(TextFieldValue(text, TextRange(text.length)))
-                }
-            }
-        }
+    var segments by remember(editSession) {
+        mutableStateOf<List<EditorSegment>>(
+            runCatching { Documents.parse(baseBody) }.getOrNull()
+                ?.let { editorSegments(it, baseBody) }
+                ?: listOf(TextSegment(0, baseBody.length)),
+        )
+    }
+    var texts by remember(editSession) { mutableStateOf(initialTexts(segments, baseBody)) }
     var editingTable by remember { mutableStateOf<Pair<DocBlock.Table, String>?>(null) }
     var tableError by remember { mutableStateOf(false) }
     val host = remember(page, baseBody) { page.copy(body = baseBody) }
     val initialFocus = remember { FocusRequester() }
-    val initialText = segments.indexOfLast { it is TextSegment }
+    val initialText = segments.indexOfLast { it is TextSegment || it is CodeSegment }
     LaunchedEffect(editSession) {
         if (initialText >= 0) initialFocus.requestFocus()
     }
@@ -591,6 +623,26 @@ private fun EditorScreen(
                                 ),
                             cursorBrush = SolidColor(FolioColors.Primary),
                             visualTransformation = SourceStyle,
+                        )
+                    is CodeSegment ->
+                        CodeEditor(
+                            value = texts[segmentIndex],
+                            onValueChange = { value ->
+                                texts[segmentIndex] = value
+                                tableError = false
+                                onChange(assembleBody(baseBody, segments, texts.map { it.text }))
+                            },
+                            readOnly = finishing,
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (segmentIndex == initialText) {
+                                            Modifier.focusRequester(initialFocus)
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
                         )
                     is WidgetSegment ->
                         when (val block = segment.block) {
@@ -656,8 +708,16 @@ private fun EditorScreen(
                 onDismiss = { editingTable = null },
                 onSave = { cells ->
                     val updated = replaceTableCells(bodyAtOpen, table, cells)
-                    onChange(updated)
+                    val newSegments =
+                        runCatching { Documents.parse(updated) }.getOrNull()
+                            ?.let { editorSegments(it, updated) }
+                            ?: listOf(TextSegment(0, updated.length))
+                    if (!sameShape(segments, newSegments)) {
+                        texts = initialTexts(newSegments, updated)
+                    }
                     baseBody = updated
+                    segments = newSegments
+                    onChange(updated)
                     editingTable = null
                 },
             )

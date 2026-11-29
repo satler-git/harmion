@@ -142,6 +142,36 @@ class EditorDocumentTest {
     }
 
     @Test
+    fun `a code fence is its own editable segment`() {
+        val text = "p\n```rust\nx\n```\nq\n"
+        val doc = Document(listOf(paragraph(0, 2), DocBlock.Code(BlockRange(2, 16, 2, 5), "rust", "rust", "x", true), paragraph(16, 18)))
+        val parts = editorSegments(doc, text)
+
+        assertEquals(
+            listOf(
+                TextSegment(0, 1),
+                CodeSegment(2, 16, doc.blocks[1] as DocBlock.Code, 1),
+                TextSegment(16, 18),
+            ),
+            parts,
+        )
+        val initial = listOf("p", text.substring(2, 16), "q\n")
+        assertEquals(text, assembleBody(text, parts, initial))
+        val edited = listOf("p", "```rust\ny\n```\n", "q\n")
+        assertEquals("p\n```rust\ny\n```\nq\n", assembleBody(text, parts, edited))
+    }
+
+    @Test
+    fun `shape comparison ignores content`() {
+        val doc = Document(listOf(table(0, 6)))
+        val a = editorSegments(doc, "| a |\n")
+        val b = editorSegments(doc, "| b |\n")
+
+        assertTrue(sameShape(a, b))
+        assertTrue(!sameShape(a, editorSegments(Document(listOf(paragraph(0, 1))), "x")))
+    }
+
+    @Test
     fun `an empty body still has one text run`() {
         assertEquals(listOf(TextSegment(0, 0)), editorSegments(Document(emptyList()), ""))
     }
