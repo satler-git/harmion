@@ -53,6 +53,20 @@ class SearchTest {
     }
 
     @Test
+    fun `highlight ranges are case-insensitive`() {
+        assertEquals(listOf(5 until 10), searchHighlight("Page Alpha", "alpha"))
+        assertEquals(listOf(0 until 2, 5 until 7), searchHighlight("ab x ab", "AB"))
+        assertEquals(emptyList<IntRange>(), searchHighlight("abc", ""))
+    }
+
+    @Test
+    fun `the excerpt drops block markers`() {
+        val body = "# Heading\n\n- alpha needle beta\n\n> quote"
+        val hit = searchPages(listOf(page("a", "note", body)), "needle").single()
+        assertEquals("Heading alpha needle beta quote", hit.excerpt)
+    }
+
+    @Test
     fun `the result count is capped`() {
         val pages = (1..10).map { page("id$it", "Q$it", "body q") }
         assertEquals(3, searchPages(pages, "q", limit = 3).size)

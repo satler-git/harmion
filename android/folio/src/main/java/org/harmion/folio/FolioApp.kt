@@ -2,6 +2,7 @@ package org.harmion.folio
 
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -15,6 +16,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -85,8 +88,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -109,14 +116,17 @@ import java.util.Locale
 private const val INLINE_BACKLINKS = 20
 
 @Composable
-private fun SectionTitle(text: String) {
+private fun SectionTitle(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text,
         color = FolioColors.OnSurfaceVariant,
-        fontSize = 12.sp,
+        fontSize = 11.sp,
         fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.3.sp,
-        modifier = Modifier.padding(top = 26.dp, bottom = 2.dp),
+        letterSpacing = 0.8.sp,
+        modifier =
+            modifier
+                .semantics { heading() }
+                .padding(top = 26.dp, bottom = 4.dp),
     )
 }
 
@@ -128,19 +138,19 @@ private fun RelatedRow(entry: Related, index: LinkIndex, onOpen: (String) -> Uni
         modifier = Modifier
             .fillMaxWidth()
             .clickable(role = Role.Button) { onOpen(target.id) }
-            .padding(vertical = 9.dp),
+            .padding(vertical = 10.dp),
     ) {
         Text(
             text = target.title.ifEmpty { stringResource(R.string.untitled) },
             color = FolioColors.OnSurface,
-            fontSize = 14.sp,
+            fontSize = 14.5.sp,
             fontWeight = FontWeight.SemiBold,
         )
         if (via != null) {
             Text(
                 text = stringResource(R.string.related_via, via.title),
                 color = FolioColors.OnSurfaceVariant,
-                fontSize = 11.sp,
+                fontSize = 12.sp,
             )
         }
     }
@@ -318,8 +328,16 @@ private fun HomeScreen(
                     modifier = Modifier.weight(1f),
                 )
             } else {
-                LazyColumn(modifier = Modifier.weight(1f)) {
-                    item { SectionTitle(stringResource(R.string.label_recent)) }
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                ) {
+                    item {
+                        SectionTitle(
+                            stringResource(R.string.label_recent),
+                            Modifier.padding(horizontal = 20.dp),
+                        )
+                    }
                     items(recent, key = { it.id }) { page -> PageRow(page, onOpen) }
                 }
             }
@@ -438,7 +456,7 @@ private fun SyncScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusDot(status)
                 Spacer(Modifier.width(10.dp))
-                Text(statusText(status), color = FolioColors.OnSurface, fontSize = 14.sp)
+                Text(statusText(status), color = FolioColors.OnSurface, fontSize = 15.sp)
             }
             if (status == FolioViewModel.Status.Denied || status == FolioViewModel.Status.Failed) {
                 TextButton(onClick = onRetry) {
@@ -505,7 +523,7 @@ private fun EmptyCreate(
                     contentColor = FolioColors.OnPrimaryContainer,
                 ),
             ) {
-                Text(stringResource(R.string.action_new_page), fontSize = 14.sp)
+                Text(stringResource(R.string.action_new_page), fontSize = 15.sp)
             }
         }
     }
@@ -541,7 +559,7 @@ private fun FolioDrawer(
 @Composable
 private fun DrawerItem(@StringRes label: Int, selected: Boolean, onClick: () -> Unit) {
     NavigationDrawerItem(
-        label = { Text(stringResource(label), fontSize = 15.sp) },
+        label = { Text(stringResource(label), fontSize = 16.sp) },
         selected = selected,
         onClick = onClick,
         modifier = Modifier.padding(horizontal = 12.dp),
@@ -593,7 +611,7 @@ private fun TemplatePickerDialog(
         Surface(
             color = FolioColors.Surface1,
             shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).imePadding(),
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 Text(
@@ -627,7 +645,7 @@ private fun TemplatePickerDialog(
                                 Text(
                                     text = template.title.ifEmpty { stringResource(R.string.untitled) },
                                     color = FolioColors.OnSurface,
-                                    fontSize = 14.sp,
+                                    fontSize = 15.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -654,7 +672,7 @@ private fun TemplatePickerDialog(
                         onValueChange = { title = it },
                         label = { Text(stringResource(R.string.label_title), fontSize = 12.sp) },
                         singleLine = true,
-                        textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 14.sp),
+                        textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 15.sp),
                         colors =
                             OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = FolioColors.Primary,
@@ -767,15 +785,25 @@ private fun SearchScreen(
                 },
             )
         }
-        LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f)) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentPadding = PaddingValues(bottom = 24.dp),
+        ) {
             if (query.isBlank()) {
-                item { SectionTitle(stringResource(R.string.label_recent)) }
+                item {
+                    SectionTitle(
+                        stringResource(R.string.label_recent),
+                        Modifier.padding(horizontal = 20.dp),
+                    )
+                }
                 items(recent, key = { it.id }) { page -> PageRow(page, onOpen) }
             } else {
                 if (needsCreate) {
                     item { CreateNamedRow(query.trim(), onCreate) }
                 }
-                items(results, key = { it.page.id }) { hit -> SearchRow(hit, onOpen) }
+                items(results, key = { it.page.id }) { hit ->
+                    SearchRow(hit, query, onOpen)
+                }
             }
         }
     }
@@ -794,7 +822,7 @@ private fun CreateNamedRow(title: String, onCreate: (String) -> Unit) {
         Text(
             text = stringResource(R.string.action_create_named, title),
             color = FolioColors.Primary,
-            fontSize = 14.sp,
+            fontSize = 15.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -802,7 +830,7 @@ private fun CreateNamedRow(title: String, onCreate: (String) -> Unit) {
 }
 
 @Composable
-private fun SearchRow(hit: SearchHit, onOpen: (String) -> Unit) {
+private fun SearchRow(hit: SearchHit, query: String, onOpen: (String) -> Unit) {
     Column(
         modifier =
             Modifier
@@ -812,9 +840,9 @@ private fun SearchRow(hit: SearchHit, onOpen: (String) -> Unit) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = hit.page.title.ifEmpty { stringResource(R.string.untitled) },
+                text = highlighted(hit.page.title.ifEmpty { stringResource(R.string.untitled) }, query),
                 color = FolioColors.OnSurface,
-                fontSize = 14.5.sp,
+                fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -825,9 +853,9 @@ private fun SearchRow(hit: SearchHit, onOpen: (String) -> Unit) {
         }
         if (hit.excerpt.isNotEmpty()) {
             Text(
-                text = hit.excerpt,
+                text = highlighted(hit.excerpt, query),
                 color = FolioColors.OnSurfaceVariant,
-                fontSize = 12.sp,
+                fontSize = 12.5.sp,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 2.dp),
@@ -835,6 +863,18 @@ private fun SearchRow(hit: SearchHit, onOpen: (String) -> Unit) {
         }
     }
 }
+
+private fun highlighted(text: String, query: String): AnnotatedString =
+    buildAnnotatedString {
+        append(text)
+        for (range in searchHighlight(text, query)) {
+            addStyle(
+                SpanStyle(color = FolioColors.Primary, fontWeight = FontWeight.SemiBold),
+                range.first,
+                range.last + 1,
+            )
+        }
+    }
 
 @Composable
 private fun StatusDot(status: FolioViewModel.Status) {
@@ -905,7 +945,11 @@ private fun PageLazyList(
     modifier: Modifier = Modifier.fillMaxSize(),
 ) {
     val listState = rememberLazyListState()
-    LazyColumn(state = listState, modifier = modifier) {
+    LazyColumn(
+        state = listState,
+        modifier = modifier,
+        contentPadding = PaddingValues(bottom = 24.dp),
+    ) {
         if (grouped) {
             var month = ""
             for (page in pages) {
@@ -963,7 +1007,7 @@ private fun CreatePageDialog(
         Surface(
             color = FolioColors.Surface1,
             shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).imePadding(),
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 Text(
@@ -1026,13 +1070,15 @@ private fun CreatePageDialog(
 private fun MonthHeader(label: String) {
     Text(
         text = label,
-        color = FolioColors.Outline,
+        color = FolioColors.OnSurfaceVariant,
         fontSize = 11.sp,
-        letterSpacing = 0.4.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 0.8.sp,
         modifier = Modifier
             .fillMaxWidth()
             .background(FolioColors.Surface)
-            .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 4.dp),
+            .semantics { heading() }
+            .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 6.dp),
     )
 }
 
@@ -1049,7 +1095,7 @@ private fun PageRow(page: Page, onOpen: (String) -> Unit) {
             Text(
                 text = page.title.ifEmpty { stringResource(R.string.untitled) },
                 color = if (page.body.isBlank()) FolioColors.Outline else FolioColors.OnSurface,
-                fontSize = 14.5.sp,
+                fontSize = 15.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -1058,8 +1104,8 @@ private fun PageRow(page: Page, onOpen: (String) -> Unit) {
             if (page.updatedAt > 0) {
                 Text(
                     text = shortDate(page.updatedAt),
-                    color = FolioColors.Outline,
-                    fontSize = 11.sp,
+                    color = FolioColors.OnSurfaceVariant,
+                    fontSize = 12.sp,
                     modifier = Modifier.padding(start = 10.dp),
                 )
             }
@@ -1194,11 +1240,11 @@ private fun SimpleRow(page: Page, onOpen: (String) -> Unit) {
     Text(
         text = page.title.ifEmpty { stringResource(R.string.untitled) },
         color = FolioColors.OnSurface,
-        fontSize = 14.sp,
+        fontSize = 14.5.sp,
         modifier = Modifier
             .fillMaxWidth()
             .clickable(role = Role.Button) { onOpen(page.id) }
-            .padding(vertical = 11.dp),
+            .padding(vertical = 12.dp),
     )
 }
 
@@ -1292,8 +1338,9 @@ private fun EditorScreen(
             BackButton(onDone)
             Text(
                 text = page.title.ifEmpty { stringResource(R.string.untitled) },
-                color = FolioColors.OnSurfaceVariant,
-                fontSize = 13.sp,
+                color = FolioColors.OnSurface,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f).padding(start = 4.dp),
@@ -1308,7 +1355,16 @@ private fun EditorScreen(
                 else -> null
             }
             if (notice != null) {
-                Text(notice, color = FolioColors.OnSurfaceVariant, fontSize = 12.sp)
+                Text(
+                    text = notice,
+                    color =
+                        if (saveFailed || deletedRemotely) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            FolioColors.OnSurfaceVariant
+                        },
+                    fontSize = 12.sp,
+                )
             }
             Box {
                 MenuButton(onClick = { pageMenu = true })
@@ -1648,7 +1704,7 @@ private fun PropertiesSection(
     val properties = visibleProperties(page)
     if (properties.isEmpty()) return
     var expanded by rememberSaveable(page.id) { mutableStateOf(false) }
-    Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp).animateContentSize()) {
         Row(
             modifier =
                 Modifier
@@ -1660,8 +1716,9 @@ private fun PropertiesSection(
             Text(
                 text = stringResource(R.string.properties_count, properties.size),
                 color = FolioColors.OnSurfaceVariant,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.8.sp,
             )
         }
         if (expanded) {
@@ -1729,7 +1786,7 @@ private fun AttributeDialog(
         Surface(
             color = FolioColors.Surface1,
             shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).imePadding(),
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 Text(
@@ -1743,7 +1800,7 @@ private fun AttributeDialog(
                     onValueChange = { key = it },
                     label = { Text(stringResource(R.string.label_key), fontSize = 12.sp) },
                     singleLine = true,
-                    textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 14.sp),
+                    textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 15.sp),
                     colors = colors,
                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
                 )
@@ -1752,7 +1809,7 @@ private fun AttributeDialog(
                     onValueChange = { value = it },
                     label = { Text(stringResource(R.string.label_value), fontSize = 12.sp) },
                     singleLine = true,
-                    textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 14.sp),
+                    textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 15.sp),
                     colors = colors,
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                 )
@@ -1789,18 +1846,18 @@ private fun DailyRow(onClick: () -> Unit) {
                 Modifier
                     .fillMaxWidth()
                     .clickable(role = Role.Button, onClick = onClick)
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = stringResource(R.string.daily_today),
                 color = FolioColors.OnSurface,
-                fontSize = 14.sp,
+                fontSize = 15.sp,
                 modifier = Modifier.weight(1f),
             )
             Text(
                 text = java.time.LocalDate.now().toString(),
-                color = FolioColors.Outline,
+                color = FolioColors.OnSurfaceVariant,
                 fontSize = 12.sp,
             )
         }
@@ -1834,7 +1891,7 @@ private fun AboutScreen(
                 Text(
                     text = stringResource(R.string.label_version),
                     color = FolioColors.OnSurface,
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                     modifier = Modifier.weight(1f),
                 )
                 Text(
@@ -1860,7 +1917,7 @@ private fun AboutScreen(
                 Text(
                     text = stringResource(R.string.label_licenses),
                     color = FolioColors.OnSurface,
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                 )
             }
         }
@@ -1928,7 +1985,7 @@ private fun SettingsScreen(
                 Text(
                     text = stringResource(R.string.settings_daily),
                     color = FolioColors.OnSurface,
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                     modifier = Modifier.weight(1f),
                 )
                 Text(
@@ -1956,7 +2013,7 @@ private fun SettingsScreen(
                 Text(
                     text = stringResource(R.string.settings_text_size),
                     color = FolioColors.OnSurface,
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                     modifier = Modifier.weight(1f),
                 )
                 Text(
@@ -1986,7 +2043,7 @@ private fun SettingsScreen(
                 Text(
                     text = stringResource(R.string.settings_list_continuation),
                     color = FolioColors.OnSurface,
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                     modifier = Modifier.weight(1f),
                 )
                 Switch(checked = state.listContinuation, onCheckedChange = null)
@@ -2008,7 +2065,7 @@ private fun SettingsScreen(
                 Text(
                     text = stringResource(R.string.settings_about),
                     color = FolioColors.OnSurface,
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                 )
             }
         }
@@ -2054,7 +2111,7 @@ private fun TextSizeDialog(
         Surface(
             color = FolioColors.Surface1,
             shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).imePadding(),
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 Text(
@@ -2095,7 +2152,7 @@ private fun DailyTemplateDialog(
         Surface(
             color = FolioColors.Surface1,
             shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).imePadding(),
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 Text(
@@ -2161,7 +2218,7 @@ private fun TemplateChoice(
         Text(
             text = title,
             color = if (current) FolioColors.Primary else FolioColors.OnSurface,
-            fontSize = 14.sp,
+            fontSize = 15.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

@@ -359,6 +359,19 @@ a page titled with the ISO date, created from the template chosen in settings
 (with `wiki.template=daily` and `wiki.date`), and the settings row picks that
 template.
 
+Polished on 2026-11-29: an 11/12/15/30 type scale, section headings aligned
+with the rows and marked as headings for accessibility, 15sp rows with 12sp
+metadata, the editor title at 15sp semibold with error-colored save and
+deletion notices, search match highlights (case-insensitive ranges), excerpts
+that keep the body's case and drop block markers, the properties section
+animating its expansion, IME padding on the dialogs, 24dp list bottom padding
+and 16sp drawer items. The page rows still show no updated date: the node's
+read view does not deliver `wiki.updated_at`, so `Page.updatedAt` stays 0 and
+the monthly grouping falls back to a flat list. The drawer has no icons (§18
+wants Material Symbols), the editor has no selection toolbar or `[[`
+completion yet, and a failed save shows in the header rather than as a
+snackbar (§10).
+
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
 save was in flight, `[[id:<hex>|<label>]]` / `#fragment` link resolution, the
 false 別の端末で更新されました shown after the app's own create/save echo, and
