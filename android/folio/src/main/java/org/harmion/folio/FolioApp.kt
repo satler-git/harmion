@@ -758,7 +758,7 @@ private fun EditorScreen(
                                     lineHeight = 26.sp,
                                 ),
                             cursorBrush = SolidColor(FolioColors.Primary),
-                            visualTransformation = SourceStyle,
+                            visualTransformation = livePreview(texts[segmentIndex]),
                         )
                     is CodeSegment ->
                         CodeEditor(

@@ -242,9 +242,11 @@ ancestor) and the candidates are intentionally not persisted across restart.
   action are not implemented. A cap click opens the target page but does not
   scroll to its heading. The per-page expansion budget and block-level
   virtualization are not implemented; parsed pages are cached (16).
-- The page body still looks like source: Markdown markers are tinted, not
-  rendered, and are not hidden outside the cursor. D-30 live preview is the
-  first remaining editor gap.
+- The inline live preview renders headings, bold, italic, inline code and
+  links; the cursor line stays raw with tinted markers. Link tapping, list and
+  quote markers, and the table/code fence cursor switch are not implemented.
+  The caret and IME mapping is covered by unit tests; real-device IME behaviour
+  is still unverified.
 - The editor keeps the whole body as one document and splits only at tables,
   embeds and code fences: text runs (headings, lists, quotes) are separate
   fields, code fences are monospace source-field widgets, tables open the cell
@@ -274,9 +276,15 @@ row, column and alignment editing), the page back stack and the parse cache. A
 page opens directly in the editor (no reading/edit button); related and
 backlinks follow the body. The editor keeps text runs continuous and places
 tables, embeds and code fences as widgets, with widget-owned separators and
-editable empty runs at both ends. Code has a simple
-keyword/string/comment/number highlighter.
+editable empty runs at both ends. Inline Markdown renders while editing:
+headings, bold, italic, inline code and link labels are drawn, the cursor line
+stays raw with tinted markers, and the offset mapping keeps the caret on the
+same source characters. Code has a simple keyword/string/comment/number
+highlighter.
 
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
-save was in flight, and `[[id:<hex>|<label>]]` / `#fragment` link resolution.
+save was in flight, `[[id:<hex>|<label>]]` / `#fragment` link resolution, and the
+false 別の端末で更新されました shown after the app's own create/save echo. The
+external check now compares the incoming body with the last saved body instead
+of the draft.
 CI now runs `:folio:lintDebug` in addition to the unit tests and debug build.

@@ -45,6 +45,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val history: List<String> = emptyList(),
         val editing: Boolean = false,
         val draft: String? = null,
+        val savedBody: String? = null,
         val saving: Boolean = false,
         val finishing: Boolean = false,
         val saveFailed: Boolean = false,
@@ -159,8 +160,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val state = _state.value
         val openPage = state.open?.let(snapshot.second::page)
         val stillOpen = state.open != null && (openPage != null || state.editing)
-        val changedExternally = state.editing && openPage != null && state.draft != null &&
-            openPage.body != state.draft
+        val changedExternally = state.editing && openPage != null && state.savedBody != null &&
+            openPage.body != state.savedBody
         val deleted = state.open != null && openPage == null && state.editing
         _state.value = state.copy(
             status = Status.Ready,
@@ -227,6 +228,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             history = pushHistory(state.open, id, state.history),
             editing = true,
             draft = page.body,
+            savedBody = page.body,
             editToken = page.token,
             editSession = state.editSession + 1,
             saving = false,
@@ -332,6 +334,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(
             editing = false,
             draft = null,
+            savedBody = null,
             editToken = null,
             saving = false,
             finishing = false,
@@ -382,6 +385,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 pages = merged,
                 saving = false,
                 saveFailed = false,
+                savedBody = saved.body,
                 editToken = saved.token.ifEmpty { token },
             )
             val pending = pendingDraft
@@ -423,6 +427,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 history = emptyList(),
                 editing = false,
                 draft = null,
+                savedBody = null,
                 editToken = null,
                 saving = false,
                 finishing = false,
@@ -436,6 +441,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 history = state.history.dropLast(1),
                 editing = true,
                 draft = page.body,
+                savedBody = page.body,
                 editToken = page.token,
                 editSession = state.editSession + 1,
                 saving = false,
