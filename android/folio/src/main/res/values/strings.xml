@@ -31,6 +31,9 @@
     <string name="text_size_small">小</string>
     <string name="text_size_medium">中</string>
     <string name="text_size_large">大</string>
+    <string name="label_bold">太字</string>
+    <string name="label_link">リンク</string>
+    <string name="label_heading">見出し</string>
     <string name="properties_count">プロパティ %1$d</string>
     <string name="action_add_property">プロパティを追加</string>
     <string name="label_key">キー</string>

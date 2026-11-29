@@ -297,6 +297,14 @@ ancestor) and the candidates are intentionally not persisted across restart.
   to write `wiki.wiki.template` / `wiki.wiki.date` (double namespace); those
   legacy attributes are not shown, while new dailies write `template` / `date`
   in the wiki namespace.
+- Typing `[[` opens a completion above the IME: page titles (prefix first,
+  empty/template tags) and 『X』を作る when no exact title exists; tapping one
+  inserts `[[Title]]` and keeps the cursor after the brackets. Selecting text
+  shows 太字 / リンク / 見出し, which wrap the selection or toggle the heading
+  marker. The completion bar sits at the bottom rather than beside the caret,
+  offers `[[` only (not `![[` / `!{{`), and has no keyboard navigation. A
+  long-press in the emulator shows the platform's selection menu, so the
+  custom bar is unit-tested but not visually confirmed there.
 - An external change stops autosave, the completion save and link-navigation's
   save, and the back is held until the banner's 読み直す / 上書き is chosen. A
   save is applied to the editor only when its ticket, page and edit epoch are

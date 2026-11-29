@@ -71,6 +71,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.input.TextFieldValue
@@ -213,6 +214,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                 EditorScreen(
                     page = open,
                     index = state.index,
+                    pages = state.pages,
                     draft = state.draft ?: open.body,
                     editSession = state.editSession,
                     listContinuation = state.listContinuation,
@@ -223,6 +225,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                     deletedRemotely = state.deletedRemotely,
                     onChange = viewModel::updateBody,
                     onOpen = viewModel::openSaving,
+                    onCreate = viewModel::create,
                     onSetAttribute = viewModel::setAttribute,
                     onReload = viewModel::reloadRemote,
                     onOverwrite = viewModel::overwriteLocal,
@@ -1293,6 +1296,7 @@ private fun CodeEditor(
 private fun EditorScreen(
     page: Page,
     index: LinkIndex,
+    pages: List<Page>,
     draft: String,
     editSession: Int,
     listContinuation: Boolean,
@@ -1303,6 +1307,7 @@ private fun EditorScreen(
     deletedRemotely: Boolean,
     onChange: (String) -> Unit,
     onOpen: (String) -> Unit,
+    onCreate: (String) -> Unit,
     onSetAttribute: (String, String, String?) -> Unit,
     onReload: () -> Unit,
     onOverwrite: () -> Unit,
@@ -1324,13 +1329,21 @@ private fun EditorScreen(
     val backlinks = remember(page.id, index) { index.backlinks(page.id) }
     val initialFocus = remember { FocusRequester() }
     val initialText = segments.indexOfLast { it is TextSegment }
+    var focusedSegment by remember(editSession) { mutableStateOf(maxOf(initialText, 0)) }
     var pageMenu by remember { mutableStateOf(false) }
     var propertyEdit by remember { mutableStateOf<PageAttribute?>(null) }
     var propertyAdd by remember { mutableStateOf(false) }
     LaunchedEffect(editSession) {
         if (initialText >= 0) initialFocus.requestFocus()
     }
-    Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
+    Column(
+        modifier =
+            Modifier
+                .fillMaxSize()
+                .background(FolioColors.Surface)
+                .safeDrawingPadding()
+                .imePadding(),
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1474,6 +1487,9 @@ private fun EditorScreen(
                                             Modifier
                                         },
                                     )
+                                    .onFocusChanged { state ->
+                                        if (state.isFocused) focusedSegment = segmentIndex
+                                    }
                                     .onPreviewKeyEvent { event ->
                                         if (event.type != KeyEventType.KeyDown) {
                                             false
@@ -1643,6 +1659,17 @@ private fun EditorScreen(
             }
             Spacer(Modifier.height(40.dp))
         }
+        EditorCompletionBar(
+            value = texts.getOrElse(focusedSegment) { TextFieldValue() },
+            pages = pages,
+            enabled = !finishing,
+            onCreate = onCreate,
+            onApply = { value ->
+                texts[focusedSegment] = value
+                tableError = false
+                onChange(assembleBody(baseBody, segments, texts.map { it.text }))
+            },
+        )
         editingTable?.let { (table, bodyAtOpen) ->
             TableEditorDialog(
                 table = table,
@@ -1692,6 +1719,79 @@ private fun EditorScreen(
                     },
             )
         }
+    }
+}
+
+@Composable
+private fun EditorCompletionBar(
+    value: TextFieldValue,
+    pages: List<Page>,
+    enabled: Boolean,
+    onCreate: (String) -> Unit,
+    onApply: (TextFieldValue) -> Unit,
+) {
+    if (!enabled) return
+    val completion = linkCompletion(value.text, value.selection.start)
+    if (completion == null && value.selection.collapsed) return
+    val candidates =
+        remember(pages, completion?.query) {
+            completion?.let { linkCandidates(pages, it.query) }.orEmpty()
+        }
+    val create = completion != null && completion.query.isNotBlank() &&
+        searchNeedsCreate(pages, completion.query)
+    Surface(
+        color = FolioColors.Surface1,
+        shadowElevation = 8.dp,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(vertical = 6.dp)) {
+            if (completion != null) {
+                for (page in candidates) {
+                    Row(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(role = Role.Button) {
+                                    onApply(applyLinkCompletion(value, completion, page.title))
+                                }
+                                .padding(horizontal = 20.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = page.title,
+                            color = FolioColors.OnSurface,
+                            fontSize = 14.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (page.body.isBlank()) Tag(stringResource(R.string.label_empty_page))
+                        if (page.isTemplate) Tag(stringResource(R.string.label_template))
+                    }
+                }
+                if (create) {
+                    CreateNamedRow(completion.query.trim(), onCreate)
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ToolbarButton(R.string.label_bold) { onApply(wrapSelection(value, "**")) }
+                    ToolbarButton(R.string.label_link) {
+                        onApply(wrapSelection(value, "[[", "]]"))
+                    }
+                    ToolbarButton(R.string.label_heading) { onApply(toggleHeadingLine(value)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolbarButton(@StringRes label: Int, onClick: () -> Unit) {
+    TextButton(onClick = onClick) {
+        Text(stringResource(label), fontSize = 13.sp)
     }
 }
 
