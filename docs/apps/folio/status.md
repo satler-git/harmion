@@ -248,14 +248,15 @@ ancestor) and the candidates are intentionally not persisted across restart.
   editor, embeds render read-only. The line break before a widget belongs to the
   widget and empty text runs exist above/below leading and trailing widgets, so
   a widget cannot be joined to the preceding line.
-  A table save keeps the text fields' values, cursor and selection when the
-  segment shape is unchanged; a shape change re-segments and resets them. There
-  is no document-level undo. Table rows, columns and alignment cannot be edited;
-  the cell editor rewrites existing cells only. Code has no syntax highlighting;
-  embed editing (depth 2), cursor-dependent marker hiding and conflict handling
-  are not implemented. A new table/embed/code typed into a text run becomes a
-  widget only after a table save or reopening the editor. Rotation discards an
-  open table dialog's unsaved cells.
+  A table save reconciles field by field: a field whose text is unchanged keeps
+  its cursor and selection; a field whose source changed takes the new text, so
+  a table edit cannot leave stale text behind. There is no document-level undo.
+  Table rows, columns and alignment cannot be edited; the cell editor rewrites
+  existing cells only. Code has no syntax highlighting; embed editing (depth 2),
+  cursor-dependent marker hiding and conflict handling are not implemented. A
+  new table/embed/code typed into a text run becomes a widget only after a table
+  save or reopening the editor. Rotation discards an open table dialog's unsaved
+  cells.
 - External changes disable the table editor, but the text draft still
   auto-saves; resolution stays in the node app (C-11).
 

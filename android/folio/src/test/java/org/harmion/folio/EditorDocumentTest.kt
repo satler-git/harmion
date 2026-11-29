@@ -162,16 +162,6 @@ class EditorDocumentTest {
     }
 
     @Test
-    fun `shape comparison ignores content`() {
-        val doc = Document(listOf(table(0, 6)))
-        val a = editorSegments(doc, "| a |\n")
-        val b = editorSegments(doc, "| b |\n")
-
-        assertTrue(sameShape(a, b))
-        assertTrue(!sameShape(a, editorSegments(Document(listOf(paragraph(0, 1))), "x")))
-    }
-
-    @Test
     fun `an empty body still has one text run`() {
         assertEquals(listOf(TextSegment(0, 0)), editorSegments(Document(emptyList()), ""))
     }

@@ -29,12 +29,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
-import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -42,7 +40,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.res.stringResource
@@ -521,22 +518,6 @@ private fun CodeEditor(
     )
 }
 
-private fun initialTexts(
-    segments: List<EditorSegment>,
-    body: String,
-): SnapshotStateList<TextFieldValue> =
-    mutableStateListOf<TextFieldValue>().apply {
-        segments.forEach { segment ->
-            val text =
-                when (segment) {
-                    is TextSegment -> body.substring(segment.start, segment.end)
-                    is CodeSegment -> body.substring(segment.start, segment.end)
-                    is WidgetSegment -> ""
-                }
-            add(TextFieldValue(text, TextRange(text.length)))
-        }
-    }
-
 @Composable
 private fun EditorScreen(
     page: Page,
@@ -558,12 +539,12 @@ private fun EditorScreen(
                 ?: listOf(TextSegment(0, baseBody.length)),
         )
     }
-    var texts by remember(editSession) { mutableStateOf(initialTexts(segments, baseBody)) }
+    val texts = remember(editSession) { initialTexts(segments, baseBody) }
     var editingTable by remember { mutableStateOf<Pair<DocBlock.Table, String>?>(null) }
     var tableError by remember { mutableStateOf(false) }
     val host = remember(page, baseBody) { page.copy(body = baseBody) }
     val initialFocus = remember { FocusRequester() }
-    val initialText = segments.indexOfLast { it is TextSegment || it is CodeSegment }
+    val initialText = segments.indexOfLast { it is TextSegment }
     LaunchedEffect(editSession) {
         if (initialText >= 0) initialFocus.requestFocus()
     }
@@ -712,9 +693,9 @@ private fun EditorScreen(
                         runCatching { Documents.parse(updated) }.getOrNull()
                             ?.let { editorSegments(it, updated) }
                             ?: listOf(TextSegment(0, updated.length))
-                    if (!sameShape(segments, newSegments)) {
-                        texts = initialTexts(newSegments, updated)
-                    }
+                    val reconciled = reconcileTexts(texts, newSegments, updated)
+                    texts.clear()
+                    texts.addAll(reconciled)
                     baseBody = updated
                     segments = newSegments
                     onChange(updated)

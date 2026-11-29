@@ -130,7 +130,6 @@ fun layoutEditor(
                 if (out.isNotEmpty() && out[out.length - 1] != '\n' && segment.separatorLength == 0) {
                     out.append('\n')
                 }
-                starts[index] = out.length + segment.separatorLength
                 if (segment.separatorLength > 0) {
                     out.append(baseBody, segment.separatorStart, segment.start)
                 }
@@ -147,17 +146,6 @@ fun layoutEditor(
 
 fun assembleBody(baseBody: String, segments: List<EditorSegment>, texts: List<String>): String =
     layoutEditor(baseBody, segments, texts).body
-
-/** True when both segment lists have the same editable/fixed shape. */
-fun sameShape(a: List<EditorSegment>, b: List<EditorSegment>): Boolean =
-    a.size == b.size &&
-        a.indices.all { index ->
-            when (a[index]) {
-                is TextSegment -> b[index] is TextSegment
-                is CodeSegment -> b[index] is CodeSegment
-                is WidgetSegment -> b[index] is WidgetSegment
-            }
-        }
 
 /** The widget's content start in the assembled body, after text edits. */
 fun editorOffset(
