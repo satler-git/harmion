@@ -626,12 +626,24 @@ fn parse_cells(content: &str, line_start: usize) -> Vec<TableCell> {
         .into_iter()
         .map(|(start, end)| {
             let raw = &content[start..end];
-            let lead = raw.len() - raw.trim_start().len();
-            let trail = raw.len() - raw.trim_end().len();
-            TableCell {
-                text: raw.trim().to_owned(),
-                start: line_start + start + lead,
-                end: line_start + end - trail,
+            let text = raw.trim();
+            if text.is_empty() {
+                // A whitespace-only cell has no text to span. Keep a zero-width
+                // position at the end of the cell so `start <= end` holds.
+                let at = line_start + start + (raw.len() - raw.trim_start().len());
+                TableCell {
+                    text: String::new(),
+                    start: at,
+                    end: at,
+                }
+            } else {
+                let lead = raw.len() - raw.trim_start().len();
+                let trail = raw.len() - raw.trim_end().len();
+                TableCell {
+                    text: text.to_owned(),
+                    start: line_start + start + lead,
+                    end: line_start + end - trail,
+                }
             }
         })
         .collect()
@@ -866,6 +878,27 @@ mod tests {
             }
         }
         assert_eq!((doc.blocks[0].start_line, doc.blocks[0].end_line), (1, 3));
+    }
+
+    #[test]
+    fn whitespace_cells_have_zero_width_spans() {
+        let body = "| |   | b |\n|---|---|---|\n| || |\n";
+        let doc = parse_document(body).unwrap();
+        let BlockKind::Table(table) = &doc.blocks[0].kind else {
+            panic!("expected table");
+        };
+        let cells = &table.rows[0].cells;
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells[0].text, "");
+        assert_eq!(cells[0].start, cells[0].end);
+        assert_eq!(cells[1].text, "");
+        assert_eq!(cells[1].start, cells[1].end);
+        assert_eq!(cells[2].text, "b");
+        assert_eq!(&body[cells[2].start..cells[2].end], "b");
+        for cell in &table.rows[1].cells {
+            assert_eq!(cell.text, "");
+            assert_eq!(cell.start, cell.end);
+        }
     }
 
     #[test]

@@ -149,6 +149,7 @@ fn row_json(cursor: &mut Utf16Cursor<'_>, row: &TableRow) -> Value {
         .map(|cell| {
             let start = cursor.at(cell.start);
             let end = cursor.at(cell.end);
+            debug_assert!(start <= end, "cell span is inverted: {start}..{end}");
             json!({"text": &cell.text, "start": start, "end": end})
         })
         .collect::<Vec<_>>();
@@ -265,6 +266,72 @@ mod tests {
         // A caller that hands offsets out of order still gets the true count.
         assert_eq!(cursor.at(0), 0);
         assert_eq!(cursor.at(7), 3);
+    }
+
+    #[test]
+    fn every_cell_span_matches_its_text() {
+        for body in [
+            "| a | b |\n|---|---|\n| 1 | 2 |\n",
+            "| |   | b |\n|---|---|---|\n| || |\n",
+            "| あ | 😀 |\n|---|---|\n| | 2 |\n",
+        ] {
+            let json = parsed(body);
+            let blocks = json["blocks"].as_array().expect("blocks");
+            for block in blocks {
+                for row in block["rows"].as_array().into_iter().flatten() {
+                    for cell in row["cells"].as_array().into_iter().flatten() {
+                        let start = cell["start"].as_u64().expect("start");
+                        let end = cell["end"].as_u64().expect("end");
+                        let text = cell["text"].as_str().expect("text");
+                        assert!(start <= end, "{body:?}: {start}..{end}");
+                        assert_eq!(
+                            end - start,
+                            text.encode_utf16().count() as u64,
+                            "{body:?}: {cell}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contract_fixture_matches_the_serializer() {
+        const BODY: &str = r#"# あ
+
+😀
+
+> q
+
+- b
+1. o
+
+```rust
+x
+```
+
+| a | 😀 |
+|---|---|
+| | 2 |
+
+!```hledger
+x
+```
+
+![[id:abc|L]]
+
+!{{ q }}
+
+![p/q(x)]
+"#;
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../android/sdk/src/test/resources/document-contract.json"
+        ))
+        .expect("fixture is json");
+        assert_eq!(fixture["body"].as_str(), Some(BODY));
+        let expected = &fixture["expected"];
+        let actual: Value = serde_json::from_str(&parse_document(BODY)).expect("json");
+        assert_eq!(&actual, expected);
     }
 
     #[test]

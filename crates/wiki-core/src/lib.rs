@@ -52,10 +52,10 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Resolve a preset to its highlighting language and default kinds.
-pub fn resolve_preset(preset: &str) -> (&'static str, &'static [&'static str]) {
+pub fn resolve_preset(preset: &str) -> (&str, &'static [&'static str]) {
     match preset {
         "hledger" | "ledger" => ("ledger", &["ledger"]),
-        _ => (Box::leak(preset.to_owned().into_boxed_str()), &[]),
+        _ => (preset, &[]),
     }
 }
 

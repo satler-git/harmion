@@ -105,12 +105,12 @@ jobs:
             gradle --no-daemon -PharmionRustAbis=arm64-v8a :sdk:testDebugUnitTest :folio:testDebugUnitTest
           '
 
-      - name: Folio lint
+      - name: SDK and Folio lint
         run: |
           set -euo pipefail
           nix develop .#android --command bash -euo pipefail -c '
             cd android
-            gradle --no-daemon -PharmionRustAbis=arm64-v8a :folio:lintDebug
+            gradle --no-daemon -PharmionRustAbis=arm64-v8a :sdk:lintDebug :folio:lintDebug
           '
 
   worker:

@@ -1,0 +1,166 @@
+{
+  "body": "# あ\n\n😀\n\n> q\n\n- b\n1. o\n\n```rust\nx\n```\n\n| a | 😀 |\n|---|---|\n| | 2 |\n\n!```hledger\nx\n```\n\n![[id:abc|L]]\n\n!{{ q }}\n\n![p/q(x)]\n",
+  "expected": {
+    "blocks": [
+      {
+        "end": 4,
+        "endLine": 1,
+        "kind": "heading",
+        "level": 1,
+        "start": 0,
+        "startLine": 1,
+        "text": "あ"
+      },
+      {
+        "end": 8,
+        "endLine": 3,
+        "kind": "paragraph",
+        "start": 5,
+        "startLine": 3,
+        "text": "😀"
+      },
+      {
+        "end": 13,
+        "endLine": 5,
+        "kind": "quote",
+        "start": 9,
+        "startLine": 5,
+        "text": "q"
+      },
+      {
+        "depth": 0,
+        "end": 18,
+        "endLine": 7,
+        "indent": 0,
+        "kind": "bullet",
+        "marker": {
+          "char": "-",
+          "type": "bullet"
+        },
+        "start": 14,
+        "startLine": 7,
+        "text": "b"
+      },
+      {
+        "depth": 0,
+        "end": 23,
+        "endLine": 8,
+        "indent": 0,
+        "kind": "bullet",
+        "marker": {
+          "delimiter": ".",
+          "number": 1,
+          "type": "ordered"
+        },
+        "start": 18,
+        "startLine": 8,
+        "text": "o"
+      },
+      {
+        "closed": true,
+        "end": 38,
+        "endLine": 12,
+        "info": "rust",
+        "kind": "code",
+        "language": "rust",
+        "start": 24,
+        "startLine": 10,
+        "text": "x"
+      },
+      {
+        "align": [
+          "none",
+          "none"
+        ],
+        "end": 68,
+        "endLine": 16,
+        "kind": "table",
+        "rows": [
+          {
+            "cells": [
+              {
+                "end": 42,
+                "start": 41,
+                "text": "a"
+              },
+              {
+                "end": 47,
+                "start": 45,
+                "text": "😀"
+              }
+            ],
+            "line": 14
+          },
+          {
+            "cells": [
+              {
+                "end": 62,
+                "start": 62,
+                "text": ""
+              },
+              {
+                "end": 65,
+                "start": 64,
+                "text": "2"
+              }
+            ],
+            "line": 16
+          }
+        ],
+        "start": 39,
+        "startLine": 14
+      },
+      {
+        "body": "x",
+        "closed": true,
+        "embed": "fence",
+        "end": 87,
+        "endLine": 20,
+        "kind": "embed",
+        "spec": {
+          "id": null,
+          "kinds": [
+            "ledger"
+          ],
+          "language": "ledger",
+          "preset": "hledger"
+        },
+        "start": 69,
+        "startLine": 18
+      },
+      {
+        "embed": "page",
+        "end": 102,
+        "endLine": 22,
+        "fragment": null,
+        "id": "abc",
+        "kind": "embed",
+        "label": "L",
+        "raw": "id:abc|L",
+        "start": 88,
+        "startLine": 22,
+        "title": null
+      },
+      {
+        "embed": "query",
+        "end": 112,
+        "endLine": 24,
+        "kind": "embed",
+        "start": 103,
+        "startLine": 24,
+        "text": "q"
+      },
+      {
+        "args": "x",
+        "embed": "interpreter",
+        "end": 123,
+        "endLine": 26,
+        "kind": "embed",
+        "provider": "p/q",
+        "start": 113,
+        "startLine": 26
+      }
+    ],
+    "ok": true
+  }
+}

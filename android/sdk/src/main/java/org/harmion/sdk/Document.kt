@@ -113,8 +113,16 @@ object Documents {
 
 internal fun documentFromJson(raw: String): Document =
     nativeReply(raw) { json ->
-        val blocks = json.optJSONArray("blocks") ?: JSONArray()
-        Document(List(blocks.length()) { blockFromJson(blocks.getJSONObject(it)) })
+        try {
+            val blocks =
+                json.optJSONArray("blocks")
+                    ?: throw HarmionException("parse_error", "document has no blocks")
+            Document(List(blocks.length()) { blockFromJson(blocks.getJSONObject(it)) })
+        } catch (error: HarmionException) {
+            throw error
+        } catch (error: Exception) {
+            throw HarmionException("parse_error", "malformed document: ${error.message}", error)
+        }
     }
 
 private fun blockFromJson(json: JSONObject): Block {
@@ -204,13 +212,16 @@ private fun markerFromJson(json: JSONObject): ListMarker =
     }
 
 private fun alignments(json: JSONObject): List<Alignment> {
-    val array = json.optJSONArray("align") ?: return emptyList()
+    val array =
+        json.optJSONArray("align")
+            ?: throw HarmionException("parse_error", "table has no alignment")
     return List(array.length()) {
-        when (array.getString(it)) {
+        when (val value = array.getString(it)) {
+            "none" -> Alignment.NONE
             "left" -> Alignment.LEFT
             "center" -> Alignment.CENTER
             "right" -> Alignment.RIGHT
-            else -> Alignment.NONE
+            else -> throw HarmionException("parse_error", "unknown alignment: $value")
         }
     }
 }
@@ -235,5 +246,4 @@ private fun tableRows(array: JSONArray): List<TableRow> =
 
 private fun strings(array: JSONArray): List<String> = List(array.length()) { array.getString(it) }
 
-private fun JSONObject.stringOrNull(key: String): String? =
-    if (isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }
+private fun JSONObject.stringOrNull(key: String): String? = if (isNull(key)) null else optString(key)
