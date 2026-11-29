@@ -1,29 +1,30 @@
-# Wiki アプリ要件定義（草案）
+# Folio アプリ要件定義
 
-状態: 草案。UI の分担・スニペット変換の契機・埋め込み構文・query 構文・添付・階層・競合UXは未決。
-更新日: 2026-11-22
-対象: Harmion 上で動く最初の実用アプリ「Wiki」
+状態: 要件
+対象: Harmion 上で動く最初の実用アプリ「Folio」（Desktop と Android）
+最終更新: 2026-11-29
+正となる実装: 未実装（[android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)）
 関連: [現時点の仕様](../../core/requirements.md) / [App API](../../core/app-api.md) / [Interpreter v1](../../../contracts/interpreter-v1.md) / [標準検索の草案](../../core/search.md) / [Architecture](../../core/architecture.md)
 
 ## 0. 要約
 
-- 単一所有者の個人 Wiki。ページもスニペットも1つの Content（kind `wiki`）として保存し、ページ本文は Markdown、スニペットは任意の形式。
-- **閲覧・検索・バックリンク・埋め込み・競合解決は GUI シェル**、**本文の編集は Neovim** が担当する。WebUI は fallback（§9）。
+- 単一所有者の個人 Folio。ページもスニペットも1つの Content（kind `wiki`）として保存し、ページ本文は Markdown、スニペットは任意の形式。
+- **閲覧・検索・バックリンク・埋め込み・競合の表示は GUI シェルと Android**、**本文の編集は GUI・Android・Neovim** が担当する（D-17・D-28）。競合の解決はノードアプリで行う（D-42）。WebUI は fallback（§9）。
 - 本文にはリンク `[[...]]`、取り込み `![[...]]`、解釈 `![provider/name(args)]` を書ける。解決結果は本文へ書き戻さない（§5）。
-- **取り込んだドキュメントは、取り込み元のページから編集を開始できる**。編集は Neovim で行い、埋め込み先の Content に保存する。コピーを作らない（§5.3）。
+- **取り込んだドキュメントは、取り込み元のページから編集を開始できる**。編集は GUI・Android・Neovim で行い、埋め込み先の Content に保存する。コピーを作らない（§5.3）。
 - **`!` 付きフェンスで明示したブロックだけを自動で snippet Content に抽出し、埋め込みとして扱う**。フェンスの preset から言語と kind を決め、通常のコードブロックはインラインのまま。文書は二重に持たず、ホストページから編集できる（§5.4）。
-- 解釈は Harmion の Interpreter を呼ぶ。Wiki は他の provider を呼ぶだけでなく、**自身も `wiki/backlinks` などの Interpreter を提供する**（§5.5、§5.10）。
-- v1 は GUI シェル、external Neovim（Neovide / terminal）の編集、編集可能な埋め込み、スニペット、解釈の呼び出しと提供、検索、タグ、競合、エクスポート。
-- v1 でやらない: 共同編集、公開サイト、バイナリ添付、WYSIWYG、過去版の閲覧UI、MCP の直接実装、Android ネイティブ。
+- 解釈は Harmion の Interpreter を呼ぶ。Folio は他の provider を呼ぶだけでなく、**自身も `wiki/backlinks` などの Interpreter を提供する**（§5.5、§5.10）。
+- v1 は GUI シェル、Android アプリ（Compose）、external Neovim（Neovide / terminal）の編集、編集可能な埋め込み、スニペット、解釈の呼び出しと提供、検索、タグ、競合、エクスポート。
+- v1 でやらない: 共同編集、公開サイト、WYSIWYG、過去版の閲覧UI、MCP の直接実装。
 - 最大の未決: external Neovim の統合 UX（§9）、LSP の範囲（§8.3）、スニペット正規形の運用（§5.4）、Interpreter 契約の変更範囲（§5.5）、スナップショット（§5.7）。
 
 ## 1. 目的と成功条件
 
-Harmion の最初の実用アプリとして、日常的に使える個人 Wiki を作る。テキストを保存するだけでなく、**他のアプリの解釈を本文に埋め込み、埋め込んだ文書をその場から開いて編集できる（編集は Neovim）**ことを中核に置く。同時に、App API の Query・Subscribe・編集トークン・競合・権限・Interpreter を実地で検証する。
+Harmion の最初の実用アプリとして、日常的に使える個人 Folio を作る。テキストを保存するだけでなく、**他のアプリの解釈を本文に埋め込み、埋め込んだ文書をその場から開いて編集できる（編集は Neovim）**ことを中核に置く。同時に、App API の Query・Subscribe・編集トークン・競合・権限・Interpreter を実地で検証する。
 
 | # | 成功条件 |
 |---|---|
-| G1 | 日常のメモ・調査を Wiki に書ける（週3日以上、1日数ページ編集） |
+| G1 | 日常のメモ・調査を Folio に書ける（週3日以上、1日数ページ編集） |
 | G2 | 2端末の並行編集で内容が消えない。すべての候補が取得でき、手動で解決できる |
 | G3 | ネットワーク断が1日続いても編集でき、復帰後に両端末の変更が残る |
 | G4 | 1万ページ・本文合計50MBで、起動3秒以内、検索150ms以内、ページ表示100ms以内 |
@@ -34,20 +35,20 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 | G9 | 埋め込みの結果は本文に混入しない。ソースが常に正本で、再計算・削除ができる |
 | G10 | 取り込んだページ・スニペットを、取り込み元のページから編集できる。コピーが増えない |
 | G11 | `!` 付きフェンスで明示した文書だけが自動でスニペットになり、preset から言語と kind が付く。ホストページから開いて編集でき、本文が二重管理されない |
-| G12 | Wiki 自身が少なくとも1つの Interpreter（`wiki/backlinks`）を提供し、他アプリから呼べる。自分の UI と同じ結果を返す |
+| G12 | Folio 自身が少なくとも1つの Interpreter（`wiki/backlinks`）を提供し、他アプリから呼べる。自分の UI と同じ結果を返す |
 | G13 | 全件を対象にする解釈が64件で打ち切られない。契約変更後は1回の論理呼び出しで渡し、旧契約では partial を明示する |
 | G14 | external Neovim（Neovide / terminal）が GUI と一貫した UX で統合される。フォーカス・保存状態・競合表示が行き来する |
 
 ## 2. 利用者・環境
 
 - 所有者1人。共有・共同編集・公開はしない。認可は Harmion の Read/Write（kind `wiki`）に従う。
-- 主端末は Linux デスクトップ。GUI シェルと external Neovim（Neovide または terminal）を並べて使う。GUI への埋め込みは v1 では行わない。
+- 主端末は Linux デスクトップ。GUI シェルで編集し、external Neovim（Neovide または terminal）も並べて使える。Android（ノード内蔵）からも同じ Content を編集する（D-17・D-28）。
 - WM は niri を想定するが、連携は任意（off 可能）。Windows は現時点で対象外。
 - 日本語入力は Neovim 上では **SKK**、GUI の入力欄（タイトル・検索・タグ）は OS の IME を使う。
-- 将来 Android（ノード内蔵）と Android 向け Wiki。v1 の対象外。
+- Android（ノード内蔵）と Android 向け Folio も v1 の対象（D-17・D-28）。
 - 同時起動は通常1〜2台。常時接続ではない。各端末のローカルノードが書込みを受理する。
 - 1ページの典型は2〜20KB。保存要求全体の上限は 1MiB（本文＋属性）。
-- provider（解釈の提供元）は別アプリ、別プロセス、または Wiki 自身。常時起動を前提にしない。
+- provider（解釈の提供元）は別アプリ、別プロセス、または Folio 自身。常時起動を前提にしない。
 
 ## 3. スコープ
 
@@ -55,12 +56,12 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 
 - GUI シェル: ページ一覧、閲覧、検索、バックリンク、埋め込み表示、競合、設定（UI 分担は M0 で確定）
 - external Neovim（Neovide / terminal）の統合: フォーカス、Content のオープン、保存状態、競合表示
-- ページ、Wikiリンク、バックリンク
+- ページ、Folioリンク、バックリンク
 - ページ・見出しの取り込みと、取り込み元からの編集
 - `!` 付きフェンスの自動スニペット化（preset から言語・kind を決定）と、ホストページから開いて編集（Neovim）
 - コードスニペットの syntax highlight（`language` に応じる。未知の言語はプレーンテキスト）
 - Interpreter の解釈の埋め込みと呼び出し結果の表示
-- Wiki 自身の Interpreter 提供（`wiki/backlinks` / `wiki/outline` / `wiki/transclude` を Must）
+- Folio 自身の Interpreter 提供（`wiki/backlinks` / `wiki/outline` / `wiki/transclude` を Must）
 - 全件解釈（Interpreter 契約の変更、ストリーミング）
 - 全文検索（日本語の部分一致を含む）、タグ
 - 競合の検知・比較・手動解決
@@ -90,7 +91,6 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 - Mermaid、添付画像、PDF/印刷
 - ページテンプレート、デイリーノート
 - 名前付きの解釈結果の参照（`[!name]`）
-- Android アプリ（WebView 再利用または Compose）
 
 ### 3.4 Won't（v1ではやらない）
 
@@ -101,7 +101,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 - サーバー側全文検索（Harmion の `Search` は草案）
 - アプリからの過去版閲覧・ゴミ箱（履歴 API がない）
 - provider の自動起動・D-Bus 的な service activation（Harmion 側の将来機能）
-- MCP を Wiki プロセス内で実装すること
+- MCP を Folio プロセス内で実装すること
 - プラグイン機構、AI 生成
 - Windows 版の最適化（現時点では対象外）
 
@@ -121,7 +121,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 | `schema` | 整数 | ○ | スキーマ版。v1 は `1` |
 | `title` | 文字列 | ○ | 表示タイトル。一意でなくてよい（§4.5） |
 | `tags` | 文字列の配列 | - | 順序なし・重複なしとしてアプリが解釈 |
-| `aliases` | 文字列の配列 | - | Wikiリンク解決の別名 |
+| `aliases` | 文字列の配列 | - | Folioリンク解決の別名 |
 | `created_at` | 整数（UTC µs） | - | アプリが初回保存時に設定 |
 | `workspace` | 文字列 | - | アプリ内の絞り込み用。権限境界ではない |
 | `format` | 文字列 | - | snippet の preset（`hledger` / `rust` / `ledger` など、`type=snippet`） |
@@ -161,7 +161,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 
 ### 4.5 タイトルの一意性と重複
 
-- タイトルは一意でなくてよい。Wikiリンクの解決で複数候補があれば選択 UI を出す。
+- タイトルは一意でなくてよい。Folioリンクの解決で複数候補があれば選択 UI を出す。
 - オフラインの2端末が同名ページを別々に作成すると、別 Content として2ページできる。Harmion はタイトルで統合しない。
 - 同期後に「同名・同別名のページ」を検出し、統合を提案する（リンクの付け替え、片方の削除、別名化）。自動統合はしない。
 - 重複検出はローカル索引で行い、統合はユーザーの明示操作にする。
@@ -172,6 +172,8 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 - 理由: Harmion v1 にバイナリ保存がない、保存要求全体が 1MiB 上限、base64 埋め込みは同期・検索・可搬性を損なう。
 - 端末ローカルの `assets/` に置く方式は同期されず、データが端末に閉じるため v1 では採用しない。
 - Harmion にバイナリ保存が入った時点で `wiki/attachment` を設計する（§15）。
+
+> **2026-11-28 変更**: 既存の画像資産を移行するため、**画像だけ**の添付を導入する方向に決めた。基盤側の要件は [添付（バイナリ）](../../core/attachments.md)。バイト列は CAS に置き、`kind=attachment` の Content から参照する。PDF は対象外。
 
 ### 4.7 スキーマ版
 
@@ -197,7 +199,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 
 ### 5.1 リンク
 
-- 本文中の `[[...]]` を Wiki リンクとして扱う。
+- 本文中の `[[...]]` を Folio リンクとして扱う。
 - 正規形は Content ID 参照（`[[id:<hex>|<表示名>]]`）。保存時にタイトル・別名から ID へ解決して正規化する。
   - ID 正規形の理由: タイトル変更で壊れない、同名ページを区別できる、削除・復元でも同一性が保たれる。
   - 入力は `[[タイトル]]`、`[[タイトル|表示名]]`、`[[id:...]]` を受ける。
@@ -210,6 +212,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 ### 5.2 取り込み（transclusion）
 
 - ページ全体 `![[id]]`、見出し `![[id#見出し]]` を Must、ブロック `![[id#^block]]` を Should とする。
+- **`![[...]]` の展開結果は Folio 構文として解釈して表示する。** リンク・Markdown・入れ子の取り込みを解決する。解釈しない生の文書は `!` 付きフェンス（§5.4）を使う。
 - 表示時に現在の Read 権限で解決する。読めない場合は本文を出さず「参照不可」とだけ表示する。
 - 再帰は深さ3まで。循環を検出して打ち切る。1ページあたりの展開量（文字数・件数）に上限を設ける。
 - オフラインでも購読キャッシュから解決できる。キャッシュにない場合はプレースホルダを出す。
@@ -218,22 +221,30 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 
 ### 5.3 編集可能な取り込み
 
-- **取り込まれた Content は、取り込み元のページから編集を開始できる**。編集は Neovim で行い、ユーザーは「コピーを編集している」のか「元を編集している」のかを意識しない。
+> **2026-11-28 改訂**: 編集面・深さ・「ソースを開く」の3点を変更した（D-17・D-28・D-30・D-32・D-34）。以下は改訂後の記述。
+
+- **取り込まれた Content は、取り込み元のページから編集できる**。ユーザーは「コピーを編集している」のか「元を編集している」のかを意識しない。
 - 編集は埋め込み先 Content の更新として保存する。ホストページの body は変更しない。コピーを作らない。
-- 編集は、ホストページから離れずに開く隣接の Neovim で行う。GUI 内にエディタを埋め込まず、別ページへ遷移するだけの導線も不可（§16 D5）。
-- 深さ1の取り込みを編集可能とする。深さ2以上の取り込みは読み取り専用とし、「ソースを開く」で編集する。
+- 編集面は **GUI と Android**。描画しながら編集し、埋め込みは展開したままその場で編集する（D-30）。Neovim は別 pane で維持するが、一枚の面では編集しない（D-28）。
+- **深さ2まで編集できる。深さ3は展開して読み取り専用、深さ4以上は「深すぎる」と表示してページとして開く**（D-34、2026-11-29）。開いたページでは深さが1つ減った状態で編集する。
+- **「ソースを開く」は提供しない。** すべての編集がそこへ逃げるため（D-32）。代わりに**「リンク解除」**を提供し、解除のときに「本文を残して独立した Content にする」か「参照だけを外す」かを確認する。
 - 埋め込み先に Write 権限がない場合は読み取り専用。ロックを表示し、編集操作を無効にする。
 - 同じ Content が1ページ内の複数箇所に埋め込まれる場合、編集バッファを共有し、編集を全箇所へ反映する。
-- 外部更新が dirty な編集を上書きしない。更新あり・競合を表示し、ユーザーの操作で取り込む。
-- 保存は Content ごとに独立。ホストページと埋め込み先を1つの更新として原子的に保存しない。成功・失敗を Content 単位で表示する。
+- 外部更新が未保存の編集を上書きしない。競合は**ノードアプリの競合画面**で解決し、Folio は競合を検出した Content の自動保存を止める。解決後に下書きを保存するかだけ確認する（D-42、C-11）。
+- **保存はユーザーに意識させない。** 編集は自動で保存し、失敗したときだけ知らせる（D-33）。Content 単位で結果を持つが、通常は「どの Content を保存するか」をユーザーに選ばせない。まとめて確定する操作は、原子的な保存（C-8）が入ってから提供する。
 - 新しいスニペットを参照する場合は、スニペットを作成してから参照を保存する。逆順で失敗した場合は孤児を検出し、再リンクを提案する。
-- 埋め込み先が削除された場合はプレースホルダを出す。自動復元はしない。管理ツールでの復元を案内する。
-- 常に「ソースを開く」操作を提供する。
+- 埋め込み先が削除された場合はプレースホルダを出す。自動復元はしない。管理ツールでの復元を案内する。タイトル参照が解決できない場合は未作成として扱い、本文を書いたらそのタイトルのページを作って id に正規化する（2026-11-29）。
 - 例: ledger のジャーナルページを `![[id]]` で取り込んだページで、ジャーナルの1行を直すと、元のジャーナルページが更新される。ホストページの body は変わらない。
 
 ### 5.4 埋め込みブロックとスニペット
 
 - 文芸的プログラミングのため、本文中に他アプリ向けの文書（コード、ledger、query など）を埋め込める。埋め込まれた文書は、ホストページ上でそのまま編集できる（§5.3）。
+- **フェンスの中身は Folio 構文として解釈しない。** Markdown も解釈しない。シンタックスハイライトだけを行う。解釈して表示したいものは `![[...]]`（§5.2）を使う。この2つで「解釈する埋め込み」と「生の文書の埋め込み」を分ける。
+- **参照の正規形は `<preset>|<kinds>||<id>` のフェンスで、本文を持たない。** 編集するときは、参照先の本文をフェンス内に補完して表示する（D-31）。
+- **id の有無で扱いを分ける。**
+  - id が存在する Content を指す → **既存の文書の参照**。本文は参照先のもので、編集は参照先への更新になる。
+  - id がない、または存在しない id を指す → **作成対象**。保存時に新しい snippet を作り、フェンスを正規形（id 付き）へ置き換える。
+- 既に別の Content として保存されている文書を、別のページから参照して編集できる。普通のコードブロックを `!` で昇格させる場合も同じ形になる。
 - 著者は **`!` 付きフェンス**（開きフェンスの直前に `!` を置く）で埋め込みブロックを書く。フェンス情報は `<preset>[|<kind>[,<kind>...]]`。
   - preset `ledger` だけを書くと、言語 `ledger`、kind `ledger` になる。
   - `hledger|ledger,free` と書くと、preset `hledger`、言語 `ledger`、kinds `ledger`, `free` になる。
@@ -261,7 +272,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 - snippet は kind `wiki` + フェンスの kinds。`wiki/type=snippet`、属性は `format`（preset）、`language`（ハイライト言語）、`name`、`filename`、`title`。
 - **kind の付与には Write 権限が必要**。grant にない kind を含む変換は失敗し、元のフェンスをインラインのまま保持する。欠けている kind を表示し、grant の追加を促す。無言で kind を落とさない。
 - Harmion の Write Filter は any-kind のため、`wiki` を含むだけで他の kind を付けられる可能性がある。アプリ側でも kind ごとの Write を検査し、プラットフォーム側の制約を要望する（§15）。
-- snippet は「他アプリ向けの文書」であり、Wiki はその意味を解釈しない。ledger の残高計算などは ledger provider の責務。
+- snippet は「他アプリ向けの文書」であり、Folio はその意味を解釈しない。ledger の残高計算などは ledger provider の責務。
 - snippet の編集はホストページから開いて行う（§5.3）。スニペット一覧、使用箇所、format / language / kind フィルタ、検索を提供する。
 - snippet を他のページへ埋め込むと、元の `format`/`language` のコードブロックとして表示する。二重管理しない。
 - snippet を解釈の入力として provider に渡せる（Should）。たとえば ledger 向け snippet を `ledger/balance` に渡して残高を表示する。入力の指定方法は未決（§16 D20）。
@@ -280,9 +291,9 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 - args は `key: value` の列と `query(...)`。値は文字列・数値・真偽・日付・配列。任意コードは評価しない。
 - 例: `![ledger/balance(query(before: 2026-11-16))]`
 - `query(...)` は Harmion の型付き Query のサブセットに変換する。v1 で扱う条件は kind、属性の eq / exists / 大小比較 / contains、最終編集時刻の範囲。暗黙の AND とし、or / not は Could。
-- 属性条件は namespace と key を指定できる。Wiki のタグは `tag:`、他アプリの属性は `attr(namespace/key) op value` のように書ける。日時はローカルタイムゾーンで解釈し、UTC µs に変換する。
-- Wiki は購読キャッシュ（全 wiki Content）または Query から対象を選び、可視 Content を ID と編集トークンで `interpreter-call` に渡す。provider にはトークンも Read 権限も渡らない。
-- Interpreter v1 の入力上限64件は全件解釈の妨げになるため、契約を変更する（v1 の改訂または v2）。件数上限を撤廃し、入力全体の論理上限を 128 MiB とする。Wiki は変更後の契約を前提に、全件を1回の論理呼び出しで渡す。
+- 属性条件は namespace と key を指定できる。Folio のタグは `tag:`、他アプリの属性は `attr(namespace/key) op value` のように書ける。日時はローカルタイムゾーンで解釈し、UTC µs に変換する。
+- Folio は購読キャッシュ（全 wiki Content）または Query から対象を選び、可視 Content を ID と編集トークンで `interpreter-call` に渡す。provider にはトークンも Read 権限も渡らない。
+- Interpreter v1 の入力上限64件は全件解釈の妨げになるため、契約を変更する（v1 の改訂または v2）。件数上限を撤廃し、入力全体の論理上限を 128 MiB とする。Folio は変更後の契約を前提に、全件を1回の論理呼び出しで渡す。
 - 入力は v1 からストリーミングで送る（チャンク、順序、完了、キャンセル、エラー）。合計が 128 MiB を超える場合は明示エラーとする。出力は v1 では単一の `display` / `data` とし、必要なら将来ストリーミングする。
 - 既存の64件以下の呼び出しは互換のまま通す。上限だけを拡張し、呼び出し側の既存実装を壊さない。
 - 移行期間中に旧契約のノードへ接続した場合だけ、64件ずつバッチ＋マージし、`partial` を明示する。無言の切り捨てをしない。
@@ -303,13 +314,13 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 | capacity | 同時実行上限。待機・再試行 |
 | provider error | code / message。詳細はログへ |
 
-- 同時実行はノード全体32件、アプリ8件。Wiki 側でもキューを持ち、画面外の埋め込みは遅延実行する。
+- 同時実行はノード全体32件、アプリ8件。Folio 側でもキューを持ち、画面外の埋め込みは遅延実行する。
 - タイムアウトは既定10秒、埋め込みごとに指定できる（100〜30,000ms）。ページを閉じたら cancel する。
 - 呼び出しは冪等ではない。再送で別の結果になり得ることを前提に、表示は「取得時点の結果」として扱う。
 
 ### 5.6 キャッシュと無効化
 
-- 埋め込み結果はローカル DB にキャッシュする。キーは provider 登録版、正規化した args、query 結果の Content 版、Wiki のスキーマ版。
+- 埋め込み結果はローカル DB にキャッシュする。キーは provider 登録版、正規化した args、query 結果の Content 版、Folio のスキーマ版。
 - 既定は stale-while-revalidate。ページを開くとキャッシュを即表示し、裏で再計算する。
 - TTL と手動更新を用意する。埋め込み単位で再実行できる。
 - 入力 Content の upsert / remove、provider の再登録・承認変更、grant 変更で無効化する。権限外になった内容のキャッシュは削除する。
@@ -335,16 +346,16 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 
 - provider の登録・承認はノードローカル。クラスタ全体で使えることを保証しない。端末ごとに「使える / 使えない」を表示する。
 - v1 は自動起動しない。未接続なら unavailable と起動の案内を出す。D-Bus 的な service activation は Harmion の将来機能として要望する（§15）。
-- Wiki は `call` と `provide` を要求する。`provide_names` に `wiki/backlinks` / `wiki/outline` / `wiki/transclude` を含め、統合接続の承認で provider 登録も確定する。`provide` は Read/Write を含意しない。
+- Folio は `call` と `provide` を要求する。`provide_names` に `wiki/backlinks` / `wiki/outline` / `wiki/transclude` を含め、統合接続の承認で provider 登録も確定する。`provide` は Read/Write を含意しない。
 - grant は `read:kind:wiki`、`write:kind:wiki`、snippet で使う kind の write、`call`、`provide`（`provide_names`）を含む。snippet の追加 kind は設定で許可したものだけを使う。
 - provider の一覧・説明・入出力 schema・default query・接続状態は `interpreter-list` / `interpreter-describe` から取得する。
 - 引数フォームを schema から生成するのは Should。v1 は手書きの引数と補完でよい。
-- MCP は v1 では Wiki が直接話さない。解釈の呼び出し経路は Harmion の Interpreter に一本化する。外部エージェント向けの MCP ブリッジは別プロセスで将来検討する。
+- MCP は v1 では Folio が直接話さない。解釈の呼び出し経路は Harmion の Interpreter に一本化する。外部エージェント向けの MCP ブリッジは別プロセスで将来検討する。
 
-### 5.10 Wiki が提供する Interpreter
+### 5.10 Folio が提供する Interpreter
 
-- Wiki は解釈の消費者であるだけでなく、提供元にもなる。`provide` 権限と `provide_names` を持ち、統合接続の承認で provider 登録も確定する。
-- provider は `wiki-server` 内のループとして動き、ノードへアプリ資格情報付きの WebSocket で attach する。入力は呼び出し元が渡した Content スナップショットだけで、Wiki 自身の Read/Write を provider に使わせない。書き込みもしない。
+- Folio は解釈の消費者であるだけでなく、提供元にもなる。`provide` 権限と `provide_names` を持ち、統合接続の承認で provider 登録も確定する。
+- provider は `wiki-server` 内のループとして動き、ノードへアプリ資格情報付きの WebSocket で attach する。入力は呼び出し元が渡した Content スナップショットだけで、Folio 自身の Read/Write を provider に使わせない。書き込みもしない。
 - 候補:
 
 | 名前 | 入力 | 出力 | 優先 |
@@ -354,15 +365,15 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 | `wiki/transclude` | ページと参照先 Content | 展開済みテキスト | Must |
 | `wiki/graph` | wiki Content 群 | ノード・エッジ | Could |
 
-- v1 は `wiki/backlinks`、`wiki/outline`、`wiki/transclude` を `provide_names` に入れる。backlinks は Wiki のバックリンク panel と同じ実装を使い、内部呼び出しと provider 経由の結果が一致することをテストする。provider 名の追加は grant 変更として所有者の承認が要る。
+- v1 は `wiki/backlinks`、`wiki/outline`、`wiki/transclude` を `provide_names` に入れる。backlinks は Folio のバックリンク panel と同じ実装を使い、内部呼び出しと provider 経由の結果が一致することをテストする。provider 名の追加は grant 変更として所有者の承認が要る。
 - `wiki/lint` は v1 の provider に含めない。リンク切れ・孤立ページは UI のローカル索引で計算する。
 - `wiki/transclude` は、対象ページと参照先（取り込み・スニペット）の Content をすべて受け取り、展開済みテキストを返す。参照の再帰は深さ3までとする。
 - default query は `{"kinds":["wiki"]}`。契約変更後はストリーミングで全件を1回の論理呼び出しとして処理する（§5.5）。旧契約のノードでは部分結果を `partial` として返し、呼び出し側がマージする。
 - provider の登録名は承認済みで一意。同名の別 provider は所有者の明示的な置換が要る。
 - ライフサイクルは `wiki-server` に従う。server が落ちると provider も unavailable。自動起動はしない。
 - `provide` は Read/Write を含意しない。provider は渡されたスナップショットだけを計算し、ID から取り直さない。
-- 他のアプリが Wiki の解釈を使う例: ledger アプリが `wiki/backlinks` で関連ページを出す、など。
-- Wiki 自身の UI は内部実装を既定にし、provider 経由のセルフテストを用意する（Should）。結果が一致しなければ provider の不具合として扱う。
+- 他のアプリが Folio の解釈を使う例: ledger アプリが `wiki/backlinks` で関連ページを出す、など。
+- Folio 自身の UI は内部実装を既定にし、provider 経由のセルフテストを用意する（Should）。結果が一致しなければ provider の不具合として扱う。
 
 ### 5.11 初期構想との対応
 
@@ -375,14 +386,16 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 | コード／ledger などの文書の埋め込み、文芸的プログラミング | 埋め込みブロック（§5.4）と取り込み（§5.2） |
 | `!` 付きフェンスによる自動スニペット化 | §5.4 |
 | preset からの言語・kind の決定 | §5.4（`hledger` → language `ledger`、`hledger\|ledger,free` → kinds `ledger,free`） |
-| Wiki 自身の解釈提供 | §5.10（`wiki/backlinks` など） |
+| Folio 自身の解釈提供 | §5.10（`wiki/backlinks` など） |
 | D-Bus 的な service activation | v1 は手動起動。Harmion への要望（§15） |
 | MCP で外部連携 | 別プロセスのブリッジ。v1 対象外（§5.9） |
-| hledger・OCR・takusu | provider 側の責務。Wiki は解釈を呼ぶだけ |
+| hledger・OCR・takusu | provider 側の責務。Folio は解釈を呼ぶだけ |
 | 属性の `kind:` 接頭辞による分類 | 現行仕様の namespace / key を使う（§4.1） |
 | Android の Intent / ContentProvider | 将来の OS 統合。v1 対象外 |
 
 ## 6. 機能要件
+
+> **2026-11-28 改訂**: タグ機能（属性タグ・タグ画面・タグ絞り込み）を持たない（D-38）。タグ相当は**空のページへのリンク**で行う。FR-01・FR-09・FR-21・FR-22 の「タグ」はこの意味に読み替える。
 
 | ID | 要件 | 優先 | 受け入れ条件 |
 |---|---|---|---|
@@ -395,7 +408,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 | FR-07 | 編集中バッファのローカル下書きとクラッシュ復旧 | Must | 強制終了後に本文が戻る |
 | FR-08 | SKK（Neovim）と IME（GUI 入力欄）を妨げない | Must | 変換が途切れず、キーマップが誤発火しない |
 | FR-09 | 新規作成、タイトル変更、タグ編集、削除 | Must | 各操作が他項目を壊さない |
-| FR-10 | Wikiリンクの補完・解決・未解決リンクからの作成 | Must | `[[` で候補が出る |
+| FR-10 | Folioリンクの補完・解決・未解決リンクからの作成 | Must | `[[` で候補が出る |
 | FR-11 | バックリンク一覧 | Must | 本文変更が索引へ反映される |
 | FR-12 | ページ・見出しの取り込み | Must | 参照先の変更が表示に反映される |
 | FR-13 | 取り込んだ Content をホストページから編集 | Must | 保存先が埋め込み先になり、コピーが増えない |
@@ -425,7 +438,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 | FR-37 | `!` フェンスの preset から言語・kind を決定 | Must | `ledger` → kind `ledger`、`hledger\|ledger,free` → language `ledger` / kinds `ledger,free` |
 | FR-38 | 正規形 `preset\|kinds\|\|id` の生成と、再オープン時の編集（Neovim） | Must | 次回開いても同じ形で編集できる |
 | FR-39 | snippet の kind 付与時の Write 権限検査 | Must | 権限不足ならインライン保持し、欠けた kind を表示する |
-| FR-40 | Wiki 自身の Interpreter 提供（`wiki/backlinks` / `wiki/outline` / `wiki/transclude`） | Must | 他アプリから呼べる。UI と結果が一致する |
+| FR-40 | Folio 自身の Interpreter 提供（`wiki/backlinks` / `wiki/outline` / `wiki/transclude`） | Must | 他アプリから呼べる。UI と結果が一致する |
 | FR-41 | ストリーミングで全件を1回の論理呼び出しとして渡す（上限128 MiB） | Must | 1万件・50MBでも無言の打ち切りがない |
 | FR-42 | external Neovim（Neovide / terminal）の統合 UX | Must | フォーカス・保存状態・競合が行き来する |
 | FR-43 | provider 登録名の一意性と置換承認 | Must | 同名の別 provider を所有者が明示的に置換できる |
@@ -472,7 +485,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Wiki 
 - Obsidian: ローカルファイル感、バックリンク、クイックオープン、埋め込み、グラフ、タグ。
 - Scrapbox: フラットなページ、リンク補完、2-hop リンク、インクリメンタル検索、プロジェクトの流れ。
 - 共通して、**GUI は読む・探す・つながりを見る画面**にする。本文の編集は Neovim に分離し、GUI にエディタを埋め込まない。タイトル・タグ・プロパティなど最小限の入力だけを GUI に置く。
-- その画面で編集しないことが、この Wiki の面白さになる。編集したいときは、同じ Content を隣の Neovide で開く。
+- その画面で編集しないことが、この Folio の面白さになる。編集したいときは、同じ Content を隣の Neovide で開く。
 - UI は [wiki-ui-design.html](../../assets/source/wiki-ui-design.html) で凍結する。実装しながら余白・密度を磨くが、レイアウトと操作の方針は変えない。
 - ショートカットは Ctrl 系で表示する（`Ctrl+K` 検索、`Ctrl+E` Neovide、`Ctrl+I` 情報、`Ctrl+N` 新規、`Ctrl+P` クイックオープン、`Ctrl+W` タブを閉じる、`Ctrl+1`/`Ctrl+2` でインスペクタ切替、`Ctrl+Alt+L` で 2-hop 全表示）。
 
@@ -633,8 +646,8 @@ flowchart LR
 ## 11. 同期・競合の要件
 
 - 購読条件は kind `wiki`。Read filter は `read:kind:wiki`（権限が all なら all）。snippet の追加 kind は Write 権限と設定の許可 kind に従う。
-- snippet に付ける kind は、Wiki の Write 権限にあるものだけ。grant と設定の許可 kind を一致させ、権限外の kind は変換を失敗させる（§5.4）。
-- Wiki 自身の provider 登録はノードローカル。各端末で承認が必要で、クラスタ全体の可用性を保証しない。
+- snippet に付ける kind は、Folio の Write 権限にあるものだけ。grant と設定の許可 kind を一致させ、権限外の kind は変換を失敗させる（§5.4）。
+- Folio 自身の provider 登録はノードローカル。各端末で承認が必要で、クラスタ全体の可用性を保証しない。
 - 起動時はローカルキャッシュを即表示し、`subscribe` の初期スナップショットで追いつく。初期取得中の内容は仮状態として扱い、完了後に確定する。
 - ノードが起動していない場合はキャッシュを読み取り専用で表示し、接続を再試行する。未保存の下書きは失わない。
 - 再開カーソルを永続化する。`reset_required` では初期取得をやり直す。資格情報の失効では購読を終了し、再認可を促す。
@@ -723,7 +736,7 @@ wiki-export/
 | S27 | preset から言語・kind を決定 | `ledger` → language `ledger` / kind `ledger`。`hledger\|ledger,free` → language `ledger` / kinds `ledger,free` |
 | S28 | 正規形フェンスの再オープン | `preset\|kinds\|\|id` のまま復元され、Neovim で編集できる |
 | S29 | kind の Write 権限不足 | 変換を中止し、元のフェンスを保持。欠けた kind を表示する |
-| S30 | Wiki の provider 呼び出し | `wiki/backlinks` / `wiki/outline` / `wiki/transclude` が他アプリから呼べ、UI の結果と一致する |
+| S30 | Folio の provider 呼び出し | `wiki/backlinks` / `wiki/outline` / `wiki/transclude` が他アプリから呼べ、UI の結果と一致する |
 | S31 | 1万件・50MBの全件解釈（上限128 MiB） | 契約変更後はストリーミングで1回の論理呼び出しとして処理する。旧契約では partial が正しく、無言の切り捨てがない |
 | S32 | provider の切断・再接続 | unavailable を返し、再接続で復帰する。二重登録しない |
 | S33 | external Neovide の統合 | フォーカス・保存・競合が同期し、二重バッファがない |
@@ -735,8 +748,8 @@ wiki-export/
 
 | 不足 | 影響 | v1 の回避 |
 |---|---|---|
-| 複数 Content の原子的更新がない | ホストと埋め込み先を一度に保存できない | Content 単位で保存し、部分失敗を表示する |
-| バイナリ保存がない | 画像・PDF を添付できない | 外部 URL のみ。`wiki/attachment` は保留 |
+| 複数 Content の原子的更新がない | ホストと埋め込み先を一度に保存できない | バッチ受理（全却下）を入れる（C-8、D-18）。それまでは Content 単位で保存し、部分失敗を表示する |
+| バイナリ保存がない | 画像・PDF を添付できない | 外部 URL のみ（画像は 2026-11-28 に導入決定。[attachments.md](../../core/attachments.md)） |
 | アプリ向け `Search` がない（草案） | 全文検索をサーバーでできない | ローカル FTS5 索引 |
 | 共通祖先の取得が所有者専用 | 3-way マージができない | 2-way diff＋手動マージ、管理ツール誘導 |
 | 過去版の取得 API がない | 履歴・タイムトラベルができない | ローカル下書きのみ。履歴は Could |
@@ -753,36 +766,36 @@ wiki-export/
 | アプリ向けの同期状態 API がない | 到達性の表示が限定的 | 購読状態と保存結果で表現 |
 | `created_at` がない | 作成日時を Harmion から取れない | `wiki/created_at` をアプリが設定 |
 | 初期の Query が Content ID 昇順のみ | 更新順のサーバーソートができない | クライアント側でソート |
-| Android ノードのライフサイクル API が未定 | Android 版の設計が固まらない | v1 はデスクトップのみ。§17 で別計画 |
+| Android ノードのライフサイクル API | 起動・常駐の扱いがアプリ依存 | 実装済み（Binder + 承認 UI）。アプリは SDK の connect を使う。§17 |
 | MCP の標準経路がない | 外部エージェント連携が別実装になる | v1 対象外。別プロセスのブリッジを将来検討 |
 
 ## 16. 未決事項
 
 | ID | 論点 | 推奨 | 状態 |
 |---|---|---|---|
-| D1 | UI の分担 | GUI 主 + external Neovim 編集 | 未決 |
+| D1 | UI の分担 | GUI・Android が編集、Neovim は別 pane（D-17・D-28） | 決定 |
 | D2 | Neovim の統合方式 | v1 は external（Neovide 第一候補）＋ RPC / WM。GUI 内埋め込みは将来 | 未決 |
 | D3 | スニペット化の対象 | `!` 付きフェンスのみ。通常のフェンスはインラインのまま | 決定 |
 | D4 | スニペットの表現 | kind `wiki` + フェンスの kinds、`type=snippet`、`format` / `language` | 決定 |
-| D5 | 埋め込み編集の UI | GUI 主 + external Neovim の別ウィンドウ。GUI 内編集は行わない | 決定 |
-| D6 | 埋め込みの深さ | 深さ1を編集可能、深さ2以上は読み取り専用 | 未決 |
-| D7 | 埋め込み構文 | `![[...]]` と `![provider(args)]` の2系統 | 未決 |
+| D5 | 埋め込み編集の UI | GUI 主 + external Neovim の別ウィンドウ。GUI 内編集は行わない | 撤回（D-17） |
+| D6 | 埋め込みの深さ | 深さ2まで編集可。3は読み取り専用で展開、4以上は「深すぎる」と表示して開く（D-34） | 決定 |
+| D7 | 埋め込み構文 | `![[...]]`・`!` フェンス・`!{{ }}` の3系統（D-29・D-36） | 決定 |
 | D8 | query 構文 | `key: value` + `query(...)` の小さな宣言的構文 | 未決 |
 | D9 | スナップショット | `type=snapshot` の Content として保存 | 未決 |
 | D10 | GUI ツールキット | AntiWebUI 第一候補、gpui 対抗（M0 で確定） | 未決 |
 | D11 | 画像・添付 | v1 は外部 URL のみ、バイナリなし | 未決 |
 | D12 | ページ階層 | フラット＋タグ。ツリーは Could | 未決 |
 | D13 | リンクの正規形 | Content ID へ正規化 | 未決 |
-| D14 | 競合 UX | 2-way diff＋手動マージ。3-way は管理ツール | 未決 |
-| D15 | 検索実装 | SQLite FTS5 trigram＋短語フォールバック | 未決 |
+| D14 | 競合 UX | ノードアプリの競合画面で解決。アプリは解決 UI を持たない（D-42・C-11） | 決定 |
+| D15 | 検索実装 | ノードの SQLite FTS5 trigram＋短語フォールバック。端末内の索引は持たない（D-25） | 決定 |
 | D16 | 配布形態 | `wiki` バイナリ＋GUI＋Neovim プラグイン | 未決 |
-| D17 | Android UI | WebView 再利用を第一候補 | 未決 |
-| D18 | 複数 Wiki | `wiki/workspace` 属性＋フィルタ（権限境界ではない） | 未決 |
+| D17 | Android UI | Compose。Desktop と同じ文書モデルを wiki-core から使う | 決定 |
+| D18 | 複数 Folio | `wiki/workspace` 属性＋フィルタ（権限境界ではない） | 未決 |
 | D19 | タイトル一意性 | 非一意＋曖昧解決 UI | 未決 |
 | D20 | snippet を解釈の入力にする方法 | `source:` 引数で snippet を指定し、Query 結果に加える | 未決 |
 | D21 | snippet の kind 付与 | フェンスの kind を付ける。Write 権限がない kind は変換を失敗させる | 方針（権限検査の詳細は未決） |
 | D22 | 正規形フェンス | `preset\|kinds\|\|id` を生成し、空本文でインライン展開する | 方針（区切りは `\|\|`） |
-| D23 | Wiki が提供する Interpreter | v1 は `wiki/backlinks` / `wiki/outline` / `wiki/transclude`。`wiki/lint` は含めない | 決定 |
+| D23 | Folio が提供する Interpreter | v1 は `wiki/backlinks` / `wiki/outline` / `wiki/transclude`。`wiki/lint` は含めない | 決定 |
 | D24 | 全件解釈の実現 | Interpreter 契約を変更し、件数上限を撤廃する。入力はストリーミング、論理上限は 128 MiB。v1 の前提 | 決定 |
 | D25 | kind の any-kind 認可 | アプリ側で kind ごとの Write を検査し、プラットフォームにも制約を要望 | 未決 |
 | D26 | Neovim LSP の範囲と時期 | v1.5 / M2.5 で MVP（diagnostics / definition / references / completion / hover、必要に応じて semantic tokens）。code actions は後 | 未決 |
@@ -798,11 +811,11 @@ wiki-export/
 | M2 | external Neovim の統合、保存、競合 | 2端末の並行編集で欠落がない |
 | M2.5 | LSP MVP: `wiki-lsp`、仮想 URI、diagnostics / definition / references / completion / hover | Neovim でリンク・参照・診断が動く |
 | M3 | 編集可能な埋め込み、`!` フェンス、正規形、kinds | S19〜S29 が通る |
-| M4 | Interpreter: 契約変更、ストリーミング入力、query 変換、call、表示、キャッシュ、Wiki provider | S30〜S32 とテスト provider の E2E が通る |
+| M4 | Interpreter: 契約変更、ストリーミング入力、query 変換、call、表示、キャッシュ、Folio provider | S30〜S32 とテスト provider の E2E が通る |
 | M5 | 検索・タグ・索引 | 1万ページで検索150ms以内 |
 | M6 | オフライン・エクスポート・インポート | S3・S9・S34 が通る |
 | M7 | 仕上げ: スニペット一覧、使用箇所、設定、アクセシビリティ、UIの磨き込み | 日常利用に耐える |
-| M8 | Android ノード＋Wiki アプリ | 別計画（§15） |
+| M8 | Android ノード＋Folio アプリ | 別計画（§15） |
 
 ## 18. 用語
 
@@ -822,4 +835,4 @@ wiki-export/
 - 取り込み: `![[...]]` で他ページ・見出し・ブロック・スニペットを表示時に展開すること。
 - 解釈: `![provider(...)]` で Interpreter を呼び、その `display` を表示すること。
 - 埋め込み: 取り込み・埋め込みブロック・解釈の総称。ベクトル埋め込み（意味検索）とは区別する（§12）。
-- provider: Interpreter の提供元。登録名・入出力 schema・default query を持つ。Wiki 自身も provider になる。
+- provider: Interpreter の提供元。登録名・入出力 schema・default query を持つ。Folio 自身も provider になる。

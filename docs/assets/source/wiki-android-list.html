@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Wiki Android — list, search, templates</title>
+<style>
+:root{
+  --surface:#101014; --surface-1:#1A1A20; --surface-2:#232330; --surface-3:#2C2C3A;
+  --on-surface:#E8E6EC; --on-surface-var:#B9B5C6;
+  --primary:#D3BBFF; --on-primary:#2E1A57; --primary-cont:#4C3B78; --on-primary-cont:#E9DDFF;
+  --secondary-cont:#3D3550; --on-secondary-cont:#E4DCFF;
+  --outline:#8E8A9B; --outline-var:#3A3746;
+  --font:"Noto Sans JP","Roboto",system-ui,sans-serif;
+  --mono:ui-monospace,"Roboto Mono",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#07070A;color:#E8E6EC;font-family:var(--font);min-height:100vh;display:flex;gap:30px;align-items:flex-start;justify-content:center;padding:36px 16px;flex-wrap:wrap}
+.wrap{display:flex;flex-direction:column;gap:10px;align-items:center}
+.caption{font-size:12px;color:#8E8A9B}
+.phone{width:360px;height:800px;background:var(--surface);border-radius:36px;overflow:hidden;position:relative;display:flex;flex-direction:column;box-shadow:0 24px 60px rgba(0,0,0,.55);border:1px solid #22222A}
+.status{height:30px;display:flex;align-items:flex-end;justify-content:space-between;padding:0 20px 3px;font-size:11px;color:var(--on-surface-var);flex:none}
+.bar{height:56px;display:flex;align-items:center;gap:8px;padding:0 6px;flex:none}
+.iconbtn{width:44px;height:44px;border-radius:22px;display:grid;place-items:center;color:var(--on-surface)}
+.crumb{flex:1;font-size:15px;font-weight:600;margin-left:4px}
+.body{flex:1;overflow:hidden;padding:0 16px}
+.seg{display:flex;margin:4px 16px 0;background:var(--surface-2);border-radius:999px;padding:4px}
+.seg div{flex:1;text-align:center;font-size:12px;padding:8px 0;border-radius:999px;color:var(--on-surface-var)}
+.seg .on{background:var(--primary-cont);color:var(--on-primary-cont);font-weight:600}
+.mhead{display:flex;align-items:baseline;justify-content:space-between;padding:16px 4px 6px;font-size:11px;color:var(--outline);letter-spacing:.04em}
+.row{display:flex;align-items:center;gap:10px;padding:11px 4px;border-bottom:1px solid rgba(255,255,255,.05)}
+.row .t{flex:1;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .t.void{color:var(--outline)}
+.row .d{font-size:11px;color:var(--outline);flex:none}
+.badge{font-size:9.5px;color:var(--outline);border:1px solid var(--outline-var);border-radius:4px;padding:1px 4px;flex:none}
+.count{font-size:11px;color:var(--on-surface-var)}
+/* search */
+.search{margin:8px 16px 0;height:52px;border-radius:26px;background:var(--surface-2);display:flex;align-items:center;gap:10px;padding:0 16px;font-size:14px;border:1px solid var(--outline-var)}
+.search .q{color:var(--on-surface);flex:1}
+.cursor{width:1px;height:18px;background:var(--primary)}
+.filters{display:flex;gap:8px;padding:10px 16px 0}
+.fchip{height:32px;padding:0 12px;border-radius:16px;background:var(--surface-2);border:1px solid var(--outline-var);display:flex;align-items:center;font-size:12px;color:var(--on-surface-var)}
+.create{margin:12px 16px 0;border-radius:18px;border:1px dashed var(--outline);padding:12px 14px;display:flex;align-items:center;gap:12px}
+.create .plus{width:30px;height:30px;border-radius:9px;background:var(--secondary-cont);display:grid;place-items:center;color:var(--on-secondary-cont);font-size:16px}
+.create .t{font-size:14px}
+.sec{padding:14px 16px 2px;font-size:11px;color:var(--outline)}
+.res{padding:10px 16px}
+.res .t{font-size:14.5px;font-weight:600;display:flex;align-items:center;gap:8px}
+.res .x{font-size:12.5px;color:var(--on-surface-var);margin-top:3px;line-height:1.6}
+.res .x mark{background:rgba(211,187,255,.16);color:var(--primary);border-radius:2px}
+/* template sheet */
+.scrim{position:absolute;inset:0;background:rgba(0,0,0,.45)}
+.sheet{position:absolute;left:0;right:0;bottom:0;height:560px;background:var(--surface-1);border-radius:26px 26px 0 0;border-top:1px solid var(--outline-var);display:flex;flex-direction:column}
+.handle{width:36px;height:4px;border-radius:2px;background:var(--outline-var);margin:10px auto 8px}
+.sheet h2{font-size:15px;padding:2px 20px 10px}
+.titem{padding:12px 20px;display:flex;flex-direction:column;gap:3px}
+.titem .n{font-size:14px;font-weight:600}
+.titem .p{font-size:11.5px;color:var(--on-surface-var);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.titem.sel{background:var(--surface-2)}
+.titlefield{margin:6px 20px 0;height:52px;border-radius:14px;background:var(--surface-2);border:1px solid var(--outline-var);display:flex;align-items:center;padding:0 14px;font-size:15px;color:var(--on-surface)}
+.actions{display:flex;gap:10px;padding:14px 20px}
+.btn{flex:1;height:44px;border-radius:999px;display:grid;place-items:center;font-size:14px}
+.btn.ghost{background:transparent;border:1px solid var(--outline-var);color:var(--on-surface-var)}
+.btn.filled{background:var(--primary);color:var(--on-primary);font-weight:600}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">すべてのページ</div>
+      <div class="iconbtn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></div>
+    </div>
+    <div class="seg"><div class="on">更新順</div><div>大きい順</div><div>孤立</div></div>
+    <div class="body">
+      <div class="mhead"><span>2026年11月</span></div>
+      <div class="row"><div class="t">家計の記録</div><div class="d">11/27</div></div>
+      <div class="row"><div class="t">借りた本</div><div class="d">11/26</div></div>
+      <div class="row"><div class="t">同期の調べもの</div><div class="d">11/25</div></div>
+      <div class="row"><div class="t">支払い処理</div><span class="badge">抜粋</span><div class="d">11/20</div></div>
+      <div class="row"><div class="t">口座の整理</div><div class="d">11/18</div></div>
+      <div class="mhead"><span>2026年10月</span></div>
+      <div class="row"><div class="t">領収書の置き場</div><div class="d">10/30</div></div>
+      <div class="row"><div class="t">バックアップの取り方</div><div class="d">10/20</div></div>
+      <div class="row"><div class="t">バックアップ</div><div class="d">10/12</div></div>
+      <div class="row"><div class="t">hledger</div><div class="d">10/02</div></div>
+      <div class="mhead"><span>2026年9月</span></div>
+      <div class="row"><div class="t">レシートの読み取り</div><div class="d">09/28</div></div>
+      <div class="row"><div class="t">画像の置き場</div><span class="badge">添付</span><div class="d">09/21</div></div>
+    </div>
+  </div>
+  <div class="caption">一覧 — 月の見出しで区切る。更新順が既定</div>
+</div>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">すべてのページ</div>
+      <div class="iconbtn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></div>
+    </div>
+    <div class="seg"><div>更新順</div><div class="on">大きい順</div><div>孤立</div></div>
+    <div class="body">
+      <div class="row"><div class="t">hledger</div><div class="d">12 リンク</div></div>
+      <div class="row"><div class="t">家計の記録</div><div class="d">8 リンク</div></div>
+      <div class="row"><div class="t">バックアップ</div><div class="d">6 リンク</div></div>
+      <div class="row"><div class="t">同期の調べもの</div><div class="d">5 リンク</div></div>
+      <div class="row"><div class="t">支払い処理</div><div class="d">4 リンク</div></div>
+      <div class="row"><div class="t">口座の整理</div><div class="d">3 リンク</div></div>
+      <div class="row"><div class="t">2026年の目標</div><div class="d">2 リンク</div></div>
+    </div>
+  </div>
+  <div class="caption">大きい順 — よく参照されているページ</div>
+</div>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="search">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <span class="q">同期</span><span class="cursor"></span>
+    </div>
+    <div class="filters"><div class="fchip">種類: すべて</div><div class="fchip">更新: すべて</div></div>
+    <div class="create"><div class="plus">+</div><div class="t">「同期」を作る</div></div>
+    <div class="sec">ページ</div>
+    <div class="res"><div class="t">同期の調べもの</div><div class="x">ピアの再接続でつまずいた</div></div>
+    <div class="res"><div class="t">同期の設計</div><div class="x">順序と競合の扱い。ローカル原子性のみ。</div></div>
+    <div class="sec">本文</div>
+    <div class="res"><div class="t">家計の記録</div><div class="x">…<mark>同期</mark>のときはバックアップの手順も見直した…</div></div>
+    <div class="res"><div class="t">Android ノード</div><div class="x">…<mark>同期</mark>の再接続でつまずいた…</div></div>
+  </div>
+  <div class="caption">検索 — 見つからなければその場で作る</div>
+</div>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">雛形から作る</div>
+    </div>
+    <div class="body" style="opacity:.35">
+      <div class="row"><div class="t">家計の記録</div><div class="d">11/27</div></div>
+      <div class="row"><div class="t">借りた本</div><div class="d">11/26</div></div>
+    </div>
+    <div class="scrim"></div>
+    <div class="sheet">
+      <div class="handle"></div>
+      <h2>雛形</h2>
+      <div class="titem sel"><div class="n">デイリー</div><div class="p"># {today}　今日の分　!{{ kind=capture, date={today} }}</div></div>
+      <div class="titem"><div class="n">読書メモ</div><div class="p">## 書誌　- 著者:　- ISBN:</div></div>
+      <div class="titem"><div class="n">会議</div><div class="p">## 参加者　## 決まったこと　## 次にやること</div></div>
+      <div class="titlefield">タイトル</div>
+      <div class="actions"><div class="btn ghost">キャンセル</div><div class="btn filled">作る</div></div>
+    </div>
+  </div>
+  <div class="caption">雛形から作る — 選んで、タイトルを入れる</div>
+</div>
+
+</body>
+</html>

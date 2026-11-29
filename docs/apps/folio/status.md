@@ -1,11 +1,11 @@
-# Wiki implementation status
+# Folio implementation status
 
-Last updated: 2026-11-24
+Last updated: 2026-11-29
 
 ## Design
 
 The v5 mockup ([HTML](../../assets/source/wiki-ui-design.html) / [PNG](../../assets/wiki/wiki-ui-design.png)) is superseded by
-the refreshed shell and reading surface in [Wiki GUI refresh](design.md). The
+the refreshed shell and reading surface in [Folio GUI refresh](design.md). The
 refresh keeps the feature set but changes the visual system and layout: serif display
 type, a content-first reading block (article + 目次 rail), a separate on-demand
 ページ情報 inspector, and an explicit 2-hop shelf. Screenshots: [home](../../assets/wiki/wiki-gui-home.png),
@@ -30,7 +30,7 @@ type, a content-first reading block (article + 目次 rail), a separate on-deman
 ## Framework decision
 
 Stay on the pinned AntiWebUI revision. The audit found no framework capability that
-blocks the Wiki UI; the visible gaps were app code (hand-written Markdown, no link
+blocks the Folio UI; the visible gaps were app code (hand-written Markdown, no link
 routing, always-open inspector) or unused APIs (`markdown`, SVG images, popups). See [the refresh document](design.md#framework-decision) for the
 comparison and the maintenance caveat (git-only pin, single maintainer).
 
@@ -70,7 +70,7 @@ comparison and the maintenance caveat (git-only pin, single maintainer).
   diagnostics, definition to `wiki://p-goals`, references, completion
 - No write path and no credentials/tokens
 
-### `apps/wiki/nvim`
+### `apps/folio/nvim`
 
 - `:WikiOpen`, `:WikiNew`, `:WikiSave`, `:WikiList`, `:WikiSearch`,
   `:WikiWorkspace`, `:WikiTitle`, `:WikiTags`, `:WikiDelete`, `:WikiLspStart`
@@ -213,7 +213,7 @@ close control were added.
 
 Neovim receives absolute `WIKI_SERVER_CMD`, `WIKI_LSP_CMD`, `WIKI_SOCKET`, and
 the dedicated server socket. The plugin honors those env values, sets
-`titlestring = "Harmion Wiki — <title>"`, and the GUI focuses that titled
+`titlestring = "Harmion Folio — <title>"`, and the GUI focuses that titled
 Neovide window only after an explicit edit request.
 
 ## Field conflict candidates
@@ -224,3 +224,16 @@ body/title/tags/aliases with `current`, `provided`, and both revisions. The
 names the conflicting fields, and `:WikiResolve` saves the manually merged
 buffer with the current revision. This is still a 2-way merge (no common
 ancestor) and the candidates are intentionally not persisted across restart.
+
+## Known issues in the Android app (2026-11-29)
+
+- A save whose `view` is `null` (response too large, not deletion) is reported
+  as 削除されました.
+- Conflict resolution lives in the node app (C-11); the Folio app only labels
+  the conflict and has no entry point to that screen yet.
+- The editor is still plain text with span styling. The document model,
+  widgets (table/code/embed), search and templates are not implemented.
+
+Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
+save was in flight, and `[[id:<hex>|<label>]]` / `#fragment` link resolution.
+CI now runs `:folio:lintDebug` in addition to the unit tests and debug build.

@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Wiki Android — outliner</title>
+<style>
+:root{
+  --surface:#101014; --surface-1:#1A1A20; --surface-2:#232330; --surface-3:#2C2C3A;
+  --on-surface:#E8E6EC; --on-surface-var:#B9B5C6;
+  --primary:#D3BBFF; --on-primary:#2E1A57; --primary-cont:#4C3B78; --on-primary-cont:#E9DDFF;
+  --secondary-cont:#3D3550; --on-secondary-cont:#E4DCFF;
+  --outline:#8E8A9B; --outline-var:#3A3746;
+  --font:"Noto Sans JP","Roboto",system-ui,sans-serif;
+  --mono:ui-monospace,"Roboto Mono",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#07070A;color:#E8E6EC;font-family:var(--font);min-height:100vh;display:flex;gap:32px;align-items:flex-start;justify-content:center;padding:36px 16px;flex-wrap:wrap}
+.wrap{display:flex;flex-direction:column;gap:10px;align-items:center}
+.caption{font-size:12px;color:#8E8A9B}
+.phone{width:360px;height:800px;background:var(--surface);border-radius:36px;overflow:hidden;position:relative;display:flex;flex-direction:column;box-shadow:0 24px 60px rgba(0,0,0,.55);border:1px solid #22222A}
+.status{height:30px;display:flex;align-items:flex-end;justify-content:space-between;padding:0 20px 3px;font-size:11px;color:var(--on-surface-var);flex:none}
+.bar{height:56px;display:flex;align-items:center;gap:8px;padding:0 6px;flex:none}
+.iconbtn{width:44px;height:44px;border-radius:22px;display:grid;place-items:center;color:var(--on-surface)}
+.crumb{flex:1;font-size:12px;color:var(--on-surface-var);margin-left:4px}
+.saved{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--outline);padding-right:12px}
+.dot{width:6px;height:6px;border-radius:3px;background:#7BD88F}
+.edit{flex:1;overflow:hidden;padding:0 20px}
+h1{font-size:24px;line-height:1.25;font-weight:700;margin-top:2px}
+.outline{margin-top:14px;font-size:15px;line-height:1.75;color:#DAD7E2}
+.item{display:flex;gap:8px;padding:3px 0}
+.bullet{width:18px;flex:none;color:var(--outline);display:flex;align-items:center;justify-content:center;font-size:10px}
+.bullet.hit{color:var(--primary);background:rgba(211,187,255,.12);border-radius:6px}
+.txt{flex:1}
+.d1{padding-left:20px}.d2{padding-left:40px}.d3{padding-left:60px}
+.fold{padding-left:20px}
+.foldline{display:flex;gap:8px;align-items:baseline;color:var(--on-surface-var)}
+.ellipsis{color:var(--outline);margin-left:4px}
+.selrange{background:rgba(211,187,255,.16);border-radius:3px;padding:0 2px}
+.toolbar{height:48px;background:var(--surface-1);border-top:1px solid var(--outline-var);display:flex;align-items:center;gap:2px;padding:0 8px;flex:none}
+.tbtn{width:40px;height:36px;border-radius:10px;display:grid;place-items:center;color:var(--on-surface-var);font-size:13px;font-weight:700}
+.tbtn.on{background:var(--secondary-cont);color:var(--on-secondary-cont)}
+.ime{height:190px;background:#0B0B0F;border-top:1px solid #23232B;flex:none;padding:8px 6px 0}
+.irow{display:flex;justify-content:center;gap:6px;margin-bottom:7px}
+.key{min-width:30px;height:38px;border-radius:6px;background:#1D1D25;display:grid;place-items:center;font-size:15px;color:#DDDAE4;padding:0 6px}
+.key.sm{font-size:11px;color:#8E8A9B}
+.key.sp{min-width:150px}
+.key.ent{min-width:60px;background:var(--primary-cont);color:var(--on-primary-cont)}
+/* embed with occurrence counter */
+.caps{border-radius:14px;margin-top:12px;border:1px solid rgba(255,255,255,.07)}
+.cap{height:30px;display:flex;align-items:center;gap:8px;padding:0 11px;font-size:10px;color:var(--outline)}
+.cap.top{border-bottom:1px solid rgba(255,255,255,.06);justify-content:space-between}
+.cap.bot{border-top:1px solid rgba(255,255,255,.06);justify-content:space-between}
+.cap .t{color:#A9A5B6;font-size:11px;font-weight:600}
+.occ{display:flex;align-items:center;gap:6px;color:var(--on-surface-var);font-size:10.5px}
+.occ .n{color:var(--on-surface)}
+.ebody{padding:10px 12px 12px;font-size:13.5px;line-height:1.85;color:#DAD7E2}
+a.l{color:var(--primary);text-decoration:none;border-bottom:1px solid rgba(211,187,255,.3)}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">読書メモ</div>
+      <div class="saved"><span class="dot"></span>保存済み</div>
+    </div>
+    <div class="edit">
+      <h1>読書メモ</h1>
+      <div class="outline">
+        <div class="item"><div class="bullet">•</div><div class="txt">データモデル</div></div>
+        <div class="item d1"><div class="bullet hit">▾</div><div class="txt">Content と属性</div></div>
+        <div class="item d2"><div class="bullet">•</div><div class="txt"><span class="selrange">属性は署名の対象</span></div></div>
+        <div class="item d2"><div class="bullet">•</div><div class="txt"><span class="selrange">kind は権限の単位</span></div></div>
+        <div class="item d1"><div class="bullet">▾</div><div class="txt">同期</div></div>
+        <div class="item d2"><div class="bullet">•</div><div class="txt">順序はノードが決める</div></div>
+        <div class="item"><div class="bullet">•</div><div class="txt">競合</div></div>
+        <div class="item d1 fold"><div class="bullet">▸</div><div class="txt">マージの規則<span class="ellipsis">…</span></div></div>
+        <div class="item"><div class="bullet">•</div><div class="txt">残タスク</div></div>
+      </div>
+    </div>
+    <div class="toolbar">
+      <div class="tbtn"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6H9M20 12H13M20 18H9"/></svg></div>
+      <div class="tbtn"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h11M4 12h7M4 18h11"/></svg></div>
+      <div class="tbtn on">⇤</div>
+      <div class="tbtn">⇥</div>
+      <div class="tbtn">•</div>
+      <div style="flex:1"></div>
+      <div class="tbtn">⋯</div>
+    </div>
+    <div class="ime">
+      <div class="irow"><div class="key">ま</div><div class="key">み</div><div class="key">む</div><div class="key">め</div><div class="key">も</div><div class="key sm">削除</div></div>
+      <div class="irow"><div class="key">や</div><div class="key">ゆ</div><div class="key">よ</div><div class="key">ら</div><div class="key">り</div><div class="key sm">改行</div></div>
+      <div class="irow"><div class="key sm">ABC</div><div class="key">あ</div><div class="key sp">空白</div><div class="key ent">確定</div></div>
+    </div>
+  </div>
+  <div class="caption">アウトライナー — 選択範囲のまとめてインデント、点で折りたたみ</div>
+</div>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">2026-11-28</div>
+      <div class="saved"><span class="dot"></span>保存済み</div>
+    </div>
+    <div class="edit">
+      <h1>2026-11-28</h1>
+      <div class="caps">
+        <div class="cap top">
+          <span class="t">日記 · 2026-11-28</span>
+          <span class="occ"><span class="n">1 / 2</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m18 15-6-6-6 6"/></svg>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+          </span>
+        </div>
+        <div class="ebody">朝から <a class="l">hledger</a> の整理。昼に <a class="l">同期の調べもの</a> を読み返した。</div>
+        <div class="cap bot"><span>日記の冒頭</span><span></span></div>
+      </div>
+      <div class="caps">
+        <div class="cap top">
+          <span class="t">日記 · 2026-11-28</span>
+          <span class="occ"><span class="n">2 / 2</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m18 15-6-6-6 6"/></svg>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+          </span>
+        </div>
+        <div class="ebody">朝から <a class="l">hledger</a> の整理。昼に <a class="l">同期の調べもの</a> を読み返した。</div>
+        <div class="cap bot"><span>日記の冒頭</span><span></span></div>
+      </div>
+    </div>
+  </div>
+  <div class="caption">同じ部品が2箇所 — 1/2 と前後移動。編集は共有</div>
+</div>
+
+<style>
+.dragstate{opacity:.55}
+.lifted{background:var(--surface-2);border-radius:10px;box-shadow:0 12px 28px rgba(0,0,0,.5);outline:1px solid rgba(211,187,255,.35)}
+.dropline{height:2px;background:var(--primary);border-radius:1px;margin:2px 0 2px 20px}
+.handle-hi{background:rgba(211,187,255,.18);border-radius:6px;color:var(--primary)}
+</style>
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">読書メモ</div>
+      <div class="saved"><span class="dot"></span>保存済み</div>
+    </div>
+    <div class="edit">
+      <h1>読書メモ</h1>
+      <div class="outline">
+        <div class="item dragstate"><div class="bullet">•</div><div class="txt">データモデル</div></div>
+        <div class="item d1 dragstate"><div class="bullet">▾</div><div class="txt">Content と属性</div></div>
+        <div class="item d2 dragstate"><div class="bullet">•</div><div class="txt">属性は署名の対象</div></div>
+        <div class="item d1 dragstate"><div class="bullet">▾</div><div class="txt">同期</div></div>
+        <div class="dropline"></div>
+        <div class="item d1 lifted"><div class="bullet handle-hi">⣿</div><div class="txt">マージの規則</div></div>
+        <div class="item d2"><div class="bullet">•</div><div class="txt">順序はノードが決める</div></div>
+        <div class="item dragstate"><div class="bullet">•</div><div class="txt">残タスク</div></div>
+      </div>
+    </div>
+    <div class="toolbar">
+      <div class="tbtn">⇤</div><div class="tbtn">⇥</div><div class="tbtn">•</div>
+      <div style="flex:1"></div><div class="tbtn">⋯</div>
+    </div>
+  </div>
+  <div class="caption">持ち上げ中 — 点が取っ手、横線が挿入位置</div>
+</div>
+</body>
+</html>

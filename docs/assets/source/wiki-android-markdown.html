@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Wiki Android — Markdown states</title>
+<style>
+:root{
+  --surface:#101014; --surface-1:#1A1A20; --surface-2:#232330; --surface-3:#2C2C3A;
+  --on-surface:#E8E6EC; --on-surface-var:#B9B5C6;
+  --primary:#D3BBFF; --on-primary:#2E1A57; --primary-cont:#4C3B78; --on-primary-cont:#E9DDFF;
+  --secondary-cont:#3D3550; --on-secondary-cont:#E4DCFF;
+  --outline:#8E8A9B; --outline-var:#3A3746;
+  --font:"Noto Sans JP","Roboto",system-ui,sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#07070A;color:#E8E6EC;font-family:var(--font);min-height:100vh;display:flex;gap:32px;align-items:flex-start;justify-content:center;padding:36px 16px;flex-wrap:wrap}
+.wrap{display:flex;flex-direction:column;gap:10px;align-items:center}
+.caption{font-size:12px;color:#8E8A9B}
+.phone{width:360px;height:800px;background:var(--surface);border-radius:36px;overflow:hidden;position:relative;display:flex;flex-direction:column;box-shadow:0 24px 60px rgba(0,0,0,.55);border:1px solid #22222A}
+.status{height:30px;display:flex;align-items:flex-end;justify-content:space-between;padding:0 20px 3px;font-size:11px;color:var(--on-surface-var);flex:none}
+.bar{height:56px;display:flex;align-items:center;gap:8px;padding:0 6px;flex:none}
+.iconbtn{width:44px;height:44px;border-radius:22px;display:grid;place-items:center;color:var(--on-surface)}
+.crumb{flex:1;font-size:12px;color:var(--on-surface-var);margin-left:4px}
+.saved{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--outline);padding-right:12px}
+.dot{width:6px;height:6px;border-radius:3px;background:#7BD88F}
+.edit{flex:1;overflow:hidden;padding:0 20px}
+h1{font-size:26px;line-height:1.25;font-weight:700;margin-top:2px}
+.prose{font-size:15px;line-height:1.95;color:#DAD7E2;margin-top:12px}
+.prose p{margin-bottom:10px}
+a.l{color:var(--primary);text-decoration:none;border-bottom:1px solid rgba(211,187,255,.3)}
+.marker{color:#8E8A9B}
+.caret{display:inline-block;width:2px;height:18px;background:var(--primary);vertical-align:-3px;margin-left:1px}
+.comp{border-bottom:2px solid var(--primary);padding-bottom:1px}
+.comp-sel{background:rgba(211,187,255,.16)}
+.toolbar{height:48px;background:var(--surface-1);border-top:1px solid var(--outline-var);display:flex;align-items:center;gap:2px;padding:0 8px;flex:none}
+.tbtn{width:40px;height:36px;border-radius:10px;display:grid;place-items:center;color:var(--on-surface-var);font-size:13px;font-weight:700}
+.tbtn.on{background:var(--secondary-cont);color:var(--on-secondary-cont)}
+.ime{height:236px;background:#0B0B0F;border-top:1px solid #23232B;flex:none;padding:8px 6px 0}
+.irow{display:flex;justify-content:center;gap:6px;margin-bottom:7px}
+.key{min-width:30px;height:38px;border-radius:6px;background:#1D1D25;display:grid;place-items:center;font-size:15px;color:#DDDAE4;padding:0 6px}
+.key.sm{font-size:11px;color:#8E8A9B}
+.key.sp{min-width:150px}
+.key.ent{min-width:60px;background:var(--primary-cont);color:var(--on-primary-cont)}
+.cands{display:flex;gap:6px;justify-content:center;margin-bottom:8px}
+.cand{height:40px;border-radius:6px;background:#1D1D25;display:grid;place-items:center;padding:0 16px;font-size:15px}
+.cand.on{background:var(--primary-cont);color:var(--on-primary-cont)}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">家計の記録</div>
+      <div class="saved"><span class="dot"></span>保存済み</div>
+    </div>
+    <div class="edit">
+      <h1>家計の記録</h1>
+      <div class="prose">
+        <p style="margin-top:16px"><strong>今年から hledger に移した。</strong></p>
+        <p><a class="l">支払い処理</a> の冪等性キーの話はここに紐づける。</p>
+      </div>
+    </div>
+    <div class="toolbar"><div class="tbtn">H1</div><div class="tbtn">B</div><div class="tbtn"><i style="font-style:italic;font-weight:600">I</i></div><div class="tbtn">≔</div><div class="tbtn">•</div><div style="flex:1"></div><div class="tbtn">⋯</div></div>
+  </div>
+  <div class="caption">カーソル外 — 記号を隠し、装飾だけ見せる</div>
+</div>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">家計の記録</div>
+      <div class="saved"><span class="dot"></span>保存済み</div>
+    </div>
+    <div class="edit">
+      <h1>家計の記録</h1>
+      <div class="prose">
+        <p style="margin-top:16px"><span class="marker">**</span><strong>今年から hledger に移した</strong><span class="marker">**</span><span class="caret"></span></p>
+        <p><span class="marker">[[</span><a class="l">支払い処理</a><span class="marker">]]</span> の冪等性キーの話はここに紐づける。</p>
+      </div>
+    </div>
+    <div class="toolbar"><div class="tbtn">H1</div><div class="tbtn on">B</div><div class="tbtn"><i style="font-style:italic;font-weight:600">I</i></div><div class="tbtn">≔</div><div class="tbtn">•</div><div style="flex:1"></div><div class="tbtn">⋯</div></div>
+    <div class="ime">
+      <div class="irow"><div class="key">ま</div><div class="key">み</div><div class="key">む</div><div class="key">め</div><div class="key">も</div><div class="key sm">削除</div></div>
+      <div class="irow"><div class="key">や</div><div class="key">ゆ</div><div class="key">よ</div><div class="key">ら</div><div class="key">り</div><div class="key sm">改行</div></div>
+      <div class="irow"><div class="key sm">ABC</div><div class="key">あ</div><div class="key sp">空白</div><div class="key ent">確定</div></div>
+    </div>
+  </div>
+  <div class="caption">カーソル内 — 記号を薄く出し、その範囲を編集</div>
+</div>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">家計の記録</div>
+      <div class="saved"><span class="dot"></span>保存済み</div>
+    </div>
+    <div class="edit">
+      <h1>家計の記録</h1>
+      <div class="prose">
+        <p style="margin-top:16px"><span class="marker">**</span>今年から hledger に移した<span class="marker">**</span><span class="comp">きょ</span><span class="comp comp-sel">う</span>の分<span class="caret"></span></p>
+      </div>
+    </div>
+    <div class="toolbar"><div class="tbtn">H1</div><div class="tbtn">B</div><div class="tbtn"><i style="font-style:italic;font-weight:600">I</i></div><div class="tbtn">≔</div><div class="tbtn">•</div><div style="flex:1"></div><div class="tbtn">⋯</div></div>
+    <div class="ime">
+      <div class="cands"><div class="cand on">今日</div><div class="cand">京</div><div class="cand">きょう</div><div class="cand">▾</div></div>
+      <div class="irow"><div class="key">あ</div><div class="key">い</div><div class="key">う</div><div class="key">え</div><div class="key">お</div><div class="key sm">削除</div></div>
+      <div class="irow"><div class="key">か</div><div class="key">き</div><div class="key">く</div><div class="key">け</div><div class="key">こ</div><div class="key sm">改行</div></div>
+      <div class="irow"><div class="key sm">ABC</div><div class="key">あ</div><div class="key sp">空白</div><div class="key ent">確定</div></div>
+    </div>
+  </div>
+  <div class="caption">変換中 — 描画を止め、IME を壊さない</div>
+</div>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">家計の記録</div>
+      <div class="saved"><span class="dot"></span>保存済み</div>
+    </div>
+    <div class="edit">
+      <h1>家計の記録</h1>
+      <div class="prose">
+        <p style="margin-top:16px;font-size:19px;font-weight:700"><span class="marker">## </span>今年の記録<span class="caret"></span></p>
+        <p><strong>今年から hledger に移した。</strong></p>
+        <p><a class="l">支払い処理</a> の冪等性キーの話はここに紐づける。</p>
+      </div>
+    </div>
+    <div class="toolbar"><div class="tbtn on">H1</div><div class="tbtn">B</div><div class="tbtn"><i style="font-style:italic;font-weight:600">I</i></div><div class="tbtn">≔</div><div class="tbtn">•</div><div style="flex:1"></div><div class="tbtn">⋯</div></div>
+    <div class="ime">
+      <div class="irow"><div class="key">ま</div><div class="key">み</div><div class="key">む</div><div class="key">め</div><div class="key">も</div><div class="key sm">削除</div></div>
+      <div class="irow"><div class="key">や</div><div class="key">ゆ</div><div class="key">よ</div><div class="key">ら</div><div class="key">り</div><div class="key sm">改行</div></div>
+      <div class="irow"><div class="key sm">ABC</div><div class="key">あ</div><div class="key sp">空白</div><div class="key ent">確定</div></div>
+    </div>
+  </div>
+  <div class="caption">カーソル内（見出し） — <code>##</code> を出す</div>
+</div>
+</body>
+</html>

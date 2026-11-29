@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Folio</string>
+    <string name="state_connecting">接続中</string>
+    <string name="state_awaiting_approval">承認を待っています</string>
+    <string name="state_denied">承認されませんでした</string>
+    <string name="state_unavailable">接続できません</string>
+    <string name="action_retry">再試行</string>
+    <string name="action_back">戻る</string>
+    <string name="action_edit">編集</string>
+    <string name="state_save_failed">保存できません</string>
+    <string name="state_saving">保存中</string>
+    <string name="state_changed_elsewhere">別の端末で更新されました</string>
+    <string name="state_deleted_remotely">削除されました</string>
+    <string name="label_conflict">競合</string>
+    <string name="action_settings">設定</string>
+    <string name="settings_version">バージョン %1$s</string>
+    <string name="untitled">無題</string>
+    <string name="label_template">雛形</string>
+    <string name="section_related">関連</string>
+    <string name="section_backlinks">リンク元</string>
+    <string name="related_via">経由: %1$s</string>
+</resources>

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="folio_surface">#101014</color>
+    <color name="folio_accent">#D3BBFF</color>
+
+    <style name="Theme.Folio.Base" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/folio_surface</item>
+        <item name="android:colorAccent">@color/folio_accent</item>
+        <item name="android:statusBarColor">@color/folio_surface</item>
+        <item name="android:navigationBarColor">@color/folio_surface</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+
+    <style name="Theme.Folio" parent="Theme.Folio.Base" />
+</resources>

@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Wiki Android — settings</title>
+<style>
+:root{
+  --surface:#101014; --surface-1:#1A1A20; --surface-2:#232330; --surface-3:#2C2C3A;
+  --on-surface:#E8E6EC; --on-surface-var:#B9B5C6;
+  --primary:#D3BBFF; --on-primary:#2E1A57; --primary-cont:#4C3B78; --on-primary-cont:#E9DDFF;
+  --secondary-cont:#3D3550; --on-secondary-cont:#E4DCFF;
+  --outline:#8E8A9B; --outline-var:#3A3746;
+  --font:"Noto Sans JP","Roboto",system-ui,sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#07070A;color:#E8E6EC;font-family:var(--font);min-height:100vh;display:flex;gap:32px;align-items:flex-start;justify-content:center;padding:36px 16px;flex-wrap:wrap}
+.wrap{display:flex;flex-direction:column;gap:10px;align-items:center}
+.caption{font-size:12px;color:#8E8A9B}
+.phone{width:360px;height:800px;background:var(--surface);border-radius:36px;overflow:hidden;position:relative;display:flex;flex-direction:column;box-shadow:0 24px 60px rgba(0,0,0,.55);border:1px solid #22222A}
+.status{height:30px;display:flex;align-items:flex-end;justify-content:space-between;padding:0 20px 3px;font-size:11px;color:var(--on-surface-var);flex:none}
+.bar{height:56px;display:flex;align-items:center;gap:8px;padding:0 6px;flex:none}
+.iconbtn{width:44px;height:44px;border-radius:22px;display:grid;place-items:center;color:var(--on-surface)}
+.crumb{flex:1;font-size:15px;font-weight:600;margin-left:4px}
+.body{flex:1;overflow:hidden;padding:0 16px}
+.sec{padding:12px 4px 3px;font-size:11px;color:var(--outline);letter-spacing:.04em}
+.row{display:flex;align-items:center;gap:12px;padding:11px 4px;border-bottom:1px solid rgba(255,255,255,.05)}
+.row .ic{width:22px;color:var(--on-surface-var);display:grid;place-items:center}
+.row .t{flex:1;font-size:14px}
+.row .v{font-size:12.5px;color:var(--on-surface-var)}
+.row .chev{color:var(--outline)}
+.toggle{width:44px;height:26px;border-radius:13px;background:var(--surface-3);position:relative}
+.toggle.on{background:var(--primary)}
+.knob{position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:10px;background:#8E8A9B}
+.toggle.on .knob{left:21px;background:var(--on-primary)}
+.slider{flex:1;display:flex;align-items:center;gap:10px}
+.track{flex:1;height:4px;border-radius:2px;background:var(--surface-3);position:relative}
+.fill{position:absolute;left:0;top:0;bottom:0;width:56%;border-radius:2px;background:var(--primary)}
+.thumb{position:absolute;left:56%;top:-6px;width:16px;height:16px;border-radius:8px;background:var(--primary);transform:translateX(-8px)}
+.note{font-size:11.5px;color:var(--outline);padding:6px 4px 0;line-height:1.6}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">設定</div>
+    </div>
+    <div class="body">
+      <div class="sec">デイリー</div>
+      <div class="row"><div class="t">使う雛形</div><div class="v">デイリー</div><div class="chev">›</div></div>
+
+      <div class="sec">表示</div>
+      <div class="row"><div class="t">文字の大きさ</div><div class="slider"><div class="track"><div class="fill"></div><div class="thumb"></div></div></div></div>
+      <div class="row"><div class="t">コードを折り返す</div><div class="toggle on"><div class="knob"></div></div></div>
+
+      <div class="sec">編集</div>
+      <div class="row"><div class="t">箇条書きの自動継続</div><div class="toggle on"><div class="knob"></div></div></div>
+      <div class="row"><div class="t">折りたたみの既定</div><div class="v">開く</div></div>
+
+      <div class="sec">検索</div>
+      <div class="row"><div class="t">索引を再構築</div></div>
+
+      <div class="sec">同期</div>
+      <div class="row"><div class="t">ノード</div><div class="v">接続中</div><div class="chev">›</div></div>
+      <div class="row"><div class="t">未同期</div><div class="v">0</div></div>
+
+      <div class="sec">アバウト</div>
+      <div class="row"><div class="t">バージョンとライセンス</div><div class="v">0.4.2</div><div class="chev">›</div></div>
+    </div>
+  </div>
+  <div class="caption">設定 — デイリー・表示・編集・検索・同期・アバウト</div>
+</div>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">ライセンス</div>
+    </div>
+    <div class="body">
+      <div class="sec">アイコン</div>
+      <div class="row"><div class="t">Material Symbols</div><div class="v">Apache-2.0</div></div>
+      <div class="sec">フォント</div>
+      <div class="row"><div class="t">Noto Sans JP</div><div class="v">OFL-1.1</div></div>
+      <div class="sec">ライブラリ</div>
+      <div class="row"><div class="t">Compose</div><div class="v">Apache-2.0</div></div>
+      <div class="row"><div class="t">Rust</div><div class="v">MIT / Apache-2.0</div></div>
+      <div class="row"><div class="t">その他</div><div class="v">›</div></div>
+      <div class="note">全文は「その他」から。ライセンス本文はアプリに同梱する。</div>
+    </div>
+  </div>
+  <div class="caption">ライセンス — 同梱した本文への入口</div>
+</div>
+
+</body>
+</html>

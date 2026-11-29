@@ -6,6 +6,10 @@
 
 use std::fmt;
 
+mod document;
+
+pub use document::*;
+
 /// Metadata carried by an `!`-prefixed fenced block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FenceSpec {

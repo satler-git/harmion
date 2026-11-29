@@ -34,3 +34,4 @@ __pycache__/
 *.jks
 *.keystore
 keystore.properties
+/android/folio/build/

@@ -85,7 +85,7 @@ Worker は常設の中継・同期先を使う場合だけ必要です。通常�
 - [Architecture](docs/core/architecture.md)
 - [Androidノードの要件](docs/apps/node/requirements.md)
 - [Mote の設計](docs/apps/mote/design.md)
-- [Wiki の要件](docs/apps/wiki/requirements.md)
+- [Wiki の要件](docs/apps/folio/requirements.md)
 - [Linuxユーザーサービスと日常運用](docs/ops/linux-service.md)
 
 ## 開発

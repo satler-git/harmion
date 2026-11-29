@@ -22,9 +22,10 @@
 | [membership.md](core/membership.md) | 参加・退役の設計判断 | 実装済み |
 | [owner-auth.md](core/owner-auth.md) | 所有者認証と R2 承認 | 実装済み（パスキー以降は設計） |
 | [owner-auth-memo.md](core/owner-auth-memo.md) | 所有者鍵・OS 鍵保管の将来案 | 記録（未実装の検討） |
-| [search.md](core/search.md) | 標準検索の草案 | 計画 |
+| [search.md](core/search.md) | 標準検索の要件 | 要件 |
 | [notes.md](core/notes.md) | 実装寄りの詳細（契約ではない） | 記録 |
 | [cloudflare.md](core/cloudflare.md) | 中継（Workers/DO）の設計 | 設計（workerd まで実装） |
+| [attachments.md](core/attachments.md) | 添付（バイナリ）の要件 | 要件 |
 
 ## apps — 利用アプリ
 
@@ -41,9 +42,12 @@
 | [mote/desktop.md](apps/mote/desktop.md) | デスクトップ版 UX の草案 | 計画 |
 | [mote/hud.md](apps/mote/hud.md) | デスクトップ HUD の実装計画 | 実装済み |
 | [mote/hud-install.md](apps/mote/hud-install.md) | HUD の導入 | 手順 |
-| [wiki/requirements.md](apps/wiki/requirements.md) | Wiki の要件（v1 草案） | 要件 |
-| [wiki/design.md](apps/wiki/design.md) | GUI の刷新とフレームワーク判断 | 実装済み |
-| [wiki/status.md](apps/wiki/status.md) | Wiki の実装状況 | 実装状況 |
+| [folio/requirements.md](apps/folio/requirements.md) | Folio の要件（v1 草案） | 要件 |
+| [folio/design.md](apps/folio/design.md) | GUI の刷新とフレームワーク判断 | 実装済み |
+| [folio/composition.md](apps/folio/composition.md) | 参照表示と合成編集の現状整理 | 記録 |
+| [folio/daily-note.md](apps/folio/daily-note.md) | デイリーノートの要件 | 要件 |
+| [folio/android-design.md](apps/folio/android-design.md) | Folio Android の画面設計 | 設計 |
+| [folio/status.md](apps/folio/status.md) | Folio の実装状況 | 実装状況 |
 
 Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書は実装開始時に作る。
 
@@ -97,7 +101,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | `docs/implementation-handoff.md` | `docs/records/handoff-2026-11-20.md` |
 | `docs/android-node.md` | `docs/apps/node/requirements.md` |
 | `docs/mote-phase3.md` | `docs/apps/mote/voice.md` |
-| `docs/wiki-implementation-status.md` | `docs/apps/wiki/status.md` |
+| `docs/wiki-implementation-status.md` | `docs/apps/folio/status.md` |
 | `docs/ui-copy-audit.md` | `docs/ops/ui-copy.md` |
 | `docs/harmion-admin-design.md` | `docs/ops/admin.md` |
 | `docs/*.png` | `docs/assets/{mote,wiki,admin}/` |

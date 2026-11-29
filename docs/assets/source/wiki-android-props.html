@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Wiki Android — properties</title>
+<style>
+:root{
+  --surface:#101014; --surface-1:#1A1A20; --surface-2:#232330; --surface-3:#2C2C3A;
+  --on-surface:#E8E6EC; --on-surface-var:#B9B5C6;
+  --primary:#D3BBFF; --on-primary:#2E1A57; --primary-cont:#4C3B78; --on-primary-cont:#E9DDFF;
+  --secondary-cont:#3D3550; --on-secondary-cont:#E4DCFF;
+  --outline:#8E8A9B; --outline-var:#3A3746;
+  --font:"Noto Sans JP","Roboto",system-ui,sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#07070A;color:#E8E6EC;font-family:var(--font);min-height:100vh;display:flex;gap:32px;align-items:flex-start;justify-content:center;padding:36px 16px;flex-wrap:wrap}
+.wrap{display:flex;flex-direction:column;gap:10px;align-items:center}
+.caption{font-size:12px;color:#8E8A9B}
+.phone{width:360px;height:800px;background:var(--surface);border-radius:36px;overflow:hidden;position:relative;display:flex;flex-direction:column;box-shadow:0 24px 60px rgba(0,0,0,.55);border:1px solid #22222A}
+.status{height:30px;display:flex;align-items:flex-end;justify-content:space-between;padding:0 20px 3px;font-size:11px;color:var(--on-surface-var);flex:none}
+.bar{height:56px;display:flex;align-items:center;gap:8px;padding:0 6px;flex:none}
+.iconbtn{width:44px;height:44px;border-radius:22px;display:grid;place-items:center;color:var(--on-surface)}
+.crumb{flex:1;font-size:12px;color:var(--on-surface-var);margin-left:4px}
+.saved{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--outline);padding-right:12px}
+.dot{width:6px;height:6px;border-radius:3px;background:#7BD88F}
+.edit{flex:1;overflow:hidden;padding:0 20px}
+h1{font-size:26px;line-height:1.25;font-weight:700;margin-top:2px}
+.prose{font-size:15px;line-height:1.9;color:#DAD7E2;margin-top:14px}
+.prose p{margin-bottom:10px}
+a.l{color:var(--primary);text-decoration:none;border-bottom:1px solid rgba(211,187,255,.3)}
+/* properties */
+.propbar{margin-top:12px;display:flex;align-items:center;gap:8px;color:var(--on-surface-var);font-size:12px}
+.chev{color:var(--outline)}
+.props{margin-top:10px;border-radius:14px;border:1px solid rgba(255,255,255,.07);padding:4px 0}
+.prow{display:flex;align-items:center;gap:10px;padding:9px 12px;font-size:13px}
+.prow + .prow{border-top:1px solid rgba(255,255,255,.05)}
+.pkey{color:var(--on-surface-var);min-width:96px;font-size:12px}
+.pval{flex:1;color:var(--on-surface)}
+.pval.dim{color:var(--outline);font-family:ui-monospace,monospace;font-size:11.5px}
+.pval.chip{flex:0 0 auto;white-space:nowrap;background:var(--secondary-cont);color:var(--on-secondary-cont);border-radius:8px;padding:3px 9px;font-size:12px}
+.pval.num{font-family:ui-monospace,monospace;font-size:12px}
+.lock{color:var(--outline);font-size:10px}
+.add{display:flex;align-items:center;gap:8px;padding:9px 12px;color:var(--on-surface-var);font-size:12px;border-top:1px solid rgba(255,255,255,.05)}
+.add .plus{width:18px;height:18px;border-radius:9px;background:var(--surface-2);display:grid;place-items:center;font-size:12px;color:var(--on-surface-var)}
+.sec{font-size:11px;color:var(--outline);padding:10px 12px 2px}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">買った本</div>
+      <div class="saved"><span class="dot"></span>保存済み</div>
+    </div>
+    <div class="edit">
+      <h1>買った本</h1>
+      <div class="propbar"><span class="chev">›</span>プロパティ 3</div>
+      <div class="prose">
+        <p><strong>理論から学ぶデータベース実践入門</strong> を読んでいる。</p>
+        <p>3章まで。正規化の説明が分かりやすい。</p>
+      </div>
+    </div>
+  </div>
+  <div class="caption">折りたたみ — 件数だけ出す</div>
+</div>
+
+<div class="wrap">
+  <div class="phone">
+    <div class="status"><span>9:41</span><span>▮▮▮ ⌁ 84%</span></div>
+    <div class="bar">
+      <div class="iconbtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5-7 7 7 7"/></svg></div>
+      <div class="crumb">買った本</div>
+      <div class="saved"><span class="dot"></span>保存済み</div>
+    </div>
+    <div class="edit">
+      <h1>買った本</h1>
+      <div class="propbar"><span class="chev">⌄</span>プロパティ</div>
+      <div class="props">
+        <div class="prow"><div class="pkey">author</div><div class="pval">奥野 幹也</div></div>
+        <div class="prow"><div class="pkey">isbn</div><div class="pval num">978-4774192687</div></div>
+        <div class="prow"><div class="pkey">status</div><div class="pval chip">読書中</div></div>
+        <div class="prow"><div class="pkey">finished</div><div class="pval dim">—</div></div>
+        <div class="sec">システム</div>
+        <div class="prow"><div class="pkey">wiki.date</div><div class="pval dim">—</div><div class="lock">読み取り専用</div></div>
+        <div class="add"><div class="plus">＋</div>プロパティを追加</div>
+      </div>
+      <div class="prose">
+        <p><strong>理論から学ぶデータベース実践入門</strong> を読んでいる。</p>
+      </div>
+    </div>
+  </div>
+  <div class="caption">展開 — user は編集可、システムは読み取り専用</div>
+</div>
+
+</body>
+</html>

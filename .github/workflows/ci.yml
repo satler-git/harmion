@@ -94,7 +94,23 @@ jobs:
             cd android
             gradle --no-daemon \
               -PharmionRustAbis=arm64-v8a \
-              :app:assembleDebug :sdk:assembleDebug :mote:assembleDebug
+              :app:assembleDebug :sdk:assembleDebug :mote:assembleDebug :folio:assembleDebug
+          '
+
+      - name: Folio unit tests
+        run: |
+          set -euo pipefail
+          nix develop .#android --command bash -euo pipefail -c '
+            cd android
+            gradle --no-daemon -PharmionRustAbis=arm64-v8a :folio:testDebugUnitTest
+          '
+
+      - name: Folio lint
+        run: |
+          set -euo pipefail
+          nix develop .#android --command bash -euo pipefail -c '
+            cd android
+            gradle --no-daemon -PharmionRustAbis=arm64-v8a :folio:lintDebug
           '
 
   worker:

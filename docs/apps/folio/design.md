@@ -1,4 +1,4 @@
-# Wiki GUI refresh
+# Folio GUI refresh
 
 Last updated: 2026-11-24
 
@@ -21,7 +21,7 @@ and a cleaner result/status region.
 ## Framework decision
 
 **Stay on AntiWebUI.** Two independent audits of the pinned framework
-(`6908e311…`) found no capability that blocks the Wiki UI:
+(`6908e311…`) found no capability that blocks the Folio UI:
 
 - `rich_text` / `span` gives inline bold, italic, strike, code and clickable links.
 - Document-wide selection, copy, primary selection and Japanese IME are implemented.

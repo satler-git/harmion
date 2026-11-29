@@ -1,10 +1,10 @@
 # Wiki app
 
 A local-first personal wiki on Harmion. The current shell and reading surface
-are described in [docs/apps/wiki/design.md](../../docs/apps/wiki/design.md), which
+are described in [docs/apps/folio/design.md](../../docs/apps/folio/design.md), which
 supersedes the older [v5 mockup](../../docs/assets/source/wiki-ui-design.html); implementation
 status and platform gaps are in
-[docs/apps/wiki/status.md](../../docs/apps/wiki/status.md).
+[docs/apps/folio/status.md](../../docs/apps/folio/status.md).
 
 ## Layout
 
@@ -65,7 +65,7 @@ with a fresh edit token. What is still missing against a node:
 - push updates (reads are a startup snapshot; the GUI long-polls `watch`).
 
 Prefer `wiki-server connect` over this mode for real data. See
-[docs/apps/wiki/status.md](../../docs/apps/wiki/status.md).
+[docs/apps/folio/status.md](../../docs/apps/folio/status.md).
 
 ## Tests
 
