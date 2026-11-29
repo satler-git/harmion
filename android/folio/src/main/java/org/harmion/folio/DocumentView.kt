@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -13,14 +14,22 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -385,34 +394,39 @@ private fun PageEmbed(
     val fragment = embed.fragment
     // A same-page section is not a cycle; a real self-embed is.
     val samePageSection = target.id == host.id && fragment != null
+    val cycle = path.contains(target.id) && !samePageSection
+    val tooDeep = depth + 1 > 3
+    val blockRef = fragment?.startsWith("^") == true
+    var collapsed by rememberSaveable(embed.raw) { mutableStateOf(false) }
     CapFrame(
         title = fragment?.let { "$base › $it" } ?: base,
         kind = stringResource(R.string.embed_kind_page),
         onClick = if (interactive) { { onOpen(target.id) } } else null,
+        collapsed = collapsed,
+        onToggle = if (!cycle && !tooDeep && !blockRef) { { collapsed = !collapsed } } else null,
+        onOpenPage = if (interactive) { { onOpen(target.id) } } else null,
     ) {
         when {
-            path.contains(target.id) && !samePageSection ->
+            cycle ->
                 Text(
                     text = stringResource(R.string.embed_cycle),
                     color = FolioColors.OnSurfaceVariant,
                     fontSize = 12.sp,
                 )
-            depth + 1 > 3 ->
+            tooDeep ->
                 Text(
                     text = stringResource(R.string.embed_too_deep),
                     color = FolioColors.OnSurfaceVariant,
                     fontSize = 12.sp,
                 )
-            else ->
-                if (fragment?.startsWith("^") == true) {
-                    Text(
-                        text = stringResource(R.string.embed_block_ref),
-                        color = FolioColors.OnSurfaceVariant,
-                        fontSize = 12.sp,
-                    )
-                } else {
-                    DocumentBody(target, index, onOpen, depth + 1, path, fragment, interactive)
-                }
+            blockRef ->
+                Text(
+                    text = stringResource(R.string.embed_block_ref),
+                    color = FolioColors.OnSurfaceVariant,
+                    fontSize = 12.sp,
+                )
+            collapsed -> CollapsedPreview(target.body) { collapsed = false }
+            else -> DocumentBody(target, index, onOpen, depth + 1, path, fragment, interactive)
         }
     }
 }
@@ -446,12 +460,20 @@ private fun FenceEmbed(
     }
     val onClick: (() -> Unit)? =
         if (interactive) target?.let { page -> { onOpen(page.id) } } else null
+    var collapsed by rememberSaveable(embed.body, embed.spec.preset) { mutableStateOf(false) }
     CapFrame(
         title = target?.title?.takeIf { it.isNotEmpty() } ?: embed.spec.preset,
         kind = stringResource(if (target == null) R.string.embed_kind_code else R.string.embed_kind_snippet),
         onClick = onClick,
+        collapsed = collapsed,
+        onToggle = { collapsed = !collapsed },
+        onOpenPage = onClick,
     ) {
-        CodeView(target?.body ?: embed.body, embed.spec.language)
+        if (collapsed) {
+            CollapsedPreview(target?.body ?: embed.body) { collapsed = false }
+        } else {
+            CodeView(target?.body ?: embed.body, embed.spec.language)
+        }
     }
 }
 
@@ -472,8 +494,12 @@ private fun CapFrame(
     title: String,
     kind: String,
     onClick: (() -> Unit)? = null,
+    collapsed: Boolean? = null,
+    onToggle: (() -> Unit)? = null,
+    onOpenPage: (() -> Unit)? = null,
     body: @Composable ColumnScope.() -> Unit,
 ) {
+    var menuOpen by remember { mutableStateOf(false) }
     Column(
         modifier =
             Modifier
@@ -489,7 +515,7 @@ private fun CapFrame(
                 Modifier
                     .fillMaxWidth()
                     .then(click)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -509,8 +535,95 @@ private fun CapFrame(
                     modifier = Modifier.padding(start = 8.dp),
                 )
             }
+            if (onToggle != null || onOpenPage != null) {
+                val menu = stringResource(R.string.action_menu)
+                Box {
+                    Text(
+                        text = "⋯",
+                        color = FolioColors.OnSurfaceVariant,
+                        fontSize = 16.sp,
+                        modifier =
+                            Modifier
+                                .clickable(role = Role.Button) { menuOpen = true }
+                                .semantics { contentDescription = menu }
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        if (onToggle != null) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text =
+                                            stringResource(
+                                                if (collapsed == true) {
+                                                    R.string.action_expand
+                                                } else {
+                                                    R.string.action_collapse
+                                                },
+                                            ),
+                                        fontSize = 13.sp,
+                                    )
+                                },
+                                onClick = {
+                                    menuOpen = false
+                                    onToggle()
+                                },
+                            )
+                        }
+                        if (onOpenPage != null) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(R.string.action_open_page),
+                                        fontSize = 13.sp,
+                                    )
+                                },
+                                onClick = {
+                                    menuOpen = false
+                                    onOpenPage()
+                                },
+                            )
+                        }
+                    }
+                }
+            }
         }
         HorizontalDivider(color = FolioColors.OutlineVariant)
         Column(modifier = Modifier.padding(12.dp), content = body)
     }
+}
+
+@Composable
+private fun CollapsedPreview(text: String, onExpand: () -> Unit) {
+    val preview = embedPreview(text)
+    if (preview.isNotEmpty()) {
+        Text(
+            text = preview,
+            color = FolioColors.OnSurfaceVariant,
+            fontSize = 12.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    Text(
+        text = stringResource(R.string.action_expand),
+        color = FolioColors.Primary,
+        fontSize = 12.sp,
+        modifier =
+            Modifier
+                .padding(top = 6.dp)
+                .clickable(role = Role.Button, onClick = onExpand),
+    )
+}
+
+/** The first lines of [body], used by a collapsed embed. */
+internal fun embedPreview(body: String, maxLines: Int = 2, maxChars: Int = 120): String {
+    val text =
+        body
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .take(maxLines)
+            .joinToString(" ")
+    return if (text.length > maxChars) text.take(maxChars).trimEnd() + "…" else text
 }

@@ -18,6 +18,9 @@
     <string name="search_hint">検索</string>
     <string name="action_create_named">『%1$s』を作る</string>
     <string name="label_empty_page">空</string>
+    <string name="action_expand">開く</string>
+    <string name="action_collapse">折りたたむ</string>
+    <string name="action_open_page">ページで開く</string>
     <string name="daily_today">今日のデイリー</string>
     <string name="settings_daily">デイリー</string>
     <string name="label_daily_template">デイリーの雛形</string>

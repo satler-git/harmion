@@ -238,10 +238,13 @@ ancestor) and the candidates are intentionally not persisted across restart.
   that section; `#^block` references show ブロック参照は未対応. Unresolved id
   references show 参照不可: deleted, forbidden and out-of-subscription pages
   cannot be told apart until the node is probed (C-11).
-- Embeds are always expanded; collapse/⋯ and the depth-3 "open as page" cap
-  action are not implemented. A cap click opens the target page but does not
-  scroll to its heading. The per-page expansion budget and block-level
-  virtualization are not implemented; parsed pages are cached (16).
+- Embeds render with a cap: the ⋯ toggles 折りたたむ / 開く and offers
+  ページで開く (including the depth-3 cap). A collapsed embed shows the first
+  two lines plus 開く as local state, never written to the Content. A cap click
+  opens the target page but does not scroll to its heading. The per-page
+  expansion budget and block-level virtualization are not implemented; parsed
+  pages are cached (16); the depth-2 in-place editing, the snippet header and
+  the ⋯ 解除 action are pending.
 - The inline live preview renders headings, bold, italic, inline code and
   links; the focused field's cursor line stays raw with tinted markers, while
   other lines and unfocused fields hide the markers. Intraword `_` and `*`
