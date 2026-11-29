@@ -292,6 +292,18 @@ ancestor) and the candidates are intentionally not persisted across restart.
   Conflict resolution in the node app (C-11), a save the node accepted after a
   remote event had already arrived, and the lack of an update id remain open.
 
+- ホームは最近だけを出し、アプリバーの検索と「今日のデイリー」の入口はまだ無い。
+  すべてのページは更新順（月見出し）/大きい順/孤立を選べるが、種別の印は
+  雛形のタグだけで、検索アイコンは無い。ドロワーの「雛形から作る」は
+  ノードにある `template` ページを一覧するだけで、アプリ内で雛形を作る/
+  印を付ける入口やデイリーの雛形設定は無い。同期の状態は接続状態と再試行
+  だけで、アカウントや端末の情報は出さない。起動は最後に開いたページを
+  復帰し、戻るとホームに返る。
+- 競合の残る経路: 保存が適用されなかった場合でも `save` が true を返し
+  `done`/`openSaving` が完了する、410 の `get` 後から再送までに遠隔更新が
+  来ると再送する、非編集時の pending draft の replay が遠隔更新を検知
+  しない、購読から開いているページが消えた場合の削除 UI。次に直す。
+
 Implemented on 2026-11-29: the shared-model renderer for embedded pages,
 section filtering, inline table cells, the table editor (cell write-back plus
 row, column and alignment editing), the page back stack and the parse cache. A
@@ -303,7 +315,11 @@ headings, bold, italic, inline code and link labels are drawn, the focused
 field's cursor line stays raw with tinted markers, other lines render, the
 offset mapping keeps the caret on the same source characters, and the line
 start stays reachable through a hidden heading marker. Code has a simple
-keyword/string/comment/number highlighter.
+keyword/string/comment/number highlighter. Home lists the recently opened
+pages (falling back to the latest pages) and reopens the last opened page at
+launch; the drawer reaches すべてのページ (updated/links/orphans), 雛形から作る
+(a template picker with `{title}`/`{today}`/`{yesterday}` substitution) and
+同期の状態.
 
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
 save was in flight, `[[id:<hex>|<label>]]` / `#fragment` link resolution, the

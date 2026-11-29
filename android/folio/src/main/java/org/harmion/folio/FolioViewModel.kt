@@ -27,6 +27,7 @@ import org.harmion.sdk.HarmionException
 import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.Requests
 import org.harmion.sdk.SubscriptionEvent
+import java.time.LocalDate
 
 private const val WIKI = "wiki"
 private const val CONNECT_TIMEOUT_MS = 8_000L
@@ -57,11 +58,15 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val settings: Boolean = false,
         val creating: Boolean = false,
         val createFailed: Boolean = false,
+        val recentIds: List<String> = emptyList(),
+        val allPages: Boolean = false,
+        val sync: Boolean = false,
     ) {
         val current: Page? get() = open?.let { index.page(it) }
     }
 
-    private val _state = MutableStateFlow(State())
+    private val recents = RecentStore(app)
+    private val _state = MutableStateFlow(State(recentIds = recents.load()))
     val state: StateFlow<State> = _state.asStateFlow()
 
     private var job: Job? = null
@@ -71,6 +76,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     private val drafts = DraftStore(app)
     private var saveTicket = 0L
     private var editEpoch = 0L
+    private var startupOpen = false
 
     private var pendingDraft: Draft? = drafts.load()
 
@@ -202,6 +208,15 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             externalChange = state.externalChange || changed,
             deletedRemotely = state.deletedRemotely || deleted,
         )
+        if (!startupOpen) {
+            startupOpen = true
+            val current = _state.value
+            if (current.open == null) {
+                current.recentIds.firstOrNull()?.let { id ->
+                    if (current.index.page(id) != null) open(id)
+                }
+            }
+        }
         retryPendingDraft()
     }
 
@@ -248,6 +263,28 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(settings = false)
     }
 
+    fun openAllPages() {
+        _state.value = _state.value.copy(allPages = true)
+    }
+
+    fun closeAllPages() {
+        _state.value = _state.value.copy(allPages = false)
+    }
+
+    fun openSync() {
+        _state.value = _state.value.copy(sync = true)
+    }
+
+    fun closeSync() {
+        _state.value = _state.value.copy(sync = false)
+    }
+
+    private fun recordRecent(id: String) {
+        val ids = updatedRecents(_state.value.recentIds, id)
+        _state.value = _state.value.copy(recentIds = ids)
+        recents.save(ids)
+    }
+
     fun open(id: String) {
         saveJob?.cancel()
         editEpoch++
@@ -274,6 +311,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             externalChange = pendingBody != null && pending?.base != page.body,
             deletedRemotely = false,
         )
+        recordRecent(id)
     }
 
     /** Opens a linked page after flushing the current draft; on failure the page stays. */
@@ -341,7 +379,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
      * Creates an empty wiki page with [title] and opens it in the editor. A page
      * with the same title (NFKC, case-insensitive) is opened instead.
      */
-    fun create(title: String) {
+    fun create(title: String, body: String = "") {
         val trimmed = title.trim()
         if (trimmed.isEmpty() || _state.value.creating) return
         _state.value.pages.firstOrNull { titlesMatch(it.title, trimmed) }?.let {
@@ -360,7 +398,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 val id = Requests.randomIdHex()
                 val result = withContext(Dispatchers.IO) {
                     live.createContent(
-                        body = "",
+                        body = body,
                         attributes = mapOf("title" to trimmed),
                         kinds = listOf(WIKI),
                         contentId = id,
@@ -387,6 +425,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = _state.value.copy(creating = false)
             }
         }
+    }
+
+    fun createFromTemplate(templateId: String, title: String) {
+        val template = _state.value.index.page(templateId) ?: return
+        create(title, renderTemplate(template.body, title.trim(), LocalDate.now()))
     }
 
     fun done() {
@@ -626,6 +669,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 externalChange = pendingForPage != null && pendingForPage.base != page.body,
                 deletedRemotely = false,
             )
+            recordRecent(page.id)
         }
     }
 

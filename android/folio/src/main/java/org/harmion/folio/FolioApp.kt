@@ -1,6 +1,7 @@
 package org.harmion.folio
 
 import androidx.activity.compose.BackHandler
+import androidx.annotation.StringRes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -19,12 +20,12 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -34,7 +35,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -53,6 +57,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -138,40 +143,66 @@ private fun RelatedRow(entry: Related, index: LinkIndex, onOpen: (String) -> Uni
 @Composable
 fun FolioApp(viewModel: FolioViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    BackHandler(enabled = state.current != null) {
-        if (state.editing) viewModel.done() else viewModel.back()
+    BackHandler(enabled = state.settings || state.sync || state.allPages || state.current != null) {
+        when {
+            state.sync -> viewModel.closeSync()
+            state.settings -> viewModel.closeSettings()
+            state.editing -> viewModel.done()
+            state.current != null -> viewModel.back()
+            state.allPages -> viewModel.closeAllPages()
+        }
     }
-    val listState = rememberLazyListState()
     var createOpen by remember { mutableStateOf(false) }
+    var templatesOpen by remember { mutableStateOf(false) }
     val open = state.current
     when {
         state.settings -> SettingsScreen(onBack = viewModel::closeSettings)
-        open == null ->
-            PageList(
+        state.sync ->
+            SyncScreen(
+                status = state.status,
+                onBack = viewModel::closeSync,
+                onRetry = viewModel::retry,
+            )
+        open != null ->
+            key(open.id) {
+                EditorScreen(
+                    page = open,
+                    index = state.index,
+                    draft = state.draft ?: open.body,
+                    editSession = state.editSession,
+                    finishing = state.finishing,
+                    saveFailed = state.saveFailed,
+                    externalChange = state.externalChange,
+                    deletedRemotely = state.deletedRemotely,
+                    onChange = viewModel::updateBody,
+                    onOpen = viewModel::openSaving,
+                    onReload = viewModel::reloadRemote,
+                    onOverwrite = viewModel::overwriteLocal,
+                    onDone = viewModel::done,
+                )
+            }
+        state.allPages ->
+            AllPagesScreen(
                 state = state,
-                listState = listState,
                 onOpen = viewModel::open,
                 onRetry = viewModel::retry,
-                onSettings = viewModel::openSettings,
+                onBack = viewModel::closeAllPages,
                 onCreate = { createOpen = true },
+                onTemplates = { templatesOpen = true },
+                onSync = viewModel::openSync,
+                onSettings = viewModel::openSettings,
             )
-        else -> key(open.id) {
-            EditorScreen(
-                page = open,
-                index = state.index,
-                draft = state.draft ?: open.body,
-                editSession = state.editSession,
-                finishing = state.finishing,
-                saveFailed = state.saveFailed,
-                externalChange = state.externalChange,
-                deletedRemotely = state.deletedRemotely,
-                onChange = viewModel::updateBody,
-                onOpen = viewModel::openSaving,
-                onReload = viewModel::reloadRemote,
-                onOverwrite = viewModel::overwriteLocal,
-                onDone = viewModel::done,
+        else ->
+            HomeScreen(
+                state = state,
+                onOpen = viewModel::open,
+                onRetry = viewModel::retry,
+                onAllPages = viewModel::openAllPages,
+                onCreate = { createOpen = true },
+                onTemplates = { templatesOpen = true },
+                onSync = viewModel::openSync,
+                onSettings = viewModel::openSettings,
             )
-        }
     }
     if (createOpen) {
         CreatePageDialog(
@@ -182,93 +213,415 @@ fun FolioApp(viewModel: FolioViewModel) {
             },
         )
     }
+    if (templatesOpen) {
+        TemplatePickerDialog(
+            templates = state.pages.filter { it.isTemplate },
+            onDismiss = { templatesOpen = false },
+            onCreate = { templateId, title ->
+                templatesOpen = false
+                viewModel.createFromTemplate(templateId, title)
+            },
+        )
+    }
 }
 
 @Composable
-private fun PageList(
+private fun HomeScreen(
     state: FolioViewModel.State,
-    listState: LazyListState,
     onOpen: (String) -> Unit,
     onRetry: () -> Unit,
-    onSettings: () -> Unit,
+    onAllPages: () -> Unit,
     onCreate: () -> Unit,
+    onTemplates: () -> Unit,
+    onSync: () -> Unit,
+    onSettings: () -> Unit,
 ) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val recent =
+        state.recentIds
+            .mapNotNull(state.index::page)
+            .ifEmpty { state.pages.take(10) }
+            .take(10)
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
-            ModalDrawerSheet(drawerContainerColor = FolioColors.Surface1) {
-                Spacer(Modifier.height(24.dp))
-                NavigationDrawerItem(
-                    label = {
-                        Text(stringResource(R.string.action_new_page), fontSize = 15.sp)
-                    },
-                    selected = false,
-                    onClick = {
-                        scope.launch { drawerState.close() }
-                        onCreate()
-                    },
-                    modifier = Modifier.padding(horizontal = 12.dp),
+            FolioDrawer(
+                drawerState = drawerState,
+                allPagesSelected = false,
+                onNew = onCreate,
+                onAllPages = onAllPages,
+                onTemplates = onTemplates,
+                onSync = onSync,
+                onSettings = onSettings,
+            )
+        },
+    ) {
+        Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
+            TopBar(
+                title = stringResource(R.string.app_name),
+                status = state.status,
+                onMenu = { scope.launch { drawerState.open() } },
+            )
+            ConnectionLines(state, onRetry)
+            if (state.pages.isEmpty()) {
+                EmptyCreate(
+                    ready = state.status == FolioViewModel.Status.Ready,
+                    onCreate = onCreate,
+                    modifier = Modifier.weight(1f),
                 )
-                NavigationDrawerItem(
-                    label = {
-                        Text(stringResource(R.string.action_settings), fontSize = 15.sp)
-                    },
-                    selected = false,
-                    onClick = {
-                        scope.launch { drawerState.close() }
-                        onSettings()
-                    },
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                )
+            } else {
+                LazyColumn(modifier = Modifier.weight(1f)) {
+                    item { SectionTitle(stringResource(R.string.label_recent)) }
+                    items(recent, key = { it.id }) { page -> PageRow(page, onOpen) }
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun AllPagesScreen(
+    state: FolioViewModel.State,
+    onOpen: (String) -> Unit,
+    onRetry: () -> Unit,
+    onBack: () -> Unit,
+    onCreate: () -> Unit,
+    onTemplates: () -> Unit,
+    onSync: () -> Unit,
+    onSettings: () -> Unit,
+) {
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    var sort by rememberSaveable { mutableStateOf(AllPagesSort.Updated) }
+    val pages =
+        remember(state.pages, state.index, sort) {
+            when (sort) {
+                AllPagesSort.Updated -> state.pages
+                AllPagesSort.Links ->
+                    state.pages.sortedWith(
+                        compareByDescending<Page> {
+                            state.index.linksOf(it.id).size + state.index.backlinks(it.id).size
+                        }.thenByDescending { it.updatedAt }.thenBy { it.id },
+                    )
+                AllPagesSort.Orphans ->
+                    state.pages
+                        .filter { state.index.backlinks(it.id).isEmpty() }
+                        .sortedWith(compareBy<Page> { it.updatedAt }.thenBy { it.id })
+            }
+        }
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            FolioDrawer(
+                drawerState = drawerState,
+                allPagesSelected = true,
+                onNew = onCreate,
+                onAllPages = {},
+                onTemplates = onTemplates,
+                onSync = onSync,
+                onSettings = onSettings,
+            )
         },
     ) {
         Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 20.dp, bottom = 10.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                BackButton(onBack)
                 Text(
-                    text = stringResource(R.string.app_name),
-                    style = MaterialTheme.typography.headlineLarge,
+                    text = stringResource(R.string.action_all_pages),
                     color = FolioColors.OnSurface,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
                 )
-                Spacer(Modifier.width(8.dp))
-                StatusDot(state.status)
-                Spacer(Modifier.weight(1f))
+                SortMenu(sort) { sort = it }
                 MenuButton(onClick = { scope.launch { drawerState.open() } })
             }
-            when (state.status) {
-                FolioViewModel.Status.Denied ->
-                    StatusLine(stringResource(R.string.state_denied), stringResource(R.string.action_retry), onRetry)
-                FolioViewModel.Status.Failed ->
-                    StatusLine(stringResource(R.string.state_unavailable), stringResource(R.string.action_retry), onRetry)
-                else -> Unit
-            }
-            if (state.createFailed) {
-                StatusLine(stringResource(R.string.state_create_failed))
-            }
+            ConnectionLines(state, onRetry)
             if (state.pages.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (state.status == FolioViewModel.Status.Ready) {
-                        Button(
-                            onClick = onCreate,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = FolioColors.PrimaryContainer,
-                                contentColor = FolioColors.OnPrimaryContainer,
-                            ),
-                        ) {
-                            Text(stringResource(R.string.action_new_page), fontSize = 14.sp)
+                EmptyCreate(
+                    ready = state.status == FolioViewModel.Status.Ready,
+                    onCreate = onCreate,
+                    modifier = Modifier.weight(1f),
+                )
+            } else if (pages.isEmpty()) {
+                Box(modifier = Modifier.fillMaxWidth().weight(1f))
+            } else {
+                PageLazyList(
+                    pages = pages,
+                    grouped = sort == AllPagesSort.Updated,
+                    onOpen = onOpen,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncScreen(
+    status: FolioViewModel.Status,
+    onBack: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BackButton(onBack)
+            Text(
+                text = stringResource(R.string.action_sync),
+                color = FolioColors.OnSurface,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        Column(
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                StatusDot(status)
+                Spacer(Modifier.width(10.dp))
+                Text(statusText(status), color = FolioColors.OnSurface, fontSize = 14.sp)
+            }
+            if (status == FolioViewModel.Status.Denied || status == FolioViewModel.Status.Failed) {
+                TextButton(onClick = onRetry) {
+                    Text(stringResource(R.string.action_retry))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TopBar(
+    title: String,
+    status: FolioViewModel.Status,
+    onMenu: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 20.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.headlineLarge,
+            color = FolioColors.OnSurface,
+        )
+        Spacer(Modifier.width(8.dp))
+        StatusDot(status)
+        Spacer(Modifier.weight(1f))
+        MenuButton(onClick = onMenu)
+    }
+}
+
+@Composable
+private fun ConnectionLines(state: FolioViewModel.State, onRetry: () -> Unit) {
+    when (state.status) {
+        FolioViewModel.Status.Denied ->
+            StatusLine(stringResource(R.string.state_denied), stringResource(R.string.action_retry), onRetry)
+        FolioViewModel.Status.Failed ->
+            StatusLine(stringResource(R.string.state_unavailable), stringResource(R.string.action_retry), onRetry)
+        else -> Unit
+    }
+    if (state.createFailed) {
+        StatusLine(stringResource(R.string.state_create_failed))
+    }
+}
+
+@Composable
+private fun EmptyCreate(
+    ready: Boolean,
+    onCreate: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        if (ready) {
+            Button(
+                onClick = onCreate,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = FolioColors.PrimaryContainer,
+                    contentColor = FolioColors.OnPrimaryContainer,
+                ),
+            ) {
+                Text(stringResource(R.string.action_new_page), fontSize = 14.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun FolioDrawer(
+    drawerState: DrawerState,
+    allPagesSelected: Boolean,
+    onNew: () -> Unit,
+    onAllPages: () -> Unit,
+    onTemplates: () -> Unit,
+    onSync: () -> Unit,
+    onSettings: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    fun close(action: () -> Unit) {
+        scope.launch { drawerState.close() }
+        action()
+    }
+    ModalDrawerSheet(drawerContainerColor = FolioColors.Surface1) {
+        Spacer(Modifier.height(24.dp))
+        DrawerItem(R.string.action_new_page, selected = false) { close(onNew) }
+        DrawerItem(R.string.action_all_pages, selected = allPagesSelected) { close(onAllPages) }
+        DrawerItem(R.string.action_templates, selected = false) { close(onTemplates) }
+        DrawerItem(R.string.action_sync, selected = false) { close(onSync) }
+        DrawerItem(R.string.action_settings, selected = false) { close(onSettings) }
+    }
+}
+
+@Composable
+private fun DrawerItem(@StringRes label: Int, selected: Boolean, onClick: () -> Unit) {
+    NavigationDrawerItem(
+        label = { Text(stringResource(label), fontSize = 15.sp) },
+        selected = selected,
+        onClick = onClick,
+        modifier = Modifier.padding(horizontal = 12.dp),
+    )
+}
+
+private enum class AllPagesSort(@StringRes val label: Int) {
+    Updated(R.string.action_sort_updated),
+    Links(R.string.action_sort_links),
+    Orphans(R.string.action_sort_orphans),
+}
+
+@Composable
+private fun SortMenu(sort: AllPagesSort, onSort: (AllPagesSort) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Text(
+            text = stringResource(sort.label),
+            color = FolioColors.OnSurfaceVariant,
+            fontSize = 12.sp,
+            modifier =
+                Modifier
+                    .clickable(role = Role.Button) { expanded = true }
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+        )
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            for (option in AllPagesSort.entries) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(option.label), fontSize = 13.sp) },
+                    onClick = {
+                        expanded = false
+                        onSort(option)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TemplatePickerDialog(
+    templates: List<Page>,
+    onDismiss: () -> Unit,
+    onCreate: (String, String) -> Unit,
+) {
+    var selected by remember(templates) { mutableStateOf(templates.firstOrNull()?.id) }
+    var title by remember { mutableStateOf("") }
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = FolioColors.Surface1,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Text(
+                    text = stringResource(R.string.action_templates),
+                    color = FolioColors.OnSurface,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (templates.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.label_templates_empty),
+                        color = FolioColors.OnSurfaceVariant,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.padding(top = 8.dp).heightIn(max = 260.dp)) {
+                        items(templates, key = { it.id }) { template ->
+                            val current = template.id == selected
+                            Column(
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable(role = Role.Button) { selected = template.id }
+                                        .background(
+                                            if (current) FolioColors.Surface2 else Color.Transparent,
+                                        )
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    text = template.title.ifEmpty { stringResource(R.string.untitled) },
+                                    color = FolioColors.OnSurface,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val preview =
+                                    template.body
+                                        .lineSequence()
+                                        .filter { it.isNotBlank() }
+                                        .take(2)
+                                        .joinToString(" ")
+                                if (preview.isNotEmpty()) {
+                                    Text(
+                                        text = preview,
+                                        color = FolioColors.Outline,
+                                        fontSize = 11.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                         }
                     }
+                    OutlinedTextField(
+                        value = title,
+                        onValueChange = { title = it },
+                        label = { Text(stringResource(R.string.label_title), fontSize = 12.sp) },
+                        singleLine = true,
+                        textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 14.sp),
+                        colors =
+                            OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = FolioColors.Primary,
+                                unfocusedBorderColor = FolioColors.Hairline,
+                                focusedTextColor = FolioColors.OnSurface,
+                                unfocusedTextColor = FolioColors.OnSurface,
+                                cursorColor = FolioColors.Primary,
+                            ),
+                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    )
                 }
-            } else {
-                PageLazyList(state, listState, onOpen, Modifier.weight(1f))
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                    TextButton(
+                        onClick = { selected?.let { onCreate(it, title) } },
+                        enabled = selected != null && title.isNotBlank(),
+                    ) {
+                        Text(stringResource(R.string.action_create))
+                    }
+                }
             }
         }
     }
@@ -276,13 +629,7 @@ private fun PageList(
 
 @Composable
 private fun StatusDot(status: FolioViewModel.Status) {
-    val description = when (status) {
-        FolioViewModel.Status.Ready -> stringResource(R.string.status_ready)
-        FolioViewModel.Status.Connecting -> stringResource(R.string.state_connecting)
-        FolioViewModel.Status.AwaitingApproval -> stringResource(R.string.state_awaiting_approval)
-        FolioViewModel.Status.Denied -> stringResource(R.string.state_denied)
-        FolioViewModel.Status.Failed -> stringResource(R.string.state_unavailable)
-    }
+    val description = statusText(status)
     val semantics = Modifier.semantics { contentDescription = description }
     when (status) {
         FolioViewModel.Status.Connecting, FolioViewModel.Status.AwaitingApproval -> {
@@ -343,23 +690,38 @@ private fun MenuButton(onClick: () -> Unit) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PageLazyList(
-    state: FolioViewModel.State,
-    listState: LazyListState,
+    pages: List<Page>,
+    grouped: Boolean,
     onOpen: (String) -> Unit,
     modifier: Modifier = Modifier.fillMaxSize(),
 ) {
+    val listState = rememberLazyListState()
     LazyColumn(state = listState, modifier = modifier) {
-        var month = ""
-        for (page in state.pages) {
-            val label = monthLabel(page.updatedAt)
-            if (label.isNotEmpty() && label != month) {
-                month = label
-                stickyHeader(key = "m-$label") { MonthHeader(label) }
+        if (grouped) {
+            var month = ""
+            for (page in pages) {
+                val label = monthLabel(page.updatedAt)
+                if (label.isNotEmpty() && label != month) {
+                    month = label
+                    stickyHeader(key = "m-$label") { MonthHeader(label) }
+                }
+                item(key = page.id) { PageRow(page, onOpen) }
             }
-            item(key = page.id) { PageRow(page, onOpen) }
+        } else {
+            items(pages, key = { it.id }) { page -> PageRow(page, onOpen) }
         }
     }
 }
+
+@Composable
+private fun statusText(status: FolioViewModel.Status): String =
+    when (status) {
+        FolioViewModel.Status.Ready -> stringResource(R.string.status_ready)
+        FolioViewModel.Status.Connecting -> stringResource(R.string.state_connecting)
+        FolioViewModel.Status.AwaitingApproval -> stringResource(R.string.state_awaiting_approval)
+        FolioViewModel.Status.Denied -> stringResource(R.string.state_denied)
+        FolioViewModel.Status.Failed -> stringResource(R.string.state_unavailable)
+    }
 
 @Composable
 private fun StatusLine(text: String, action: String? = null, onAction: () -> Unit = {}) {

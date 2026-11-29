@@ -16,6 +16,14 @@
     <string name="label_conflict">競合</string>
     <string name="action_settings">設定</string>
     <string name="action_new_page">新しいページ</string>
+    <string name="action_all_pages">すべてのページ</string>
+    <string name="action_templates">雛形から作る</string>
+    <string name="action_sync">同期の状態</string>
+    <string name="label_recent">最近</string>
+    <string name="label_templates_empty">雛形がありません</string>
+    <string name="action_sort_updated">更新順</string>
+    <string name="action_sort_links">大きい順</string>
+    <string name="action_sort_orphans">孤立</string>
     <string name="action_menu">メニュー</string>
     <string name="action_create">作成</string>
     <string name="label_title">タイトル</string>
