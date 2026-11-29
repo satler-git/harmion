@@ -295,9 +295,12 @@ ancestor) and the candidates are intentionally not persisted across restart.
   (C-11), a save the node accepted after a remote event had already arrived,
   the single pending-draft slot, and the lack of an update id remain open.
 
-- ホームは最近だけを出し、アプリバーの検索と「今日のデイリー」の入口はまだ無い。
-  すべてのページは更新順（月見出し）/大きい順/孤立を選べるが、種別の印は
-  雛形のタグだけで、検索アイコンは無い。ドロワーの「雛形から作る」は
+- ホームは最近だけを出し、「今日のデイリー」の入口はまだ無い。検索は
+  アプリバーの虫眼鏡から開き、購読済みページをその場で探す（タイトル一致
+  →本文一致→空ページ、一致箇所の抜粋、空クエリは最近、完全一致が無ければ
+  『X』を作る）。ノード全体の `search`（C-10）と Query フィルターは未接続で、
+  対象は購読範囲だけ。すべてのページは更新順（月見出し）/大きい順/孤立を
+  選べるが、種別の印は雛形のタグだけ。ドロワーの「雛形から作る」は
   ノードにある `template` ページを一覧するだけで、アプリ内で雛形を作る/
   印を付ける入口やデイリーの雛形設定は無い。同期の状態は接続状態と再試行
   だけで、アカウントや端末の情報は出さない。起動は最後に開いたページを
@@ -321,7 +324,9 @@ keyword/string/comment/number highlighter. Home lists the recently opened
 pages (falling back to the latest pages) and reopens the last opened page at
 launch; the drawer reaches すべてのページ (updated/links/orphans), 雛形から作る
 (a template picker with `{title}`/`{today}`/`{yesterday}` substitution) and
-同期の状態.
+同期の状態. Search opens from the home/all-pages app bar and matches the
+subscribed pages immediately: title matches, body matches with an excerpt,
+empty pages last, and 『X』を作る when no exact title exists.
 
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
 save was in flight, `[[id:<hex>|<label>]]` / `#fragment` link resolution, the

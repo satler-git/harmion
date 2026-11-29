@@ -67,6 +67,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.input.key.Key
@@ -143,8 +144,13 @@ private fun RelatedRow(entry: Related, index: LinkIndex, onOpen: (String) -> Uni
 @Composable
 fun FolioApp(viewModel: FolioViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    BackHandler(enabled = state.settings || state.sync || state.allPages || state.current != null) {
+    BackHandler(
+        enabled =
+            state.search || state.settings || state.sync || state.allPages ||
+                state.current != null,
+    ) {
         when {
+            state.search -> viewModel.closeSearch()
             state.sync -> viewModel.closeSync()
             state.settings -> viewModel.closeSettings()
             state.editing -> viewModel.done()
@@ -156,6 +162,13 @@ fun FolioApp(viewModel: FolioViewModel) {
     var templatesOpen by remember { mutableStateOf(false) }
     val open = state.current
     when {
+        state.search ->
+            SearchScreen(
+                state = state,
+                onBack = viewModel::closeSearch,
+                onOpen = viewModel::open,
+                onCreate = { viewModel.create(it) },
+            )
         state.settings -> SettingsScreen(onBack = viewModel::closeSettings)
         state.sync ->
             SyncScreen(
@@ -186,6 +199,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                 state = state,
                 onOpen = viewModel::open,
                 onRetry = viewModel::retry,
+                onSearch = viewModel::openSearch,
                 onBack = viewModel::closeAllPages,
                 onCreate = { createOpen = true },
                 onTemplates = { templatesOpen = true },
@@ -197,6 +211,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                 state = state,
                 onOpen = viewModel::open,
                 onRetry = viewModel::retry,
+                onSearch = viewModel::openSearch,
                 onAllPages = viewModel::openAllPages,
                 onCreate = { createOpen = true },
                 onTemplates = { templatesOpen = true },
@@ -230,6 +245,7 @@ private fun HomeScreen(
     state: FolioViewModel.State,
     onOpen: (String) -> Unit,
     onRetry: () -> Unit,
+    onSearch: () -> Unit,
     onAllPages: () -> Unit,
     onCreate: () -> Unit,
     onTemplates: () -> Unit,
@@ -261,6 +277,7 @@ private fun HomeScreen(
             TopBar(
                 title = stringResource(R.string.app_name),
                 status = state.status,
+                onSearch = onSearch,
                 onMenu = { scope.launch { drawerState.open() } },
             )
             ConnectionLines(state, onRetry)
@@ -285,6 +302,7 @@ private fun AllPagesScreen(
     state: FolioViewModel.State,
     onOpen: (String) -> Unit,
     onRetry: () -> Unit,
+    onSearch: () -> Unit,
     onBack: () -> Unit,
     onCreate: () -> Unit,
     onTemplates: () -> Unit,
@@ -337,6 +355,7 @@ private fun AllPagesScreen(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
                 )
+                SearchButton(onSearch)
                 SortMenu(sort) { sort = it }
                 MenuButton(onClick = { scope.launch { drawerState.open() } })
             }
@@ -402,6 +421,7 @@ private fun SyncScreen(
 private fun TopBar(
     title: String,
     status: FolioViewModel.Status,
+    onSearch: () -> Unit,
     onMenu: () -> Unit,
 ) {
     Row(
@@ -416,6 +436,7 @@ private fun TopBar(
         Spacer(Modifier.width(8.dp))
         StatusDot(status)
         Spacer(Modifier.weight(1f))
+        SearchButton(onSearch)
         MenuButton(onClick = onMenu)
     }
 }
@@ -626,6 +647,157 @@ private fun TemplatePickerDialog(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SearchButton(onClick: () -> Unit) {
+    val label = stringResource(R.string.action_search)
+    Box(
+        modifier =
+            Modifier
+                .size(48.dp)
+                .clickable(role = Role.Button, onClick = onClick)
+                .clearAndSetSemantics {
+                    contentDescription = label
+                    role = Role.Button
+                },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(18.dp)) {
+            val stroke = 1.6.dp.toPx()
+            val color = FolioColors.OnSurfaceVariant
+            drawCircle(
+                color = color,
+                radius = size.minDimension * 0.34f,
+                center = Offset(size.width * 0.42f, size.height * 0.42f),
+                style = Stroke(width = stroke),
+            )
+            drawLine(
+                color = color,
+                start = Offset(size.width * 0.66f, size.height * 0.66f),
+                end = Offset(size.width * 0.88f, size.height * 0.88f),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SearchScreen(
+    state: FolioViewModel.State,
+    onBack: () -> Unit,
+    onOpen: (String) -> Unit,
+    onCreate: (String) -> Unit,
+) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    val results = remember(state.pages, query) { searchPages(state.pages, query) }
+    val needsCreate = remember(state.pages, query) { searchNeedsCreate(state.pages, query) }
+    val recent =
+        remember(state.recentIds, state.index) {
+            state.recentIds.mapNotNull(state.index::page).ifEmpty { state.pages.take(10) }.take(10)
+        }
+    Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BackButton(onBack)
+            BasicTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 16.sp),
+                cursorBrush = SolidColor(FolioColors.Primary),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                modifier =
+                    Modifier
+                        .weight(1f)
+                        .focusRequester(focus)
+                        .padding(horizontal = 4.dp),
+                decorationBox = { inner ->
+                    Box {
+                        if (query.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.search_hint),
+                                color = FolioColors.Outline,
+                                fontSize = 16.sp,
+                            )
+                        }
+                        inner()
+                    }
+                },
+            )
+        }
+        LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f)) {
+            if (query.isBlank()) {
+                item { SectionTitle(stringResource(R.string.label_recent)) }
+                items(recent, key = { it.id }) { page -> PageRow(page, onOpen) }
+            } else {
+                if (needsCreate) {
+                    item { CreateNamedRow(query.trim(), onCreate) }
+                }
+                items(results, key = { it.page.id }) { hit -> SearchRow(hit, onOpen) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CreateNamedRow(title: String, onCreate: (String) -> Unit) {
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.Button) { onCreate(title) }
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.action_create_named, title),
+            color = FolioColors.Primary,
+            fontSize = 14.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun SearchRow(hit: SearchHit, onOpen: (String) -> Unit) {
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.Button) { onOpen(hit.page.id) }
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = hit.page.title.ifEmpty { stringResource(R.string.untitled) },
+                color = FolioColors.OnSurface,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (hit.empty) Tag(stringResource(R.string.label_empty_page))
+            if (hit.page.isTemplate) Tag(stringResource(R.string.label_template))
+        }
+        if (hit.excerpt.isNotEmpty()) {
+            Text(
+                text = hit.excerpt,
+                color = FolioColors.OnSurfaceVariant,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
+            )
         }
     }
 }

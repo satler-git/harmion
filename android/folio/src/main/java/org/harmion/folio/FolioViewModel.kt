@@ -61,6 +61,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val recentIds: List<String> = emptyList(),
         val allPages: Boolean = false,
         val sync: Boolean = false,
+        val search: Boolean = false,
     ) {
         val current: Page? get() = open?.let { index.page(it) }
     }
@@ -286,6 +287,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(sync = false)
     }
 
+    fun openSearch() {
+        _state.value = _state.value.copy(search = true)
+    }
+
+    fun closeSearch() {
+        _state.value = _state.value.copy(search = false)
+    }
+
     private fun recordRecent(id: String) {
         val ids = updatedRecents(_state.value.recentIds, id)
         _state.value = _state.value.copy(recentIds = ids)
@@ -317,6 +326,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             saveFailed = false,
             externalChange = pendingBody != null && pending?.base != page.body,
             deletedRemotely = false,
+            search = false,
         )
         recordRecent(id)
     }

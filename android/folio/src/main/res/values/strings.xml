@@ -14,6 +14,10 @@
     <string name="state_changed_elsewhere">別の端末で更新されました</string>
     <string name="state_deleted_remotely">削除されました</string>
     <string name="label_conflict">競合</string>
+    <string name="action_search">検索</string>
+    <string name="search_hint">検索</string>
+    <string name="action_create_named">『%1$s』を作る</string>
+    <string name="label_empty_page">空</string>
     <string name="action_settings">設定</string>
     <string name="action_new_page">新しいページ</string>
     <string name="action_all_pages">すべてのページ</string>
