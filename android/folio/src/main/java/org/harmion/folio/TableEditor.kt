@@ -46,6 +46,7 @@ import org.harmion.sdk.Block as DocBlock
 @Composable
 fun TableEditorDialog(
     table: DocBlock.Table,
+    enabled: Boolean = true,
     onDismiss: () -> Unit,
     onSave: (List<List<String>>, List<TableAlignment>) -> Unit,
 ) {
@@ -192,10 +193,13 @@ fun TableEditorDialog(
                                 fontSize = 13.sp,
                             )
                         }
-                        TextButton(onClick = { onSave(cells, align) }) {
+                        TextButton(
+                            onClick = { onSave(cells, align) },
+                            enabled = enabled,
+                        ) {
                             Text(
                                 text = stringResource(R.string.action_save),
-                                color = FolioColors.Primary,
+                                color = if (enabled) FolioColors.Primary else FolioColors.Outline,
                                 fontSize = 13.sp,
                             )
                         }

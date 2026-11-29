@@ -251,16 +251,19 @@ ancestor) and the candidates are intentionally not persisted across restart.
   A table save reconciles field by field: a field whose text is unchanged keeps
   its cursor and selection; a field whose source changed takes the new text, so
   a table edit cannot leave stale text behind. There is no document-level undo.
-  Table rows, columns and alignment can be edited in the table dialog; cell
-  edits use the cell-range write-back and structural/alignment edits rewrite the
-  table. Code has a simple keyword/string/comment/number highlighter in the
-  editor and reading view; focus-dependent code rendering, embed editing
-  (depth 2), cursor-dependent marker hiding and conflict handling are not
-  implemented. A new table/embed/code typed into a text run becomes a widget
-  only after a table save or reopening the editor. Rotation discards an open
-  table dialog's unsaved cells.
-- External changes disable the table editor, but the text draft still
-  auto-saves; resolution stays in the node app (C-11).
+  Table rows, columns and alignment can be edited in the table dialog (row and
+  column adds are appended, deletes remove the last; the header stays). Cell
+  edits use the cell-range write-back; empty padding added for ragged rows is
+  ignored unless filled or its alignment changes. Structural/alignment edits
+  rewrite the table with LF and no indentation. Code has a simple
+  keyword/string/comment/number highlighter in the editor and reading view;
+  focus-dependent code rendering, embed editing (depth 2), cursor-dependent
+  marker hiding and conflict handling are not implemented. A new table/embed/
+  code typed into a text run becomes a widget only after a table save or
+  reopening the editor. Rotation discards an open table dialog's unsaved
+  changes.
+- External changes disable opening or saving the table editor, but the text
+  draft still auto-saves; resolution stays in the node app (C-11).
 
 Implemented on 2026-11-29: the reading view's shared-model renderer, section
 filtering, inline table cells, the table editor (cell write-back plus row,

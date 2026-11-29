@@ -7,8 +7,10 @@ import org.harmion.sdk.Document
 import org.harmion.sdk.TableCell
 import org.harmion.sdk.TableRow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TableEditTest {
@@ -27,7 +29,7 @@ class TableEditTest {
         val two = cell("2", one.end)
         return DocBlock.Table(
             range = BlockRange(0, body.length, 1, 3),
-            align = listOf(Alignment.LEFT, Alignment.LEFT),
+            align = listOf(Alignment.NONE, Alignment.NONE),
             rows =
                 listOf(
                     TableRow(1, listOf(a, b)),
@@ -102,7 +104,12 @@ class TableEditTest {
     @Test
     fun `replaceTable keeps the surrounding text and newline`() {
         val body = "p\n| a |\n|---|\nq\n"
-        val table = DocBlock.Table(BlockRange(2, 14, 1, 3), emptyList(), emptyList())
+        val table =
+            DocBlock.Table(
+                BlockRange(2, 14, 1, 3),
+                listOf(Alignment.NONE),
+                listOf(TableRow(1, listOf(TableCell("a", 4, 5)))),
+            )
 
         assertEquals("p\n| x |\n|---|\nq\n", replaceTable(body, table, "| x |\n|---|"))
     }
@@ -120,6 +127,123 @@ class TableEditTest {
         assertEquals(1, deleteColumn(listOf(listOf("a")))[0].size)
         assertEquals(Alignment.CENTER, nextAlignment(Alignment.LEFT))
         assertEquals(Alignment.NONE, nextAlignment(Alignment.RIGHT))
+    }
+
+    @Test
+    fun `a trailing backslash does not escape the closing pipe`() {
+        val body = "| a | b |\n|---|---|\n| 1 |  |\n"
+        val table =
+            DocBlock.Table(
+                BlockRange(0, body.length, 1, 3),
+                listOf(Alignment.NONE, Alignment.NONE),
+                listOf(
+                    TableRow(1, listOf(TableCell("a", 2, 3), TableCell("b", 6, 7))),
+                    TableRow(3, listOf(TableCell("1", 22, 23), TableCell("", 27, 27))),
+                ),
+            )
+
+        val updated =
+            replaceTableCells(body, table, listOf(listOf("a", "b"), listOf("1", "\\")))
+
+        assertEquals("| a | b |\n|---|---|\n| 1 |  \\ |\n", updated)
+        assertFalse(updated.contains("\\|"))
+    }
+
+    @Test
+    fun `a compact table keeps the pipe after a trailing backslash`() {
+        val body = "|a|b|\n|---|---|\n|1|2|\n"
+        val table =
+            DocBlock.Table(
+                BlockRange(0, body.length, 1, 3),
+                listOf(Alignment.NONE, Alignment.NONE),
+                listOf(
+                    TableRow(1, listOf(TableCell("a", 1, 2), TableCell("b", 3, 4))),
+                    TableRow(3, listOf(TableCell("1", 17, 18), TableCell("2", 19, 20))),
+                ),
+            )
+
+        val updated =
+            replaceTableCells(body, table, listOf(listOf("a\\", "b"), listOf("1", "2")))
+
+        assertTrue(updated.startsWith("|a\\ |b|"))
+    }
+
+    @Test
+    fun `ragged padding stays on the cell path until it is filled`() {
+        val table =
+            DocBlock.Table(
+                BlockRange(0, 10, 1, 3),
+                listOf(Alignment.NONE),
+                listOf(
+                    TableRow(1, listOf(TableCell("a", 2, 3), TableCell("b", 6, 7))),
+                    TableRow(3, listOf(TableCell("1", 10, 11))),
+                ),
+            )
+
+        val empty =
+            planTableSave(
+                table,
+                listOf(listOf("a", "b"), listOf("1", "")),
+                listOf(Alignment.NONE, Alignment.NONE),
+            )
+        assertFalse(empty.structural)
+        assertEquals(listOf("1"), empty.cells[1])
+
+        val filled =
+            planTableSave(
+                table,
+                listOf(listOf("a", "b"), listOf("1", "x")),
+                listOf(Alignment.NONE, Alignment.NONE),
+            )
+        assertTrue(filled.structural)
+    }
+
+    @Test
+    fun `an alignment change becomes structural`() {
+        val table =
+            DocBlock.Table(
+                BlockRange(0, 10, 1, 3),
+                listOf(Alignment.NONE),
+                listOf(
+                    TableRow(1, listOf(TableCell("a", 2, 3), TableCell("b", 6, 7))),
+                    TableRow(3, listOf(TableCell("1", 10, 11), TableCell("2", 13, 14))),
+                ),
+            )
+
+        assertTrue(
+            planTableSave(
+                table,
+                listOf(listOf("a", "b"), listOf("1", "2")),
+                listOf(Alignment.LEFT, Alignment.NONE),
+            ).structural,
+        )
+    }
+
+    @Test
+    fun `a short delimiter row does not force a rewrite`() {
+        val table =
+            DocBlock.Table(
+                BlockRange(0, 10, 1, 3),
+                listOf(Alignment.LEFT),
+                listOf(
+                    TableRow(1, listOf(TableCell("a", 2, 3), TableCell("b", 6, 7))),
+                    TableRow(3, listOf(TableCell("1", 10, 11), TableCell("2", 13, 14))),
+                ),
+            )
+
+        val plan =
+            planTableSave(
+                table,
+                listOf(listOf("a", "b"), listOf("1", "2")),
+                listOf(Alignment.LEFT, Alignment.NONE),
+            )
+
+        assertFalse(plan.structural)
+    }
+
+    @Test
+    fun `renderTable keeps at least one column`() {
+        assertEquals("|  |\n| --- |", renderTable(listOf(emptyList()), emptyList()))
     }
 
     @Test

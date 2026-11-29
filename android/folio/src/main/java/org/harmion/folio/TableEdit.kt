@@ -25,8 +25,16 @@ fun replaceTableCells(
         val cells = edited[rowIndex]
         require(cells.size == row.cells.size) { "cell count changed" }
         row.cells.forEachIndexed { cellIndex, cell ->
-            replacements +=
-                Triple(cell.start, cell.end, escapeTableCell(cells[cellIndex]))
+            val escaped = escapeTableCell(cells[cellIndex])
+            // A trailing backslash would escape the closing pipe, merging the
+            // next cell into this one; a space keeps the delimiter literal.
+            val replacement =
+                if (escaped.endsWith("\\") && cell.end < body.length && body[cell.end] == '|') {
+                    "$escaped "
+                } else {
+                    escaped
+                }
+            replacements += Triple(cell.start, cell.end, replacement)
         }
     }
     val out = StringBuilder(body)
@@ -62,12 +70,50 @@ fun nextAlignment(alignment: Alignment): Alignment =
         Alignment.RIGHT -> Alignment.NONE
     }
 
+data class TableSavePlan(
+    val cells: List<List<String>>,
+    val structural: Boolean,
+)
+
+/**
+ * Keep a cell-only save on the range path even when the table is ragged or the
+ * delimiter row is narrower than the header. The dialog pads rows and the
+ * alignment to the widest column; those padded cells are ignored unless the
+ * user filled one or changed a padded column's alignment.
+ */
+fun planTableSave(
+    table: DocBlock.Table,
+    cells: List<List<String>>,
+    align: List<Alignment>,
+): TableSavePlan {
+    if (cells.size != table.rows.size) return TableSavePlan(cells, true)
+    val trimmed = ArrayList<List<String>>(cells.size)
+    var structural = false
+    cells.forEachIndexed { rowIndex, row ->
+        val width = table.rows[rowIndex].cells.size
+        if (row.size < width) {
+            structural = true
+            trimmed += row
+        } else {
+            if (row.drop(width).any { it.isNotEmpty() }) structural = true
+            trimmed += row.take(width)
+        }
+    }
+    if (align.size < table.align.size ||
+        align.take(table.align.size) != table.align ||
+        align.drop(table.align.size).any { it != Alignment.NONE }
+    ) {
+        structural = true
+    }
+    return TableSavePlan(if (structural) cells else trimmed, structural)
+}
+
 /**
  * Canonical table text for a structural edit (rows, columns or alignment).
  * Cell-only edits do not use this: they keep the authored layout.
  */
 fun renderTable(rows: List<List<String>>, align: List<Alignment>): String {
-    val columns = rows.maxOfOrNull { it.size } ?: 1
+    val columns = maxOf(rows.maxOfOrNull { it.size } ?: 1, 1)
     val builder = StringBuilder()
     rows.forEachIndexed { rowIndex, row ->
         builder.append("| ")
