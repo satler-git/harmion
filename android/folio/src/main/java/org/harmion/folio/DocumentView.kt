@@ -1,5 +1,6 @@
 package org.harmion.folio
 
+import android.util.LruCache
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -28,8 +30,21 @@ import androidx.compose.ui.unit.sp
 import org.harmion.sdk.Alignment as TableAlignment
 import org.harmion.sdk.Block as DocBlock
 import org.harmion.sdk.Block.Embed as DocEmbed
+import org.harmion.sdk.Document
 import org.harmion.sdk.Documents
 import org.harmion.sdk.ListMarker
+
+private object DocumentCache {
+    private val cache = object : LruCache<String, Document>(16) {}
+
+    fun parse(page: Page): Document? {
+        val key = page.id + "\u0000" + page.body
+        cache.get(key)?.let { return it }
+        val document = runCatching { Documents.parse(page.body) }.getOrNull() ?: return null
+        cache.put(key, document)
+        return document
+    }
+}
 
 /**
  * Renders one page body from the shared block model. Tables, embeds and code
@@ -37,6 +52,8 @@ import org.harmion.sdk.ListMarker
  *
  * [depth] is the host page's embed depth (0). Embeds render to depth 3; a
  * depth-4 embed shows 深すぎる and is opened from its cap. [seen] breaks cycles.
+ * [fragment] narrows the body to a `#section` (a `#^block` reference is not
+ * supported and shows a placeholder).
  */
 @Composable
 fun DocumentBody(
@@ -45,23 +62,39 @@ fun DocumentBody(
     onOpen: (String) -> Unit,
     depth: Int = 0,
     seen: Set<String> = emptySet(),
+    fragment: String? = null,
 ) {
-    val document = remember(page.id, page.body) {
-        runCatching { Documents.parse(page.body) }.getOrNull()
-    }
+    val document = remember(page.id, page.body) { DocumentCache.parse(page) }
     val path = seen + page.id
     if (document == null) {
+        Column {
+            Text(
+                text = stringResource(R.string.state_parse_failed),
+                color = FolioColors.OnSurfaceVariant,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+            Text(
+                text = page.body,
+                color = FolioColors.BodyText,
+                fontSize = 15.sp,
+                lineHeight = 28.sp,
+            )
+        }
+        return
+    }
+    val blocks = remember(document, fragment) { blocksForFragment(document, fragment) }
+    if (blocks == null) {
         Text(
-            text = page.body,
-            color = FolioColors.BodyText,
-            fontSize = 15.sp,
-            lineHeight = 28.sp,
+            text = stringResource(R.string.embed_fragment_missing),
+            color = FolioColors.OnSurfaceVariant,
+            fontSize = 12.sp,
         )
         return
     }
     Column {
-        for (block in document.blocks) {
-            DocBlockView(block, index, onOpen, depth, path)
+        for (block in blocks) {
+            DocBlockView(block, page, index, onOpen, depth, path)
         }
     }
 }
@@ -69,6 +102,7 @@ fun DocumentBody(
 @Composable
 private fun DocBlockView(
     block: DocBlock,
+    host: Page,
     index: LinkIndex,
     onOpen: (String) -> Unit,
     depth: Int,
@@ -133,9 +167,9 @@ private fun DocBlockView(
 
         is DocBlock.Code -> CodeView(block.text, block.language)
 
-        is DocBlock.Table -> TableView(block)
+        is DocBlock.Table -> TableView(block, index, onOpen)
 
-        is DocBlock.Embed -> EmbedView(block, index, onOpen, depth, path)
+        is DocBlock.Embed -> EmbedView(block, host, index, onOpen, depth, path)
     }
 }
 
@@ -158,7 +192,7 @@ private fun headingLine(level: Int) =
 private fun listMarker(marker: ListMarker): String =
     when (marker) {
         is ListMarker.Bullet -> "・"
-        is ListMarker.Ordered -> "${marker.number}."
+        is ListMarker.Ordered -> "${marker.number}${marker.delimiter}"
     }
 
 @Composable
@@ -186,7 +220,9 @@ private fun CodeView(text: String, language: String) {
 }
 
 @Composable
-private fun TableView(block: DocBlock.Table) {
+private fun TableView(block: DocBlock.Table, index: LinkIndex, onOpen: (String) -> Unit) {
+    val resolve: (String) -> Page? = { target -> index.resolve(target)?.let(index::page) }
+    val columns = block.rows.maxOfOrNull { it.cells.size } ?: 0
     Column(
         modifier =
             Modifier
@@ -204,12 +240,23 @@ private fun TableView(block: DocBlock.Table) {
                         .fillMaxWidth()
                         .padding(horizontal = 10.dp, vertical = 7.dp),
             ) {
-                row.cells.forEachIndexed { cellIndex, cell ->
+                for (cellIndex in 0 until columns) {
                     if (cellIndex > 0) {
                         Spacer(Modifier.width(8.dp))
                     }
+                    val text =
+                        row.cells
+                            .getOrNull(cellIndex)
+                            ?.text
+                            ?.let(::unescapeTableCell)
+                            .orEmpty()
                     Text(
-                        text = cell.text.ifEmpty { " " },
+                        text =
+                            if (text.isEmpty()) {
+                                AnnotatedString(" ")
+                            } else {
+                                inlineText(text, resolve, onOpen)
+                            },
                         color = if (rowIndex == 0) FolioColors.OnSurface else FolioColors.BodyText,
                         fontWeight = if (rowIndex == 0) FontWeight.SemiBold else FontWeight.Normal,
                         fontSize = 13.sp,
@@ -234,13 +281,14 @@ private fun tableAlign(alignment: TableAlignment?): TextAlign =
 @Composable
 private fun EmbedView(
     embed: DocEmbed,
+    host: Page,
     index: LinkIndex,
     onOpen: (String) -> Unit,
     depth: Int,
     path: Set<String>,
 ) {
     when (embed) {
-        is DocEmbed.Page -> PageEmbed(embed, index, onOpen, depth, path)
+        is DocEmbed.Page -> PageEmbed(embed, host, index, onOpen, depth, path)
         is DocEmbed.Fence -> FenceEmbed(embed, index, onOpen)
         is DocEmbed.Query ->
             MarkerEmbed(
@@ -251,6 +299,7 @@ private fun EmbedView(
             MarkerEmbed(
                 title = embed.provider,
                 marker = "![${embed.provider}(${embed.args})]",
+                kind = stringResource(R.string.embed_kind_interpreter),
             )
     }
 }
@@ -258,18 +307,30 @@ private fun EmbedView(
 @Composable
 private fun PageEmbed(
     embed: DocEmbed.Page,
+    host: Page,
     index: LinkIndex,
     onOpen: (String) -> Unit,
     depth: Int,
     path: Set<String>,
 ) {
+    // `![[#section]]` refers to a section of the page it is written on.
+    val fragmentOnly = embed.id == null && embed.title == null && embed.fragment != null
     val target =
-        embed.id?.let(index::page)
-            ?: embed.title?.let { title -> index.resolve(title)?.let(index::page) }
+        if (fragmentOnly) {
+            host
+        } else {
+            index.resolve(embed.raw)?.let(index::page) ?: embed.id?.let(index::page)
+        }
     if (target == null) {
-        val message = if (embed.id != null) R.string.embed_deleted else R.string.embed_uncreated
+        val title = embed.title
+        val message =
+            when {
+                embed.id != null -> R.string.embed_unresolved
+                title != null && index.titleCount(title) > 1 -> R.string.embed_ambiguous
+                else -> R.string.embed_uncreated
+            }
         CapFrame(
-            title = embed.title ?: embed.id ?: "",
+            title = capTitle(embed),
             kind = stringResource(R.string.embed_kind_page),
         ) {
             Text(
@@ -282,13 +343,16 @@ private fun PageEmbed(
     }
     val untitled = stringResource(R.string.untitled)
     val base = target.title.ifEmpty { untitled }
+    val fragment = embed.fragment
+    // A same-page section is not a cycle; a real self-embed is.
+    val samePageSection = target.id == host.id && fragment != null
     CapFrame(
-        title = embed.fragment?.let { "$base › $it" } ?: base,
+        title = fragment?.let { "$base › $it" } ?: base,
         kind = stringResource(R.string.embed_kind_page),
         onClick = { onOpen(target.id) },
     ) {
         when {
-            path.contains(target.id) ->
+            path.contains(target.id) && !samePageSection ->
                 Text(
                     text = stringResource(R.string.embed_cycle),
                     color = FolioColors.OnSurfaceVariant,
@@ -300,10 +364,25 @@ private fun PageEmbed(
                     color = FolioColors.OnSurfaceVariant,
                     fontSize = 12.sp,
                 )
-            else -> DocumentBody(target, index, onOpen, depth + 1, path)
+            else ->
+                if (fragment?.startsWith("^") == true) {
+                    Text(
+                        text = stringResource(R.string.embed_block_ref),
+                        color = FolioColors.OnSurfaceVariant,
+                        fontSize = 12.sp,
+                    )
+                } else {
+                    DocumentBody(target, index, onOpen, depth + 1, path, fragment)
+                }
         }
     }
 }
+
+private fun capTitle(embed: DocEmbed.Page): String =
+    embed.label
+        ?: embed.title
+        ?: embed.fragment?.let { "… › $it" }
+        ?: ""
 
 @Composable
 private fun FenceEmbed(
@@ -336,8 +415,8 @@ private fun FenceEmbed(
 }
 
 @Composable
-private fun MarkerEmbed(title: String, marker: String) {
-    CapFrame(title = title, kind = "") {
+private fun MarkerEmbed(title: String, marker: String, kind: String = "") {
+    CapFrame(title = title, kind = kind) {
         Text(
             text = marker,
             color = FolioColors.OnSurfaceVariant,

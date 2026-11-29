@@ -41,6 +41,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val pages: List<Page> = emptyList(),
         val index: LinkIndex = LinkIndex(emptyList()),
         val open: String? = null,
+        val history: List<String> = emptyList(),
         val editing: Boolean = false,
         val draft: String? = null,
         val saving: Boolean = false,
@@ -163,6 +164,12 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             pages = snapshot.first,
             index = snapshot.second,
             open = if (stillOpen) state.open else null,
+            history =
+                if (stillOpen) {
+                    state.history.filter { snapshot.second.page(it) != null }
+                } else {
+                    emptyList()
+                },
             externalChange = state.externalChange || changedExternally,
             deletedRemotely = state.deletedRemotely || deleted,
         )
@@ -210,8 +217,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun open(id: String) {
         saveJob?.cancel()
-        _state.value = _state.value.copy(
+        val state = _state.value
+        _state.value = state.copy(
             open = id,
+            history = pushHistory(state.open, id, state.history),
             editing = false,
             draft = null,
             editToken = null,
@@ -345,8 +354,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             done()
             return
         }
-        _state.value = _state.value.copy(
-            open = null,
+        val state = _state.value
+        val previous = state.history.lastOrNull()
+        _state.value = state.copy(
+            open = previous,
+            history = if (previous == null) emptyList() else state.history.dropLast(1),
             draft = null,
             editToken = null,
             saving = false,

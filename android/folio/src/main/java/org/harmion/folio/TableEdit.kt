@@ -35,6 +35,9 @@ fun replaceTableCells(
     return out.toString()
 }
 
+/** For display only: a cell keeps `\|` in the source, but shows the pipe. */
+fun unescapeTableCell(text: String): String = text.replace("\\|", "|")
+
 /** Keep one cell on one line and escape a pipe that is not already escaped. */
 fun escapeTableCell(text: String): String {
     val out = StringBuilder(text.length)

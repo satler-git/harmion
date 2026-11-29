@@ -62,6 +62,9 @@ class LinkIndex(private val pages: List<Page>) {
 
     fun page(id: String): Page? = byId[id]
 
+    /** How many pages carry this title; more than one makes a title link ambiguous. */
+    fun titleCount(title: String): Int = byTitle[title.trim()]?.size ?: 0
+
     /** Canonical id for an authored target, or null when it is missing or ambiguous. */
     fun resolve(target: String): String? = resolveLink(target)
 

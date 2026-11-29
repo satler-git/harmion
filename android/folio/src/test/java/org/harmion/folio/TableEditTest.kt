@@ -66,6 +66,12 @@ class TableEditTest {
     }
 
     @Test
+    fun `escaped pipes display unescaped`() {
+        assertEquals("a|b", unescapeTableCell("a\\|b"))
+        assertEquals("a\\b", unescapeTableCell("a\\b"))
+    }
+
+    @Test
     fun `finds the table containing an offset`() {
         val document = Document(listOf(tableOf(body)))
 

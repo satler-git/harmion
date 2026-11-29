@@ -24,10 +24,14 @@
     <string name="section_backlinks">リンク元</string>
     <string name="related_via">経由: %1$s</string>
     <string name="embed_uncreated">未作成</string>
-    <string name="embed_deleted">削除されました</string>
+    <string name="embed_unresolved">参照不可</string>
+    <string name="embed_ambiguous">同名のページが複数</string>
     <string name="embed_unavailable">取得できません</string>
+    <string name="embed_fragment_missing">見出しがありません</string>
+    <string name="embed_block_ref">ブロック参照は未対応</string>
     <string name="embed_too_deep">深すぎる</string>
     <string name="embed_cycle">循環しています</string>
+    <string name="state_parse_failed">本文を解析できません</string>
     <string name="embed_kind_page">ページ</string>
     <string name="embed_kind_code">コード</string>
     <string name="embed_kind_snippet">スニペット</string>

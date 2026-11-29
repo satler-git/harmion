@@ -231,14 +231,25 @@ ancestor) and the candidates are intentionally not persisted across restart.
   as 削除されました.
 - Conflict resolution lives in the node app (C-11); the Folio app only labels
   the conflict and has no entry point to that screen yet.
-- The reading view now uses the shared document model: tables, code and embeds
-  render as widgets. Embeds are always expanded; the collapse/⋯ caps and the
-  depth-3 "open as page" cap action are not implemented. Table cells are plain
-  text (no inline links).
+- The reading view renders the shared document model: tables (inline links and
+  `\|`), code and embeds render as widgets. `#section` embeds show only that
+  section; `#^block` references show ブロック参照は未対応. Unresolved id
+  references show 参照不可: deleted, forbidden and out-of-subscription pages
+  cannot be told apart until the node is probed (C-11).
+- Embeds are always expanded; collapse/⋯ and the depth-3 "open as page" cap
+  action are not implemented. A cap click opens the target page but does not
+  scroll to its heading. The per-page expansion budget and block-level
+  virtualization are not implemented; parsed pages are cached (16).
+- Code has no syntax highlighting. Query and interpreter embeds show their
+  source markers only.
 - The editor is still a single `BasicTextField` with span styling. The table
   editor (cell-range write-back) opens from the toolbar when the cursor is in a
   table; table/code/embed widgets in the text, embed caps, search and templates
   are not implemented.
+
+Implemented on 2026-11-29: the reading view's shared-model renderer, section
+filtering, inline table cells, the table editor, the page back stack and the
+parse cache.
 
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
 save was in flight, and `[[id:<hex>|<label>]]` / `#fragment` link resolution.
