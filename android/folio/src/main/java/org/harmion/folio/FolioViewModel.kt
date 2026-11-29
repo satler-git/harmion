@@ -63,6 +63,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val sync: Boolean = false,
         val search: Boolean = false,
         val dailyTemplateId: String? = null,
+        val listContinuation: Boolean = true,
     ) {
         val current: Page? get() = open?.let { index.page(it) }
     }
@@ -74,6 +75,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             State(
                 recentIds = recents.load(),
                 dailyTemplateId = settingsStore.dailyTemplate(),
+                listContinuation = settingsStore.listContinuation(),
             ),
         )
     val state: StateFlow<State> = _state.asStateFlow()
@@ -306,6 +308,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     fun setDailyTemplate(id: String?) {
         settingsStore.setDailyTemplate(id)
         _state.value = _state.value.copy(dailyTemplateId = id)
+    }
+
+    fun setListContinuation(enabled: Boolean) {
+        settingsStore.setListContinuation(enabled)
+        _state.value = _state.value.copy(listContinuation = enabled)
     }
 
     /** Opens today's daily page, creating it from the configured template if needed. */

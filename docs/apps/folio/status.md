@@ -256,7 +256,10 @@ ancestor) and the candidates are intentionally not persisted across restart.
   while Shift/Ctrl Home keep Compose's behaviour. The visible content's tap
   maps to the character (not the marker). The whole cursor line is raw rather
   than only the marker under the caret; link tapping and the table/code fence
-  cursor switch are not implemented, and Enter does not continue a list yet.
+  cursor switch are not implemented. Enter continues a list (the indent and
+  marker are inherited, ordered items increment, an empty item outdents; the
+  settings switch can turn it off). Tab/Shift+Tab indent, line-start Backspace
+  outdent, bullet collapse and reordering (§14/§19) are not implemented.
   Nested emphasis, escapes, long-document performance and the deprecated
   VisualTransformation path remain. The rendering of the empty/second-line
   headings is covered by unit tests, but Home itself has no UI test, and

@@ -16,4 +16,10 @@ class SettingsStore(context: Context) {
             }
             .apply()
     }
+
+    fun listContinuation(): Boolean = prefs.getBoolean("list_continuation", true)
+
+    fun setListContinuation(enabled: Boolean) {
+        prefs.edit().putBoolean("list_continuation", enabled).apply()
+    }
 }

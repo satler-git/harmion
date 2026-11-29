@@ -46,6 +46,7 @@ import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
@@ -174,6 +175,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                 state = state,
                 onBack = viewModel::closeSettings,
                 onSelectDaily = viewModel::setDailyTemplate,
+                onListContinuation = viewModel::setListContinuation,
             )
         state.sync ->
             SyncScreen(
@@ -188,6 +190,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                     index = state.index,
                     draft = state.draft ?: open.body,
                     editSession = state.editSession,
+                    listContinuation = state.listContinuation,
                     finishing = state.finishing,
                     saveFailed = state.saveFailed,
                     externalChange = state.externalChange,
@@ -1229,6 +1232,7 @@ private fun EditorScreen(
     index: LinkIndex,
     draft: String,
     editSession: Int,
+    listContinuation: Boolean,
     finishing: Boolean,
     saveFailed: Boolean,
     externalChange: Boolean,
@@ -1344,7 +1348,13 @@ private fun EditorScreen(
                         BasicTextField(
                             value = texts[segmentIndex],
                             onValueChange = { value ->
-                                texts[segmentIndex] = value
+                                val continued =
+                                    if (listContinuation) {
+                                        continueList(texts[segmentIndex].text, value)
+                                    } else {
+                                        null
+                                    }
+                                texts[segmentIndex] = continued ?: value
                                 tableError = false
                                 onChange(assembleBody(baseBody, segments, texts.map { it.text }))
                             },
@@ -1553,6 +1563,7 @@ private fun SettingsScreen(
     state: FolioViewModel.State,
     onBack: () -> Unit,
     onSelectDaily: (String?) -> Unit,
+    onListContinuation: (Boolean) -> Unit,
 ) {
     var picker by remember { mutableStateOf(false) }
     Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
@@ -1589,6 +1600,27 @@ private fun SettingsScreen(
                             ?: stringResource(R.string.action_none),
                     color = FolioColors.OnSurfaceVariant,
                     fontSize = 13.sp,
+                )
+            }
+            Spacer(
+                Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(FolioColors.Hairline),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_list_continuation),
+                    color = FolioColors.OnSurface,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Switch(
+                    checked = state.listContinuation,
+                    onCheckedChange = onListContinuation,
                 )
             }
             Spacer(

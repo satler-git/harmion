@@ -25,6 +25,7 @@
     <string name="settings_daily">デイリー</string>
     <string name="label_daily_template">デイリーの雛形</string>
     <string name="action_none">なし</string>
+    <string name="settings_list_continuation">箇条書きの自動継続</string>
     <string name="action_settings">設定</string>
     <string name="action_new_page">新しいページ</string>
     <string name="action_all_pages">すべてのページ</string>
