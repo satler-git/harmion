@@ -1,5 +1,7 @@
 package org.harmion.folio
 
+import java.text.Normalizer
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -179,6 +181,12 @@ private fun scanLine(line: String, out: MutableList<Link>) {
 
 private fun insideCodeSpan(line: String, position: Int): Boolean =
     line.take(position).count { it == '`' } % 2 == 1
+
+/** NFKC and case-insensitive comparison for "a page with this title already exists". */
+fun titlesMatch(a: String, b: String): Boolean = normalizeTitle(a) == normalizeTitle(b)
+
+private fun normalizeTitle(value: String): String =
+    Normalizer.normalize(value.trim(), Normalizer.Form.NFKC).lowercase(Locale.ROOT)
 
 fun pageFrom(view: JSONObject): Page? = runCatching {
     val content = view.optJSONObject("content") ?: return@runCatching null

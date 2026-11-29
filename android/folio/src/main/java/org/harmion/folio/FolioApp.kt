@@ -1,11 +1,15 @@
 package org.harmion.folio
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,26 +20,44 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
@@ -47,12 +69,15 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import org.harmion.sdk.Block as DocBlock
 import org.harmion.sdk.Documents
 import java.time.Instant
@@ -108,10 +133,19 @@ fun FolioApp(viewModel: FolioViewModel) {
         if (state.editing) viewModel.done() else viewModel.back()
     }
     val listState = rememberLazyListState()
+    var createOpen by remember { mutableStateOf(false) }
     val open = state.current
     when {
         state.settings -> SettingsScreen(onBack = viewModel::closeSettings)
-        open == null -> PageList(state, listState, viewModel::open, viewModel::retry, viewModel::openSettings)
+        open == null ->
+            PageList(
+                state = state,
+                listState = listState,
+                onOpen = viewModel::open,
+                onRetry = viewModel::retry,
+                onSettings = viewModel::openSettings,
+                onCreate = { createOpen = true },
+            )
         state.editing -> key(open.id) {
             EditorScreen(
                 page = open,
@@ -128,6 +162,15 @@ fun FolioApp(viewModel: FolioViewModel) {
         }
         else -> key(open.id) { PageScreen(open, state, viewModel::back, viewModel::open, viewModel::edit) }
     }
+    if (createOpen) {
+        CreatePageDialog(
+            onDismiss = { createOpen = false },
+            onCreate = { title ->
+                createOpen = false
+                viewModel.create(title)
+            },
+        )
+    }
 }
 
 @Composable
@@ -137,38 +180,152 @@ private fun PageList(
     onOpen: (String) -> Unit,
     onRetry: () -> Unit,
     onSettings: () -> Unit,
+    onCreate: () -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 20.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = stringResource(R.string.app_name),
-                style = MaterialTheme.typography.headlineLarge,
-                color = FolioColors.OnSurface,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = stringResource(R.string.action_settings),
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(drawerContainerColor = FolioColors.Surface1) {
+                Spacer(Modifier.height(24.dp))
+                NavigationDrawerItem(
+                    label = {
+                        Text(stringResource(R.string.action_new_page), fontSize = 15.sp)
+                    },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        onCreate()
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                )
+                NavigationDrawerItem(
+                    label = {
+                        Text(stringResource(R.string.action_settings), fontSize = 15.sp)
+                    },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        onSettings()
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                )
+            }
+        },
+    ) {
+        Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 20.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.app_name),
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = FolioColors.OnSurface,
+                )
+                Spacer(Modifier.width(8.dp))
+                StatusDot(state.status)
+                Spacer(Modifier.weight(1f))
+                MenuButton(onClick = { scope.launch { drawerState.open() } })
+            }
+            when (state.status) {
+                FolioViewModel.Status.Denied ->
+                    StatusLine(stringResource(R.string.state_denied), stringResource(R.string.action_retry), onRetry)
+                FolioViewModel.Status.Failed ->
+                    StatusLine(stringResource(R.string.state_unavailable), stringResource(R.string.action_retry), onRetry)
+                else -> Unit
+            }
+            if (state.createFailed) {
+                StatusLine(stringResource(R.string.state_create_failed))
+            }
+            if (state.pages.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (state.status == FolioViewModel.Status.Ready) {
+                        Button(
+                            onClick = onCreate,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = FolioColors.PrimaryContainer,
+                                contentColor = FolioColors.OnPrimaryContainer,
+                            ),
+                        ) {
+                            Text(stringResource(R.string.action_new_page), fontSize = 14.sp)
+                        }
+                    }
+                }
+            } else {
+                PageLazyList(state, listState, onOpen, Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusDot(status: FolioViewModel.Status) {
+    val description = when (status) {
+        FolioViewModel.Status.Ready -> stringResource(R.string.status_ready)
+        FolioViewModel.Status.Connecting -> stringResource(R.string.state_connecting)
+        FolioViewModel.Status.AwaitingApproval -> stringResource(R.string.state_awaiting_approval)
+        FolioViewModel.Status.Denied -> stringResource(R.string.state_denied)
+        FolioViewModel.Status.Failed -> stringResource(R.string.state_unavailable)
+    }
+    val semantics = Modifier.semantics { contentDescription = description }
+    when (status) {
+        FolioViewModel.Status.Connecting, FolioViewModel.Status.AwaitingApproval -> {
+            CircularProgressIndicator(
+                modifier = semantics.size(13.dp),
                 color = FolioColors.OnSurfaceVariant,
-                fontSize = 13.sp,
-                modifier = Modifier
-                    .clickable(role = Role.Button, onClick = onSettings)
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                strokeWidth = 1.5.dp,
             )
         }
-        when (state.status) {
-            FolioViewModel.Status.Connecting -> StatusLine(stringResource(R.string.state_connecting))
-            FolioViewModel.Status.AwaitingApproval ->
-                StatusLine(stringResource(R.string.state_awaiting_approval))
-            FolioViewModel.Status.Denied ->
-                StatusLine(stringResource(R.string.state_denied), stringResource(R.string.action_retry), onRetry)
-            FolioViewModel.Status.Failed ->
-                StatusLine(stringResource(R.string.state_unavailable), stringResource(R.string.action_retry), onRetry)
-            FolioViewModel.Status.Ready -> Unit
+        FolioViewModel.Status.Ready -> {
+            Box(
+                Modifier
+                    .then(semantics)
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(FolioColors.Primary),
+            )
         }
-        PageLazyList(state, listState, onOpen)
+        FolioViewModel.Status.Denied, FolioViewModel.Status.Failed -> {
+            Box(
+                Modifier
+                    .then(semantics)
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.error),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MenuButton(onClick: () -> Unit) {
+    val label = stringResource(R.string.action_menu)
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(20.dp)) {
+            val stroke = 1.6.dp.toPx()
+            val ys = listOf(size.height * 0.25f, size.height * 0.5f, size.height * 0.75f)
+            for (y in ys) {
+                drawLine(
+                    color = FolioColors.OnSurface,
+                    start = Offset(0f, y),
+                    end = Offset(size.width, y),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round,
+                )
+            }
+        }
     }
 }
 
@@ -178,8 +335,9 @@ private fun PageLazyList(
     state: FolioViewModel.State,
     listState: LazyListState,
     onOpen: (String) -> Unit,
+    modifier: Modifier = Modifier.fillMaxSize(),
 ) {
-    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+    LazyColumn(state = listState, modifier = modifier) {
         var month = ""
         for (page in state.pages) {
             val label = monthLabel(page.updatedAt)
@@ -210,6 +368,76 @@ private fun StatusLine(text: String, action: String? = null, onAction: () -> Uni
             )
         }
     }
+}
+
+@Composable
+private fun CreatePageDialog(
+    onDismiss: () -> Unit,
+    onCreate: (String) -> Unit,
+) {
+    var title by remember { mutableStateOf("") }
+    val focus = remember { FocusRequester() }
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = FolioColors.Surface1,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Text(
+                    text = stringResource(R.string.action_new_page),
+                    color = FolioColors.OnSurface,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(14.dp))
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.label_title)) },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions =
+                        KeyboardActions(onDone = { if (title.isNotBlank()) onCreate(title) }),
+                    colors =
+                        OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = FolioColors.OnSurface,
+                            unfocusedTextColor = FolioColors.OnSurface,
+                            focusedBorderColor = FolioColors.Primary,
+                            unfocusedBorderColor = FolioColors.OutlineVariant,
+                            focusedLabelColor = FolioColors.Primary,
+                            unfocusedLabelColor = FolioColors.OnSurfaceVariant,
+                            cursorColor = FolioColors.Primary,
+                        ),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                )
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(
+                            text = stringResource(R.string.action_cancel),
+                            color = FolioColors.OnSurfaceVariant,
+                            fontSize = 13.sp,
+                        )
+                    }
+                    TextButton(
+                        onClick = { if (title.isNotBlank()) onCreate(title) },
+                        enabled = title.isNotBlank(),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_create),
+                            color = if (title.isNotBlank()) FolioColors.Primary else FolioColors.Outline,
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    LaunchedEffect(Unit) { focus.requestFocus() }
 }
 
 @Composable
@@ -556,6 +784,14 @@ private fun EditorScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BackButton(onDone)
+            Text(
+                text = page.title.ifEmpty { stringResource(R.string.untitled) },
+                color = FolioColors.OnSurfaceVariant,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(start = 4.dp),
+            )
             val notice = when {
                 finishing -> stringResource(R.string.state_saving)
                 deletedRemotely -> stringResource(R.string.state_deleted_remotely)

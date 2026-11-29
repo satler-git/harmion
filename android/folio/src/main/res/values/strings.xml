@@ -14,6 +14,12 @@
     <string name="state_deleted_remotely">削除されました</string>
     <string name="label_conflict">競合</string>
     <string name="action_settings">設定</string>
+    <string name="action_new_page">新しいページ</string>
+    <string name="action_menu">メニュー</string>
+    <string name="action_create">作成</string>
+    <string name="label_title">タイトル</string>
+    <string name="state_create_failed">作成できません</string>
+    <string name="status_ready">接続済み</string>
     <string name="action_save">保存</string>
     <string name="action_cancel">キャンセル</string>
     <string name="action_edit_table">表を編集</string>

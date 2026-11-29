@@ -1,6 +1,7 @@
 package org.harmion.folio
 
 import android.app.Application
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -53,6 +54,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val deletedRemotely: Boolean = false,
         val conflicts: Boolean = false,
         val settings: Boolean = false,
+        val creating: Boolean = false,
+        val createFailed: Boolean = false,
     ) {
         val current: Page? get() = open?.let { index.page(it) }
     }
@@ -230,6 +233,59 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             externalChange = false,
             deletedRemotely = false,
         )
+    }
+
+    /**
+     * Creates an empty wiki page with [title] and opens it in the editor. A page
+     * with the same title (NFKC, case-insensitive) is opened instead.
+     */
+    fun create(title: String) {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty() || _state.value.creating) return
+        _state.value.pages.firstOrNull { titlesMatch(it.title, trimmed) }?.let {
+            _state.value = _state.value.copy(createFailed = false)
+            open(it.id)
+            return
+        }
+        val live = session
+        if (live == null || _state.value.status != Status.Ready) {
+            _state.value = _state.value.copy(createFailed = true)
+            return
+        }
+        _state.value = _state.value.copy(creating = true, createFailed = false)
+        viewModelScope.launch {
+            try {
+                val id = Requests.randomIdHex()
+                val result = withContext(Dispatchers.IO) {
+                    live.createContent(
+                        body = "",
+                        attributes = mapOf("title" to trimmed),
+                        kinds = listOf(WIKI),
+                        contentId = id,
+                        namespace = WIKI,
+                    )
+                }
+                val raw = result.view ?: withContext(Dispatchers.IO) { live.get(id) }
+                val page = pageFrom(raw.optJSONObject("view") ?: raw)
+                if (page == null) {
+                    _state.value = _state.value.copy(createFailed = true)
+                    return@launch
+                }
+                // The node does not write wiki.updated_at for app-created content;
+                // keep the new page at the top until the next snapshot.
+                val created = page.copy(updatedAt = System.currentTimeMillis() * 1000)
+                publish(_state.value.pages.filterNot { it.id == created.id } + created)
+                open(created.id)
+                edit()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w("Folio", "create failed", failure)
+                _state.value = _state.value.copy(createFailed = true)
+            } finally {
+                _state.value = _state.value.copy(creating = false)
+            }
+        }
     }
 
     /** Pins the edit token for the whole session; a remote update cannot silently replace the basis. */
