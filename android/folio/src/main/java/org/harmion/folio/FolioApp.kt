@@ -1371,31 +1371,69 @@ private fun EditorScreen(
                                         },
                                     )
                                     .onPreviewKeyEvent { event ->
-                                        if (event.type == KeyEventType.KeyDown &&
-                                            event.key == Key.MoveHome &&
-                                            !event.isShiftPressed &&
-                                            !event.isCtrlPressed
-                                        ) {
-                                            val value = texts[segmentIndex]
-                                            val cursor = value.selection.min
-                                            val from = cursor - 1
-                                            val newline =
-                                                if (from < 0) {
-                                                    -1
-                                                } else {
-                                                    value.text.lastIndexOf('\n', from)
-                                                }
-                                            val lineStart = newline + 1
-                                            if (value.selection != TextRange(lineStart)) {
-                                                texts[segmentIndex] =
-                                                    value.copy(
-                                                        selection = TextRange(lineStart),
-                                                        composition = null,
-                                                    )
-                                            }
-                                            true
-                                        } else {
+                                        if (event.type != KeyEventType.KeyDown) {
                                             false
+                                        } else {
+                                            when {
+                                                event.key == Key.MoveHome &&
+                                                    !event.isShiftPressed &&
+                                                    !event.isCtrlPressed -> {
+                                                    val value = texts[segmentIndex]
+                                                    val cursor = value.selection.min
+                                                    val from = cursor - 1
+                                                    val newline =
+                                                        if (from < 0) {
+                                                            -1
+                                                        } else {
+                                                            value.text.lastIndexOf('\n', from)
+                                                        }
+                                                    val lineStart = newline + 1
+                                                    if (value.selection != TextRange(lineStart)) {
+                                                        texts[segmentIndex] =
+                                                            value.copy(
+                                                                selection = TextRange(lineStart),
+                                                                composition = null,
+                                                            )
+                                                    }
+                                                    true
+                                                }
+                                                event.key == Key.Tab -> {
+                                                    val value = texts[segmentIndex]
+                                                    texts[segmentIndex] =
+                                                        indentSelection(
+                                                            value.text,
+                                                            value.selection,
+                                                            indent = !event.isShiftPressed,
+                                                        )
+                                                    onChange(
+                                                        assembleBody(
+                                                            baseBody,
+                                                            segments,
+                                                            texts.map { it.text },
+                                                        ),
+                                                    )
+                                                    true
+                                                }
+                                                event.key == Key.Backspace -> {
+                                                    val value = texts[segmentIndex]
+                                                    val result =
+                                                        backspaceOutdent(value.text, value.selection)
+                                                    if (result != null) {
+                                                        texts[segmentIndex] = result
+                                                        onChange(
+                                                            assembleBody(
+                                                                baseBody,
+                                                                segments,
+                                                                texts.map { it.text },
+                                                            ),
+                                                        )
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                }
+                                                else -> false
+                                            }
                                         }
                                     },
                             textStyle =
