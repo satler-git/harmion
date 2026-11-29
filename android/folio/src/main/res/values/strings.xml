@@ -23,6 +23,11 @@
     <string name="action_open_page">ページで開く</string>
     <string name="daily_today">今日のデイリー</string>
     <string name="settings_daily">デイリー</string>
+    <string name="properties_count">プロパティ %1$d</string>
+    <string name="action_add_property">プロパティを追加</string>
+    <string name="label_key">キー</string>
+    <string name="label_value">値</string>
+    <string name="action_delete">削除</string>
     <string name="label_daily_template">デイリーの雛形</string>
     <string name="action_none">なし</string>
     <string name="settings_list_continuation">箇条書きの自動継続</string>

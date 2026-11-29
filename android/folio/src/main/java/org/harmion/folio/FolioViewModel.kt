@@ -315,6 +315,32 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(listContinuation = enabled)
     }
 
+    /**
+     * Sets or (with a null [value]) removes a user attribute together with the
+     * current draft. The node rejects writes to other namespaces.
+     */
+    fun setAttribute(namespace: String, key: String, value: String?) {
+        val state = _state.value
+        if (!state.editing || state.finishing || state.externalChange) return
+        if (key.isBlank()) return
+        val page = state.current ?: return
+        val token = state.editToken ?: return
+        val text = state.draft ?: page.body
+        saveJob?.cancel()
+        _state.value = state.copy(finishing = true, saving = true, saveFailed = false)
+        viewModelScope.launch {
+            save(
+                page.id,
+                token,
+                text,
+                retryToken = true,
+                attributes = mapOf(key to value),
+                attributeNamespace = namespace,
+            )
+            _state.value = _state.value.copy(finishing = false, saving = false)
+        }
+    }
+
     /** Opens today's daily page, creating it from the configured template if needed. */
     fun openDaily() {
         val today = LocalDate.now()
@@ -330,8 +356,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             body = body,
             attributes =
                 mapOf(
-                    "wiki.template" to "daily",
-                    "wiki.date" to title,
+                    "template" to "daily",
+                    "date" to title,
                 ),
         )
     }
@@ -560,6 +586,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         forceOverwrite: Boolean = false,
         startedEpoch: Long = editEpoch,
         allowClosed: Boolean = false,
+        attributes: Map<String, Any?> = emptyMap(),
+        attributeNamespace: String = "user",
     ): Boolean {
         val live = session
         if (live == null) {
@@ -576,7 +604,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         fun forOpen(): Boolean = current() && _state.value.open == pageId
         fun applied(): Boolean = forOpen() || (allowClosed && current())
         return try {
-            val result = live.editContent(pageId, token, body = text)
+            val result =
+                live.editContent(
+                    pageId,
+                    token,
+                    body = text,
+                    attributes = attributes,
+                    namespace = attributeNamespace,
+                )
             val view = result.view
             if (view == null) {
                 if (forOpen()) {
@@ -691,6 +726,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                             forceOverwrite = forceOverwrite,
                             startedEpoch = startedEpoch,
                             allowClosed = allowClosed,
+                            attributes = attributes,
+                            attributeNamespace = attributeNamespace,
                         )
                     }
                 }

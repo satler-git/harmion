@@ -15,9 +15,28 @@ data class Page(
     val token: String = "",
     val conflicts: Set<String> = emptySet(),
     val deletedConflict: Boolean = false,
+    val attributes: List<PageAttribute> = emptyList(),
 ) {
     val isTemplate: Boolean get() = "template" in kinds
 }
+
+/** One content attribute. Only user.* is writable from the app (android-design §16). */
+data class PageAttribute(
+    val namespace: String,
+    val key: String,
+    val value: String,
+) {
+    val id: String get() = "$namespace.$key"
+    val editable: Boolean get() = namespace == "user"
+}
+
+private val SHOWN_WIKI_PROPERTIES = setOf("template", "date")
+
+/** user.* and the daily's wiki keys; other apps' attributes stay hidden by default. */
+fun visibleProperties(page: Page): List<PageAttribute> =
+    page.attributes.filter {
+        it.editable || (it.namespace == "wiki" && it.key in SHOWN_WIKI_PROPERTIES)
+    }
 
 /**
  * A link as written in a body: the raw text between `[[` and `]]`. It may carry a
@@ -192,16 +211,25 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
     val content = view.optJSONObject("content") ?: return@runCatching null
     val id = content.optString("id").takeIf { it.isNotEmpty() } ?: return@runCatching null
     val kinds = content.optJSONArray("kinds")?.toStringSet().orEmpty()
-    val attributes = content.optJSONArray("attributes") ?: JSONArray()
+    val attributesJson = content.optJSONArray("attributes") ?: JSONArray()
     var title = ""
     var updatedAt = 0L
-    for (i in 0 until attributes.length()) {
-        val entry = attributes.optJSONObject(i) ?: continue
-        if (entry.optString("namespace") != "wiki") continue
-        when (entry.optString("key")) {
-            "title" -> title = entry.optString("value")
-            "updated_at" -> updatedAt = entry.optLong("value")
+    val attributes = mutableListOf<PageAttribute>()
+    for (i in 0 until attributesJson.length()) {
+        val entry = attributesJson.optJSONObject(i) ?: continue
+        val namespace = entry.optString("namespace")
+        val key = entry.optString("key")
+        if (namespace.isEmpty() || key.isEmpty()) continue
+        if (namespace == "wiki" && key == "title") {
+            title = entry.optString("value")
+            continue
         }
+        if (namespace == "wiki" && key == "updated_at") {
+            updatedAt = entry.optLong("value")
+            continue
+        }
+        val value = if (entry.isNull("value")) "" else entry.opt("value").toString()
+        attributes += PageAttribute(namespace, key, value)
     }
     val body = content.optString("body")
     Page(
@@ -213,6 +241,7 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
         token = view.optString("edit_token"),
         conflicts = view.optJSONArray("conflicts")?.toFieldNames().orEmpty(),
         deletedConflict = view.optBoolean("deletion_conflict"),
+        attributes = attributes,
     )
 }.getOrNull()
 

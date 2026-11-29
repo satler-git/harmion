@@ -197,6 +197,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                     deletedRemotely = state.deletedRemotely,
                     onChange = viewModel::updateBody,
                     onOpen = viewModel::openSaving,
+                    onSetAttribute = viewModel::setAttribute,
                     onReload = viewModel::reloadRemote,
                     onOverwrite = viewModel::overwriteLocal,
                     onDone = viewModel::done,
@@ -1239,6 +1240,7 @@ private fun EditorScreen(
     deletedRemotely: Boolean,
     onChange: (String) -> Unit,
     onOpen: (String) -> Unit,
+    onSetAttribute: (String, String, String?) -> Unit,
     onReload: () -> Unit,
     onOverwrite: () -> Unit,
     onDone: () -> Unit,
@@ -1259,6 +1261,9 @@ private fun EditorScreen(
     val backlinks = remember(page.id, index) { index.backlinks(page.id) }
     val initialFocus = remember { FocusRequester() }
     val initialText = segments.indexOfLast { it is TextSegment }
+    var pageMenu by remember { mutableStateOf(false) }
+    var propertyEdit by remember { mutableStateOf<PageAttribute?>(null) }
+    var propertyAdd by remember { mutableStateOf(false) }
     LaunchedEffect(editSession) {
         if (initialText >= 0) initialFocus.requestFocus()
     }
@@ -1287,6 +1292,24 @@ private fun EditorScreen(
             }
             if (notice != null) {
                 Text(notice, color = FolioColors.OnSurfaceVariant, fontSize = 12.sp)
+            }
+            Box {
+                MenuButton(onClick = { pageMenu = true })
+                DropdownMenu(expanded = pageMenu, onDismissRequest = { pageMenu = false }) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = stringResource(R.string.action_add_property),
+                                fontSize = 13.sp,
+                            )
+                        },
+                        onClick = {
+                            pageMenu = false
+                            propertyEdit = null
+                            propertyAdd = true
+                        },
+                    )
+                }
             }
         }
         if (externalChange) {
@@ -1340,6 +1363,14 @@ private fun EditorScreen(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 8.dp),
         ) {
+            PropertiesSection(
+                page = page,
+                onEdit = { propertyEdit = it },
+                onAdd = {
+                    propertyEdit = null
+                    propertyAdd = true
+                },
+            )
             segments.forEachIndexed { segmentIndex, segment ->
                 when (segment) {
                     is TextSegment -> {
@@ -1565,6 +1596,170 @@ private fun EditorScreen(
                     editingTable = null
                 },
             )
+        }
+        if (propertyAdd || propertyEdit != null) {
+            AttributeDialog(
+                existing = propertyEdit,
+                onDismiss = {
+                    propertyAdd = false
+                    propertyEdit = null
+                },
+                onSave = { key, value ->
+                    propertyAdd = false
+                    propertyEdit = null
+                    onSetAttribute("user", key, value)
+                },
+                onDelete =
+                    propertyEdit?.let { property ->
+                        {
+                            propertyEdit = null
+                            propertyAdd = false
+                            onSetAttribute("user", property.key, null)
+                        }
+                    },
+            )
+        }
+    }
+}
+
+@Composable
+private fun PropertiesSection(
+    page: Page,
+    onEdit: (PageAttribute) -> Unit,
+    onAdd: () -> Unit,
+) {
+    val properties = visibleProperties(page)
+    if (properties.isEmpty()) return
+    var expanded by rememberSaveable(page.id) { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+        Row(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button) { expanded = !expanded }
+                    .padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.properties_count, properties.size),
+                color = FolioColors.OnSurfaceVariant,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        if (expanded) {
+            for (property in properties) {
+                Row(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (property.editable) {
+                                    Modifier.clickable(role = Role.Button) { onEdit(property) }
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = property.id,
+                        color = FolioColors.OnSurfaceVariant,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = property.value,
+                        color = FolioColors.OnSurface,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Text(
+                text = stringResource(R.string.action_add_property),
+                color = FolioColors.Primary,
+                fontSize = 12.sp,
+                modifier =
+                    Modifier
+                        .padding(top = 4.dp)
+                        .clickable(role = Role.Button, onClick = onAdd),
+            )
+        }
+    }
+}
+
+@Composable
+private fun AttributeDialog(
+    existing: PageAttribute?,
+    onSave: (String, String) -> Unit,
+    onDelete: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    var key by remember(existing) { mutableStateOf(existing?.key ?: "") }
+    var value by remember(existing) { mutableStateOf(existing?.value ?: "") }
+    val colors =
+        OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = FolioColors.Primary,
+            unfocusedBorderColor = FolioColors.Hairline,
+            focusedTextColor = FolioColors.OnSurface,
+            unfocusedTextColor = FolioColors.OnSurface,
+            cursorColor = FolioColors.Primary,
+        )
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = FolioColors.Surface1,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Text(
+                    text = existing?.id ?: stringResource(R.string.action_add_property),
+                    color = FolioColors.OnSurface,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                OutlinedTextField(
+                    value = key,
+                    onValueChange = { key = it },
+                    label = { Text(stringResource(R.string.label_key), fontSize = 12.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 14.sp),
+                    colors = colors,
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                )
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    label = { Text(stringResource(R.string.label_value), fontSize = 12.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 14.sp),
+                    colors = colors,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onDelete != null) {
+                        TextButton(onClick = onDelete) {
+                            Text(stringResource(R.string.action_delete))
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                    TextButton(
+                        onClick = { onSave(key.trim(), value) },
+                        enabled = key.isNotBlank(),
+                    ) {
+                        Text(stringResource(R.string.action_save))
+                    }
+                }
+            }
         }
     }
 }

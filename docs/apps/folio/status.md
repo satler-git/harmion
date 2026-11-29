@@ -287,6 +287,16 @@ ancestor) and the candidates are intentionally not persisted across restart.
   code typed into a text run becomes a widget only after a table save or
   reopening the editor. Rotation discards an open table dialog's unsaved
   changes. The title is set at creation and is not editable yet.
+- Page properties sit under the title: collapsed as `プロパティ N` (hidden when
+  none), expanded into key/value rows. `user.*` can be added, edited and
+  removed from the section or the page menu (⋯); the save carries the current
+  draft body and the attribute. `wiki.template` / `wiki.date` are read-only and
+  other apps' attributes stay hidden. Values are strings only (no type switch or
+  key completion); the property dialog has no UI test, and scripted entry in the
+  headless emulator is unreliable because the IME pans the dialog. Dailies used
+  to write `wiki.wiki.template` / `wiki.wiki.date` (double namespace); those
+  legacy attributes are not shown, while new dailies write `template` / `date`
+  in the wiki namespace.
 - An external change stops autosave, the completion save and link-navigation's
   save, and the back is held until the banner's 読み直す / 上書き is chosen. A
   save is applied to the editor only when its ticket, page and edit epoch are
