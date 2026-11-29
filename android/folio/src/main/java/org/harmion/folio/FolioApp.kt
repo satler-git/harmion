@@ -63,6 +63,12 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.res.stringResource
@@ -743,20 +749,28 @@ private fun EditorScreen(
                 )
                 Text(
                     text = stringResource(R.string.action_reload),
-                    color = FolioColors.Primary,
+                    color = if (finishing) FolioColors.Outline else FolioColors.Primary,
                     fontSize = 12.sp,
                     modifier =
                         Modifier
-                            .clickable(role = Role.Button, onClick = onReload)
+                            .clickable(
+                                enabled = !finishing,
+                                role = Role.Button,
+                                onClick = onReload,
+                            )
                             .padding(horizontal = 8.dp, vertical = 8.dp),
                 )
                 Text(
                     text = stringResource(R.string.action_overwrite),
-                    color = FolioColors.Primary,
+                    color = if (finishing) FolioColors.Outline else FolioColors.Primary,
                     fontSize = 12.sp,
                     modifier =
                         Modifier
-                            .clickable(role = Role.Button, onClick = onOverwrite)
+                            .clickable(
+                                enabled = !finishing,
+                                role = Role.Button,
+                                onClick = onOverwrite,
+                            )
                             .padding(horizontal = 8.dp, vertical = 8.dp),
                 )
             }
@@ -792,7 +806,35 @@ private fun EditorScreen(
                                         } else {
                                             Modifier
                                         },
-                                    ),
+                                    )
+                                    .onPreviewKeyEvent { event ->
+                                        if (event.type == KeyEventType.KeyDown &&
+                                            event.key == Key.MoveHome
+                                        ) {
+                                            val value = texts[segmentIndex]
+                                            val cursor = value.selection.start
+                                            val from = cursor - 1
+                                            val newline =
+                                                if (from < 0) {
+                                                    -1
+                                                } else {
+                                                    value.text.lastIndexOf('\n', from)
+                                                }
+                                            val lineStart = newline + 1
+                                            if (cursor != lineStart) {
+                                                texts[segmentIndex] =
+                                                    value.copy(
+                                                        selection = TextRange(lineStart),
+                                                        composition = null,
+                                                    )
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    },
                             textStyle =
                                 TextStyle(
                                     color = FolioColors.BodyText,

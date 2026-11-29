@@ -246,10 +246,14 @@ ancestor) and the candidates are intentionally not persisted across restart.
   links; the focused field's cursor line stays raw with tinted markers, while
   other lines and unfocused fields hide the markers. Intraword `_` and `*`
   surrounded by spaces stay literal; a composing IME line is drawn plain.
-  The whole cursor line is raw rather than only the marker under the caret;
-  link tapping, list and quote markers, and the table/code fence cursor switch
-  are not implemented. The caret and line-start mapping is covered by unit
-  tests; real-device IME behaviour is still unverified.
+  The editor's Home moves to the source line start before a hidden heading, and
+  the visible content's tap maps to the character (not the marker). The whole
+  cursor line is raw rather than only the marker under the caret; link tapping,
+  list and quote markers, and the table/code fence cursor switch are not
+  implemented. Nested emphasis, escapes, long-document performance and the
+  deprecated VisualTransformation path remain. The caret, line-start and
+  empty/second-line heading cases are covered by unit tests; real-device IME
+  behaviour is still unverified.
 - The editor keeps the whole body as one document and splits only at tables,
   embeds and code fences: text runs (headings, lists, quotes) are separate
   fields, code fences are monospace source-field widgets, tables open the cell
@@ -271,11 +275,17 @@ ancestor) and the candidates are intentionally not persisted across restart.
   reopening the editor. Rotation discards an open table dialog's unsaved
   changes. The title is set at creation and is not editable yet.
 - An external change stops autosave, the completion save and link-navigation's
-  save. The editor shows 読み直す / 上書き and only the explicit choice can
-  overwrite. The pending draft on disk carries its base body, so a restart does
-  not replay it over a changed page, and the 410 token refresh refuses to
-  resend while a conflict is open. Conflict resolution in the node app (C-11)
-  and the race with a save that was already in flight remain open.
+  save, and the back is held until the banner's 読み直す / 上書き is chosen. The
+  410 token refresh compares the fresh body and refuses to resend when it
+  differs; a save is tagged with a ticket and page id so a completion for
+  another page or an older save cannot overwrite the editor state. The pending
+  draft on disk carries its base body and its base is advanced after a save, so
+  a restart does not replay it over a changed page. The open body is no longer
+  treated as one of our echoes, so a remote reversion to it is detected; a
+  reversion to a body we saved earlier is still indistinguishable without an
+  update id. Conflict resolution in the node app (C-11), a save the node
+  accepted after a remote event was already in flight, and the known-body set's
+  memory bound remain open.
 
 Implemented on 2026-11-29: the shared-model renderer for embedded pages,
 section filtering, inline table cells, the table editor (cell write-back plus

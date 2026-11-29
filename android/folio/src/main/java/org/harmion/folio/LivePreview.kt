@@ -53,8 +53,6 @@ private data class Piece(
 
 private data class StyledRange(val start: Int, val end: Int, val style: SpanStyle)
 
-private data class Appended(val visible: Int, val boundary: Int?)
-
 private val HEADING = Regex("""^(#{1,6})[ \t]+""")
 private val MARKER = SpanStyle(color = FolioColors.Outline)
 private val BOLD = SpanStyle(fontWeight = FontWeight.Bold)
@@ -95,11 +93,10 @@ private class LivePreview(
             val line = source.substring(lineStart, lineEnd)
             val heading = HEADING.find(line)
             var contentStart = lineStart
-            var boundary: Int? = null
             val spans = mutableListOf<StyledRange>()
             if (heading != null) {
                 val markerEnd = lineStart + heading.range.last + 1
-                val result =
+                visible =
                     append(
                         builder,
                         source,
@@ -110,12 +107,8 @@ private class LivePreview(
                         originalToTransformed,
                         transformedToOriginal,
                         visible,
-                        lineStart,
-                        boundary,
                         spans,
                     )
-                visible = result.visible
-                boundary = result.boundary
                 contentStart = markerEnd
             }
             val pieces = parseInline(source, contentStart, lineEnd, active)
@@ -126,7 +119,7 @@ private class LivePreview(
                     if (contentVisibleStart < 0) contentVisibleStart = visible
                     contentVisibleEnd = visible + (piece.end - piece.start)
                 }
-                val result =
+                visible =
                     append(
                         builder,
                         source,
@@ -137,12 +130,8 @@ private class LivePreview(
                         originalToTransformed,
                         transformedToOriginal,
                         visible,
-                        lineStart,
-                        boundary,
                         spans,
                     )
-                visible = result.visible
-                boundary = result.boundary
             }
             if (heading != null && !plainActive && contentVisibleStart >= 0 &&
                 contentVisibleEnd > contentVisibleStart
@@ -190,28 +179,24 @@ private fun append(
     originalToTransformed: IntArray,
     transformedToOriginal: IntArray,
     visible: Int,
-    lineStart: Int,
-    boundary: Int?,
     spans: MutableList<StyledRange>,
-): Appended {
+): Int {
     if (hidden) {
         for (i in start until end) originalToTransformed[i] = visible
-        return Appended(visible, if (start == lineStart) start else boundary)
+        return visible
     }
     val visibleStart = visible
     var position = visible
-    var first = true
     for (i in start until end) {
         originalToTransformed[i] = position
-        transformedToOriginal[position] = if (first) boundary ?: i else i
+        transformedToOriginal[position] = i
         position++
-        first = false
     }
     builder.append(source.substring(start, end))
     if (style != null && position > visibleStart) {
         spans += StyledRange(visibleStart, position, style)
     }
-    return Appended(position, null)
+    return position
 }
 
 private fun parseInline(
@@ -230,8 +215,11 @@ private fun parseInline(
         when {
             source[i] == '\\' && i + 1 < end -> i += 2
             source.startsWith("**", i) -> {
-                val close = source.indexOf("**", i + 2)
-                if (close in (i + 2) until end) {
+                var close = source.indexOf("**", i + 2)
+                while (close in (i + 2) until end && !canCloseBold(source, close)) {
+                    close = source.indexOf("**", close + 2)
+                }
+                if (close in (i + 2) until end && canOpenBold(source, i)) {
                     flush(i)
                     pieces += Piece(i, i + 2, MARKER, !active)
                     pieces += Piece(i + 2, close, BOLD)
@@ -281,11 +269,11 @@ private fun parseInline(
             }
             source[i] == '*' || source[i] == '_' -> {
                 val marker = source[i]
-                val close = findItalicClose(source, i + 1, end, marker)
-                if (close != null &&
-                    canOpenItalic(source, i, marker) &&
-                    canCloseItalic(source, close, marker)
-                ) {
+                var close = findItalicClose(source, i + 1, end, marker)
+                while (close != null && !canCloseItalic(source, close, marker)) {
+                    close = findItalicClose(source, close + 1, end, marker)
+                }
+                if (close != null && canOpenItalic(source, i, marker)) {
                     flush(i)
                     pieces += Piece(i, i + 1, MARKER, !active)
                     pieces += Piece(i + 1, close, ITALIC)
@@ -328,4 +316,14 @@ private fun canCloseItalic(source: String, i: Int, marker: Char): Boolean {
     if (source[i - 1].isWhitespace()) return false
     if (marker == '_' && i + 1 < source.length && source[i + 1].isLetterOrDigit()) return false
     return true
+}
+
+private fun canOpenBold(source: String, i: Int): Boolean {
+    if (i + 2 >= source.length) return false
+    return !source[i + 2].isWhitespace()
+}
+
+private fun canCloseBold(source: String, i: Int): Boolean {
+    if (i <= 0) return false
+    return !source[i - 1].isWhitespace()
 }

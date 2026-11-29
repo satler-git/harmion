@@ -39,9 +39,25 @@ class LivePreviewTest {
         val result = transformed("# H\nx")
         assertEquals(0, result.offsetMapping.originalToTransformed(0))
         assertEquals(0, result.offsetMapping.originalToTransformed(2))
-        assertEquals(0, result.offsetMapping.transformedToOriginal(0))
+        assertEquals(2, result.offsetMapping.transformedToOriginal(0))
         assertEquals(2, result.offsetMapping.originalToTransformed(4))
         assertEquals(4, result.offsetMapping.transformedToOriginal(2))
+    }
+
+    @Test
+    fun `an empty heading and a second-line heading render`() {
+        assertEquals("x\n\nz", transformed("x\n# \nz", cursor = 0).text.text)
+        assertEquals("x\nH\nz", transformed("x\n# H\nz", cursor = 0).text.text)
+    }
+
+    @Test
+    fun `a later italic close is used`() {
+        assertEquals("a * b\nx", transformed("*a * b*\nx").text.text)
+    }
+
+    @Test
+    fun `bold surrounded by spaces stays literal`() {
+        assertEquals("** spaced **\nx", transformed("** spaced **\nx").text.text)
     }
 
     @Test
