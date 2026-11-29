@@ -27,6 +27,10 @@ object FolioColors {
     val Hairline = Color(0x14FFFFFF)
     val BodyText = Color(0xFFDAD7E2)
     val CodeText = Color(0xFFCFCBDA)
+    val CodeKeyword = Color(0xFFC7A6FF)
+    val CodeString = Color(0xFFA8D8A0)
+    val CodeComment = Color(0xFF7F7A8E)
+    val CodeNumber = Color(0xFFE5B567)
 }
 
 private val scheme = darkColorScheme(

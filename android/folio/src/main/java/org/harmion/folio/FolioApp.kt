@@ -494,6 +494,7 @@ private fun monthLabel(micros: Long): String =
 @Composable
 private fun CodeEditor(
     value: TextFieldValue,
+    language: String,
     onValueChange: (TextFieldValue) -> Unit,
     readOnly: Boolean,
     modifier: Modifier,
@@ -515,6 +516,7 @@ private fun CodeEditor(
                 fontFamily = FontFamily.Monospace,
             ),
         cursorBrush = SolidColor(FolioColors.Primary),
+        visualTransformation = remember(language) { CodeStyle(language) },
     )
 }
 
@@ -608,6 +610,7 @@ private fun EditorScreen(
                     is CodeSegment ->
                         CodeEditor(
                             value = texts[segmentIndex],
+                            language = segment.block.language,
                             onValueChange = { value ->
                                 texts[segmentIndex] = value
                                 tableError = false

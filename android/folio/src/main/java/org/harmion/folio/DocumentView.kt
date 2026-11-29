@@ -212,7 +212,7 @@ private fun CodeView(text: String, language: String) {
             Text(text = language, color = FolioColors.Outline, fontSize = 10.sp)
         }
         Text(
-            text = text,
+            text = highlightCode(text, language),
             color = FolioColors.CodeText,
             fontSize = 12.sp,
             lineHeight = 20.sp,
