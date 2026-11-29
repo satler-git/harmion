@@ -244,15 +244,24 @@ ancestor) and the candidates are intentionally not persisted across restart.
   source markers only.
 - The editor keeps the whole body as one document and splits only at tables
   and embeds: text runs (headings, lists, quotes, code) are separate fields,
-  tables open the cell editor, embeds render read-only. Code is not highlighted;
-  embed editing (depth 2) and cursor-dependent marker hiding are not implemented.
-  A new table/embed typed into a text run becomes a widget only after a table
-  save or reopening the editor.
+  tables open the cell editor, embeds render read-only. The line break before a
+  widget belongs to the widget and empty text runs exist above/below leading and
+  trailing widgets, so a widget cannot be joined to the preceding line.
+  A table save re-segments the document and resets the text fields' cursor,
+  selection and IME composition; there is no document-level undo. Table rows,
+  columns and alignment cannot be edited; the cell editor rewrites existing
+  cells only. Code is not highlighted; embed editing (depth 2), cursor-dependent
+  marker hiding and conflict handling are not implemented. A new table/embed
+  typed into a text run becomes a widget only after a table save or reopening
+  the editor. Rotation discards an open table dialog's unsaved cells.
+- External changes disable the table editor, but the text draft still
+  auto-saves; resolution stays in the node app (C-11).
 
 Implemented on 2026-11-29: the reading view's shared-model renderer, section
 filtering, inline table cells, the table editor, the page back stack and the
 parse cache. The editor now keeps text runs continuous and places tables and
-embeds as widgets.
+embeds as widgets, with widget-owned separators and editable empty runs at both
+ends.
 
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
 save was in flight, and `[[id:<hex>|<label>]]` / `#fragment` link resolution.

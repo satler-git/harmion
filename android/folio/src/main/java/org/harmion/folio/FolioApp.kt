@@ -528,6 +528,7 @@ private fun EditorScreen(
             }
         }
     var editingTable by remember { mutableStateOf<Pair<DocBlock.Table, String>?>(null) }
+    var tableError by remember { mutableStateOf(false) }
     val host = remember(page, baseBody) { page.copy(body = baseBody) }
     val initialFocus = remember { FocusRequester() }
     val initialText = segments.indexOfLast { it is TextSegment }
@@ -545,6 +546,7 @@ private fun EditorScreen(
                 deletedRemotely -> stringResource(R.string.state_deleted_remotely)
                 externalChange -> stringResource(R.string.state_changed_elsewhere)
                 saveFailed -> stringResource(R.string.state_save_failed)
+                tableError -> stringResource(R.string.state_table_stale)
                 else -> null
             }
             if (notice != null) {
@@ -566,6 +568,7 @@ private fun EditorScreen(
                             value = texts[segmentIndex],
                             onValueChange = { value ->
                                 texts[segmentIndex] = value
+                                tableError = false
                                 onChange(assembleBody(baseBody, segments, texts.map { it.text }))
                             },
                             readOnly = finishing,
@@ -597,7 +600,7 @@ private fun EditorScreen(
                                     index = index,
                                     onOpen = {},
                                     onEdit =
-                                        if (finishing) {
+                                        if (finishing || externalChange) {
                                             null
                                         } else {
                                             {
@@ -609,7 +612,12 @@ private fun EditorScreen(
                                                         currentTexts,
                                                     )
                                                 val tableStart =
-                                                    editorOffset(segments, currentTexts, segmentIndex)
+                                                    editorOffset(
+                                                        baseBody,
+                                                        segments,
+                                                        currentTexts,
+                                                        segmentIndex,
+                                                    )
                                                 val currentDocument =
                                                     runCatching { Documents.parse(current) }
                                                         .getOrNull()
@@ -619,6 +627,9 @@ private fun EditorScreen(
                                                         ?.firstOrNull { it.range.start == tableStart }
                                                 if (table != null) {
                                                     editingTable = table to current
+                                                    tableError = false
+                                                } else {
+                                                    tableError = true
                                                 }
                                             }
                                         },

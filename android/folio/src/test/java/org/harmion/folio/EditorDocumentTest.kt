@@ -7,6 +7,7 @@ import org.harmion.sdk.Document
 import org.harmion.sdk.TableCell
 import org.harmion.sdk.TableRow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EditorDocumentTest {
@@ -20,82 +21,128 @@ class EditorDocumentTest {
             rows = listOf(TableRow(1, listOf(TableCell("a", start + 2, start + 3)))),
         )
 
+    private fun pageEmbed(start: Int, end: Int) =
+        DocBlock.Embed.Page(
+            BlockRange(start, end, 1, 1),
+            "id:1|B",
+            "1",
+            null,
+            null,
+            "B",
+        )
+
+    private val body = "p0\n| a |\np1\n"
+    private val document = Document(listOf(paragraph(0, 3), table(3, 9), paragraph(9, 12)))
+    private val segments = editorSegments(document, body)
+
     @Test
     fun `a page without widgets is one text run`() {
-        val body = "# a\n\nparagraph\n"
-        val document = Document(listOf(DocBlock.Heading(BlockRange(0, 3, 1, 1), 1, "a"), paragraph(5, 13)))
+        val text = "# a\n\nparagraph\n"
+        val doc = Document(listOf(DocBlock.Heading(BlockRange(0, 3, 1, 1), 1, "a"), paragraph(5, 13)))
 
-        val segments = editorSegments(document, body)
-
-        assertEquals(listOf(TextSegment(0, body.length)), segments)
+        assertEquals(listOf(TextSegment(0, text.length)), editorSegments(doc, text))
     }
 
     @Test
-    fun `tables split the body into text runs`() {
-        val body = "p0\n| a |\np1\n"
-        val document = Document(listOf(paragraph(0, 3), table(3, 9), paragraph(9, 12)))
-
-        val segments = editorSegments(document, body)
-
+    fun `a table owns the newline before it`() {
         assertEquals(
-            listOf(TextSegment(0, 3), WidgetSegment(3, 9, document.blocks[1]), TextSegment(9, 12)),
+            listOf(
+                TextSegment(0, 2),
+                WidgetSegment(3, 9, document.blocks[1], 2),
+                TextSegment(9, 12),
+            ),
             segments,
         )
     }
 
     @Test
-    fun `reassembly keeps the table source and replaces text runs`() {
-        val body = "p0\n| a |\np1\n"
-        val document = Document(listOf(paragraph(0, 3), table(3, 9), paragraph(9, 12)))
-        val segments = editorSegments(document, body)
-
-        val assembled = assembleBody(body, segments, listOf("before", "", "after"))
-
-        assertEquals("before" + body.substring(3, 9) + "after", assembled)
+    fun `the initial texts rebuild the body exactly`() {
+        val initial = listOf("p0", "", "p1\n")
+        assertEquals(body, assembleBody(body, segments, initial))
     }
 
     @Test
-    fun `a widget moves with text edits before it`() {
-        val body = "p0\n| a |\np1\n"
-        val document = Document(listOf(paragraph(0, 3), table(3, 9), paragraph(9, 12)))
-        val segments = editorSegments(document, body)
+    fun `typing at the boundary keeps the table on its own line`() {
+        val assembled = assembleBody(body, segments, listOf("px", "", "p1\n"))
 
-        assertEquals(6, editorOffset(segments, listOf("before", "", "after"), 1))
-        assertEquals(12, editorOffset(segments, listOf("before", "", "after"), 2))
+        assertEquals("px\n| a |\np1\n", assembled)
+        assertTrue(assembled.lineSequence().any { it == "| a |" })
     }
 
     @Test
-    fun `adjacent widgets have no text run between them`() {
-        val body = "| a || b |"
-        val document =
-            Document(
-                listOf(
-                    table(0, 5),
-                    DocBlock.Embed.Page(
-                        BlockRange(5, 10, 1, 1),
-                        "id:1|B",
-                        "1",
-                        null,
-                        null,
-                        "B",
-                    ),
-                ),
-            )
+    fun `text edits before the table move its content start`() {
+        assertEquals(7, editorOffset(body, segments, listOf("before", "", "after"), 1))
+    }
 
-        val segments = editorSegments(document, body)
+    @Test
+    fun `a leading widget gets an empty text run above it`() {
+        val text = "| a |\n"
+        val doc = Document(listOf(table(0, 6)))
 
-        assertEquals(2, segments.size)
-        assertEquals(WidgetSegment(5, 10, document.blocks[1]), segments[1])
+        assertEquals(
+            listOf(TextSegment(0, 0), WidgetSegment(0, 6, doc.blocks[0], 0), TextSegment(6, 6)),
+            editorSegments(doc, text),
+        )
+        assertEquals("# h\n| a |\ntail", assembleBody(text, editorSegments(doc, text), listOf("# h", "", "tail")))
+    }
+
+    @Test
+    fun `a trailing widget without a newline still lets text follow`() {
+        val text = "p\n| a |"
+        val doc = Document(listOf(paragraph(0, 2), table(2, 7)))
+        val parts = editorSegments(doc, text)
+
+        assertEquals("p\n| a |\nx", assembleBody(text, parts, listOf("p", "", "x")))
+    }
+
+    @Test
+    fun `crlf is owned by the widget`() {
+        val text = "p\r\n| a |\r\n"
+        val doc = Document(listOf(paragraph(0, 3), table(3, 10)))
+        val parts = editorSegments(doc, text)
+
+        assertEquals(
+            listOf(
+                TextSegment(0, 1),
+                WidgetSegment(3, 10, doc.blocks[1], 1),
+                TextSegment(10, 10),
+            ),
+            parts,
+        )
+        assertEquals("px\r\n| a |\r\n", assembleBody(text, parts, listOf("px", "", "")))
     }
 
     @Test
     fun `utf16 offsets survive emoji before a table`() {
-        val body = "😀\n| a |\n"
-        val document = Document(listOf(paragraph(0, 3), table(3, 9)))
+        val text = "😀\n| a |\n"
+        val doc = Document(listOf(paragraph(0, 2), table(3, 9)))
+        val parts = editorSegments(doc, text)
 
-        val segments = editorSegments(document, body)
+        assertEquals(TextSegment(0, 2), parts[0])
+        assertEquals(WidgetSegment(3, 9, doc.blocks[1], 2), parts[1])
+        assertEquals(text, assembleBody(text, parts, listOf("😀", "")))
+    }
 
-        assertEquals(TextSegment(0, 3), segments[0])
-        assertEquals(WidgetSegment(3, 9, document.blocks[1]), segments[1])
+    @Test
+    fun `adjacent widgets are not separated twice`() {
+        val text = "| a |\n![[id:1|B]]\n"
+        val doc = Document(listOf(table(0, 6), pageEmbed(6, 18)))
+        val parts = editorSegments(doc, text)
+
+        assertEquals(
+            listOf(
+                TextSegment(0, 0),
+                WidgetSegment(0, 6, doc.blocks[0], 0),
+                WidgetSegment(6, 18, doc.blocks[1], 6),
+                TextSegment(18, 18),
+            ),
+            parts,
+        )
+        assertEquals(text, assembleBody(text, parts, listOf("", "", "", "")))
+    }
+
+    @Test
+    fun `an empty body still has one text run`() {
+        assertEquals(listOf(TextSegment(0, 0)), editorSegments(Document(emptyList()), ""))
     }
 }

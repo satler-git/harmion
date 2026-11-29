@@ -32,6 +32,7 @@
     <string name="embed_too_deep">深すぎる</string>
     <string name="embed_cycle">循環しています</string>
     <string name="state_parse_failed">本文を解析できません</string>
+    <string name="state_table_stale">表を読み直せません</string>
     <string name="embed_kind_page">ページ</string>
     <string name="embed_kind_code">コード</string>
     <string name="embed_kind_snippet">スニペット</string>
