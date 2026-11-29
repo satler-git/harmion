@@ -27,6 +27,10 @@
     <string name="settings_about">Folio について</string>
     <string name="label_version">バージョン</string>
     <string name="label_licenses">ライセンス</string>
+    <string name="settings_text_size">文字の大きさ</string>
+    <string name="text_size_small">小</string>
+    <string name="text_size_medium">中</string>
+    <string name="text_size_large">大</string>
     <string name="properties_count">プロパティ %1$d</string>
     <string name="action_add_property">プロパティを追加</string>
     <string name="label_key">キー</string>

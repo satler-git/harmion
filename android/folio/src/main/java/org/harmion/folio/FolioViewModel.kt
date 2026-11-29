@@ -64,6 +64,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val search: Boolean = false,
         val dailyTemplateId: String? = null,
         val listContinuation: Boolean = true,
+        val textSize: BodyTextSize = BodyTextSize.Medium,
         val about: Boolean = false,
         val licenses: Boolean = false,
     ) {
@@ -78,6 +79,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 recentIds = recents.load(),
                 dailyTemplateId = settingsStore.dailyTemplate(),
                 listContinuation = settingsStore.listContinuation(),
+                textSize = settingsStore.textSize(),
             ),
         )
     val state: StateFlow<State> = _state.asStateFlow()
@@ -331,6 +333,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     fun setListContinuation(enabled: Boolean) {
         settingsStore.setListContinuation(enabled)
         _state.value = _state.value.copy(listContinuation = enabled)
+    }
+
+    fun setTextSize(size: BodyTextSize) {
+        settingsStore.setTextSize(size)
+        _state.value = _state.value.copy(textSize = size)
     }
 
     /**

@@ -22,4 +22,15 @@ class SettingsStore(context: Context) {
     fun setListContinuation(enabled: Boolean) {
         prefs.edit().putBoolean("list_continuation", enabled).apply()
     }
+
+    fun textSize(): BodyTextSize =
+        when (prefs.getString("text_size", null)) {
+            BodyTextSize.Small.storageKey -> BodyTextSize.Small
+            BodyTextSize.Large.storageKey -> BodyTextSize.Large
+            else -> BodyTextSize.Medium
+        }
+
+    fun setTextSize(size: BodyTextSize) {
+        prefs.edit().putString("text_size", size.storageKey).apply()
+    }
 }

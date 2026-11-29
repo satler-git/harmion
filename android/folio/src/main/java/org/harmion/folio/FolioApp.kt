@@ -11,6 +11,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -188,6 +189,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                 onBack = viewModel::closeSettings,
                 onSelectDaily = viewModel::setDailyTemplate,
                 onListContinuation = viewModel::setListContinuation,
+                onSelectTextSize = viewModel::setTextSize,
                 onAbout = viewModel::openAbout,
             )
         state.sync ->
@@ -204,6 +206,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                     draft = state.draft ?: open.body,
                     editSession = state.editSession,
                     listContinuation = state.listContinuation,
+                    textSize = state.textSize,
                     finishing = state.finishing,
                     saveFailed = state.saveFailed,
                     externalChange = state.externalChange,
@@ -1247,6 +1250,7 @@ private fun EditorScreen(
     draft: String,
     editSession: Int,
     listContinuation: Boolean,
+    textSize: BodyTextSize,
     finishing: Boolean,
     saveFailed: Boolean,
     externalChange: Boolean,
@@ -1483,8 +1487,8 @@ private fun EditorScreen(
                             textStyle =
                                 TextStyle(
                                     color = FolioColors.BodyText,
-                                    fontSize = 15.sp,
-                                    lineHeight = 26.sp,
+                                    fontSize = textSize.bodySp.sp,
+                                    lineHeight = textSize.lineSp.sp,
                                 ),
                             cursorBrush = SolidColor(FolioColors.Primary),
                             interactionSource = interaction,
@@ -1894,9 +1898,11 @@ private fun SettingsScreen(
     onBack: () -> Unit,
     onSelectDaily: (String?) -> Unit,
     onListContinuation: (Boolean) -> Unit,
+    onSelectTextSize: (BodyTextSize) -> Unit,
     onAbout: () -> Unit,
 ) {
     var picker by remember { mutableStateOf(false) }
+    var textSizePicker by remember { mutableStateOf(false) }
     Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1940,7 +1946,41 @@ private fun SettingsScreen(
                     .background(FolioColors.Hairline),
             )
             Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(role = Role.Button) { textSizePicker = true }
+                        .padding(vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_text_size),
+                    color = FolioColors.OnSurface,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = stringResource(textSizeLabel(state.textSize)),
+                    color = FolioColors.OnSurfaceVariant,
+                    fontSize = 13.sp,
+                )
+            }
+            Spacer(
+                Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(FolioColors.Hairline),
+            )
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = state.listContinuation,
+                            role = Role.Switch,
+                            onValueChange = onListContinuation,
+                        )
+                        .padding(vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -1949,10 +1989,7 @@ private fun SettingsScreen(
                     fontSize = 14.sp,
                     modifier = Modifier.weight(1f),
                 )
-                Switch(
-                    checked = state.listContinuation,
-                    onCheckedChange = onListContinuation,
-                )
+                Switch(checked = state.listContinuation, onCheckedChange = null)
             }
             Spacer(
                 Modifier
@@ -1986,6 +2023,64 @@ private fun SettingsScreen(
             },
             onDismiss = { picker = false },
         )
+    }
+    if (textSizePicker) {
+        TextSizeDialog(
+            selected = state.textSize,
+            onSelect = {
+                onSelectTextSize(it)
+                textSizePicker = false
+            },
+            onDismiss = { textSizePicker = false },
+        )
+    }
+}
+
+@StringRes
+private fun textSizeLabel(size: BodyTextSize): Int =
+    when (size) {
+        BodyTextSize.Small -> R.string.text_size_small
+        BodyTextSize.Medium -> R.string.text_size_medium
+        BodyTextSize.Large -> R.string.text_size_large
+    }
+
+@Composable
+private fun TextSizeDialog(
+    selected: BodyTextSize,
+    onSelect: (BodyTextSize) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = FolioColors.Surface1,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_text_size),
+                    color = FolioColors.OnSurface,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                for (size in BodyTextSize.entries) {
+                    TemplateChoice(
+                        title = stringResource(textSizeLabel(size)),
+                        current = size == selected,
+                    ) {
+                        onSelect(size)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                }
+            }
+        }
     }
 }
 
