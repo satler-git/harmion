@@ -242,14 +242,17 @@ ancestor) and the candidates are intentionally not persisted across restart.
   virtualization are not implemented; parsed pages are cached (16).
 - Code has no syntax highlighting. Query and interpreter embeds show their
   source markers only.
-- The editor is still a single `BasicTextField` with span styling. The table
-  editor (cell-range write-back) opens from the toolbar when the cursor is in a
-  table; table/code/embed widgets in the text, embed caps, search and templates
-  are not implemented.
+- The editor keeps the whole body as one document and splits only at tables
+  and embeds: text runs (headings, lists, quotes, code) are separate fields,
+  tables open the cell editor, embeds render read-only. Code is not highlighted;
+  embed editing (depth 2) and cursor-dependent marker hiding are not implemented.
+  A new table/embed typed into a text run becomes a widget only after a table
+  save or reopening the editor.
 
 Implemented on 2026-11-29: the reading view's shared-model renderer, section
 filtering, inline table cells, the table editor, the page back stack and the
-parse cache.
+parse cache. The editor now keeps text runs continuous and places tables and
+embeds as widgets.
 
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
 save was in flight, and `[[id:<hex>|<label>]]` / `#fragment` link resolution.

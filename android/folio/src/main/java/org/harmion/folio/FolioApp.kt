@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,12 +21,15 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
@@ -112,6 +116,8 @@ fun FolioApp(viewModel: FolioViewModel) {
         open == null -> PageList(state, listState, viewModel::open, viewModel::retry, viewModel::openSettings)
         state.editing -> key(open.id) {
             EditorScreen(
+                page = open,
+                index = state.index,
                 draft = state.draft ?: open.body,
                 editSession = state.editSession,
                 finishing = state.finishing,
@@ -489,6 +495,8 @@ private fun monthLabel(micros: Long): String =
 
 @Composable
 private fun EditorScreen(
+    page: Page,
+    index: LinkIndex,
     draft: String,
     editSession: Int,
     finishing: Boolean,
@@ -498,14 +506,34 @@ private fun EditorScreen(
     onChange: (String) -> Unit,
     onDone: () -> Unit,
 ) {
-    val focus = remember { FocusRequester() }
-    val value = remember(editSession) {
-        mutableStateOf(TextFieldValue(draft, TextRange(draft.length)))
+    var baseBody by remember(editSession) { mutableStateOf(draft) }
+    val document = remember(baseBody) { runCatching { Documents.parse(baseBody) }.getOrNull() }
+    val segments =
+        remember(baseBody) {
+            document?.let { editorSegments(it, baseBody) }
+                ?: listOf(TextSegment(0, baseBody.length))
+        }
+    val texts =
+        remember(segments) {
+            mutableStateListOf<TextFieldValue>().apply {
+                segments.forEach { segment ->
+                    val text =
+                        if (segment is TextSegment) {
+                            baseBody.substring(segment.start, segment.end)
+                        } else {
+                            ""
+                        }
+                    add(TextFieldValue(text, TextRange(text.length)))
+                }
+            }
+        }
+    var editingTable by remember { mutableStateOf<Pair<DocBlock.Table, String>?>(null) }
+    val host = remember(page, baseBody) { page.copy(body = baseBody) }
+    val initialFocus = remember { FocusRequester() }
+    val initialText = segments.indexOfLast { it is TextSegment }
+    LaunchedEffect(editSession) {
+        if (initialText >= 0) initialFocus.requestFocus()
     }
-    val document = remember(draft) { runCatching { Documents.parse(draft) }.getOrNull() }
-    val table = document?.let { tableAt(it, value.value.selection.start) }
-    var editingTable by remember { mutableStateOf<DocBlock.Table?>(null) }
-    LaunchedEffect(editSession) { focus.requestFocus() }
     Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
@@ -522,48 +550,103 @@ private fun EditorScreen(
             if (notice != null) {
                 Text(notice, color = FolioColors.OnSurfaceVariant, fontSize = 12.sp)
             }
-            Spacer(Modifier.weight(1f))
-            if (table != null && !finishing) {
-                Text(
-                    text = stringResource(R.string.action_edit_table),
-                    color = FolioColors.Primary,
-                    fontSize = 13.sp,
-                    modifier = Modifier
-                        .clickable(role = Role.Button) { editingTable = table }
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                )
+        }
+        Column(
+            modifier =
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+        ) {
+            segments.forEachIndexed { segmentIndex, segment ->
+                when (segment) {
+                    is TextSegment ->
+                        BasicTextField(
+                            value = texts[segmentIndex],
+                            onValueChange = { value ->
+                                texts[segmentIndex] = value
+                                onChange(assembleBody(baseBody, segments, texts.map { it.text }))
+                            },
+                            readOnly = finishing,
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 24.dp)
+                                    .then(
+                                        if (segmentIndex == initialText) {
+                                            Modifier.focusRequester(initialFocus)
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                            textStyle =
+                                TextStyle(
+                                    color = FolioColors.BodyText,
+                                    fontSize = 15.sp,
+                                    lineHeight = 26.sp,
+                                ),
+                            cursorBrush = SolidColor(FolioColors.Primary),
+                            visualTransformation = SourceStyle,
+                        )
+                    is WidgetSegment ->
+                        when (val block = segment.block) {
+                            is DocBlock.Table -> {
+                                TableWidget(
+                                    block = block,
+                                    index = index,
+                                    onOpen = {},
+                                    onEdit =
+                                        if (finishing) {
+                                            null
+                                        } else {
+                                            {
+                                                val currentTexts = texts.map { it.text }
+                                                val current =
+                                                    assembleBody(
+                                                        baseBody,
+                                                        segments,
+                                                        currentTexts,
+                                                    )
+                                                val tableStart =
+                                                    editorOffset(segments, currentTexts, segmentIndex)
+                                                val currentDocument =
+                                                    runCatching { Documents.parse(current) }
+                                                        .getOrNull()
+                                                val table =
+                                                    currentDocument?.blocks
+                                                        ?.filterIsInstance<DocBlock.Table>()
+                                                        ?.firstOrNull { it.range.start == tableStart }
+                                                if (table != null) {
+                                                    editingTable = table to current
+                                                }
+                                            }
+                                        },
+                                )
+                            }
+                            is DocBlock.Embed ->
+                                EmbedWidget(
+                                    embed = block,
+                                    host = host,
+                                    index = index,
+                                    onOpen = {},
+                                    depth = 0,
+                                    path = setOf(host.id),
+                                    interactive = false,
+                                )
+                            else -> Unit
+                        }
+                }
             }
         }
-        BasicTextField(
-            value = value.value,
-            onValueChange = {
-                value.value = it
-                onChange(it.text)
-            },
-            readOnly = finishing,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 8.dp)
-                .focusRequester(focus),
-            textStyle = TextStyle(
-                color = FolioColors.BodyText,
-                fontSize = 15.sp,
-                lineHeight = 26.sp,
-            ),
-            cursorBrush = SolidColor(FolioColors.Primary),
-            visualTransformation = SourceStyle,
-        )
-        editingTable?.let { current ->
+        editingTable?.let { (table, bodyAtOpen) ->
             TableEditorDialog(
-                table = current,
+                table = table,
                 onDismiss = { editingTable = null },
                 onSave = { cells ->
-                    val currentBody = value.value.text
-                    val updated = replaceTableCells(currentBody, current, cells)
-                    val delta = updated.length - currentBody.length
-                    val cursor = (current.range.end + delta).coerceIn(0, updated.length)
-                    value.value = TextFieldValue(updated, TextRange(cursor))
+                    val updated = replaceTableCells(bodyAtOpen, table, cells)
                     onChange(updated)
+                    baseBody = updated
                     editingTable = null
                 },
             )

@@ -4,6 +4,7 @@ import android.util.LruCache
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -63,6 +64,7 @@ fun DocumentBody(
     depth: Int = 0,
     seen: Set<String> = emptySet(),
     fragment: String? = null,
+    interactive: Boolean = true,
 ) {
     val document = remember(page.id, page.body) { DocumentCache.parse(page) }
     val path = seen + page.id
@@ -94,7 +96,7 @@ fun DocumentBody(
     }
     Column {
         for (block in blocks) {
-            DocBlockView(block, page, index, onOpen, depth, path)
+            DocBlockView(block, page, index, onOpen, depth, path, interactive)
         }
     }
 }
@@ -107,6 +109,7 @@ private fun DocBlockView(
     onOpen: (String) -> Unit,
     depth: Int,
     path: Set<String>,
+    interactive: Boolean,
 ) {
     val resolve: (String) -> Page? = { target -> index.resolve(target)?.let(index::page) }
     when (block) {
@@ -167,9 +170,9 @@ private fun DocBlockView(
 
         is DocBlock.Code -> CodeView(block.text, block.language)
 
-        is DocBlock.Table -> TableView(block, index, onOpen)
+        is DocBlock.Table -> TableWidget(block, index, onOpen)
 
-        is DocBlock.Embed -> EmbedView(block, host, index, onOpen, depth, path)
+        is DocBlock.Embed -> EmbedWidget(block, host, index, onOpen, depth, path, interactive)
     }
 }
 
@@ -220,50 +223,84 @@ private fun CodeView(text: String, language: String) {
 }
 
 @Composable
-private fun TableView(block: DocBlock.Table, index: LinkIndex, onOpen: (String) -> Unit) {
+internal fun TableWidget(
+    block: DocBlock.Table,
+    index: LinkIndex,
+    onOpen: (String) -> Unit,
+    onEdit: (() -> Unit)? = null,
+) {
     val resolve: (String) -> Page? = { target -> index.resolve(target)?.let(index::page) }
     val columns = block.rows.maxOfOrNull { it.cells.size } ?: 0
-    Column(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .padding(vertical = 8.dp)
-                .border(1.dp, FolioColors.OutlineVariant, RoundedCornerShape(10.dp)),
-    ) {
-        block.rows.forEachIndexed { rowIndex, row ->
-            if (rowIndex > 0) {
-                HorizontalDivider(color = FolioColors.OutlineVariant)
-            }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        val edit = onEdit
+        if (edit != null) {
             Row(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                horizontalArrangement = Arrangement.End,
             ) {
-                for (cellIndex in 0 until columns) {
-                    if (cellIndex > 0) {
-                        Spacer(Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.action_edit_table),
+                    color = FolioColors.Primary,
+                    fontSize = 12.sp,
+                    modifier =
+                        Modifier
+                            .clickable(role = Role.Button, onClick = edit)
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                )
+            }
+        }
+        Column(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = if (edit == null) 8.dp else 0.dp, bottom = 8.dp)
+                    .border(1.dp, FolioColors.OutlineVariant, RoundedCornerShape(10.dp)),
+        ) {
+            block.rows.forEachIndexed { rowIndex, row ->
+                if (rowIndex > 0) {
+                    HorizontalDivider(color = FolioColors.OutlineVariant)
+                }
+                Row(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    for (cellIndex in 0 until columns) {
+                        if (cellIndex > 0) {
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        val text =
+                            row.cells
+                                .getOrNull(cellIndex)
+                                ?.text
+                                ?.let(::unescapeTableCell)
+                                .orEmpty()
+                        Text(
+                            text =
+                                if (text.isEmpty()) {
+                                    AnnotatedString(" ")
+                                } else {
+                                    inlineText(text, resolve, onOpen)
+                                },
+                            color =
+                                if (rowIndex == 0) {
+                                    FolioColors.OnSurface
+                                } else {
+                                    FolioColors.BodyText
+                                },
+                            fontWeight =
+                                if (rowIndex == 0) {
+                                    FontWeight.SemiBold
+                                } else {
+                                    FontWeight.Normal
+                                },
+                            fontSize = 13.sp,
+                            lineHeight = 20.sp,
+                            textAlign = tableAlign(block.align.getOrNull(cellIndex)),
+                            modifier = Modifier.weight(1f),
+                        )
                     }
-                    val text =
-                        row.cells
-                            .getOrNull(cellIndex)
-                            ?.text
-                            ?.let(::unescapeTableCell)
-                            .orEmpty()
-                    Text(
-                        text =
-                            if (text.isEmpty()) {
-                                AnnotatedString(" ")
-                            } else {
-                                inlineText(text, resolve, onOpen)
-                            },
-                        color = if (rowIndex == 0) FolioColors.OnSurface else FolioColors.BodyText,
-                        fontWeight = if (rowIndex == 0) FontWeight.SemiBold else FontWeight.Normal,
-                        fontSize = 13.sp,
-                        lineHeight = 20.sp,
-                        textAlign = tableAlign(block.align.getOrNull(cellIndex)),
-                        modifier = Modifier.weight(1f),
-                    )
                 }
             }
         }
@@ -279,17 +316,18 @@ private fun tableAlign(alignment: TableAlignment?): TextAlign =
     }
 
 @Composable
-private fun EmbedView(
+internal fun EmbedWidget(
     embed: DocEmbed,
     host: Page,
     index: LinkIndex,
     onOpen: (String) -> Unit,
     depth: Int,
     path: Set<String>,
+    interactive: Boolean = true,
 ) {
     when (embed) {
-        is DocEmbed.Page -> PageEmbed(embed, host, index, onOpen, depth, path)
-        is DocEmbed.Fence -> FenceEmbed(embed, index, onOpen)
+        is DocEmbed.Page -> PageEmbed(embed, host, index, onOpen, depth, path, interactive)
+        is DocEmbed.Fence -> FenceEmbed(embed, index, onOpen, interactive)
         is DocEmbed.Query ->
             MarkerEmbed(
                 title = stringResource(R.string.embed_kind_query),
@@ -312,6 +350,7 @@ private fun PageEmbed(
     onOpen: (String) -> Unit,
     depth: Int,
     path: Set<String>,
+    interactive: Boolean,
 ) {
     // `![[#section]]` refers to a section of the page it is written on.
     val fragmentOnly = embed.id == null && embed.title == null && embed.fragment != null
@@ -349,7 +388,7 @@ private fun PageEmbed(
     CapFrame(
         title = fragment?.let { "$base › $it" } ?: base,
         kind = stringResource(R.string.embed_kind_page),
-        onClick = { onOpen(target.id) },
+        onClick = if (interactive) { { onOpen(target.id) } } else null,
     ) {
         when {
             path.contains(target.id) && !samePageSection ->
@@ -372,7 +411,7 @@ private fun PageEmbed(
                         fontSize = 12.sp,
                     )
                 } else {
-                    DocumentBody(target, index, onOpen, depth + 1, path, fragment)
+                    DocumentBody(target, index, onOpen, depth + 1, path, fragment, interactive)
                 }
         }
     }
@@ -389,6 +428,7 @@ private fun FenceEmbed(
     embed: DocEmbed.Fence,
     index: LinkIndex,
     onOpen: (String) -> Unit,
+    interactive: Boolean,
 ) {
     val target = embed.spec.id?.let(index::page)
     if (embed.spec.id != null && target == null) {
@@ -404,7 +444,8 @@ private fun FenceEmbed(
         }
         return
     }
-    val onClick: (() -> Unit)? = target?.let { page -> { onOpen(page.id) } }
+    val onClick: (() -> Unit)? =
+        if (interactive) target?.let { page -> { onOpen(page.id) } } else null
     CapFrame(
         title = target?.title?.takeIf { it.isNotEmpty() } ?: embed.spec.preset,
         kind = stringResource(if (target == null) R.string.embed_kind_code else R.string.embed_kind_snippet),
