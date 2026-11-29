@@ -18,6 +18,10 @@
     <string name="search_hint">検索</string>
     <string name="action_create_named">『%1$s』を作る</string>
     <string name="label_empty_page">空</string>
+    <string name="daily_today">今日のデイリー</string>
+    <string name="settings_daily">デイリー</string>
+    <string name="label_daily_template">デイリーの雛形</string>
+    <string name="action_none">なし</string>
     <string name="action_settings">設定</string>
     <string name="action_new_page">新しいページ</string>
     <string name="action_all_pages">すべてのページ</string>

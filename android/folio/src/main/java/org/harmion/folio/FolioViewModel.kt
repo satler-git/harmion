@@ -62,12 +62,20 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val allPages: Boolean = false,
         val sync: Boolean = false,
         val search: Boolean = false,
+        val dailyTemplateId: String? = null,
     ) {
         val current: Page? get() = open?.let { index.page(it) }
     }
 
     private val recents = RecentStore(app)
-    private val _state = MutableStateFlow(State(recentIds = recents.load()))
+    private val settingsStore = SettingsStore(app)
+    private val _state =
+        MutableStateFlow(
+            State(
+                recentIds = recents.load(),
+                dailyTemplateId = settingsStore.dailyTemplate(),
+            ),
+        )
     val state: StateFlow<State> = _state.asStateFlow()
 
     private var job: Job? = null
@@ -295,6 +303,32 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(search = false)
     }
 
+    fun setDailyTemplate(id: String?) {
+        settingsStore.setDailyTemplate(id)
+        _state.value = _state.value.copy(dailyTemplateId = id)
+    }
+
+    /** Opens today's daily page, creating it from the configured template if needed. */
+    fun openDaily() {
+        val today = LocalDate.now()
+        val title = today.toString()
+        _state.value.pages.firstOrNull { titlesMatch(it.title, title) }?.let {
+            open(it.id)
+            return
+        }
+        val template = _state.value.dailyTemplateId?.let { _state.value.index.page(it) }
+        val body = template?.let { renderTemplate(it.body, title, today) } ?: ""
+        create(
+            title = title,
+            body = body,
+            attributes =
+                mapOf(
+                    "wiki.template" to "daily",
+                    "wiki.date" to title,
+                ),
+        )
+    }
+
     private fun recordRecent(id: String) {
         val ids = updatedRecents(_state.value.recentIds, id)
         _state.value = _state.value.copy(recentIds = ids)
@@ -397,7 +431,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
      * Creates an empty wiki page with [title] and opens it in the editor. A page
      * with the same title (NFKC, case-insensitive) is opened instead.
      */
-    fun create(title: String, body: String = "") {
+    fun create(
+        title: String,
+        body: String = "",
+        attributes: Map<String, String> = emptyMap(),
+    ) {
         val trimmed = title.trim()
         if (trimmed.isEmpty() || _state.value.creating) return
         _state.value.pages.firstOrNull { titlesMatch(it.title, trimmed) }?.let {
@@ -417,7 +455,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 val result = withContext(Dispatchers.IO) {
                     live.createContent(
                         body = body,
-                        attributes = mapOf("title" to trimmed),
+                        attributes = mapOf("title" to trimmed) + attributes,
                         kinds = listOf(WIKI),
                         contentId = id,
                         namespace = WIKI,

@@ -295,16 +295,18 @@ ancestor) and the candidates are intentionally not persisted across restart.
   (C-11), a save the node accepted after a remote event had already arrived,
   the single pending-draft slot, and the lack of an update id remain open.
 
-- ホームは最近だけを出し、「今日のデイリー」の入口はまだ無い。検索は
-  アプリバーの虫眼鏡から開き、購読済みページをその場で探す（タイトル一致
-  →本文一致→空ページ、一致箇所の抜粋、空クエリは最近、完全一致が無ければ
-  『X』を作る）。ノード全体の `search`（C-10）と Query フィルターは未接続で、
-  対象は購読範囲だけ。すべてのページは更新順（月見出し）/大きい順/孤立を
-  選べるが、種別の印は雛形のタグだけ。ドロワーの「雛形から作る」は
-  ノードにある `template` ページを一覧するだけで、アプリ内で雛形を作る/
-  印を付ける入口やデイリーの雛形設定は無い。同期の状態は接続状態と再試行
-  だけで、アカウントや端末の情報は出さない。起動は最後に開いたページを
-  復帰し、戻るとホームに返る。
+- ホームは最近と「今日のデイリー」を出し、アプリバーの虫眼鏡から検索する
+  （タイトル一致→本文一致→空ページ、抜粋、空クエリは最近、完全一致が
+  無ければ『X』を作る）。デイリーはタイトルが ISO 日付の普通のページで、
+  設定で選んだ雛形から変数を置換して作り、`wiki.template=daily` /
+  `wiki.date` を付ける。デイリーのセクション合成（literal/include/
+  collection/computed）・前日/翌日移動・週次/月次は未実装。ノード全体の
+  `search`（C-10）と Query フィルターは未接続で、検索対象は購読範囲だけ。
+  すべてのページは更新順（月見出し）/大きい順/孤立を選べるが、種別の印は
+  雛形のタグだけ。ドロワーの「雛形から作る」はノードにある `template`
+  ページを一覧するだけで、アプリ内で雛形を作る/印を付ける入口は無い。
+  同期の状態は接続状態と再試行だけで、アカウントや端末の情報は出さない。
+  起動は最後に開いたページを復帰し、戻るとホームに返る。
 - 競合の残る経路: 古い保存の遅延エコーが遠隔更新に見える（購読ビューに
   更新 ID が無い）、ノードが遠隔更新後に受理した保存はアプリから取り消せ
   ない、pending draft は1スロットのみ。C-11 の解決 UI は未実装。
@@ -326,7 +328,10 @@ launch; the drawer reaches すべてのページ (updated/links/orphans), 雛形
 (a template picker with `{title}`/`{today}`/`{yesterday}` substitution) and
 同期の状態. Search opens from the home/all-pages app bar and matches the
 subscribed pages immediately: title matches, body matches with an excerpt,
-empty pages last, and 『X』を作る when no exact title exists.
+empty pages last, and 『X』を作る when no exact title exists. Today's daily is
+a page titled with the ISO date, created from the template chosen in settings
+(with `wiki.template=daily` and `wiki.date`), and the settings row picks that
+template.
 
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
 save was in flight, `[[id:<hex>|<label>]]` / `#fragment` link resolution, the

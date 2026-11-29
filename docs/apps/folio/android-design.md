@@ -396,6 +396,7 @@ kind=capture, user.status=読書中, updated > 2026-11-01
 | 接続・承認・購読・索引・競合の解析 | `FolioViewModel.kt`、`Page.kt` |
 | ホーム（最近・空のときの作成）・すべてのページ（更新順の月見出し/大きい順/孤立）・ドロワー（新しいページ/すべてのページ/雛形/同期/設定）・最後に開いたページの復帰 | `FolioApp.kt`、`FolioViewModel.kt`、`RecentStore.kt` |
 | 検索（購読済みページの即時検索・抜粋・空ページ・『X』を作る） | `Search.kt`、`FolioApp.kt` |
+| デイリー（ホーム/メニューの今日のデイリー、設定の雛形、ISO 日付タイトル、`wiki.template`/`wiki.date`） | `SettingsStore.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | 一覧（月見出し・固定ヘッダ）・ページ（常時編集の本文＋関連・リンク元、表/コード/埋め込みのウィジェット） | `FolioApp.kt`、`DocumentView.kt` |
 | 雛形から作る（一覧とプレビュー、`{title}`/`{today}`/`{yesterday}` の置換） | `Template.kt`、`FolioApp.kt` |
 | 同期の状態（接続状態と再試行） | `FolioApp.kt` |
@@ -413,7 +414,7 @@ cd android && gradle :folio:testDebugUnitTest :folio:assembleDebug
 次の順で進める。
 
 1. ノードの `search`（FTS5 索引・2文字語・順位）と Query フィルター、網羅性の表示（C-10）
-2. 雛形からの作成の仕上げ（デイリーの雛形設定・ホームの今日のデイリー）
+2. デイリーのセクション合成（literal/include/collection/computed）と前日/翌日移動
 3. アウトライナー（インデント継承・折りたたみ・並べ替え）とプロパティ
 4. 競合/オフライン、埋め込みの操作、設定
 

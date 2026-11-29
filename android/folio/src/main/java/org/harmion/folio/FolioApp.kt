@@ -169,7 +169,12 @@ fun FolioApp(viewModel: FolioViewModel) {
                 onOpen = viewModel::open,
                 onCreate = { viewModel.create(it) },
             )
-        state.settings -> SettingsScreen(onBack = viewModel::closeSettings)
+        state.settings ->
+            SettingsScreen(
+                state = state,
+                onBack = viewModel::closeSettings,
+                onSelectDaily = viewModel::setDailyTemplate,
+            )
         state.sync ->
             SyncScreen(
                 status = state.status,
@@ -200,6 +205,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                 onOpen = viewModel::open,
                 onRetry = viewModel::retry,
                 onSearch = viewModel::openSearch,
+                onDaily = viewModel::openDaily,
                 onBack = viewModel::closeAllPages,
                 onCreate = { createOpen = true },
                 onTemplates = { templatesOpen = true },
@@ -212,6 +218,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                 onOpen = viewModel::open,
                 onRetry = viewModel::retry,
                 onSearch = viewModel::openSearch,
+                onDaily = viewModel::openDaily,
                 onAllPages = viewModel::openAllPages,
                 onCreate = { createOpen = true },
                 onTemplates = { templatesOpen = true },
@@ -246,6 +253,7 @@ private fun HomeScreen(
     onOpen: (String) -> Unit,
     onRetry: () -> Unit,
     onSearch: () -> Unit,
+    onDaily: () -> Unit,
     onAllPages: () -> Unit,
     onCreate: () -> Unit,
     onTemplates: () -> Unit,
@@ -266,6 +274,7 @@ private fun HomeScreen(
                 drawerState = drawerState,
                 allPagesSelected = false,
                 onNew = onCreate,
+                onDaily = onDaily,
                 onAllPages = onAllPages,
                 onTemplates = onTemplates,
                 onSync = onSync,
@@ -281,6 +290,7 @@ private fun HomeScreen(
                 onMenu = { scope.launch { drawerState.open() } },
             )
             ConnectionLines(state, onRetry)
+            DailyRow(onClick = onDaily)
             if (state.pages.isEmpty()) {
                 EmptyCreate(
                     ready = state.status == FolioViewModel.Status.Ready,
@@ -303,6 +313,7 @@ private fun AllPagesScreen(
     onOpen: (String) -> Unit,
     onRetry: () -> Unit,
     onSearch: () -> Unit,
+    onDaily: () -> Unit,
     onBack: () -> Unit,
     onCreate: () -> Unit,
     onTemplates: () -> Unit,
@@ -335,6 +346,7 @@ private fun AllPagesScreen(
                 drawerState = drawerState,
                 allPagesSelected = true,
                 onNew = onCreate,
+                onDaily = onDaily,
                 onAllPages = {},
                 onTemplates = onTemplates,
                 onSync = onSync,
@@ -484,6 +496,7 @@ private fun FolioDrawer(
     drawerState: DrawerState,
     allPagesSelected: Boolean,
     onNew: () -> Unit,
+    onDaily: () -> Unit,
     onAllPages: () -> Unit,
     onTemplates: () -> Unit,
     onSync: () -> Unit,
@@ -497,6 +510,7 @@ private fun FolioDrawer(
     ModalDrawerSheet(drawerContainerColor = FolioColors.Surface1) {
         Spacer(Modifier.height(24.dp))
         DrawerItem(R.string.action_new_page, selected = false) { close(onNew) }
+        DrawerItem(R.string.daily_today, selected = false) { close(onDaily) }
         DrawerItem(R.string.action_all_pages, selected = allPagesSelected) { close(onAllPages) }
         DrawerItem(R.string.action_templates, selected = false) { close(onTemplates) }
         DrawerItem(R.string.action_sync, selected = false) { close(onSync) }
@@ -1508,7 +1522,39 @@ private fun EditorScreen(
 }
 
 @Composable
-private fun SettingsScreen(onBack: () -> Unit) {
+private fun DailyRow(onClick: () -> Unit) {
+    Column(modifier = Modifier.background(FolioColors.Surface)) {
+        Row(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button, onClick = onClick)
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.daily_today),
+                color = FolioColors.OnSurface,
+                fontSize = 14.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = java.time.LocalDate.now().toString(),
+                color = FolioColors.Outline,
+                fontSize = 12.sp,
+            )
+        }
+        Spacer(Modifier.fillMaxWidth().padding(horizontal = 20.dp).height(1.dp).background(FolioColors.Hairline))
+    }
+}
+
+@Composable
+private fun SettingsScreen(
+    state: FolioViewModel.State,
+    onBack: () -> Unit,
+    onSelectDaily: (String?) -> Unit,
+) {
+    var picker by remember { mutableStateOf(false) }
     Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1523,10 +1569,143 @@ private fun SettingsScreen(onBack: () -> Unit) {
             )
         }
         Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(role = Role.Button) { picker = true }
+                        .padding(vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_daily),
+                    color = FolioColors.OnSurface,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text =
+                        state.dailyTemplateId?.let { state.index.page(it)?.title }
+                            ?: stringResource(R.string.action_none),
+                    color = FolioColors.OnSurfaceVariant,
+                    fontSize = 13.sp,
+                )
+            }
+            Spacer(
+                Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(FolioColors.Hairline),
+            )
             Text(
                 text = stringResource(R.string.settings_version, BuildConfig.VERSION_NAME),
                 color = FolioColors.OnSurfaceVariant,
                 fontSize = 13.sp,
+                modifier = Modifier.padding(top = 18.dp),
+            )
+        }
+    }
+    if (picker) {
+        DailyTemplateDialog(
+            templates = state.pages.filter { it.isTemplate },
+            selected = state.dailyTemplateId,
+            onSelect = {
+                onSelectDaily(it)
+                picker = false
+            },
+            onDismiss = { picker = false },
+        )
+    }
+}
+
+@Composable
+private fun DailyTemplateDialog(
+    templates: List<Page>,
+    selected: String?,
+    onSelect: (String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = FolioColors.Surface1,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Text(
+                    text = stringResource(R.string.label_daily_template),
+                    color = FolioColors.OnSurface,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                LazyColumn(modifier = Modifier.padding(top = 8.dp).heightIn(max = 300.dp)) {
+                    item {
+                        TemplateChoice(
+                            title = stringResource(R.string.action_none),
+                            current = selected == null,
+                        ) {
+                            onSelect(null)
+                        }
+                    }
+                    items(templates, key = { it.id }) { template ->
+                        val preview =
+                            template.body
+                                .lineSequence()
+                                .filter { it.isNotBlank() }
+                                .take(2)
+                                .joinToString(" ")
+                        TemplateChoice(
+                            title = template.title.ifEmpty { stringResource(R.string.untitled) },
+                            current = selected == template.id,
+                            preview = preview,
+                        ) {
+                            onSelect(template.id)
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TemplateChoice(
+    title: String,
+    current: Boolean,
+    preview: String = "",
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(role = Role.Button, onClick = onClick)
+                .background(if (current) FolioColors.Surface2 else Color.Transparent)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Text(
+            text = title,
+            color = if (current) FolioColors.Primary else FolioColors.OnSurface,
+            fontSize = 14.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (preview.isNotEmpty()) {
+            Text(
+                text = preview,
+                color = FolioColors.Outline,
+                fontSize = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
