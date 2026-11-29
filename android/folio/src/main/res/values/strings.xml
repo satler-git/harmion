@@ -14,10 +14,23 @@
     <string name="state_deleted_remotely">削除されました</string>
     <string name="label_conflict">競合</string>
     <string name="action_settings">設定</string>
+    <string name="action_save">保存</string>
+    <string name="action_cancel">キャンセル</string>
+    <string name="action_edit_table">表を編集</string>
     <string name="settings_version">バージョン %1$s</string>
     <string name="untitled">無題</string>
     <string name="label_template">雛形</string>
     <string name="section_related">関連</string>
     <string name="section_backlinks">リンク元</string>
     <string name="related_via">経由: %1$s</string>
+    <string name="embed_uncreated">未作成</string>
+    <string name="embed_deleted">削除されました</string>
+    <string name="embed_unavailable">取得できません</string>
+    <string name="embed_too_deep">深すぎる</string>
+    <string name="embed_cycle">循環しています</string>
+    <string name="embed_kind_page">ページ</string>
+    <string name="embed_kind_code">コード</string>
+    <string name="embed_kind_snippet">スニペット</string>
+    <string name="embed_kind_query">条件</string>
+    <string name="embed_kind_interpreter">解釈</string>
 </resources>

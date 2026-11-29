@@ -91,6 +91,13 @@ fun renderBody(
 private fun inline(text: String, resolve: (String) -> Page?, onOpen: (String) -> Unit): AnnotatedString =
     buildAnnotatedString { appendInline(text, false, resolve, onOpen) }
 
+/** Render inline Markdown (links, bold, inline code) for one block's text. */
+fun inlineText(
+    text: String,
+    resolve: (String) -> Page?,
+    onOpen: (String) -> Unit,
+): AnnotatedString = inline(text, resolve, onOpen)
+
 private fun AnnotatedString.Builder.appendInline(
     text: String,
     bold: Boolean,

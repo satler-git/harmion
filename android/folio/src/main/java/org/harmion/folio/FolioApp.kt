@@ -51,6 +51,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.harmion.sdk.Block as DocBlock
+import org.harmion.sdk.Documents
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -274,9 +276,6 @@ private fun PageScreen(
     onEdit: () -> Unit,
 ) {
     val index = state.index
-    val blocks = remember(page.id, index) {
-        renderBody(page.body, { index.resolve(it)?.let(index::page) }, onOpen)
-    }
     val related = remember(page.id, index) { index.related(page.id) }
     val backlinks = remember(page.id, index) { index.backlinks(page.id) }
 
@@ -330,7 +329,7 @@ private fun PageScreen(
                     }
                     SelectionContainer {
                         Column(modifier = Modifier.padding(top = 14.dp)) {
-                            for (block in blocks) BlockView(block)
+                            DocumentBody(page, index, onOpen)
                         }
                     }
                     if (related.isNotEmpty()) {
@@ -503,6 +502,9 @@ private fun EditorScreen(
     val value = remember(editSession) {
         mutableStateOf(TextFieldValue(draft, TextRange(draft.length)))
     }
+    val document = remember(draft) { runCatching { Documents.parse(draft) }.getOrNull() }
+    val table = document?.let { tableAt(it, value.value.selection.start) }
+    var editingTable by remember { mutableStateOf<DocBlock.Table?>(null) }
     LaunchedEffect(editSession) { focus.requestFocus() }
     Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
         Row(
@@ -519,6 +521,17 @@ private fun EditorScreen(
             }
             if (notice != null) {
                 Text(notice, color = FolioColors.OnSurfaceVariant, fontSize = 12.sp)
+            }
+            Spacer(Modifier.weight(1f))
+            if (table != null && !finishing) {
+                Text(
+                    text = stringResource(R.string.action_edit_table),
+                    color = FolioColors.Primary,
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .clickable(role = Role.Button) { editingTable = table }
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                )
             }
         }
         BasicTextField(
@@ -540,6 +553,21 @@ private fun EditorScreen(
             cursorBrush = SolidColor(FolioColors.Primary),
             visualTransformation = SourceStyle,
         )
+        editingTable?.let { current ->
+            TableEditorDialog(
+                table = current,
+                onDismiss = { editingTable = null },
+                onSave = { cells ->
+                    val currentBody = value.value.text
+                    val updated = replaceTableCells(currentBody, current, cells)
+                    val delta = updated.length - currentBody.length
+                    val cursor = (current.range.end + delta).coerceIn(0, updated.length)
+                    value.value = TextFieldValue(updated, TextRange(cursor))
+                    onChange(updated)
+                    editingTable = null
+                },
+            )
+        }
     }
 }
 

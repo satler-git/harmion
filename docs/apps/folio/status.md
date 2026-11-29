@@ -231,8 +231,14 @@ ancestor) and the candidates are intentionally not persisted across restart.
   as 削除されました.
 - Conflict resolution lives in the node app (C-11); the Folio app only labels
   the conflict and has no entry point to that screen yet.
-- The editor is still plain text with span styling. The document model,
-  widgets (table/code/embed), search and templates are not implemented.
+- The reading view now uses the shared document model: tables, code and embeds
+  render as widgets. Embeds are always expanded; the collapse/⋯ caps and the
+  depth-3 "open as page" cap action are not implemented. Table cells are plain
+  text (no inline links).
+- The editor is still a single `BasicTextField` with span styling. The table
+  editor (cell-range write-back) opens from the toolbar when the cursor is in a
+  table; table/code/embed widgets in the text, embed caps, search and templates
+  are not implemented.
 
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
 save was in flight, and `[[id:<hex>|<label>]]` / `#fragment` link resolution.
