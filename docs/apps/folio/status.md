@@ -280,17 +280,20 @@ ancestor) and the candidates are intentionally not persisted across restart.
 - An external change stops autosave, the completion save and link-navigation's
   save, and the back is held until the banner's 読み直す / 上書き is chosen. A
   save is applied to the editor only when its ticket, page and edit epoch are
-  still current, so a completion for another page, an older save, an
-  open/reload/finish, or a remote event detected during the save can no longer
-  overwrite the editor state. The 410 token refresh compares the page's own
-  base body, updates the index from the fresh page, and refuses to resend when
-  the body differs. The echo test uses only the latest saved body: a remote
-  reversion to any older body is detected, while a delayed echo of an older
-  save can look like a remote change (the subscription view has no update id).
-  A pending draft is surfaced on open/back, with the conflict banner when its
-  base no longer matches; the disk base advances only on a current save.
-  Conflict resolution in the node app (C-11), a save the node accepted after a
-  remote event had already arrived, and the lack of an update id remain open.
+  still current; a completion that cannot apply returns false, so done and
+  openSaving keep the page, and a stale save no longer clears the pending
+  draft. The 410 token refresh compares the page's own base, re-checks the
+  epoch after the get and before the resend, and updates the index only for a
+  current page. A pending draft's page is watched by publish too, so a remote
+  change advances the epoch and stops the replay; the retry applies to the
+  closed page only while it is current. When the subscription no longer
+  contains the open page, the editor closes to the home and the list shows
+  削除されました (the draft is dropped; C-11). The echo test uses only the
+  latest saved body: a remote reversion to any older body is detected, while a
+  delayed echo of an older save can look like a remote change (the
+  subscription view has no update id). Conflict resolution in the node app
+  (C-11), a save the node accepted after a remote event had already arrived,
+  the single pending-draft slot, and the lack of an update id remain open.
 
 - ホームは最近だけを出し、アプリバーの検索と「今日のデイリー」の入口はまだ無い。
   すべてのページは更新順（月見出し）/大きい順/孤立を選べるが、種別の印は
@@ -299,10 +302,9 @@ ancestor) and the candidates are intentionally not persisted across restart.
   印を付ける入口やデイリーの雛形設定は無い。同期の状態は接続状態と再試行
   だけで、アカウントや端末の情報は出さない。起動は最後に開いたページを
   復帰し、戻るとホームに返る。
-- 競合の残る経路: 保存が適用されなかった場合でも `save` が true を返し
-  `done`/`openSaving` が完了する、410 の `get` 後から再送までに遠隔更新が
-  来ると再送する、非編集時の pending draft の replay が遠隔更新を検知
-  しない、購読から開いているページが消えた場合の削除 UI。次に直す。
+- 競合の残る経路: 古い保存の遅延エコーが遠隔更新に見える（購読ビューに
+  更新 ID が無い）、ノードが遠隔更新後に受理した保存はアプリから取り消せ
+  ない、pending draft は1スロットのみ。C-11 の解決 UI は未実装。
 
 Implemented on 2026-11-29: the shared-model renderer for embedded pages,
 section filtering, inline table cells, the table editor (cell write-back plus

@@ -432,6 +432,9 @@ private fun ConnectionLines(state: FolioViewModel.State, onRetry: () -> Unit) {
     if (state.createFailed) {
         StatusLine(stringResource(R.string.state_create_failed))
     }
+    if (state.deletedRemotely) {
+        StatusLine(stringResource(R.string.state_deleted_remotely))
+    }
 }
 
 @Composable
