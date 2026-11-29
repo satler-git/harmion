@@ -53,8 +53,44 @@ private data class Piece(
 
 private data class StyledRange(val start: Int, val end: Int, val style: SpanStyle)
 
+private data class BlockMarker(val start: Int, val end: Int, val visible: String)
+
+/** The list/quote marker at the line's start, if the line is a block marker line. */
+private fun blockMarker(line: String, lineStart: Int): BlockMarker? {
+    LIST_BULLET.find(line)?.let { match ->
+        val marker = match.groups[2] ?: return@let
+        return BlockMarker(
+            lineStart + marker.range.first,
+            lineStart + match.range.last + 1,
+            "・ ",
+        )
+    }
+    LIST_ORDERED.find(line)?.let { match ->
+        val number = match.groups[2] ?: return@let
+        val delimiter = match.groups[3] ?: return@let
+        return BlockMarker(
+            lineStart + number.range.first,
+            lineStart + match.range.last + 1,
+            "${number.value}${delimiter.value} ",
+        )
+    }
+    QUOTE.find(line)?.let { match ->
+        val indent = match.groups[1] ?: return@let
+        return BlockMarker(
+            lineStart + indent.range.last + 1,
+            lineStart + match.range.last + 1,
+            "▎ ",
+        )
+    }
+    return null
+}
+
 private val HEADING = Regex("""^(#{1,6})[ \t]+""")
+private val LIST_BULLET = Regex("""^([ \t]*)([-*+])[ \t]+""")
+private val LIST_ORDERED = Regex("""^([ \t]*)(\d{1,9})([.)])[ \t]+""")
+private val QUOTE = Regex("""^([ \t]*)>[ \t]?""")
 private val MARKER = SpanStyle(color = FolioColors.Outline)
+private val BLOCK_MARKER = SpanStyle(color = FolioColors.OnSurfaceVariant)
 private val BOLD = SpanStyle(fontWeight = FontWeight.Bold)
 private val ITALIC = SpanStyle(fontStyle = FontStyle.Italic)
 private val CODE =
@@ -92,6 +128,7 @@ private class LivePreview(
             val plainActive = active && composing
             val line = source.substring(lineStart, lineEnd)
             val heading = HEADING.find(line)
+            val block = if (heading == null) blockMarker(line, lineStart) else null
             var contentStart = lineStart
             val spans = mutableListOf<StyledRange>()
             if (heading != null) {
@@ -110,6 +147,49 @@ private class LivePreview(
                         spans,
                     )
                 contentStart = markerEnd
+            }
+            if (block != null) {
+                if (block.start > lineStart) {
+                    visible =
+                        append(
+                            builder,
+                            source,
+                            lineStart,
+                            block.start,
+                            null,
+                            false,
+                            originalToTransformed,
+                            transformedToOriginal,
+                            visible,
+                            spans,
+                        )
+                }
+                if (active) {
+                    visible =
+                        append(
+                            builder,
+                            source,
+                            block.start,
+                            block.end,
+                            if (plainActive) null else MARKER,
+                            false,
+                            originalToTransformed,
+                            transformedToOriginal,
+                            visible,
+                            spans,
+                        )
+                } else {
+                    for (i in block.start until block.end) {
+                        originalToTransformed[i] = visible
+                    }
+                    val markerStart = visible
+                    builder.append(block.visible)
+                    for (i in block.visible.indices) {
+                        transformedToOriginal[visible++] = block.start
+                    }
+                    spans += StyledRange(markerStart, visible, BLOCK_MARKER)
+                }
+                contentStart = block.end
             }
             val pieces = parseInline(source, contentStart, lineEnd, active)
             var contentVisibleStart = -1

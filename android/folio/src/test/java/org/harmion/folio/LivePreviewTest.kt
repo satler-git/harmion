@@ -67,6 +67,25 @@ class LivePreviewTest {
     }
 
     @Test
+    fun `list and quote markers render on inactive lines`() {
+        assertEquals(
+            "・ item\n1. first\n▎ quote\nx",
+            transformed("- item\n1. first\n> quote\nx").text.text,
+        )
+    }
+
+    @Test
+    fun `the cursor line keeps its list marker`() {
+        assertEquals("- item\nx", transformed("- item\nx", cursor = 3).text.text)
+        assertEquals("1. item\nx", transformed("1. item\nx", cursor = 3).text.text)
+    }
+
+    @Test
+    fun `an indented list keeps its indent`() {
+        assertEquals("  ・ nested\nx", transformed("  - nested\nx").text.text)
+    }
+
+    @Test
     fun `an italic pair still renders`() {
         assertEquals("italic\nx", transformed("_italic_\nx").text.text)
     }

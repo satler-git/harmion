@@ -245,21 +245,22 @@ ancestor) and the candidates are intentionally not persisted across restart.
   expansion budget and block-level virtualization are not implemented; parsed
   pages are cached (16); the depth-2 in-place editing, the snippet header and
   the ⋯ 解除 action are pending.
-- The inline live preview renders headings, bold, italic, inline code and
-  links; the focused field's cursor line stays raw with tinted markers, while
-  other lines and unfocused fields hide the markers. Intraword `_` and `*`
-  surrounded by spaces stay literal; a composing IME line is drawn plain.
-  The editor's Home moves to the source line start before a hidden heading and
-  is consumed there, so a second Home does not jump past the markers; a
-  selection collapses to the line start of its lower bound, while Shift/Ctrl
-  Home keep Compose's behaviour. The visible content's tap maps to the
-  character (not the marker). The whole cursor line is raw rather than only the
-  marker under the caret; link tapping, list and quote markers, and the
-  table/code fence cursor switch are not implemented. Nested emphasis, escapes,
-  long-document performance and the deprecated VisualTransformation path
-  remain. The rendering of the empty/second-line headings is covered by unit
-  tests, but Home itself has no UI test, and real-device IME behaviour is still
-  unverified.
+- The inline live preview renders headings, bold, italic, inline code,
+  links, list markers and quotes; the focused field's cursor line stays raw
+  with tinted markers, while other lines and unfocused fields hide the
+  markers (inactive bullets show ・, ordered items their number, quotes ▎).
+  Intraword `_` and `*` surrounded by spaces stay literal; a composing IME
+  line is drawn plain. The editor's Home moves to the source line start before
+  a hidden heading and is consumed there, so a second Home does not jump past
+  the markers; a selection collapses to the line start of its lower bound,
+  while Shift/Ctrl Home keep Compose's behaviour. The visible content's tap
+  maps to the character (not the marker). The whole cursor line is raw rather
+  than only the marker under the caret; link tapping and the table/code fence
+  cursor switch are not implemented, and Enter does not continue a list yet.
+  Nested emphasis, escapes, long-document performance and the deprecated
+  VisualTransformation path remain. The rendering of the empty/second-line
+  headings is covered by unit tests, but Home itself has no UI test, and
+  real-device IME behaviour is still unverified.
 - The editor keeps the whole body as one document and splits only at tables,
   embeds and code fences: text runs (headings, lists, quotes) are separate
   fields, code fences are monospace source-field widgets, tables open the cell
