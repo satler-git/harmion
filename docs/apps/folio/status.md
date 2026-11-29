@@ -251,22 +251,23 @@ ancestor) and the candidates are intentionally not persisted across restart.
   A table save reconciles field by field: a field whose text is unchanged keeps
   its cursor and selection; a field whose source changed takes the new text, so
   a table edit cannot leave stale text behind. There is no document-level undo.
-  Table rows, columns and alignment cannot be edited; the cell editor rewrites
-  existing cells only. Code has a simple keyword/string/comment/number
-  highlighter in the editor and reading view; focus-dependent code rendering,
-  embed editing (depth 2), cursor-dependent marker hiding and conflict handling
-  are not implemented. A new table/embed/code typed into a text run becomes a
-  widget only after a table save or reopening the editor. Rotation discards an
-  open table dialog's unsaved cells.
+  Table rows, columns and alignment can be edited in the table dialog; cell
+  edits use the cell-range write-back and structural/alignment edits rewrite the
+  table. Code has a simple keyword/string/comment/number highlighter in the
+  editor and reading view; focus-dependent code rendering, embed editing
+  (depth 2), cursor-dependent marker hiding and conflict handling are not
+  implemented. A new table/embed/code typed into a text run becomes a widget
+  only after a table save or reopening the editor. Rotation discards an open
+  table dialog's unsaved cells.
 - External changes disable the table editor, but the text draft still
   auto-saves; resolution stays in the node app (C-11).
 
 Implemented on 2026-11-29: the reading view's shared-model renderer, section
-filtering, inline table cells, the table editor, the page back stack and the
-parse cache. The editor now keeps text runs continuous and places tables,
-embeds and code fences as widgets, with widget-owned separators and editable
-empty runs at both ends. Code has a simple keyword/string/comment/number
-highlighter.
+filtering, inline table cells, the table editor (cell write-back plus row,
+column and alignment editing), the page back stack and the parse cache. The
+editor now keeps text runs continuous and places tables, embeds and code fences
+as widgets, with widget-owned separators and editable empty runs at both ends.
+Code has a simple keyword/string/comment/number highlighter.
 
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
 save was in flight, and `[[id:<hex>|<label>]]` / `#fragment` link resolution.

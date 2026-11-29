@@ -1,5 +1,6 @@
 package org.harmion.folio
 
+import org.harmion.sdk.Alignment
 import org.harmion.sdk.Block as DocBlock
 import org.harmion.sdk.Document
 
@@ -37,6 +38,70 @@ fun replaceTableCells(
 
 /** For display only: a cell keeps `\|` in the source, but shows the pipe. */
 fun unescapeTableCell(text: String): String = text.replace("\\|", "|")
+
+/** Append an empty row with [columns] cells; the header is row 0. */
+fun addRow(cells: List<List<String>>, columns: Int): List<List<String>> =
+    cells + listOf(List(columns) { "" })
+
+/** Delete the last body row; the header row is kept. */
+fun deleteRow(cells: List<List<String>>): List<List<String>> =
+    if (cells.size > 1) cells.dropLast(1) else cells
+
+fun addColumn(cells: List<List<String>>): List<List<String>> = cells.map { it + "" }
+
+fun deleteColumn(cells: List<List<String>>): List<List<String>> {
+    val columns = cells.maxOfOrNull { it.size } ?: 1
+    return if (columns > 1) cells.map { it.dropLast(1) } else cells
+}
+
+fun nextAlignment(alignment: Alignment): Alignment =
+    when (alignment) {
+        Alignment.NONE -> Alignment.LEFT
+        Alignment.LEFT -> Alignment.CENTER
+        Alignment.CENTER -> Alignment.RIGHT
+        Alignment.RIGHT -> Alignment.NONE
+    }
+
+/**
+ * Canonical table text for a structural edit (rows, columns or alignment).
+ * Cell-only edits do not use this: they keep the authored layout.
+ */
+fun renderTable(rows: List<List<String>>, align: List<Alignment>): String {
+    val columns = rows.maxOfOrNull { it.size } ?: 1
+    val builder = StringBuilder()
+    rows.forEachIndexed { rowIndex, row ->
+        builder.append("| ")
+        for (column in 0 until columns) {
+            if (column > 0) builder.append(" | ")
+            builder.append(escapeTableCell(row.getOrElse(column) { "" }))
+        }
+        builder.append(" |")
+        if (rowIndex == 0) {
+            builder.append('\n').append("| ")
+            for (column in 0 until columns) {
+                if (column > 0) builder.append(" | ")
+                builder.append(
+                    when (align.getOrElse(column) { Alignment.NONE }) {
+                        Alignment.NONE -> "---"
+                        Alignment.LEFT -> ":---"
+                        Alignment.CENTER -> ":---:"
+                        Alignment.RIGHT -> "---:"
+                    },
+                )
+            }
+            builder.append(" |")
+        }
+        if (rowIndex < rows.lastIndex) builder.append('\n')
+    }
+    return builder.toString()
+}
+
+/** Replace the table's source range, keeping the trailing newline state. */
+fun replaceTable(body: String, table: DocBlock.Table, rendered: String): String {
+    val original = body.substring(table.range.start, table.range.end)
+    val newline = if (original.endsWith("\n")) "\n" else ""
+    return body.replaceRange(table.range.start, table.range.end, rendered + newline)
+}
 
 /** Keep one cell on one line and escape a pipe that is not already escaped. */
 fun escapeTableCell(text: String): String {

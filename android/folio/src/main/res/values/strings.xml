@@ -17,6 +17,14 @@
     <string name="action_save">保存</string>
     <string name="action_cancel">キャンセル</string>
     <string name="action_edit_table">表を編集</string>
+    <string name="table_add_row">＋行</string>
+    <string name="table_delete_row">−行</string>
+    <string name="table_add_column">＋列</string>
+    <string name="table_delete_column">−列</string>
+    <string name="align_none">—</string>
+    <string name="align_left">左</string>
+    <string name="align_center">中</string>
+    <string name="align_right">右</string>
     <string name="settings_version">バージョン %1$s</string>
     <string name="untitled">無題</string>
     <string name="label_template">雛形</string>

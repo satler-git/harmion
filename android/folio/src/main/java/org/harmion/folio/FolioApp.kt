@@ -690,8 +690,19 @@ private fun EditorScreen(
             TableEditorDialog(
                 table = table,
                 onDismiss = { editingTable = null },
-                onSave = { cells ->
-                    val updated = replaceTableCells(bodyAtOpen, table, cells)
+                onSave = { cells, align ->
+                    val sameShape =
+                        cells.size == table.rows.size &&
+                            cells.indices.all { row ->
+                                cells[row].size == table.rows[row].cells.size
+                            } &&
+                            align == table.align
+                    val updated =
+                        if (sameShape) {
+                            replaceTableCells(bodyAtOpen, table, cells)
+                        } else {
+                            replaceTable(bodyAtOpen, table, renderTable(cells, align))
+                        }
                     val newSegments =
                         runCatching { Documents.parse(updated) }.getOrNull()
                             ?.let { editorSegments(it, updated) }

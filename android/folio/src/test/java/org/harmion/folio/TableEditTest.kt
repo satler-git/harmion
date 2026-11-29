@@ -81,6 +81,48 @@ class TableEditTest {
     }
 
     @Test
+    fun `renders a canonical table with alignment`() {
+        assertEquals(
+            "| a | b |\n| :--- | ---: |\n| 1 | 2 |",
+            renderTable(
+                listOf(listOf("a", "b"), listOf("1", "2")),
+                listOf(Alignment.LEFT, Alignment.RIGHT),
+            ),
+        )
+    }
+
+    @Test
+    fun `rendering escapes pipes`() {
+        assertEquals(
+            "| a\\|b |\n| --- |",
+            renderTable(listOf(listOf("a|b")), listOf(Alignment.NONE)),
+        )
+    }
+
+    @Test
+    fun `replaceTable keeps the surrounding text and newline`() {
+        val body = "p\n| a |\n|---|\nq\n"
+        val table = DocBlock.Table(BlockRange(2, 14, 1, 3), emptyList(), emptyList())
+
+        assertEquals("p\n| x |\n|---|\nq\n", replaceTable(body, table, "| x |\n|---|"))
+    }
+
+    @Test
+    fun `structure helpers keep the header and one column`() {
+        val cells = listOf(listOf("a", "b"), listOf("1", "2"))
+
+        assertEquals(3, addRow(cells, 2).size)
+        assertEquals(2, addRow(cells, 2).last().size)
+        assertEquals(1, deleteRow(cells).size)
+        assertEquals(3, addColumn(cells)[0].size)
+        assertEquals(1, deleteColumn(cells)[0].size)
+        assertEquals(1, deleteRow(listOf(listOf("a"))).size)
+        assertEquals(1, deleteColumn(listOf(listOf("a")))[0].size)
+        assertEquals(Alignment.CENTER, nextAlignment(Alignment.LEFT))
+        assertEquals(Alignment.NONE, nextAlignment(Alignment.RIGHT))
+    }
+
+    @Test
     fun `a shape change is rejected`() {
         val error =
             try {
