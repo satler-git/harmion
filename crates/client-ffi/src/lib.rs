@@ -7,5 +7,6 @@
 //!
 //! Every operation is JSON-in/JSON-out over JNI so the ABI stays stable.
 pub mod api;
+pub mod document;
 pub mod jni;
 pub mod spec;

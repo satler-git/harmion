@@ -56,6 +56,8 @@ internal object HarmionNative {
 
     external fun randomHex(count: Int): String
 
+    external fun parseDocument(body: String): String
+
     external fun conflicts(handle: Long, content: String): String
 
     external fun inspect(handle: Long, content: String): String

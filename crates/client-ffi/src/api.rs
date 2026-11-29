@@ -33,7 +33,7 @@ struct ClientHandle {
     next_subscription: AtomicU64,
 }
 
-fn ok(value: Value) -> String {
+pub(crate) fn ok(value: Value) -> String {
     let mut object = match value {
         Value::Object(object) => object,
         other => {
@@ -46,7 +46,7 @@ fn ok(value: Value) -> String {
     Value::Object(object).to_string()
 }
 
-fn error_reply(code: &str, message: impl Into<String>) -> String {
+pub(crate) fn error_reply(code: &str, message: impl Into<String>) -> String {
     json!({"ok": false, "error": {"code": code, "message": message.into()}}).to_string()
 }
 

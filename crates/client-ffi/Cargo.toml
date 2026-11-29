@@ -17,6 +17,7 @@ jni = "0.22.4"
 harmion-domain = { path = "../domain" }
 harmion-protocol = { path = "../protocol" }
 harmion-client = { path = "../client" }
+harmion-wiki-core = { path = "../wiki-core" }
 
 # JNI boundary only.
 [lints.rust]
