@@ -398,6 +398,7 @@ kind=capture, user.status=読書中, updated > 2026-11-01
 | 検索（購読済みページの即時検索・抜粋・空ページ・『X』を作る） | `Search.kt`、`FolioApp.kt` |
 | デイリー（ホーム/メニューの今日のデイリー、設定の雛形、ISO 日付タイトル、`wiki.template`/`wiki.date`） | `SettingsStore.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | プロパティ（タイトル下の折りたたみ、`user.*` の追加・編集・削除、`wiki.template`/`wiki.date` の読み取り専用） | `Page.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
+| アバウト（設定 → Folio について → バージョン・ライセンス。AboutLibraries と `android/licenses` のネイティブメタデータ） | `build.gradle.kts`、`FolioApp.kt` |
 | 一覧（月見出し・固定ヘッダ）・ページ（常時編集の本文＋関連・リンク元、表/コード/埋め込みのウィジェット） | `FolioApp.kt`、`DocumentView.kt` |
 | 埋め込みのキャップ（折りたたみ/開く・ページで開く・冒頭プレビュー、状態はローカル） | `DocumentView.kt` |
 | 雛形から作る（一覧とプレビュー、`{title}`/`{today}`/`{yesterday}` の置換） | `Template.kt`、`FolioApp.kt` |

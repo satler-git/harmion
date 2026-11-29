@@ -93,6 +93,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mikepenz.aboutlibraries.ui.compose.android.produceLibraries
+import com.mikepenz.aboutlibraries.ui.compose.m3.LibrariesContainer
+import com.mikepenz.aboutlibraries.ui.compose.variant.LibraryDetailMode
 import kotlinx.coroutines.launch
 import org.harmion.sdk.Block as DocBlock
 import org.harmion.sdk.Documents
@@ -148,9 +151,11 @@ fun FolioApp(viewModel: FolioViewModel) {
     BackHandler(
         enabled =
             state.search || state.settings || state.sync || state.allPages ||
-                state.current != null,
+                state.about || state.licenses || state.current != null,
     ) {
         when {
+            state.licenses -> viewModel.closeLicenses()
+            state.about -> viewModel.closeAbout()
             state.search -> viewModel.closeSearch()
             state.sync -> viewModel.closeSync()
             state.settings -> viewModel.closeSettings()
@@ -163,6 +168,13 @@ fun FolioApp(viewModel: FolioViewModel) {
     var templatesOpen by remember { mutableStateOf(false) }
     val open = state.current
     when {
+        state.licenses ->
+            LicenseScreen(onBack = viewModel::closeLicenses)
+        state.about ->
+            AboutScreen(
+                onBack = viewModel::closeAbout,
+                onLicenses = viewModel::openLicenses,
+            )
         state.search ->
             SearchScreen(
                 state = state,
@@ -176,6 +188,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                 onBack = viewModel::closeSettings,
                 onSelectDaily = viewModel::setDailyTemplate,
                 onListContinuation = viewModel::setListContinuation,
+                onAbout = viewModel::openAbout,
             )
         state.sync ->
             SyncScreen(
@@ -1792,11 +1805,96 @@ private fun DailyRow(onClick: () -> Unit) {
 }
 
 @Composable
+private fun AboutScreen(
+    onBack: () -> Unit,
+    onLicenses: () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BackButton(onBack)
+            Text(
+                text = stringResource(R.string.settings_about),
+                color = FolioColors.OnSurface,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.label_version),
+                    color = FolioColors.OnSurface,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = BuildConfig.VERSION_NAME,
+                    color = FolioColors.OnSurfaceVariant,
+                    fontSize = 13.sp,
+                )
+            }
+            Spacer(
+                Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(FolioColors.Hairline),
+            )
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(role = Role.Button, onClick = onLicenses)
+                        .padding(vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.label_licenses),
+                    color = FolioColors.OnSurface,
+                    fontSize = 14.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LicenseScreen(onBack: () -> Unit) {
+    val libraries by produceLibraries(R.raw.aboutlibraries)
+    Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BackButton(onBack)
+            Text(
+                text = stringResource(R.string.label_licenses),
+                color = FolioColors.OnSurface,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        LibrariesContainer(
+            libraries = libraries,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            detailMode = LibraryDetailMode.Dialog,
+            licenseDialogConfirmText = stringResource(R.string.action_close),
+        )
+    }
+}
+
+@Composable
 private fun SettingsScreen(
     state: FolioViewModel.State,
     onBack: () -> Unit,
     onSelectDaily: (String?) -> Unit,
     onListContinuation: (Boolean) -> Unit,
+    onAbout: () -> Unit,
 ) {
     var picker by remember { mutableStateOf(false) }
     Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
@@ -1862,12 +1960,20 @@ private fun SettingsScreen(
                     .height(1.dp)
                     .background(FolioColors.Hairline),
             )
-            Text(
-                text = stringResource(R.string.settings_version, BuildConfig.VERSION_NAME),
-                color = FolioColors.OnSurfaceVariant,
-                fontSize = 13.sp,
-                modifier = Modifier.padding(top = 18.dp),
-            )
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(role = Role.Button, onClick = onAbout)
+                        .padding(vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_about),
+                    color = FolioColors.OnSurface,
+                    fontSize = 14.sp,
+                )
+            }
         }
     }
     if (picker) {

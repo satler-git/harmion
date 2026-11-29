@@ -64,6 +64,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val search: Boolean = false,
         val dailyTemplateId: String? = null,
         val listContinuation: Boolean = true,
+        val about: Boolean = false,
+        val licenses: Boolean = false,
     ) {
         val current: Page? get() = open?.let { index.page(it) }
     }
@@ -279,6 +281,22 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun closeSettings() {
         _state.value = _state.value.copy(settings = false)
+    }
+
+    fun openAbout() {
+        _state.value = _state.value.copy(about = true, settings = false)
+    }
+
+    fun closeAbout() {
+        _state.value = _state.value.copy(about = false, settings = true)
+    }
+
+    fun openLicenses() {
+        _state.value = _state.value.copy(licenses = true, about = false)
+    }
+
+    fun closeLicenses() {
+        _state.value = _state.value.copy(licenses = false, about = true)
     }
 
     fun openAllPages() {

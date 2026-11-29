@@ -23,6 +23,10 @@
     <string name="action_open_page">ページで開く</string>
     <string name="daily_today">今日のデイリー</string>
     <string name="settings_daily">デイリー</string>
+    <string name="action_close">閉じる</string>
+    <string name="settings_about">Folio について</string>
+    <string name="label_version">バージョン</string>
+    <string name="label_licenses">ライセンス</string>
     <string name="properties_count">プロパティ %1$d</string>
     <string name="action_add_property">プロパティを追加</string>
     <string name="label_key">キー</string>
@@ -57,7 +61,6 @@
     <string name="align_left">左</string>
     <string name="align_center">中</string>
     <string name="align_right">右</string>
-    <string name="settings_version">バージョン %1$s</string>
     <string name="untitled">無題</string>
     <string name="label_template">雛形</string>
     <string name="section_related">関連</string>
