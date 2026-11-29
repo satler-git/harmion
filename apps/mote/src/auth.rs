@@ -218,6 +218,7 @@ fn lock_credentials(directory: &Path) -> Result<std::fs::File> {
     let path = directory.join(CREDENTIALS_LOCK);
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&path)
