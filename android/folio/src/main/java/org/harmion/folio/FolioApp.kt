@@ -8,6 +8,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -157,6 +159,8 @@ fun FolioApp(viewModel: FolioViewModel) {
                 deletedRemotely = state.deletedRemotely,
                 onChange = viewModel::updateBody,
                 onOpen = viewModel::openSaving,
+                onReload = viewModel::reloadRemote,
+                onOverwrite = viewModel::overwriteLocal,
                 onDone = viewModel::done,
             )
         }
@@ -672,6 +676,8 @@ private fun EditorScreen(
     deletedRemotely: Boolean,
     onChange: (String) -> Unit,
     onOpen: (String) -> Unit,
+    onReload: () -> Unit,
+    onOverwrite: () -> Unit,
     onDone: () -> Unit,
 ) {
     var baseBody by remember(editSession) { mutableStateOf(draft) }
@@ -710,7 +716,6 @@ private fun EditorScreen(
             val notice = when {
                 finishing -> stringResource(R.string.state_saving)
                 deletedRemotely -> stringResource(R.string.state_deleted_remotely)
-                externalChange -> stringResource(R.string.state_changed_elsewhere)
                 saveFailed -> stringResource(R.string.state_save_failed)
                 tableError -> stringResource(R.string.state_table_stale)
                 page.conflicts.isNotEmpty() || page.deletedConflict ->
@@ -719,6 +724,41 @@ private fun EditorScreen(
             }
             if (notice != null) {
                 Text(notice, color = FolioColors.OnSurfaceVariant, fontSize = 12.sp)
+            }
+        }
+        if (externalChange) {
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .background(FolioColors.Surface1)
+                        .padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.state_changed_elsewhere),
+                    color = FolioColors.OnSurfaceVariant,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = stringResource(R.string.action_reload),
+                    color = FolioColors.Primary,
+                    fontSize = 12.sp,
+                    modifier =
+                        Modifier
+                            .clickable(role = Role.Button, onClick = onReload)
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                )
+                Text(
+                    text = stringResource(R.string.action_overwrite),
+                    color = FolioColors.Primary,
+                    fontSize = 12.sp,
+                    modifier =
+                        Modifier
+                            .clickable(role = Role.Button, onClick = onOverwrite)
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                )
             }
         }
         Column(
@@ -731,7 +771,9 @@ private fun EditorScreen(
         ) {
             segments.forEachIndexed { segmentIndex, segment ->
                 when (segment) {
-                    is TextSegment ->
+                    is TextSegment -> {
+                        val interaction = remember(segmentIndex) { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
                         BasicTextField(
                             value = texts[segmentIndex],
                             onValueChange = { value ->
@@ -758,8 +800,10 @@ private fun EditorScreen(
                                     lineHeight = 26.sp,
                                 ),
                             cursorBrush = SolidColor(FolioColors.Primary),
-                            visualTransformation = livePreview(texts[segmentIndex]),
+                            interactionSource = interaction,
+                            visualTransformation = livePreview(texts[segmentIndex], focused),
                         )
+                    }
                     is CodeSegment ->
                         CodeEditor(
                             value = texts[segmentIndex],

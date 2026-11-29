@@ -69,11 +69,16 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     private var saveJob: Job? = null
     private val startMutex = Mutex()
     private val drafts = DraftStore(app)
+    private val knownBodies = mutableMapOf<String, MutableSet<String>>()
 
     private var pendingDraft: Draft? = drafts.load()
 
     init {
         start()
+    }
+
+    private fun rememberBody(id: String, body: String) {
+        knownBodies.getOrPut(id) { mutableSetOf() } += body
     }
 
     /** Reconnects. [forceAuthorize] opens a fresh approval instead of trusting a stored grant. */
@@ -151,13 +156,26 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun publish(pages: List<Page>) {
+        val state = _state.value
+        val openId = state.open
+        val saved = state.savedBody
+        val known = openId?.let { knownBodies[it] }
+        val incomingOpen = openId?.let { id -> pages.firstOrNull { it.id == id } }
+        val indexed =
+            if (openId != null && saved != null && incomingOpen != null &&
+                known?.contains(incomingOpen.body) == true && incomingOpen.body != saved
+            ) {
+                // A delayed event from one of our own saves: keep the newest saved body.
+                pages.map { if (it.id == openId) it.copy(body = saved) else it }
+            } else {
+                pages
+            }
         val snapshot = withContext(Dispatchers.Default) {
-            val sorted = pages.sortedWith(
+            val sorted = indexed.sortedWith(
                 compareByDescending<Page> { it.updatedAt }.thenBy { it.id },
             )
             sorted to LinkIndex(sorted)
         }
-        val state = _state.value
         val openPage = state.open?.let(snapshot.second::page)
         val stillOpen = state.open != null && (openPage != null || state.editing)
         val changedExternally = state.editing && openPage != null && state.savedBody != null &&
@@ -185,11 +203,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val draft = pendingDraft ?: return
         if (_state.value.status != Status.Ready) return
         if (_state.value.editing) return
-        if (_state.value.index.page(draft.pageId) == null) {
+        val page = _state.value.index.page(draft.pageId)
+        if (page == null) {
             pendingDraft = null
             viewModelScope.launch(Dispatchers.IO) { drafts.clear() }
             return
         }
+        // The page changed while the draft was on disk; never overwrite it silently.
+        if (page.body != draft.base) return
         viewModelScope.launch {
             if (!save(draft.pageId, draft.token, draft.body, retryToken = true)) {
                 _state.value = _state.value.copy(saveFailed = true)
@@ -223,6 +244,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         saveJob?.cancel()
         val state = _state.value
         val page = state.index.page(id) ?: return
+        rememberBody(page.id, page.body)
         _state.value = state.copy(
             open = id,
             history = pushHistory(state.open, id, state.history),
@@ -242,6 +264,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     /** Opens a linked page after flushing the current draft; on failure the page stays. */
     fun openSaving(id: String) {
         val state = _state.value
+        if (state.externalChange) return
         val page = state.current
         val text = state.draft
         val token = state.editToken
@@ -252,6 +275,48 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         saveJob?.cancel()
         viewModelScope.launch {
             if (save(page.id, token, text, retryToken = true)) open(id)
+        }
+    }
+
+    /** Discards the local draft and reloads the body the node last published. */
+    fun reloadRemote() {
+        val state = _state.value
+        val page = state.current ?: return
+        val remote = state.index.page(page.id) ?: return
+        saveJob?.cancel()
+        pendingDraft = null
+        viewModelScope.launch(Dispatchers.IO) { drafts.clear() }
+        _state.value = state.copy(
+            draft = remote.body,
+            savedBody = remote.body,
+            editToken = remote.token,
+            editSession = state.editSession + 1,
+            saving = false,
+            finishing = false,
+            saveFailed = false,
+            externalChange = false,
+        )
+    }
+
+    /** Saves the local draft over the remote body, after the user chooses to. */
+    fun overwriteLocal() {
+        val state = _state.value
+        if (!state.editing || state.finishing) return
+        val page = state.current ?: return
+        val text = state.draft ?: return
+        val token = state.editToken ?: return
+        saveJob?.cancel()
+        _state.value = state.copy(finishing = true, saving = true, saveFailed = false)
+        viewModelScope.launch {
+            if (save(page.id, token, text, retryToken = true, forceOverwrite = true)) {
+                _state.value = _state.value.copy(
+                    finishing = false,
+                    saving = false,
+                    externalChange = false,
+                )
+            } else {
+                _state.value = _state.value.copy(finishing = false, saving = false)
+            }
         }
     }
 
@@ -311,6 +376,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val state = _state.value
         if (!state.editing || state.finishing) return
         saveJob?.cancel()
+        if (state.externalChange) {
+            finishEdit()
+            return
+        }
         val page = state.current
         val text = state.draft
         val token = state.editToken
@@ -344,15 +413,17 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun updateBody(text: String) {
-        if (!_state.value.editing || _state.value.finishing) return
-        _state.value = _state.value.copy(draft = text)
-        saveJob?.cancel()
-        val page = _state.value.current ?: return
-        val token = _state.value.editToken ?: return
-        _state.value = _state.value.copy(saving = true, saveFailed = false)
-        val draft = Draft(page.id, text, token)
+        val state = _state.value
+        if (!state.editing || state.finishing) return
+        _state.value = state.copy(draft = text)
+        val page = state.current ?: return
+        val token = state.editToken ?: return
+        val draft = Draft(page.id, text, token, state.savedBody ?: page.body)
         pendingDraft = draft
         viewModelScope.launch(Dispatchers.IO) { drafts.save(draft) }
+        if (state.externalChange) return
+        saveJob?.cancel()
+        _state.value = _state.value.copy(saving = true, saveFailed = false)
         saveJob = viewModelScope.launch {
             delay(DEBOUNCE_MS)
             if (_state.value.editing) save(page.id, token, text, retryToken = true)
@@ -360,12 +431,19 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Saves one body. Returns true when the node accepted it and the token was renewed. */
-    private suspend fun save(pageId: String, token: String, text: String, retryToken: Boolean): Boolean {
+    private suspend fun save(
+        pageId: String,
+        token: String,
+        text: String,
+        retryToken: Boolean,
+        forceOverwrite: Boolean = false,
+    ): Boolean {
         val live = session
         if (live == null) {
             _state.value = _state.value.copy(saving = false, saveFailed = true)
             return false
         }
+        knownBodies.getOrPut(pageId) { mutableSetOf() } += text
         return try {
             val result = live.editContent(pageId, token, body = text)
             val view = result.view
@@ -378,16 +456,22 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = _state.value.copy(saving = false, saveFailed = true)
                 return false
             }
-            val merged = _state.value.pages.toMutableList()
-            val at = merged.indexOfFirst { it.id == saved.id }
-            if (at >= 0) merged[at] = saved else merged += saved
+            val merged = _state.value.pages.filterNot { it.id == saved.id } + saved
+            val ordered =
+                merged.sortedWith(
+                    compareByDescending<Page> { it.updatedAt }.thenBy { it.id },
+                )
+            val newIndex = withContext(Dispatchers.Default) { LinkIndex(ordered) }
             _state.value = _state.value.copy(
-                pages = merged,
+                pages = ordered,
+                index = newIndex,
                 saving = false,
                 saveFailed = false,
                 savedBody = saved.body,
+                externalChange = false,
                 editToken = saved.token.ifEmpty { token },
             )
+            rememberBody(pageId, saved.body)
             val pending = pendingDraft
             if (pending != null && pending.pageId == pageId && pending.body == text) {
                 pendingDraft = null
@@ -398,10 +482,20 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             throw cancelled
         } catch (failure: HarmionException) {
             if (retryToken && (failure.code == "http_410" || failure.code == "token_expired")) {
+                if (_state.value.externalChange && !forceOverwrite) {
+                    _state.value = _state.value.copy(saving = false, saveFailed = true)
+                    return false
+                }
                 val fresh = runCatching { live.get(pageId) }.getOrNull()?.let(::pageFrom)
                 if (fresh != null && fresh.token.isNotEmpty()) {
                     _state.value = _state.value.copy(editToken = fresh.token)
-                    return save(pageId, fresh.token, text, retryToken = false)
+                    return save(
+                        pageId,
+                        fresh.token,
+                        text,
+                        retryToken = false,
+                        forceOverwrite = forceOverwrite,
+                    )
                 }
             }
             _state.value = _state.value.copy(saving = false, saveFailed = true)

@@ -243,10 +243,13 @@ ancestor) and the candidates are intentionally not persisted across restart.
   scroll to its heading. The per-page expansion budget and block-level
   virtualization are not implemented; parsed pages are cached (16).
 - The inline live preview renders headings, bold, italic, inline code and
-  links; the cursor line stays raw with tinted markers. Link tapping, list and
-  quote markers, and the table/code fence cursor switch are not implemented.
-  The caret and IME mapping is covered by unit tests; real-device IME behaviour
-  is still unverified.
+  links; the focused field's cursor line stays raw with tinted markers, while
+  other lines and unfocused fields hide the markers. Intraword `_` and `*`
+  surrounded by spaces stay literal; a composing IME line is drawn plain.
+  The whole cursor line is raw rather than only the marker under the caret;
+  link tapping, list and quote markers, and the table/code fence cursor switch
+  are not implemented. The caret and line-start mapping is covered by unit
+  tests; real-device IME behaviour is still unverified.
 - The editor keeps the whole body as one document and splits only at tables,
   embeds and code fences: text runs (headings, lists, quotes) are separate
   fields, code fences are monospace source-field widgets, tables open the cell
@@ -262,13 +265,17 @@ ancestor) and the candidates are intentionally not persisted across restart.
   ignored unless filled or its alignment changes. Structural/alignment edits
   rewrite the table with LF and no indentation. Code has a simple
   keyword/string/comment/number highlighter in the editor and embedded pages;
-  focus-dependent code rendering, embed editing (depth 2), cursor-dependent
-  marker hiding and conflict handling are not implemented. A new table/embed/
+  focus-dependent code rendering, embed editing (depth 2), marker-level
+  show/hide and conflict handling are not implemented. A new table/embed/
   code typed into a text run becomes a widget only after a table save or
   reopening the editor. Rotation discards an open table dialog's unsaved
   changes. The title is set at creation and is not editable yet.
-- External changes disable opening or saving the table editor, but the text
-  draft still auto-saves; resolution stays in the node app (C-11).
+- An external change stops autosave, the completion save and link-navigation's
+  save. The editor shows 読み直す / 上書き and only the explicit choice can
+  overwrite. The pending draft on disk carries its base body, so a restart does
+  not replay it over a changed page, and the 410 token refresh refuses to
+  resend while a conflict is open. Conflict resolution in the node app (C-11)
+  and the race with a save that was already in flight remain open.
 
 Implemented on 2026-11-29: the shared-model renderer for embedded pages,
 section filtering, inline table cells, the table editor (cell write-back plus
@@ -277,14 +284,18 @@ page opens directly in the editor (no reading/edit button); related and
 backlinks follow the body. The editor keeps text runs continuous and places
 tables, embeds and code fences as widgets, with widget-owned separators and
 editable empty runs at both ends. Inline Markdown renders while editing:
-headings, bold, italic, inline code and link labels are drawn, the cursor line
-stays raw with tinted markers, and the offset mapping keeps the caret on the
-same source characters. Code has a simple keyword/string/comment/number
-highlighter.
+headings, bold, italic, inline code and link labels are drawn, the focused
+field's cursor line stays raw with tinted markers, other lines render, the
+offset mapping keeps the caret on the same source characters, and the line
+start stays reachable through a hidden heading marker. Code has a simple
+keyword/string/comment/number highlighter.
 
 Fixed on 2026-11-29: `settings_version` (`%1$s`), text typed while `done()`'s
-save was in flight, `[[id:<hex>|<label>]]` / `#fragment` link resolution, and the
-false 別の端末で更新されました shown after the app's own create/save echo. The
-external check now compares the incoming body with the last saved body instead
-of the draft.
+save was in flight, `[[id:<hex>|<label>]]` / `#fragment` link resolution, the
+false 別の端末で更新されました shown after the app's own create/save echo, and
+the review findings on the live preview: intraword `_`/spaced `*`, line-start
+mapping, unfocused segments, IME composition, heading/inline style order, and
+autosave over a remote change. The external check compares the incoming body
+with the last saved body, delayed echoes of the app's own saves are ignored,
+and the index is rebuilt after every save.
 CI now runs `:folio:lintDebug` in addition to the unit tests and debug build.

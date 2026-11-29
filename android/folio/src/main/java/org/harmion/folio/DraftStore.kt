@@ -5,7 +5,12 @@ import org.json.JSONObject
 import java.io.File
 
 /** One unpublished edit, kept on disk so a process death cannot lose it. */
-data class Draft(val pageId: String, val body: String, val token: String)
+data class Draft(
+    val pageId: String,
+    val body: String,
+    val token: String,
+    val base: String = "",
+)
 
 /**
  * The last edit the node has not acknowledged. A single slot is enough: the editor
@@ -21,6 +26,7 @@ class DraftStore(context: Context) {
             pageId = json.getString("pageId"),
             body = json.getString("body"),
             token = json.getString("token"),
+            base = json.optString("base", json.optString("body", "")),
         )
     }.getOrNull()
 
@@ -30,6 +36,7 @@ class DraftStore(context: Context) {
                 .put("pageId", draft.pageId)
                 .put("body", draft.body)
                 .put("token", draft.token)
+                .put("base", draft.base)
             val temp = File(file.parentFile, file.name + ".tmp")
             temp.writeText(json.toString())
             temp.renameTo(file)

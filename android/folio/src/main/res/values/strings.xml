@@ -6,6 +6,8 @@
     <string name="state_denied">承認されませんでした</string>
     <string name="state_unavailable">接続できません</string>
     <string name="action_retry">再試行</string>
+    <string name="action_reload">読み直す</string>
+    <string name="action_overwrite">上書き</string>
     <string name="action_back">戻る</string>
     <string name="state_save_failed">保存できません</string>
     <string name="state_saving">保存中</string>
