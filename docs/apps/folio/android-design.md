@@ -400,6 +400,7 @@ kind=capture, user.status=読書中, updated > 2026-11-01
 | プロパティ（タイトル下の折りたたみ、`user.*` の追加・編集・削除、`wiki.template`/`wiki.date` の読み取り専用） | `Page.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | アバウト（設定 → Folio について → バージョン・ライセンス。AboutLibraries と `android/licenses` のネイティブメタデータ） | `build.gradle.kts`、`FolioApp.kt` |
 | エディタの補完（`[[` の候補と『X』を作る）と選択ツールバー（太字/リンク/見出し） | `Completion.kt`、`FolioApp.kt` |
+| 全文検索の索引（FTS5 trigram、本文と `wiki.title`、1〜2文字は部分一致、条件・読み取りフィルター・Content ID 順） | `store-sqlite`（`query.rs`）、node（`storage::search_text_content_ids`） |
 | UI の仕上げ（11/12/15/30 の階層、見出しセマンティクス、検索ハイライト、抜粋の整形、プロパティ開閉のアニメーション、ダイアログの IME、一覧の余白） | `FolioApp.kt`、`Search.kt` |
 | 表示の設定（本文の文字の大きさ 小/中/大。本文のみで見出し・コード・関連行は固定） | `BodyTextSize.kt`、`SettingsStore.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | 一覧（月見出し・固定ヘッダ）・ページ（常時編集の本文＋関連・リンク元、表/コード/埋め込みのウィジェット） | `FolioApp.kt`、`DocumentView.kt` |

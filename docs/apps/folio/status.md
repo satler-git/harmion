@@ -328,8 +328,10 @@ ancestor) and the candidates are intentionally not persisted across restart.
   無ければ『X』を作る）。デイリーはタイトルが ISO 日付の普通のページで、
   設定で選んだ雛形から変数を置換して作り、`wiki.template=daily` /
   `wiki.date` を付ける。デイリーのセクション合成（literal/include/
-  collection/computed）・前日/翌日移動・週次/月次は未実装。ノード全体の
-  `search`（C-10）と Query フィルターは未接続で、検索対象は購読範囲だけ。
+  collection/computed）・前日/翌日移動・週次/月次は未実装。全文検索の索引は
+  ノードの SQLite に FTS5 trigram で入った（本文と `wiki.title`、3文字以上は
+  trigram、1〜2文字は部分一致、条件・読み取りフィルター・Content ID 順）。
+  App API の `search` とアプリの接続はまだで、検索対象は購読範囲だけ。
   すべてのページは更新順（月見出し）/大きい順/孤立を選べるが、種別の印は
   雛形のタグだけ。ドロワーの「雛形から作る」はノードにある `template`
   ページを一覧するだけで、アプリ内で雛形を作る/印を付ける入口は無い。

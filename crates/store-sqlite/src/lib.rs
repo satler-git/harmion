@@ -1601,6 +1601,16 @@ impl Transaction for SqlTransaction<'_> {
     ) -> Result<Vec<ContentId>, Error> {
         query::search(self.sql, condition, read, after, limit)
     }
+    fn search_text_content_ids(
+        &mut self,
+        text: &str,
+        condition: &Condition,
+        read: &Filter,
+        after: Option<ContentId>,
+        limit: u32,
+    ) -> Result<Vec<ContentId>, Error> {
+        query::search_text(self.sql, text, condition, read, after, limit)
+    }
     fn freeze_query(
         &mut self,
         start: QueryCursor,

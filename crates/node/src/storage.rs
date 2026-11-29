@@ -158,6 +158,19 @@ pub trait Transaction: crate::oauth::Storage {
         after: Option<ContentId>,
         limit: u32,
     ) -> Result<Vec<ContentId>, Error>;
+    /// Match visible Content whose body or title contains `text`, with the same
+    /// Read Filter and Condition. Ordered by ID; the bound applies after both.
+    /// Implementations without a text index may return an empty page.
+    fn search_text_content_ids(
+        &mut self,
+        _text: &str,
+        _condition: &Condition,
+        _read: &Filter,
+        _after: Option<ContentId>,
+        _limit: u32,
+    ) -> Result<Vec<ContentId>, Error> {
+        Ok(Vec::new())
+    }
     /// Capture matching IDs and their edit bases within the current transaction.
     fn freeze_query(
         &mut self,
