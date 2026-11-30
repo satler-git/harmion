@@ -55,7 +55,7 @@
 | D-40 | 2-hop | 件数制限なし。共通リンク数で重み付け | 関連はページ本文の下に、スクロールで見える位置に置く |
 | D-41 | テンプレートの用途 | デイリー以外にもテンプレートを作れる。デイリーに使うテンプレートを指定できる | 雛形はページとして持つ（[daily-note.md](apps/folio/daily-note.md)） |
 | D-42 | 競合の解決 UI | 基盤（Android ノード・管理画面）を充実させ、アプリでは作らない | 解決はノードアプリの競合画面で行い、Folio は「解決」から開く。ノードアプリ側の画面を強化する（C-11）。本文はどれもテキストなので、アプリごとの解決画面は不要（[android-design.md](apps/folio/android-design.md)） |
-| D-43 | オフライン | 各アプリが購読キャッシュを持つ | ノードが落ちていても読み書きを続ける。キャッシュはアプリごと |
+| D-43 | オフライン | SDK が共通の購読・オフラインキャッシュ API を提供し、各アプリはそれを使う | ノードが落ちていても読み書きを続ける。Mote の個別実装は将来 SDK へ寄せる。実装は後回し（添付の使用整理の後）。2026-11-30 改訂 |
 | D-44 | 意味検索 | 後回しにする。全文検索を先に完成させ、試作の結果で判断する | C-10 は全文検索のみ（[search.md](core/search.md)） |
 
 ## 2. 現状（事実）
@@ -151,7 +151,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 | W-4 | 鮮度: 起動時スナップショットをやめ、ノードの Subscribe に繋ぐ | S–M | — | Android は SDK の購読を使う。Desktop は `watch` の long-poll のままで、[store.rs:120](../apps/wiki-server/src/store.rs#L120) の一括ロードを置き換える。ノード側の Subscribe/Resume は実装済み（[app-api.md](core/app-api.md#L113-L120)） |
 | W-5 | 添付画像・SVG の埋め込み表示 | S | — | GUI の既知ギャップ |
 | W-6 | 競合: 3-way マージ、アプリからの kind/delete 競合解決 | M | — | 複数端末で書く前に必要。それまでは後回し |
-| W-9 | 合成編集: 領域つきエディタで複数 Content を1枚として編集する（GUI と Android） | L | D-17, D-19, D-28 | Android の文書エディタ（表・埋め込み・下書き自動保存）は実装済み。残りは Desktop のインライン編集と、取り込み先をその場で編集する導線（[composition.md](apps/folio/composition.md)）。Neovim は別 pane |
+| W-9 | 合成編集: 領域つきエディタで複数 Content を1枚として編集する（GUI と Android） | L | D-17, D-19, D-28 | Android の文書エディタと取り込み先のその場編集（深さ2、本文・タイトル・プロパティ・表）は実装済み。残りは Desktop のインライン編集、フラグメント、競合時の取り込み UI（[composition.md](apps/folio/composition.md)）。Neovim は別 pane |
 | W-10 | snippet 変換の1回保存化 | S | C-8 | `!` フェンス変換が今は2回の保存（[status.md](apps/folio/status.md#2-共有基盤)）。バッチ受理に寄せる |
 
 ### 4.2 Mote（G1・G2 の入力側）
@@ -187,7 +187,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 | C-6 | ノードの表示名 | S | — | Node ID の代わりに出す名前をノードごとに持つ。管理 UI・同期状態・membership 一覧で使う。まずローカル保存で始め、他ノードへ同期するかは決めない。無くても動くが、ノードが3台を超えると識別が効く |
 | C-7 | Write の前状態検査 | S | — | 実装は更新後の kind だけを検査する（[application.rs:629](../crates/node/src/application.rs#L629)）。仕様の「変更は変更前後」に合わせ、前状態が Filter 外の Content を後状態で当てにいく経路を塞ぐ |
 | C-8 | 複数 Content のバッチ受理（原子性） | L | D-18 | **全却下**（1件でも競合・権限違反なら何も書かない）。保証はローカル原子性のみ。protocol / node / store / SDK / 仕様 §3.2 と §5.3 の改訂を含む。W-10 の前提。Android の文書エディタは先に実装され、原子保存は未着手 |
-| C-9 | 添付（画像の CAS） | L | — | **先に着手する**（まとめて添付したい）。既存スクショ 127件・45MB の移行のため。Content は参照、バイト列は SQLite の BLOB。PDF は対象外（[attachments.md](core/attachments.md)） |
+| C-9 | 添付（画像の CAS） | L | — | **後回し**（2026-11-30）。先に添付の使用（どのアプリが何を添付し、どこで見るか）を詰める。既存スクショ 127件・45MB の移行は使用が決まってから。Content は参照、バイト列は SQLite の BLOB。PDF は対象外（[attachments.md](core/attachments.md)） |
 | C-10 | 標準検索 API | L | — | ノードに `search` を1つ足す（D-25）。本文とタイトルの FTS5 索引は実装済みで、API が無い。全文検索を v1、意味検索は試作の後。Folio のローカル検索と Mote の部分一致を置き換える（[search.md](core/search.md)） |
 | C-11 | ノードアプリの競合解決画面を強化 | M | — | フィールドごとの候補選択・差分表示・解決後の再取得。Folio から開ける exported の入口（Intent）を付ける（D-42） |
 

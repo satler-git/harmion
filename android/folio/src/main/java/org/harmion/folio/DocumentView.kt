@@ -77,6 +77,7 @@ fun DocumentBody(
     seen: Set<String> = emptySet(),
     fragment: String? = null,
     interactive: Boolean = true,
+    onEditTarget: ((Page, String?) -> Unit)? = null,
 ) {
     val document = remember(page.id, page.body) { DocumentCache.parse(page) }
     val path = seen + page.id
@@ -108,7 +109,7 @@ fun DocumentBody(
     }
     Column {
         for (block in blocks) {
-            DocBlockView(block, page, index, onOpen, depth, path, interactive)
+            DocBlockView(block, page, index, onOpen, depth, path, interactive, onEditTarget)
         }
     }
 }
@@ -122,6 +123,7 @@ private fun DocBlockView(
     depth: Int,
     path: Set<String>,
     interactive: Boolean,
+    onEditTarget: ((Page, String?) -> Unit)?,
 ) {
     val resolve: (String) -> Page? = { target -> index.resolve(target)?.let(index::page) }
     when (block) {
@@ -201,7 +203,7 @@ private fun DocBlockView(
 
         is DocBlock.Table -> TableWidget(block, index, onOpen)
 
-        is DocBlock.Embed -> EmbedWidget(block, host, index, onOpen, depth, path, interactive)
+        is DocBlock.Embed -> EmbedWidget(block, host, index, onOpen, depth, path, interactive, onEditTarget = onEditTarget)
     }
 }
 
@@ -331,11 +333,12 @@ internal fun EmbedWidget(
     path: Set<String>,
     interactive: Boolean = true,
     onRemove: (() -> Unit)? = null,
+    onEditTarget: ((Page, String?) -> Unit)? = null,
 ) {
     when (embed) {
         is DocEmbed.Page ->
-            PageEmbed(embed, host, index, onOpen, depth, path, interactive, onRemove)
-        is DocEmbed.Fence -> FenceEmbed(embed, index, onOpen, interactive, onRemove)
+            PageEmbed(embed, host, index, onOpen, depth, path, interactive, onRemove, onEditTarget)
+        is DocEmbed.Fence -> FenceEmbed(embed, index, onOpen, interactive, onRemove, onEditTarget)
         is DocEmbed.Query ->
             MarkerEmbed(
                 title = stringResource(R.string.embed_kind_query),
@@ -362,6 +365,7 @@ private fun PageEmbed(
     path: Set<String>,
     interactive: Boolean,
     onRemove: (() -> Unit)? = null,
+    onEditTarget: ((Page, String?) -> Unit)? = null,
 ) {
     // `![[#section]]` refers to a section of the page it is written on.
     val fragmentOnly = embed.id == null && embed.title == null && embed.fragment != null
@@ -400,11 +404,20 @@ private fun PageEmbed(
     val cycle = path.contains(target.id) && !samePageSection
     val tooDeep = depth + 1 > 3
     val blockRef = fragment?.startsWith("^") == true
+    val editTarget =
+        if (interactive && !cycle && !tooDeep && !blockRef &&
+            canEditEmbeddedPage(depth, target.token, fragment) && onEditTarget != null
+        ) {
+            { onEditTarget(target, null) }
+        } else {
+            null
+        }
     var collapsed by rememberSaveable(embed.raw) { mutableStateOf(false) }
     CapFrame(
         title = fragment?.let { "$base › $it" } ?: base,
         kind = stringResource(R.string.embed_kind_page),
         onClick = if (interactive) { { onOpen(target.id) } } else null,
+        onEdit = editTarget,
         collapsed = collapsed,
         onToggle = if (!cycle && !tooDeep && !blockRef) { { collapsed = !collapsed } } else null,
         onOpenPage = if (interactive) { { onOpen(target.id) } } else null,
@@ -430,7 +443,16 @@ private fun PageEmbed(
                     fontSize = 12.sp,
                 )
             collapsed -> CollapsedPreview(target.body) { collapsed = false }
-            else -> DocumentBody(target, index, onOpen, depth + 1, path, fragment, interactive)
+            else -> DocumentBody(
+                target,
+                index,
+                onOpen,
+                depth + 1,
+                path,
+                fragment,
+                interactive,
+                onEditTarget,
+            )
         }
     }
 }
@@ -448,6 +470,7 @@ private fun FenceEmbed(
     onOpen: (String) -> Unit,
     interactive: Boolean,
     onRemove: (() -> Unit)? = null,
+    onEditTarget: ((Page, String?) -> Unit)? = null,
 ) {
     val target = embed.spec.id?.let(index::page)
     if (embed.spec.id != null && target == null) {
@@ -466,11 +489,20 @@ private fun FenceEmbed(
     }
     val onClick: (() -> Unit)? =
         if (interactive) target?.let { page -> { onOpen(page.id) } } else null
+    val editTarget =
+        if (interactive && target != null && target.token.isNotEmpty() &&
+            onEditTarget != null
+        ) {
+            { onEditTarget(target, embed.spec.language) }
+        } else {
+            null
+        }
     var collapsed by rememberSaveable(embed.body, embed.spec.preset) { mutableStateOf(false) }
     CapFrame(
         title = target?.title?.takeIf { it.isNotEmpty() } ?: embed.spec.preset,
         kind = stringResource(if (target == null) R.string.embed_kind_code else R.string.embed_kind_snippet),
         onClick = onClick,
+        onEdit = editTarget,
         collapsed = collapsed,
         onToggle = { collapsed = !collapsed },
         onOpenPage = onClick,
@@ -506,6 +538,7 @@ private fun CapFrame(
     title: String,
     kind: String,
     onClick: (() -> Unit)? = null,
+    onEdit: (() -> Unit)? = null,
     collapsed: Boolean? = null,
     onToggle: (() -> Unit)? = null,
     onOpenPage: (() -> Unit)? = null,
@@ -520,8 +553,9 @@ private fun CapFrame(
                 .padding(vertical = 8.dp)
                 .border(1.dp, FolioColors.OutlineVariant, RoundedCornerShape(12.dp)),
     ) {
+        val titleAction = onEdit ?: onClick
         val click =
-            onClick?.let { action -> Modifier.clickable(role = Role.Button, onClick = action) }
+            titleAction?.let { action -> Modifier.clickable(role = Role.Button, onClick = action) }
                 ?: Modifier
         Row(
             modifier =
@@ -548,7 +582,7 @@ private fun CapFrame(
                     modifier = Modifier.padding(start = 8.dp),
                 )
             }
-            if (onToggle != null || onOpenPage != null || onRemove != null) {
+            if (onToggle != null || onEdit != null || onOpenPage != null || onRemove != null) {
                 val menu = stringResource(R.string.action_menu)
                 Box {
                     Text(
@@ -580,6 +614,20 @@ private fun CapFrame(
                                 onClick = {
                                     menuOpen = false
                                     onToggle()
+                                },
+                            )
+                        }
+                        if (onEdit != null) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(R.string.action_edit_embed),
+                                        fontSize = 13.sp,
+                                    )
+                                },
+                                onClick = {
+                                    menuOpen = false
+                                    onEdit()
                                 },
                             )
                         }
@@ -654,3 +702,7 @@ internal fun embedPreview(body: String, maxLines: Int = 2, maxChars: Int = 120):
             .joinToString(" ")
     return if (text.length > maxChars) text.take(maxChars).trimEnd() + "…" else text
 }
+
+/** Depth 2 and below is editable; a fragment and a read-only token are not. */
+internal fun canEditEmbeddedPage(depth: Int, token: String, fragment: String?): Boolean =
+    depth <= 1 && token.isNotEmpty() && fragment == null

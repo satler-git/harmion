@@ -256,6 +256,9 @@ fun FolioApp(viewModel: FolioViewModel) {
                     externalChange = state.externalChange,
                     deletedRemotely = state.deletedRemotely,
                     onChange = viewModel::updateBody,
+                    onSaveEmbedded = viewModel::saveEmbeddedBody,
+                    onSaveEmbeddedTitle = viewModel::saveEmbeddedTitle,
+                    onSaveEmbeddedAttribute = viewModel::saveEmbeddedAttribute,
                     onOpen = viewModel::openSaving,
                     onCreate = viewModel::createSaving,
                     onRename = viewModel::rename,
@@ -1502,7 +1505,7 @@ private fun CodeEditor(
 
 
 @Composable
-private fun EditorScreen(
+internal fun EditorScreen(
     page: Page,
     index: LinkIndex,
     pages: List<Page>,
@@ -1511,11 +1514,16 @@ private fun EditorScreen(
     editSession: Int,
     listContinuation: Boolean,
     textSize: BodyTextSize,
+    codeLanguage: String? = null,
+    editDepthRemaining: Int = 2,
     finishing: Boolean,
     saveFailed: Boolean,
     externalChange: Boolean,
     deletedRemotely: Boolean,
     onChange: (String) -> Unit,
+    onSaveEmbedded: suspend (Page, String) -> Page?,
+    onSaveEmbeddedTitle: suspend (Page, String) -> Page?,
+    onSaveEmbeddedAttribute: suspend (Page, String, String, String?) -> Page?,
     onOpen: (String) -> Unit,
     onCreate: (String) -> Unit,
     onRename: (String) -> Unit,
@@ -1535,7 +1543,9 @@ private fun EditorScreen(
         )
     }
     val texts = remember(editSession) { initialTexts(segments, baseBody) }
+    var codeText by remember(editSession) { mutableStateOf(TextFieldValue(draft)) }
     var editingTable by remember { mutableStateOf<Pair<DocBlock.Table, String>?>(null) }
+    var editingEmbed by remember(editSession) { mutableStateOf<EmbeddedEdit?>(null) }
     var tableError by remember { mutableStateOf(false) }
     val host = remember(page, baseBody) { page.copy(body = baseBody) }
     val relatedAll = remember(page.id, index) { index.related(page.id, limit = Int.MAX_VALUE) }
@@ -1960,6 +1970,25 @@ private fun EditorScreen(
                     propertyAdd = true
                 },
             )
+            if (codeLanguage != null) {
+                BasicTextField(
+                    value = codeText,
+                    onValueChange = {
+                        codeText = it
+                        onChange(it.text)
+                    },
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    textStyle =
+                        TextStyle(
+                            color = FolioColors.CodeText,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            lineHeight = 20.sp,
+                        ),
+                    cursorBrush = SolidColor(FolioColors.Primary),
+                    visualTransformation = remember(codeLanguage) { CodeStyle(codeLanguage) },
+                )
+            } else {
             segments.forEachIndexed { segmentIndex, segment ->
                 when (segment) {
                     is TextSegment -> {
@@ -2116,10 +2145,21 @@ private fun EditorScreen(
                                         } else {
                                             { removeEmbed(segmentIndex) }
                                         },
+                                    onEditTarget =
+                                        if (finishing || externalChange || editDepthRemaining <= 0) {
+                                            null
+                                        } else {
+                                            { target, language ->
+                                                if (target.id != host.id) {
+                                                    editingEmbed = EmbeddedEdit(target, language)
+                                                }
+                                            }
+                                        },
                                 )
                             else -> Unit
                         }
                 }
+            }
             }
             if (relatedAll.isNotEmpty()) {
                 LinkSectionHeader(
@@ -2162,8 +2202,9 @@ private fun EditorScreen(
             }
             Spacer(Modifier.height(40.dp))
         }
-        EditorToolbar(
-            value = focusedValue,
+        if (codeLanguage == null) {
+            EditorToolbar(
+                value = focusedValue,
             pages = pages,
             enabled = !finishing,
             canUndo = canUndo,
@@ -2184,6 +2225,7 @@ private fun EditorScreen(
                 }
             },
         )
+        }
         editingTable?.let { (table, bodyAtOpen) ->
             TableEditorDialog(
                 table = table,
@@ -2211,6 +2253,25 @@ private fun EditorScreen(
                     onChange(updated)
                     editingTable = null
                 },
+            )
+        }
+        editingEmbed?.let { edit ->
+            EmbeddedEditor(
+                target = edit.page,
+                index = index,
+                pages = pages,
+                status = status,
+                listContinuation = listContinuation,
+                textSize = textSize,
+                language = edit.language,
+                editDepthRemaining = editDepthRemaining,
+                onSaveBody = onSaveEmbedded,
+                onSaveTitle = onSaveEmbeddedTitle,
+                onSaveAttribute = onSaveEmbeddedAttribute,
+                onOpen = onOpen,
+                onCreate = onCreate,
+                onOpenDay = onOpenDay,
+                onDismiss = { editingEmbed = null },
             )
         }
         if (propertyAdd || propertyEdit != null) {

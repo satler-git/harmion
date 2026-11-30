@@ -659,6 +659,126 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Saves a body directly to a page embedded in the open page. The host draft
+     * and its edit token are untouched; the embedded page is replaced in the
+     * shared index so every occurrence refreshes. Returns null when the node
+     * rejects the write or no writable target is available.
+     */
+    suspend fun saveEmbeddedBody(page: Page, body: String): Page? =
+        saveEmbedded(
+            page,
+            body = body,
+            attributes = mapOf("updated_at" to nowMicros()),
+            namespace = WIKI,
+        )
+
+    /** Saves the embedded page's `wiki.title`; its body is left untouched. */
+    suspend fun saveEmbeddedTitle(page: Page, title: String): Page? =
+        saveEmbedded(
+            page,
+            attributes =
+                mapOf(
+                    "title" to title,
+                    "updated_at" to nowMicros(),
+                ),
+            namespace = WIKI,
+        )
+
+    /** Sets or clears one attribute on an embedded page. */
+    suspend fun saveEmbeddedAttribute(
+        page: Page,
+        namespace: String,
+        key: String,
+        value: String?,
+    ): Page? {
+        if (value == null) {
+            return saveEmbedded(page, clear = namespace to key)
+        }
+        return saveEmbedded(
+            page,
+            attributes = mapOf(key to value),
+            namespace = namespace,
+        )
+    }
+
+    private suspend fun saveEmbedded(
+        page: Page,
+        body: String? = null,
+        attributes: Map<String, Any?> = emptyMap(),
+        namespace: String = WIKI,
+        clear: Pair<String, String>? = null,
+    ): Page? {
+        val live = session ?: return null
+        if (page.id == _state.value.open) return null
+        var token = page.token
+        if (token.isEmpty()) {
+            val fresh =
+                runCatching {
+                    withContext(Dispatchers.IO) { live.get(page.id) }
+                }.getOrNull()?.let(::pageFrom)
+            token = fresh?.token.orEmpty()
+            if (token.isEmpty()) return null
+        }
+        repeat(2) { attempt ->
+            try {
+                val result =
+                    withContext(Dispatchers.IO) {
+                        if (clear != null) {
+                            live.clearAttribute(page.id, token, clear.first, clear.second)
+                        } else {
+                            live.editContent(
+                                page.id,
+                                token,
+                                body = body,
+                                attributes = attributes,
+                                namespace = namespace,
+                            )
+                        }
+                    }
+                val saved =
+                    result.view?.let(::pageFrom) ?: run {
+                        val fresh =
+                            runCatching {
+                                withContext(Dispatchers.IO) { live.get(page.id) }
+                            }.getOrNull()?.let(::pageFrom)
+                        fresh?.copy(
+                            body = body ?: fresh.body,
+                            updatedAt = nowMicros(),
+                        ) ?: page.copy(
+                            body = body ?: page.body,
+                            updatedAt = nowMicros(),
+                            token = token,
+                        )
+                    }
+                if (saved.id == _state.value.open) return null
+                publish(_state.value.pages.filterNot { it.id == saved.id } + saved)
+                return saved
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: HarmionException) {
+                if (attempt == 0 &&
+                    (failure.code == "http_410" || failure.code == "token_expired")
+                ) {
+                    val fresh =
+                        runCatching {
+                            withContext(Dispatchers.IO) { live.get(page.id) }
+                        }.getOrNull()?.let(::pageFrom)
+                    if (fresh != null && fresh.token.isNotEmpty()) {
+                        token = fresh.token
+                        return@repeat
+                    }
+                }
+                Log.w("Folio", "embedded save failed", failure)
+                return null
+            } catch (failure: Exception) {
+                Log.w("Folio", "embedded save failed", failure)
+                return null
+            }
+        }
+        return null
+    }
+
     private fun finishEdit() {
         editEpoch++
         _state.value = _state.value.copy(

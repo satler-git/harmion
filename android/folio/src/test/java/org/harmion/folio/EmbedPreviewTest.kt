@@ -1,6 +1,8 @@
 package org.harmion.folio
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EmbedPreviewTest {
@@ -17,5 +19,20 @@ class EmbedPreviewTest {
     @Test
     fun `long text is clipped at the limit`() {
         assertEquals("x".repeat(120) + "…", embedPreview("x".repeat(200)))
+    }
+}
+
+class EmbeddedEditTest {
+    @Test
+    fun `depth one and two are editable`() {
+        assertTrue(canEditEmbeddedPage(0, "token", null))
+        assertTrue(canEditEmbeddedPage(1, "token", null))
+    }
+
+    @Test
+    fun `depth three read-only fragment and missing token are not editable`() {
+        assertFalse(canEditEmbeddedPage(2, "token", null))
+        assertFalse(canEditEmbeddedPage(0, "token", "section"))
+        assertFalse(canEditEmbeddedPage(0, "", null))
     }
 }

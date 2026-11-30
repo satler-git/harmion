@@ -386,6 +386,24 @@ class HarmionSession internal constructor(
         requestId: String = Requests.randomIdHex(),
     ): SaveResult = save(Requests.delete(contentId, token, requestId))
 
+    /** Removes one attribute while keeping the rest of the Content. */
+    suspend fun clearAttribute(
+        contentId: String,
+        token: String,
+        namespace: String,
+        key: String,
+        requestId: String = Requests.randomIdHex(),
+    ): SaveResult =
+        save(
+            Requests.edit(
+                contentId,
+                token,
+                listOf(Requests.unsetAttribute(namespace, key)),
+                requestId,
+            ),
+        )
+
+
     suspend fun get(contentId: String): JSONObject = getAuthed(contentId, null)
 
     /** Reads only under [expected], including any retry after refreshing the access token. */

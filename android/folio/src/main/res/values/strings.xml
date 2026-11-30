@@ -23,6 +23,7 @@
     <string name="action_expand">開く</string>
     <string name="action_collapse">折りたたむ</string>
     <string name="action_open_page">ページで開く</string>
+    <string name="action_edit_embed">編集</string>
     <string name="action_remove_embed">取り込みを解除</string>
     <string name="daily_today">今日のデイリー</string>
     <string name="settings_daily">デイリー</string>
