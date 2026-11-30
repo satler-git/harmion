@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -48,7 +49,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
@@ -122,11 +124,14 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -140,6 +145,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -149,6 +155,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 
@@ -474,7 +481,10 @@ internal fun MoteScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(colors.background).imePadding()) {
+    // The dock owns the IME inset so the composer tracks one inset source while the
+    // keyboard opens and closes; padding the whole screen as well made the composer
+    // drop past its resting position and bounce back up on close.
+    Box(Modifier.fillMaxSize().background(colors.background)) {
         Box(
             Modifier.fillMaxSize()
                 .then(if (backdrop.blurSupported) Modifier.moteBackdropSource(backdrop) else Modifier)
@@ -821,7 +831,7 @@ private fun HomeHeader(
     BlurredBar(
         backdrop,
         modifier.fillMaxWidth(),
-        tint = colors.background.copy(alpha = if (backdrop.blurSupported) .60f else .96f),
+        tint = colors.background.copy(alpha = if (backdrop.blurSupported) .06f else .55f),
     ) {
         Row(
             Modifier.fillMaxWidth()
@@ -957,7 +967,7 @@ private fun DetailHeader(
     BlurredBar(
         backdrop,
         modifier.fillMaxWidth(),
-        tint = colors.background.copy(alpha = if (backdrop.blurSupported) .60f else .96f),
+        tint = colors.background.copy(alpha = if (backdrop.blurSupported) .06f else .55f),
     ) {
         Row(
             Modifier.fillMaxWidth()
@@ -1085,7 +1095,6 @@ private fun HomeDock(
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    val imeVisible = WindowInsets.isImeVisible
     val editingBody = if (editing) state.captures.firstOrNull { it.id == state.editingId }?.body else null
     val canSubmit = ready && state.draftAvailable && !state.busy && state.draft.isNotBlank() &&
         (!editing || state.draft != editingBody)
@@ -1095,13 +1104,14 @@ private fun HomeDock(
     Box(modifier.fillMaxWidth().onSizeChanged { dockHeight(it.height) }) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
             Column(
+                // safeDrawing already unions the IME with the navigation bar, so the dock
+                // gets one bottom inset that changes without a separate visibility branch.
                 Modifier.widthIn(max = 680.dp).fillMaxWidth()
-                    .then(if (imeVisible) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)))
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
                     .padding(horizontal = 20.dp, vertical = 7.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                if (!imeVisible) {
+                CollapsibleFilterBlock {
                     if (long != null) {
                         LongDraftCard(
                             long, canOpenLong,
@@ -1168,6 +1178,43 @@ private fun HomeDock(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CollapsibleFilterBlock(content: @Composable ColumnScope.() -> Unit) {
+    val density = LocalDensity.current
+    // WindowInsets.ime is updated on every frame of the system IME animation,
+    // so tying the filter height to it keeps the fold in step with the keyboard
+    // instead of guessing a duration.
+    val imeBottom = with(density) {
+        WindowInsets.ime.asPaddingValues().calculateBottomPadding().toPx()
+    }
+    val imeTarget = with(density) {
+        WindowInsets.imeAnimationTarget.asPaddingValues().calculateBottomPadding().toPx()
+    }
+    var imeMax by remember { mutableStateOf(0f) }
+    SideEffect {
+        if (imeTarget > 0f) imeMax = imeTarget
+        if (imeBottom > imeMax) imeMax = imeBottom
+    }
+    val fraction = if (imeMax <= 0f) 1f else (1f - imeBottom / imeMax).coerceIn(0f, 1f)
+    Column(
+        Modifier.fillMaxWidth()
+            .clipToBounds()
+            .collapseTo(fraction)
+            .graphicsLayer { alpha = fraction },
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+        content = content,
+    )
+}
+
+private fun Modifier.collapseTo(fraction: Float): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+    val height = (placeable.height * fraction).roundToInt().coerceIn(0, placeable.height)
+    layout(placeable.width, height) {
+        // Keep the row next to the composer visible; the long-draft card above it clips first.
+        placeable.place(0, height - placeable.height)
     }
 }
 

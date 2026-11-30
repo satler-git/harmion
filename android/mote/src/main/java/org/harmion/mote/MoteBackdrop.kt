@@ -87,7 +87,7 @@ internal fun BlurredBar(
 @SuppressLint("NewApi")
 private fun Modifier.drawBarBlur(backdrop: MoteBackdrop, position: Offset, tint: Color): Modifier =
     drawBehind {
-        val radius = 22.dp.toPx()
+        val radius = 3.dp.toPx()
         val margin = ceil(radius * 1.5f).toInt()
         val bar = size.toIntSize()
         backdrop.blur.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)

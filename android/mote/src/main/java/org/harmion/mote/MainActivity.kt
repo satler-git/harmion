@@ -147,15 +147,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun receiveShare(incoming: Intent?, isNewDelivery: Boolean) {
-        if (incoming == null || incoming.action != Intent.ACTION_SEND) return
+        val body = incoming?.sharedText() ?: return
         // Don't keep the incoming payload (or any URI grants) as our current intent.
         setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN))
-        if (isNewDelivery) incoming.sharedPlainText()?.let(mote::acceptShare)
+        if (isNewDelivery) mote.acceptShare(body)
     }
 }
 
-private fun Intent.sharedPlainText(): String? {
-    if (action != Intent.ACTION_SEND || type != ClipDescription.MIMETYPE_TEXT_PLAIN) return null
+/** Text handed over by the share sheet or by the text selection menu. */
+private fun Intent.sharedText(): String? = when (action) {
+    Intent.ACTION_SEND -> sharedSendText()
+    Intent.ACTION_PROCESS_TEXT -> selectedText()
+    else -> null
+}
+
+private fun Intent.sharedSendText(): String? {
+    if (type != ClipDescription.MIMETYPE_TEXT_PLAIN) return null
     val extra = try {
         getCharSequenceExtra(Intent.EXTRA_TEXT)
     } catch (_: BadParcelableException) {
@@ -168,4 +175,16 @@ private fun Intent.sharedPlainText(): String? {
     if (item.uri != null || item.intent != null || item.htmlText != null) return null
     // Read only literal text; coerceToText can resolve content URIs and open files.
     return item.text?.toString()?.takeIf { it.isNotBlank() }
+}
+
+/** Mote only captures the selection, so the read-only flag doesn't change the flow. */
+private fun Intent.selectedText(): String? {
+    val mime = type
+    if (mime != null && !mime.startsWith("text/", ignoreCase = true)) return null
+    val extra = try {
+        getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)
+    } catch (_: BadParcelableException) {
+        null
+    }
+    return extra?.toString()?.takeIf { it.isNotBlank() }
 }
