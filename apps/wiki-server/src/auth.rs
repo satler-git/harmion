@@ -491,7 +491,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn credentials_persist_all_provider_bindings() {
         let directory = TempDir::new("providers");
         let mut value = credentials();
@@ -510,6 +509,7 @@ mod tests {
         assert_eq!(loaded.provider_bindings(), value.providers);
     }
 
+    #[test]
     fn credentials_persist_the_registered_provider_id() {
         let directory = TempDir::new("provider");
         let mut credentials = credentials();

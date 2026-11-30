@@ -154,13 +154,12 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
         if let Some(socket) = params
             .pointer("/initializationOptions/socket")
             .and_then(Value::as_str)
+            && !socket.is_empty()
         {
-            if !socket.is_empty() {
-                self.client = ServerClient::new(socket);
-                self.index.clear();
-                self.server_available = false;
-                self.last_index_refresh = None;
-            }
+            self.client = ServerClient::new(socket);
+            self.index.clear();
+            self.server_available = false;
+            self.last_index_refresh = None;
         }
         self.ensure_index(true);
         json!({
@@ -419,12 +418,11 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
     }
 
     fn ensure_index(&mut self, force: bool) {
-        if !force {
-            if let Some(last) = self.last_index_refresh {
-                if last.elapsed() < INDEX_TTL {
-                    return;
-                }
-            }
+        if !force
+            && let Some(last) = self.last_index_refresh
+            && last.elapsed() < INDEX_TTL
+        {
+            return;
         }
         self.last_index_refresh = Some(Instant::now());
         match self.client.list() {

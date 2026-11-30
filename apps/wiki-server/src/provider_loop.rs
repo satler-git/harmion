@@ -34,6 +34,7 @@ use crate::provider::{self, NAMES, ProviderOutput};
 use crate::store::State;
 
 /// Provider registered by `connect` when `--provider-name` is omitted.
+#[cfg(test)]
 pub const DEFAULT_PROVIDER_NAME: &str = "wiki/outline";
 
 /// First reconnect delay; doubled after each consecutive failure.
@@ -125,6 +126,7 @@ pub fn registrations_for_connect(
     names.into_iter().map(registration).collect()
 }
 
+#[cfg(test)]
 pub fn registration_for_connect(
     provide: bool,
     no_provider: bool,
@@ -205,6 +207,7 @@ pub fn completion_providers(
     Ok(bindings)
 }
 
+#[cfg(test)]
 pub fn completion_provider_id(
     completion: &Value,
     expected_name: Option<&str>,
@@ -431,10 +434,10 @@ impl ProviderLoop {
                 }
                 Err(error) => {
                     eprintln!("provider: attach failed: {error}");
-                    if matches!(error, ClientError::Http(401)) {
-                        if let Err(message) = self.refresh().await {
-                            eprintln!("provider: {message}");
-                        }
+                    if matches!(error, ClientError::Http(401))
+                        && let Err(message) = self.refresh().await
+                    {
+                        eprintln!("provider: {message}");
                     }
                 }
             }

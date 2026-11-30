@@ -8,7 +8,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use harmion_wiki_core::{
     EmbeddedBlock, LinkIndex, canonical_block, outline, parse_links, scan_embedded_blocks,
@@ -61,6 +63,7 @@ struct StoreFile {
     contents: Vec<Content>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     Memory,
     Json { path: PathBuf },
@@ -328,42 +331,30 @@ impl State {
         })
     }
 
-    pub fn watch_since(&self, since: u64, timeout: Duration) -> u64 {
-        let (generation, changed) = &*self.watch;
-        let mut current = generation.lock().expect("watch lock");
-        while *current == since {
-            let (next, wait) = changed.wait_timeout(current, timeout).expect("watch lock");
-            current = next;
-            if wait.timed_out() {
-                break;
-            }
-        }
-        *current
-    }
-
     pub fn watch_handle(&self) -> Arc<(Mutex<u64>, Condvar)> {
         self.watch.clone()
     }
 
+    #[cfg(test)]
     pub fn current_generation(&self) -> u64 {
         *self.watch.0.lock().expect("watch lock")
     }
 
     pub fn search(&self, query: &str) -> Vec<Summary> {
-        if self.search.borrow().is_none() {
-            if let Ok(index) = crate::search::SearchIndex::build(&self.contents) {
-                *self.search.borrow_mut() = Some(index);
-            }
+        if self.search.borrow().is_none()
+            && let Ok(index) = crate::search::SearchIndex::build(&self.contents)
+        {
+            *self.search.borrow_mut() = Some(index);
         }
-        if let Some(index) = self.search.borrow().as_ref() {
-            if let Ok(ids) = index.search(query, 20) {
-                let items = ids
-                    .into_iter()
-                    .filter_map(|id| self.contents.get(&id).map(Summary::from))
-                    .collect::<Vec<_>>();
-                if !items.is_empty() {
-                    return items;
-                }
+        if let Some(index) = self.search.borrow().as_ref()
+            && let Ok(ids) = index.search(query, 20)
+        {
+            let items = ids
+                .into_iter()
+                .filter_map(|id| self.contents.get(&id).map(Summary::from))
+                .collect::<Vec<_>>();
+            if !items.is_empty() {
+                return items;
             }
         }
         let needle = query.to_lowercase();
@@ -700,47 +691,47 @@ impl State {
     ) -> RpcResult<Content> {
         self.ensure_writable("update_meta")?;
         let mut content = self.open(id)?;
-        if let Some(rev) = rev {
-            if content.rev != rev {
-                let fields = [
-                    title.as_ref().map(|provided| {
-                        json!({
-                            "field": {"type": "title"},
-                            "current": content.title,
-                            "provided": provided,
-                        })
-                    }),
-                    tags.as_ref().map(|provided| {
-                        json!({
-                            "field": {"type": "tags"},
-                            "current": content.tags,
-                            "provided": provided,
-                        })
-                    }),
-                    aliases.as_ref().map(|provided| {
-                        json!({
-                            "field": {"type": "aliases"},
-                            "current": content.aliases,
-                            "provided": provided,
-                        })
-                    }),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
-                let conflict = json!({
-                    "type": "revision_conflict",
-                    "id": id,
-                    "provided_rev": rev,
-                    "current_rev": content.rev,
-                    "current_updated_label": content.updated_label,
-                    "fields": fields,
-                    "resolution": "review the changed fields, merge manually, then retry with current_rev",
-                    "ancestor_available": false,
-                });
-                self.set_conflict(id, conflict.clone());
-                return Err(RpcError::conflict("revision conflict").with_data(conflict));
-            }
+        if let Some(rev) = rev
+            && content.rev != rev
+        {
+            let fields = [
+                title.as_ref().map(|provided| {
+                    json!({
+                        "field": {"type": "title"},
+                        "current": content.title,
+                        "provided": provided,
+                    })
+                }),
+                tags.as_ref().map(|provided| {
+                    json!({
+                        "field": {"type": "tags"},
+                        "current": content.tags,
+                        "provided": provided,
+                    })
+                }),
+                aliases.as_ref().map(|provided| {
+                    json!({
+                        "field": {"type": "aliases"},
+                        "current": content.aliases,
+                        "provided": provided,
+                    })
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            let conflict = json!({
+                "type": "revision_conflict",
+                "id": id,
+                "provided_rev": rev,
+                "current_rev": content.rev,
+                "current_updated_label": content.updated_label,
+                "fields": fields,
+                "resolution": "review the changed fields, merge manually, then retry with current_rev",
+                "ancestor_available": false,
+            });
+            self.set_conflict(id, conflict.clone());
+            return Err(RpcError::conflict("revision conflict").with_data(conflict));
         }
         if let Backend::Node(node) = &mut self.backend {
             node.update_meta(
@@ -1940,6 +1931,7 @@ mod tests {
         assert!(waiter.join().unwrap() > generation);
     }
 
+    #[test]
     fn raw_export_import_round_trip() {
         let source = State::load(None).unwrap();
         let dir = temp_dir("roundtrip-import");
@@ -1955,7 +1947,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
     #[test]
     fn save_conflict_exposes_field_candidates() {
         let mut state = State::load(None).unwrap();
@@ -2000,6 +1991,7 @@ mod tests {
         assert_eq!(fields[0]["provided"], "mine");
     }
 
+    #[test]
     fn status_counts_all_content_types() {
         let state = sample_state();
         let status = state.status();

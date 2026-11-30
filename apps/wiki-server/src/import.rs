@@ -85,28 +85,28 @@ fn parse(raw: &str, path: &Path) -> Option<Content> {
     let mut language = None::<String>;
     let mut kinds = Vec::new();
     let mut body_start = 0usize;
-    if let Some(rest) = raw.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---\n") {
-            let frontmatter = &rest[..end];
-            for line in frontmatter.lines() {
-                let Some((key, value)) = line.split_once(':') else {
-                    continue;
-                };
-                let value = value.trim().trim_matches('"').trim_matches('\'').to_owned();
-                match key.trim() {
-                    "id" | "harmion_id" if !value.is_empty() => id = Some(value),
-                    "title" => title = value,
-                    "type" => content_type = value,
-                    "tags" => tags = list(&value),
-                    "aliases" => aliases = list(&value),
-                    "format" | "snippet_format" => format = Some(value),
-                    "language" | "snippet_language" => language = Some(value),
-                    "kinds" | "snippet_kinds" => kinds = list(&value),
-                    _ => {}
-                }
+    if let Some(rest) = raw.strip_prefix("---\n")
+        && let Some(end) = rest.find("\n---\n")
+    {
+        let frontmatter = &rest[..end];
+        for line in frontmatter.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim().trim_matches('"').trim_matches('\'').to_owned();
+            match key.trim() {
+                "id" | "harmion_id" if !value.is_empty() => id = Some(value),
+                "title" => title = value,
+                "type" => content_type = value,
+                "tags" => tags = list(&value),
+                "aliases" => aliases = list(&value),
+                "format" | "snippet_format" => format = Some(value),
+                "language" | "snippet_language" => language = Some(value),
+                "kinds" | "snippet_kinds" => kinds = list(&value),
+                _ => {}
             }
-            body_start = 4 + end + 5;
         }
+        body_start = 4 + end + 5;
     }
     let body = raw.get(body_start..).unwrap_or(raw).to_owned();
     if body.trim().is_empty() {

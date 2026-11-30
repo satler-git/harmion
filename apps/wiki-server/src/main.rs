@@ -831,7 +831,6 @@ fn stop_on_signal(stop: Arc<AtomicBool>, socket: PathBuf) {
                     result = tokio::signal::ctrl_c() => {
                         if let Err(error) = result {
                             eprintln!("signal: cannot watch SIGINT: {error}");
-                            return;
                         }
                     }
                     _ = terminate.recv() => {}

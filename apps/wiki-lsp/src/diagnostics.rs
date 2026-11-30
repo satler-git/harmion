@@ -137,10 +137,10 @@ fn canonical_fence_ids(text: &str) -> Vec<(usize, usize, String)> {
         let info = line[info_start - line_start..]
             .trim_end_matches(['\r', '\n'])
             .trim();
-        if let Ok(spec) = parse_info(info, line_index + 1) {
-            if let Some(id) = spec.id {
-                found.push((info_start, line_end, id));
-            }
+        if let Ok(spec) = parse_info(info, line_index + 1)
+            && let Some(id) = spec.id
+        {
+            found.push((info_start, line_end, id));
         }
     }
     found

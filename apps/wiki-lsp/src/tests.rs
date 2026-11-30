@@ -26,8 +26,7 @@ fn run_lsp(messages: Vec<Value>, socket: PathBuf) -> (i32, Vec<Value>) {
     let input = frame(&messages);
     let mut output = Vec::new();
     let server = LspServer::new(Cursor::new(input), &mut output, socket);
-    let (code, writer) = server.run().expect("run lsp");
-    drop(writer);
+    let (code, _) = server.run().expect("run lsp");
 
     let mut reader = Cursor::new(output);
     let mut frames = Vec::new();
@@ -71,7 +70,7 @@ fn shutdown_and_exit() -> Vec<Value> {
     ]
 }
 
-fn response<'a>(frames: &'a [Value], id: u64) -> &'a Value {
+fn response(frames: &[Value], id: u64) -> &Value {
     frames
         .iter()
         .find(|message| message.get("id").and_then(Value::as_u64) == Some(id))
@@ -121,7 +120,7 @@ fn server_client_reads_list_search_open_and_backlinks() {
     assert_eq!(opened.language.as_deref(), Some("ledger"));
 
     let backlinks = client
-        .workspace_backlinks(&GOALS_ID)
+        .workspace_backlinks(GOALS_ID)
         .expect("workspace backlinks");
     assert!(
         backlinks.iter().any(|content| content.id == PAGE_ID),

@@ -455,7 +455,6 @@ fn spawn_signal_quit() {
                     result = tokio::signal::ctrl_c() => {
                         if let Err(error) = result {
                             eprintln!("mote-hud: cannot watch SIGINT: {error}");
-                            return;
                         }
                     }
                     _ = terminate.recv() => {}
@@ -518,11 +517,11 @@ fn layer_view(
                     ui.confirm_delete.set(!ui.confirm_delete.get());
                 }
                 Key::Named(NamedKey::Enter) => {
-                    if ui.confirm_delete.get() {
-                        if let Some(id) = ui.confirm.get() {
-                            session.delete(&id);
-                            ui.detail.set(None);
-                        }
+                    if ui.confirm_delete.get()
+                        && let Some(id) = ui.confirm.get()
+                    {
+                        session.delete(&id);
+                        ui.detail.set(None);
                     }
                     ui.confirm.set(None);
                     ui.confirm_delete.set(false);
@@ -966,7 +965,6 @@ fn hud_overlays(
 ) -> impl IntoView {
     let session = session.clone();
     let show_any = {
-        let ui = ui;
         move || {
             ui.command.get()
                 || ui.confirm.get().is_some()
@@ -1192,7 +1190,7 @@ fn header(label: Text, count: Text, ui: UiState) -> Div {
                 .items_center()
                 .gap(8.0_f32)
                 .px(12.0_f32)
-                .child(icon(&icons::SEARCH, 15.0_f32).text_color(rgb(TEXT_MUTED)))
+                .child(icon(icons::SEARCH, 15.0_f32).text_color(rgb(TEXT_MUTED)))
                 .child(
                     text_input()
                         .placeholder("検索")
@@ -1253,7 +1251,7 @@ fn header(label: Text, count: Text, ui: UiState) -> Div {
                 })
                 .child(label)
                 .child(count)
-                .child(icon(&icons::CHEVRON_RIGHT, 12.0_f32).text_color(rgb(TEXT_MUTED))),
+                .child(icon(icons::CHEVRON_RIGHT, 12.0_f32).text_color(rgb(TEXT_MUTED))),
         )
         .child(
             div()
@@ -1266,7 +1264,7 @@ fn header(label: Text, count: Text, ui: UiState) -> Div {
                 .justify_center()
                 .cursor(CursorIcon::Pointer)
                 .on_click(move |_| ui.capture_open.set(true))
-                .child(icon(&icons::ADD, 16.0_f32).text_color(rgb(ACCENT))),
+                .child(icon(icons::ADD, 16.0_f32).text_color(rgb(ACCENT))),
         )
 }
 
@@ -1368,7 +1366,7 @@ fn entries(model: &Model) -> Vec<Entry<'_>> {
             kind: EntryKind::Capture(capture),
         });
     }
-    entries.sort_by(|left, right| right.micros.cmp(&left.micros));
+    entries.sort_by_key(|left| std::cmp::Reverse(left.micros));
     entries
 }
 
@@ -1388,6 +1386,7 @@ fn filtered_entries<'a>(model: &'a Model, query: &str, filter: FilterMode) -> Ve
     entries
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ListItem {
     Node(Div, f32),
     Entry(usize, f32),
@@ -1656,7 +1655,7 @@ fn grouped(value: usize) -> String {
     let digits = value.to_string();
     let mut grouped = String::new();
     for (index, character) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             grouped.push(',');
         }
         grouped.push(character);
@@ -1713,7 +1712,7 @@ fn row(item: &Row) -> Div {
                 .flex_row()
                 .items_center()
                 .gap(5.0_f32)
-                .child(icon(&icons::REPLY, 11.0_f32).text_color(rgb(TEXT_MUTED)))
+                .child(icon(icons::REPLY, 11.0_f32).text_color(rgb(TEXT_MUTED)))
                 .child(
                     ui_text(parent.clone(), 10.0, TEXT_MUTED).line_height(LineHeight::Px(16.0_f32)),
                 ),
@@ -1737,10 +1736,10 @@ fn row(item: &Row) -> Div {
         trailer = trailer.child(mono_text(words.clone(), 10.5, TEXT_MUTED));
     }
     if item.pin {
-        trailer = trailer.child(icon(&icons::BOOKMARK, 14.0_f32).text_color(rgb(TEXT_SECONDARY)));
+        trailer = trailer.child(icon(icons::BOOKMARK, 14.0_f32).text_color(rgb(TEXT_SECONDARY)));
     }
     if item.archived {
-        trailer = trailer.child(icon(&icons::ARCHIVE, 13.0_f32).text_color(rgb(TEXT_MUTED)));
+        trailer = trailer.child(icon(icons::ARCHIVE, 13.0_f32).text_color(rgb(TEXT_MUTED)));
     }
     if item.pending {
         trailer = trailer.child(mono_text("未送信", 9.5, WARNING));
@@ -1878,7 +1877,7 @@ fn action_bar_live(session: &Session, ui: UiState, layer: Rc<RefCell<Option<Laye
                     let search = menu_ui.command_search;
                     request_frame(move |_| search.focus());
                 })
-                .child(icon(&icons::MORE_HORIZ, 16.0_f32).text_color(rgb(TEXT_MUTED))),
+                .child(icon(icons::MORE_HORIZ, 16.0_f32).text_color(rgb(TEXT_MUTED))),
         )
         .child(div().flex_1())
         .child(
@@ -1964,7 +1963,7 @@ fn action_bar() -> Div {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(&icons::MORE_HORIZ, 16.0_f32).text_color(rgb(TEXT_MUTED))),
+                .child(icon(icons::MORE_HORIZ, 16.0_f32).text_color(rgb(TEXT_MUTED))),
         )
         .child(div().flex_1())
         .child(
@@ -2329,7 +2328,7 @@ fn process_sheet(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerH
                             ui.process.set(false);
                             ui.root.focus();
                         })
-                        .child(icon(&icons::CLOSE, 16.0_f32).text_color(rgb(TEXT_MUTED))),
+                        .child(icon(icons::CLOSE, 16.0_f32).text_color(rgb(TEXT_MUTED))),
                 ),
         )
         .child(rows)
@@ -2546,7 +2545,7 @@ fn help_sheet(ui: UiState) -> Div {
                             ui.help.set(false);
                             ui.root.focus();
                         })
-                        .child(icon(&icons::CLOSE, 16.0_f32).text_color(rgb(TEXT_MUTED))),
+                        .child(icon(icons::CLOSE, 16.0_f32).text_color(rgb(TEXT_MUTED))),
                 ),
         )
         .child(body)
@@ -2591,7 +2590,7 @@ fn command_menu(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHa
                         .items_center()
                         .gap(8.0_f32)
                         .px(12.0_f32)
-                        .child(icon(&icons::SEARCH, 14.0_f32).text_color(rgb(TEXT_MUTED)))
+                        .child(icon(icons::SEARCH, 14.0_f32).text_color(rgb(TEXT_MUTED)))
                         .child(
                             text_input()
                                 .placeholder("アクションを検索")
@@ -2810,7 +2809,7 @@ fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHa
                         .on_click(move |_| {
                             ui.detail.set(None);
                         })
-                        .child(icon(&icons::ARROW_BACK, 16.0_f32).text_color(rgb(TEXT_SECONDARY))),
+                        .child(icon(icons::ARROW_BACK, 16.0_f32).text_color(rgb(TEXT_SECONDARY))),
                 )
                 .child(
                     text(move || ui.filter.get().label().to_owned())
@@ -2829,7 +2828,7 @@ fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHa
                             let search = ui.command_search;
                             request_frame(move |_| search.focus());
                         })
-                        .child(icon(&icons::MORE_HORIZ, 16.0_f32).text_color(rgb(TEXT_MUTED))),
+                        .child(icon(icons::MORE_HORIZ, 16.0_f32).text_color(rgb(TEXT_MUTED))),
                 ),
         )
         .child(body)
@@ -2855,7 +2854,6 @@ fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHa
                 .items_center()
                 .gap(10.0_f32)
                 .child({
-                    let ui = ui;
                     let id = capture.id.clone();
                     div()
                         .h(30.0_f32)
@@ -2873,7 +2871,6 @@ fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHa
                     let session = session.clone();
                     let id = capture.id.clone();
                     let archived = capture.archived;
-                    let ui = ui;
                     div()
                         .h(30.0_f32)
                         .px(11.0_f32)
@@ -3056,7 +3053,7 @@ fn bench_list(count: usize) {
 // ---------------------------------------------------------------------------
 
 fn fixture_model() -> Model {
-    let views = vec![
+    let views = [
         fixture_view(
             0x11,
             "明日の打ち合わせ、資料は共有済み。先方の希望で14時からに変更。",
@@ -3280,7 +3277,7 @@ fn compose_sheet(
                             let close = close.clone();
                             move |_| close()
                         })
-                        .child(icon(&icons::CLOSE, 16.0_f32).text_color(rgb(TEXT_MUTED))),
+                        .child(icon(icons::CLOSE, 16.0_f32).text_color(rgb(TEXT_MUTED))),
                 ),
         );
     if let Some(quote) = quote {

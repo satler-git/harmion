@@ -710,7 +710,7 @@ impl NodeRuntime {
                 let now = host.now_micros();
                 let credential = harmion_node::access::Credential::from_bytes(secret);
                 if !harmion_node::access::permissions(store, &credential, now)?.is_administrator() {
-                    return Err(harmion_node::Error::Forbidden.into());
+                    return Err(harmion_node::Error::Forbidden);
                 }
                 let recovery = host.random_bytes()?;
                 let id = host.random_bytes()?;
