@@ -26,6 +26,8 @@ mod assets {
 const BOOTSTRAP_TTL: Duration = Duration::from_secs(120);
 const SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 const SESSION_IDLE: Duration = Duration::from_secs(10 * 60);
+/// How long a shutdown lets in-flight requests finish before closing them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 pub(crate) struct State {
     client: Client,
@@ -161,14 +163,14 @@ pub(crate) async fn run(
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let slots = Arc::new(Semaphore::new(16));
     let mut connections = JoinSet::new();
-    let shutdown = tokio::signal::ctrl_c();
+    let (stop, connection_stop) = tokio::sync::watch::channel(false);
+    let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
-    loop {
+    let outcome = loop {
         let socket = tokio::select! {
             result = &mut shutdown => {
                 tracing::info!(connections = connections.len(), "shutdown requested");
-                connections.shutdown().await;
-                return result;
+                break result;
             },
             Some(_) = connections.join_next(), if !connections.is_empty() => continue,
             incoming = listener.accept() => incoming?.0,
@@ -178,17 +180,22 @@ pub(crate) async fn run(
             continue;
         };
         let (acceptor, state) = (acceptor.clone(), state.clone());
+        let mut connection_stop = connection_stop.clone();
         connections.spawn(async move {
             let _permit = permit;
             let _ = timeout(Duration::from_secs(150), async move {
-                let stream = match acceptor.accept(socket).await {
+                let stream = tokio::select! {
+                    result = acceptor.accept(socket) => result,
+                    _ = connection_stop.changed() => return,
+                };
+                let stream = match stream {
                     Ok(stream) => stream,
                     Err(error) => {
                         tracing::debug!(%error, "TLS handshake failed");
                         return;
                     }
                 };
-                if let Err(error) = hyper::server::conn::http1::Builder::new()
+                let conn = hyper::server::conn::http1::Builder::new()
                     .max_headers(24)
                     .max_buf_size(16 * 1024)
                     .serve_connection(
@@ -229,14 +236,64 @@ pub(crate) async fn run(
                                 })
                             }
                         }),
-                    )
-                    .await
-                {
-                    tracing::debug!(%error, "HTTP connection error");
+                    );
+                tokio::pin!(conn);
+                tokio::select! {
+                    result = conn.as_mut() => {
+                        if let Err(error) = result {
+                            tracing::debug!(%error, "HTTP connection error");
+                        }
+                    }
+                    _ = connection_stop.changed() => {
+                        // Finish the response in flight, then close. An idle
+                        // keep-alive connection has nothing left to finish.
+                        conn.as_mut().graceful_shutdown();
+                        if let Err(error) = conn.await {
+                            tracing::debug!(%error, "HTTP connection error during shutdown");
+                        }
+                    }
                 }
             })
             .await;
         });
+    };
+    // Stop accepting before in-flight requests finish, so no new client is
+    // queued behind a server that is already closing.
+    drop(listener);
+    drain_connections(&stop, &mut connections).await;
+    outcome
+}
+
+/// Let in-flight requests finish, then close what is left. A connection that
+/// is still busy past the grace period is aborted.
+async fn drain_connections(stop: &tokio::sync::watch::Sender<bool>, connections: &mut JoinSet<()>) {
+    let _ = stop.send(true);
+    let drained = timeout(SHUTDOWN_GRACE, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!(
+            connections = connections.len(),
+            "shutdown grace elapsed; closing connections"
+        );
+        connections.shutdown().await;
+    }
+}
+
+async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
     }
 }
 

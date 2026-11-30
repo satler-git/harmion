@@ -19,7 +19,7 @@ unicode-normalization = "0.1"
 sha2 = "0.10"
 harmion-wiki-core = { path = "../../crates/wiki-core" }
 harmion-client = { path = "../../crates/client" }
-tokio = { version = "1", features = ["rt", "time", "net"] }
+tokio = { version = "1", features = ["rt", "time", "net", "signal", "sync"] }
 
 [lints]
 workspace = true

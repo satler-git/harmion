@@ -48,6 +48,7 @@ niri keybind ──spawn──> mote-hud toggle ──socket──> mote-hud dae
 - フォーカスを失ったら閉じる（`Focused(false)`）。キーボード Exclusive のまま他のウィンドウをクリックした時に HUD が残らないようにする。P0 でイベントが来ない場合は `OnDemand` か、出力全体の透明な入力面に切り替える。
 - 表示先は niri IPC の focused output。取れない場合はプライマリ。
 - 最後の surface を閉じてもデーモンは残る。30分使われなければ終了し、次の召喚でキャッシュから即復帰する。
+- `quit` コマンド、SIGINT、SIGTERM のいずれでも layer を閉じて `Shell::run` から戻り、socket を削除して終了する。コンポジタ断でも socket を残さない。
 
 **常駐にする理由。** niri はアプリ内グローバルホットキーを持てないため、召喚のたびにプロセスを起動すると wgpu の初期化を毎回払う。デーモンはデータと surface の生成コストだけを払う。メモリは P0 で実測し、200MB を超えるなら起動のたびに終了する方式へ切り替える。
 

@@ -18,11 +18,14 @@ mod slug;
 mod store;
 mod transclude;
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -699,28 +702,155 @@ fn serve(
         status["persistence"].as_str().unwrap_or("-")
     );
     let state = Arc::new(Mutex::new(state));
+    let stop = Arc::new(AtomicBool::new(false));
+    stop_on_signal(Arc::clone(&stop), path.to_path_buf());
     // The startup snapshot is complete; the Provider loop serves invocations
     // from it and never performs node writes.
-    if let Some(dir) = provider_dir {
-        provider_loop::spawn(dir, Arc::clone(&state));
-    }
+    let (provider_stop, provider_watch) = tokio::sync::watch::channel(false);
+    let provider_threads = match provider_dir {
+        Some(dir) => provider_loop::spawn(dir, Arc::clone(&state), provider_watch),
+        None => Vec::new(),
+    };
 
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(stream) => stream,
+    let clients = Arc::new(Mutex::new(Clients::default()));
+    let mut handlers = Vec::new();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
             Err(error) => {
                 eprintln!("accept failed: {error}");
                 continue;
             }
         };
+        // `stop_on_signal` wakes the blocking accept with a throwaway
+        // connection; this one is not a client.
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let id = match clients.lock().expect("clients lock").register(&stream) {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("client failed: {error}");
+                continue;
+            }
+        };
         let state = Arc::clone(&state);
-        thread::spawn(move || {
-            if let Err(error) = handle_client(stream, state) {
+        let clients = Arc::clone(&clients);
+        let stop = Arc::clone(&stop);
+        handlers.push(thread::spawn(move || {
+            if let Err(error) = handle_client(stream, state, stop) {
                 eprintln!("client failed: {error}");
             }
-        });
+            clients.lock().expect("clients lock").unregister(id);
+        }));
     }
+    // No new clients. Requests already being served keep their connection
+    // until they finish; a client blocked in `read_line` is woken by the
+    // socket shutdown, so the handlers join without waiting for idle clients.
+    let _ = fs::remove_file(path);
+    clients.lock().expect("clients lock").shutdown_all();
+    join_handlers(handlers);
+    provider_loop::shutdown(provider_stop, provider_threads);
+    eprintln!("wiki-server stopped");
     Ok(())
+}
+
+/// Join request handlers, but only for a bounded time: a handler in the middle
+/// of a long local operation must not hold the process open.
+fn join_handlers(handlers: Vec<thread::JoinHandle<()>>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for handler in handlers {
+        while !handler.is_finished() {
+            if Instant::now() >= deadline {
+                eprintln!("client failed: a request handler did not stop; leaving it to exit");
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = handler.join();
+    }
+}
+
+/// Connections a shutdown must close. Without this, an idle client keeps its
+/// handler thread blocked in `read_line` while the process tries to exit.
+#[derive(Default)]
+struct Clients {
+    next_id: u64,
+    open: HashMap<u64, UnixStream>,
+}
+
+impl Clients {
+    fn register(&mut self, stream: &UnixStream) -> std::io::Result<u64> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.open.insert(id, stream.try_clone()?);
+        Ok(id)
+    }
+
+    fn unregister(&mut self, id: u64) {
+        self.open.remove(&id);
+    }
+
+    fn shutdown_all(&mut self) {
+        for (_, stream) in self.open.drain() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Set `stop` on SIGINT or SIGTERM. The accept loop is blocking, so the signal
+/// thread also connects once to wake it.
+fn stop_on_signal(stop: Arc<AtomicBool>, socket: PathBuf) {
+    thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("signal: cannot build the runtime: {error}");
+                return;
+            }
+        };
+        runtime.block_on(async {
+            #[cfg(unix)]
+            {
+                let mut terminate =
+                    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    {
+                        Ok(terminate) => terminate,
+                        Err(error) => {
+                            eprintln!("signal: cannot watch SIGTERM: {error}");
+                            return;
+                        }
+                    };
+                tokio::select! {
+                    result = tokio::signal::ctrl_c() => {
+                        if let Err(error) = result {
+                            eprintln!("signal: cannot watch SIGINT: {error}");
+                            return;
+                        }
+                    }
+                    _ = terminate.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Err(error) = tokio::signal::ctrl_c().await {
+                    eprintln!("signal: cannot watch SIGINT: {error}");
+                    return;
+                }
+            }
+        });
+        stop.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while UnixStream::connect(&socket).is_err() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
 }
 
 #[derive(Debug, Deserialize)]
@@ -731,7 +861,11 @@ struct Request {
     params: Value,
 }
 
-fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
+fn handle_client(
+    mut stream: UnixStream,
+    state: Arc<Mutex<State>>,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     loop {
@@ -754,12 +888,17 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) -> std::io::R
             continue;
         }
         let response = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => dispatch(&state, request),
+            Ok(request) => dispatch(&state, request, &stop),
             Err(error) => json!({
                 "id": null,
                 "error": { "code": 400, "message": format!("invalid request: {error}") }
             }),
         };
+        // The socket is already shut down during a stop request; writing would
+        // only report a broken pipe.
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         let mut bytes = serde_json::to_vec(&response).expect("response serializes");
         bytes.push(b'\n');
         stream.write_all(&bytes)?;
@@ -768,16 +907,20 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) -> std::io::R
     Ok(())
 }
 
-fn dispatch(state: &Arc<Mutex<State>>, request: Request) -> Value {
+fn dispatch(state: &Arc<Mutex<State>>, request: Request, stop: &AtomicBool) -> Value {
     let request_id = request.id;
-    let result = dispatch_result(state, &request);
+    let result = dispatch_result(state, &request, stop);
     match result {
         Ok(result) => json!({ "id": request_id, "result": result }),
         Err(error) => error.to_json(request_id),
     }
 }
 
-fn dispatch_result(state: &Arc<Mutex<State>>, request: &Request) -> RpcResult<Value> {
+fn dispatch_result(
+    state: &Arc<Mutex<State>>,
+    request: &Request,
+    stop: &AtomicBool,
+) -> RpcResult<Value> {
     let params = &request.params;
     match request.method.as_str() {
         "list" => {
@@ -946,10 +1089,16 @@ fn dispatch_result(state: &Arc<Mutex<State>>, request: &Request) -> RpcResult<Va
             let watch = state.lock().expect("state lock").watch_handle();
             let (generation, changed) = &*watch;
             let mut current = generation.lock().expect("watch lock");
-            while *current == since {
-                let (next, wait) = changed.wait_timeout(current, timeout).expect("watch lock");
+            // Wait in slices so a shutdown does not have to wait for the whole
+            // long-poll timeout before the handler can exit.
+            let deadline = Instant::now() + timeout;
+            while *current == since && !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let (next, wait) = changed
+                    .wait_timeout(current, remaining.min(Duration::from_millis(100)))
+                    .expect("watch lock");
                 current = next;
-                if wait.timed_out() {
+                if wait.timed_out() && Instant::now() >= deadline {
                     break;
                 }
             }

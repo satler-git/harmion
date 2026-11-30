@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harmion_client::protocol::interpreter::{
     CONTRACT_VERSION, DefaultQuery, Display, ProviderFailure, ProviderId, ProviderRegistration,
@@ -25,6 +25,7 @@ use harmion_client::protocol::interpreter::{
 use harmion_client::protocol::{self, ConnectionInfo};
 use harmion_client::{Error as ClientError, OAuthTokenClient, ProviderClient, ProviderEvent};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio::time::sleep;
 
 use crate::auth::{self, Credentials, ProviderBinding};
@@ -280,7 +281,12 @@ pub fn reconnect_delay(attempt: u32) -> Duration {
 /// Load the persisted provider registration and start the attach loop on its own
 /// thread. A missing credential provider ID is not fatal for `serve`: the local
 /// JSON-RPC endpoint still works, and the reason is printed for the operator.
-pub fn spawn(dir: PathBuf, state: Arc<Mutex<State>>) -> Vec<thread::JoinHandle<()>> {
+/// `stop` asks every loop to close its node connection and return.
+pub fn spawn(
+    dir: PathBuf,
+    state: Arc<Mutex<State>>,
+    stop: watch::Receiver<bool>,
+) -> Vec<thread::JoinHandle<()>> {
     let credentials = match Credentials::load(&dir) {
         Ok(credentials) => credentials,
         Err(error) => {
@@ -326,6 +332,7 @@ pub fn spawn(dir: PathBuf, state: Arc<Mutex<State>>) -> Vec<thread::JoinHandle<(
         let info = info.clone();
         let dir = dir.clone();
         let state = Arc::clone(&state);
+        let stop = stop.clone();
         handles.push(thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -344,6 +351,7 @@ pub fn spawn(dir: PathBuf, state: Arc<Mutex<State>>) -> Vec<thread::JoinHandle<(
                     provider_id,
                     credentials,
                     state,
+                    stop,
                 }
                 .run(),
             );
@@ -352,18 +360,43 @@ pub fn spawn(dir: PathBuf, state: Arc<Mutex<State>>) -> Vec<thread::JoinHandle<(
     handles
 }
 
+/// Ask every attach loop to stop and wait a bounded time for their close
+/// frames. A loop still inside a network call is detached: the process is about
+/// to exit, and the node expires the connection on its own.
+pub fn shutdown(stop: watch::Sender<bool>, handles: Vec<thread::JoinHandle<()>>) {
+    let _ = stop.send(true);
+    if handles.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for handle in handles {
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                eprintln!("provider: an attach loop did not stop; leaving it to process exit");
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = handle.join();
+    }
+}
+
 struct ProviderLoop {
     dir: PathBuf,
     info: ConnectionInfo,
     provider_id: ProviderId,
     credentials: Credentials,
     state: Arc<Mutex<State>>,
+    stop: watch::Receiver<bool>,
 }
 
 impl ProviderLoop {
     async fn run(mut self) {
         let mut failures = 0u32;
         loop {
+            if *self.stop.borrow() {
+                return;
+            }
             if self.credentials.needs_refresh(auth::now_seconds())
                 && let Err(message) = self.refresh().await
             {
@@ -380,10 +413,21 @@ impl ProviderLoop {
                 Ok(mut client) => {
                     failures = 0;
                     eprintln!("provider: attached");
-                    if let Err(error) = self.serve(&mut client).await {
-                        eprintln!("provider: connection ended: {error}");
+                    let mut stop = self.stop.clone();
+                    // `serve` blocks on the node; a stop request must interrupt it
+                    // so the node sees the Provider close instead of a dropped peer.
+                    tokio::select! {
+                        result = self.serve(&mut client) => {
+                            if let Err(error) = result {
+                                eprintln!("provider: connection ended: {error}");
+                            }
+                        }
+                        _ = stop.changed() => {}
                     }
                     let _ = client.close().await;
+                    if *stop.borrow() {
+                        return;
+                    }
                 }
                 Err(error) => {
                     eprintln!("provider: attach failed: {error}");
@@ -397,7 +441,11 @@ impl ProviderLoop {
             let delay = reconnect_delay(failures);
             failures = failures.saturating_add(1);
             eprintln!("provider: reconnecting in {delay:?}");
-            sleep(delay).await;
+            let mut stop = self.stop.clone();
+            tokio::select! {
+                _ = sleep(delay) => {}
+                _ = stop.changed() => return,
+            }
         }
     }
 

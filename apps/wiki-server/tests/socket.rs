@@ -15,6 +15,28 @@ struct Server {
     socket: PathBuf,
 }
 
+impl Server {
+    /// Stop the server the way a session manager does, and wait for it.
+    fn stop(mut self) -> std::process::ExitStatus {
+        let sent = Command::new("kill")
+            .arg("-TERM")
+            .arg(self.child.id().to_string())
+            .status()
+            .expect("send SIGTERM");
+        assert!(sent.success(), "kill failed: {sent:?}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait().expect("wait for wiki-server") {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        panic!("wiki-server did not stop after SIGTERM");
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -405,4 +427,46 @@ fn watch_blocks_until_a_mutation_and_returns_new_generation() {
             .as_array()
             .is_some_and(|items| !items.is_empty())
     );
+}
+
+#[test]
+fn sigterm_stops_gracefully_removes_the_socket_and_releases_watchers() {
+    let root = temp_root();
+    let server = start(&root);
+    let socket = server.socket.clone();
+    assert!(
+        ok(&socket, "list", json!({}))["items"].is_array(),
+        "the server should answer before the stop request"
+    );
+
+    let watcher_socket = socket.clone();
+    let watcher = std::thread::spawn(move || {
+        let mut stream = UnixStream::connect(&watcher_socket).expect("connect watcher");
+        let request = json!({
+            "id": 2,
+            "method": "watch",
+            "params": { "since": 0, "timeout_ms": 30_000 },
+        });
+        let mut bytes = serde_json::to_vec(&request).unwrap();
+        bytes.push(b'\n');
+        stream.write_all(&bytes).unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+
+    let status = server.stop();
+    assert!(status.success(), "wiki-server exited with {status:?}");
+    assert!(
+        !socket.exists(),
+        "socket {} was left behind",
+        socket.display()
+    );
+    assert_eq!(
+        watcher.join().expect("watcher"),
+        0,
+        "the watch request should end with EOF instead of its timeout"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

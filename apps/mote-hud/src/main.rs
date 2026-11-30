@@ -359,65 +359,118 @@ fn daemon() {
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
 
     let session = Session::start(None);
-    Shell::new()
-        .namespace("mote-hud")
-        .run(move || {
-            let layer: Rc<RefCell<Option<LayerHandle>>> = Rc::new(RefCell::new(None));
-            let layer_for_channel = layer.clone();
-            let session = session.clone();
-            let sender = ui_channel(move |message: Message| {
-                let open = layer_for_channel
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|handle| handle.is_open());
-                if open {
-                    if let Some(handle) = layer_for_channel.borrow().as_ref() {
-                        handle.close();
-                    }
-                    if matches!(message, Message::Toggle | Message::Close | Message::Quit) {
-                        if matches!(message, Message::Quit) {
-                            quit();
-                        }
-                        return;
-                    }
+    spawn_signal_quit();
+    let result = Shell::new().namespace("mote-hud").run(move || {
+        let layer: Rc<RefCell<Option<LayerHandle>>> = Rc::new(RefCell::new(None));
+        let layer_for_channel = layer.clone();
+        let session = session.clone();
+        let sender = ui_channel(move |message: Message| {
+            let open = layer_for_channel
+                .borrow()
+                .as_ref()
+                .is_some_and(|handle| handle.is_open());
+            if open {
+                if let Some(handle) = layer_for_channel.borrow().as_ref() {
+                    handle.close();
                 }
-                if matches!(message, Message::Quit) {
-                    quit();
+                if matches!(message, Message::Toggle | Message::Close | Message::Quit) {
+                    if matches!(message, Message::Quit) {
+                        quit();
+                    }
                     return;
                 }
-                let mode = match message {
-                    Message::Capture => Mode::Capture,
-                    Message::Toggle | Message::Open | Message::Close | Message::Quit => Mode::List,
+            }
+            if matches!(message, Message::Quit) {
+                quit();
+                return;
+            }
+            let mode = match message {
+                Message::Capture => Mode::Capture,
+                Message::Toggle | Message::Open | Message::Close | Message::Quit => Mode::List,
+            };
+            session.refresh();
+            let view_session = session.clone();
+            let view_layer = layer.clone();
+            let last_seen = mark_last_seen();
+            let handle = open_layer(options(mode), move || {
+                layer_view(mode, view_session, UiState::new(last_seen), view_layer)
+            });
+            *layer_for_channel.borrow_mut() = Some(handle);
+        });
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut line = String::new();
+                let _ = BufReader::new(&mut stream).read_line(&mut line);
+                let message = match line.trim() {
+                    "capture" => Some(Message::Capture),
+                    "open" => Some(Message::Open),
+                    "close" => Some(Message::Close),
+                    "quit" => Some(Message::Quit),
+                    "toggle" => Some(Message::Toggle),
+                    _ => None,
                 };
-                session.refresh();
-                let view_session = session.clone();
-                let view_layer = layer.clone();
-                let last_seen = mark_last_seen();
-                let handle = open_layer(options(mode), move || {
-                    layer_view(mode, view_session, UiState::new(last_seen), view_layer)
-                });
-                *layer_for_channel.borrow_mut() = Some(handle);
-            });
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { continue };
-                    let mut line = String::new();
-                    let _ = BufReader::new(&mut stream).read_line(&mut line);
-                    let message = match line.trim() {
-                        "capture" => Some(Message::Capture),
-                        "open" => Some(Message::Open),
-                        "close" => Some(Message::Close),
-                        "quit" => Some(Message::Quit),
-                        "toggle" => Some(Message::Toggle),
-                        _ => None,
-                    };
-                    if let Some(message) = message {
-                        sender.send(message);
-                    }
+                if let Some(message) = message {
+                    sender.send(message);
                 }
-            });
-        })
-        .expect("the HUD shell");
+            }
+        });
+    });
+    // The layer surface is gone. Remove the endpoint so the next `mote-hud
+    // toggle` starts a fresh daemon instead of finding this dead one.
+    let _ = std::fs::remove_file(&path);
+    if let Err(error) = result {
+        eprintln!("mote-hud: {error}");
+        std::process::exit(1);
+    }
+}
+
+/// Close the HUD the same way the `quit` command does when a session manager
+/// asks the daemon to stop with SIGINT or SIGTERM.
+fn spawn_signal_quit() {
+    std::thread::spawn(|| {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("mote-hud: cannot build the signal runtime: {error}");
+                return;
+            }
+        };
+        runtime.block_on(async {
+            #[cfg(unix)]
+            {
+                let mut terminate =
+                    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    {
+                        Ok(terminate) => terminate,
+                        Err(error) => {
+                            eprintln!("mote-hud: cannot watch SIGTERM: {error}");
+                            return;
+                        }
+                    };
+                tokio::select! {
+                    result = tokio::signal::ctrl_c() => {
+                        if let Err(error) = result {
+                            eprintln!("mote-hud: cannot watch SIGINT: {error}");
+                            return;
+                        }
+                    }
+                    _ = terminate.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Err(error) = tokio::signal::ctrl_c().await {
+                    eprintln!("mote-hud: cannot watch SIGINT: {error}");
+                    return;
+                }
+            }
+        });
+        quit();
+    });
 }
 
 fn options(mode: Mode) -> LayerOptions {

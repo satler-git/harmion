@@ -594,3 +594,13 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - 2026-11-22、失効した OAuth refresh token に代えて、1Password の service account token（item `xs5zpbkk5v3pgnu65rxmei7jfq` の `credential` を read-only で参照）を使う構成にした。`op read` はデスクトップアプリを経由せず、画面ロック中でも systemd oneshot から動く。
 - 実 `harmion-backup@main.service` を実行し、`main/20261122T110504Z.tar.gpg`（17,870 bytes）の KV アップロードと、既存3件＋新規1件の保持を確認した。timer は enabled、次回 00:31。
 - desktop app 連携は graphical session 依存で、oneshot からは `connection reset` または unlock 待ちになるため使わない。`HARMION_OP_SERVICE_ACCOUNT_TOKEN`（0600 ファイル）または `backup.env` の `OP_SERVICE_ACCOUNT_TOKEN` を使う。
+
+### R66 — 常駐プロセスの停止処理（SIGINT / SIGTERM）
+
+確認日: 2026-11-30。`harmiond` 以外はシグナルを処理しておらず、`wiki-server` と `mote-hud` は停止要求で socket を残したまま即死していた。`harmion-admin` は SIGINT のみで、処理中の接続を abort していた。
+
+- `wiki-server serve`: SIGINT/SIGTERM で accept を止め、socket を削除し、接続中のクライアントを shutdown して handler を join（最大2秒）、Provider attach loop に close を送って join（最大2秒）した後に exit 0 する。`watch` の long-poll は 100ms 刻みで停止要求を見る。保存は従来どおり保存単位の atomic write で、停止時に失うのは処理中の1リクエストだけ。[main](../../apps/wiki-server/src/main.rs)・[provider_loop](../../apps/wiki-server/src/provider_loop.rs)
+- `mote-hud --daemon`: SIGINT/SIGTERM で `quit()` を呼び、layer を閉じて `Shell::run` から戻った後に socket を削除する。`quit` IPC も同じ経路で socket を削除する。[main](../../apps/mote-hud/src/main.rs)
+- `harmion-admin`: SIGINT に加えて SIGTERM を処理する。accept を止め、接続ごとの `graceful_shutdown` で処理中の応答を完了させ、5秒の猶予後に残りを abort する。TLS handshake 待ちも停止要求で打ち切る。[server](../../apps/admin/src/server.rs)
+- `harmiond` は既存の SIGINT/SIGTERM → `runtime.shutdown()` のまま。
+- 検証: `cargo test -p harmion-wiki-server -p harmion-admin -p mote-hud` が成功。実プロセスで SIGTERM 後の exit 0 と socket 削除を確認した（wiki-server、mote-hud、admin）。admin は TLS handshake 待ちの接続を保持した状態でも 4ms で終了した。停止の回帰テストとして `sigterm_stops_gracefully_removes_the_socket_and_releases_watchers` を追加した。[socket test](../../apps/wiki-server/tests/socket.rs)
