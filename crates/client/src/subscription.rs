@@ -26,6 +26,7 @@ enum State {
     Ended,
 }
 
+#[derive(Clone)]
 pub struct SubscriptionCheckpoint {
     pub id: SubscriptionId,
     pub cursor: ResumeCursor,

@@ -17,6 +17,8 @@ internal object HarmionNative {
 
     external fun connect(connection: String, credential: String): String
 
+    external fun connectWithClient(connection: String, credential: String, clientId: String): String
+
     external fun anonymous(connection: String): String
 
     external fun close(handle: Long): String
@@ -34,6 +36,14 @@ internal object HarmionNative {
     external fun subscriptionNext(handle: Long, subscription: Long): String
 
     external fun unsubscribe(handle: Long, subscription: Long): String
+
+    external fun cacheOpen(directory: String, principal: String, condition: String): String
+
+    external fun cacheSubscribe(handle: Long, cache: Long): String
+
+    external fun cacheNext(handle: Long, cache: Long): String
+
+    external fun cacheClose(handle: Long, cache: Long): String
 
     external fun connectStart(handle: Long, offer: String): String
 

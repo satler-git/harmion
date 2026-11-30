@@ -41,6 +41,22 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_connect<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_connectWithClient<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    info: JString<'local>,
+    credential: JString<'local>,
+    client_id: JString<'local>,
+) -> JString<'local> {
+    call(&mut env, |env| {
+        let info = read(env, &info);
+        let credential = read(env, &credential);
+        let client_id = read(env, &client_id);
+        Ok(api::connect_with_client(&info, &credential, &client_id))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_anonymous<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
@@ -150,6 +166,58 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_unsubscribe<'loca
 ) -> JString<'local> {
     call(&mut env, |_| {
         Ok(api::unsubscribe(handle as u64, subscription as u64))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_cacheOpen<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    directory: JString<'local>,
+    principal: JString<'local>,
+    condition: JString<'local>,
+) -> JString<'local> {
+    call(&mut env, |env| {
+        let directory = read(env, &directory);
+        let principal = read(env, &principal);
+        let condition = read(env, &condition);
+        Ok(api::cache_open(&directory, &principal, &condition))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_cacheSubscribe<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    cache: jlong,
+) -> JString<'local> {
+    call(&mut env, |_| {
+        Ok(api::cache_subscribe(handle as u64, cache as u64))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_cacheNext<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    cache: jlong,
+) -> JString<'local> {
+    call(&mut env, |_| {
+        Ok(api::cache_next(handle as u64, cache as u64))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_cacheClose<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    cache: jlong,
+) -> JString<'local> {
+    call(&mut env, |_| {
+        Ok(api::cache_close(handle as u64, cache as u64))
     })
 }
 

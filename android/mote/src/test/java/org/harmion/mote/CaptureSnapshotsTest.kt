@@ -2,48 +2,62 @@ package org.harmion.mote
 
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
-import org.harmion.sdk.HarmionException
-import org.harmion.sdk.SubscriptionEvent
+import org.harmion.sdk.CachedSubscriptionEvent
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CaptureSnapshotsTest {
     @Test
-    fun publishesOnlyCompleteSnapshotsAndHidesTheCacheOnReset() {
+    fun distinguishesASavedEmptySnapshotFromNoSnapshot() {
         val result = mutableListOf<CaptureSnapshot>()
         runBlocking {
-            captureSnapshots(flowOf(
-                SubscriptionEvent.SnapshotChunk,
-                SubscriptionEvent.SnapshotEnd(emptyMap()),
-                SubscriptionEvent.ResetRequired,
-                SubscriptionEvent.SnapshotChunk,
-                SubscriptionEvent.SnapshotEnd(emptyMap()),
-            )).collect(result::add)
+            captureSnapshots(
+                flowOf(
+                    CachedSubscriptionEvent.Unavailable,
+                    CachedSubscriptionEvent.Snapshot(emptyMap(), 10L, live = false),
+                    CachedSubscriptionEvent.Snapshot(emptyMap(), 20L, live = true),
+                ),
+            ).collect(result::add)
         }
-        assertEquals(listOf(
-            CaptureSnapshot.Ready(emptyList()),
-            CaptureSnapshot.Loading,
-            CaptureSnapshot.Ready(emptyList()),
-        ), result)
+        assertEquals(
+            listOf(
+                CaptureSnapshot.Unavailable,
+                CaptureSnapshot.Saved(emptyList(), 10L),
+                CaptureSnapshot.Ready(emptyList(), 20L),
+            ),
+            result,
+        )
     }
 
     @Test
-    fun doesNotPublishAnIncompleteDelta() {
+    fun liveSnapshotReplacesTheSavedProjection() {
         val result = mutableListOf<CaptureSnapshot>()
-        val error = assertThrows(HarmionException::class.java) {
-            runBlocking {
-                captureSnapshots(flowOf(
-                    SubscriptionEvent.SnapshotEnd(emptyMap()),
-                    SubscriptionEvent.Changes(listOf("missing-id"), emptyList(), emptyMap()),
-                )).collect(result::add)
-            }
+        val saved = mapOf("a" to view(id = "a", body = "saved"))
+        val live = mapOf("b" to view(id = "b", body = "live"))
+        runBlocking {
+            captureSnapshots(
+                flowOf(
+                    CachedSubscriptionEvent.Snapshot(saved, 10L, live = false),
+                    CachedSubscriptionEvent.Snapshot(live, 20L, live = true),
+                ),
+            ).collect(result::add)
         }
-        assertEquals("invalid_response", error.code)
-        assertEquals(listOf(CaptureSnapshot.Ready(emptyList())), result)
+        assertEquals(listOf("a"), (result[0] as CaptureSnapshot.Saved).items.map { it.id })
+        val ready = result[1] as CaptureSnapshot.Ready
+        assertEquals(20L, ready.savedAtMicros)
+        assertEquals(listOf("b"), ready.items.map { it.id })
+    }
+
+    @Test
+    fun aResetIsPublishedAsRefetchingWhileTheOldListRemainsVisible() {
+        val result = mutableListOf<CaptureSnapshot>()
+        runBlocking {
+            captureSnapshots(flowOf(CachedSubscriptionEvent.Refetching)).collect(result::add)
+        }
+        assertEquals(listOf(CaptureSnapshot.Refetching), result)
     }
 
     @Test
@@ -52,17 +66,6 @@ class CaptureSnapshotsTest {
         assertEquals(1_795_644_249_000_000L, captureTimestamp(1_795_644_249_000_000L))
         assertEquals(null, captureTimestamp("1795644249000000"))
         assertEquals(null, captureTimestamp(123.5))
-    }
-
-    @Test
-    fun stopsAfterRepeatedResetsEvenIfSnapshotsInterleave() {
-        val result = mutableListOf<CaptureSnapshot>()
-        val events = List(4) { listOf(SubscriptionEvent.SnapshotEnd(emptyMap()), SubscriptionEvent.ResetRequired) }.flatten()
-        val error = assertThrows(HarmionException::class.java) {
-            runBlocking { captureSnapshots(flowOf(*events.toTypedArray())).collect(result::add) }
-        }
-        assertEquals("capture_reset_limit", error.code)
-        assertEquals(CaptureSnapshot.Loading, result.last())
     }
 
     @Test
@@ -93,7 +96,9 @@ class CaptureSnapshotsTest {
             )
         val result = mutableListOf<CaptureSnapshot>()
         runBlocking {
-            captureSnapshots(flowOf(SubscriptionEvent.SnapshotEnd(mapOf("id" to view)))).collect(result::add)
+            captureSnapshots(
+                flowOf(CachedSubscriptionEvent.Snapshot(mapOf("id" to view), 1L, live = true)),
+            ).collect(result::add)
         }
         val capture = (result.single() as CaptureSnapshot.Ready).items.single()
         assertEquals(replyTo, capture.replyTo)
@@ -102,4 +107,18 @@ class CaptureSnapshotsTest {
         assertTrue(capture.archived)
         assertEquals(1_795_644_250_000_000L, capture.archivedAtMicros)
     }
+
+    private fun view(id: String, body: String): JSONObject =
+        JSONObject()
+            .put("edit_token", "token")
+            .put("conflicts", JSONArray())
+            .put("deletion_conflict", false)
+            .put(
+                "content",
+                JSONObject()
+                    .put("id", id)
+                    .put("body", body)
+                    .put("kinds", JSONArray(listOf("capture")))
+                    .put("attributes", JSONArray()),
+            )
 }

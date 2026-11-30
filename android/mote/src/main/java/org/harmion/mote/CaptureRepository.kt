@@ -1,13 +1,15 @@
 package org.harmion.mote
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import org.harmion.sdk.AuthorizationIdentity
+import org.harmion.sdk.CachedSubscriptionEvent
 import org.harmion.sdk.HarmionException
 import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.Requests
-import org.harmion.sdk.SubscriptionEvent
 import org.json.JSONObject
 
 internal const val CAPTURE_KIND = "capture"
@@ -20,16 +22,28 @@ private const val SESSION_OPEN = "session_open"
 private const val REPLY_TO = "reply_to"
 
 internal sealed interface CaptureSnapshot {
-    data object Loading : CaptureSnapshot
-    data class Ready(val items: List<Capture>) : CaptureSnapshot
+    /** The last complete snapshot restored from the SDK cache. */
+    data class Saved(val items: List<Capture>, val savedAtMicros: Long) : CaptureSnapshot
+
+    /** A complete snapshot received from the node. */
+    data class Ready(val items: List<Capture>, val savedAtMicros: Long) : CaptureSnapshot
+
+    /** No complete snapshot exists for this authorization and condition. */
+    data object Unavailable : CaptureSnapshot
+
+    /** The node reset the subscription; the previous list stays visible but is not live. */
+    data object Refetching : CaptureSnapshot
 }
+
+internal fun captureCondition(): JSONObject = Requests.kindIs(CAPTURE_KIND)
 
 /** The node is authoritative; only the local draft and its frozen create request live in Mote. */
 internal class CaptureRepository(
     private val session: HarmionSession,
     override val identity: AuthorizationIdentity,
 ) : LongCaptureNode {
-    fun observe(): Flow<CaptureSnapshot> = captureSnapshots(session.observe(Requests.kindIs(CAPTURE_KIND), identity))
+    fun observe(): Flow<CaptureSnapshot> =
+        captureSnapshots(session.observeCached(captureCondition(), identity))
 
     fun prepareCreate(body: String, replyTo: String? = null): PendingCapture {
         require(body.isNotBlank())
@@ -192,35 +206,27 @@ private fun changed(): Nothing = throw HarmionException("capture_changed", "capt
 
 private fun nowMicros(): Long = System.currentTimeMillis() * 1_000L
 
-internal fun captureSnapshots(events: Flow<SubscriptionEvent>): Flow<CaptureSnapshot> = flow {
-    var index: Map<String, Capture>? = null
-    var resets = 0
+internal fun captureItems(contents: Map<String, JSONObject>): List<Capture> =
+    contents.map { (id, view) -> CaptureReadView(view, id).capture() }
+
+internal fun captureSnapshots(events: Flow<CachedSubscriptionEvent>): Flow<CaptureSnapshot> = flow {
     events.collect { event ->
         when (event) {
-            SubscriptionEvent.SnapshotChunk, SubscriptionEvent.Idle -> Unit
-            is SubscriptionEvent.SnapshotEnd -> {
-                index = event.contents.mapValues { (id, view) -> CaptureReadView(view, id).capture() }
-                emit(CaptureSnapshot.Ready(checkNotNull(index).values.toList()))
+            is CachedSubscriptionEvent.Snapshot -> {
+                val items = captureItems(event.items)
+                emit(
+                    if (event.live) {
+                        CaptureSnapshot.Ready(items, event.savedAtMicros)
+                    } else {
+                        CaptureSnapshot.Saved(items, event.savedAtMicros)
+                    },
+                )
             }
-            is SubscriptionEvent.Changes -> {
-                val previous = index ?: invalidSnapshot()
-                val updated = previous.toMutableMap()
-                event.removed.forEach(updated::remove)
-                for (id in event.upserted) {
-                    val view = event.contents[id] ?: invalidSnapshot()
-                    updated[id] = CaptureReadView(view, id).capture()
-                }
-                index = updated
-                emit(CaptureSnapshot.Ready(updated.values.toList()))
-            }
-            SubscriptionEvent.ResetRequired -> {
-                index = null
-                emit(CaptureSnapshot.Loading)
-                if (++resets > 3) throw HarmionException("capture_reset_limit", "too many subscription resets")
-            }
+            CachedSubscriptionEvent.Unavailable -> emit(CaptureSnapshot.Unavailable)
+            CachedSubscriptionEvent.Refetching -> emit(CaptureSnapshot.Refetching)
         }
     }
-}
+}.flowOn(Dispatchers.Default)
 
 private fun invalidSnapshot(): Nothing = throw HarmionException("invalid_response", "incomplete capture view")
 

@@ -4,7 +4,10 @@
 //! Kotlin SDK owns token storage and UI; this layer owns protocol correctness,
 //! certificate pinning and the subscription cache.
 use crate::spec;
-use harmion_client::{Client, OAuthTokenClient, Subscription, SubscriptionNotification};
+use harmion_client::{
+    CacheNotification, CachePrincipal, Client, OAuthTokenClient, Subscription, SubscriptionCache,
+    SubscriptionCacheState, SubscriptionNotification,
+};
 use harmion_protocol::{
     ConnectionInfo,
     connect::{
@@ -13,9 +16,10 @@ use harmion_protocol::{
     domain::ContentId,
     unhex, unhex_bytes,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -25,12 +29,25 @@ use std::{
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
 static CLIENTS: LazyLock<Mutex<BTreeMap<u64, Arc<ClientHandle>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static NEXT_CACHE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct CacheRegistry {
+    caches: BTreeMap<u64, SubscriptionCache>,
+    closed: BTreeSet<u64>,
+}
+
+static CACHES: LazyLock<Mutex<CacheRegistry>> =
+    LazyLock::new(|| Mutex::new(CacheRegistry::default()));
 
 struct ClientHandle {
     tokio: tokio::runtime::Runtime,
     client: Client,
     subscriptions: Mutex<BTreeMap<u64, Subscription>>,
     next_subscription: AtomicU64,
+    /// Present for authorized app sessions; cache handles may only be used
+    /// with the client that authorized the same principal.
+    principal: Option<CachePrincipal>,
 }
 
 pub(crate) fn ok(value: Value) -> String {
@@ -91,6 +108,16 @@ fn with_client<T>(
 
 /// Connects with a credential (hex 32 bytes) to one loopback App API endpoint.
 pub fn connect(info: &str, credential_hex: &str) -> String {
+    connect_inner(info, credential_hex, None)
+}
+
+/// Connects under an explicit app principal so cache writes can be checked
+/// against the same client handle.
+pub fn connect_with_client(info: &str, credential_hex: &str, client_id: &str) -> String {
+    connect_inner(info, credential_hex, Some(client_id))
+}
+
+fn connect_inner(info: &str, credential_hex: &str, client_id: Option<&str>) -> String {
     let info: ConnectionInfo = match serde_json::from_str(info) {
         Ok(info) => info,
         Err(error) => return error_reply("invalid_connection", error.to_string()),
@@ -98,6 +125,15 @@ pub fn connect(info: &str, credential_hex: &str) -> String {
     let credential: [u8; 32] = match unhex(credential_hex) {
         Ok(credential) => credential,
         Err(_) => return error_reply("invalid_credential", "credential must be 32 hex bytes"),
+    };
+    let principal = match client_id {
+        Some(client_id) => {
+            match CachePrincipal::new(info.cluster_id.clone(), info.node_id.clone(), client_id) {
+                Ok(principal) => Some(principal),
+                Err(error) => return failure(&error),
+            }
+        }
+        None => None,
     };
     let client = match Client::new(info, credential) {
         Ok(client) => client,
@@ -115,6 +151,7 @@ pub fn connect(info: &str, credential_hex: &str) -> String {
             client,
             subscriptions: Mutex::new(BTreeMap::new()),
             next_subscription: AtomicU64::new(1),
+            principal,
         }),
     );
     ok(json!({"handle": handle}))
@@ -142,6 +179,7 @@ pub fn anonymous(info: &str) -> String {
             client,
             subscriptions: Mutex::new(BTreeMap::new()),
             next_subscription: AtomicU64::new(1),
+            principal: None,
         }),
     );
     ok(json!({"handle": handle}))
@@ -334,6 +372,199 @@ pub fn unsubscribe(handle: u64, subscription: u64) -> String {
         Ok(()) => ok(json!({"unsubscribed": true})),
         Err(reply) => reply,
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachePrincipalSpec {
+    cluster_id: String,
+    node_id: String,
+    client_id: String,
+}
+
+fn cache_contents(contents: &BTreeMap<ContentId, Value>) -> serde_json::Map<String, Value> {
+    contents
+        .iter()
+        .map(|(id, value)| (harmion_protocol::hex(&id.0), value.clone()))
+        .collect()
+}
+
+fn put_cache_back(handle: u64, cache: u64, state: SubscriptionCache) {
+    let mut state = Some(state);
+    let closed = {
+        let mut registry = CACHES.lock().expect("cache registry");
+        if registry.closed.remove(&cache) {
+            true
+        } else {
+            registry
+                .caches
+                .insert(cache, state.take().expect("cache state"));
+            false
+        }
+    };
+    if closed
+        && let Some(mut state) = state
+        && handle != 0
+    {
+        let _ = with_client(handle, |client| {
+            client.tokio.block_on(state.close(Some(&client.client)));
+            Ok(())
+        });
+    }
+}
+
+fn ensure_cache_client(client: &ClientHandle, cache: &SubscriptionCache) -> Result<(), String> {
+    if client.principal.as_ref() == Some(cache.principal()) {
+        Ok(())
+    } else {
+        Err(error_reply(
+            "cache_principal_mismatch",
+            "cache belongs to another authorization principal",
+        ))
+    }
+}
+
+fn take_cache(cache: u64) -> Result<SubscriptionCache, String> {
+    CACHES
+        .lock()
+        .expect("cache registry")
+        .caches
+        .remove(&cache)
+        .ok_or_else(|| error_reply("unknown_cache", format!("no cache for handle {cache}")))
+}
+
+/// Opens one persistent subscription cache. The host passes its private,
+/// backup-excluded directory and the current non-secret authorization
+/// principal. The cache itself refuses entries stored for another principal or
+/// subscription condition.
+pub fn cache_open(directory: &str, principal_json: &str, condition_json: &str) -> String {
+    if directory.trim().is_empty() {
+        return error_reply("invalid_cache", "cache directory is empty");
+    }
+    let principal: CachePrincipalSpec = match serde_json::from_str(principal_json) {
+        Ok(principal) => principal,
+        Err(error) => return error_reply("invalid_principal", error.to_string()),
+    };
+    let principal =
+        match CachePrincipal::new(principal.cluster_id, principal.node_id, principal.client_id) {
+            Ok(principal) => principal,
+            Err(error) => return failure(&error),
+        };
+    let condition = match spec::condition_from_str(condition_json) {
+        Ok(condition) => condition,
+        Err(message) => return error_reply("invalid_condition", message),
+    };
+    let cache = match SubscriptionCache::open(directory, principal, condition) {
+        Ok(cache) => cache,
+        Err(error) => return failure(&error),
+    };
+    let snapshot = cache.snapshot();
+    let id = NEXT_CACHE.fetch_add(1, Ordering::Relaxed);
+    CACHES
+        .lock()
+        .expect("cache registry")
+        .caches
+        .insert(id, cache);
+    let state = match snapshot.state {
+        SubscriptionCacheState::Unavailable => "unavailable",
+        SubscriptionCacheState::Empty => "empty",
+        SubscriptionCacheState::Ready => "ready",
+    };
+    ok(json!({
+        "cache": id,
+        "state": state,
+        "saved_at_micros": snapshot.saved_at_micros,
+        "items": cache_contents(&snapshot.contents),
+    }))
+}
+
+pub fn cache_subscribe(handle: u64, cache: u64) -> String {
+    let mut state = match take_cache(cache) {
+        Ok(state) => state,
+        Err(reply) => return reply,
+    };
+    let result = with_client(handle, |client| {
+        ensure_cache_client(client, &state)?;
+        client
+            .tokio
+            .block_on(state.subscribe(&client.client))
+            .map_err(|error| failure(&error))
+    });
+    put_cache_back(handle, cache, state);
+    match result {
+        Ok(resumed) => ok(json!({"resumed": resumed})),
+        Err(reply) => reply,
+    }
+}
+
+pub fn cache_next(handle: u64, cache: u64) -> String {
+    let mut state = match take_cache(cache) {
+        Ok(state) => state,
+        Err(reply) => return reply,
+    };
+    let result = with_client(handle, |client| {
+        ensure_cache_client(client, &state)?;
+        client
+            .tokio
+            .block_on(state.next(&client.client))
+            .map_err(|error| failure(&error))
+    });
+    put_cache_back(handle, cache, state);
+    let notification = match result {
+        Ok(notification) => notification,
+        Err(reply) => return reply,
+    };
+    match notification {
+        CacheNotification::SnapshotChunk => ok(json!({"kind": "snapshot_chunk"})),
+        CacheNotification::SnapshotEnd {
+            contents,
+            saved_at_micros,
+            stored,
+        } => ok(json!({
+            "kind": "snapshot_end",
+            "contents": cache_contents(&contents),
+            "saved_at_micros": saved_at_micros,
+            "stored": stored,
+        })),
+        CacheNotification::Changes {
+            upserted,
+            removed,
+            contents,
+            saved_at_micros,
+            stored,
+        } => ok(json!({
+            "kind": "changes",
+            "upserted": upserted.iter().map(|id| harmion_protocol::hex(&id.0)).collect::<Vec<_>>(),
+            "removed": removed.iter().map(|id| harmion_protocol::hex(&id.0)).collect::<Vec<_>>(),
+            "contents": cache_contents(&contents),
+            "saved_at_micros": saved_at_micros,
+            "stored": stored,
+        })),
+        CacheNotification::Idle => ok(json!({"kind": "idle"})),
+        CacheNotification::ResetRequired => ok(json!({"kind": "reset_required"})),
+    }
+}
+
+pub fn cache_close(handle: u64, cache: u64) -> String {
+    let mut state = {
+        let mut registry = CACHES.lock().expect("cache registry");
+        match registry.caches.remove(&cache) {
+            Some(state) => state,
+            None => {
+                // The handle may be inside a blocking cache_next call. Remember the
+                // close so that call can unsubscribe and drop it instead of reinserting.
+                registry.closed.insert(cache);
+                return ok(json!({"closed": false}));
+            }
+        }
+    };
+    if handle != 0 {
+        let _ = with_client(handle, |client| {
+            client.tokio.block_on(state.close(Some(&client.client)));
+            Ok(())
+        });
+    }
+    ok(json!({"closed": true}))
 }
 
 pub fn connect_start(handle: u64, offer_json: &str) -> String {
@@ -568,48 +799,6 @@ fn parse_optional_id(text: &str) -> Result<Option<[u8; 32]>, ()> {
     unhex::<32>(text).map(Some).map_err(|_| ())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unknown_handles_and_bad_inputs_are_json_errors() {
-        assert_eq!(
-            serde_json::from_str::<Value>(&call_raw(9999, "get", "")).unwrap()["error"]["code"],
-            "unknown_handle"
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(&get(9999, "zz")).unwrap()["error"]["code"],
-            "invalid_content_id"
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(&connect("{}", "00")).unwrap()["error"]["code"],
-            "invalid_connection"
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(&oauth_refresh("https://example.com", "00", "aa", "bb"))
-                .unwrap()["error"]["code"],
-            "invalid_discovery"
-        );
-        assert!(random_hex(32).contains("\"hex\""));
-    }
-
-    #[test]
-    fn query_limits_are_clamped_before_authentication() {
-        // The condition parses, then the handle lookup fails: clamp happens first
-        // so a bad limit never reaches the network.
-        let reply = query(9999, r#"{"type":"and","conditions":[]}"#, 999);
-        assert_eq!(
-            serde_json::from_str::<Value>(&reply).unwrap()["error"]["code"],
-            "unknown_handle"
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(&query(9999, "nope", 1)).unwrap()["error"]["code"],
-            "invalid_condition"
-        );
-    }
-}
-
 /// Management view (Manage edit token) used for three-way merge.
 pub fn inspect(handle: u64, content_hex: &str) -> String {
     let content: [u8; 32] = match unhex(content_hex) {
@@ -713,5 +902,87 @@ pub fn merge_plan(
     }) {
         Ok(value) => ok(json!({"response": value})),
         Err(reply) => reply,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_handles_and_bad_inputs_are_json_errors() {
+        assert_eq!(
+            serde_json::from_str::<Value>(&call_raw(9999, "get", "")).unwrap()["error"]["code"],
+            "unknown_handle"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&get(9999, "zz")).unwrap()["error"]["code"],
+            "invalid_content_id"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&connect("{}", "00")).unwrap()["error"]["code"],
+            "invalid_connection"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&oauth_refresh("https://example.com", "00", "aa", "bb"))
+                .unwrap()["error"]["code"],
+            "invalid_discovery"
+        );
+        assert!(random_hex(32).contains("\"hex\""));
+    }
+
+    #[test]
+    fn query_limits_are_clamped_before_authentication() {
+        // The condition parses, then the handle lookup fails: clamp happens first
+        // so a bad limit never reaches the network.
+        let reply = query(9999, r#"{"type":"and","conditions":[]}"#, 999);
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap()["error"]["code"],
+            "unknown_handle"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&query(9999, "nope", 1)).unwrap()["error"]["code"],
+            "invalid_condition"
+        );
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_open_reports_unavailable_without_creating_a_scope_entry() {
+        let directory = std::env::temp_dir().join(format!(
+            "harmion-sdk-cache-{}-{}",
+            std::process::id(),
+            NEXT_CACHE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let reply = cache_open(
+            directory.to_str().unwrap(),
+            r#"{"cluster_id":"c","node_id":"n","client_id":"app"}"#,
+            r#"{"type":"kind","kind":"capture"}"#,
+        );
+        let json: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["state"], "unavailable");
+        assert_eq!(json["items"].as_object().unwrap().len(), 0);
+        let handle = json["cache"].as_u64().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&cache_close(0, handle)).unwrap()["closed"],
+            true
+        );
+
+        let unknown = cache_open(
+            "",
+            r#"{"cluster_id":"c","node_id":"n","client_id":"app"}"#,
+            r#"{"type":"kind","kind":"capture"}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&unknown).unwrap()["error"]["code"],
+            "invalid_cache"
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

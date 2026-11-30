@@ -120,6 +120,7 @@ SDKは通知を適用してから対応カーソルを保存する。購読キ�
 - 変更がなければ最大20秒待つ。待機枠が埋まっている場合や期限までに変更がない場合は `idle` を返す。`POST /app/v1/unsubscribe` は購読 ID の32バイトを受け取り、呼び出し元の購読を終了する。
 - 購読の状態はノードプロセス内に保持する。再起動、期限経過、grantの変更、保持範囲を外れたカーソルでは `reset_required`。資格情報の失効は HTTP 401。初回取得の期限と完了後の無通信期限は最大5分。同時購読16、購読ごとの可視 Content 10万、ノードの変更履歴4096件が上限。
 - Rust SDK は `subscribe`、`subscription_next`、`unsubscribe` を提供する。初回取得中のキャッシュは仮状態として保持し、完了時に公開する。`checkpoint` は適用済みのカーソルとキャッシュを一緒に取得する。初回取得中に通信が失敗・中断した場合は、新しい購読で取り直す。[SDKの購読](../../crates/client/src/subscription.rs)
+- Rust SDK の永続キャッシュは、認可主体と購読条件ごとに最後の完全な `snapshot_end` と適用済みカーソルを一体で保存する。再開は保存したカーソルを使い、`reset_required` の間は以前の完全な集合を残したまま新規取得を仮状態で組み立てる。初期取得の中断では保存済み集合を置き換えない。Android SDK は `cacheOpen`、`cacheSubscribe`、`cacheNext`、`cacheClose` を通じてアプリの `noBackupFilesDir` と現在の認可主体を渡し、保存済み・未取得・取得済み0件を区別して公開する。[永続キャッシュ](../../crates/client/src/subscription_cache.rs)・[Android SDK](../../android/sdk/src/main/java/org/harmion/sdk/Session.kt)
 
 ## 4. その他のAPI
 
@@ -251,3 +252,13 @@ scopeは空白区切りで `read:all`、`write:all`、`read:kind:BASE64URL`、`w
 認可サーバーはHostを検査し、承認操作には同一originと一時リンクを要求する。トークン交換はnativeアプリからのHTTPSリクエストで行う。統合接続の開始・状態・完了は要求secretで認可し、loopback WebアプリにはCORSを許可する。アプリはトークンをOSで保護し、URLやログへ載せない。クライアント名とIDは登録を識別するための値であり、所有者は自分が開始した要求を確認する。同じOSユーザーとして動くプログラムは所有者と同じ信頼境界にある。統合接続によるクライアント作成は所有者承認時だけ行う。動的クライアント登録、ブラウザからの直接App API（統合接続を除く）、外部公開用の認可サーバーは今後の範囲とする。
 
 [RFC 6749](https://www.rfc-editor.org/rfc/rfc6749.html)、[RFC 7636](https://www.rfc-editor.org/rfc/rfc7636.html)、[RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html)、[RFC 9700](https://www.rfc-editor.org/rfc/rfc9700.html)。
+
+## 一括保存案
+
+未実装。論理 API は `save_batch(request_id, operations)`。同じ認可主体・受付ノードに対し、固定 ID の create と、元の編集トークンを持つ edit / delete を組み合わせる。同じ Content の本文・属性・kind の変更は一つの操作にまとめる。初版案では空の要求、重複対象、未対応操作、要求全体の 1 MiB 超過を拒否する。
+
+全件の権限と編集元を同じ DB トランザクション内で単件保存と同じ規則で検査する。有効な古い編集元は通常の競合規則に従う。一件でも拒否したら更新は 0 件とし、失敗した操作位置と開示可能な理由を返す。成功時は全レコード・投影・ログ・一括要求の receipt を一緒にコミットし、入力順の update_id を返す。受付ノードの一回のスナップショット読み取りでは全件が反映されるか、全件が反映前となる。他ノードへの同期と購読通知の配送単位は従来どおりとする。
+
+主体と要求 ID で重複を検査する。receipt 保持中は並行送信を含む同一要求に同じ結果を返し、内容の異なる ID 再利用は拒否する。応答喪失後は SDK が一括要求を結果不明として保持する。receipt が回収され得るので自動再送しない。非対応ノードには単件保存へ分解せず未対応を返す。
+
+受け入れ試験では、2 件目の権限不足とコミット直前の異常終了で更新が 0 件、コミット直後の異常終了で全件と receipt が残ることを確認する。応答喪失後に receipt 保持中の同一要求から同じ更新 ID 列が返ることも確認する。

@@ -32,6 +32,7 @@
 | [notes.md](core/notes.md) | 実装寄りの詳細（契約ではない） | 記録 |
 | [cloudflare.md](core/cloudflare.md) | 中継（Workers/DO）の設計 | 設計（workerd まで実装） |
 | [attachments.md](core/attachments.md) | 添付（バイナリ）の要件 | 要件 |
+| [offline-cache.md](core/offline-cache.md) | SDK の購読キャッシュ・未送信操作・復旧の要件案 | 要件 |
 
 ## apps — 利用アプリ
 

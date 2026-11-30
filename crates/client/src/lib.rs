@@ -7,9 +7,14 @@ mod oauth;
 mod provider;
 mod resolution;
 mod subscription;
+mod subscription_cache;
 pub use oauth::{OAuthTokenClient, OAuthTokens};
 pub use provider::{ProviderClient, ProviderEvent};
 pub use subscription::{Subscription, SubscriptionCheckpoint, SubscriptionNotification};
+pub use subscription_cache::{
+    CacheNotification, CachePrincipal, MAX_CACHE_BYTES, SubscriptionCache,
+    SubscriptionCacheSnapshot, SubscriptionCacheState,
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;

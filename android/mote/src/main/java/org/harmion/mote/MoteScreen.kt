@@ -353,7 +353,7 @@ internal fun MoteScreen(
     }
 
     SideEffect {
-        if (selected == null) selectedId = null
+        if (selected == null && (state.snapshotLoaded || state.cacheLoaded)) selectedId = null
         if (deleteTarget == null) deleteSnapshot = null
         if (!state.pending) confirmRelease = false
     }
@@ -511,7 +511,7 @@ internal fun MoteScreen(
                             ) {
                                 Text(
                                     when {
-                                        !ready -> "再接続しています"
+                                        state.connection == MoteConnection.Loading -> "再接続しています"
                                         pinnedOnly -> "ピン留めはありません"
                                         archivedOnly -> "アーカイブはありません"
                                         else -> "Inbox は空です"
@@ -520,7 +520,7 @@ internal fun MoteScreen(
                                     color = colors.onSurfaceVariant,
                                     textAlign = TextAlign.Center,
                                 )
-                                if (!ready) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                if (state.connection == MoteConnection.Loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                             }
                         }
                     } else {

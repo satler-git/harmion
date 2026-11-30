@@ -1,0 +1,902 @@
+//! Persistent subscription cache.
+//!
+//! The node stays authoritative. This module only keeps the last snapshot the
+//! SDK published as complete, together with the cursor that produced it. The
+//! initial fetch is staged inside [`Subscription`] and never written here, so a
+//! process death during a refetch cannot replace the previous complete set.
+//!
+//! Entries are separated by authorization principal and by the canonical
+//! encoded subscription condition. The principal is also stored inside the
+//! envelope and checked again on read; a file copied or passed to another
+//! principal is treated as unavailable rather than disclosed.
+
+use crate::{
+    Client, Error, Subscription, SubscriptionCheckpoint, SubscriptionNotification, protocol,
+};
+use protocol::{
+    domain::ContentId,
+    query::{Condition, MAX_QUERY_PAGE_ITEMS, QueryRequest, encode_request},
+    subscription::{ResumeCursor, SubscriptionId},
+};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// Serializes writers across the whole process and guards the active generation
+/// per cache file. A handle opened for the same principal and condition must not
+/// be able to commit an older complete snapshot over a newer one.
+static CACHE_WRITES: Mutex<()> = Mutex::new(());
+static ACTIVE_SCOPES: LazyLock<Mutex<BTreeMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static NEXT_STAGING: AtomicU64 = AtomicU64::new(1);
+
+/// Same bound the Android app used for its snapshot cache. A larger snapshot
+/// is not persisted; the previous complete snapshot remains in place.
+pub const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+const VERSION: u64 = 1;
+const DIRECTORY: &str = "subscription-cache";
+const MAX_IDENTIFIER_BYTES: usize = 4096;
+
+/// Non-secret authorization principal the cache belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachePrincipal {
+    pub cluster_id: String,
+    pub node_id: String,
+    pub client_id: String,
+}
+
+impl CachePrincipal {
+    pub fn new(
+        cluster_id: impl Into<String>,
+        node_id: impl Into<String>,
+        client_id: impl Into<String>,
+    ) -> Result<Self, Error> {
+        fn checked(value: String) -> Result<String, Error> {
+            if value.is_empty()
+                || value.len() > MAX_IDENTIFIER_BYTES
+                || value.chars().any(char::is_control)
+            {
+                return Err(Error::InvalidRequest);
+            }
+            Ok(value)
+        }
+        Ok(Self {
+            cluster_id: checked(cluster_id.into())?,
+            node_id: checked(node_id.into())?,
+            client_id: checked(client_id.into())?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriptionCacheState {
+    /// No complete snapshot was ever stored for this principal and condition.
+    Unavailable,
+    /// A complete snapshot was stored and it contains no visible items.
+    Empty,
+    /// A complete snapshot with at least one visible item is stored.
+    Ready,
+}
+
+pub struct SubscriptionCacheSnapshot {
+    pub state: SubscriptionCacheState,
+    pub saved_at_micros: Option<u64>,
+    pub contents: BTreeMap<ContentId, Value>,
+}
+
+pub enum CacheNotification {
+    SnapshotChunk,
+    SnapshotEnd {
+        contents: BTreeMap<ContentId, Value>,
+        saved_at_micros: u64,
+        stored: bool,
+    },
+    Changes {
+        upserted: Vec<ContentId>,
+        removed: Vec<ContentId>,
+        contents: BTreeMap<ContentId, Value>,
+        saved_at_micros: u64,
+        stored: bool,
+    },
+    Idle,
+    ResetRequired,
+}
+
+#[derive(Clone)]
+struct SavedSnapshot {
+    saved_at_micros: u64,
+    checkpoint: SubscriptionCheckpoint,
+}
+
+pub struct SubscriptionCache {
+    directory: PathBuf,
+    path: PathBuf,
+    principal: CachePrincipal,
+    condition: Condition,
+    condition_key: [u8; 32],
+    saved: Option<SavedSnapshot>,
+    subscription: Option<Subscription>,
+    /// A resumed checkpoint becomes a live snapshot once the node answers,
+    /// even when the answer is `idle` (there are no changes to deliver).
+    needs_publish: bool,
+    /// The newest subscribed handle for this path may commit; older handles
+    /// cannot replace it with a stale complete snapshot.
+    generation: u64,
+}
+
+impl SubscriptionCache {
+    /// Loads the stored snapshot for exactly one principal and condition.
+    /// Missing, unreadable, malformed, or foreign entries are unavailable.
+    pub fn open(
+        directory: impl AsRef<Path>,
+        principal: CachePrincipal,
+        condition: Condition,
+    ) -> Result<Self, Error> {
+        let condition_key = condition_key(&condition)?;
+        let directory = directory.as_ref().join(DIRECTORY);
+        let path = directory.join(file_name(&principal, &condition_key));
+        let saved = read_snapshot(&path, &principal, &condition_key)
+            .ok()
+            .flatten();
+        Ok(Self {
+            directory,
+            path,
+            principal,
+            condition,
+            condition_key,
+            saved,
+            subscription: None,
+            needs_publish: false,
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+
+    pub fn principal(&self) -> &CachePrincipal {
+        &self.principal
+    }
+
+    pub fn snapshot(&self) -> SubscriptionCacheSnapshot {
+        match &self.saved {
+            None => SubscriptionCacheSnapshot {
+                state: SubscriptionCacheState::Unavailable,
+                saved_at_micros: None,
+                contents: BTreeMap::new(),
+            },
+            Some(saved) => SubscriptionCacheSnapshot {
+                state: if saved.checkpoint.contents.is_empty() {
+                    SubscriptionCacheState::Empty
+                } else {
+                    SubscriptionCacheState::Ready
+                },
+                saved_at_micros: Some(saved.saved_at_micros),
+                contents: saved.checkpoint.contents.clone(),
+            },
+        }
+    }
+
+    /// Resumes the stored checkpoint when it belongs to this scope. Otherwise
+    /// it starts a fresh staged snapshot. The stored snapshot is not cleared.
+    pub async fn subscribe(&mut self, client: &Client) -> Result<bool, Error> {
+        self.close(Some(client)).await;
+        if let Some(saved) = &self.saved
+            && let Ok(subscription) = Subscription::from_checkpoint(saved.checkpoint.clone())
+        {
+            self.subscription = Some(subscription);
+            self.needs_publish = true;
+            self.activate();
+            return Ok(true);
+        }
+        let subscription = client.subscribe(self.condition.clone()).await?;
+        self.subscription = Some(subscription);
+        self.needs_publish = false;
+        self.activate();
+        Ok(false)
+    }
+
+    /// Applies one notification. Complete snapshots are persisted before they
+    /// are returned to the caller. A reset starts a fresh subscription and
+    /// leaves the previous stored snapshot untouched until its snapshot_end.
+    pub async fn next(&mut self, client: &Client) -> Result<CacheNotification, Error> {
+        let mut subscription = self.subscription.take().ok_or(Error::InvalidRequest)?;
+        let result = client.subscription_next(&mut subscription).await;
+        match result {
+            Ok(SubscriptionNotification::ResetRequired) => {
+                self.needs_publish = false;
+                self.subscription = Some(client.subscribe(self.condition.clone()).await?);
+                Ok(CacheNotification::ResetRequired)
+            }
+            Ok(SubscriptionNotification::SnapshotChunk) => {
+                self.needs_publish = false;
+                self.subscription = Some(subscription);
+                Ok(CacheNotification::SnapshotChunk)
+            }
+            Ok(SubscriptionNotification::SnapshotEnd) => {
+                self.needs_publish = false;
+                let Some(checkpoint) = subscription.checkpoint() else {
+                    self.subscription = Some(subscription);
+                    return Err(Error::InvalidResponse);
+                };
+                let contents = checkpoint.contents.clone();
+                let (saved_at_micros, stored) = self.commit(checkpoint);
+                self.subscription = Some(subscription);
+                Ok(CacheNotification::SnapshotEnd {
+                    contents,
+                    saved_at_micros,
+                    stored,
+                })
+            }
+            Ok(SubscriptionNotification::Changes { upserted, removed }) => {
+                self.needs_publish = false;
+                let Some(checkpoint) = subscription.checkpoint() else {
+                    self.subscription = Some(subscription);
+                    return Err(Error::InvalidResponse);
+                };
+                let contents = upserted
+                    .iter()
+                    .filter_map(|id| {
+                        checkpoint
+                            .contents
+                            .get(id)
+                            .map(|value| (*id, value.clone()))
+                    })
+                    .collect();
+                let (saved_at_micros, stored) = self.commit(checkpoint);
+                self.subscription = Some(subscription);
+                Ok(CacheNotification::Changes {
+                    upserted,
+                    removed,
+                    contents,
+                    saved_at_micros,
+                    stored,
+                })
+            }
+            Ok(SubscriptionNotification::Idle) => {
+                if self.needs_publish {
+                    // The node confirmed the resumed cursor but has nothing to
+                    // deliver. Publish the stored complete snapshot as live so
+                    // the app can leave its offline state.
+                    self.needs_publish = false;
+                    let saved = self.saved.as_ref().ok_or(Error::InvalidResponse)?;
+                    let contents = saved.checkpoint.contents.clone();
+                    let saved_at_micros = saved.saved_at_micros;
+                    self.subscription = Some(subscription);
+                    return Ok(CacheNotification::SnapshotEnd {
+                        contents,
+                        saved_at_micros,
+                        stored: true,
+                    });
+                }
+                self.subscription = Some(subscription);
+                Ok(CacheNotification::Idle)
+            }
+            Err(error) => {
+                // Keep the subscription so close() can unsubscribe it. The last
+                // complete persisted snapshot is unchanged and is used again on
+                // the next connection.
+                self.subscription = Some(subscription);
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn close(&mut self, client: Option<&Client>) {
+        if let (Some(client), Some(mut subscription)) = (client, self.subscription.take()) {
+            let _ = client.unsubscribe(&mut subscription).await;
+        }
+        self.subscription = None;
+        self.needs_publish = false;
+        let _guard = CACHE_WRITES.lock().expect("cache write lock");
+        let mut active = ACTIVE_SCOPES.lock().expect("active cache scopes");
+        if active.get(&self.path).copied() == Some(self.generation) {
+            active.remove(&self.path);
+        }
+    }
+
+    /// A subscribed handle becomes the only writer for its cache file. Older
+    /// handles for the same principal and condition are superseded.
+    fn activate(&self) {
+        let _guard = CACHE_WRITES.lock().expect("cache write lock");
+        ACTIVE_SCOPES
+            .lock()
+            .expect("active cache scopes")
+            .insert(self.path.clone(), self.generation);
+    }
+
+    fn commit(&mut self, checkpoint: SubscriptionCheckpoint) -> (u64, bool) {
+        let saved_at_micros = now_micros();
+        let candidate = SavedSnapshot {
+            saved_at_micros,
+            checkpoint,
+        };
+        // Holding this across the write keeps activation and replacement in a
+        // total order: once a newer handle is active, an older handle cannot
+        // write, and a newer handle cannot activate in the middle of a write.
+        let _guard = CACHE_WRITES.lock().expect("cache write lock");
+        let active = ACTIVE_SCOPES
+            .lock()
+            .expect("active cache scopes")
+            .get(&self.path)
+            .copied()
+            == Some(self.generation);
+        if !active {
+            return (
+                self.saved
+                    .as_ref()
+                    .map(|saved| saved.saved_at_micros)
+                    .unwrap_or(0),
+                false,
+            );
+        }
+        match write_snapshot(
+            &self.directory,
+            &self.path,
+            &self.principal,
+            self.condition_key,
+            &candidate,
+        ) {
+            Ok(()) => {
+                self.saved = Some(candidate);
+                (saved_at_micros, true)
+            }
+            Err(_) => (
+                self.saved
+                    .as_ref()
+                    .map(|saved| saved.saved_at_micros)
+                    .unwrap_or(0),
+                false,
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(test)]
+    fn activate_for_test(&self) {
+        self.activate();
+    }
+}
+
+fn condition_key(condition: &Condition) -> Result<[u8; 32], Error> {
+    let request = QueryRequest::Start {
+        condition: condition.clone(),
+        limit: MAX_QUERY_PAGE_ITEMS,
+    };
+    let bytes = encode_request(&request).map_err(|_| Error::InvalidRequest)?;
+    Ok(Sha256::digest(bytes).into())
+}
+
+fn file_name(principal: &CachePrincipal, condition_key: &[u8; 32]) -> String {
+    let mut hash = Sha256::new();
+    for part in [
+        principal.cluster_id.as_bytes(),
+        principal.node_id.as_bytes(),
+        principal.client_id.as_bytes(),
+        condition_key.as_slice(),
+    ] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    format!("{}.json", protocol::hex(&hash.finalize()))
+}
+
+fn read_snapshot(
+    path: &Path,
+    principal: &CachePrincipal,
+    condition_key: &[u8; 32],
+) -> Result<Option<SavedSnapshot>, Error> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take((MAX_CACHE_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CACHE_BYTES {
+        return Err(Error::InvalidResponse);
+    }
+    decode_snapshot(&bytes, principal, condition_key).map(Some)
+}
+
+fn decode_snapshot(
+    bytes: &[u8],
+    principal: &CachePrincipal,
+    condition_key: &[u8; 32],
+) -> Result<SavedSnapshot, Error> {
+    let root: Value = serde_json::from_slice(bytes).map_err(|_| Error::InvalidResponse)?;
+    let root = root.as_object().ok_or(Error::InvalidResponse)?;
+    if root.get("version").and_then(Value::as_u64) != Some(VERSION) {
+        return Err(Error::InvalidResponse);
+    }
+    let stored = root
+        .get("principal")
+        .and_then(Value::as_object)
+        .ok_or(Error::InvalidResponse)?;
+    let matches =
+        |name: &str, expected: &str| stored.get(name).and_then(Value::as_str) == Some(expected);
+    if !matches("cluster_id", &principal.cluster_id)
+        || !matches("node_id", &principal.node_id)
+        || !matches("client_id", &principal.client_id)
+    {
+        return Err(Error::InvalidResponse);
+    }
+    let stored_condition = root
+        .get("condition")
+        .and_then(Value::as_str)
+        .ok_or(Error::InvalidResponse)?;
+    if stored_condition != protocol::hex(condition_key) {
+        return Err(Error::InvalidResponse);
+    }
+    let id = SubscriptionId(hex_field(root, "subscription")?);
+    let cursor = ResumeCursor(hex_field(root, "cursor")?);
+    let sequence = root
+        .get("sequence")
+        .and_then(Value::as_u64)
+        .ok_or(Error::InvalidResponse)?;
+    let saved_at_micros = root
+        .get("saved_at_micros")
+        .and_then(Value::as_u64)
+        .ok_or(Error::InvalidResponse)?;
+    let items = root
+        .get("items")
+        .and_then(Value::as_object)
+        .ok_or(Error::InvalidResponse)?;
+    let mut contents = BTreeMap::new();
+    for (id, item) in items {
+        let content = ContentId(protocol::unhex(id).map_err(|_| Error::InvalidResponse)?);
+        if content_id(item)? != content || contents.insert(content, item.clone()).is_some() {
+            return Err(Error::InvalidResponse);
+        }
+    }
+    Ok(SavedSnapshot {
+        saved_at_micros,
+        checkpoint: SubscriptionCheckpoint {
+            id,
+            cursor,
+            sequence,
+            contents,
+        },
+    })
+}
+
+fn write_snapshot(
+    directory: &Path,
+    path: &Path,
+    principal: &CachePrincipal,
+    condition_key: [u8; 32],
+    saved: &SavedSnapshot,
+) -> Result<(), Error> {
+    let bytes = encode_snapshot(principal, &condition_key, saved)?;
+    if bytes.len() > MAX_CACHE_BYTES {
+        return Err(Error::InvalidRequest);
+    }
+    create_cache_directory(directory)?;
+    let staging = staging_path(path);
+    let result = write_staging(&staging, path, directory, &bytes);
+    if result.is_err() {
+        // A unique staging name means this cannot delete another writer's file.
+        let _ = fs::remove_file(&staging);
+    }
+    result
+}
+
+fn write_staging(staging: &Path, path: &Path, directory: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(staging)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(staging, path)?;
+    // The rename is the commit point. A directory fsync failure is a durability
+    // warning, not a reason to keep stale contents in memory while the new file
+    // is already visible on disk.
+    if let Ok(directory) = File::open(directory) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+fn create_cache_directory(directory: &Path) -> Result<(), Error> {
+    if directory.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(directory)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(directory)?;
+    Ok(())
+}
+
+fn staging_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cache");
+    let nonce = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".{name}.{}.{}.new", std::process::id(), nonce))
+}
+
+fn encode_snapshot(
+    principal: &CachePrincipal,
+    condition_key: &[u8; 32],
+    saved: &SavedSnapshot,
+) -> Result<Vec<u8>, Error> {
+    let mut items = Map::new();
+    for (id, view) in &saved.checkpoint.contents {
+        items.insert(protocol::hex(&id.0), view.clone());
+    }
+    let root = json!({
+        "version": VERSION,
+        "principal": {
+            "cluster_id": principal.cluster_id,
+            "node_id": principal.node_id,
+            "client_id": principal.client_id,
+        },
+        "condition": protocol::hex(condition_key),
+        "subscription": protocol::hex(&saved.checkpoint.id.0),
+        "cursor": protocol::hex(&saved.checkpoint.cursor.0),
+        "sequence": saved.checkpoint.sequence,
+        "saved_at_micros": saved.saved_at_micros,
+        "items": items,
+    });
+    serde_json::to_vec(&root).map_err(|_| Error::InvalidRequest)
+}
+
+fn hex_field(root: &Map<String, Value>, name: &str) -> Result<[u8; 32], Error> {
+    protocol::unhex(
+        root.get(name)
+            .and_then(Value::as_str)
+            .ok_or(Error::InvalidResponse)?,
+    )
+    .map_err(|_| Error::InvalidResponse)
+}
+
+fn content_id(item: &Value) -> Result<ContentId, Error> {
+    Ok(ContentId(hex_field(
+        item.get("content")
+            .and_then(Value::as_object)
+            .ok_or(Error::InvalidResponse)?,
+        "id",
+    )?))
+}
+
+fn now_micros() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_micros().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::query::Condition;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn temp_dir() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "harmion-subscription-cache-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn principal(client: &str) -> CachePrincipal {
+        CachePrincipal::new("cluster", "node", client).unwrap()
+    }
+
+    fn condition() -> Condition {
+        Condition::Kind("capture".to_owned())
+    }
+
+    fn view(body: &str) -> Value {
+        json!({"content": {"id": protocol::hex(&[7; 32]), "body": body}})
+    }
+
+    fn checkpoint(contents: BTreeMap<ContentId, Value>) -> SubscriptionCheckpoint {
+        SubscriptionCheckpoint {
+            id: SubscriptionId([1; 32]),
+            cursor: ResumeCursor([2; 32]),
+            sequence: 3,
+            contents,
+        }
+    }
+
+    #[test]
+    fn missing_and_foreign_entries_are_unavailable() {
+        let directory = temp_dir();
+        let first = SubscriptionCache::open(&directory, principal("app-a"), condition()).unwrap();
+        assert_eq!(first.snapshot().state, SubscriptionCacheState::Unavailable);
+
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: checkpoint([(ContentId([7; 32]), view("one"))].into()),
+        };
+        let path = first.path().to_path_buf();
+        write_snapshot(
+            &first.directory,
+            &path,
+            &principal("app-a"),
+            [3; 32],
+            &saved,
+        )
+        .unwrap();
+        assert_eq!(first.snapshot().state, SubscriptionCacheState::Unavailable);
+
+        // The same path addressed through another principal is never disclosed.
+        let other = SubscriptionCache::open(&directory, principal("app-b"), condition()).unwrap();
+        assert_eq!(other.snapshot().state, SubscriptionCacheState::Unavailable);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn empty_snapshot_is_distinct_from_missing() {
+        let directory = temp_dir();
+        let cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: checkpoint(BTreeMap::new()),
+        };
+        write_snapshot(
+            &cache.directory,
+            &cache.path,
+            &cache.principal,
+            cache.condition_key,
+            &saved,
+        )
+        .unwrap();
+        let reopened = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let snapshot = reopened.snapshot();
+        assert_eq!(snapshot.state, SubscriptionCacheState::Empty);
+        assert_eq!(snapshot.saved_at_micros, Some(10));
+        assert!(snapshot.contents.is_empty());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn corrupt_or_oversized_files_are_ignored() {
+        let directory = temp_dir();
+        let cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        fs::create_dir_all(&cache.directory).unwrap();
+        fs::write(&cache.path, b"not json").unwrap();
+        let reopened = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        assert_eq!(
+            reopened.snapshot().state,
+            SubscriptionCacheState::Unavailable
+        );
+
+        fs::write(&cache.path, vec![b'0'; MAX_CACHE_BYTES + 1]).unwrap();
+        let reopened = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        assert_eq!(
+            reopened.snapshot().state,
+            SubscriptionCacheState::Unavailable
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn envelope_rejects_another_principal_and_content_id_mismatch() {
+        let directory = temp_dir();
+        let cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: checkpoint([(ContentId([7; 32]), view("one"))].into()),
+        };
+        let bytes = encode_snapshot(&cache.principal, &cache.condition_key, &saved).unwrap();
+        assert!(decode_snapshot(&bytes, &principal("other"), &cache.condition_key).is_err());
+
+        let mut root: Value = serde_json::from_slice(&bytes).unwrap();
+        root["items"] = json!({
+            protocol::hex(&[8; 32]): view("one"),
+        });
+        let bytes = serde_json::to_vec(&root).unwrap();
+        assert!(decode_snapshot(&bytes, &cache.principal, &cache.condition_key).is_err());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn condition_key_is_canonical() {
+        let first = condition_key(&condition()).unwrap();
+        let second = condition_key(&condition()).unwrap();
+        assert_eq!(first, second);
+        assert_ne!(
+            first,
+            condition_key(&Condition::Kind("wiki".to_owned())).unwrap()
+        );
+    }
+
+    #[test]
+    fn round_trip_preserves_cursor_sequence_and_values() {
+        let directory = temp_dir();
+        let cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let saved = SavedSnapshot {
+            saved_at_micros: 42,
+            checkpoint: SubscriptionCheckpoint {
+                id: SubscriptionId([1; 32]),
+                cursor: ResumeCursor([2; 32]),
+                sequence: 9,
+                contents: [(ContentId([7; 32]), view("one"))].into(),
+            },
+        };
+        write_snapshot(
+            &cache.directory,
+            &cache.path,
+            &cache.principal,
+            cache.condition_key,
+            &saved,
+        )
+        .unwrap();
+        let reopened = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let restored = reopened.saved.unwrap();
+        assert_eq!(restored.saved_at_micros, 42);
+        assert_eq!(restored.checkpoint.id, SubscriptionId([1; 32]));
+        assert_eq!(restored.checkpoint.cursor, ResumeCursor([2; 32]));
+        assert_eq!(restored.checkpoint.sequence, 9);
+        assert_eq!(
+            restored.checkpoint.contents[&ContentId([7; 32])],
+            view("one")
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn failed_replace_keeps_the_previous_complete_snapshot() {
+        let directory = temp_dir();
+        let cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: checkpoint([(ContentId([7; 32]), view("one"))].into()),
+        };
+        write_snapshot(
+            &cache.directory,
+            &cache.path,
+            &cache.principal,
+            cache.condition_key,
+            &saved,
+        )
+        .unwrap();
+
+        let oversized = SavedSnapshot {
+            saved_at_micros: 11,
+            checkpoint: checkpoint([(
+                ContentId([7; 32]),
+                json!({"content": {"id": protocol::hex(&[7; 32]), "body": "x".repeat(MAX_CACHE_BYTES)}}),
+            )]
+            .into()),
+        };
+        assert!(
+            write_snapshot(
+                &cache.directory,
+                &cache.path,
+                &cache.principal,
+                cache.condition_key,
+                &oversized,
+            )
+            .is_err()
+        );
+        let reopened = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let restored = reopened.saved.unwrap();
+        assert_eq!(restored.saved_at_micros, 10);
+        assert_eq!(
+            restored.checkpoint.contents[&ContentId([7; 32])],
+            view("one")
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn an_uncommitted_staging_file_never_replaces_the_main_snapshot() {
+        let directory = temp_dir();
+        let cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: checkpoint([(ContentId([7; 32]), view("one"))].into()),
+        };
+        write_snapshot(
+            &cache.directory,
+            &cache.path,
+            &cache.principal,
+            cache.condition_key,
+            &saved,
+        )
+        .unwrap();
+        fs::write(staging_path(&cache.path), b"partial").unwrap();
+        let reopened = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let restored = reopened.saved.unwrap();
+        assert_eq!(restored.saved_at_micros, 10);
+        assert_eq!(
+            restored.checkpoint.contents[&ContentId([7; 32])],
+            view("one")
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn staging_names_are_unique_per_write() {
+        let path = Path::new("/tmp/cache.json");
+        assert_ne!(staging_path(path), staging_path(path));
+    }
+
+    #[test]
+    fn a_superseded_handle_cannot_replace_a_newer_snapshot() {
+        let directory = temp_dir();
+        let mut first = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        first.activate_for_test();
+        assert!(
+            first
+                .commit(checkpoint([(ContentId([7; 32]), view("one"))].into()))
+                .1
+        );
+
+        let mut second =
+            SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        second.activate_for_test();
+        assert!(
+            second
+                .commit(checkpoint([(ContentId([7; 32]), view("two"))].into()))
+                .1
+        );
+
+        // The older handle completes late with a stale but complete set. It
+        // must not replace the newer handle's file.
+        assert!(
+            !first
+                .commit(checkpoint([(ContentId([7; 32]), view("stale"))].into()))
+                .1
+        );
+        let reopened = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let restored = reopened.saved.unwrap();
+        assert_eq!(
+            restored.checkpoint.contents[&ContentId([7; 32])],
+            view("two")
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn principals_and_conditions_do_not_share_files() {
+        let directory = temp_dir();
+        let first = SubscriptionCache::open(&directory, principal("a"), condition()).unwrap();
+        let second = SubscriptionCache::open(&directory, principal("b"), condition()).unwrap();
+        let third = SubscriptionCache::open(
+            &directory,
+            principal("a"),
+            Condition::Kind("wiki".to_owned()),
+        )
+        .unwrap();
+        assert_ne!(first.path, second.path);
+        assert_ne!(first.path, third.path);
+        let _ = fs::remove_dir_all(directory);
+    }
+}

@@ -28,6 +28,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import org.harmion.sdk.AuthorizationIdentity
 import org.harmion.sdk.AuthorizationRequest
 import org.harmion.sdk.Filter
 import org.harmion.sdk.Harmion
@@ -65,6 +66,8 @@ internal data class MoteUiState(
     val snapshotLoaded: Boolean = false,
     /** A persisted read-only snapshot was restored before the node answered. */
     val cacheLoaded: Boolean = false,
+    /** When the displayed cached snapshot was last confirmed by the node. */
+    val cacheSavedAtMicros: Long? = null,
     /** Target of the short-capture reply currently being composed. */
     val replyTo: String? = null,
     /** Short capture being edited in the home composer. */
@@ -112,12 +115,10 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
     private var sharedOnDisk = CaptureDraft()
     private var returnFromShare = false
     private val longJournal = LongCaptureJournal(application)
-    private val captureCache = CaptureCache(application)
     private var longRecord: LongCaptureRecord? = null
     private var longSaveJob: Job? = null
     private var longDraftWriter: Job? = null
     private val sessionUse = Mutex()
-    private val cacheUse = Mutex()
     private val _state = MutableStateFlow(MoteUiState())
     val state: StateFlow<MoteUiState> = _state
     private val _hapticEvents = MutableSharedFlow<MoteHapticEvent>(extraBufferCapacity = 8)
@@ -131,12 +132,13 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
     private var repository: CaptureRepository? = null
     private var draftOnDisk: CaptureDraft? = null
     private var syncPollJob: Job? = null
-    private var cacheWriter: Job? = null
     private var frozen: PendingCapture? = null
     private var editBackupDraft: String? = null
     private var editBackupReplyTo: String? = null
     private var editCapture: Capture? = null
     private var noticeSequence = 0L
+    /** Identity of the preloaded SDK cache; compared with the bound node. */
+    private var cachedIdentity: AuthorizationIdentity? = null
 
     init {
         // Connection failures are the only signal that can wake the retry loop. Saves and
@@ -147,14 +149,30 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             }
         }
         viewModelScope.launch {
-            // Restore the last snapshot first so a cold start does not flash the connection screen.
+            // Restore the SDK's last complete snapshot first so a cold start does not
+            // flash the connection screen. The SDK scopes it to the stored principal.
             try {
-                val cached = withContext(Dispatchers.IO) { captureCache.load() }
-                if (cached != null) {
-                    change { copy(captures = cached.items, cacheLoaded = true) }
+                val saved = withContext(Dispatchers.IO) {
+                    Harmion.loadSaved(application, captureCondition())?.let { cached ->
+                        Triple(cached.identity, captureItems(cached.items), cached.savedAtMicros)
+                    }
                 }
-            } catch (_: IOException) {
+                if (saved != null) {
+                    cachedIdentity = saved.first
+                    change {
+                        copy(
+                            captures = saved.second,
+                            cacheLoaded = true,
+                            cacheSavedAtMicros = saved.third,
+                        )
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
                 // A corrupt or unreadable cache is best effort; the node snapshot still wins.
+            } catch (_: LinkageError) {
+                // The native bridge is checked again when the session connects.
             }
             try {
                 val draft = withContext(Dispatchers.IO) { journal.load() }
@@ -222,6 +240,11 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         val current = _state.value
         if (!force && (current.busy || (approve && current.connection != MoteConnection.NeedsApproval))) return
         if (force && current.busy) change { copy(busy = false) }
+        if (approve) {
+            // A new approval may identify a different principal. Do not keep the
+            // previous principal's reads visible while the new scope is fetched.
+            clearCachedReads()
+        }
         val previous = connectionJob
         val generation = ++connectionGeneration
         if (!quiet && _state.value.draftAvailable) change { copy(message = null) }
@@ -240,12 +263,35 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             var watchdog: Job? = null
             try {
                 val session = withTimeout(8_000L) { Harmion.connect(getApplication()).also { opened = it } }
+                // The preloaded file may belong to a node this app no longer
+                // targets. Compare the local node identity before trusting it.
+                cachedIdentity?.let { saved ->
+                    val status = try {
+                        withContext(Dispatchers.IO) { session.status() }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (status != null &&
+                        status.running &&
+                        status.clusterId.isNotBlank() &&
+                        status.nodeId.isNotBlank() &&
+                        (status.clusterId != saved.clusterId || status.nodeId != saved.nodeId)
+                    ) {
+                        clearCachedReads()
+                    }
+                }
                 if (approve) {
                     val scope = Filter.Kinds(listOf(CAPTURE_KIND))
                     session.authorize(AuthorizationRequest(read = scope, write = scope), "Mote")
                     updateConnection(MoteConnection.Loading, preserveTransient = quiet)
                 }
-                val captures = CaptureRepository(session, session.authorizationIdentity())
+                val identity = session.authorizationIdentity()
+                cachedIdentity?.let { saved ->
+                    if (saved != identity) clearCachedReads()
+                }
+                val captures = CaptureRepository(session, identity)
                 bound = captures
                 if (generation != connectionGeneration) return@launch
                 repository = captures
@@ -272,7 +318,54 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 }.collect { snapshot ->
                     if (generation != connectionGeneration) return@collect
                     when (snapshot) {
-                        CaptureSnapshot.Loading -> updateConnection(MoteConnection.Loading, preserveTransient = quiet)
+                        CaptureSnapshot.Unavailable -> if (!_state.value.snapshotLoaded) {
+                            cachedIdentity = null
+                            change {
+                                copy(
+                                    captures = emptyList(),
+                                    cacheLoaded = false,
+                                    cacheSavedAtMicros = null,
+                                )
+                            }
+                        }
+                        // A flow restart can replay the stored snapshot. Once a live
+                        // snapshot has been shown, an older stored copy must not
+                        // rewind the list while the reconnection is in progress.
+                        is CaptureSnapshot.Saved -> if (!_state.value.snapshotLoaded) {
+                            change {
+                                val newFlags = snapshot.items.associate { it.id to it.archived }
+                                copy(
+                                    captures = snapshot.items,
+                                    cacheLoaded = true,
+                                    cacheSavedAtMicros = snapshot.savedAtMicros,
+                                    archivePreviews = archivePreviews.filter { (id, preview) ->
+                                        id in newFlags && newFlags[id] != preview.archived
+                                    },
+                                )
+                            }
+                        }
+                        CaptureSnapshot.Refetching -> {
+                            watchdog?.cancel()
+                            watchdog = launch {
+                                delay(20_000L)
+                                if (generation == connectionGeneration &&
+                                    _state.value.connection != MoteConnection.Ready
+                                ) {
+                                    updateConnection(
+                                        MoteConnection.Unavailable,
+                                        "Harmion から一覧を取得できませんでした。",
+                                        preserveTransient = quiet,
+                                    )
+                                    self?.cancel()
+                                }
+                            }
+                            change {
+                                copy(
+                                    connection = MoteConnection.Loading,
+                                    cacheLoaded = cacheLoaded || snapshotLoaded,
+                                )
+                            }
+                        }
                         is CaptureSnapshot.Ready -> {
                             watchdog?.cancel()
                             watchdog = null
@@ -283,6 +376,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                                     captures = snapshot.items,
                                     snapshotLoaded = true,
                                     cacheLoaded = false,
+                                    cacheSavedAtMicros = snapshot.savedAtMicros,
                                     archivePreviews = archivePreviews.filter { (id, preview) ->
                                         id in newFlags && newFlags[id] != preview.archived
                                     },
@@ -290,7 +384,6 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                                 )
                             }
                             lastConnectionMessage = null
-                            scheduleCacheWrite(snapshot.items)
                         }
                     }
                 }
@@ -825,7 +918,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 throw error
             } catch (error: Exception) {
                 when ((error as? HarmionException)?.code) {
-                    "not_authorized", "http_401", "oauth_invalid_grant", "node_unavailable" -> {
+                    "not_authorized", "http_401", "oauth_invalid_grant", "node_unavailable", "reauthorize" -> {
                         val (connection, reason) = connectionFailure(error)
                         connectionJob?.cancel()
                         updateConnection(connection, reason)
@@ -988,7 +1081,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 throw error
             } catch (error: Exception) {
                 when ((error as? HarmionException)?.code) {
-                    "not_authorized", "http_401", "oauth_invalid_grant", "node_unavailable" -> {
+                    "not_authorized", "http_401", "oauth_invalid_grant", "node_unavailable", "reauthorize" -> {
                         val (connection, reason) = connectionFailure(error)
                         connectionJob?.cancel()
                         updateConnection(connection, reason)
@@ -1024,15 +1117,36 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
      * the optimistic archive projections, and the current message alone so an automatic
      * retry does not erase something the user is still looking at.
      */
+    private fun clearCachedReads() {
+        cachedIdentity = null
+        change {
+            copy(
+                captures = emptyList(),
+                snapshotLoaded = false,
+                cacheLoaded = false,
+                cacheSavedAtMicros = null,
+                archivePreviews = emptyMap(),
+            )
+        }
+    }
+
     private fun updateConnection(
         connection: MoteConnection,
         reason: String? = null,
         preserveTransient: Boolean = false,
     ) {
         if (!preserveTransient && reason != null) lastConnectionMessage = reason
+        // Reauthorization or a different node/cluster is known to be required. The
+        // stored copy may belong to the previous principal, so stop displaying it.
+        val clearReads = connection == MoteConnection.NeedsApproval
+        if (clearReads) cachedIdentity = null
         change {
             copy(
                 connection = connection,
+                captures = if (clearReads) emptyList() else captures,
+                snapshotLoaded = if (clearReads) false else snapshotLoaded,
+                cacheLoaded = if (clearReads) false else cacheLoaded,
+                cacheSavedAtMicros = if (clearReads) null else cacheSavedAtMicros,
                 archiveNotice = if (preserveTransient) archiveNotice else null,
                 archivePreviews = if (preserveTransient) archivePreviews else emptyMap(),
                 message = if (preserveTransient) message else reason ?: message,
@@ -1104,16 +1218,6 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    private fun scheduleCacheWrite(items: List<Capture>) {
-        cacheWriter?.cancel()
-        cacheWriter = viewModelScope.launch {
-            delay(700L)
-            runCatching {
-                withContext(Dispatchers.IO) { cacheUse.withLock { captureCache.write(items) } }
-            }
-        }
-    }
-
     private fun startSyncPolling(captures: CaptureRepository) {
         syncPollJob?.cancel()
         syncPollJob = viewModelScope.launch {
@@ -1161,7 +1265,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         val code = (error as? HarmionException)?.code
         android.util.Log.w("Mote", "connection failure: ${code ?: error.javaClass.simpleName}")
         return when (code) {
-            "not_authorized", "http_401", "oauth_invalid_grant" ->
+            "not_authorized", "http_401", "oauth_invalid_grant", "reauthorize" ->
                 MoteConnection.NeedsApproval to "Harmion の承認が必要です。"
             "denied", "approval_denied" -> MoteConnection.NeedsApproval to "接続は承認されませんでした。"
             "approval_timeout" -> MoteConnection.NeedsApproval to "承認の待ち時間が終了しました。"
@@ -1171,7 +1275,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             "expired" -> MoteConnection.Unavailable to "Harmion との通信の有効期限が切れました。"
             "node_untrusted" -> MoteConnection.Unavailable to "Harmion の署名が一致しません。"
             "node_unavailable" -> MoteConnection.Unavailable to "Harmion が利用できません。インストールと起動状態を確認してください。"
-            "capture_reset_limit" -> MoteConnection.Failed to "一覧を取得し直せませんでした。再接続してください。"
+            "subscription_reset_limit" -> MoteConnection.Failed to "一覧を取得し直せませんでした。再接続してください。"
             else -> MoteConnection.Failed to "Harmion との接続を確認できません。再接続してください。"
         }
     }
@@ -1193,6 +1297,6 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         const val MAX_DRAFT_CHARS = 1024 * 1024
         const val UNKNOWN_CREATE = "Harmion での保存を確認できません。本文は端末に残っています。"
         const val UNKNOWN_MUTATION = "操作結果を確認できません。一覧で最新状態を確認してください。"
-        val connectionErrorCodes = setOf("not_authorized", "http_401", "oauth_invalid_grant", "node_unavailable")
+        val connectionErrorCodes = setOf("not_authorized", "http_401", "oauth_invalid_grant", "node_unavailable", "reauthorize")
     }
 }
