@@ -138,6 +138,9 @@ internal fun EmbeddedEditor(
                 saveFailed = failed,
                 externalChange = false,
                 deletedRemotely = false,
+                deleteFailed = false,
+                deleting = false,
+                deleteEnabled = false,
                 onChange = {
                     draft = it
                     failed = false
@@ -159,6 +162,7 @@ internal fun EmbeddedEditor(
                     editSession += 1
                 },
                 onOverwrite = {},
+                onDelete = {},
                 onRetry = {},
                 onDone = ::close,
             )

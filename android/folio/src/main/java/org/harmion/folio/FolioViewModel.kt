@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
@@ -20,19 +21,27 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.harmion.sdk.AuthorizationIdentity
 import org.harmion.sdk.AuthorizationRequest
+import org.harmion.sdk.CachedSubscriptionEvent
 import org.harmion.sdk.Filter
 import org.harmion.sdk.Harmion
 import org.harmion.sdk.HarmionException
 import org.harmion.sdk.HarmionSession
+import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.Requests
-import org.harmion.sdk.SubscriptionEvent
 import java.time.LocalDate
+import org.json.JSONObject
 
 private const val WIKI = "wiki"
 private const val CONNECT_TIMEOUT_MS = 8_000L
 private const val SNAPSHOT_TIMEOUT_MS = 20_000L
+private const val STATUS_TIMEOUT_MS = 5_000L
 private const val DEBOUNCE_MS = 700L
+
+/** The node answers a stale or missing edit token with one of these. */
+private val TOKEN_RETRY_CODES =
+    setOf("http_400", "invalid_request", "http_410", "token_expired")
 
 /** The node does not stamp app writes, so the app keeps `wiki.updated_at` current. */
 private fun nowMicros(): Long = System.currentTimeMillis() * 1000
@@ -53,10 +62,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val saving: Boolean = false,
         val finishing: Boolean = false,
         val saveFailed: Boolean = false,
+        val deleting: Boolean = false,
         val editToken: String? = null,
         val editSession: Int = 0,
         val externalChange: Boolean = false,
         val deletedRemotely: Boolean = false,
+        val deleteFailed: Boolean = false,
+        val cached: Boolean = false,
+        val live: Boolean = false,
         val conflicts: Boolean = false,
         val settings: Boolean = false,
         val creating: Boolean = false,
@@ -95,15 +108,26 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     private var saveTicket = 0L
     private var editEpoch = 0L
     private var startupOpen = false
+    /** Identity of the preloaded cache; the bound node must match it. */
+    private var cachedIdentity: AuthorizationIdentity? = null
 
     private var pendingDraft: Draft? = drafts.load()
 
     init {
-        start()
+        viewModelScope.launch {
+            // Restore the last complete subscription snapshot before connecting, so a
+            // cold start with the node unreachable still opens the pages on this device.
+            preloadCache()
+            start()
+        }
     }
+
+    /** The one condition both the preload and the live cache subscription use. */
+    private fun wikiCondition() = Requests.kindIs(WIKI)
 
     /** Reconnects. [forceAuthorize] opens a fresh approval instead of trusting a stored grant. */
     fun start(forceAuthorize: Boolean = false) {
+        if (forceAuthorize) clearCachedPages()
         val previous = job
         job = viewModelScope.launch {
             startMutex.withLock {
@@ -112,71 +136,152 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private suspend fun preloadCache() {
+        val saved =
+            withContext(Dispatchers.IO) {
+                runCatching { Harmion.loadSaved(getApplication(), wikiCondition()) }.getOrNull()
+            } ?: return
+        if (saved.items.isEmpty()) return
+        cachedIdentity = saved.identity
+        val pages =
+            withContext(Dispatchers.Default) { saved.items.values.mapNotNull(::pageFrom) }
+        if (pages.isEmpty() || _state.value.live) return
+        publish(pages, live = false)
+    }
+
+    /**
+     * Drops pages restored from disk when a new approval may identify a different
+     * principal. The live snapshot that follows carries the new authorization's reads.
+     */
+    private fun clearCachedPages() {
+        val state = _state.value
+        if (!state.cached) return
+        _state.value =
+            state.copy(
+                pages = emptyList(),
+                index = LinkIndex(emptyList()),
+                cached = false,
+                live = false,
+                open = null,
+                history = emptyList(),
+                editing = false,
+                draft = null,
+                savedBody = null,
+                editToken = null,
+                saving = false,
+                finishing = false,
+                saveFailed = false,
+                externalChange = false,
+                deletedRemotely = false,
+            )
+    }
+
     private suspend fun runSession(forceAuthorize: Boolean, previous: Job?) {
         previous?.let {
             it.cancelAndJoin()
             closeSession()
         }
-            val self = currentCoroutineContext()[Job]
-            try {
-                _state.value = _state.value.copy(status = Status.Connecting)
-                val opened = withTimeout(CONNECT_TIMEOUT_MS) { Harmion.connect(getApplication()) }
-                session = opened
-                val authorized = withContext(Dispatchers.IO) {
-                    !forceAuthorize && opened.isAuthorized()
-                }
-                if (!authorized) {
-                    if (self?.isActive != true) return
-                    _state.value = _state.value.copy(status = Status.AwaitingApproval)
-                    val scope = Filter.Kinds(listOf(WIKI))
-                    opened.authorize(AuthorizationRequest(read = scope, write = scope), "Folio")
-                }
-                observe(opened, self)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: HarmionException) {
-                publishFailure(failure.code)
-            } catch (_: Exception) {
-                publishFailure(null)
-            }
-    }
-
-    fun retry() = start(forceAuthorize = _state.value.status == Status.Denied)
-
-    private suspend fun observe(session: HarmionSession, self: Job?) {
+        val self = currentCoroutineContext()[Job]
+        // A bind can wait for a node process that never comes up, and a bind
+        // timeout arrives as a cancellation. Bound the whole path so the screen
+        // cannot stay on 接続中 forever.
         val watchdog = viewModelScope.launch {
             delay(SNAPSHOT_TIMEOUT_MS)
             if (self?.isActive == true && _state.value.status != Status.Ready) {
                 publishFailure("timeout")
+                self.cancel()
             }
         }
         try {
-            session
-                .observe(Requests.kindIs(WIKI))
-                .collect { event ->
-                    when (event) {
-                        SubscriptionEvent.SnapshotChunk, SubscriptionEvent.Idle -> Unit
-                        is SubscriptionEvent.SnapshotEnd -> publish(event.contents.values.mapNotNull(::pageFrom))
-                        is SubscriptionEvent.Changes -> {
-                            val merged = _state.value.pages.associateBy { it.id }.toMutableMap()
-                            event.removed.forEach(merged::remove)
-                            for (id in event.upserted) {
-                                val view = event.contents[id] ?: continue
-                                pageFrom(view)?.let { merged[it.id] = it }
-                            }
-                            publish(merged.values.toList())
-                        }
-                        // The SDK re-subscribes on its own; restarting here would
-                        // open a second session and cancel the collector.
-                        SubscriptionEvent.ResetRequired -> Unit
-                    }
+            _state.value = _state.value.copy(status = Status.Connecting)
+            val opened = withTimeout(CONNECT_TIMEOUT_MS) { Harmion.connect(getApplication()) }
+            session = opened
+            // The preloaded file may belong to a node this app no longer targets.
+            cachedIdentity?.let { saved ->
+                val status = nodeStatus(opened)
+                if (status != null &&
+                    status.running &&
+                    status.clusterId.isNotBlank() &&
+                    status.nodeId.isNotBlank() &&
+                    (status.clusterId != saved.clusterId || status.nodeId != saved.nodeId)
+                ) {
+                    clearCachedPages()
                 }
+            }
+            val authorized = withTimeout(STATUS_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) { !forceAuthorize && opened.isAuthorized() }
+            }
+            if (!authorized) {
+                if (self?.isActive != true) return
+                _state.value = _state.value.copy(status = Status.AwaitingApproval)
+                val scope = Filter.Kinds(listOf(WIKI))
+                opened.authorize(AuthorizationRequest(read = scope, write = scope), "Folio")
+            }
+            observeCached(opened)
+        } catch (timeout: TimeoutCancellationException) {
+            publishFailure("timeout")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: HarmionException) {
+            publishFailure(failure.code)
+        } catch (_: Exception) {
+            publishFailure(null)
         } finally {
             watchdog.cancel()
         }
     }
 
-    private suspend fun publish(pages: List<Page>) {
+    /** Bounded status read for the identity check; a slow node must not hang the UI. */
+    private suspend fun nodeStatus(session: HarmionSession): NodeStatus? =
+        try {
+            withTimeout(STATUS_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) { session.status() }
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+
+    fun retry() = start(forceAuthorize = _state.value.status == Status.Denied)
+
+    private suspend fun observeCached(session: HarmionSession) {
+        session
+            .observeCached(wikiCondition())
+            .collect { event ->
+                when (event) {
+                    CachedSubscriptionEvent.Unavailable -> {
+                        if (!_state.value.live && _state.value.pages.isEmpty()) {
+                            _state.value = _state.value.copy(cached = false)
+                        }
+                    }
+                    // The flow keeps the stored snapshot visible while it refetches;
+                    // there is nothing to publish until the new snapshot arrives.
+                    CachedSubscriptionEvent.Refetching -> Unit
+                    is CachedSubscriptionEvent.Snapshot -> {
+                        // A flow restart can replay the stored copy after a live
+                        // snapshot; never let the older file rewind the page set.
+                        if (event.live || !_state.value.live) {
+                            paged(event.items).let { pages -> publish(pages, live = event.live) }
+                        }
+                    }
+                }
+            }
+    }
+
+
+    private suspend fun paged(items: Map<String, JSONObject>): List<Page> =
+        withContext(Dispatchers.Default) { items.values.mapNotNull(::pageFrom) }
+
+    /**
+     * Replaces the page set. [live] is false only for a snapshot restored from the
+     * SDK's disk cache, which must not mark the session ready or hide the
+     * connection state.
+     */
+    private suspend fun publish(pages: List<Page>, live: Boolean = true) {
+        if (!live && _state.value.live) return
         fun watchedRemote(st: FolioViewModel.State): Boolean {
             val pending = pendingDraft
             val id = st.open ?: pending?.pageId
@@ -202,7 +307,16 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val mergedPages =
             if (!changed && localOpen != null) {
                 val openId = state.open
-                snapshot.first.map { if (it.id == openId) localOpen else it }
+                // Keep a locally edited body, but take the incoming edit token: a
+                // body restored from the offline cache carries a token the node may
+                // already have retired.
+                snapshot.first.map { incoming ->
+                    if (incoming.id == openId) {
+                        localOpen.copy(token = incoming.token.ifEmpty { localOpen.token })
+                    } else {
+                        incoming
+                    }
+                }
             } else {
                 snapshot.first
             }
@@ -217,8 +331,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         if (openDeleted) editEpoch++
         val stillOpen = !openDeleted && state.open != null && (openPage != null || state.editing)
         val deleted = openDeleted || (state.open != null && openPage == null && state.editing)
+        val refreshedToken =
+            if (!changed && !openDeleted && state.open != null) {
+                openPage?.token?.ifEmpty { state.editToken }
+            } else {
+                state.editToken
+            }
         _state.value = state.copy(
-            status = Status.Ready,
+            status = if (live) Status.Ready else state.status,
             pages = mergedPages,
             index = mergedIndex,
             open = if (stillOpen) state.open else null,
@@ -231,11 +351,15 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             editing = if (openDeleted) false else state.editing,
             draft = if (openDeleted) null else state.draft,
             savedBody = if (openDeleted) null else state.savedBody,
-            editToken = if (openDeleted) null else state.editToken,
+            editToken = if (openDeleted) null else refreshedToken,
             externalChange = state.externalChange || changed,
             deletedRemotely = state.deletedRemotely || deleted,
+            cached = if (live) false else state.cached || !state.live,
+            live = state.live || live,
         )
-        if (!startupOpen) {
+        // Reopen the last page only once a live snapshot has arrived. Restoring it
+        // from disk would show a stale body with a remote-change banner.
+        if (live && !startupOpen) {
             startupOpen = true
             val current = _state.value
             if (current.open == null) {
@@ -271,7 +395,38 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             "denied", "approval_expired", "approval_timeout" -> Status.Denied
             else -> Status.Failed
         }
-        _state.value = _state.value.copy(status = status)
+        val state = _state.value
+        if (status == Status.Denied) {
+            // A denial or expired approval ends this principal's reads; do not keep
+            // showing what the previous grant allowed.
+            _state.value =
+                state.copy(
+                    status = status,
+                    pages = emptyList(),
+                    index = LinkIndex(emptyList()),
+                    cached = false,
+                    live = false,
+                    open = null,
+                    history = emptyList(),
+                    editing = false,
+                    draft = null,
+                    savedBody = null,
+                    editToken = null,
+                    saving = false,
+                    finishing = false,
+                    saveFailed = false,
+                    externalChange = false,
+                    deletedRemotely = false,
+                )
+            return
+        }
+        _state.value =
+            state.copy(
+                status = status,
+                // Whatever is on screen now comes from memory or disk, not the node.
+                cached = state.cached || state.pages.isNotEmpty(),
+                live = false,
+            )
     }
 
     private suspend fun closeSession() {
@@ -506,6 +661,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             saveFailed = false,
             externalChange = pendingBody != null && pending?.base != page.body,
             deletedRemotely = false,
+            deleteFailed = false,
             search = false,
         )
         recordRecent(id)
@@ -657,6 +813,94 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = _state.value.copy(finishing = false, saving = false)
             }
         }
+    }
+
+    /**
+     * Deletes the open page after the UI confirmation. The editor closes only when
+     * the node accepted the deletion; a stale token is refreshed once first.
+     */
+    fun delete() {
+        val state = _state.value
+        if (state.finishing) return
+        val page = state.current ?: return
+        val live = session
+        if (live == null) {
+            _state.value = state.copy(deleteFailed = true)
+            return
+        }
+        saveJob?.cancel()
+        val token = state.editToken ?: page.token
+        _state.value =
+            state.copy(
+                finishing = true,
+                deleting = true,
+                saving = false,
+                saveFailed = false,
+                deleteFailed = false,
+            )
+        viewModelScope.launch {
+            if (deletePage(live, page.id, token)) {
+                applyDeletion(page.id)
+            } else {
+                _state.value =
+                    _state.value.copy(
+                        finishing = false,
+                        deleting = false,
+                        deleteFailed = true,
+                    )
+            }
+        }
+    }
+
+    private suspend fun deletePage(live: HarmionSession, id: String, token: String): Boolean {
+        var current = token
+        repeat(2) { attempt ->
+            if (attempt == 0 && current.isEmpty()) {
+                val fresh =
+                    runCatching {
+                        withContext(Dispatchers.IO) { live.get(id) }
+                    }.getOrNull()?.let(::pageFrom)
+                if (fresh == null || fresh.token.isEmpty()) return false
+                current = fresh.token
+            }
+            try {
+                withContext(Dispatchers.IO) { live.deleteContent(id, current) }
+                return true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: HarmionException) {
+                // A token from the offline cache may predate another device's write.
+                if (attempt == 0 && failure.code in TOKEN_RETRY_CODES) {
+                    val fresh =
+                        runCatching {
+                            withContext(Dispatchers.IO) { live.get(id) }
+                        }.getOrNull()?.let(::pageFrom)
+                    if (fresh != null && fresh.token.isNotEmpty() && fresh.token != current) {
+                        current = fresh.token
+                        return@repeat
+                    }
+                }
+                Log.w("Folio", "delete failed", failure)
+                return false
+            } catch (failure: Exception) {
+                Log.w("Folio", "delete failed", failure)
+                return false
+            }
+        }
+        return false
+    }
+
+    private suspend fun applyDeletion(id: String) {
+        saveJob?.cancel()
+        editEpoch++
+        if (pendingDraft?.pageId == id) pendingDraft = null
+        withContext(Dispatchers.IO) {
+            // A draft for another page is still the single slot; keep it.
+            if (drafts.load()?.pageId == id) drafts.clear()
+        }
+        val next = afterDeletion(_state.value, id)
+        _state.value = next
+        recents.save(next.recentIds)
     }
 
     /**
@@ -1084,4 +1328,31 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             }.start()
         }
     }
+}
+
+/**
+ * State after the node accepted [id]'s deletion: the page, its recents entry and
+ * its open editor/history entry go away; unrelated pages and their draft stay.
+ */
+internal fun afterDeletion(state: FolioViewModel.State, id: String): FolioViewModel.State {
+    val pages = state.pages.filterNot { it.id == id }
+    val keepOpen = state.open != null && state.open != id
+    return state.copy(
+        pages = pages,
+        index = LinkIndex(pages),
+        open = if (keepOpen) state.open else null,
+        history = state.history.filterNot { it == id },
+        editing = keepOpen && state.editing,
+        draft = if (keepOpen) state.draft else null,
+        savedBody = if (keepOpen) state.savedBody else null,
+        editToken = if (keepOpen) state.editToken else null,
+        recentIds = state.recentIds.filterNot { it == id },
+        saving = false,
+        finishing = false,
+        deleting = false,
+        saveFailed = false,
+        externalChange = if (keepOpen) state.externalChange else false,
+        deletedRemotely = false,
+        deleteFailed = false,
+    )
 }

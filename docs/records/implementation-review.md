@@ -639,3 +639,16 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - `release-app.sh` と `new-release-keystore.sh` は NixOS の `/run/wrappers/bin/op` を優先する。`nix develop .#android` 内の nixpkgs `op` はデスクトップアプリに接続できないため。`OP_BIN` で上書きできる。[script](../../android/scripts/release-app.sh)
 - 検証: `nix develop .#android --command bash -lc './android/scripts/release-app.sh folio-v0.1.0'` が成功し、`target/release/folio-v0.1.0.apk`（13.9 MB）、mapping、`-cert-sha256.txt`、SHA256SUMS を生成した。`apksigner verify --print-certs` の証明書 SHA-256 は登録値と一致し、APK は `dev.satler.folio` / versionCode 1 / versionName 0.1.0-dev。鍵生成スクリプトは既存鍵と未知のアプリで refuse することを確認した。
 - 残り: 実機へのインストールと Obtainium での更新は未確認。Play App Signing は使わない前提のまま。
+
+### R70 — Folio Android の購読キャッシュ接続とページ削除
+
+確認日: 2026-11-30。[status.md](../apps/folio/status.md) で残っていた FR-23（起動時のキャッシュ表示・オフライン閲覧）と FR-09/26（ページ削除）を Android に実装した。
+
+- キャッシュ: 起動時に `Harmion.loadSaved`（kind `wiki`）を先読みし、`publish(live = false)` でページとリンク索引を復元する。接続を待たずにホーム・検索・デイリーが保存済みの内容で開く。購読は `observeCached` に切り替え、保存済みの `Snapshot` は live スナップショット前だけ適用し、`Refetching` は表示を保つ。live の後に再生された保存済みで一覧を巻き戻さない。開いているページは本文を保ったまま live の edit token に更新する。[FolioViewModel.kt](../../android/folio/src/main/java/org/harmion/folio/FolioViewModel.kt)
+- 接続状態: 保存済みの主体と接続したノードの cluster / node が違えば先読みを捨てる。live スナップショットだけが `Ready` を立て、保存済みのみの間は接続状態を保つ。購読が落ちたときはページを残して `cached` を立て、ホームは「オフライン」と再試行を出す。拒否・承認期限切れでは保存済みの読みを取り下げる。最後に開いたページの自動復帰は live スナップショット後のみにした（保存済みの古い本文で開かない）。
+- 接続の打ち切り: 実機で node サービスの再起動中に binder が返らず、Folio が「接続中」のまま残った。bind のタイムアウトは `TimeoutCancellationException`（キャンセル）として届くため、従来は失敗を表示せずジョブごと終わっていた。`runSession` 全体に20秒の watchdog を置き、`Ready` にならなければ「接続できません」を出して打ち切る。`status` と `isAuthorized` の binder 呼び出しは5秒で打ち切る。[FolioViewModel.kt](../../android/folio/src/main/java/org/harmion/folio/FolioViewModel.kt)
+- 削除: ページメニューに「ページを削除」を追加し、`DeletePageDialog` で「元に戻せません」と確認する。`deleteContent` が受理したときだけページ・最近・下書き・履歴から除去してホームへ戻る。トークン失効（`http_400` / `http_410`）は `get` で1回だけ更新して再試行し、失敗は「削除できません」と表示する。競合中のページはノードが 403 を返すため削除できず、解決はノードアプリ（C-11）のまま。[PageChrome.kt](../../android/folio/src/main/java/org/harmion/folio/PageChrome.kt)
+- ページ削除の状態整理は純粋関数 `afterDeletion` に分け、`DeletionTest` で開いているページの削除と他のページの削除を確認する。[DeletionTest.kt](../../android/folio/src/test/java/org/harmion/folio/DeletionTest.kt)
+- 検証: `gradle :folio:compileDebugKotlin :folio:testDebugUnitTest :folio:lintDebug` が成功。Folio の unit テストは 179 件（24クラス）で、追加は 2 件。
+- 実機: SCG30 に production 署名の debug APK を上書きインストールし、起動まで確認した。Harmion の node サービスが再起動中（`app=null`、`binder=null`）の間は Folio が接続できず、Harmion アプリを再起動すると解消した。承認は所有者認証が必要で、まだ行っていない。
+- 残り: 実機で承認・機内モード起動・接続復帰・削除を通していない。オフライン中の編集は下書きに残るが、保存・作成・削除は接続が戻るまで失敗する（自動再送はエディタを閉じた状態の `retryPendingDraft` のみ）。保存済みキャッシュにはノードが発行したトークンが残るため、失効時はオンラインでの取り直しが要る。

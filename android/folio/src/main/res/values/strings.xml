@@ -43,6 +43,11 @@
     <string name="label_key">キー</string>
     <string name="label_value">値</string>
     <string name="action_delete">削除</string>
+    <string name="action_delete_page">ページを削除</string>
+    <string name="state_delete_failed">削除できません</string>
+    <string name="state_deleting">削除中</string>
+    <string name="delete_page_warning">元に戻せません</string>
+    <string name="state_offline">オフライン</string>
     <string name="label_daily_template">デイリーの雛形</string>
     <string name="action_none">なし</string>
     <string name="settings_list_continuation">箇条書きの自動継続</string>

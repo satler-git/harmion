@@ -255,6 +255,8 @@ fun FolioApp(viewModel: FolioViewModel) {
                     saveFailed = state.saveFailed,
                     externalChange = state.externalChange,
                     deletedRemotely = state.deletedRemotely,
+                    deleteFailed = state.deleteFailed,
+                    deleting = state.deleting,
                     onChange = viewModel::updateBody,
                     onSaveEmbedded = viewModel::saveEmbeddedBody,
                     onSaveEmbeddedTitle = viewModel::saveEmbeddedTitle,
@@ -266,6 +268,7 @@ fun FolioApp(viewModel: FolioViewModel) {
                     onSetAttribute = viewModel::setAttribute,
                     onReload = viewModel::reloadRemote,
                     onOverwrite = viewModel::overwriteLocal,
+                    onDelete = viewModel::delete,
                     onRetry = viewModel::retry,
                     onDone = viewModel::done,
                 )
@@ -624,7 +627,13 @@ private fun ConnectionLines(state: FolioViewModel.State, onRetry: () -> Unit) {
         FolioViewModel.Status.Denied ->
             StatusLine(stringResource(R.string.state_denied), stringResource(R.string.action_retry), onRetry)
         FolioViewModel.Status.Failed ->
-            StatusLine(stringResource(R.string.state_unavailable), stringResource(R.string.action_retry), onRetry)
+            StatusLine(
+                stringResource(
+                    if (state.cached) R.string.state_offline else R.string.state_unavailable,
+                ),
+                stringResource(R.string.action_retry),
+                onRetry,
+            )
         else -> Unit
     }
     if (state.createFailed) {
@@ -1520,6 +1529,9 @@ internal fun EditorScreen(
     saveFailed: Boolean,
     externalChange: Boolean,
     deletedRemotely: Boolean,
+    deleteFailed: Boolean,
+    deleting: Boolean,
+    deleteEnabled: Boolean = true,
     onChange: (String) -> Unit,
     onSaveEmbedded: suspend (Page, String) -> Page?,
     onSaveEmbeddedTitle: suspend (Page, String) -> Page?,
@@ -1531,6 +1543,7 @@ internal fun EditorScreen(
     onSetAttribute: (String, String, String?) -> Unit,
     onReload: () -> Unit,
     onOverwrite: () -> Unit,
+    onDelete: () -> Unit,
     onRetry: () -> Unit,
     onDone: () -> Unit,
 ) {
@@ -1554,6 +1567,7 @@ internal fun EditorScreen(
     val outgoing = remember(page.id, index) { outgoingLinks(index, page) }
     var linksTab by remember(page.id) { mutableStateOf<LinksTab?>(null) }
     var renameOpen by remember(page.id) { mutableStateOf(false) }
+    var deleteOpen by remember(page.id) { mutableStateOf(false) }
     val initialFocus = remember { FocusRequester() }
     val initialText = segments.indexOfLast { it is TextSegment }
     var focusedSegment by remember(editSession) { mutableIntStateOf(maxOf(initialText, 0)) }
@@ -1783,9 +1797,11 @@ internal fun EditorScreen(
     }
     val notice =
         when {
+            deleting -> stringResource(R.string.state_deleting)
             finishing -> stringResource(R.string.state_saving)
             deletedRemotely -> stringResource(R.string.state_deleted_remotely)
             saveFailed -> stringResource(R.string.state_save_failed)
+            deleteFailed -> stringResource(R.string.state_delete_failed)
             tableError -> stringResource(R.string.state_table_stale)
             page.conflicts.isNotEmpty() || page.deletedConflict ->
                 stringResource(R.string.label_conflict)
@@ -1864,6 +1880,23 @@ internal fun EditorScreen(
                             propertyAdd = true
                         },
                     )
+                    if (deleteEnabled) {
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = stringResource(R.string.action_delete_page),
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontSize = 13.sp,
+                                )
+                            },
+                            enabled = !finishing,
+                            onClick = {
+                                pageMenu = false
+                                deleteOpen = true
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -2318,6 +2351,16 @@ internal fun EditorScreen(
                     onRename(it)
                 },
                 onDismiss = { renameOpen = false },
+            )
+        }
+        if (deleteOpen) {
+            DeletePageDialog(
+                title = page.title.ifEmpty { stringResource(R.string.untitled) },
+                onDelete = {
+                    deleteOpen = false
+                    onDelete()
+                },
+                onDismiss = { deleteOpen = false },
             )
         }
     }
