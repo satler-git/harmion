@@ -31,7 +31,6 @@ jobs:
         with:
           name: satler
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          push: true
       - name: Build
         run: |
           set -euo pipefail

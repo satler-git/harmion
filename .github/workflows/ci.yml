@@ -31,7 +31,7 @@ jobs:
         with:
           name: satler
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          skipPush: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: harmion-rust
@@ -61,7 +61,7 @@ jobs:
         with:
           name: satler
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          skipPush: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
       - name: Build native packages
         run: |
           set -euo pipefail
@@ -80,7 +80,7 @@ jobs:
         with:
           name: satler
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          push: false
+          skipPush: true
       - uses: actions/cache@v4
         with:
           path: target/gradle-home
@@ -126,7 +126,7 @@ jobs:
         with:
           name: satler
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          push: false
+          skipPush: true
       - name: Build the wasm bridge and admin UI
         run: |
           set -euo pipefail
