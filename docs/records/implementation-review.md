@@ -652,3 +652,13 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - 検証: `gradle :folio:compileDebugKotlin :folio:testDebugUnitTest :folio:lintDebug` が成功。Folio の unit テストは 179 件（24クラス）で、追加は 2 件。
 - 実機: SCG30 に production 署名の debug APK を上書きインストールし、起動まで確認した。Harmion の node サービスが再起動中（`app=null`、`binder=null`）の間は Folio が接続できず、Harmion アプリを再起動すると解消した。承認は所有者認証が必要で、まだ行っていない。
 - 残り: 実機で承認・機内モード起動・接続復帰・削除を通していない。オフライン中の編集は下書きに残るが、保存・作成・削除は接続が戻るまで失敗する（自動再送はエディタを閉じた状態の `retryPendingDraft` のみ）。保存済みキャッシュにはノードが発行したトークンが残るため、失効時はオンラインでの取り直しが要る。
+
+### R71 — Folio と Mote から競合解決への導線
+
+確認日: 2026-12-01。ノードアプリの競合解決フロー（全画面。候補選択・差分・削除競合の keep/delete/restore）に対し、Folio と Mote から content_id 付きで開く入口を追加した（FR-25・D-42・C-11）。解決操作は各アプリに持たせない。
+
+- SDK: `NodeConflicts.open(context, contentId)` を追加した。`org.harmion.android.action.OPEN_CONFLICTS` を `dev.satler.harmion` に送り、64桁 hex の content_id だけを付ける。編集トークンや本文は渡さない。未導入・非公開なら false を返す。[NodeConflicts.kt](../../android/sdk/src/main/java/org/harmion/sdk/NodeConflicts.kt)
+- Folio: ページの `conflicts` / `deletion_conflict` を項目名（本文・種類・`namespace/key`・削除と編集）で表示し、「解決」でノードアプリを開く。開けない場合は「ノードアプリを開けません」を出す。live スナップショットでは開いているページの編集トークンと一緒に競合フラグも更新する。[FolioApp.kt](../../android/folio/src/main/java/org/harmion/folio/FolioApp.kt)・[FolioViewModel.kt](../../android/folio/src/main/java/org/harmion/folio/FolioViewModel.kt)
+- Mote: `Capture` に `conflictFields` と `deletionConflict` を追加し、read view の `conflicts` から `body` / `kinds` / `namespace/key` を取り出す。一覧の時刻の横に警告を出し、詳細に項目と「解決」を出す。Mote は解決操作を持たない。[Capture.kt](../../android/mote/src/main/java/org/harmion/mote/Capture.kt)・[CaptureRepository.kt](../../android/mote/src/main/java/org/harmion/mote/CaptureRepository.kt)・[MoteScreen.kt](../../android/mote/src/main/java/org/harmion/mote/MoteScreen.kt)
+- 検証: `:sdk:compileDebugKotlin`、`:folio:compileDebugKotlin`、`:mote:compileDebugKotlin`、`:app:compileDebugKotlin`、`:folio:testDebugUnitTest`（179件）、`:mote:testDebugUnitTest`（44件。競合項目の読み取り1件を追加）、`:sdk:lintDebug`・`:folio:lintDebug`・`:mote:lintDebug` が成功。
+- 残り: 実機で 2 端末の競合を作り、Folio/Mote の「解決」からノードアプリの該当 Content が開くこと、解決後に購読へ反映されることを通していない。実機のノードアプリは 2026-11-28 のビルドで `OPEN_CONFLICTS` を持たないため、先に新しいノードアプリを入れる。Folio の解決後の下書きは「読み直す／上書き」で扱い、保存するか1問だけ確認する導線は未実装。Mote は競合のある Capture を開けても、変更はノードで失敗する（解決はノードアプリ）。

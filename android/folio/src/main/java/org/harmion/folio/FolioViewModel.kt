@@ -307,12 +307,16 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val mergedPages =
             if (!changed && localOpen != null) {
                 val openId = state.open
-                // Keep a locally edited body, but take the incoming edit token: a
-                // body restored from the offline cache carries a token the node may
-                // already have retired.
+                // Keep a locally edited body, but take the incoming edit token and
+                // conflict flags: a body restored from the offline cache carries a
+                // token the node may already have retired.
                 snapshot.first.map { incoming ->
                     if (incoming.id == openId) {
-                        localOpen.copy(token = incoming.token.ifEmpty { localOpen.token })
+                        localOpen.copy(
+                            token = incoming.token.ifEmpty { localOpen.token },
+                            conflicts = incoming.conflicts,
+                            deletedConflict = incoming.deletedConflict,
+                        )
                     } else {
                         incoming
                     }

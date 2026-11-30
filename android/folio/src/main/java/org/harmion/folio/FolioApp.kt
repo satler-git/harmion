@@ -144,6 +144,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import org.harmion.sdk.Block as DocBlock
 import org.harmion.sdk.Documents
+import org.harmion.sdk.NodeConflicts
 
 
 @Composable
@@ -1568,6 +1569,8 @@ internal fun EditorScreen(
     var linksTab by remember(page.id) { mutableStateOf<LinksTab?>(null) }
     var renameOpen by remember(page.id) { mutableStateOf(false) }
     var deleteOpen by remember(page.id) { mutableStateOf(false) }
+    var resolveFailed by remember(page.id) { mutableStateOf(false) }
+    val context = LocalContext.current
     val initialFocus = remember { FocusRequester() }
     val initialText = segments.indexOfLast { it is TextSegment }
     var focusedSegment by remember(editSession) { mutableIntStateOf(maxOf(initialText, 0)) }
@@ -1803,8 +1806,6 @@ internal fun EditorScreen(
             saveFailed -> stringResource(R.string.state_save_failed)
             deleteFailed -> stringResource(R.string.state_delete_failed)
             tableError -> stringResource(R.string.state_table_stale)
-            page.conflicts.isNotEmpty() || page.deletedConflict ->
-                stringResource(R.string.label_conflict)
             else -> null
         }
     Column(
@@ -1911,6 +1912,14 @@ internal fun EditorScreen(
                     },
                 fontSize = 12.sp,
                 modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 4.dp),
+            )
+        }
+        if (page.conflicts.isNotEmpty() || page.deletedConflict) {
+            ConflictBanner(
+                fields = page.conflicts,
+                deletion = page.deletedConflict,
+                failed = resolveFailed,
+                onResolve = { resolveFailed = !NodeConflicts.open(context, page.id) },
             )
         }
         if (status == FolioViewModel.Status.Failed || status == FolioViewModel.Status.Denied) {
@@ -2366,6 +2375,67 @@ internal fun EditorScreen(
     }
 }
 
+
+/**
+ * Which fields conflict, and the way out: resolution stays in the node app (D-42).
+ */
+@Composable
+private fun ConflictBanner(
+    fields: Set<String>,
+    deletion: Boolean,
+    failed: Boolean,
+    onResolve: () -> Unit,
+) {
+    val body = stringResource(R.string.conflict_field_body)
+    val kinds = stringResource(R.string.conflict_field_kinds)
+    val deleted = stringResource(R.string.conflict_field_deletion)
+    val labels =
+        fields.sorted().map { field ->
+            when (field) {
+                "body" -> body
+                "kinds" -> kinds
+                else -> field.replace('/', '.')
+            }
+        } + if (deletion) listOf(deleted) else emptyList()
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .background(FolioColors.Surface1)
+                .padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.label_conflict),
+                color = MaterialTheme.colorScheme.error,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = labels.joinToString("、"),
+                color = FolioColors.OnSurfaceVariant,
+                fontSize = 12.sp,
+            )
+            if (failed) {
+                Text(
+                    text = stringResource(R.string.state_resolve_failed),
+                    color = MaterialTheme.colorScheme.error,
+                    fontSize = 11.sp,
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.action_resolve),
+            color = FolioColors.Primary,
+            fontSize = 12.sp,
+            modifier =
+                Modifier
+                    .clickable(role = Role.Button, onClick = onResolve)
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+        )
+    }
+}
 
 @Composable
 private fun EditorToolbar(

@@ -108,6 +108,33 @@ class CaptureSnapshotsTest {
         assertEquals(1_795_644_250_000_000L, capture.archivedAtMicros)
     }
 
+    @Test
+    fun readsConflictFieldsAndDeletionConflict() {
+        val view =
+            view(id = "id", body = "x").put(
+                "conflicts",
+                JSONArray(
+                    listOf(
+                        JSONObject().put("type", "body"),
+                        JSONObject().put("type", "kind"),
+                        JSONObject().put("type", "attribute")
+                            .put("namespace", "capture")
+                            .put("key", "pinned"),
+                    ),
+                ),
+            ).put("deletion_conflict", true)
+        val result = mutableListOf<CaptureSnapshot>()
+        runBlocking {
+            captureSnapshots(
+                flowOf(CachedSubscriptionEvent.Snapshot(mapOf("id" to view), 1L, live = true)),
+            ).collect(result::add)
+        }
+        val capture = (result.single() as CaptureSnapshot.Ready).items.single()
+        assertEquals(setOf("body", "kinds", "capture/pinned"), capture.conflictFields)
+        assertTrue(capture.deletionConflict)
+        assertTrue(capture.conflicted)
+    }
+
     private fun view(id: String, body: String): JSONObject =
         JSONObject()
             .put("edit_token", "token")

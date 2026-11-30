@@ -259,6 +259,20 @@ private class CaptureReadView(view: JSONObject, expectedId: String) {
     }
     private val conflicts = view.getJSONArray("conflicts")
     val hasConflicts: Boolean get() = conflicts.length() > 0
+    val conflictFields: Set<String> =
+        (0 until conflicts.length()).mapNotNull { index ->
+            val field = conflicts.getJSONObject(index)
+            when (field.optString("type")) {
+                "body" -> "body"
+                "kind" -> "kinds"
+                "attribute" ->
+                    listOf(field.optString("namespace"), field.optString("key"))
+                        .filter { it.isNotEmpty() }
+                        .joinToString("/")
+                        .takeIf { it.isNotEmpty() }
+                else -> field.optString("type").takeIf { it.isNotEmpty() }
+            }
+        }.toSet()
     val hasDeletionConflict: Boolean = view.get("deletion_conflict") as? Boolean ?: invalidSnapshot()
 
     init {
@@ -302,5 +316,7 @@ private class CaptureReadView(view: JSONObject, expectedId: String) {
         sessionOpen = attributeFlag(SESSION_OPEN),
         isLong = attributes[SESSION_OPEN] is Boolean,
         replyTo = (attributes[REPLY_TO] as? String)?.takeIf { it.isNotBlank() },
+        conflictFields = conflictFields,
+        deletionConflict = hasDeletionConflict,
     )
 }

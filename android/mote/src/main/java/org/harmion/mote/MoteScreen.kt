@@ -158,6 +158,7 @@ import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import org.harmion.sdk.NodeConflicts
 
 private const val CollapsedShortLines = 7
 private const val MaxTextWidthFraction = .97f
@@ -1818,7 +1819,7 @@ private fun ReplyQuote(target: Capture?, onOpen: (() -> Unit)?) {
 private fun CaptureTimeGutter(capture: Capture, selected: Boolean, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val time = capture.createdAtMicros?.atZone(ZoneId.systemDefault())?.format(shortTime) ?: "—"
-    val markers = capture.pinned || capture.replyTo != null || selected
+    val markers = capture.pinned || capture.replyTo != null || selected || capture.conflicted
     Column(
         modifier.padding(bottom = 7.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1828,6 +1829,7 @@ private fun CaptureTimeGutter(capture: Capture, selected: Boolean, modifier: Mod
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (capture.pinned) MoteIcon(MoteGlyph.Pin, "ピン留め済み", Modifier.size(9.dp), colors.primary)
                 if (capture.replyTo != null) MoteIcon(MoteGlyph.Reply, "返信", Modifier.size(9.dp), colors.primary)
+                if (capture.conflicted) MoteIcon(MoteGlyph.Alert, "競合", Modifier.size(9.dp), colors.error)
                 if (selected) MoteIcon(MoteGlyph.Check, "選択中", Modifier.size(9.dp), colors.primary)
             }
         }
@@ -1857,6 +1859,8 @@ private fun CaptureDetail(
     onOpenReplyTarget: (Capture) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    var resolveFailed by remember(capture.id) { mutableStateOf(false) }
     val body = capture.body.ifBlank { "（本文なし）" }
     val slices = remember(body, capture.isLong) { if (capture.isLong) threadSlices(body) else emptyList() }
     val replyTarget = capture.replyTo?.let(byId::get)
@@ -1871,6 +1875,16 @@ private fun CaptureDetail(
             ) {
                 item(key = "metadata") {
                     Column(Modifier.padding(bottom = 14.dp)) { CaptureMetadata(capture) }
+                }
+                if (capture.conflicted) {
+                    item(key = "conflict") {
+                        ConflictNotice(
+                            capture = capture,
+                            failed = resolveFailed,
+                            onResolve = { resolveFailed = !NodeConflicts.open(context, capture.id) },
+                            modifier = Modifier.padding(bottom = 14.dp),
+                        )
+                    }
                 }
                 if (capture.replyTo != null) {
                     item(key = "reply") {
@@ -1889,6 +1903,53 @@ private fun CaptureDetail(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ConflictNotice(
+    capture: Capture,
+    failed: Boolean,
+    onResolve: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val labels =
+        capture.conflictFields.sorted().map { field ->
+            when (field) {
+                "body" -> "本文"
+                "kinds" -> "種類"
+                else -> field.replace('/', '.')
+            }
+        } + if (capture.deletionConflict) listOf("削除と編集") else emptyList()
+    Row(
+        modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.surfaceContainerHigh)
+            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MoteIcon(MoteGlyph.Alert, null, Modifier.size(16.dp), colors.error)
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text("競合", color = colors.error, style = MaterialTheme.typography.labelLarge)
+            if (labels.isNotEmpty()) {
+                Text(
+                    labels.joinToString("、"),
+                    color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+            if (failed) {
+                Text(
+                    "ノードアプリを開けません",
+                    color = colors.error,
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+        }
+        TextButton(onClick = onResolve) { Text("解決") }
     }
 }
 

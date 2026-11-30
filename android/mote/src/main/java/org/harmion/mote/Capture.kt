@@ -20,7 +20,13 @@ data class Capture(
      * Absent for captures archived before this attribute was introduced.
      */
     val archivedAtMicros: Long? = null,
+    /** Fields the node reports as conflicted, named `body`, `kinds`, or `namespace/key`. */
+    val conflictFields: Set<String> = emptySet(),
+    /** The Content was deleted on one side and edited on the other. */
+    val deletionConflict: Boolean = false,
 ) {
+    val conflicted: Boolean get() = conflictFields.isNotEmpty() || deletionConflict
+
     // Avoid including private capture text or the node-local edit token in diagnostic logs.
     override fun toString(): String = "Capture(id=$id)"
 }

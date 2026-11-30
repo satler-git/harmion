@@ -16,6 +16,11 @@
     <string name="state_changed_elsewhere">別の端末で更新されました</string>
     <string name="state_deleted_remotely">削除されました</string>
     <string name="label_conflict">競合</string>
+    <string name="action_resolve">解決</string>
+    <string name="conflict_field_body">本文</string>
+    <string name="conflict_field_kinds">種類</string>
+    <string name="conflict_field_deletion">削除と編集</string>
+    <string name="state_resolve_failed">ノードアプリを開けません</string>
     <string name="action_search">検索</string>
     <string name="search_hint">ページ名、本文</string>
     <string name="action_create_named">『%1$s』を作る</string>
