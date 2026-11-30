@@ -1042,6 +1042,8 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
 
     fun pin(capture: Capture, value: Boolean) = mutate(capture.id) { it.setPinned(capture, value) }
 
+    fun snooze(capture: Capture, untilMicros: Long?) = mutate(capture.id) { it.setSnoozed(capture, untilMicros) }
+
     fun delete(capture: Capture) {
         if (capture.sessionOpen && longRecord?.id == capture.id && longRecord?.pending != null) {
             change { copy(message = "結果が未確定のため削除できません。先に照合してください。") }
@@ -1119,6 +1121,8 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
      */
     private fun clearCachedReads() {
         cachedIdentity = null
+        // The previous principal's reservations must not fire after switching.
+        MoteSnoozes.reset(getApplication())
         change {
             copy(
                 captures = emptyList(),
@@ -1139,7 +1143,10 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         // Reauthorization or a different node/cluster is known to be required. The
         // stored copy may belong to the previous principal, so stop displaying it.
         val clearReads = connection == MoteConnection.NeedsApproval
-        if (clearReads) cachedIdentity = null
+        if (clearReads) {
+            cachedIdentity = null
+            MoteSnoozes.reset(getApplication())
+        }
         change {
             copy(
                 connection = connection,

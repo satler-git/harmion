@@ -1,12 +1,18 @@
 package org.harmion.mote
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.togetherWith
@@ -73,9 +79,13 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -100,6 +110,7 @@ import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxState
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.TimeInput
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -153,6 +164,7 @@ import androidx.compose.ui.unit.sp
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
@@ -186,6 +198,7 @@ internal fun MoteScreen(
     onAuthorize: () -> Unit,
     onArchive: (Capture, Boolean) -> Unit,
     onPin: (Capture, Boolean) -> Unit,
+    onSnooze: (Capture, Long?) -> Unit,
     onDelete: (Capture) -> Unit,
     onDeleteLongDraft: () -> Unit,
     archiveNotice: ArchiveNotice?,
@@ -208,10 +221,22 @@ internal fun MoteScreen(
     preferences: MotePreferences,
     backdrop: MoteBackdrop,
     onOpenSettings: () -> Unit,
+    openCaptureId: String? = null,
+    onOpenCaptureHandled: () -> Unit = {},
 ) {
     val ready = state.connection == MoteConnection.Ready
     val canMutate = ready && !state.busy
     val context = LocalContext.current
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) {}
+    fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
@@ -221,7 +246,8 @@ internal fun MoteScreen(
     var expandAnchor by remember { mutableStateOf<ExpandAnchor?>(null) }
     val replyFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     var requestReplyFocus by remember { mutableStateOf(false) }
-    var archivedOnly by rememberSaveable { mutableStateOf(false) }
+    var archiveView by rememberSaveable { mutableStateOf(ArchiveView.Inbox) }
+    var nowMicros by remember { mutableLongStateOf(System.currentTimeMillis() * 1_000L) }
     var pinnedOnly by rememberSaveable { mutableStateOf(false) }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteSnapshot by remember { mutableStateOf<Capture?>(null) }
@@ -237,6 +263,7 @@ internal fun MoteScreen(
     ) { mutableStateListOf<String>() }
     var highlightId by remember { mutableStateOf<String?>(null) }
     var menuTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var snoozeTargetId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingReplyJumpId by remember { mutableStateOf<String?>(null) }
     var replyScroll by remember { mutableStateOf<ReplyScroll?>(null) }
     var replyJumpSequence by remember { mutableLongStateOf(0L) }
@@ -252,6 +279,7 @@ internal fun MoteScreen(
     val byId = remember(allCaptures) { allCaptures.associateBy(Capture::id) }
     val selected = selectedId?.let(byId::get)
     val menuCapture = menuTargetId?.let(byId::get)
+    val snoozeTarget = snoozeTargetId?.let(byId::get)
     val deleteTarget = deleteSnapshot?.takeIf { target -> allCaptures.any { it.id == target.id } }
     val replyTarget = state.replyTo?.let(byId::get)
     val pushableIds = selectedIds.filter { id ->
@@ -260,14 +288,24 @@ internal fun MoteScreen(
     val imeVisible = WindowInsets.isImeVisible
     var pendingLongOpen by remember { mutableStateOf(false) }
     val localLongId = state.longCapture?.captureId
-    val filtered = remember(allCaptures, archivedOnly, pinnedOnly, state.archivePreviews, localLongId) {
+    val filtered = remember(
+        allCaptures,
+        archiveView,
+        pinnedOnly,
+        nowMicros,
+        state.archivePreviews,
+        localLongId,
+    ) {
         val projected = allCaptures.mapNotNull { item ->
             if (item.sessionOpen && item.id == localLongId) null
             else state.archivePreviews[item.id]?.let { preview ->
                 item.copy(archived = preview.archived, archivedAtMicros = preview.archivedAtMicros)
             } ?: item
         }
-        CaptureFilter(archivedOnly, pinnedOnly).applyTo(projected)
+        CaptureFilter(archiveView, pinnedOnly, nowMicros).applyTo(projected)
+    }
+    val timeOf: (Capture) -> Long? = remember(archiveView, nowMicros) {
+        { capture -> capture.displayTime(archiveView, nowMicros) }
     }
     val headerVisible = selected == null
     val homeTopPadding = with(density) { (if (homeHeaderHeight == 0) 76.dp else homeHeaderHeight.toDp()) + 4.dp }
@@ -282,9 +320,39 @@ internal fun MoteScreen(
     val topPadding = if (selected == null) homeTopPadding else detailTopPadding
     val dockPadding = if (selected == null) homeDockPadding else detailDockPadding
     val latestFiltered by rememberUpdatedState(filtered)
-    val latestArchivedOnly by rememberUpdatedState(archivedOnly)
+    val latestArchiveView by rememberUpdatedState(archiveView)
+    val latestNowMicros by rememberUpdatedState(nowMicros)
     val currentTopPadding by rememberUpdatedState(topPadding)
     val currentDockPadding by rememberUpdatedState(dockPadding)
+
+    LaunchedEffect(state.captures, nowMicros) {
+        // Wake at the nearest deadline instead of polling the whole minute.
+        val nearest = state.captures.asSequence()
+            .mapNotNull { it.snoozedUntilMicros }
+            .filter { it > nowMicros }
+            .minOrNull()
+        val waitMillis = nearest
+            ?.let { ((it - nowMicros) / 1_000L).coerceIn(250L, 30_000L) }
+            ?: 30_000L
+        delay(waitMillis)
+        nowMicros = System.currentTimeMillis() * 1_000L
+    }
+    LaunchedEffect(openCaptureId, byId, state.snapshotLoaded, state.cacheLoaded) {
+        val id = openCaptureId ?: return@LaunchedEffect
+        val target = byId[id]
+        if (target != null) {
+            archiveView = when {
+                target.archived -> ArchiveView.Archived
+                target.isSnoozed(nowMicros) -> ArchiveView.Snoozed
+                else -> ArchiveView.Inbox
+            }
+            if (pinnedOnly && !target.pinned) pinnedOnly = false
+            selectedId = id
+            onOpenCaptureHandled()
+        } else if (state.snapshotLoaded || state.cacheLoaded) {
+            onOpenCaptureHandled()
+        }
+    }
 
     fun dismissInput() {
         focusManager.clearFocus()
@@ -340,7 +408,12 @@ internal fun MoteScreen(
     }
 
     fun jumpToReplyTarget(target: Capture) {
-        if (archivedOnly != target.archived) archivedOnly = target.archived
+        val targetView = when {
+            target.archived -> ArchiveView.Archived
+            target.isSnoozed(nowMicros) -> ArchiveView.Snoozed
+            else -> ArchiveView.Inbox
+        }
+        if (archiveView != targetView) archiveView = targetView
         if (pinnedOnly && !target.pinned) pinnedOnly = false
         selectedId = null
         highlightId = null
@@ -364,19 +437,30 @@ internal fun MoteScreen(
         selectedIds.retainAll { it in ids }
         if (selecting && selectedIds.isEmpty()) selecting = false
     }
-    LaunchedEffect(pendingReplyJumpId, filtered, archivedOnly, pinnedOnly) {
+    LaunchedEffect(pendingReplyJumpId, filtered, archiveView, pinnedOnly, nowMicros) {
         val id = pendingReplyJumpId ?: return@LaunchedEffect
         val target = allCaptures.firstOrNull { it.id == id }
         if (target == null) {
             pendingReplyJumpId = null
             return@LaunchedEffect
         }
-        val index = timelineItemIndex(filtered, id, ZoneId.systemDefault(), groupByDay = !archivedOnly)
+        val index = timelineItemIndex(
+            filtered,
+            id,
+            ZoneId.systemDefault(),
+            groupByDay = archiveView != ArchiveView.Archived,
+            timeOf = { it.displayTime(archiveView, nowMicros) },
+        )
         if (index == null) {
             // While a filter change settles the target may legitimately be absent. If it
             // already matches the filters, it is hidden by the local session projection;
             // drop the request instead of leaving it pending forever.
-            if (target.archived == archivedOnly && (!pinnedOnly || target.pinned)) {
+            val matchesView = when (archiveView) {
+                ArchiveView.Snoozed -> target.isSnoozed(nowMicros)
+                ArchiveView.Inbox -> !target.archived && !target.isSnoozed(nowMicros)
+                ArchiveView.Archived -> target.archived
+            }
+            if (matchesView && (!pinnedOnly || target.pinned)) {
                 pendingReplyJumpId = null
             }
             return@LaunchedEffect
@@ -393,7 +477,8 @@ internal fun MoteScreen(
             latestFiltered,
             request.id,
             ZoneId.systemDefault(),
-            groupByDay = !latestArchivedOnly,
+            groupByDay = latestArchiveView != ArchiveView.Archived,
+            timeOf = { it.displayTime(latestArchiveView, latestNowMicros) },
         )
         if (index == null) {
             replyScroll = null
@@ -514,7 +599,8 @@ internal fun MoteScreen(
                                     when {
                                         state.connection == MoteConnection.Loading -> "再接続しています"
                                         pinnedOnly -> "ピン留めはありません"
-                                        archivedOnly -> "アーカイブはありません"
+                                        archiveView == ArchiveView.Snoozed -> "スヌーズはありません"
+                                        archiveView == ArchiveView.Archived -> "アーカイブはありません"
                                         else -> "Inbox は空です"
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
@@ -525,14 +611,15 @@ internal fun MoteScreen(
                             }
                         }
                     } else {
-                        key(archivedOnly, pinnedOnly) {
+                        key(archiveView, pinnedOnly) {
                             CaptureTimeline(
                                 captures = filtered,
                                 listState = homeList,
                                 backdrop = backdrop,
                                 topPadding = homeTopPadding,
                                 bottomPadding = homeDockPadding,
-                                groupByDay = !archivedOnly,
+                                groupByDay = archiveView != ArchiveView.Archived,
+                                timeOf = timeOf,
                                 enabled = canMutate,
                                 updating = state.archivePreviews.keys,
                                 hapticsEnabled = preferences.haptics,
@@ -623,7 +710,7 @@ internal fun MoteScreen(
                     state = state,
                     ready = ready,
                     canMutate = canMutate,
-                    archivedOnly = archivedOnly,
+                    archiveView = archiveView,
                     pinnedOnly = pinnedOnly,
                     replyTarget = replyTarget,
                     replyMissing = state.replyTo != null && replyTarget == null,
@@ -636,10 +723,10 @@ internal fun MoteScreen(
                     onSubmit = onSubmit,
                     editing = state.editingId != null,
                     onCancelEdit = onCancelEdit,
-                    onArchivedOnly = {
-                        if (it != archivedOnly) {
+                    onArchiveView = {
+                        if (it != archiveView) {
                             haptics.perform(MoteHaptic.Tick)
-                            archivedOnly = it
+                            archiveView = it
                             leaveSelection()
                         }
                     },
@@ -666,6 +753,7 @@ internal fun MoteScreen(
                 onShare = { shareCapture(context, selected.body) },
                 onArchive = { archiveFromControl(selected) },
                 onPin = { togglePin(selected) },
+                onSnooze = { snoozeTargetId = selected.id },
                 modifier = Modifier.align(Alignment.BottomCenter).onSizeChanged { detailDockHeight = it.height },
             )
         }
@@ -742,10 +830,24 @@ internal fun MoteScreen(
             onDetail = { selectedId = target.id },
             onSelect = { enterSelection(target) },
             onPin = { togglePin(target) },
+            onSnooze = { snoozeTargetId = target.id },
             onCopy = { copyCapture(context, target.body) },
             onShare = { shareCapture(context, target.body) },
             onArchive = { archiveFromControl(target) },
             onDelete = { deleteSnapshot = target },
+        )
+    }
+
+    snoozeTarget?.let { target ->
+        SnoozeSheet(
+            capture = target,
+            nowMicros = nowMicros,
+            onDismiss = { snoozeTargetId = null },
+            onSnooze = { until ->
+                snoozeTargetId = null
+                if (until != null) requestNotificationPermission()
+                onSnooze(target, until)
+            },
         )
     }
 
@@ -1077,7 +1179,7 @@ private fun HomeDock(
     state: MoteUiState,
     ready: Boolean,
     canMutate: Boolean,
-    archivedOnly: Boolean,
+    archiveView: ArchiveView,
     pinnedOnly: Boolean,
     replyTarget: Capture?,
     replyMissing: Boolean,
@@ -1087,7 +1189,7 @@ private fun HomeDock(
     onSubmit: () -> Unit,
     editing: Boolean,
     onCancelEdit: () -> Unit,
-    onArchivedOnly: (Boolean) -> Unit,
+    onArchiveView: (ArchiveView) -> Unit,
     onPinnedOnly: (Boolean) -> Unit,
     onRelease: () -> Unit,
     onOpenLong: () -> Unit,
@@ -1124,9 +1226,9 @@ private fun HomeDock(
                         Spacer(Modifier.weight(1f))
                         FilterRow(
                             ready = ready || state.cacheLoaded,
-                            archivedOnly = archivedOnly,
+                            archiveView = archiveView,
                             pinnedOnly = pinnedOnly,
-                            onArchivedOnly = onArchivedOnly,
+                            onArchiveView = onArchiveView,
                             onPinnedOnly = onPinnedOnly,
                         )
                     }
@@ -1263,21 +1365,32 @@ private fun LongDraftCard(
 @Composable
 private fun FilterRow(
     ready: Boolean,
-    archivedOnly: Boolean,
+    archiveView: ArchiveView,
     pinnedOnly: Boolean,
-    onArchivedOnly: (Boolean) -> Unit,
+    onArchiveView: (ArchiveView) -> Unit,
     onPinnedOnly: (Boolean) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val views = listOf(
+        ArchiveView.Snoozed to (MoteGlyph.Snooze to "スヌーズ"),
+        ArchiveView.Inbox to (MoteGlyph.Inbox to "Inbox"),
+        ArchiveView.Archived to (MoteGlyph.Archive to "アーカイブ"),
+    )
     SingleChoiceSegmentedButtonRow {
-        listOf(MoteGlyph.Inbox to "Inbox", MoteGlyph.Archive to "Archived").forEachIndexed { index, (glyph, label) ->
+        views.forEachIndexed { index, (view, glyphLabel) ->
+            val (glyph, label) = glyphLabel
             SegmentedButton(
-                selected = archivedOnly == (index == 1), onClick = { onArchivedOnly(index == 1) },
-                enabled = ready, shape = SegmentedButtonDefaults.itemShape(index, 2),
+                selected = archiveView == view,
+                onClick = { onArchiveView(view) },
+                enabled = ready,
+                shape = SegmentedButtonDefaults.itemShape(index, views.size),
                 colors = SegmentedButtonDefaults.colors(
-                    activeContainerColor = colors.primaryContainer, activeContentColor = colors.onPrimaryContainer,
-                    activeBorderColor = colors.outlineVariant, inactiveContainerColor = colors.surfaceContainerLow,
-                    inactiveContentColor = colors.onSurfaceVariant, inactiveBorderColor = colors.outlineVariant,
+                    activeContainerColor = colors.primaryContainer,
+                    activeContentColor = colors.onPrimaryContainer,
+                    activeBorderColor = colors.outlineVariant,
+                    inactiveContainerColor = colors.surfaceContainerLow,
+                    inactiveContentColor = colors.onSurfaceVariant,
+                    inactiveBorderColor = colors.outlineVariant,
                 ),
                 icon = {},
             ) { MoteIcon(glyph, label, Modifier.size(19.dp)) }
@@ -1334,6 +1447,7 @@ private fun CaptureTimeline(
     topPadding: Dp,
     bottomPadding: Dp,
     groupByDay: Boolean,
+    timeOf: (Capture) -> Long?,
     enabled: Boolean,
     updating: Set<String>,
     hapticsEnabled: Boolean,
@@ -1360,20 +1474,20 @@ private fun CaptureTimeline(
 ) {
     val zone = ZoneId.systemDefault()
     val today = LocalDate.now(zone)
-    val groups: List<Pair<LocalDate?, List<Capture>>> = remember(captures, zone, groupByDay) {
+    val groups: List<Pair<LocalDate?, List<Capture>>> = remember(captures, zone, groupByDay, timeOf) {
         if (groupByDay) {
-            captures.asReversed().groupBy { it.createdAtMicros?.atZone(zone)?.toLocalDate() }.toList()
+            captures.asReversed().groupBy { timeOf(it)?.atZone(zone)?.toLocalDate() }.toList()
         } else {
             listOf(null to captures.asReversed())
         }
     }
-    val gaps = remember(captures, zone, groupByDay) {
+    val gaps = remember(captures, zone, groupByDay, timeOf) {
         val result = HashMap<String, Long?>()
         if (groupByDay) {
             var previous: Long? = null
             var previousDay: LocalDate? = null
             for (capture in captures) {
-                val time = capture.createdAtMicros
+                val time = timeOf(capture)
                 val day = time?.atZone(zone)?.toLocalDate()
                 result[capture.id] = if (time != null && previous != null && day == previousDay) time - previous else null
                 if (time != null) {
@@ -1422,6 +1536,7 @@ private fun CaptureTimeline(
                     items(entries, key = Capture::id, contentType = { "capture" }) { capture ->
                         CaptureRow(
                             capture = capture,
+                            timeMicros = timeOf(capture),
                             enabled = enabled && capture.id !in updating,
                             canReply = canReply && capture.id !in updating,
                             hapticsEnabled = hapticsEnabled,
@@ -1461,12 +1576,13 @@ private fun timelineItemIndex(
     targetId: String,
     zone: ZoneId,
     groupByDay: Boolean,
+    timeOf: (Capture) -> Long?,
 ): Int? {
     if (!groupByDay) {
         val index = captures.asReversed().indexOfFirst { it.id == targetId }
         return index.takeIf { it >= 0 }
     }
-    val days = captures.asReversed().groupBy { it.createdAtMicros?.atZone(zone)?.toLocalDate() }
+    val days = captures.asReversed().groupBy { timeOf(it)?.atZone(zone)?.toLocalDate() }
     var index = 0
     for ((_, entries) in days) {
         for (capture in entries) {
@@ -1537,6 +1653,7 @@ private fun TimelineDay(day: LocalDate?, today: LocalDate) {
 @Composable
 private fun CaptureRow(
     capture: Capture,
+    timeMicros: Long?,
     enabled: Boolean,
     canReply: Boolean,
     hapticsEnabled: Boolean,
@@ -1642,7 +1759,7 @@ private fun CaptureRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.Bottom,
             ) {
-                CaptureTimeGutter(capture, selected, Modifier.width(gutter))
+                CaptureTimeGutter(capture, timeMicros, selected, Modifier.width(gutter))
                 Box(Modifier.widthIn(max = bubbleMaxWidth)) {
                     SwipeToDismissBox(
                 state = swipe,
@@ -1816,9 +1933,14 @@ private fun ReplyQuote(target: Capture?, onOpen: (() -> Unit)?) {
 }
 
 @Composable
-private fun CaptureTimeGutter(capture: Capture, selected: Boolean, modifier: Modifier = Modifier) {
+private fun CaptureTimeGutter(
+    capture: Capture,
+    timeMicros: Long?,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+) {
     val colors = MaterialTheme.colorScheme
-    val time = capture.createdAtMicros?.atZone(ZoneId.systemDefault())?.format(shortTime) ?: "—"
+    val time = timeMicros?.atZone(ZoneId.systemDefault())?.format(shortTime) ?: "—"
     val markers = capture.pinned || capture.replyTo != null || selected || capture.conflicted
     Column(
         modifier.padding(bottom = 7.dp),
@@ -1962,6 +2084,7 @@ private fun DetailActions(
     onShare: () -> Unit,
     onArchive: () -> Unit,
     onPin: () -> Unit,
+    onSnooze: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1971,13 +2094,14 @@ private fun DetailActions(
             Modifier.fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            DetailAction(MoteGlyph.Archive, if (capture.archived) "Inbox に戻す" else "アーカイブ", enabled, onArchive)
+            DetailAction(MoteGlyph.Archive, if (capture.archived) "戻す" else "アーカイブ", enabled, onArchive)
+            DetailAction(MoteGlyph.Snooze, "スヌーズ", enabled && !capture.archived, onSnooze)
             DetailAction(MoteGlyph.Share, "共有", capture.body.isNotEmpty(), onShare)
-            DetailAction(MoteGlyph.Pin, if (capture.pinned) "ピン留め解除" else "ピン留め", enabled, onPin)
+            DetailAction(MoteGlyph.Pin, if (capture.pinned) "ピン解除" else "ピン", enabled, onPin)
             DetailAction(MoteGlyph.Copy, "コピー", capture.body.isNotEmpty(), onCopy)
         }
     }
@@ -2051,6 +2175,7 @@ private fun CaptureActionSheet(
     onDetail: () -> Unit,
     onSelect: () -> Unit,
     onPin: () -> Unit,
+    onSnooze: () -> Unit,
     onCopy: () -> Unit,
     onShare: () -> Unit,
     onArchive: () -> Unit,
@@ -2099,6 +2224,7 @@ private fun CaptureActionSheet(
             }
             HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 4.dp), color = colors.outlineVariant)
             SheetAction(MoteGlyph.Pin, pinLabel(capture), enabled) { act(onPin) }
+            SheetAction(MoteGlyph.Snooze, "スヌーズ", enabled && !capture.archived) { act(onSnooze) }
             SheetAction(if (capture.archived) MoteGlyph.Restore else MoteGlyph.Archive, archiveLabel(capture), enabled) { act(onArchive) }
             HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 4.dp), color = colors.outlineVariant)
             SheetAction(
@@ -2142,6 +2268,193 @@ private fun SheetAction(
     }
 }
 
+internal data class SnoozePreset(val label: String, val atMicros: Long)
+
+internal fun snoozePresets(
+    nowMicros: Long,
+    zone: ZoneId = ZoneId.systemDefault(),
+): List<SnoozePreset> {
+    val now = Instant.ofEpochMilli(nowMicros / 1_000L).atZone(zone)
+    fun at(date: LocalDate, hour: Int): Long =
+        date.atTime(hour, 0).atZone(zone).toInstant().toEpochMilli() * 1_000L
+    val tomorrow = now.toLocalDate().plusDays(1)
+    val toMonday = ((8 - now.dayOfWeek.value) % 7).let { if (it == 0) 7 else it }
+    return listOf(
+        SnoozePreset("1時間後", nowMicros + 3_600_000_000L),
+        SnoozePreset("3時間後", nowMicros + 3 * 3_600_000_000L),
+        SnoozePreset("明日の朝", at(tomorrow, 9)),
+        SnoozePreset("来週月曜", at(now.toLocalDate().plusDays(toMonday.toLong()), 9)),
+    )
+}
+
+internal fun snoozeWhen(
+    atMicros: Long,
+    nowMicros: Long,
+    zone: ZoneId = ZoneId.systemDefault(),
+): String {
+    val at = Instant.ofEpochMilli(atMicros / 1_000L).atZone(zone)
+    val today = Instant.ofEpochMilli(nowMicros / 1_000L).atZone(zone).toLocalDate()
+    val time = at.format(shortTime)
+    return when (at.toLocalDate()) {
+        today -> "今日 $time"
+        today.plusDays(1) -> "明日 $time"
+        else -> "${at.monthValue}月${at.dayOfMonth}日 $time"
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SnoozeSheet(
+    capture: Capture,
+    nowMicros: Long,
+    onDismiss: () -> Unit,
+    onSnooze: (Long?) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showPicker by remember { mutableStateOf(false) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        sheetMaxWidth = 560.dp,
+        scrimColor = Color.Black.copy(alpha = .45f),
+        containerColor = colors.surfaceContainer,
+        dragHandle = { androidx.compose.material3.BottomSheetDefaults.DragHandle() },
+    ) {
+        Column(
+            Modifier.fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 12.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                MoteIcon(MoteGlyph.Snooze, null, Modifier.size(20.dp), colors.primary)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("スヌーズ", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        previewOf(capture.body),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+            }
+            snoozePresets(nowMicros).forEach { preset ->
+                SnoozeRow(preset.label, snoozeWhen(preset.atMicros, nowMicros)) {
+                    onSnooze(preset.atMicros)
+                }
+            }
+            HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 4.dp), color = colors.outlineVariant)
+            SnoozeRow("日時を指定", null) { showPicker = true }
+            capture.snoozedUntilMicros?.let { until ->
+                SnoozeRow("スヌーズ解除", snoozeWhen(until, nowMicros)) { onSnooze(null) }
+            }
+        }
+    }
+    if (showPicker) {
+        SnoozeDateTimeDialog(
+            nowMicros = nowMicros,
+            onDismiss = { showPicker = false },
+            onPicked = { until ->
+                showPicker = false
+                onSnooze(until)
+            },
+        )
+    }
+}
+
+@Composable
+private fun SnoozeRow(label: String, whenText: String?, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        if (whenText != null) {
+            Text(whenText, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SnoozeDateTimeDialog(
+    nowMicros: Long,
+    onDismiss: () -> Unit,
+    onPicked: (Long) -> Unit,
+) {
+    val zone = ZoneId.systemDefault()
+    val now = Instant.ofEpochMilli(nowMicros / 1_000L).atZone(zone)
+    var pickedDate by remember { mutableStateOf(now.toLocalDate()) }
+    var showTime by remember { mutableStateOf(false) }
+    val dateState = rememberDatePickerState(
+        initialSelectedDateMillis = pickedDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
+    )
+    if (!showTime) {
+        DatePickerDialog(
+            onDismissRequest = onDismiss,
+            confirmButton = {
+                TextButton(onClick = {
+                    val millis = dateState.selectedDateMillis ?: return@TextButton
+                    pickedDate = Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate()
+                    showTime = true
+                }) { Text("次へ") }
+            },
+            dismissButton = { TextButton(onClick = onDismiss) { Text("キャンセル") } },
+        ) {
+            DatePicker(
+                state = dateState,
+                title = { Text("日付", Modifier.padding(start = 24.dp, top = 16.dp)) },
+                headline = null,
+                showModeToggle = false,
+            )
+        }
+    } else {
+        val default = when {
+            pickedDate != now.toLocalDate() -> pickedDate.atTime(9, 0).atZone(zone)
+            now.plusHours(1).toLocalDate() == pickedDate -> now.plusHours(1)
+            else -> pickedDate.atTime(23, 59).atZone(zone)
+        }
+        val timeState = rememberTimePickerState(
+            initialHour = default.hour,
+            initialMinute = default.minute,
+            is24Hour = true,
+        )
+        val until = pickedDate.atTime(timeState.hour, timeState.minute)
+            .atZone(zone).toInstant().toEpochMilli() * 1_000L
+        val valid = until > nowMicros
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("時刻") },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    TimeInput(state = timeState)
+                    if (!valid) {
+                        Text(
+                            "未来の日時を選んでください",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = valid, onClick = { onPicked(until) }) { Text("設定") }
+            },
+            dismissButton = { TextButton(onClick = onDismiss) { Text("キャンセル") } },
+        )
+    }
+}
+
 @Composable
 private fun DeleteCaptureDialog(capture: Capture, enabled: Boolean, onCancel: () -> Unit, onConfirm: () -> Unit) {
     val colors = MaterialTheme.colorScheme
@@ -2167,7 +2480,7 @@ private fun Modifier.dismissInputOnTap(onDismiss: () -> Unit): Modifier {
     }
 }
 
-private fun previewOf(body: String): String {
+internal fun previewOf(body: String): String {
     val singleLine = body.trim().replace('\n', ' ').replace('\r', ' ')
     if (singleLine.length <= 72) return singleLine.ifBlank { "（本文なし）" }
     return singleLine.take(if (singleLine[72].isLowSurrogate()) 71 else 72) + "…"

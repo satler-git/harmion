@@ -1,6 +1,7 @@
 //! Mote desktop HUD. P0 spike: a layer surface, keyboard focus, IME and a resident
 //! process that is summoned through a Unix socket.
 
+mod notifications;
 mod session;
 
 use anti_webui::core::geometry::RectI;
@@ -13,7 +14,6 @@ use mote_core::Capture;
 use serde_json::json;
 use session::{Model, Session, Status};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -113,62 +113,94 @@ impl Mode {
     }
 }
 
+/// The archive axis. Snoozed sits before Inbox so the middle view is the
+/// default and `H` / `L` step away from it in either direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FilterMode {
+enum ArchiveView {
+    Snoozed,
     Inbox,
-    All,
-    Pinned,
     Archived,
 }
 
-impl FilterMode {
-    fn label(self) -> &'static str {
+impl ArchiveView {
+    const ORDER: [Self; 3] = [Self::Snoozed, Self::Inbox, Self::Archived];
+
+    const fn index(self) -> usize {
         match self {
-            FilterMode::Inbox => "Inbox",
-            FilterMode::All => "All",
-            FilterMode::Pinned => "Pinned",
-            FilterMode::Archived => "Archived",
+            Self::Snoozed => 0,
+            Self::Inbox => 1,
+            Self::Archived => 2,
         }
     }
 
     fn next(self) -> Self {
-        match self {
-            FilterMode::Inbox => FilterMode::All,
-            FilterMode::All => FilterMode::Pinned,
-            FilterMode::Pinned => FilterMode::Archived,
-            FilterMode::Archived => FilterMode::Inbox,
-        }
+        Self::ORDER[(self.index() + 1) % Self::ORDER.len()]
     }
 
     fn previous(self) -> Self {
-        match self {
-            FilterMode::Inbox => FilterMode::Archived,
-            FilterMode::All => FilterMode::Inbox,
-            FilterMode::Pinned => FilterMode::All,
-            FilterMode::Archived => FilterMode::Pinned,
-        }
+        Self::ORDER[(self.index() + Self::ORDER.len() - 1) % Self::ORDER.len()]
     }
 
-    fn matches(self, capture: &Capture) -> bool {
+    fn label(self) -> &'static str {
         match self {
-            FilterMode::Inbox => !capture.archived,
-            FilterMode::All => true,
-            FilterMode::Pinned => capture.pinned && !capture.archived,
-            FilterMode::Archived => capture.archived,
+            Self::Snoozed => "Snoozed",
+            Self::Inbox => "Inbox",
+            Self::Archived => "Archived",
         }
     }
 }
 
-fn filter_count(model: &Model, filter: FilterMode) -> usize {
-    let captures = model
-        .captures
-        .iter()
-        .filter(|capture| filter.matches(capture))
-        .count();
-    if matches!(filter, FilterMode::Inbox | FilterMode::All) {
-        captures + model.pending.len()
-    } else {
-        captures
+/// The archive view and the pin filter are independent: a pinned capture is
+/// pinned in any view. Same pairing as the Android filter and `mote-core`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListFilter {
+    view: ArchiveView,
+    pinned: bool,
+}
+
+impl ListFilter {
+    const fn inbox() -> Self {
+        Self {
+            view: ArchiveView::Inbox,
+            pinned: false,
+        }
+    }
+
+    fn matches(self, capture: &Capture, now: i64) -> bool {
+        let view_matches = match self.view {
+            ArchiveView::Snoozed => capture.is_snoozed(now),
+            ArchiveView::Inbox => !capture.archived && !capture.is_snoozed(now),
+            ArchiveView::Archived => capture.archived,
+        };
+        view_matches && (!self.pinned || capture.pinned)
+    }
+
+    /// The time this view uses for the row and its day header. Snoozed rows
+    /// show their deadline; Inbox rows that came back show their return time.
+    fn time_of(self, capture: &Capture, now: i64) -> i64 {
+        match self.view {
+            ArchiveView::Snoozed => capture
+                .snoozed_until_micros
+                .unwrap_or_else(|| capture.created_at()),
+            ArchiveView::Inbox | ArchiveView::Archived => capture.inbox_time(now),
+        }
+    }
+
+    /// Pending captures are neither archived nor pinned, so they only appear
+    /// in the unfiltered Inbox.
+    fn keeps_pending(self) -> bool {
+        self.view == ArchiveView::Inbox && !self.pinned
+    }
+
+    fn label(self) -> &'static str {
+        if !self.pinned {
+            return self.view.label();
+        }
+        match self.view {
+            ArchiveView::Snoozed => "Snoozed・Pinned",
+            ArchiveView::Inbox => "Inbox・Pinned",
+            ArchiveView::Archived => "Archived・Pinned",
+        }
     }
 }
 
@@ -189,18 +221,22 @@ struct UiState {
     confirm: Signal<Option<String>>,
     confirm_delete: Signal<bool>,
     reply: Signal<Option<String>>,
+    snooze: Signal<Option<String>>,
+    snooze_input: Signal<String>,
+    snooze_input_ref: NodeRef,
+    snooze_focused: Signal<bool>,
+    snooze_error: Signal<Option<String>>,
     capture_open: Signal<bool>,
     help: Signal<bool>,
-    filter: Signal<FilterMode>,
+    filter: Signal<ListFilter>,
     process: Signal<bool>,
     process_selected: Signal<usize>,
     scroll_y: Signal<f32>,
     detail_scroll: NodeRef,
-    last_seen: i64,
 }
 
 impl UiState {
-    fn new(last_seen: i64) -> Self {
+    fn new() -> Self {
         Self {
             query: signal(String::new()),
             selected: signal(0usize),
@@ -217,16 +253,55 @@ impl UiState {
             confirm: signal(None),
             confirm_delete: signal(false),
             reply: signal(None),
+            snooze: signal(None),
+            snooze_input: signal(String::new()),
+            snooze_input_ref: node_ref(),
+            snooze_focused: signal(false),
+            snooze_error: signal(None),
             capture_open: signal(false),
             help: signal(false),
-            filter: signal(FilterMode::Inbox),
+            filter: signal(ListFilter::inbox()),
             process: signal(false),
             process_selected: signal(0usize),
             scroll_y: signal(0.0f32),
             detail_scroll: node_ref(),
-            last_seen,
         }
     }
+}
+
+fn set_view(ui: UiState, view: ArchiveView) {
+    let filter = ui.filter.get();
+    if filter.view == view {
+        return;
+    }
+    ui.filter.set(ListFilter { view, ..filter });
+    reset_selection(ui);
+}
+
+fn step_view(ui: UiState, forward: bool) {
+    let filter = ui.filter.get();
+    let view = if forward {
+        filter.view.next()
+    } else {
+        filter.view.previous()
+    };
+    ui.filter.set(ListFilter { view, ..filter });
+    reset_selection(ui);
+}
+
+fn toggle_pin_filter(ui: UiState) {
+    let filter = ui.filter.get();
+    ui.filter.set(ListFilter {
+        pinned: !filter.pinned,
+        ..filter
+    });
+    reset_selection(ui);
+}
+
+fn reset_selection(ui: UiState) {
+    ui.selected.set(0);
+    ui.selected_id.set(None);
+    reset_scroll(ui);
 }
 
 // ---------------------------------------------------------------------------
@@ -241,7 +316,14 @@ fn main() {
             .filter(|value| !value.starts_with("--"))
             .cloned()
             .unwrap_or_else(|| "target/mote-hud-panel.png".into());
-        snapshot(&out);
+        let filter = args
+            .iter()
+            .position(|arg| arg == "--snapshot-filter")
+            .and_then(|index| args.get(index + 1))
+            .map(String::as_str)
+            .map(snapshot_filter)
+            .unwrap_or_else(ListFilter::inbox);
+        snapshot(&out, filter);
         return;
     }
     if let Some(index) = args.iter().position(|arg| arg == "--bench-list") {
@@ -258,7 +340,16 @@ fn main() {
     }
     let command = match args.first().map(String::as_str) {
         Some("capture") => "capture",
-        Some("open") => "open",
+        Some("open") => {
+            if let Some(id) = args.get(1) {
+                if !connect_or_start() {
+                    std::process::exit(1);
+                }
+                send(&format!("open {id}"));
+                return;
+            }
+            "open"
+        }
         Some("close") => "close",
         Some("quit") => "quit",
         Some("toggle") | None => "toggle",
@@ -273,15 +364,62 @@ fn main() {
     send(command);
 }
 
-fn snapshot(out: &str) {
+fn snapshot(out: &str, filter: ListFilter) {
     let scale = 1.5;
     let width = (SURFACE_W as f64 * scale) as u32;
     let height = (SURFACE_H as f64 * scale) as u32;
+    let ui = UiState::new();
+    ui.filter.set(filter);
+    let model = snapshot_model(filter);
     anti_webui::app::headless::render_png(out, width, height, scale, || {
-        surface(static_panel(&fixture_model(), UiState::new(0)))
+        surface(static_panel(&model, ui))
     })
     .expect("the snapshot");
     println!("wrote {out} ({width}x{height})");
+}
+
+fn snapshot_model(filter: ListFilter) -> Model {
+    let mut model = fixture_model();
+    if filter.view == ArchiveView::Snoozed {
+        let now = now();
+        let mut deadline = now + 2 * 3_600_000_000;
+        for capture in model
+            .captures
+            .iter_mut()
+            .filter(|capture| !capture.archived)
+            .take(2)
+        {
+            capture.snoozed_until_micros = Some(deadline);
+            deadline += 3_600_000_000;
+        }
+    }
+    model
+}
+
+fn snapshot_filter(value: &str) -> ListFilter {
+    match value {
+        "snoozed" => ListFilter {
+            view: ArchiveView::Snoozed,
+            pinned: false,
+        },
+        "archived" => ListFilter {
+            view: ArchiveView::Archived,
+            pinned: false,
+        },
+        "pinned" => ListFilter {
+            view: ArchiveView::Inbox,
+            pinned: true,
+        },
+        "snoozed-pinned" => ListFilter {
+            view: ArchiveView::Snoozed,
+            pinned: true,
+        },
+        "archived-pinned" => ListFilter {
+            view: ArchiveView::Archived,
+            pinned: true,
+        },
+        _ => ListFilter::inbox(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -332,13 +470,20 @@ fn send(command: &str) {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Message {
     Toggle,
     Open,
+    OpenCapture(String),
     Capture,
     Close,
     Quit,
+}
+
+/// Content IDs are 32-byte hex strings on the wire; anything else is not a
+/// capture to open.
+fn is_hex_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 // ---------------------------------------------------------------------------
@@ -373,27 +518,57 @@ fn daemon() {
                 if let Some(handle) = layer_for_channel.borrow().as_ref() {
                     handle.close();
                 }
-                if matches!(message, Message::Toggle | Message::Close | Message::Quit) {
-                    if matches!(message, Message::Quit) {
+                if matches!(&message, Message::Toggle | Message::Close | Message::Quit) {
+                    if matches!(&message, Message::Quit) {
                         quit();
                     }
                     return;
                 }
             }
-            if matches!(message, Message::Quit) {
+            if matches!(&message, Message::Quit) {
                 quit();
                 return;
             }
-            let mode = match message {
+            let mode = match &message {
                 Message::Capture => Mode::Capture,
-                Message::Toggle | Message::Open | Message::Close | Message::Quit => Mode::List,
+                Message::Toggle
+                | Message::Open
+                | Message::OpenCapture(_)
+                | Message::Close
+                | Message::Quit => Mode::List,
+            };
+            let open_id = match message {
+                Message::OpenCapture(id) => Some(id),
+                _ => None,
             };
             session.refresh();
             let view_session = session.clone();
             let view_layer = layer.clone();
-            let last_seen = mark_last_seen();
             let handle = open_layer(options(mode), move || {
-                layer_view(mode, view_session, UiState::new(last_seen), view_layer)
+                let ui = UiState::new();
+                if let Some(id) = open_id.clone() {
+                    if let Some(capture) = view_session
+                        .model()
+                        .get()
+                        .captures
+                        .iter()
+                        .find(|capture| capture.id == id)
+                    {
+                        let view = if capture.archived {
+                            ArchiveView::Archived
+                        } else if capture.is_snoozed(now()) {
+                            ArchiveView::Snoozed
+                        } else {
+                            ArchiveView::Inbox
+                        };
+                        ui.filter.set(ListFilter {
+                            view,
+                            pinned: false,
+                        });
+                    }
+                    ui.detail.set(Some(id));
+                }
+                layer_view(mode, view_session, ui, view_layer)
             });
             *layer_for_channel.borrow_mut() = Some(handle);
         });
@@ -408,7 +583,11 @@ fn daemon() {
                     "close" => Some(Message::Close),
                     "quit" => Some(Message::Quit),
                     "toggle" => Some(Message::Toggle),
-                    _ => None,
+                    other => other
+                        .strip_prefix("open ")
+                        .map(str::trim)
+                        .filter(|id| is_hex_id(id))
+                        .map(|id| Message::OpenCapture(id.to_owned())),
                 };
                 if let Some(message) = message {
                     sender.send(message);
@@ -531,13 +710,14 @@ fn layer_view(
             return;
         }
         if ui.process.get() {
+            let archived = current_capture(&session, ui).is_some_and(|capture| capture.archived);
             match &event.key {
                 Key::Named(NamedKey::Escape) => {
                     ui.process.set(false);
                     ui.root.focus();
                 }
                 Key::Named(NamedKey::ArrowDown) => {
-                    let next = (ui.process_selected.get() + 1).min(3);
+                    let next = (ui.process_selected.get() + 1).min(ProcessAction::ALL.len() - 1);
                     ui.process_selected.set(next);
                 }
                 Key::Named(NamedKey::ArrowUp) => {
@@ -545,19 +725,27 @@ fn layer_view(
                     ui.process_selected.set(next);
                 }
                 Key::Named(NamedKey::Enter) => {
-                    let action = ProcessAction::ALL[ui.process_selected.get().min(3)];
+                    let action = ProcessAction::ALL
+                        [ui.process_selected.get().min(ProcessAction::ALL.len() - 1)];
+                    if action == ProcessAction::Snooze && archived {
+                        return;
+                    }
                     ui.process.set(false);
                     run_process(action, &session, ui, &layer);
                     ui.root.focus();
                 }
                 Key::Character(text) => {
                     let action = match text.as_str() {
-                        "a" => Some(ProcessAction::Complete),
+                        "a" => Some(ProcessAction::Archive),
+                        "s" => Some(ProcessAction::Snooze),
                         "c" => Some(ProcessAction::Copy),
                         "r" => Some(ProcessAction::Reply),
                         _ => None,
                     };
                     if let Some(action) = action {
+                        if action == ProcessAction::Snooze && archived {
+                            return;
+                        }
                         ui.process.set(false);
                         run_process(action, &session, ui, &layer);
                         ui.root.focus();
@@ -587,6 +775,35 @@ fn layer_view(
             if event.key == Key::Named(NamedKey::Escape) {
                 ui.reply.set(None);
                 root.focus();
+            }
+            return;
+        }
+        if ui.snooze.get().is_some() {
+            if ui.snooze_focused.get() {
+                if event.key == Key::Named(NamedKey::Escape) {
+                    ui.snooze.set(None);
+                    ui.snooze_focused.set(false);
+                    root.focus();
+                }
+                return;
+            }
+            match &event.key {
+                Key::Named(NamedKey::Escape) => {
+                    ui.snooze.set(None);
+                    root.focus();
+                }
+                Key::Named(NamedKey::Tab) => {
+                    let input = ui.snooze_input_ref;
+                    request_frame(move |_| input.focus());
+                }
+                Key::Character(text) => match text.as_str() {
+                    "1" | "2" | "3" | "4" => {
+                        apply_snooze_preset(&session, ui, text.as_bytes()[0] - b'1');
+                    }
+                    "0" => apply_snooze(&session, ui, None),
+                    _ => {}
+                },
+                _ => {}
             }
             return;
         }
@@ -734,19 +951,13 @@ fn layer_view(
                 if (text == "L" || (text.eq_ignore_ascii_case("l") && event.modifiers.shift))
                     && ui.detail.get().is_none() =>
             {
-                ui.filter.set(ui.filter.get().next());
-                ui.selected.set(0);
-                ui.selected_id.set(None);
-                reset_scroll(ui);
+                step_view(ui, true);
             }
             Key::Character(text)
                 if (text == "H" || (text.eq_ignore_ascii_case("h") && event.modifiers.shift))
                     && ui.detail.get().is_none() =>
             {
-                ui.filter.set(ui.filter.get().previous());
-                ui.selected.set(0);
-                ui.selected_id.set(None);
-                reset_scroll(ui);
+                step_view(ui, false);
             }
             Key::Character(text) if text == "l" && !event.modifiers.shift => {
                 if ui.detail.get().is_none()
@@ -805,6 +1016,9 @@ fn layer_view(
                     session.pin(&id, !capture.pinned);
                 }
             }
+            Key::Character(text) if text == "P" && ui.detail.get().is_none() => {
+                toggle_pin_filter(ui);
+            }
             Key::Character(text) if text == "R" => {
                 session.retry();
             }
@@ -812,6 +1026,9 @@ fn layer_view(
                 if let Some(id) = current_capture_id(&session, ui) {
                     ui.reply.set(Some(id));
                 }
+            }
+            Key::Character(text) if text == "s" => {
+                open_snooze(&session, ui);
             }
             Key::Character(text) if text == "d" => {
                 if let Some(id) = current_capture_id(&session, ui) {
@@ -831,35 +1048,17 @@ fn layer_view(
                     copy_text(copy_body(capture));
                 }
             }
-            Key::Character(text) if text == "f" => {
-                ui.filter.set(ui.filter.get().next());
-                ui.selected.set(0);
-                ui.selected_id.set(None);
-                reset_scroll(ui);
+            Key::Character(text) if text == "f" && ui.detail.get().is_none() => {
+                step_view(ui, true);
             }
-            Key::Character(text) if text == "1" => {
-                ui.filter.set(FilterMode::Inbox);
-                ui.selected.set(0);
-                ui.selected_id.set(None);
-                reset_scroll(ui);
+            Key::Character(text) if text == "1" && ui.detail.get().is_none() => {
+                set_view(ui, ArchiveView::Snoozed);
             }
-            Key::Character(text) if text == "2" => {
-                ui.filter.set(FilterMode::All);
-                ui.selected.set(0);
-                ui.selected_id.set(None);
-                reset_scroll(ui);
+            Key::Character(text) if text == "2" && ui.detail.get().is_none() => {
+                set_view(ui, ArchiveView::Inbox);
             }
-            Key::Character(text) if text == "3" => {
-                ui.filter.set(FilterMode::Pinned);
-                ui.selected.set(0);
-                ui.selected_id.set(None);
-                reset_scroll(ui);
-            }
-            Key::Character(text) if text == "4" => {
-                ui.filter.set(FilterMode::Archived);
-                ui.selected.set(0);
-                ui.selected_id.set(None);
-                reset_scroll(ui);
+            Key::Character(text) if text == "3" && ui.detail.get().is_none() => {
+                set_view(ui, ArchiveView::Archived);
             }
             Key::Character(text) if text == "i" => {
                 ui.capture_open.set(true);
@@ -886,7 +1085,7 @@ fn current_capture_id(session: &Session, ui: UiState) -> Option<String> {
 
 fn selected_capture(session: &Session, ui: UiState) -> Option<String> {
     let model = session.model().get();
-    let entries = filtered_entries(&model, &ui.query.get(), ui.filter.get());
+    let entries = filtered_entries(&model, &ui.query.get(), ui.filter.get(), now());
     match entries.get(ui.selected.get()).map(|entry| entry.kind) {
         Some(EntryKind::Capture(capture)) => Some(capture.id.clone()),
         _ => None,
@@ -910,7 +1109,7 @@ fn reset_scroll(ui: UiState) {
 fn move_selection(session: &Session, ui: UiState, delta: isize) {
     let model = session.model().get();
     let query = ui.query.get();
-    let entries = filtered_entries(&model, &query, ui.filter.get());
+    let entries = filtered_entries(&model, &query, ui.filter.get(), now());
     let count = entries.len();
     if count == 0 {
         ui.selected.set(0);
@@ -969,6 +1168,7 @@ fn hud_overlays(
             ui.command.get()
                 || ui.confirm.get().is_some()
                 || ui.reply.get().is_some()
+                || ui.snooze.get().is_some()
                 || ui.capture_open.get()
                 || ui.help.get()
                 || ui.process.get()
@@ -1050,6 +1250,19 @@ fn hud_overlays(
                         }))
                 }
             }))
+            .child(show(move || ui.snooze.get().is_some(), {
+                let session = session.clone();
+                move || {
+                    div()
+                        .absolute()
+                        .inset(0.0_f32)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(Color::from_rgba(0x00000080))
+                        .child(snooze_sheet(&session, ui))
+                }
+            }))
             .child(show(move || ui.confirm.get().is_some(), {
                 let session = session.clone();
                 let layer = layer.clone();
@@ -1083,23 +1296,8 @@ fn hud_overlays(
 /// only the list and the status line, so the search field keeps its text.
 fn live_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
     let model = session.model();
-    let filter = ui.filter;
-    let label = text(move || filter.get().label().to_owned())
-        .font_family(SANS)
-        .text_size(12.0_f32)
-        .w(58.0_f32)
-        .text_color(rgb(TEXT_SECONDARY));
-    let count = text({
-        let model = model.clone();
-        move || filter_count(&model.get(), filter.get()).to_string()
-    })
-    .font_family(MONO)
-    .text_size(10.5_f32)
-    .w(24.0_f32)
-    .text_color(rgb(TEXT_MUTED));
-
     panel_frame(
-        header(label, count, ui),
+        header(ui),
         scroll_list(
             ui,
             dyn_view({
@@ -1149,11 +1347,7 @@ fn panel_frame(
 
 fn static_panel(model: &Model, ui: UiState) -> Div {
     panel_frame(
-        header(
-            ui_text("Inbox", 12.0, TEXT_SECONDARY),
-            mono_count(model.inbox_len()),
-            ui,
-        ),
+        header(ui),
         scroll_list(ui, list(model, ui)),
         action_bar(),
         status_bar(model),
@@ -1161,11 +1355,7 @@ fn static_panel(model: &Model, ui: UiState) -> Div {
     )
 }
 
-fn mono_count(value: usize) -> Text {
-    mono_text(value.to_string(), 10.5, TEXT_MUTED)
-}
-
-fn header(label: Text, count: Text, ui: UiState) -> Div {
+fn header(ui: UiState) -> Div {
     div()
         .h(64.0_f32)
         .w_full()
@@ -1231,28 +1421,7 @@ fn header(label: Text, count: Text, ui: UiState) -> Div {
                         ),
                 ),
         )
-        .child(
-            div()
-                .h(40.0_f32)
-                .w(132.0_f32)
-                .px(10.0_f32)
-                .rounded(9.0_f32)
-                .bg(rgb(RAISED))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(4.0_f32)
-                .cursor(CursorIcon::Pointer)
-                .on_click(move |_| {
-                    ui.filter.set(ui.filter.get().next());
-                    ui.selected.set(0);
-                    ui.selected_id.set(None);
-                    reset_scroll(ui);
-                })
-                .child(label)
-                .child(count)
-                .child(icon(icons::CHEVRON_RIGHT, 12.0_f32).text_color(rgb(TEXT_MUTED))),
-        )
+        .child(dyn_view(move || filter_controls(ui)))
         .child(
             div()
                 .w(40.0_f32)
@@ -1266,6 +1435,71 @@ fn header(label: Text, count: Text, ui: UiState) -> Div {
                 .on_click(move |_| ui.capture_open.set(true))
                 .child(icon(icons::ADD, 16.0_f32).text_color(rgb(ACCENT))),
         )
+}
+
+/// The three archive views and the pin toggle sit side by side, as on Android:
+/// the pin filter narrows whichever view is selected.
+fn filter_controls(ui: UiState) -> Div {
+    let filter = ui.filter.get();
+    let mut views = div()
+        .h(40.0_f32)
+        .flex()
+        .flex_row()
+        .rounded(9.0_f32)
+        .bg(rgb(RAISED))
+        .border(1.0_f32)
+        .border_color(rgb(BORDER))
+        .overflow_hidden();
+    for (index, view) in ArchiveView::ORDER.into_iter().enumerate() {
+        if index > 0 {
+            views = views.child(div().w(1.0_f32).h(22.0_f32).flex_none().bg(rgb(BORDER)));
+        }
+        let active = filter.view == view;
+        views = views.child(
+            filter_button(view_icon(view), active)
+                .bg(if active {
+                    rgb(ACCENT)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_click(move |_| set_view(ui, view)),
+        );
+    }
+    div()
+        .h(40.0_f32)
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(6.0_f32)
+        .child(views)
+        .child(
+            filter_button(icons::BOOKMARK, filter.pinned)
+                .rounded(9.0_f32)
+                .bg(rgb(if filter.pinned { ACCENT } else { RAISED }))
+                .border(1.0_f32)
+                .border_color(rgb(if filter.pinned { ACCENT } else { BORDER }))
+                .on_click(move |_| toggle_pin_filter(ui)),
+        )
+}
+
+fn view_icon(view: ArchiveView) -> &'static icons::Symbol {
+    match view {
+        ArchiveView::Snoozed => icons::SNOOZE,
+        ArchiveView::Inbox => icons::INBOX,
+        ArchiveView::Archived => icons::ARCHIVE,
+    }
+}
+
+fn filter_button(symbol: &'static icons::Symbol, active: bool) -> Div {
+    div()
+        .w(40.0_f32)
+        .h(40.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .child(icon(symbol, 15.0_f32).text_color(rgb(if active { ON_ACCENT } else { TEXT_MUTED })))
 }
 
 fn keycap(label: &str) -> Div {
@@ -1349,34 +1583,44 @@ fn entry_key(entry: &Entry<'_>) -> String {
     }
 }
 
-fn entries(model: &Model) -> Vec<Entry<'_>> {
-    let mut entries: Vec<Entry<'_>> = model
-        .pending
-        .iter()
-        .map(|pending| Entry {
+/// Current time in UTC microseconds. Snooze deadlines are compared against it,
+/// so a missing clock falls back to the epoch instead of panicking.
+fn now() -> i64 {
+    now_micros().unwrap_or(0)
+}
+
+fn entries<'a>(model: &'a Model, filter: ListFilter, now: i64) -> Vec<Entry<'a>> {
+    let mut entries: Vec<Entry<'a>> = Vec::new();
+    if filter.keeps_pending() {
+        entries.extend(model.pending.iter().map(|pending| Entry {
             micros: pending.created_at_micros,
             body: &pending.body,
             kind: EntryKind::Pending,
-        })
-        .collect();
-    for capture in model.captures.iter() {
-        entries.push(Entry {
-            micros: capture.created_at(),
-            body: &capture.body,
-            kind: EntryKind::Capture(capture),
-        });
+        }));
     }
+    entries.extend(
+        model
+            .captures
+            .iter()
+            .filter(|capture| filter.matches(capture, now))
+            .map(|capture| Entry {
+                micros: filter.time_of(capture, now),
+                body: &capture.body,
+                kind: EntryKind::Capture(capture),
+            }),
+    );
     entries.sort_by_key(|left| std::cmp::Reverse(left.micros));
     entries
 }
 
-fn filtered_entries<'a>(model: &'a Model, query: &str, filter: FilterMode) -> Vec<Entry<'a>> {
+fn filtered_entries<'a>(
+    model: &'a Model,
+    query: &str,
+    filter: ListFilter,
+    now: i64,
+) -> Vec<Entry<'a>> {
     let query = query.trim().to_lowercase();
-    let mut entries = entries(model);
-    entries.retain(|entry| match entry.kind {
-        EntryKind::Capture(capture) => filter.matches(capture),
-        EntryKind::Pending => matches!(filter, FilterMode::Inbox | FilterMode::All),
-    });
+    let mut entries = entries(model, filter, now);
     if !query.is_empty() {
         entries.retain(|entry| match entry.kind {
             EntryKind::Capture(capture) => capture.matches(&query),
@@ -1393,7 +1637,9 @@ enum ListItem {
 }
 
 fn list(model: &Model, ui: UiState) -> Div {
-    let entries = filtered_entries(model, &ui.query.get(), ui.filter.get());
+    let filter = ui.filter.get();
+    let now = now();
+    let entries = filtered_entries(model, &ui.query.get(), filter, now);
     let mut selected = ui.selected.get();
     if entries.is_empty() {
         selected = 0;
@@ -1416,41 +1662,18 @@ fn list(model: &Model, ui: UiState) -> Div {
     let scroll = ui.scroll_y.get();
 
     if entries.is_empty() {
-        return empty_state(model, ui.filter.get(), &ui.query.get());
-    }
-
-    let mut fresh_counts: HashMap<(i32, u8, u8), usize> = HashMap::new();
-    for entry in &entries {
-        let when = local_at(entry.micros);
-        let day = (when.year(), when.month() as u8, when.day());
-        if entry.micros > ui.last_seen {
-            *fresh_counts.entry(day).or_default() += 1;
-        }
+        return empty_state(model, filter, &ui.query.get());
     }
 
     let mut items: Vec<ListItem> = Vec::new();
     let mut current_day: Option<(i32, u8, u8)> = None;
-    let mut divider_done = ui.last_seen <= 0;
     let mut offset = 0.0_f32;
     let mut selected_offset = 0.0_f32;
     for (index, entry) in entries.iter().enumerate() {
-        if !divider_done && entry.micros < ui.last_seen {
-            items.push(ListItem::Node(
-                last_seen_line(&format!("前回ここまで・{}", hhmm(ui.last_seen))),
-                20.0,
-            ));
-            offset += 20.0;
-            divider_done = true;
-        }
         let time = local_at(entry.micros);
         let day = (time.year(), time.month() as u8, time.day());
         if current_day != Some(day) {
-            let fresh = fresh_counts.get(&day).copied().unwrap_or(0);
-            let fresh = (fresh > 0 && ui.last_seen > 0).then(|| format!("新着 {fresh}"));
-            items.push(ListItem::Node(
-                date_header(&date_label(time), fresh.as_deref()),
-                32.0,
-            ));
+            items.push(ListItem::Node(date_header(&date_label(time)), 32.0));
             offset += 32.0;
             current_day = Some(day);
         }
@@ -1547,12 +1770,15 @@ fn scroll_list(ui: UiState, content: impl IntoView) -> Div {
         .child(content)
 }
 
-fn empty_state(model: &Model, filter: FilterMode, query: &str) -> Div {
-    let filter_message = match filter {
-        FilterMode::Inbox => "Inbox は空",
-        FilterMode::All => "Capture はありません",
-        FilterMode::Pinned => "ピンはありません",
-        FilterMode::Archived => "アーカイブは空",
+fn empty_state(model: &Model, filter: ListFilter, query: &str) -> Div {
+    let filter_message = if filter.pinned {
+        "ピンはありません"
+    } else {
+        match filter.view {
+            ArchiveView::Snoozed => "スヌーズはありません",
+            ArchiveView::Inbox => "Inbox は空",
+            ArchiveView::Archived => "アーカイブは空",
+        }
     };
     let query = query.trim();
     let message = if !query.is_empty() {
@@ -1663,36 +1889,15 @@ fn grouped(value: usize) -> String {
     grouped
 }
 
-fn last_seen_line(label: &str) -> Div {
-    let line = || div().h(1.0_f32).flex_1().bg(rgb(BORDER));
+fn date_header(date: &str) -> Div {
     div()
-        .h(20.0_f32)
-        .w_full()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(10.0_f32)
-        .child(line())
-        .child(mono_text(label.to_owned(), 9.5, TEXT_MUTED))
-        .child(line())
-}
-
-fn date_header(date: &str, fresh: Option<&str>) -> Div {
-    let mut header = div()
         .h(32.0_f32)
         .w_full()
         .flex_none()
         .flex()
         .flex_row()
         .items_center()
-        .gap(8.0_f32)
-        .child(ui_text(date.to_owned(), 12.5, 0xece7f3).font_weight(FontWeight::SEMIBOLD));
-    header = header.child(div().flex_1());
-    if let Some(fresh) = fresh {
-        header = header.child(mono_text(fresh.to_owned(), 10.5, TEXT_MUTED));
-    }
-    header
+        .child(ui_text(date.to_owned(), 12.5, 0xece7f3).font_weight(FontWeight::SEMIBOLD))
 }
 
 fn row(item: &Row) -> Div {
@@ -2059,6 +2264,7 @@ enum MenuAction {
     Archive,
     Unarchive,
     Pin,
+    Snooze,
     Copy,
     Delete,
     Close,
@@ -2078,6 +2284,7 @@ impl MenuAction {
                     "ピン"
                 }
             }
+            MenuAction::Snooze => "スヌーズ",
             MenuAction::Copy => "コピー",
             MenuAction::Delete => "削除",
             MenuAction::Close => "閉じる",
@@ -2096,6 +2303,280 @@ fn current_capture(session: &Session, ui: UiState) -> Option<Capture> {
         .cloned()
 }
 
+fn open_snooze(session: &Session, ui: UiState) {
+    let Some(capture) = current_capture(session, ui) else {
+        return;
+    };
+    if capture.archived {
+        return;
+    }
+    ui.snooze_input.set(String::new());
+    ui.snooze_error.set(None);
+    ui.snooze_focused.set(false);
+    ui.snooze.set(Some(capture.id));
+}
+
+fn apply_snooze(session: &Session, ui: UiState, until: Option<i64>) {
+    if let Some(id) = ui.snooze.get() {
+        session.snooze(&id, until);
+        ui.snooze.set(None);
+        ui.snooze_focused.set(false);
+        ui.snooze_error.set(None);
+        ui.root.focus();
+    }
+}
+
+fn apply_snooze_preset(session: &Session, ui: UiState, index: u8) {
+    if let Some(preset) = snooze_presets(now()).get(usize::from(index)) {
+        apply_snooze(session, ui, Some(preset.at));
+    }
+}
+
+fn submit_snooze_input(session: &Session, ui: UiState) {
+    match parse_snooze_until(&ui.snooze_input.get(), now()) {
+        Ok(until) => apply_snooze(session, ui, Some(until)),
+        Err(message) => ui.snooze_error.set(Some(message.to_owned())),
+    }
+}
+
+struct SnoozePreset {
+    label: &'static str,
+    at: i64,
+}
+
+fn snooze_presets(now: i64) -> Vec<SnoozePreset> {
+    let at = local_at(now);
+    let today = at.date();
+    let at_nine = |date: time::Date| {
+        local_naive(date.with_hms(9, 0, 0).expect("09:00 is a valid time")).unix_timestamp()
+            * 1_000_000
+    };
+    let tomorrow = today + time::Duration::days(1);
+    let monday = match at.weekday().number_days_from_monday() {
+        0 => 7,
+        day => 7 - day,
+    };
+    vec![
+        SnoozePreset {
+            label: "1時間後",
+            at: now + 3_600_000_000,
+        },
+        SnoozePreset {
+            label: "3時間後",
+            at: now + 3 * 3_600_000_000,
+        },
+        SnoozePreset {
+            label: "明日の朝",
+            at: at_nine(tomorrow),
+        },
+        SnoozePreset {
+            label: "来週月曜",
+            at: at_nine(today + time::Duration::days(i64::from(monday))),
+        },
+    ]
+}
+
+fn parse_snooze_until(value: &str, now: i64) -> Result<i64, &'static str> {
+    let parsed = time::PrimitiveDateTime::parse(
+        value.trim(),
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]"),
+    )
+    .map_err(|_| "日時は 2026-12-02 09:00 の形式")?;
+    let until = local_naive(parsed).unix_timestamp() * 1_000_000;
+    if until <= now {
+        return Err("未来の日時を指定");
+    }
+    Ok(until)
+}
+
+fn snooze_when(at: i64, now: i64) -> String {
+    let when = local_at(at);
+    let today = local_at(now).date();
+    if when.date() == today {
+        format!("今日 {}", hhmm(at))
+    } else if when.date() == today + time::Duration::days(1) {
+        format!("明日 {}", hhmm(at))
+    } else {
+        format!("{}月{}日 {}", when.month() as u8, when.day(), hhmm(at))
+    }
+}
+
+fn snooze_sheet(session: &Session, ui: UiState) -> Div {
+    let session = session.clone();
+    let Some(capture) = ui.snooze.get().and_then(|id| {
+        session
+            .model()
+            .get()
+            .captures
+            .iter()
+            .find(|capture| capture.id == id)
+            .cloned()
+    }) else {
+        return div();
+    };
+    let now = now();
+    let presets = snooze_presets(now);
+    let current = capture.snoozed_until_micros;
+
+    let mut rows = div().flex().flex_col().gap(2.0_f32);
+    for (index, preset) in presets.iter().enumerate() {
+        let row_session = session.clone();
+        let at = preset.at;
+        rows = rows.child(
+            div()
+                .h(40.0_f32)
+                .w_full()
+                .flex_none()
+                .rounded(7.0_f32)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(10.0_f32)
+                .px(10.0_f32)
+                .cursor(CursorIcon::Pointer)
+                .on_click(move |_| apply_snooze(&row_session, ui, Some(at)))
+                .child(keycap(&(index + 1).to_string()))
+                .child(ui_text(preset.label, 12.0, TEXT))
+                .child(div().flex_1())
+                .child(mono_text(snooze_when(preset.at, now), 10.5, TEXT_MUTED)),
+        );
+    }
+    if let Some(until) = current {
+        let row_session = session.clone();
+        rows = rows.child(
+            div()
+                .h(40.0_f32)
+                .w_full()
+                .flex_none()
+                .rounded(7.0_f32)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(10.0_f32)
+                .px(10.0_f32)
+                .cursor(CursorIcon::Pointer)
+                .on_click(move |_| apply_snooze(&row_session, ui, None))
+                .child(keycap("0"))
+                .child(ui_text("スヌーズ解除", 12.0, TEXT))
+                .child(div().flex_1())
+                .child(mono_text(snooze_when(until, now), 10.5, TEXT_MUTED)),
+        );
+    }
+
+    let input_session = session.clone();
+    let button_session = session.clone();
+    div()
+        .w(480.0_f32)
+        .rounded(16.0_f32)
+        .bg(rgb(PANEL))
+        .border(1.0_f32)
+        .border_color(rgb(BORDER))
+        .shadow(BoxShadow {
+            offset_y: 18.0,
+            blur: 48.0,
+            color: Color::from_rgba(0x05030888),
+            ..Default::default()
+        })
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(56.0_f32)
+                .w_full()
+                .flex_none()
+                .px(20.0_f32)
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(ui_text("スヌーズ", 13.0, TEXT).font_weight(FontWeight::SEMIBOLD))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .cursor(CursorIcon::Pointer)
+                        .on_click(move |_| {
+                            ui.snooze.set(None);
+                            ui.root.focus();
+                        })
+                        .child(icon(icons::CLOSE, 16.0_f32).text_color(rgb(TEXT_MUTED))),
+                ),
+        )
+        .child(
+            div()
+                .px(20.0_f32)
+                .pb(12.0_f32)
+                .flex()
+                .flex_col()
+                .gap(10.0_f32)
+                .child(
+                    ui_text(preview(&capture.body, 44, 1).0, 11.5, TEXT_MUTED)
+                        .line_height(LineHeight::Px(17.0_f32))
+                        .w_full(),
+                )
+                .child(rows)
+                .child(div().h(1.0_f32).w_full().bg(rgb(BORDER)))
+                .child(
+                    div()
+                        .h(40.0_f32)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(8.0_f32)
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(40.0_f32)
+                                .rounded(9.0_f32)
+                                .bg(rgb(RAISED))
+                                .border(1.0_f32)
+                                .border_color(rgb(BORDER))
+                                .flex()
+                                .items_center()
+                                .px(12.0_f32)
+                                .child(
+                                    text_input()
+                                        .node_ref(ui.snooze_input_ref)
+                                        .value(ui.snooze_input)
+                                        .placeholder("2026-12-02 09:00")
+                                        .on_input(move |text| {
+                                            ui.snooze_input.set(text.to_owned());
+                                            ui.snooze_error.set(None);
+                                        })
+                                        .on_focus_change(move |focused| {
+                                            ui.snooze_focused.set(focused)
+                                        })
+                                        .on_submit(move |_| submit_snooze_input(&input_session, ui))
+                                        .font_family(MONO)
+                                        .text_size(12.0_f32)
+                                        .flex_1()
+                                        .min_w(0.0_f32)
+                                        .text_color(rgb(TEXT)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h(40.0_f32)
+                                .px(16.0_f32)
+                                .rounded(9.0_f32)
+                                .bg(rgb(ACCENT))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(CursorIcon::Pointer)
+                                .on_click(move |_| submit_snooze_input(&button_session, ui))
+                                .child(
+                                    ui_text("設定", 11.5, ON_ACCENT)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                ),
+                        ),
+                )
+                .child(dyn_view(move || match ui.snooze_error.get() {
+                    Some(message) => ui_text(message, 10.5, WARNING),
+                    None => ui_text("", 10.5, WARNING),
+                })),
+        )
+}
+
 fn command_actions(session: &Session, ui: UiState) -> Vec<MenuAction> {
     let mut actions = Vec::new();
     if current_capture_id(session, ui).is_some() {
@@ -2109,9 +2590,11 @@ fn command_actions(session: &Session, ui: UiState) -> Vec<MenuAction> {
                 MenuAction::Archive
             },
             MenuAction::Pin,
-            MenuAction::Copy,
-            MenuAction::Delete,
         ]);
+        if !archived {
+            actions.push(MenuAction::Snooze);
+        }
+        actions.extend([MenuAction::Copy, MenuAction::Delete]);
     }
     actions.push(MenuAction::Close);
     actions
@@ -2184,6 +2667,7 @@ fn run_command(
                 session.pin(&capture.id, !capture.pinned);
             }
         }
+        MenuAction::Snooze => open_snooze(session, ui),
         MenuAction::Copy => {
             if let Some(capture) = current_capture(session, ui) {
                 copy_text(copy_body(&capture));
@@ -2204,30 +2688,31 @@ fn run_command(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProcessAction {
-    Complete,
+    Archive,
+    Snooze,
     Copy,
     Reply,
-    Close,
 }
 
 impl ProcessAction {
-    const ALL: [Self; 4] = [Self::Complete, Self::Copy, Self::Reply, Self::Close];
+    const ALL: [Self; 4] = [Self::Archive, Self::Snooze, Self::Copy, Self::Reply];
 
-    fn label(self) -> &'static str {
+    fn label(self, archived: bool) -> &'static str {
         match self {
-            Self::Complete => "完了",
+            Self::Archive if archived => "アーカイブ解除",
+            Self::Archive => "アーカイブ",
+            Self::Snooze => "スヌーズ",
             Self::Copy => "コピー",
             Self::Reply => "返信",
-            Self::Close => "閉じる",
         }
     }
 
     fn shortcut(self) -> &'static str {
         match self {
-            Self::Complete => "a",
+            Self::Archive => "a",
+            Self::Snooze => "s",
             Self::Copy => "c",
             Self::Reply => "r",
-            Self::Close => "Esc",
         }
     }
 }
@@ -2239,13 +2724,24 @@ fn run_process(
     layer: &Rc<RefCell<Option<LayerHandle>>>,
 ) {
     match action {
-        ProcessAction::Complete => {
-            if let Some(id) = current_capture_id(session, ui) {
-                session.archive(&id);
+        ProcessAction::Archive => {
+            let Some(capture) = current_capture(session, ui) else {
+                return;
+            };
+            if capture.archived {
+                session.unarchive(&capture.id);
+            } else {
+                session.archive(&capture.id);
                 if ui.detail.get().is_some() {
                     ui.detail.set(None);
                     set_surface(layer, false);
                 }
+            }
+        }
+        ProcessAction::Snooze => {
+            if current_capture(session, ui).is_some_and(|capture| !capture.archived) {
+                ui.process.set(false);
+                open_snooze(session, ui);
             }
         }
         ProcessAction::Copy => {
@@ -2258,18 +2754,16 @@ fn run_process(
                 ui.reply.set(Some(id));
             }
         }
-        ProcessAction::Close => {
-            ui.process.set(false);
-            ui.root.focus();
-        }
     }
 }
 
 fn process_sheet(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
     let selected = ui.process_selected.get().min(ProcessAction::ALL.len() - 1);
+    let archived = current_capture(session, ui).is_some_and(|capture| capture.archived);
     let mut rows = div().w_full().flex().flex_col();
     for (index, action) in ProcessAction::ALL.iter().enumerate() {
         let action = *action;
+        let enabled = action != ProcessAction::Snooze || !archived;
         let session = session.clone();
         let layer = layer.clone();
         rows = rows.child(
@@ -2285,13 +2779,24 @@ fn process_sheet(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerH
                 } else {
                     Color::TRANSPARENT
                 })
-                .cursor(CursorIcon::Pointer)
+                .cursor(if enabled {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                })
                 .on_click(move |_| {
+                    if !enabled {
+                        return;
+                    }
                     ui.process.set(false);
                     run_process(action, &session, ui, &layer);
                     ui.root.focus();
                 })
-                .child(ui_text(action.label(), 12.0, TEXT))
+                .child(ui_text(
+                    action.label(archived),
+                    12.0,
+                    if enabled { TEXT } else { TEXT_MUTED },
+                ))
                 .child(div().flex_1())
                 .child(mono_text(action.shortcut(), 10.5, TEXT_MUTED)),
         );
@@ -2474,13 +2979,14 @@ fn help_sheet(ui: UiState) -> Div {
         ("R", "未送信を再送"),
         ("a", "アーカイブ / 戻す"),
         ("u", "アーカイブから戻す"),
-        ("H / L", "フィルタ移動"),
-        ("p", "ピン"),
+        ("H / L / f", "フィルタ移動"),
+        ("1 / 2 / 3", "Snoozed / Inbox / Archived"),
+        ("p / P", "ピン / 絞り込み"),
+        ("s", "スヌーズ"),
         ("c", "コピー"),
         ("d", "削除"),
         ("m", "処理"),
         ("Ctrl+K", "アクション"),
-        ("1–4 / f", "Inbox / All / Pinned / Archived"),
         ("Esc", "戻る / 閉じる"),
         ("?", "ヘルプ"),
     ];
@@ -2493,7 +2999,7 @@ fn help_sheet(ui: UiState) -> Div {
         .gap(16.0_f32)
         .px(20.0_f32)
         .py(8.0_f32);
-    for chunk in keys.chunks(10) {
+    for chunk in keys.chunks(11) {
         let mut column = div().flex_1().flex().flex_col();
         for &(key, label) in chunk {
             column = column.child(
@@ -2714,6 +3220,24 @@ fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHa
             10.5,
             TEXT_MUTED,
         ));
+    body = body.child(dyn_view({
+        let session = session.clone();
+        let id = capture.id.clone();
+        move || {
+            let model = session.model().get();
+            let Some(current) = model.captures.iter().find(|candidate| candidate.id == id) else {
+                return div();
+            };
+            match current.snoozed_until_micros {
+                Some(until) if until > now() => div().child(ui_text(
+                    format!("スヌーズ {}", snooze_when(until, now())),
+                    10.5,
+                    TEXT_MUTED,
+                )),
+                _ => div(),
+            }
+        }
+    }));
     if let Some(parent_id) = capture.reply_to.as_ref() {
         let parent = model
             .captures
@@ -2843,99 +3367,127 @@ fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHa
                 .items_center()
                 .child(mono_text(meta, 10.5, TEXT_MUTED)),
         )
+        .child(dyn_view({
+            let session = session.clone();
+            let id = capture.id.clone();
+            move || detail_footer(&session, ui, &id)
+        }))
+        .child(hud_overlays(session, ui, layer.clone()))
+}
+
+fn detail_footer(session: &Session, ui: UiState, id: &str) -> Div {
+    let model = session.model().get();
+    let Some(capture) = model.captures.iter().find(|capture| capture.id == id) else {
+        return div();
+    };
+    let archived = capture.archived;
+    let mut footer = div()
+        .h(64.0_f32)
+        .w_full()
+        .flex_none()
+        .px(24.0_f32)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(10.0_f32)
+        .child({
+            let id = capture.id.clone();
+            div()
+                .h(30.0_f32)
+                .px(11.0_f32)
+                .rounded(7.0_f32)
+                .flex()
+                .items_center()
+                .gap(6.0_f32)
+                .cursor(CursorIcon::Pointer)
+                .on_click(move |_| ui.reply.set(Some(id.clone())))
+                .child(ui_text("返信", 11.5, TEXT_SECONDARY))
+                .child(keycap("r"))
+        })
+        .child({
+            let session = session.clone();
+            let id = capture.id.clone();
+            div()
+                .h(30.0_f32)
+                .px(11.0_f32)
+                .rounded(7.0_f32)
+                .flex()
+                .items_center()
+                .gap(6.0_f32)
+                .cursor(CursorIcon::Pointer)
+                .on_click(move |_| {
+                    if archived {
+                        session.unarchive(&id);
+                    } else {
+                        session.archive(&id);
+                        ui.detail.set(None);
+                    }
+                })
+                .child(ui_text(
+                    if archived {
+                        "戻す"
+                    } else {
+                        "アーカイブ"
+                    },
+                    11.5,
+                    TEXT_SECONDARY,
+                ))
+                .child(keycap(if archived { "u" } else { "a" }))
+        })
+        .child({
+            let session = session.clone();
+            let id = capture.id.clone();
+            let pinned = capture.pinned;
+            div()
+                .h(30.0_f32)
+                .px(11.0_f32)
+                .rounded(7.0_f32)
+                .flex()
+                .items_center()
+                .cursor(CursorIcon::Pointer)
+                .on_click(move |_| session.pin(&id, !pinned))
+                .gap(6.0_f32)
+                .child(ui_text(
+                    if pinned { "ピン解除" } else { "ピン" },
+                    11.5,
+                    TEXT_SECONDARY,
+                ))
+                .child(keycap("p"))
+        });
+    if !archived {
+        let session = session.clone();
+        footer = footer.child(
+            div()
+                .h(30.0_f32)
+                .px(11.0_f32)
+                .rounded(7.0_f32)
+                .flex()
+                .items_center()
+                .cursor(CursorIcon::Pointer)
+                .on_click(move |_| open_snooze(&session, ui))
+                .gap(6.0_f32)
+                .child(ui_text("スヌーズ", 11.5, TEXT_SECONDARY))
+                .child(keycap("s")),
+        );
+    }
+    let body_copy = copy_body(capture);
+    footer = footer
         .child(
             div()
-                .h(64.0_f32)
-                .w_full()
-                .flex_none()
-                .px(24.0_f32)
+                .h(30.0_f32)
+                .px(11.0_f32)
+                .rounded(7.0_f32)
                 .flex()
-                .flex_row()
                 .items_center()
-                .gap(10.0_f32)
-                .child({
-                    let id = capture.id.clone();
-                    div()
-                        .h(30.0_f32)
-                        .px(11.0_f32)
-                        .rounded(7.0_f32)
-                        .flex()
-                        .items_center()
-                        .gap(6.0_f32)
-                        .cursor(CursorIcon::Pointer)
-                        .on_click(move |_| ui.reply.set(Some(id.clone())))
-                        .child(ui_text("返信", 11.5, TEXT_SECONDARY))
-                        .child(keycap("r"))
-                })
-                .child({
-                    let session = session.clone();
-                    let id = capture.id.clone();
-                    let archived = capture.archived;
-                    div()
-                        .h(30.0_f32)
-                        .px(11.0_f32)
-                        .rounded(7.0_f32)
-                        .flex()
-                        .items_center()
-                        .gap(6.0_f32)
-                        .cursor(CursorIcon::Pointer)
-                        .on_click(move |_| {
-                            if archived {
-                                session.unarchive(&id);
-                            } else {
-                                session.archive(&id);
-                                ui.detail.set(None);
-                            }
-                        })
-                        .child(ui_text(
-                            if archived {
-                                "戻す"
-                            } else {
-                                "アーカイブ"
-                            },
-                            11.5,
-                            TEXT_SECONDARY,
-                        ))
-                        .child(keycap(if archived { "u" } else { "a" }))
-                })
-                .child({
-                    let session = session.clone();
-                    let id = capture.id.clone();
-                    let pinned = capture.pinned;
-                    div()
-                        .h(30.0_f32)
-                        .px(11.0_f32)
-                        .rounded(7.0_f32)
-                        .flex()
-                        .items_center()
-                        .cursor(CursorIcon::Pointer)
-                        .on_click(move |_| session.pin(&id, !pinned))
-                        .gap(6.0_f32)
-                        .child(ui_text(
-                            if pinned { "ピン解除" } else { "ピン" },
-                            11.5,
-                            TEXT_SECONDARY,
-                        ))
-                        .child(keycap("p"))
-                })
-                .child({
-                    let text = copy_body(capture);
-                    div()
-                        .h(30.0_f32)
-                        .px(11.0_f32)
-                        .rounded(7.0_f32)
-                        .flex()
-                        .items_center()
-                        .cursor(CursorIcon::Pointer)
-                        .on_click(move |_| copy_text(text.clone()))
-                        .gap(6.0_f32)
-                        .child(ui_text("コピー", 11.5, TEXT_SECONDARY))
-                        .child(keycap("c"))
-                })
-                .child(div().flex_1())
-                .child(ui_text("h / Esc 戻る", 10.5, TEXT_MUTED)),
+                .cursor(CursorIcon::Pointer)
+                .on_click(move |_| copy_text(body_copy.clone()))
+                .gap(6.0_f32)
+                .child(ui_text("コピー", 11.5, TEXT_SECONDARY))
+                .child(keycap("c")),
         )
-        .child(hud_overlays(session, ui, layer.clone()))
+        .child(div().flex_1())
+        .child(ui_text("h / Esc 戻る", 10.5, TEXT_MUTED));
+    footer
 }
 
 /// Copy through `wl-copy` so the selection outlives the HUD layer. The
@@ -2967,51 +3519,6 @@ fn copy_body(capture: &Capture) -> String {
     capture.body.clone()
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StoredView {
-    version: u8,
-    last_seen_micros: i64,
-}
-
-fn view_path() -> Option<std::path::PathBuf> {
-    let mut path = mote::state_dir().ok()?;
-    std::fs::create_dir_all(&path).ok()?;
-    path.push("hud-view.json");
-    Some(path)
-}
-
-fn load_last_seen() -> i64 {
-    let Some(path) = view_path() else {
-        return 0;
-    };
-    let Ok(bytes) = std::fs::read(&path) else {
-        return 0;
-    };
-    serde_json::from_slice::<StoredView>(&bytes)
-        .ok()
-        .filter(|view| view.version == 1)
-        .map(|view| view.last_seen_micros)
-        .unwrap_or(0)
-}
-
-/// Returns the previous seen time and records now as seen.
-fn mark_last_seen() -> i64 {
-    let previous = load_last_seen();
-    let now = now_micros().unwrap_or(0);
-    if let Some(path) = view_path() {
-        let view = StoredView {
-            version: 1,
-            last_seen_micros: now,
-        };
-        if let Ok(bytes) = serde_json::to_vec(&view) {
-            let temporary = path.with_extension("tmp");
-            let _ = std::fs::write(&temporary, bytes);
-            let _ = std::fs::rename(&temporary, &path);
-        }
-    }
-    previous
-}
-
 fn bench_model(count: usize) -> Model {
     let fixture = fixture_model();
     let base = fixture
@@ -3036,7 +3543,7 @@ fn bench_model(count: usize) -> Model {
 
 fn bench_list(count: usize) {
     let model = bench_model(count);
-    let ui = UiState::new(0);
+    let ui = UiState::new();
     ui.scroll_y.set(4000.0);
     let started = Instant::now();
     let width = SURFACE_W as u32;
@@ -3181,9 +3688,18 @@ fn fixture_time(value: &str) -> i64 {
 }
 
 fn local_at(micros: i64) -> OffsetDateTime {
-    OffsetDateTime::from_unix_timestamp(micros.div_euclid(1_000_000))
-        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
-        .to_offset(UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC))
+    let utc = OffsetDateTime::from_unix_timestamp(micros.div_euclid(1_000_000))
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    utc.to_offset(UtcOffset::local_offset_at(utc).unwrap_or(UtcOffset::UTC))
+}
+
+/// Resolve a local wall-clock time with the offset in force at that instant.
+/// The first guess uses the offset at the same UTC time; the second pass lets
+/// a date on the other side of a DST transition settle on the right offset.
+fn local_naive(naive: time::PrimitiveDateTime) -> OffsetDateTime {
+    let first = UtcOffset::local_offset_at(naive.assume_utc()).unwrap_or(UtcOffset::UTC);
+    let second = UtcOffset::local_offset_at(naive.assume_offset(first)).unwrap_or(first);
+    naive.assume_offset(second)
 }
 
 fn hhmm(micros: i64) -> String {
@@ -3425,19 +3941,158 @@ mod tests {
     }
 
     #[test]
-    fn filter_cycle_and_counts() {
-        assert_eq!(FilterMode::Inbox.next(), FilterMode::All);
-        assert_eq!(FilterMode::Archived.next(), FilterMode::Inbox);
-        let model = fixture_model();
-        assert_eq!(filter_count(&model, FilterMode::Inbox), model.inbox_len());
-        assert!(filter_count(&model, FilterMode::All) >= filter_count(&model, FilterMode::Inbox));
-        assert_eq!(
-            filter_count(&model, FilterMode::Archived),
-            model
-                .captures
+    fn views_stay_separate_and_the_pin_filter_narrows_them() {
+        let now = now();
+        let mut model = fixture_model();
+        model.captures[0].archived = true;
+        model.captures[0].pinned = true;
+        model.captures[1].snoozed_until_micros = Some(now + 3_600_000_000);
+        model.captures[1].pinned = true;
+        model.captures[2].snoozed_until_micros = Some(now + 7_200_000_000);
+        let inbox = ListFilter::inbox();
+        let snoozed = ListFilter {
+            view: ArchiveView::Snoozed,
+            pinned: false,
+        };
+        let archived = ListFilter {
+            view: ArchiveView::Archived,
+            pinned: false,
+        };
+        let pinned_inbox = ListFilter {
+            pinned: true,
+            ..inbox
+        };
+        let pinned_archived = ListFilter {
+            pinned: true,
+            ..archived
+        };
+
+        assert!(
+            filtered_entries(&model, "", inbox, now)
                 .iter()
-                .filter(|capture| capture.archived)
-                .count()
+                .all(|entry| matches!(
+                    entry.kind,
+                    EntryKind::Capture(capture)
+                        if !capture.archived && !capture.is_snoozed(now)
+                ))
         );
+        assert!(
+            filtered_entries(&model, "", snoozed, now)
+                .iter()
+                .all(|entry| matches!(
+                    entry.kind,
+                    EntryKind::Capture(capture) if capture.is_snoozed(now)
+                ))
+        );
+        assert_eq!(filtered_entries(&model, "", snoozed, now).len(), 2);
+        assert!(
+            filtered_entries(&model, "", archived, now)
+                .iter()
+                .all(|entry| matches!(entry.kind, EntryKind::Capture(capture) if capture.archived))
+        );
+        assert!(!filtered_entries(&model, "", archived, now).is_empty());
+        assert!(
+            filtered_entries(&model, "", pinned_inbox, now)
+                .iter()
+                .all(|entry| matches!(
+                    entry.kind,
+                    EntryKind::Capture(capture) if capture.pinned && !capture.archived
+                ))
+        );
+        assert_eq!(filtered_entries(&model, "", pinned_archived, now).len(), 1);
+
+        // Snoozed keeps the nearest deadline at the bottom.
+        let snoozed = filtered_entries(&model, "", snoozed, now);
+        assert_eq!(snoozed.first().unwrap().micros, now + 7_200_000_000);
+        assert_eq!(snoozed.last().unwrap().micros, now + 3_600_000_000);
+    }
+
+    #[test]
+    fn an_expired_snooze_returns_to_the_inbox_at_its_deadline() {
+        let now = now();
+        let mut model = fixture_model();
+        let deadline = now - 60_000_000;
+        model.captures[0].snoozed_until_micros = Some(deadline);
+        let entries = filtered_entries(&model, "", ListFilter::inbox(), now);
+        let returned = entries
+            .iter()
+            .find(|entry| matches!(entry.kind, EntryKind::Capture(capture) if capture.id == model.captures[0].id))
+            .expect("the returned capture is back in the inbox");
+        assert_eq!(returned.micros, deadline);
+    }
+
+    #[test]
+    fn pending_captures_only_show_in_the_unfiltered_inbox() {
+        assert!(ListFilter::inbox().keeps_pending());
+        assert!(
+            !ListFilter {
+                view: ArchiveView::Snoozed,
+                pinned: false
+            }
+            .keeps_pending()
+        );
+        assert!(
+            !ListFilter {
+                view: ArchiveView::Archived,
+                pinned: false
+            }
+            .keeps_pending()
+        );
+        assert!(
+            !ListFilter {
+                view: ArchiveView::Inbox,
+                pinned: true
+            }
+            .keeps_pending()
+        );
+    }
+
+    #[test]
+    fn filter_labels_name_the_view_and_the_pin() {
+        assert_eq!(ListFilter::inbox().label(), "Inbox");
+        assert_eq!(
+            ListFilter {
+                view: ArchiveView::Snoozed,
+                pinned: false
+            }
+            .label(),
+            "Snoozed"
+        );
+        assert_eq!(
+            ListFilter {
+                view: ArchiveView::Archived,
+                pinned: true
+            }
+            .label(),
+            "Archived・Pinned"
+        );
+    }
+
+    #[test]
+    fn snapshot_filters_cover_each_view_and_the_pin() {
+        assert_eq!(snapshot_filter("snoozed").view, ArchiveView::Snoozed);
+        assert_eq!(snapshot_filter("archived").view, ArchiveView::Archived);
+        assert_eq!(snapshot_filter("pinned").view, ArchiveView::Inbox);
+        assert!(snapshot_filter("pinned").pinned);
+        assert_eq!(snapshot_filter("snoozed-pinned").view, ArchiveView::Snoozed);
+        assert!(snapshot_filter("snoozed-pinned").pinned);
+        assert_eq!(
+            snapshot_filter("archived-pinned").view,
+            ArchiveView::Archived
+        );
+        assert!(snapshot_filter("archived-pinned").pinned);
+    }
+
+    #[test]
+    fn snooze_input_requires_a_future_local_time() {
+        assert!(parse_snooze_until("2999-01-01 09:00", now()).is_ok());
+        assert_eq!(
+            parse_snooze_until("2000-01-01 09:00", now()),
+            Err("未来の日時を指定")
+        );
+        assert!(parse_snooze_until("tomorrow", now()).is_err());
+        let presets = snooze_presets(now());
+        assert_eq!(presets.len(), 4);
+        assert!(presets.iter().all(|preset| preset.at > now()));
     }
 }

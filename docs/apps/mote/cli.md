@@ -94,6 +94,8 @@ mote search "Wi-Fi"
 mote search "Wi-Fi" --all
 mote search "Wi-Fi" --archived
 
+`list` / `search` は M-6 の Snoozed 表示を持たず、期限が未来の Capture も返す。スヌーズの設定・表示は HUD と Android が担う。
+
 # 本文だけを出力（パイプ向け）
 mote show 7f3a9c1e
 mote show 7f3a9c1e | wl-copy

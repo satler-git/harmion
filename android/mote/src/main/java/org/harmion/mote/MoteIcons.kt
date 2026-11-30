@@ -15,7 +15,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.unit.dp
 
 internal enum class MoteGlyph {
-    Back, More, Pin, Archive, Restore, Copy, Share, Delete, Expand, Send, Check, Close, Inbox, Edit, Link, Alert, Dots, Settings,
+    Back, More, Pin, Archive, Restore, Copy, Share, Delete, Expand, Send, Check, Close, Inbox, Snooze, Edit, Link, Alert, Dots, Settings,
     Sync, Reply, Fold, Unfold, Info,
 }
 
@@ -230,6 +230,17 @@ private val MoteGlyphs = mapOf(
         lineTo(13.8f, 14.5f)
         lineTo(15.5f, 12f)
         lineTo(20.5f, 12f)
+    },
+    MoteGlyph.Snooze to outline(MoteGlyph.Snooze) {
+        moveTo(12f, 3.5f)
+        curveTo(7.3f, 3.5f, 3.5f, 7.3f, 3.5f, 12f)
+        curveTo(3.5f, 16.7f, 7.3f, 20.5f, 12f, 20.5f)
+        curveTo(16.7f, 20.5f, 20.5f, 16.7f, 20.5f, 12f)
+        curveTo(20.5f, 7.3f, 16.7f, 3.5f, 12f, 3.5f)
+        close()
+        moveTo(12f, 7.2f)
+        lineTo(12f, 12.2f)
+        lineTo(15.4f, 14.1f)
     },
     MoteGlyph.Edit to outline(MoteGlyph.Edit) {
         moveTo(4.5f, 19.5f)

@@ -1,0 +1,190 @@
+package org.harmion.mote
+
+import android.app.AlarmManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.edit
+
+internal const val EXTRA_CAPTURE_ID = "org.harmion.mote.extra.CAPTURE_ID"
+internal const val EXTRA_SNOOZE_UNTIL = "org.harmion.mote.extra.SNOOZE_UNTIL"
+internal const val EXTRA_SNOOZE_PREVIEW = "org.harmion.mote.extra.SNOOZE_PREVIEW"
+private const val CHANNEL_ID = "snooze"
+private const val PREFS = "mote-snoozes"
+private const val KEY_ANNOUNCED = "announced"
+private const val KEY_SCHEDULED = "scheduled"
+private const val KEY_PENDING = "pending"
+private const val ALARM_ACTION = "org.harmion.mote.action.SNOOZE"
+
+/**
+ * Per-device snooze reminders. The capture attribute is the source of truth;
+ * the alarm and the announced set only decide when this device speaks.
+ */
+internal object MoteSnoozes {
+    /**
+     * Forget every alarm and announcement when the app switches to another
+     * principal or node. The old identity's reservations must not fire.
+     */
+    fun reset(context: Context) {
+        val prefs = prefs(context)
+        val scheduled = prefs.getStringSet(KEY_SCHEDULED, emptySet()).orEmpty()
+        for (id in scheduled) cancel(context, id)
+        prefs.edit {
+            remove(KEY_SCHEDULED)
+            remove(KEY_PENDING)
+            remove(KEY_ANNOUNCED)
+        }
+    }
+
+    /**
+     * Reconcile alarms and announcements with a fresh snapshot. Called for the
+     * cache and every live update, so a cleared or archived snooze cannot fire.
+     */
+    fun sync(context: Context, captures: List<Capture>, nowMicros: Long = currentMicros()) {
+        val prefs = prefs(context)
+        val valid = captures
+            .filter { !it.archived && it.snoozedUntilMicros != null }
+            .mapTo(HashSet()) { "${it.id}:${it.snoozedUntilMicros}" }
+        val announced = prefs.getStringSet(KEY_ANNOUNCED, emptySet()).orEmpty()
+        val pruned = announced.filterTo(HashSet()) { it in valid }
+        if (pruned != announced) prefs.edit { putStringSet(KEY_ANNOUNCED, pruned) }
+
+        val future = captures.filter { capture ->
+            !capture.archived && (capture.snoozedUntilMicros ?: Long.MIN_VALUE) > nowMicros
+        }
+        val futureIds = future.mapTo(HashSet()) { it.id }
+        val scheduled = prefs.getStringSet(KEY_SCHEDULED, emptySet()).orEmpty()
+        for (id in scheduled - futureIds) cancel(context, id)
+        val pending = future.mapTo(HashSet()) { capture ->
+            "${capture.id}|${capture.snoozedUntilMicros}|${previewOf(capture.body)}"
+        }
+        for (capture in future) {
+            val until = capture.snoozedUntilMicros ?: continue
+            schedule(context, capture.id, until, previewOf(capture.body))
+        }
+        if (scheduled != futureIds) prefs.edit { putStringSet(KEY_SCHEDULED, futureIds) }
+        if (prefs.getStringSet(KEY_PENDING, emptySet()).orEmpty() != pending) {
+            prefs.edit { putStringSet(KEY_PENDING, pending) }
+        }
+
+        for (capture in captures) {
+            val until = capture.snoozedUntilMicros ?: continue
+            if (!capture.archived && until <= nowMicros) {
+                announce(context, capture.id, until, previewOf(capture.body))
+            }
+        }
+    }
+
+    /**
+     * Re-arm reminders after a reboot. The alarm manager forgets everything at
+     * boot; the last snapshot's pending pairs are enough to schedule and to
+     * announce what crossed its deadline while the device was off.
+     */
+    fun restore(context: Context) {
+        val pending = prefs(context).getStringSet(KEY_PENDING, emptySet()).orEmpty()
+        val now = currentMicros()
+        for (entry in pending) {
+            val parts = entry.split('|', limit = 3)
+            if (parts.size < 2) continue
+            val id = parts[0]
+            val until = parts[1].toLongOrNull() ?: continue
+            val preview = parts.getOrElse(2) { "" }
+            if (until > now) schedule(context, id, until, preview) else announce(context, id, until, preview)
+        }
+    }
+
+    /** Post one reminder and remember the pair, even if notifications are off. */
+    fun announce(context: Context, id: String, untilMicros: Long, preview: String) {
+        val prefs = prefs(context)
+        val announced = prefs.getStringSet(KEY_ANNOUNCED, emptySet()).orEmpty()
+        val key = "$id:$untilMicros"
+        if (key in announced) return
+        ensureChannel(context)
+        val open = Intent(context, MainActivity::class.java)
+            .putExtra(EXTRA_CAPTURE_ID, id)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val content = PendingIntent.getActivity(
+            context,
+            requestCode(id),
+            open,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val text = preview.ifBlank { "スヌーズが戻りました" }
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_mote_notification)
+            .setContentTitle("Mote")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(content)
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+        if (NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            try {
+                NotificationManagerCompat.from(context).notify(requestCode(id), notification)
+            } catch (_: SecurityException) {
+                // The permission can be revoked between the check and the call.
+            }
+        }
+        prefs.edit { putStringSet(KEY_ANNOUNCED, announced + key) }
+    }
+
+    fun ensureChannel(context: Context) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "スヌーズ", NotificationManager.IMPORTANCE_DEFAULT),
+        )
+    }
+
+    private fun schedule(context: Context, id: String, until: Long, preview: String) {
+        val manager = context.getSystemService(AlarmManager::class.java) ?: return
+        val pending = PendingIntent.getBroadcast(
+            context,
+            requestCode(id),
+            alarmIntent(context, id, until, preview),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val at = until / 1_000L
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !manager.canScheduleExactAlarms()) {
+                manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
+            } else {
+                manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
+            }
+        } catch (_: SecurityException) {
+            manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
+        }
+    }
+
+    private fun cancel(context: Context, id: String) {
+        val manager = context.getSystemService(AlarmManager::class.java) ?: return
+        val pending = PendingIntent.getBroadcast(
+            context,
+            requestCode(id),
+            alarmIntent(context, id, 0L, ""),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        manager.cancel(pending)
+    }
+
+    private fun alarmIntent(context: Context, id: String, untilMicros: Long, preview: String): Intent =
+        Intent(context, MoteAlarmReceiver::class.java)
+            .setAction(ALARM_ACTION)
+            .putExtra(EXTRA_CAPTURE_ID, id)
+            .putExtra(EXTRA_SNOOZE_UNTIL, untilMicros)
+            .putExtra(EXTRA_SNOOZE_PREVIEW, preview)
+
+    private fun requestCode(id: String): Int = id.hashCode()
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun currentMicros(): Long = System.currentTimeMillis() * 1_000L
+}

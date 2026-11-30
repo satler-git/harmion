@@ -1,3 +1,12 @@
+## Environment
+
+- The session runs inside the user's Wayland session (niri): `WAYLAND_DISPLAY`,
+  `XDG_RUNTIME_DIR`, `niri msg` and `grim` are available. Summon the HUD with
+  `mote-hud toggle` and check it on screen, not only through `--snapshot`.
+- The host provides KVM. `nix develop .#android` includes the emulator and a
+  system image; if `/dev/kvm` is hidden by the file sandbox, rerun that command
+  with full file access.
+
 ## Documentation
 
 - The index is [docs/README.md](docs/README.md). A document that is not listed there does not exist.

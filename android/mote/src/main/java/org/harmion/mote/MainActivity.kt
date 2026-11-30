@@ -28,9 +28,12 @@ import androidx.lifecycle.repeatOnLifecycle
 
 class MainActivity : ComponentActivity() {
     private val mote by lazy { ViewModelProvider(this)[MoteViewModel::class.java] }
+    private var pendingCaptureId by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingCaptureId = intent.getStringExtra(EXTRA_CAPTURE_ID)
+        intent.removeExtra(EXTRA_CAPTURE_ID)
         val initialSharedReturn = mote.state.value.sharedReturn
         // On recreation the original send was already delivered. The retained VM or its
         // journal owns the draft, including edits; the launch intent isn't a backup copy.
@@ -42,8 +45,18 @@ class MainActivity : ComponentActivity() {
         setContent {
             MoteTheme {
                 val state by mote.state.collectAsStateWithLifecycle()
+                // Do not reconcile reminders against the initial empty state or
+                // an unavailable cache; only a loaded snapshot is authoritative.
+                LaunchedEffect(state.captures, state.snapshotLoaded, state.cacheLoaded) {
+                    if (state.snapshotLoaded || state.cacheLoaded) {
+                        MoteSnoozes.sync(this@MainActivity, state.captures)
+                    }
+                }
                 val screenState = rememberSaveableStateHolder()
                 var settingsVisible by rememberSaveable { mutableStateOf(false) }
+                LaunchedEffect(pendingCaptureId) {
+                    if (pendingCaptureId != null) settingsVisible = false
+                }
                 var preferences by remember { mutableStateOf(MotePreferences.read(this)) }
                 val backdrop = rememberMoteBackdrop()
                 val haptics = rememberMoteHaptics(preferences.haptics)
@@ -102,6 +115,7 @@ class MainActivity : ComponentActivity() {
                             onAuthorize = mote::retryAuthorization,
                             onArchive = mote::archive,
                             onPin = mote::pin,
+                            onSnooze = mote::snooze,
                             onDelete = mote::delete,
                             archiveNotice = state.archiveNotice,
                             onUndoArchive = mote::undoArchive,
@@ -124,6 +138,8 @@ class MainActivity : ComponentActivity() {
                             preferences = preferences,
                             backdrop = backdrop,
                             onOpenSettings = { settingsVisible = true },
+                            openCaptureId = pendingCaptureId,
+                            onOpenCaptureHandled = { pendingCaptureId = null },
                         )
                     }
                 }
@@ -136,14 +152,17 @@ class MainActivity : ComponentActivity() {
         mote.onAppForeground()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingCaptureId = intent.getStringExtra(EXTRA_CAPTURE_ID)
+        intent.removeExtra(EXTRA_CAPTURE_ID)
+        receiveShare(intent, isNewDelivery = true)
+    }
+
     override fun onStop() {
         mote.onAppBackground()
         super.onStop()
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        receiveShare(intent, isNewDelivery = true)
     }
 
     private fun receiveShare(incoming: Intent?, isNewDelivery: Boolean) {

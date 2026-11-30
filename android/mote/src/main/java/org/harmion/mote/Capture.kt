@@ -20,6 +20,12 @@ data class Capture(
      * Absent for captures archived before this attribute was introduced.
      */
     val archivedAtMicros: Long? = null,
+    /**
+     * UTC Unix microseconds when the capture should return to the inbox.
+     * A future value keeps an unarchived capture out of the inbox; an expired
+     * value only changes where it is shown once it returns.
+     */
+    val snoozedUntilMicros: Long? = null,
     /** Fields the node reports as conflicted, named `body`, `kinds`, or `namespace/key`. */
     val conflictFields: Set<String> = emptySet(),
     /** The Content was deleted on one side and edited on the other. */
@@ -27,11 +33,37 @@ data class Capture(
 ) {
     val conflicted: Boolean get() = conflictFields.isNotEmpty() || deletionConflict
 
+    /** Hidden from the inbox while an unarchived snooze is still in the future. */
+    fun isSnoozed(nowMicros: Long): Boolean =
+        !archived && snoozedUntilMicros != null && snoozedUntilMicros > nowMicros
+
+    /**
+     * The time the inbox uses for its day headers and order. A returned snooze
+     * takes the deadline position without writing an attribute.
+     */
+    fun inboxTime(nowMicros: Long): Long? =
+        if (!archived && snoozedUntilMicros != null && snoozedUntilMicros <= nowMicros) {
+            snoozedUntilMicros
+        } else {
+            createdAtMicros
+        }
+
+    /** The timestamp the selected view shows and groups by. */
+    fun displayTime(view: ArchiveView, nowMicros: Long): Long? = when (view) {
+        ArchiveView.Snoozed -> snoozedUntilMicros ?: createdAtMicros
+        ArchiveView.Inbox -> inboxTime(nowMicros)
+        ArchiveView.Archived -> createdAtMicros
+    }
+
     // Avoid including private capture text or the node-local edit token in diagnostic logs.
     override fun toString(): String = "Capture(id=$id)"
 }
 
-private val inboxOrder = compareBy<Capture>(Capture::createdAtMicros, Capture::id)
+/** Which archive axis the list shows. */
+enum class ArchiveView { Snoozed, Inbox, Archived }
+
+private fun inboxOrder(nowMicros: Long) =
+    compareBy<Capture>({ it.inboxTime(nowMicros) }, Capture::id)
 
 /**
  * Oldest archive first. Captures without an archive time sort first, by creation
@@ -41,12 +73,36 @@ private val archiveOrder = compareBy<Capture> { it.archivedAtMicros ?: Long.MIN_
     .thenBy(Capture::createdAtMicros)
     .thenBy(Capture::id)
 
+/** Farthest deadline first, so the next capture to return sits at the bottom. */
+private val snoozedOrder = compareByDescending<Capture> { it.snoozedUntilMicros ?: Long.MIN_VALUE }
+    .thenBy(Capture::createdAtMicros)
+    .thenBy(Capture::id)
+
 /**
- * Inbox shows unarchived captures. Archived shows only archived captures in
- * archive order. Pinning filters either list; it never changes the order.
+ * Inbox shows unarchived captures that are not snoozed, Archived shows archived
+ * captures in archive order, and Snoozed shows future deadlines. Pinning filters
+ * whichever view is selected; it never changes the order.
  */
-data class CaptureFilter(val archivedOnly: Boolean = false, val pinnedOnly: Boolean = false) {
-    fun applyTo(captures: Iterable<Capture>): List<Capture> =
-        captures.filter { it.archived == archivedOnly && (!pinnedOnly || it.pinned) }
-            .sortedWith(if (archivedOnly) archiveOrder else inboxOrder)
+data class CaptureFilter(
+    val view: ArchiveView = ArchiveView.Inbox,
+    val pinnedOnly: Boolean = false,
+    val nowMicros: Long = System.currentTimeMillis() * 1_000L,
+) {
+    fun applyTo(captures: Iterable<Capture>): List<Capture> {
+        val matched = captures.filter { capture ->
+            val inView = when (view) {
+                ArchiveView.Snoozed -> capture.isSnoozed(nowMicros)
+                ArchiveView.Inbox -> !capture.archived && !capture.isSnoozed(nowMicros)
+                ArchiveView.Archived -> capture.archived
+            }
+            inView && (!pinnedOnly || capture.pinned)
+        }
+        return matched.sortedWith(
+            when (view) {
+                ArchiveView.Snoozed -> snoozedOrder
+                ArchiveView.Inbox -> inboxOrder(nowMicros)
+                ArchiveView.Archived -> archiveOrder
+            },
+        )
+    }
 }

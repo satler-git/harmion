@@ -18,6 +18,7 @@ private const val CREATED_AT = "created_at_micros"
 private const val ARCHIVED = "archived"
 private const val ARCHIVED_AT = "archived_at_micros"
 private const val PINNED = "pinned"
+private const val SNOOZED_UNTIL = "snoozed_until_micros"
 private const val SESSION_OPEN = "session_open"
 private const val REPLY_TO = "reply_to"
 
@@ -97,24 +98,36 @@ internal class CaptureRepository(
         val current = currentView(capture.id)
         if (current.hasDeletionConflict || current.hasAttributeConflict(ARCHIVED) ||
             current.hasAttributeConflict(ARCHIVED_AT) ||
+            current.hasAttributeConflict(SNOOZED_UNTIL) ||
             current.attributeFlag(ARCHIVED) != capture.archived
         ) changed()
         if (capture.archived == value) return
-        val fields = if (value) {
-            listOfNotNull(
-                Requests.attribute(CAPTURE_NAMESPACE, ARCHIVED, true),
-                archivedAtMicros?.let { Requests.attribute(CAPTURE_NAMESPACE, ARCHIVED_AT, it) },
-            )
-        } else {
-            listOf(
-                Requests.attribute(CAPTURE_NAMESPACE, ARCHIVED, false),
-                Requests.unsetAttribute(CAPTURE_NAMESPACE, ARCHIVED_AT),
-            )
-        }
+        val fields = archiveEditFields(value, archivedAtMicros)
         session.save(Requests.edit(capture.id, current.token, fields), identity)
     }
 
     suspend fun setPinned(capture: Capture, value: Boolean) = patch(capture, PINNED, capture.pinned, value)
+
+    /**
+     * Snoozing an unarchived capture hides it until [untilMicros]. Clearing it
+     * removes the attribute so the capture returns to the inbox in place.
+     */
+    suspend fun setSnoozed(capture: Capture, untilMicros: Long?) {
+        val current = currentView(capture.id)
+        if (current.attributeFlag(ARCHIVED)) {
+            throw HarmionException("capture_archived", "archived capture cannot be snoozed")
+        }
+        if (current.hasDeletionConflict || current.hasAttributeConflict(SNOOZED_UNTIL) ||
+            current.attributeTimestamp(SNOOZED_UNTIL) != capture.snoozedUntilMicros
+        ) changed()
+        if (capture.snoozedUntilMicros == untilMicros) return
+        val fields = if (untilMicros != null) {
+            listOf(Requests.attribute(CAPTURE_NAMESPACE, SNOOZED_UNTIL, untilMicros))
+        } else {
+            listOf(Requests.unsetAttribute(CAPTURE_NAMESPACE, SNOOZED_UNTIL))
+        }
+        session.save(Requests.edit(capture.id, current.token, fields), identity)
+    }
 
     private suspend fun patch(capture: Capture, key: String, expected: Boolean, value: Boolean) {
         val current = currentView(capture.id)
@@ -230,6 +243,24 @@ internal fun captureSnapshots(events: Flow<CachedSubscriptionEvent>): Flow<Captu
 
 private fun invalidSnapshot(): Nothing = throw HarmionException("invalid_response", "incomplete capture view")
 
+/**
+ * Archiving cancels a pending snooze in the same edit. Kept separate so the
+ * invariant is testable without a node session.
+ */
+internal fun archiveEditFields(archived: Boolean, archivedAtMicros: Long?): List<JSONObject> =
+    if (archived) {
+        listOfNotNull(
+            Requests.attribute(CAPTURE_NAMESPACE, ARCHIVED, true),
+            archivedAtMicros?.let { Requests.attribute(CAPTURE_NAMESPACE, ARCHIVED_AT, it) },
+            Requests.unsetAttribute(CAPTURE_NAMESPACE, SNOOZED_UNTIL),
+        )
+    } else {
+        listOf(
+            Requests.attribute(CAPTURE_NAMESPACE, ARCHIVED, false),
+            Requests.unsetAttribute(CAPTURE_NAMESPACE, ARCHIVED_AT),
+        )
+    }
+
 // Harmion's canonical decimal serializer may emit an integer using scientific notation.
 // Android's JSONObject reads that form as Double; accept only exact integral microseconds.
 internal fun captureTimestamp(value: Any?): Long? {
@@ -287,6 +318,8 @@ private class CaptureReadView(view: JSONObject, expectedId: String) {
 
     fun attributeFlag(key: String): Boolean = attributes[key] == true
 
+    fun attributeTimestamp(key: String): Long? = captureTimestamp(attributes[key])
+
     private fun body(): String = content.get("body") as? String ?: invalidSnapshot()
 
     fun longCapture(): LongCaptureView = LongCaptureView(
@@ -312,6 +345,7 @@ private class CaptureReadView(view: JSONObject, expectedId: String) {
         archived = attributeFlag(ARCHIVED),
         archivedAtMicros = captureTimestamp(attributes[ARCHIVED_AT]),
         pinned = attributeFlag(PINNED),
+        snoozedUntilMicros = captureTimestamp(attributes[SNOOZED_UNTIL]),
         token = token,
         sessionOpen = attributeFlag(SESSION_OPEN),
         isLong = attributes[SESSION_OPEN] is Boolean,

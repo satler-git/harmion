@@ -109,6 +109,29 @@ class CaptureSnapshotsTest {
     }
 
     @Test
+    fun readsSnoozedUntilFromAttributes() {
+        val until = 1_795_700_000_000_000L
+        val view = view(id = "id", body = "あとで")
+        view.getJSONObject("content").put(
+            "attributes",
+            JSONArray(
+                listOf(
+                    JSONObject().put("namespace", "capture")
+                        .put("key", "snoozed_until_micros").put("value", until),
+                ),
+            ),
+        )
+        val result = mutableListOf<CaptureSnapshot>()
+        runBlocking {
+            captureSnapshots(
+                flowOf(CachedSubscriptionEvent.Snapshot(mapOf("id" to view), 1L, live = true)),
+            ).collect(result::add)
+        }
+        val capture = (result.single() as CaptureSnapshot.Ready).items.single()
+        assertEquals(until, capture.snoozedUntilMicros)
+    }
+
+    @Test
     fun readsConflictFieldsAndDeletionConflict() {
         val view =
             view(id = "id", body = "x").put(

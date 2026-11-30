@@ -21,6 +21,7 @@ pub const CREATED_AT: &str = "created_at_micros";
 pub const ARCHIVED: &str = "archived";
 pub const ARCHIVED_AT: &str = "archived_at_micros";
 pub const PINNED: &str = "pinned";
+pub const SNOOZED_UNTIL: &str = "snoozed_until_micros";
 pub const SESSION_OPEN: &str = "session_open";
 pub const REPLY_TO: &str = "reply_to";
 
@@ -49,6 +50,10 @@ pub struct Capture {
     pub archived: bool,
     pub archived_at_micros: Option<i64>,
     pub pinned: bool,
+    /// Snooze deadline on the Content as UTC epoch microseconds. Future values
+    /// keep an unarchived capture out of the Inbox; expired values only affect
+    /// how it is ordered once it is back.
+    pub snoozed_until_micros: Option<i64>,
     pub session_open: bool,
     pub long: bool,
     pub reply_to: Option<String>,
@@ -68,6 +73,7 @@ impl std::fmt::Debug for Capture {
             .field("archived", &self.archived)
             .field("archived_at_micros", &self.archived_at_micros)
             .field("pinned", &self.pinned)
+            .field("snoozed_until_micros", &self.snoozed_until_micros)
             .field("session_open", &self.session_open)
             .field("long", &self.long)
             .field("reply_to", &self.reply_to)
@@ -116,6 +122,7 @@ impl Capture {
         let attributes = capture_attributes(content.get("attributes"))?;
         let created_at_micros = attribute_timestamp(&attributes, CREATED_AT)?;
         let archived_at_micros = attribute_timestamp(&attributes, ARCHIVED_AT)?;
+        let snoozed_until_micros = attribute_timestamp(&attributes, SNOOZED_UNTIL)?;
         let reply_to = attribute_string(&attributes, REPLY_TO)?;
         let edit_token = view
             .get("edit_token")
@@ -138,6 +145,7 @@ impl Capture {
             archived: attribute_bool(&attributes, ARCHIVED)?,
             archived_at_micros,
             pinned: attribute_bool(&attributes, PINNED)?,
+            snoozed_until_micros,
             session_open: attribute_bool(&attributes, SESSION_OPEN)?,
             long: attributes.contains_key(SESSION_OPEN),
             reply_to,
@@ -169,6 +177,21 @@ impl Capture {
 
     pub fn archived_at(&self) -> i64 {
         self.archived_at_micros.unwrap_or(i64::MIN)
+    }
+
+    /// Whether the capture is hidden from the Inbox by a future snooze.
+    pub fn is_snoozed(&self, now: i64) -> bool {
+        !self.archived && self.snoozed_until_micros.is_some_and(|until| until > now)
+    }
+
+    /// The time the Inbox uses for its day headers and order. A snooze that has
+    /// expired returns the capture at its deadline, so the deadline is used
+    /// without writing an attribute.
+    pub fn inbox_time(&self, now: i64) -> i64 {
+        match self.snoozed_until_micros {
+            Some(until) if !self.archived && until <= now => until,
+            _ => self.created_at(),
+        }
     }
 
     pub fn preview(&self, max_chars: usize) -> String {
@@ -333,6 +356,25 @@ pub fn archive_fields(
             (false, _) => Value::Absent,
         },
     );
+    // Archiving cancels a pending snooze in the same edit.
+    if archived {
+        fields.insert(attribute(SNOOZED_UNTIL), Value::Absent);
+    }
+    Ok(fields)
+}
+
+/// Fields for setting or clearing a snooze. `None` removes the attribute.
+pub fn snooze_fields(snoozed_until_micros: Option<i64>) -> Result<BTreeMap<Field, Value>, Error> {
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        attribute(SNOOZED_UNTIL),
+        match snoozed_until_micros {
+            Some(micros) => Value::Attribute(AttributeValue::Number(Number::from_str(
+                &micros.to_string(),
+            )?)),
+            None => Value::Absent,
+        },
+    );
     Ok(fields)
 }
 
@@ -459,6 +501,7 @@ mod tests {
                 {"namespace":"capture","key":"archived","value":true},
                 {"namespace":"capture","key":"archived_at_micros","value":1_700_000_000_100_000i64},
                 {"namespace":"capture","key":"pinned","value":true},
+                {"namespace":"capture","key":"snoozed_until_micros","value":1_700_000_000_200_000i64},
                 {"namespace":"capture","key":"session_open","value":false},
                 {"namespace":"capture","key":"reply_to","value":"33".repeat(32)},
                 {"namespace":"other","key":"ignored","value":"x"}
@@ -471,6 +514,7 @@ mod tests {
         assert!(capture.archived);
         assert_eq!(capture.archived_at_micros, Some(1_700_000_000_100_000));
         assert!(capture.pinned);
+        assert_eq!(capture.snoozed_until_micros, Some(1_700_000_000_200_000));
         assert!(!capture.session_open);
         assert_eq!(capture.reply_to, Some("33".repeat(32)));
         assert!(capture.token().is_some());
@@ -488,6 +532,7 @@ mod tests {
         let json = serde_json::to_value(&capture).unwrap();
         assert!(json.get("created_at_micros").unwrap().is_null());
         assert!(json.get("archived_at_micros").unwrap().is_null());
+        assert!(json.get("snoozed_until_micros").unwrap().is_null());
         assert!(json.get("reply_to").unwrap().is_null());
     }
 
@@ -577,6 +622,7 @@ mod tests {
                 archived: true,
                 archived_at_micros: Some(3),
                 pinned: false,
+                snoozed_until_micros: None,
                 session_open: false,
                 long: false,
                 reply_to: None,
@@ -592,6 +638,7 @@ mod tests {
                 archived: true,
                 archived_at_micros: None,
                 pinned: false,
+                snoozed_until_micros: None,
                 session_open: false,
                 long: false,
                 reply_to: None,
@@ -607,6 +654,7 @@ mod tests {
                 archived: true,
                 archived_at_micros: Some(2),
                 pinned: false,
+                snoozed_until_micros: None,
                 session_open: false,
                 long: false,
                 reply_to: None,
@@ -640,6 +688,27 @@ mod tests {
     }
 
     #[test]
+    fn snooze_hides_until_the_deadline_then_orders_by_return_time() {
+        let capture = Capture::from_view(&view(
+            "hello",
+            json!([
+                {"namespace":"capture","key":"created_at_micros","value":100},
+                {"namespace":"capture","key":"snoozed_until_micros","value":200}
+            ]),
+        ))
+        .unwrap();
+        assert!(capture.is_snoozed(150));
+        assert_eq!(capture.inbox_time(150), 100);
+        assert!(!capture.is_snoozed(200));
+        assert_eq!(capture.inbox_time(200), 200);
+
+        let mut archived = capture.clone();
+        archived.archived = true;
+        assert!(!archived.is_snoozed(150));
+        assert_eq!(archived.inbox_time(200), 100);
+    }
+
+    #[test]
     fn builds_create_and_archive_fields() {
         let fields = create_fields("hello", 1_700_000_000_000_000, Some(&id("44"))).unwrap();
         assert!(matches!(fields.get(&Field::Body), Some(Value::Body(body)) if body == "hello"));
@@ -656,9 +725,25 @@ mod tests {
             archived.get(&attribute(ARCHIVED_AT)),
             Some(Value::Attribute(AttributeValue::Number(_)))
         ));
+        assert!(matches!(
+            archived.get(&attribute(SNOOZED_UNTIL)),
+            Some(Value::Absent)
+        ));
         let restored = archive_fields(false, None).unwrap();
         assert!(matches!(
             restored.get(&attribute(ARCHIVED_AT)),
+            Some(Value::Absent)
+        ));
+        assert!(restored.get(&attribute(SNOOZED_UNTIL)).is_none());
+
+        let snoozed = snooze_fields(Some(1_700_000_000_000_002)).unwrap();
+        assert!(matches!(
+            snoozed.get(&attribute(SNOOZED_UNTIL)),
+            Some(Value::Attribute(AttributeValue::Number(_)))
+        ));
+        let cleared = snooze_fields(None).unwrap();
+        assert!(matches!(
+            cleared.get(&attribute(SNOOZED_UNTIL)),
             Some(Value::Absent)
         ));
     }

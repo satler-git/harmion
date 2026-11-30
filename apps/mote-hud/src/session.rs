@@ -1,6 +1,7 @@
 //! The data behind the HUD: credentials, the node read, the local outbox and the
 //! snapshot shown before the node answers.
 
+use crate::notifications;
 use anti_webui::prelude::{SharedSignal, shared_signal};
 use harmion_client::protocol::{
     Command as SaveCommand, EditToken, RequestId, SaveRequest, domain::ContentId, unhex,
@@ -56,10 +57,6 @@ impl Model {
             from_cache: false,
         }
     }
-
-    pub fn inbox_len(&self) -> usize {
-        self.captures.iter().filter(|item| !item.archived).count()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +65,7 @@ pub enum Command {
     Archive(String),
     Unarchive(String),
     Pin(String, bool),
+    Snooze(String, Option<i64>),
     Delete(String),
     Retry,
 }
@@ -98,11 +96,17 @@ impl Session {
                     next.pending = pending_now();
                     worker.set(Arc::new(next));
                 }
+                announce_due(&worker);
                 refresh(&worker, &node).await;
+                announce_due(&worker);
                 loop {
-                    match receiver.recv_timeout(REFRESH_INTERVAL) {
+                    let wait =
+                        next_snooze_wait(&worker.get().captures, mote::now_micros().unwrap_or(0));
+                    match receiver.recv_timeout(wait) {
                         Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => {
+                            announce_due(&worker);
                             refresh(&worker, &node).await;
+                            announce_due(&worker);
                             if !worker.get().pending.is_empty() {
                                 retry_pending(&worker, &node).await;
                             }
@@ -115,6 +119,9 @@ impl Session {
                         }
                         Ok(Command::Pin(id, pinned)) => {
                             mutate(&worker, &node, &id, Change::Pin(pinned)).await;
+                        }
+                        Ok(Command::Snooze(id, until)) => {
+                            mutate(&worker, &node, &id, Change::Snooze(until)).await;
                         }
                         Ok(Command::Delete(id)) => {
                             delete_capture(&worker, &node, &id).await;
@@ -148,6 +155,10 @@ impl Session {
 
     pub fn pin(&self, id: &str, pinned: bool) {
         let _ = self.commands.send(Command::Pin(id.to_owned(), pinned));
+    }
+
+    pub fn snooze(&self, id: &str, until: Option<i64>) {
+        let _ = self.commands.send(Command::Snooze(id.to_owned(), until));
     }
 
     pub fn delete(&self, id: &str) {
@@ -286,6 +297,7 @@ enum Change {
     Archive,
     Unarchive,
     Pin(bool),
+    Snooze(Option<i64>),
 }
 
 async fn mutate(model: &SharedSignal<Arc<Model>>, node: &Option<String>, id: &str, change: Change) {
@@ -314,18 +326,28 @@ async fn mutate(model: &SharedSignal<Arc<Model>>, node: &Option<String>, id: &st
         );
         return;
     }
+    if before.archived && matches!(change, Change::Snooze(_)) {
+        publish_error(
+            model,
+            Status::Connected,
+            "アーカイブ済みの Capture はスヌーズできません".into(),
+        );
+        return;
+    }
     let mut next = (*model.get()).clone();
     if let Some(capture) = next.captures.iter_mut().find(|capture| capture.id == id) {
         match change {
             Change::Archive => {
                 capture.archived = true;
                 capture.archived_at_micros = Some(mote::now_micros().unwrap_or(0));
+                capture.snoozed_until_micros = None;
             }
             Change::Unarchive => {
                 capture.archived = false;
                 capture.archived_at_micros = None;
             }
             Change::Pin(pinned) => capture.pinned = pinned,
+            Change::Snooze(until) => capture.snoozed_until_micros = until,
         }
     }
     model.set(Arc::new(next));
@@ -367,6 +389,9 @@ async fn save_change(
             mote_core::archive_fields(false, None).map_err(|error| error.to_string())?
         }
         Change::Pin(pinned) => mote_core::pin_fields(pinned),
+        Change::Snooze(until) => {
+            mote_core::snooze_fields(until).map_err(|error| error.to_string())?
+        }
     };
     let request = SaveRequest {
         request_id: RequestId(random_id().map_err(|error| format!("{error:?}"))?),
@@ -465,6 +490,28 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
     };
     model.set(Arc::new(next));
     let _ = save_snapshot(&views);
+}
+
+/// Notifications are announced from the session thread, so wake it at the next
+/// deadline instead of waiting for the periodic refresh. A deadline that is
+/// already due announces before the refresh, so a slow node cannot delay it.
+fn next_snooze_wait(captures: &[Capture], now: i64) -> Duration {
+    let next = captures
+        .iter()
+        .filter(|capture| !capture.archived)
+        .filter_map(|capture| capture.snoozed_until_micros)
+        .filter(|until| *until > now)
+        .min();
+    next.map(|until| Duration::from_micros((until - now).max(0) as u64))
+        .unwrap_or(REFRESH_INTERVAL)
+        .clamp(Duration::from_millis(100), REFRESH_INTERVAL)
+}
+
+/// Notifications are per device and independent of the node write; the capture
+/// still returns to the Inbox even when this does nothing.
+fn announce_due(model: &SharedSignal<Arc<Model>>) {
+    let now = mote::now_micros().unwrap_or(0);
+    notifications::notify_due(&model.get().captures, now);
 }
 
 fn pending_now() -> Vec<PendingCapture> {
