@@ -31,6 +31,8 @@ internal object HarmionNative {
 
     external fun query(handle: Long, condition: String, limit: Int): String
 
+    external fun queryNext(handle: Long, cursor: String, limit: Int): String
+
     external fun subscribe(handle: Long, condition: String): String
 
     external fun subscriptionNext(handle: Long, subscription: Long): String

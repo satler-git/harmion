@@ -14,6 +14,7 @@ use harmion_protocol::{
         ConnectionApproval, ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest,
     },
     domain::ContentId,
+    query::QueryCursor,
     unhex, unhex_bytes,
 };
 use serde::Deserialize;
@@ -252,6 +253,26 @@ pub fn query(handle: u64, condition_json: &str, limit: u32) -> String {
         client
             .tokio
             .block_on(client.client.query(condition, limit))
+            .map_err(|error| failure(&error))
+    }) {
+        Ok(page) => ok(json!({
+            "items": page.items,
+            "next": page.next.map(|cursor| harmion_protocol::hex(&cursor.0)),
+        })),
+        Err(reply) => reply,
+    }
+}
+
+pub fn query_next(handle: u64, cursor_hex: &str, limit: u32) -> String {
+    let cursor = match unhex::<32>(cursor_hex) {
+        Ok(cursor) => QueryCursor(cursor),
+        Err(_) => return error_reply("invalid_cursor", "cursor must be 32 hex bytes"),
+    };
+    let limit = limit.clamp(1, 32);
+    match with_client(handle, |client| {
+        client
+            .tokio
+            .block_on(client.client.query_next(cursor, limit))
             .map_err(|error| failure(&error))
     }) {
         Ok(page) => ok(json!({

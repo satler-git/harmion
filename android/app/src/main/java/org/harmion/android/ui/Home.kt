@@ -62,7 +62,11 @@ import org.harmion.android.ui.theme.HarmionSuccess
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun HomeScreen(controller: NodeRuntimeController, snapshot: RuntimeSnapshot?) {
+fun HomeScreen(
+    controller: NodeRuntimeController,
+    snapshot: RuntimeSnapshot?,
+    onOpenConflicts: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     var phase by remember { mutableStateOf(SyncActionPhase.Idle) }
     var feedback by remember { mutableStateOf<String?>(null) }
@@ -221,7 +225,7 @@ fun HomeScreen(controller: NodeRuntimeController, snapshot: RuntimeSnapshot?) {
 
         item { PendingJoinCard(controller) }
 
-        item { ConflictsSection(controller) }
+        item { ConflictsSection(controller, onOpenConflicts) }
 
         if (!autoSyncOff && blocked != null) {
             item {

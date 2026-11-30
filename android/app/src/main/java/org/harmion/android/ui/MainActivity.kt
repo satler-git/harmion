@@ -43,6 +43,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.journeyapps.barcodescanner.ScanContract
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -58,17 +59,20 @@ import org.harmion.android.ui.theme.HarmionTheme
 class MainActivity : FragmentActivity() {
     private val scanned = MutableStateFlow<String?>(null)
     private val syncRequests = MutableStateFlow(0)
+    private val conflictRequests = MutableStateFlow<ConflictRequest?>(null)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.getBooleanExtra("sync", false)) syncRequests.value += 1
+        readConflictRequest(intent)?.let { conflictRequests.value = it }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (intent?.getBooleanExtra("sync", false) == true) syncRequests.value += 1
+        readConflictRequest(intent)?.let { conflictRequests.value = it }
         val scanLauncher =
             registerForActivityResult(ScanContract()) { result ->
                 scanned.value = result?.contents
@@ -115,12 +119,38 @@ class MainActivity : FragmentActivity() {
                         policy = policy,
                         snapshot = snapshot,
                         syncRequests = syncRequests,
+                        conflictRequests = conflictRequests,
                     )
                 }
             }
         }
     }
+
+    private fun readConflictRequest(intent: Intent?): ConflictRequest? {
+        if (intent == null) return null
+        val requested =
+            intent.action == ACTION_OPEN_CONFLICTS ||
+                intent.getBooleanExtra(EXTRA_CONFLICT, false)
+        if (!requested) return null
+        val contentId =
+            intent.getStringExtra(EXTRA_CONTENT_ID)?.takeIf { CONTENT_ID.matches(it) }
+        // The request is one-shot: rotation must not reopen a screen the user
+        // already left.
+        intent.removeExtra(EXTRA_CONFLICT)
+        intent.removeExtra(EXTRA_CONTENT_ID)
+        intent.action = null
+        return ConflictRequest(contentId)
+    }
+
+    companion object {
+        const val ACTION_OPEN_CONFLICTS = "org.harmion.android.action.OPEN_CONFLICTS"
+        const val EXTRA_CONFLICT = "conflict"
+        const val EXTRA_CONTENT_ID = "content_id"
+        private val CONTENT_ID = Regex("^[0-9a-fA-F]{64}$")
+    }
 }
+
+internal data class ConflictRequest(val contentId: String?)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -129,10 +159,19 @@ private fun MainScaffold(
     policy: PolicyEvaluator,
     snapshot: RuntimeSnapshot?,
     syncRequests: MutableStateFlow<Int>,
+    conflictRequests: MutableStateFlow<ConflictRequest?>,
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val conflicts =
+        viewModel<ConflictsViewModel>(factory = ConflictsViewModel.factory(controller))
+    val conflictRequest by conflictRequests.collectAsStateWithLifecycle()
+    LaunchedEffect(conflictRequest) {
+        val request = conflictRequest ?: return@LaunchedEffect
+        conflicts.open(request.contentId)
+        conflictRequests.value = null
+    }
 
     // Keep the runtime only while the screen is actually started. Releasing on
     // composition disposal alone would keep the node alive after HOME because a
@@ -194,6 +233,11 @@ private fun MainScaffold(
         runCatching { HarmionWidget().updateAll(context) }
     }
 
+    if (conflicts.route != null) {
+        ConflictFlowScreen(conflicts)
+        return
+    }
+
     val tabs =
         listOf(
             Dest(0, "ホーム", Icons.Rounded.Home),
@@ -229,7 +273,7 @@ private fun MainScaffold(
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize().nestedScroll(scrollBehavior.nestedScrollConnection)) {
             when (tab) {
-                0 -> HomeScreen(controller, snapshot)
+                0 -> HomeScreen(controller, snapshot, conflicts::openList)
                 1 -> PeersScreen(controller)
                 2 -> AppsScreen(controller)
                 else -> SettingsScreen(controller, policy)

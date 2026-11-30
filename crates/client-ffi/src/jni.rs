@@ -133,6 +133,20 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_query<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_queryNext<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    cursor: JString<'local>,
+    limit: jint,
+) -> JString<'local> {
+    call(&mut env, |env| {
+        let cursor = read(env, &cursor);
+        Ok(api::query_next(handle as u64, &cursor, limit.max(0) as u32))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_subscribe<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,

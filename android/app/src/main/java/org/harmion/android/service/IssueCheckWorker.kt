@@ -24,9 +24,9 @@ class IssueCheckWorker(
         controller.acquire()
         return try {
             if (!controller.ensureStarted()) return Result.success()
-            val conflicts = runCatching { countConflicts(controller) }.getOrDefault(0)
+            val conflicts = runCatching { countConflicts(controller) }.getOrDefault(0 to false)
             val storage = storageProblem(controller.snapshot.value?.lastError)
-            notify(conflicts, storage)
+            notify(conflicts.first, conflicts.second, storage)
             Result.success()
         } catch (_: Throwable) {
             Result.retry()
@@ -35,11 +35,20 @@ class IssueCheckWorker(
         }
     }
 
-    private suspend fun countConflicts(controller: NodeRuntimeController): Int {
+    private suspend fun countConflicts(controller: NodeRuntimeController): Pair<Int, Boolean> {
         val admin = controller.adminClient()
         return try {
-            val page = admin.query("""{"type":"conflicted"}""", 32)
-            page.optJSONArray("items")?.length() ?: 0
+            var page = admin.query("""{"type":"conflicted"}""", 32)
+            var count = page.optJSONArray("items")?.length() ?: 0
+            var next = page.opt("next") as? String
+            var pages = 1
+            while (!next.isNullOrBlank() && pages < 16) {
+                page = admin.queryNext(next, 32)
+                count += page.optJSONArray("items")?.length() ?: 0
+                next = page.opt("next") as? String
+                pages++
+            }
+            count to !next.isNullOrBlank()
         } finally {
             admin.close()
         }
@@ -54,21 +63,35 @@ class IssueCheckWorker(
         }
     }
 
-    private fun notify(conflicts: Int, storage: String?) {
+    private fun notify(conflicts: Int, truncated: Boolean, storage: String?) {
         val manager = applicationContext.getSystemService(NotificationManager::class.java)
-        if (conflicts > 0) {
-            manager.notify(CONFLICT_ID, build("競合 $conflicts 件", "タップして解決"))
+        if (conflicts > 0 || truncated) {
+            val title =
+                when {
+                    conflicts == 0 -> "競合あり"
+                    truncated -> "競合 $conflicts+ 件"
+                    else -> "競合 $conflicts 件"
+                }
+            manager.notify(CONFLICT_ID, build(title, "タップして解決", CONFLICT_ID, openConflicts = true))
         } else {
             manager.cancel(CONFLICT_ID)
         }
         if (storage != null) {
-            manager.notify(STORAGE_ID, build("保存に問題があります", storage.take(120)))
+            manager.notify(
+                STORAGE_ID,
+                build("保存に問題があります", storage.take(120), STORAGE_ID, openConflicts = false),
+            )
         } else {
             manager.cancel(STORAGE_ID)
         }
     }
 
-    private fun build(title: String, text: String) =
+    private fun build(
+        title: String,
+        text: String,
+        requestCode: Int,
+        openConflicts: Boolean,
+    ) =
         NotificationCompat.Builder(applicationContext, HarmionApplication.CHANNEL_ISSUES)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
@@ -76,8 +99,10 @@ class IssueCheckWorker(
             .setContentIntent(
                 PendingIntent.getActivity(
                     applicationContext,
-                    0,
-                    Intent(applicationContext, MainActivity::class.java),
+                    requestCode,
+                    Intent(applicationContext, MainActivity::class.java).apply {
+                        if (openConflicts) putExtra(MainActivity.EXTRA_CONFLICT, true)
+                    },
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 ),
             )

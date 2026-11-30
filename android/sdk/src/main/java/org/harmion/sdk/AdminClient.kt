@@ -100,11 +100,25 @@ class HarmionAdminClient private constructor(private val handle: Long) : AutoClo
     fun query(conditionJson: String, limit: Int = 32): JSONObject =
         nativeReply(HarmionNative.query(handle, conditionJson, limit)) { it }
 
+    /** Continues a fixed query snapshot. Cursors expire five minutes after the start. */
+    fun queryNext(cursor: String, limit: Int = 32): JSONObject =
+        nativeReply(HarmionNative.queryNext(handle, cursor, limit)) { it }
+
     fun select(contentHex: String, tokenHex: String, selections: JSONArray): JSONObject =
         saveSpec(contentHex, JSONObject().put("type", "select").put("token", tokenHex).put("selections", selections))
 
     fun resolve(contentHex: String, tokenHex: String, changes: JSONArray): JSONObject =
         saveSpec(contentHex, JSONObject().put("type", "resolve").put("token", tokenHex).put("changes", changes))
+
+    /** Keep a content that is in a deletion conflict. */
+    fun keep(contentHex: String, tokenHex: String): JSONObject =
+        saveSpec(contentHex, JSONObject().put("type", "keep").put("token", tokenHex))
+
+    fun delete(contentHex: String, tokenHex: String): JSONObject =
+        saveSpec(contentHex, JSONObject().put("type", "delete").put("token", tokenHex))
+
+    fun restore(contentHex: String, tokenHex: String, fields: JSONArray): JSONObject =
+        saveSpec(contentHex, JSONObject().put("type", "restore").put("token", tokenHex).put("fields", fields))
 
     private fun saveSpec(contentHex: String, command: JSONObject): JSONObject {
         val request =

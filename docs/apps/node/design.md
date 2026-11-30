@@ -250,7 +250,12 @@ AIDL `IHarmionNodeService`:
   ホーム（状態・同期・競合・ノード）、ピア（参加待ちなら参加承認QR、承認済みなら招待QRの片方だけを表示）、
   アプリ（接続要求・認可済みアプリのgrant/期限管理）、
   設定（同期ポリシー・常時稼働・所有者承認・回復コード再登録/再発行）、接続承認Activity、
-  競合解決シート（候補選択・本文3-way merge）。QRスキャナーは縦固定・独自フレーム・ライト付き。
+  競合一覧・競合詳細・本文の比較/マージ（全画面。候補選択、差分、3-way merge、削除競合の
+  keep/delete/restore）。QRスキャナーは縦固定・独自フレーム・ライト付き。
+- 競合の入口: ホームの競合カード、通知、他アプリからのIntent。
+  `dev.satler.harmion` の `org.harmion.android.action.OPEN_CONFLICTS` に
+  `content_id`（64桁hex）を付けると詳細を開く。
+  管理トークンや編集トークンは渡さず、解決はノードアプリ内で行う。
 - 通知: 同期・承認・競合/ストレージ（`issues`）。競合とストレージ異常は
   `IssueCheckWorker`（30分間隔、WorkManager）が検出して通知し、解消時に取り消す。
   常時稼働中は `KeepAliveService` の継続通知に「稼働中 / 同期待機 / 同期中」とピア数を表示。
