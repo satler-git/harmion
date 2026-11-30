@@ -106,20 +106,32 @@ op_item="${APP_OP_ITEM:-}"
 alias_name="${HARMION_KEY_ALIAS:-harmion}"
 stored_cert=""
 
+op_bin="${OP_BIN:-}"
+if [[ -z "$op_bin" ]]; then
+    if [[ -x /run/wrappers/bin/op ]]; then
+        # NixOS: the system wrapper owns the desktop-app integration. The op
+        # from nixpkgs can be first on PATH inside nix develop and cannot
+        # connect to the 1Password app.
+        op_bin=/run/wrappers/bin/op
+    else
+        op_bin="$(command -v op || true)"
+    fi
+fi
+
 if [[ -z "${HARMION_KEYSTORE:-}" ]]; then
     [[ -n "$op_item" ]] || {
         echo "$APP_MODULE has no op_item in $manifest" >&2
         exit 1
     }
-    command -v op >/dev/null 2>&1 || {
+    [[ -n "$op_bin" ]] || {
         echo "1Password CLI (op) is required, or set HARMION_KEYSTORE" >&2
         exit 1
     }
     echo "Fetching signing material from 1Password ($vault/$op_item)..." >&2
-    op document get "$op_item" --vault "$vault" --out-file "$work/release.jks"
+    "$op_bin" document get "$op_item" --vault "$vault" --out-file "$work/release.jks"
     HARMION_KEYSTORE="$work/release.jks"
 
-    item_json="$(op item get "$op_item" --vault "$vault" --format=json)"
+    item_json="$("$op_bin" item get "$op_item" --vault "$vault" --format=json)"
     read_field() {
         jq -r --arg label "$1" \
             'first(.fields[] | select(.label == $label) | .value) // empty' \
@@ -177,11 +189,11 @@ if [[ -z "$node_cert_sha256" ]]; then
             echo "$APP_MODULE needs [node].op_item in $manifest" >&2
             exit 1
         }
-        command -v op >/dev/null 2>&1 || {
+        [[ -n "$op_bin" ]] || {
             echo "op is required to read the node certificate, or set HARMION_NODE_CERT_SHA256" >&2
             exit 1
         }
-        node_item_json="$(op item get "$NODE_OP_ITEM" --vault "$vault" --format=json)" || {
+        node_item_json="$("$op_bin" item get "$NODE_OP_ITEM" --vault "$vault" --format=json)" || {
             echo "could not read node keystore item: $NODE_OP_ITEM" >&2
             exit 1
         }

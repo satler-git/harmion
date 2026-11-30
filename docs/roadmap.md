@@ -105,7 +105,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 - アプリ追加は [release-apps.toml](../android/release-apps.toml) に `[[app]]` を1つ足す形になっている。
 - `versionCode` の単調増加は [release-app.sh:89](../android/scripts/release-app.sh#L89) が既に検査する。
 
-残りは「トリガーのタグ列挙が `node-v*`/`mote-v*` の直書き」「native の Nix package が古い文書のまま」程度（P-1）。
+残りは「トリガーのタグ列挙が `node-v*`/`mote-v*`/`folio-v*` の直書き」「native の Nix package が古い文書のまま」程度（P-1）。
 
 ### 2.5 既存ノートの実測（W-1b の前提）
 

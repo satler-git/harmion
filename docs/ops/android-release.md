@@ -22,10 +22,11 @@
 | フィールド `alias` | 鍵エイリアス（`harmion`） |
 | フィールド `cert_sha256` | 署名証明書のSHA-256 |
 
-アプリごとに別のDocumentアイテムを持つ。現在は vault `harmion` に次の2つがある。
+アプリごとに別のDocumentアイテムを持つ。現在は vault `harmion` に次の3つがある。
 
 - `Harmion release keystore` — node app (`android/app`)
 - `Mote release keystore` — Mote (`android/mote`)
+- `Folio release keystore` — Folio (`android/folio`)
 
 新しいリリースは `android/release-apps.toml` と `android/scripts/release-app.sh` を使う。
 `release-1password.sh` は node app 用の旧スクリプトとして残している。
@@ -41,18 +42,18 @@
 ## 3. 初回の鍵作成
 ```bash
 nix develop .#android
-./android/scripts/new-release-keystore.sh
+./android/scripts/new-release-keystore.sh --app folio --register
 ```
+- `--app <module>` は `android/release-apps.toml` の `op_item` からアイテム名とファイル名を決める（既定は `app`）。
 - RSA 4096 / PKCS12 / 有効期限10000日 / alias `harmion`
-- 生成後にパスワードと `cert_sha256` を表示する。**その場で1Passwordへ保存**し、
-  オフラインバックアップも取る（表示は一度きり）。
-- 既存ファイルは上書きしない。
+- `--register` は1PasswordのDocumentアイテムを作成し、keystore・`pass`・`key psas`・`alias`・`cert_sha256` を読み戻して照合する。
+- 既存ファイルと既存アイテムは上書きしない。鍵を作り直すと同一applicationIdの更新ができなくなるので、失う前にオフラインバックアップを取る。
 
-1Passwordへ保存（スクリプトが表示するコマンド）:
+`--register` を付けない場合は、スクリプトが表示するコマンドで保存する:
 ```bash
-op document create target/release-keystore/harmion-release.jks \
-  --title "Harmion release keystore" --vault "harmion"
-op item edit "Harmion release keystore" --vault "harmion" \
+op document create target/release-keystore/folio-release.jks \
+  --title "Folio release keystore" --vault "harmion"
+op item edit "Folio release keystore" --vault "harmion" \
   "pass=..." "key psas=..." "alias=harmion" "cert_sha256=..."
 ```
 保存後、作業ディレクトリのkeystoreは削除してよい（1Passwordが正）。
@@ -137,7 +138,7 @@ adb install -r target/release/harmion-release.apk
 - [ ] エミュレータで承認E2E（要求→差分/期限→指紋→接続完了→要求元アプリへ戻る）
 - [ ] F-04: 未承認status拒否／HOME後のidle stop／次操作でのオンデマンド起動
 - [ ] `versionCode` を更新
-- [ ] `release-1password.sh` で署名・証明書照合
+- [ ] `./android/scripts/release-app.sh <app>-v<version>` で署名・証明書照合（`release-1password.sh` は node app 用の旧経路）
 - [ ] APKを実機へインストールし、初期化・所有者登録・更新を確認
 - [ ] タグ/CHANGELOG（任意）
 

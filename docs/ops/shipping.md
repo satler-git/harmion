@@ -68,6 +68,7 @@
 | worker | `harmion-worker` wasm + `deploy/cloudflare` + admin UI | `vX.Y.Z`（native と同じタグ。deploy は承認制） | 同上（workspace version） | Cloudflare（初期は prod のみ） |
 | Android node | `android/app` | `node-vX.Y.Z` | `android/app/version.properties` | GitHub Release APK（Obtainium） |
 | Android mote | `android/mote` | `mote-vX.Y.Z` | `android/mote/version.properties` | GitHub Release APK（Obtainium） |
+| Android folio | `android/folio` | `folio-vX.Y.Z` | `android/folio/version.properties` | GitHub Release APK（Obtainium） |
 | Android SDK | `android/sdk` | `sdk-vX.Y.Z`（配布する場合） | `android/sdk/version.properties` | まず AAR を Release 添付。外部配布するなら GitHub Packages |
 | testclient | `android/testclient` | なし | — | 配布しない（debug のみ） |
 
@@ -77,7 +78,7 @@ Rust の native と Worker は同じ workspace version に乗せる。Worker は
 
 1. `android/<app>/version.properties` を置く
 2. `android/release-apps.toml` に 1 エントリ足す
-3. 1Password に署名アイテムを作る（アプリごとに別鍵）
+3. `new-release-keystore.sh --app <module> --register` で1Passwordに署名アイテムを作る（アプリごとに別鍵）
 4. applicationId と SDK のピン（ノードアプリの証明書）を確認する
 
 ### 3.2 `versionCode`

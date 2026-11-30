@@ -627,3 +627,15 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - Mote: preload した `AuthorizationIdentity` を保持し、接続したノードの cluster/node が異なれば表示を破棄する。`NeedsApproval`（再認可・401・invalid_grant・reauthorize）ではメモリ上のキャッシュ表示を停止する。`Saved` は `snapshotLoaded` が false のときだけ適用し、再取得中の古い保存済みで live 一覧を巻き戻さない。`Refetching` では `connection=Loading` にして書き込みを止め、watchdog を再起動する。空の保存済みは再接続スピナーではなく空状態を表示し、詳細の `selectedId` はキャッシュ復元まで消さない。[MoteViewModel.kt](../../android/mote/src/main/java/org/harmion/mote/MoteViewModel.kt)・[MoteScreen.kt](../../android/mote/src/main/java/org/harmion/mote/MoteScreen.kt)
 - 検証: `cargo test -p harmion-client`（18件。cache 11件）、`cargo test -p harmion-sdk-native`（14件）、`cargo clippy -p harmion-client -p harmion-sdk-native --all-targets --offline -- -D warnings`、`cargo fmt --all -- --check`、Android `:sdk:testDebugUnitTest`・`:mote:testDebugUnitTest`・`:folio:testDebugUnitTest`、`:mote:assembleDebug` が成功。JNI の `connectWithClient` と cache 4関数のシンボルを `.so` で確認した。
 - 残り: 実ノードを使った `cache_next` の resume / reset / changes の統合テスト、プロセス kill 中の置換、端末実機の圏外再起動、`:mote:assembleRelease`（offline に `compose-group-mapping` がなく R8 未到達）は未検証。`reset_required` の理由は区別できず、権限縮小が判明しても新しい `snapshot_end` までは以前の完全な集合を表示する。読み取り I/O エラーは `Unavailable` に含まれる。
+
+### R69 — Folio の署名鍵と出荷設定
+
+確認日: 2026-11-30。`android/folio` は CI で debug を組み立てていたが、版と署名の設定が無く release を作れなかった。アプリごとに別鍵という既存方針に合わせ、Folio 用の鍵を 1Password に登録し、`release-app.sh` から署名できる状態にした。
+
+- `new-release-keystore.sh` を `--app <module>` で動くようにし、アイテム名・ファイル名・証明書の件名を `android/release-apps.toml` の `op_item` から導出する。`--register` は Document アイテムを作成し、keystore のバイト列・証明書 SHA-256・`pass` / `key psas` / `alias` / `cert_sha256` を読み戻して照合する。既存ファイルと既存アイテムは上書きしない。[script](../../android/scripts/new-release-keystore.sh)
+- 2026-11-30、vault `harmion` に `Folio release keystore`（`folio-release.jks`、RSA 4096 / PKCS12 / alias `harmion`、証明書 SHA-256 `a07c23e99a27a6ef47e102b94ce57a5906af8fdf4c7cfb0abd1d09961c1c65a6`）を作成した。作業用の控えは `target/release-keystore/folio-release.jks`（gitignore 済み）。オフラインバックアップは owner が取得する。
+- `android/release-apps.toml` に folio（`dev.satler.folio`、`folio-v*`、`ship = true`）を追加し、`android/folio/version.properties`（versionCode 1 / versionName 0.1.0）を置いた。`android/folio/build.gradle.kts` は mote と同じく version.properties の読み込み、`signingConfigs.release`、release の minify/shrink、BuildConfig を持つ。[manifest](../../android/release-apps.toml)・[gradle](../../android/folio/build.gradle.kts)
+- `release-android.yml` のトリガに `folio-v*` を追加した。README の Obtainium 行は最初の `folio-v*` リリースに合わせて追加する（今は追跡先の Release が無い）。
+- `release-app.sh` と `new-release-keystore.sh` は NixOS の `/run/wrappers/bin/op` を優先する。`nix develop .#android` 内の nixpkgs `op` はデスクトップアプリに接続できないため。`OP_BIN` で上書きできる。[script](../../android/scripts/release-app.sh)
+- 検証: `nix develop .#android --command bash -lc './android/scripts/release-app.sh folio-v0.1.0'` が成功し、`target/release/folio-v0.1.0.apk`（13.9 MB）、mapping、`-cert-sha256.txt`、SHA256SUMS を生成した。`apksigner verify --print-certs` の証明書 SHA-256 は登録値と一致し、APK は `dev.satler.folio` / versionCode 1 / versionName 0.1.0-dev。鍵生成スクリプトは既存鍵と未知のアプリで refuse することを確認した。
+- 残り: 実機へのインストールと Obtainium での更新は未確認。Play App Signing は使わない前提のまま。

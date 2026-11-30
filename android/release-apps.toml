@@ -29,6 +29,15 @@ artifact = "mote"
 ship = true
 
 [[app]]
+module = "folio"
+application_id = "dev.satler.folio"
+tag_prefix = "folio-v"
+version_file = "android/folio/version.properties"
+op_item = "Folio release keystore"
+artifact = "folio"
+ship = true
+
+[[app]]
 module = "testclient"
 application_id = "org.harmion.testclient"
 tag_prefix = "testclient-v"
