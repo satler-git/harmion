@@ -1238,7 +1238,10 @@ fn hud_overlays(
                         .bg(Color::from_rgba(0x00000080))
                         .child(compose_sheet("新しいCapture", None, None, &session, {
                             let ui = ui;
-                            move || ui.capture_open.set(false)
+                            move || {
+                                ui.capture_open.set(false);
+                                ui.root.focus();
+                            }
                         }))
                 }
             }))
@@ -1265,7 +1268,10 @@ fn hud_overlays(
                         .bg(Color::from_rgba(0x00000080))
                         .child(compose_sheet("返信", quote, reply_to, &session, {
                             let ui = ui;
-                            move || ui.reply.set(None)
+                            move || {
+                                ui.reply.set(None);
+                                ui.root.focus();
+                            }
                         }))
                 }
             }))
