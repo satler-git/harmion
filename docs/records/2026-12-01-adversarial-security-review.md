@@ -292,3 +292,15 @@
 - Android 実機・エミュレータでの承認フロー、Keystore、Doze、圏外復帰の確認。
 - workerd / 実 Cloudflare 上での queue 長・isolate メモリの実測。
 - 依存クレートの網羅的な脆弱性調査（`cargo audit` の範囲のみ）。
+
+## 10. 追記（2026-12-02）— High の修正
+
+H-01〜H-05 を修正した。Medium 以降は未着手。
+
+- H-01: `redirect_target` を正規化した完全な URL（port 含む）に変更した。`Authorization.redirect` と code には登録済み redirect を保存し、exchange も正規化して比較する。`oauth::tests` と store-sqlite の IPv6 test を更新した。
+- H-02: App/OAuth/admin/Peer の接続 permit を 128 に広げ、TLS ハンドシェイク 10 秒と HTTP header 10 秒の期限を追加した。リクエスト処理は別の 16 permit で制限し、枯渇時は 503 を返す。`peer.rs` は `peers()` の DB 読み取りを従来どおりハンドシェイク前に行うため、残る局所 DoS はある。
+- H-03: Provider の送信を bounded channel（16 件）にし、attach/エラー応答は 5 秒、invoke の送信は呼び出しの期限内に制限した。満杯・期限超過・切断では当該 Provider を閉じる。
+- H-04: Worker の直列化キューを 8 件に制限し、枠を取ってから body を読む。超過は 503。
+- H-05: `MAX_CALL_CONTENTS = 256` を追加し、clone 前に raw サイズを見積もって予算超過を拒否する。exact サイズは clone 後に逐次検査する。
+- 検証: `cargo fmt --all -- --check`、`cargo clippy -p harmion-node -p harmion-protocol -p harmion-net-native -p harmion-admin -p harmion-store-sqlite --all-targets -- -D warnings`、`cargo test -p harmion-node -p harmion-net-native -p harmion-admin`、`cargo test -p harmion-protocol`、`cargo test -p harmion-store-sqlite --test application --test connect`、`node --check deploy/cloudflare/src/worker.js` が成功。
+- 残り: H-02 の 128 接続を保持する局所 DoS、H-04 の slow body による queue 占有、H-03 の Provider ごとのバイト予算（現在は件数上限）は、負荷試験で確認する。

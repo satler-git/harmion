@@ -686,3 +686,14 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - High: OAuth redirect のポート無視（H-01）、認証前の接続スロット枯渇（H-02）、Provider 送信の無制限キュー（H-03）、Worker の未認証 body 滞留（H-04）、Interpreter 入力の実体化順序（H-05）。
 - 再評価: R64 の OAuth client 束縛は H-01 で悪化。R64 の `decode_app_json` と `connect-start` の 60回/分は未解消。R68 の staging 一意化は確認、symlink 検証は残る。
 - 未実施: 攻撃実行、負荷試験、実 Cloudflare / Android 実機での確認。
+
+### R74 — 敵対的レビューの High 修正
+
+確認日: 2026-12-02。R73 の High 5件を修正した。Medium 以降は未着手。
+
+- H-01: OAuth redirect を正規化した完全な URL（port 含む）で比較し、code と decision には登録済み redirect を使う。[oauth.rs](../../crates/node/src/oauth.rs)
+- H-02: App/OAuth/admin/Peer の接続 permit を 128 に広げ、TLS ハンドシェイクと HTTP header に 10 秒の期限を追加した。リクエスト処理は別の 16 permit で制限し、枯渇時は 503。残る局所 DoS は負荷試験で確認する。[app.rs](../../crates/net-native/src/app.rs)・[oauth_browser.rs](../../crates/net-native/src/oauth_browser.rs)・[server.rs](../../apps/admin/src/server.rs)・[peer.rs](../../crates/net-native/src/peer.rs)・[peer_v2.rs](../../crates/net-native/src/peer_v2.rs)
+- H-03: Provider 送信を bounded channel（16 件）にし、attach/エラー応答は 5 秒、invoke の送信は呼び出しの期限内に制限した。[service.rs](../../crates/net-native/src/interpreter/service.rs)
+- H-04: Worker の直列化キューを 8 件に制限し、枠を取ってから body を読む。[worker.js](../../deploy/cloudflare/src/worker.js)
+- H-05: `MAX_CALL_CONTENTS = 256` と clone 前のサイズ見積りを追加した。[invocation.rs](../../crates/node/src/interpreter/invocation.rs)・[interpreter.rs](../../crates/protocol/src/interpreter.rs)
+- 検証: fmt、clippy（node・protocol・net-native・admin・store-sqlite、`-D warnings`）、`cargo test -p harmion-node -p harmion-net-native -p harmion-admin`、`cargo test -p harmion-protocol`、`cargo test -p harmion-store-sqlite --test application --test connect`、`node --check` が成功。
