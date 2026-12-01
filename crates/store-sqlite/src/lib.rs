@@ -1426,6 +1426,18 @@ impl Transaction for SqlTransaction<'_> {
         }
         Ok(entries)
     }
+    fn content_history_bytes(&mut self, content: ContentId) -> Result<u64, Error> {
+        let bytes: i64 = self
+            .sql
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(log.bytes)),0) FROM content_records AS records
+                 JOIN accept_log AS log ON log.seq=records.seq WHERE records.content=?1",
+                [content.0],
+                |row| row.get(0),
+            )
+            .map_err(db)?;
+        bytes.try_into().map_err(|_| Error::CorruptLog)
+    }
     fn accepted_high(&mut self) -> Result<u64, Error> {
         let high: i64 = self
             .sql
@@ -2016,6 +2028,15 @@ impl Transaction for SqlTransaction<'_> {
             )
             .map_err(db)?;
         count.try_into().map_err(|_| Error::CorruptLog)
+    }
+    fn delete_connection_request(&mut self, id: ConnectionId) -> Result<(), Error> {
+        self.sql
+            .execute(
+                "DELETE FROM connection_requests WHERE id=?1 AND status=0",
+                [id.0],
+            )
+            .map_err(db)?;
+        Ok(())
     }
     fn prune_connection_requests(&mut self, before: i64) -> Result<usize, Error> {
         self.sql

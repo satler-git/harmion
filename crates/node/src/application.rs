@@ -25,6 +25,11 @@ pub enum TokenPurpose {
     Resolve,
     Manage,
 }
+
+/// Refuse to materialize an unbounded Content history for one get/save. The
+/// normal read view is capped at `MAX_APP_RESPONSE_BYTES`, so reading far more
+/// than this only enables resource exhaustion.
+pub const MAX_CONTENT_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenState {
     pub content_id: ContentId,
@@ -215,17 +220,27 @@ pub fn get(
 ) -> Result<ReadView, Error> {
     store.transaction(|tx| {
         let principal = authenticate(tx, credential, host.now_micros())?;
+        let grants = &principal.app.grants;
+        // Cheap checks before materializing the whole history: an app without
+        // Read cannot learn anything from it, and an oversized history is
+        // rejected before it is allocated.
+        if grants.read.is_none() {
+            return Err(Error::NotFound);
+        }
+        if tx.content_history_bytes(id)? > MAX_CONTENT_HISTORY_BYTES {
+            return Err(Error::ResponseTooLarge);
+        }
         let snapshot = read_content_graph(tx, id)?
             .snapshot(id)
             .ok_or(Error::NotFound)?;
-        if !principal.app.grants.can_read_snapshot(&snapshot) {
+        if !grants.can_read_snapshot(&snapshot) {
             return Err(Error::NotFound);
         }
         // Reject before minting a durable token or cloning the output. The
         // snapshot and visibility checks still use the complete stored history.
         harmion_protocol::snapshot_read_view_size(
             &snapshot,
-            principal.app.grants.is_administrator(),
+            grants.is_administrator(),
             harmion_protocol::MAX_APP_RESPONSE_BYTES,
         )
         .ok_or(Error::ResponseTooLarge)?;
@@ -452,17 +467,26 @@ pub fn save_with_outcome(
         let principal = authenticate(tx, credential, host.now_micros())?;
         let grants = &principal.app.grants;
         let bytes = encode_save_request(request)?;
-        let mut graph = read_content_graph(tx, request.content_id)?;
         if let Some(result) = tx.request(principal.app.id, request.request_id)? {
             if result.request != bytes {
                 return Err(Error::RequestIdReuse);
             }
             // No new write. Reauthorize response content against both saved and current kinds.
+            let graph = read_content_graph(tx, request.content_id)?;
             return Ok((
                 save_response(tx, &graph, &result, request.content_id, grants)?,
                 false,
             ));
         }
+        // Only a write-capable app may create a new update. Check before the
+        // history is materialized and reject an oversized history up front.
+        if grants.write.is_none() {
+            return Err(Error::Forbidden);
+        }
+        if tx.content_history_bytes(request.content_id)? > MAX_CONTENT_HISTORY_BYTES {
+            return Err(Error::ResponseTooLarge);
+        }
+        let mut graph = read_content_graph(tx, request.content_id)?;
         let before = graph.snapshot(request.content_id);
         if let Some(snapshot) = &before
             && !grants.can_write(&snapshot.content)

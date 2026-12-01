@@ -34,6 +34,10 @@ pub enum Risk {
 
 /// Risk of a node App API operation. This is a node-operation mapping, not the
 /// admin server's route names.
+///
+/// Unknown operations are treated as owner-required. Adding a read or content
+/// operation must be explicit here; a missing entry can no longer silently skip
+/// the owner assertion.
 pub fn risk(operation: &str) -> Risk {
     match operation {
         "change-grants"
@@ -55,17 +59,48 @@ pub fn risk(operation: &str) -> Risk {
         | "owner-rotate-recovery"
         | "owner-enforce" => Risk::Owner,
         "save"
+        | "create"
+        | "edit"
+        | "restore"
+        | "delete"
+        | "keep"
+        | "select"
+        | "merge-base"
+        | "merge-plan"
         | "resolve"
         | "merge-input"
         | "oauth-register"
         | "sync"
         | "interpreter-register"
+        | "interpreter-ticket"
         | "interpreter-call"
+        | "interpreter-call-stream"
         | "interpreter-cancel"
+        | "revoke-self"
         | "subscribe"
         | "resume"
         | "unsubscribe" => Risk::Content,
-        _ => Risk::Read,
+        // Break-glass recovery is authenticated by the recovery code and an
+        // administrator credential; it cannot require the owner key it replaces.
+        "owner-recover"
+        | "metrics"
+        | "sync-status"
+        | "members"
+        | "get"
+        | "query"
+        | "apps"
+        | "conflicts"
+        | "inspect"
+        | "identity"
+        | "capabilities"
+        | "permissions"
+        | "connect-list"
+        | "interpreter-list"
+        | "interpreter-describe"
+        | "owner-status"
+        | "owner-challenge"
+        | "oauth-preview" => Risk::Read,
+        _ => Risk::Owner,
     }
 }
 
@@ -164,9 +199,12 @@ mod tests {
             assert_eq!(risk(operation), Risk::Owner, "{operation}");
         }
         assert_eq!(risk("save"), Risk::Content);
+        assert_eq!(risk("create"), Risk::Content);
+        assert_eq!(risk("merge-plan"), Risk::Content);
         assert_eq!(risk("sync"), Risk::Content);
         assert_eq!(risk("get"), Risk::Read);
         assert!(!requires_assertion("owner-recover"));
+        assert!(!requires_assertion("owner-challenge"));
     }
 
     #[test]
@@ -253,5 +291,13 @@ mod tests {
         assert!(!valid_operation("owner_enroll"));
         assert!(!valid_operation(""));
         assert!(!valid_operation(&"a".repeat(MAX_OPERATION_BYTES + 1)));
+    }
+
+    #[test]
+    fn unknown_operations_require_owner_approval() {
+        assert_eq!(risk("future-operation"), Risk::Owner);
+        assert_eq!(risk("get"), Risk::Read);
+        assert_eq!(risk("save"), Risk::Content);
+        assert_eq!(risk("owner-recover"), Risk::Read);
     }
 }

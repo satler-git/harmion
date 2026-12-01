@@ -20,7 +20,7 @@ use harmion_net_native::{
     NativeTransport, SharedStore, SystemHost, app, iroh_peer, oauth_browser, peer, recovery, sync,
 };
 use harmion_node::{
-    access::{Credential, Grants},
+    access::Credential,
     application::Host,
     membership_state::{self, MembershipSigner},
     storage::Store,
@@ -101,8 +101,9 @@ pub struct NodeRuntime {
 /// `admin.secret` is the host's root App credential and is never managed by the
 /// UI. Older Android builds exposed that hidden app in the grant editor and let
 /// the owner remove `manage_apps`/`manage_nodes` from it, after which Apps,
-/// Peers and the approval screen failed with HTTP 403. Reconcile it at startup
-/// so such a node recovers without losing data.
+/// Peers and the approval screen failed with HTTP 403. Restore only those two
+/// flags so a deliberate revocation, expiry or narrower Read/Write grant is not
+/// silently undone.
 async fn reconcile_host_admin(store: &SharedStore<SqliteStore>, secret: [u8; 32]) -> Result<()> {
     store
         .run(move |store| {
@@ -111,13 +112,15 @@ async fn reconcile_host_admin(store: &SharedStore<SqliteStore>, secret: [u8; 32]
                 let Some(mut app) = tx.app_by_verifier(credential.verifier())? else {
                     return Err(harmion_node::Error::Unauthenticated);
                 };
-                if app.grants.is_administrator() && !app.revoked && app.expires_at == i64::MAX {
+                if app.revoked || app.expires_at != i64::MAX {
+                    return Ok(());
+                }
+                if app.grants.manage_apps && app.grants.manage_nodes {
                     return Ok(());
                 }
                 tracing::warn!("restoring the host admin credential's management grants");
-                app.grants = Grants::administrator();
-                app.revoked = false;
-                app.expires_at = i64::MAX;
+                app.grants.manage_apps = true;
+                app.grants.manage_nodes = true;
                 tx.update_app(&app)?;
                 Ok(())
             })

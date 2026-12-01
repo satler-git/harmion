@@ -34,6 +34,32 @@ export function randomBytes() {
 
 // Outbound signed-HTTPS POST. Only canonical https origins are reachable; the
 // redirect policy is manual so a 3xx is rejected instead of followed.
+const MAX_PEER_RESPONSE_BYTES = 4 * 1024 * 1024 + 16 * 1024;
+
+async function readBoundedBody(stream, limit) {
+  if (stream === null) return new Uint8Array(0);
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw new Error("peer response exceeds the frame limit");
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+}
+
 export async function fetchPeer(url, body) {
   const parsed = new URL(url);
   if (parsed.protocol !== "https:") {
@@ -49,5 +75,16 @@ export async function fetchPeer(url, body) {
   if (response.status >= 300 && response.status < 400) {
     throw new Error("redirect rejected");
   }
-  return { status: response.status, body: new Uint8Array(await response.arrayBuffer()) };
+  const declared = response.headers.get("content-length");
+  if (declared !== null) {
+    const length = Number(declared);
+    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_PEER_RESPONSE_BYTES) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error("peer response exceeds the frame limit");
+    }
+  }
+  return {
+    status: response.status,
+    body: await readBoundedBody(response.body, MAX_PEER_RESPONSE_BYTES),
+  };
 }

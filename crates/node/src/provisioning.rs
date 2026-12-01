@@ -77,6 +77,9 @@ pub fn provision(
             nonce: [0; 32],
             action: Action::Admit(manifest.own.clone()),
         })?;
+        // Capture this before the identity is written: an initial provision may
+        // add contacts, a reapply may only confirm existing pins.
+        let reprovision = tx.membership_identity()?.is_some();
         match tx.membership_identity()? {
             Some(existing) if existing != identity_certificate => {
                 return Err(Error::IdentityMismatch);
@@ -96,12 +99,23 @@ pub fn provision(
             }
         }
         membership_state::apply(tx, manifest.evidence)?;
+        // A reapply must not expand the owner-pinned contact set. Initial
+        // provisioning may add the contacts supplied with the manifest; a later
+        // reapply may only confirm pins that already exist identically.
         for contact in manifest.contacts {
+            let key = membership_state::as_peer(contact).key;
+            if reprovision {
+                match tx.known_peer_identity(contact.node)? {
+                    Some(existing)
+                        if existing.signing_key == contact.signing_key && existing.key == key => {}
+                    _ => return Err(Error::InvalidRequest),
+                }
+            }
             identity::pin(
                 tx,
                 contact.node,
                 contact.signing_key,
-                membership_state::as_peer(contact).key,
+                key,
                 Provenance::OwnerRegistration,
             )?;
         }

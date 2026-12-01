@@ -142,12 +142,23 @@ pub fn start(
     };
     let secret = host.random_bytes()?;
     let id = ConnectionId(host.random_bytes()?);
+    let now = host.now_micros();
     store.transaction(|tx| {
-        expire_requests(tx, host.now_micros())?;
-        if tx.connection_request_count(host.now_micros())? >= MAX_PENDING_CONNECTIONS {
-            return Err(Error::ConnectionCapacity);
+        expire_requests(tx, now)?;
+        if tx.connection_request_count(now)? >= MAX_PENDING_CONNECTIONS {
+            // An unauthenticated caller must not be able to lock the owner out
+            // of the connect flow. Evict the oldest unapproved request; approved
+            // requests stay because the owner may be completing them.
+            let oldest = tx
+                .connection_requests()?
+                .into_iter()
+                .filter(|request| request.status == ConnectionStatus::Pending)
+                .min_by_key(|request| request.created_at);
+            match oldest {
+                Some(oldest) => tx.delete_connection_request(oldest.id)?,
+                None => return Err(Error::ConnectionCapacity),
+            }
         }
-        let now = host.now_micros();
         let request = ConnectionRequest {
             id,
             secret_verifier: secret_verifier(secret),

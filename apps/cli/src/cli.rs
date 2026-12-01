@@ -117,7 +117,9 @@ pub(crate) enum Command {
     OwnerRevoke { credential: String },
     /// Recover ownership with the offline recovery code and a new SSH key.
     OwnerRecover {
-        code: String,
+        /// File holding the one-time recovery code (mode 0600).
+        #[arg(long, value_name = "PATH")]
+        recovery_code_file: String,
         key: String,
         #[arg(long, default_value = "owner")]
         label: String,

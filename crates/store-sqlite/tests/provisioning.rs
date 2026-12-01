@@ -88,6 +88,19 @@ fn provision_is_idempotent_and_conflicts_fail() {
 
     // Reapplying the identical manifest is idempotent.
     provisioning::provision(&mut store, &signer(3), &manifest).unwrap();
+    // A reapply may not add a new contact pin.
+    let expanded = [member(2), member(4)];
+    assert!(matches!(
+        provisioning::provision(
+            &mut store,
+            &signer(3),
+            &Manifest {
+                contacts: &expanded,
+                ..manifest.clone()
+            }
+        ),
+        Err(Error::InvalidRequest)
+    ));
     // A different root or identity is an owner-visible failure, never a rewrite.
     let other_root = admit(5, member(5));
     assert!(matches!(

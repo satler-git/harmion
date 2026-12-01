@@ -30,6 +30,54 @@ fn read(path: &str, max: usize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+
+/// The recovery code is a break-glass secret; never require it on argv and do
+/// not read it from a group/other-accessible or symlinked file.
+#[cfg(unix)]
+fn require_owner_only_file(path: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err("recovery code file must be a 0600 regular file".into());
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn require_owner_only_file(_: &str) -> Result<()> {
+    Ok(())
+}
+
+/// Show what an owner-required file operation will apply, not just its path.
+fn file_approval_summary(command: &str, path: &str, body: &[u8]) -> String {
+    let details = match command {
+        "change-grants" => serde_json::from_slice::<ChangeGrantsRequest>(body)
+            .ok()
+            .map(|request| {
+                format!(
+                    "app_id={} revoked={} expires_at={} grants={}",
+                    request.app_id,
+                    request.revoked,
+                    request.expires_at.as_deref().unwrap_or("keep"),
+                    serde_json::to_string(&request.grants).unwrap_or_default()
+                )
+            }),
+        "approve" | "join" | "join-recovery" | "trust-recovery-peer" | "provision-manifest" => {
+            serde_json::from_slice::<PeerRegistration>(body)
+                .ok()
+                .map(|request| {
+                    format!(
+                        "node_id={} cluster_id={} binding={:?}",
+                        request.node_id, request.cluster_id, request.binding
+                    )
+                })
+        }
+        _ => None,
+    };
+    match details {
+        Some(details) => format!("{command}: {path} — {details}"),
+        None => format!("{command}: {path} ({} bytes)", body.len()),
+    }
+}
 /// Accept either a JSON file or the compressed `harmion-peer:v1:z:` code that
 /// the Worker UI displays. The daemon re-validates the registration.
 fn peer_registration(input: &str) -> Result<Vec<u8>> {
@@ -182,15 +230,9 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
     let command = cli.command.operation();
     match &cli.command {
         CliCommand::Join { path } | CliCommand::JoinRecovery { path } => {
-            let registration = owner
-                .call(
-                    &client,
-                    command,
-                    &read(path, MAX_RECORD_BYTES)?,
-                    None,
-                    "ピア登録を確認してノードを参加させます",
-                )
-                .await?;
+            let body = read(path, MAX_RECORD_BYTES)?;
+            let summary = file_approval_summary(command, path, &body);
+            let registration = owner.call(&client, command, &body, None, &summary).await?;
             let bytes = serde_json::to_vec(&registration)?;
             ProtectedDir::open(directory)?.replace("peer.json", &bytes)?;
             Ok(registration)
@@ -252,15 +294,8 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
         | CliCommand::ChangeGrants { path }
         | CliCommand::TrustRecoveryPeer { path } => {
             let body = read(path, MAX_RECORD_BYTES)?;
-            owner
-                .call(
-                    &client,
-                    command,
-                    &body,
-                    None,
-                    &format!("{command}: {path} の内容を適用"),
-                )
-                .await
+            let summary = file_approval_summary(command, path, &body);
+            owner.call(&client, command, &body, None, &summary).await
         }
         CliCommand::InterpreterList => Ok(client.interpreter_list().await?),
         CliCommand::ConnectList => Ok(client.connect_list().await?),
@@ -318,15 +353,9 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
             Ok(client.interpreter_cancel(InvocationId(unhex(id)?)).await?)
         }
         CliCommand::ProvisionManifest { peer, out } => {
-            let manifest = owner
-                .call(
-                    &client,
-                    command,
-                    &peer_registration(peer)?,
-                    None,
-                    "Workerのprovisioning manifestを生成します",
-                )
-                .await?;
+            let body = peer_registration(peer)?;
+            let summary = file_approval_summary(command, peer, &body);
+            let manifest = owner.call(&client, command, &body, None, &summary).await?;
             match out {
                 Some(path) => {
                     let mut text = serde_json::to_string_pretty(&manifest)?;
@@ -369,7 +398,17 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
                 )
                 .await
         }
-        CliCommand::OwnerRecover { code, key, label } => {
+        CliCommand::OwnerRecover {
+            recovery_code_file,
+            key,
+            label,
+        } => {
+            require_owner_only_file(recovery_code_file)?;
+            let code = String::from_utf8(read(recovery_code_file, 128)?)?;
+            let code = code.trim();
+            if code.is_empty() {
+                return Err("recovery code file is empty".into());
+            }
             let public_key = String::from_utf8(read(key, 16 * 1024)?)?;
             let body = serde_json::to_vec(&serde_json::json!({
                 "recovery_code": code,

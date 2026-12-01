@@ -8,6 +8,7 @@ use harmion_client::{
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use sha2::{Digest, Sha256};
 use std::{
     convert::Infallible,
     io,
@@ -144,7 +145,10 @@ impl State {
             .filter(|secret| secret.matches(&token))
             .ok_or(StatusCode::UNAUTHORIZED)?;
         secret.touch();
-        Ok(secret.value)
+        // The node stores this value in owner challenges and the audit log, and
+        // `owner-status` returns it. Derive a correlation ID so a stored or
+        // displayed audit field can never be replayed as the bearer token.
+        Ok(Sha256::digest(secret.value).into())
     }
 
     fn enforcement(&self) -> (bool, Option<&SshSigner>) {

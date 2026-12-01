@@ -20,9 +20,9 @@ use std::{
 const COMPLETION_CACHE_TTL: i64 = 60_000_000;
 const COMPLETION_CACHE_MAX: usize = 128;
 /// Unauthenticated `connect-start` requests are cheap to send and create a
-/// durable pending row. Keep a per-process budget so a local page or process
-/// cannot fill the 32 pending slots and lock the owner out of the connect flow.
-const CONNECT_START_BURST: u32 = 60;
+/// durable pending row. Keep a per-process budget well below the pending slot
+/// count; the store also evicts the oldest unapproved request at capacity.
+const CONNECT_START_BURST: u32 = 8;
 const CONNECT_START_WINDOW_MICROS: i64 = 60_000_000;
 
 struct StartBudget {

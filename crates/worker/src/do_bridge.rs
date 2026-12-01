@@ -15,12 +15,13 @@ use crate::{
 use harmion_domain::{ClusterId, NodeId};
 use harmion_node::{
     Error as NodeError,
-    https_peer::Config,
+    https_peer::{ChallengeStore, Config},
     membership_state::MembershipSigner,
     provisioning::{self, Manifest},
     storage::{Identity, Store},
 };
-use harmion_protocol::{LogEpoch, membership::Certificate, unhex, unhex_bytes};
+use harmion_protocol::https_peer::{CHALLENGE_PATH, EXCHANGE_PATH, Frame, MAX_FRAME_BYTES};
+use harmion_protocol::{LogEpoch, hex, membership::Certificate, unhex, unhex_bytes};
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use serde::Deserialize;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
@@ -308,6 +309,15 @@ pub fn peer_handle(
     now_micros: f64,
     body: &[u8],
 ) -> Result<JsValue, JsValue> {
+    if path != CHALLENGE_PATH && path != EXCHANGE_PATH {
+        return response(400, Vec::new());
+    }
+    if body.len() > MAX_FRAME_BYTES {
+        return response(413, Vec::new());
+    }
+    if Frame::decode(body).is_err() {
+        return response(400, Vec::new());
+    }
     let (mut store, identity) = open(cluster, node, epoch)?;
     let signer = signer(seed)?;
     let config = Config {
@@ -367,7 +377,6 @@ pub fn admin_handle(
     expected_token: &str,
     provided_token: &str,
 ) -> Result<JsValue, JsValue> {
-    let (mut store, _) = open(cluster, node, epoch)?;
     if !crate::bearer_matches(
         if provided_token.is_empty() {
             None
@@ -379,6 +388,9 @@ pub fn admin_handle(
         let unauthorized = admin::Response::unauthorized();
         return response(unauthorized.status, unauthorized.body);
     }
+    // Authenticate before opening the store: an unauthenticated request must not
+    // create the schema or advance the durable identity.
+    let (mut store, _) = open(cluster, node, epoch)?;
     if operation == "registration-code" {
         let signer = signer(seed)?;
         let value = store
@@ -386,6 +398,29 @@ pub fn admin_handle(
             .map_err(|error| JsValue::from_str(&format!("registration: {error}")))?;
         let body = serde_json::to_vec(&value)
             .map_err(|error| JsValue::from_str(&format!("registration: {error}")))?;
+        return response(200, body);
+    }
+    if operation == "reset-transport" {
+        // The only recovery path for a durable clock high-water that is ahead of
+        // the platform clock. Fences every outstanding challenge.
+        let mut challenges = WorkerChallenges::new(DoKv);
+        let mut random = || {
+            let bytes = random_bytes().map_err(|_| NodeError::Entropy("host randomness".into()))?;
+            if bytes.length() < 32 {
+                return Err(NodeError::Entropy("short host randomness".into()));
+            }
+            let mut out = [0u8; 32];
+            bytes.slice(0, 32).copy_to(&mut out);
+            Ok(out)
+        };
+        let generation = challenges
+            .challenge_transaction(|tx| tx.reset_generation(&mut random))
+            .map_err(|error| JsValue::from_str(&format!("reset transport: {error}")))?;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "reset": true,
+            "generation": hex(&generation),
+        }))
+        .map_err(|error| JsValue::from_str(&format!("reset transport: {error}")))?;
         return response(200, body);
     }
     let result = admin::handle(operation, &mut store, origin, now_micros as i64);

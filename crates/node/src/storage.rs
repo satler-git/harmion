@@ -107,6 +107,11 @@ pub trait Transaction: crate::oauth::Storage {
         content: ContentId,
         through: Option<u64>,
     ) -> Result<Vec<LogEntry>, Error>;
+    /// Stored bytes of every accepted record for one Content. Used to bound a
+    /// read before the whole history is materialized.
+    fn content_history_bytes(&mut self, _content: ContentId) -> Result<u64, Error> {
+        Err(Error::Unsupported)
+    }
     fn accepted_high(&mut self) -> Result<u64, Error>;
     fn node_metrics(&mut self, now: i64) -> Result<harmion_protocol::metrics::NodeMetrics, Error>;
     /// Optional aggregate for a peer-only replica. Full nodes may leave this
@@ -274,6 +279,13 @@ pub trait Transaction: crate::oauth::Storage {
         Err(Error::Unsupported)
     }
     fn connection_requests(&mut self) -> Result<Vec<crate::connect::ConnectionRequest>, Error> {
+        Err(Error::Unsupported)
+    }
+    /// Remove one request. Only an unapproved pending request may be evicted.
+    fn delete_connection_request(
+        &mut self,
+        _id: harmion_protocol::connect::ConnectionId,
+    ) -> Result<(), Error> {
         Err(Error::Unsupported)
     }
     fn insert_connection_request(

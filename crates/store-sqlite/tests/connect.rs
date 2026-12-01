@@ -6,10 +6,11 @@ use harmion_node::{
     connect,
     interpreter::registry,
     oauth,
-    storage::Identity,
+    storage::{Identity, Store},
 };
 use harmion_protocol::connect::{
-    CONNECTION_TTL_SECONDS, ConnectionOffer, ConnectionStatus, decode_offer,
+    CONNECTION_TTL_SECONDS, ConnectionOffer, ConnectionStatus, MAX_PENDING_CONNECTIONS,
+    decode_offer,
 };
 use harmion_protocol::interpreter::{
     CONTRACT_VERSION, DefaultQuery, ProviderRegistration, ProviderStatus,
@@ -613,4 +614,42 @@ fn approval_can_set_an_app_deadline() {
         ),
         Err(Error::InvalidRequest)
     ));
+}
+
+#[test]
+fn capacity_evicts_the_oldest_unapproved_connection() {
+    let mut t = Test::new();
+    let mut ids = Vec::new();
+    for index in 0..MAX_PENDING_CONNECTIONS {
+        t.host.now += 1;
+        let started = connect::start(
+            &mut t.store,
+            &mut t.host,
+            offer(&format!("App {index}"), false),
+        )
+        .unwrap();
+        ids.push(started.id);
+    }
+    t.host.now += 1;
+    let now = t.host.now;
+    let newest = connect::start(&mut t.store, &mut t.host, offer("Newest", false)).unwrap();
+    let count = t
+        .store
+        .transaction(|tx| tx.connection_request_count(now))
+        .unwrap();
+    assert_eq!(count, MAX_PENDING_CONNECTIONS);
+    assert!(
+        t.store
+            .transaction(|tx| tx.connection_request(ids[0]))
+            .unwrap()
+            .is_none(),
+        "the oldest pending request is evicted"
+    );
+    assert!(
+        t.store
+            .transaction(|tx| tx.connection_request(newest.id))
+            .unwrap()
+            .is_some(),
+        "the new request is accepted"
+    );
 }
