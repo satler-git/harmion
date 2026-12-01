@@ -1,11 +1,5 @@
 package org.harmion.folio
 
-import org.harmion.sdk.Alignment
-import org.harmion.sdk.Block as DocBlock
-import org.harmion.sdk.BlockRange
-import org.harmion.sdk.Document
-import org.harmion.sdk.TableCell
-import org.harmion.sdk.TableRow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -13,17 +7,17 @@ import org.junit.Test
 
 class EditorDocumentTest {
 
-    private fun paragraph(start: Int, end: Int) = DocBlock.Paragraph(BlockRange(start, end, 1, 1), "p")
+    private fun paragraph(start: Int, end: Int) = Block.Paragraph(BlockRange(start, end, 1, 1), "p")
 
     private fun table(start: Int, end: Int) =
-        DocBlock.Table(
+        Block.Table(
             range = BlockRange(start, end, 1, 1),
             align = listOf(Alignment.LEFT),
             rows = listOf(TableRow(1, listOf(TableCell("a", start + 2, start + 3)))),
         )
 
     private fun pageEmbed(start: Int, end: Int) =
-        DocBlock.Embed.Page(
+        Block.Embed.Page(
             BlockRange(start, end, 1, 1),
             "id:1|B",
             "1",
@@ -39,7 +33,7 @@ class EditorDocumentTest {
     @Test
     fun `a page without widgets is one text run`() {
         val text = "# a\n\nparagraph\n"
-        val doc = Document(listOf(DocBlock.Heading(BlockRange(0, 3, 1, 1), 1, "a"), paragraph(5, 13)))
+        val doc = Document(listOf(Block.Heading(BlockRange(0, 3, 1, 1), 1, "a"), paragraph(5, 13)))
 
         assertEquals(listOf(TextSegment(0, text.length)), editorSegments(doc, text))
     }
@@ -176,13 +170,13 @@ class EditorDocumentTest {
     @Test
     fun `a code fence is its own editable segment`() {
         val text = "p\n```rust\nx\n```\nq\n"
-        val doc = Document(listOf(paragraph(0, 2), DocBlock.Code(BlockRange(2, 16, 2, 5), "rust", "rust", "x", true), paragraph(16, 18)))
+        val doc = Document(listOf(paragraph(0, 2), Block.Code(BlockRange(2, 16, 2, 5), "rust", "rust", "x", true), paragraph(16, 18)))
         val parts = editorSegments(doc, text)
 
         assertEquals(
             listOf(
                 TextSegment(0, 1),
-                CodeSegment(2, 16, doc.blocks[1] as DocBlock.Code, 1),
+                CodeSegment(2, 16, doc.blocks[1] as Block.Code, 1),
                 TextSegment(16, 18),
             ),
             parts,

@@ -102,4 +102,18 @@ class OutlinerTest {
         assertEquals("  > a\n  > b", mixed.text)
         assertEquals("  a\n  b", toggleQuoteLines(mixed).text)
     }
+
+    @Test
+    fun `quote starts on a blank line`() {
+        val quoted = toggleQuoteLines(TextFieldValue("", TextRange(0)))
+        assertEquals("> ", quoted.text)
+        assertEquals(TextRange(2), quoted.selection)
+    }
+
+    @Test
+    fun `bullet starts on a blank line`() {
+        val listed = toggleBulletLines(TextFieldValue("", TextRange(0)))
+        assertEquals("- ", listed.text)
+        assertEquals(TextRange(2), listed.selection)
+    }
 }

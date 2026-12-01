@@ -17,6 +17,7 @@ __pycache__/
 # Gradle produces build outputs under each module.
 /android/app/src/main/jniLibs/
 /android/sdk/src/main/jniLibs/
+/android/folio/src/main/jniLibs/
 /android/build/
 /android/app/build/
 /android/sdk/build/

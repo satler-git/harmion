@@ -13,6 +13,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -47,11 +51,16 @@ internal fun EditorTextRun(
 ) {
     val interaction = remember(segmentIndex) { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val preview = livePreview(value, focused, foldedStarts)
-    val transformed = remember(value, focused, foldedStarts) {
+    val inlineSpans =
+        remember(value.text) {
+            runCatching { FolioDocuments.inlineSpans(value.text) }.getOrElse { emptyList() }
+        }
+    val preview = livePreview(value, focused, foldedStarts, inlineSpans = inlineSpans)
+    val transformed = remember(value, focused, foldedStarts, inlineSpans) {
         preview.filter(AnnotatedString(value.text))
     }
     var layout by remember(segmentIndex) { mutableStateOf<TextLayoutResult?>(null) }
+    val quoteBars = remember(value.text) { quoteBarRanges(value.text) }
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
@@ -60,6 +69,33 @@ internal fun EditorTextRun(
             modifier
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 24.dp)
+                .drawBehind {
+                    val textLayout = layout ?: return@drawBehind
+                    if (quoteBars.isEmpty()) return@drawBehind
+                    val mapping = transformed.offsetMapping
+                    val lastOffset = transformed.text.length
+                    val barWidth = QUOTE_BAR_WIDTH.toPx()
+                    val corner = QUOTE_BAR_RADIUS.toPx()
+                    for (bar in quoteBars) {
+                        val firstOffset =
+                            mapping.originalToTransformed(bar.start).coerceIn(0, lastOffset)
+                        val lastOffsetInBar =
+                            mapping
+                                .originalToTransformed((bar.end - 1).coerceAtLeast(bar.start))
+                                .coerceIn(0, lastOffset)
+                        val firstLine = textLayout.getLineForOffset(firstOffset)
+                        val lastLine = textLayout.getLineForOffset(lastOffsetInBar)
+                        val top = textLayout.getLineTop(firstLine)
+                        val bottom = textLayout.getLineBottom(lastLine)
+                        if (bottom <= top) continue
+                        drawRoundRect(
+                            color = FolioColors.OutlineVariant,
+                            topLeft = Offset(0f, top),
+                            size = Size(barWidth, bottom - top),
+                            cornerRadius = CornerRadius(corner, corner),
+                        )
+                    }
+                }
                 .onPreviewKeyEvent(onKeyEvent)
                 .pointerInput(value.text, foldedStarts, readOnly) {
                     if (readOnly) return@pointerInput
@@ -116,4 +152,50 @@ internal fun EditorTextRun(
         visualTransformation = preview,
         onTextLayout = { layout = it },
     )
+}
+
+/** Matches the reading view's quote bar: 3dp wide with 2dp rounded ends. */
+private val QUOTE_BAR_WIDTH = 3.dp
+private val QUOTE_BAR_RADIUS = 2.dp
+
+/** A run of consecutive quote lines, in source (original text) offsets. */
+private data class QuoteBar(val start: Int, val end: Int)
+
+/**
+ * One bar per consecutive group of lines whose first non-space character is
+ * `>`, read from the source text: a blank or non-quote line ends the group, and
+ * an indented quote still starts one. [start] is the first line's start and
+ * [end] is the last line's end, so hidden markers never shift the range.
+ */
+private fun quoteBarRanges(text: String): List<QuoteBar> {
+    if (text.indexOf('>') < 0) return emptyList()
+    val bars = ArrayList<QuoteBar>()
+    var lineStart = 0
+    var groupStart = -1
+    var groupEnd = -1
+    while (lineStart <= text.length) {
+        val newline = text.indexOf('\n', lineStart)
+        val lineEnd = if (newline < 0) text.length else newline
+        if (isQuoteLine(text, lineStart, lineEnd)) {
+            if (groupStart < 0) groupStart = lineStart
+            groupEnd = lineEnd
+        } else if (groupStart >= 0) {
+            bars += QuoteBar(groupStart, groupEnd)
+            groupStart = -1
+        }
+        if (newline < 0) break
+        lineStart = newline + 1
+    }
+    if (groupStart >= 0) bars += QuoteBar(groupStart, groupEnd)
+    return bars
+}
+
+private fun isQuoteLine(
+    text: String,
+    start: Int,
+    end: Int,
+): Boolean {
+    var i = start
+    while (i < end && (text[i] == ' ' || text[i] == '\t')) i++
+    return i < end && text[i] == '>'
 }

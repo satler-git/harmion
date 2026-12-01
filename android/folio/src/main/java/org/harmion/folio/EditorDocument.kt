@@ -1,7 +1,11 @@
 package org.harmion.folio
 
-import org.harmion.sdk.Block as DocBlock
-import org.harmion.sdk.Document
+import org.harmion.folio.core.EditorBlock as CoreEditorBlock
+import org.harmion.folio.core.EditorSegment as CoreEditorSegment
+import org.harmion.folio.core.SegmentKind as CoreSegmentKind
+import org.harmion.folio.core.editorSegments as coreEditorSegments
+import org.harmion.folio.core.embedRemovalRange as coreEmbedRemovalRange
+import org.harmion.folio.core.layoutEditor as coreLayoutEditor
 
 /**
  * One piece of the editor: a text run that stays a single field, or a widget
@@ -16,13 +20,12 @@ data class TextSegment(override val start: Int, override val end: Int) : EditorS
 
 /**
  * A widget slice. [separatorStart] is the first character of the line break
- * owned by the widget (equal to [start] when there is none). Owning the break
- * keeps the widget on its own line even when the preceding text is edited.
+ * owned by the widget (equal to [start] when there is none).
  */
 data class WidgetSegment(
     override val start: Int,
     override val end: Int,
-    val block: DocBlock,
+    val block: Block,
     val separatorStart: Int,
 ) : EditorSegment {
     val separatorLength: Int get() = start - separatorStart
@@ -35,7 +38,7 @@ data class WidgetSegment(
 data class CodeSegment(
     override val start: Int,
     override val end: Int,
-    val block: DocBlock.Code,
+    val block: Block.Code,
     val separatorStart: Int,
 ) : EditorSegment {
     val separatorLength: Int get() = start - separatorStart
@@ -48,47 +51,46 @@ data class CodeSegment(
  * trailing widget so both ends stay editable.
  */
 fun editorSegments(document: Document, body: String): List<EditorSegment> {
-    val widgets =
-        document.blocks.filter {
-            it is DocBlock.Table || it is DocBlock.Embed || it is DocBlock.Code
-        }
-    if (widgets.isEmpty()) return listOf(TextSegment(0, body.length))
-    val segments = ArrayList<EditorSegment>()
-    var cursor = 0
-    for (widget in widgets) {
-        val separator = separatorStart(body, widget.range.start)
-        // A line break that is already inside a preceding widget's slice is not
-        // owned again; otherwise the widget owns the break before it.
-        val owned = if (separator >= cursor) separator else widget.range.start
-        if (owned > cursor) {
-            segments += TextSegment(cursor, owned)
-        }
-        segments +=
-            if (widget is DocBlock.Code) {
-                CodeSegment(widget.range.start, widget.range.end, widget, owned)
-            } else {
-                WidgetSegment(widget.range.start, widget.range.end, widget, owned)
+    val blocks =
+        document.blocks.mapIndexedNotNull { index, block ->
+            when (block) {
+                is Block.Table, is Block.Embed ->
+                    CoreEditorBlock(
+                        start = block.range.start,
+                        end = block.range.end,
+                        widget = true,
+                        code = false,
+                        index = index,
+                    )
+                is Block.Code ->
+                    CoreEditorBlock(
+                        start = block.range.start,
+                        end = block.range.end,
+                        widget = false,
+                        code = true,
+                        index = index,
+                    )
+                else -> null
             }
-        cursor = widget.range.end
-    }
-    if (cursor < body.length) {
-        segments += TextSegment(cursor, body.length)
-    }
-    if (segments.firstOrNull() !is TextSegment) {
-        segments.add(0, TextSegment(0, 0))
-    }
-    if (segments.lastOrNull() !is TextSegment) {
-        segments += TextSegment(body.length, body.length)
-    }
-    return segments
-}
-
-private fun separatorStart(body: String, start: Int): Int {
-    if (start <= 0) return start
-    return when {
-        start >= 2 && body[start - 2] == '\r' && body[start - 1] == '\n' -> start - 2
-        body[start - 1] == '\n' -> start - 1
-        else -> start
+        }
+    return coreEditorSegments(body, blocks).map { segment ->
+        when (segment.kind) {
+            CoreSegmentKind.TEXT -> TextSegment(segment.start, segment.end)
+            CoreSegmentKind.WIDGET ->
+                WidgetSegment(
+                    start = segment.start,
+                    end = segment.end,
+                    block = document.blocks[segment.blockIndex!!],
+                    separatorStart = segment.separatorStart,
+                )
+            CoreSegmentKind.CODE ->
+                CodeSegment(
+                    start = segment.start,
+                    end = segment.end,
+                    block = document.blocks[segment.blockIndex!!] as Block.Code,
+                    separatorStart = segment.separatorStart,
+                )
+        }
     }
 }
 
@@ -99,57 +101,30 @@ data class EditorLayout(
     val segmentStarts: IntArray,
 )
 
+private fun EditorSegment.toCore() =
+    CoreEditorSegment(
+        kind =
+            when (this) {
+                is TextSegment -> CoreSegmentKind.TEXT
+                is WidgetSegment -> CoreSegmentKind.WIDGET
+                is CodeSegment -> CoreSegmentKind.CODE
+            },
+        start = start,
+        end = end,
+        separatorStart = if (this is WidgetSegment) separatorStart else if (this is CodeSegment) separatorStart else start,
+        blockIndex = null,
+    )
+
 /**
  * Assembles the body from the fixed widget slices and the current text runs.
- * A line break is inserted when a text run would otherwise join a widget to the
- * previous line; the widgets' own separators are kept as written.
  */
 fun layoutEditor(
     baseBody: String,
     segments: List<EditorSegment>,
     texts: List<String>,
 ): EditorLayout {
-    val out = StringBuilder()
-    val starts = IntArray(segments.size) { -1 }
-    val segmentStarts = IntArray(segments.size) { -1 }
-    segments.forEachIndexed { index, segment ->
-        when (segment) {
-            is TextSegment -> {
-                val text = texts.getOrElse(index) { "" }
-                if (text.isNotEmpty() && out.isNotEmpty() && out[out.length - 1] != '\n') {
-                    out.append('\n')
-                }
-                segmentStarts[index] = out.length
-                out.append(text)
-            }
-            is WidgetSegment -> {
-                if (out.isNotEmpty() && out[out.length - 1] != '\n' && segment.separatorLength == 0) {
-                    out.append('\n')
-                }
-                starts[index] = out.length + segment.separatorLength
-                segmentStarts[index] = starts[index]
-                if (segment.separatorLength > 0) {
-                    out.append(baseBody, segment.separatorStart, segment.start)
-                }
-                out.append(baseBody, segment.start, segment.end)
-            }
-            is CodeSegment -> {
-                if (out.isNotEmpty() && out[out.length - 1] != '\n' && segment.separatorLength == 0) {
-                    out.append('\n')
-                }
-                if (segment.separatorLength > 0) {
-                    out.append(baseBody, segment.separatorStart, segment.start)
-                }
-                segmentStarts[index] = out.length
-                out.append(
-                    texts.getOrElse(index) {
-                        baseBody.substring(segment.start, segment.end)
-                    },
-                )
-            }
-        }
-    }
-    return EditorLayout(out.toString(), starts, segmentStarts)
+    val layout = coreLayoutEditor(baseBody, segments.map(EditorSegment::toCore), texts)
+    return EditorLayout(layout.body, layout.widgetStarts.toIntArray(), layout.segmentStarts.toIntArray())
 }
 
 fun assembleBody(baseBody: String, segments: List<EditorSegment>, texts: List<String>): String =
@@ -184,16 +159,7 @@ fun textSegmentIndexForOffset(segments: List<EditorSegment>, offset: Int): Int? 
 
 /**
  * The line range to delete for an embed whose content starts at [start] and is
- * [length] characters long. The preceding separator and the trailing newline
- * are removed with the embed so no empty line is left behind.
+ * [length] characters long.
  */
-fun embedRemovalRange(body: String, start: Int, length: Int): IntRange? {
-    if (start < 0 || length <= 0 || start >= body.length) return null
-    val contentEnd = (start + length).coerceAtMost(body.length)
-    val lineStart =
-        body.lastIndexOf('\n', start - 1).let { if (it < 0) 0 else it + 1 }
-    val newline = body.indexOf('\n', contentEnd)
-    val lineEnd = if (newline < 0) body.length else newline + 1
-    if (lineEnd <= lineStart) return null
-    return lineStart until lineEnd
-}
+fun embedRemovalRange(body: String, start: Int, length: Int): IntRange? =
+    coreEmbedRemovalRange(body, start, length)?.let { it.start until it.end }

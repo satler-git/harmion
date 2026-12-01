@@ -1,6 +1,7 @@
 package org.harmion.folio
 
 import android.content.Context
+import org.harmion.sdk.Requests
 import org.json.JSONObject
 import java.io.File
 
@@ -10,6 +11,9 @@ data class Draft(
     val body: String,
     val token: String,
     val base: String = "",
+    /// Kept across retries so the node can return the first receipt instead of
+    /// appending a second update from the same basis.
+    val requestId: String = Requests.randomIdHex(),
 )
 
 /**
@@ -27,6 +31,7 @@ class DraftStore(context: Context) {
             body = json.getString("body"),
             token = json.getString("token"),
             base = json.optString("base", json.optString("body", "")),
+            requestId = json.optString("requestId").ifEmpty { Requests.randomIdHex() },
         )
     }.getOrNull()
 
@@ -37,6 +42,7 @@ class DraftStore(context: Context) {
                 .put("body", draft.body)
                 .put("token", draft.token)
                 .put("base", draft.base)
+                .put("requestId", draft.requestId)
             val temp = File(file.parentFile, file.name + ".tmp")
             temp.writeText(json.toString())
             temp.renameTo(file)

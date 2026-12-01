@@ -1,6 +1,7 @@
 package org.harmion.folio
 
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
@@ -11,6 +12,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.unit.sp
 
 /**
@@ -27,11 +29,16 @@ fun livePreview(
     value: TextFieldValue,
     focused: Boolean = true,
     foldedStarts: Set<Int> = emptySet(),
+    inlineSpans: List<InlineSpan> = emptyList(),
 ): VisualTransformation =
     LivePreview(
         activeLines = if (focused) activeLines(value) else emptySet(),
         composing = value.composition != null,
         foldedStarts = foldedStarts,
+        inlineSpans =
+            inlineSpans.ifEmpty {
+                runCatching { FolioDocuments.inlineSpans(value.text) }.getOrElse { emptyList() }
+            },
     )
 
 private fun activeLines(value: TextFieldValue): Set<Int> {
@@ -49,10 +56,23 @@ private data class Piece(
 
 private data class StyledRange(val start: Int, val end: Int, val style: SpanStyle)
 
-private data class BlockMarker(val start: Int, val end: Int, val visible: String)
+/**
+ * A block marker at the line's start. [visible] is what the marker shows on an
+ * inactive line, or null to hide it: a quote hides its `>` and relies on the
+ * bar drawn by the text run, the way a heading hides its `#`.
+ */
+private data class BlockMarker(
+    val start: Int,
+    val end: Int,
+    val visible: String?,
+    val quote: Boolean = false,
+)
 
 /** The list/quote marker at the line's start, if the line is a block marker line. */
-private fun blockMarker(line: String, lineStart: Int): BlockMarker? {
+private fun blockMarker(
+    line: String,
+    lineStart: Int,
+): BlockMarker? {
     LIST_BULLET.find(line)?.let { match ->
         val marker = match.groups[2] ?: return@let
         return BlockMarker(
@@ -75,7 +95,8 @@ private fun blockMarker(line: String, lineStart: Int): BlockMarker? {
         return BlockMarker(
             lineStart + indent.range.last + 1,
             lineStart + match.range.last + 1,
-            "▎ ",
+            visible = null,
+            quote = true,
         )
     }
     return null
@@ -96,6 +117,12 @@ private val CODE =
         background = FolioColors.Surface2,
     )
 private val LINK = SpanStyle(color = FolioColors.Primary, textDecoration = TextDecoration.Underline)
+private val LINK_BOLD =
+    SpanStyle(
+        color = FolioColors.Primary,
+        textDecoration = TextDecoration.Underline,
+        fontWeight = FontWeight.Bold,
+    )
 
 private fun headingStyle(level: Int): SpanStyle =
     when (level) {
@@ -105,10 +132,23 @@ private fun headingStyle(level: Int): SpanStyle =
         else -> SpanStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
     }
 
+private fun headingLineHeight(level: Int) =
+    when (level) {
+        1 -> 32.sp
+        2 -> 28.sp
+        3 -> 26.sp
+        else -> 24.sp
+    }
+
+/** Keeps quote text clear of the 3dp bar [EditorTextRun] draws at the left edge. */
+private val QUOTE_PARAGRAPH =
+    ParagraphStyle(textIndent = TextIndent(firstLine = 8.sp, restLine = 8.sp))
+
 private class LivePreview(
     private val activeLines: Set<Int>,
     private val composing: Boolean,
     private val foldedStarts: Set<Int>,
+    private val inlineSpans: List<InlineSpan>,
 ) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {
         val source = text.text
@@ -151,8 +191,17 @@ private class LivePreview(
             val active = lineIndex in activeLines
             val plainActive = active && composing
             val line = source.substring(lineStart, lineEnd)
+            val lineVisibleStart = visible
             val heading = HEADING.find(line)
-            val block = if (heading == null) blockMarker(line, lineStart) else null
+            val block =
+                if (heading == null) {
+                    blockMarker(
+                        line,
+                        lineStart,
+                    )
+                } else {
+                    null
+                }
             var contentStart = lineStart
             val spans = mutableListOf<StyledRange>()
             if (heading != null) {
@@ -202,7 +251,7 @@ private class LivePreview(
                             visible,
                             spans,
                         )
-                } else {
+                } else if (block.visible != null) {
                     for (i in block.start until block.end) {
                         originalToTransformed[i] = visible
                     }
@@ -212,10 +261,26 @@ private class LivePreview(
                         transformedToOriginal[visible++] = block.start
                     }
                     spans += StyledRange(markerStart, visible, BLOCK_MARKER)
+                } else {
+                    // A quote hides its `>` like a heading hides its `#`; the bar
+                    // is drawn once per consecutive group by the text run.
+                    visible =
+                        append(
+                            builder,
+                            source,
+                            block.start,
+                            block.end,
+                            null,
+                            true,
+                            originalToTransformed,
+                            transformedToOriginal,
+                            visible,
+                            spans,
+                        )
                 }
                 contentStart = block.end
             }
-            val pieces = parseInline(source, contentStart, lineEnd, active)
+            val pieces = spanPieces(source, inlineSpans, contentStart, lineEnd, active)
             var contentVisibleStart = -1
             var contentVisibleEnd = -1
             for (piece in pieces) {
@@ -262,6 +327,19 @@ private class LivePreview(
                 transformedToOriginal[visible] = lineEnd
                 builder.append('\n')
                 visible++
+            }
+            if (heading != null && !plainActive && visible > lineVisibleStart) {
+                builder.addStyle(
+                    ParagraphStyle(lineHeight = headingLineHeight(heading.groupValues[1].length)),
+                    lineVisibleStart,
+                    visible,
+                )
+            }
+            // A quote line starts right of the group's bar, whether the raw `>`
+            // is shown (cursor line) or hidden. restLine keeps wrapped lines
+            // clear of the bar too.
+            if (block != null && block.quote && visible > lineVisibleStart) {
+                builder.addStyle(QUOTE_PARAGRAPH, lineVisibleStart, visible)
             }
             lineStart = lineEnd + 1
             lineIndex++
@@ -313,131 +391,40 @@ private fun append(
     return position
 }
 
-private fun parseInline(
+private fun spanPieces(
     source: String,
+    spans: List<InlineSpan>,
     start: Int,
     end: Int,
     active: Boolean,
 ): List<Piece> {
     val pieces = mutableListOf<Piece>()
-    var i = start
-    var plain = start
-    fun flush(upTo: Int) {
-        if (upTo > plain) pieces += Piece(plain, upTo, null)
-    }
-    while (i < end) {
-        when {
-            source[i] == '\\' && i + 1 < end -> i += 2
-            source.startsWith("**", i) -> {
-                var close = source.indexOf("**", i + 2)
-                while (close in (i + 2) until end && !canCloseBold(source, close)) {
-                    close = source.indexOf("**", close + 2)
-                }
-                if (close in (i + 2) until end && canOpenBold(source, i)) {
-                    flush(i)
-                    pieces += Piece(i, i + 2, MARKER, !active)
-                    pieces += Piece(i + 2, close, BOLD)
-                    pieces += Piece(close, close + 2, MARKER, !active)
-                    i = close + 2
-                    plain = i
-                } else {
-                    i++
-                }
-            }
-            source[i] == '`' -> {
-                val close = source.indexOf('`', i + 1)
-                if (close in (i + 1) until end) {
-                    flush(i)
-                    pieces += Piece(i, i + 1, MARKER, !active)
-                    pieces += Piece(i + 1, close, CODE)
-                    pieces += Piece(close, close + 1, MARKER, !active)
-                    i = close + 1
-                    plain = i
-                } else {
-                    i++
-                }
-            }
-            source.startsWith("[[", i) -> {
-                val close = source.indexOf("]]", i + 2)
-                if (close in (i + 2) until end) {
-                    flush(i)
-                    pieces += Piece(i, i + 2, MARKER, !active)
-                    val pipe = source.indexOf('|', i + 2).takeIf { it in (i + 2) until close }
+    var cursor = start
+    for (span in spans) {
+        if (span.end <= start) continue
+        if (span.start >= end) break
+        val from = maxOf(span.start, start).coerceAtMost(source.length)
+        val to = minOf(span.end, end).coerceAtMost(source.length)
+        if (from > cursor) pieces += Piece(cursor, from, null)
+        val hidden = span.kind == InlineKind.MARKER || span.kind == InlineKind.HIDDEN
+        val style =
+            when (span.kind) {
+                InlineKind.TEXT ->
                     when {
-                        pipe == null -> pieces += Piece(i + 2, close, LINK)
-                        pipe + 1 < close -> {
-                            pieces += Piece(i + 2, pipe + 1, null, !active)
-                            pieces += Piece(pipe + 1, close, LINK)
-                        }
-                        else -> {
-                            pieces += Piece(i + 2, pipe, LINK)
-                            pieces += Piece(pipe, pipe + 1, MARKER, !active)
-                        }
+                        span.bold && span.italic ->
+                            SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic)
+                        span.bold -> BOLD
+                        span.italic -> ITALIC
+                        else -> null
                     }
-                    pieces += Piece(close, close + 2, MARKER, !active)
-                    i = close + 2
-                    plain = i
-                } else {
-                    i++
-                }
+                InlineKind.CODE -> CODE
+                InlineKind.LINK -> if (span.bold) LINK_BOLD else LINK
+                InlineKind.MARKER -> MARKER
+                InlineKind.HIDDEN -> null
             }
-            source[i] == '*' || source[i] == '_' -> {
-                val marker = source[i]
-                var close = findItalicClose(source, i + 1, end, marker)
-                while (close != null && !canCloseItalic(source, close, marker)) {
-                    close = findItalicClose(source, close + 1, end, marker)
-                }
-                if (close != null && canOpenItalic(source, i, marker)) {
-                    flush(i)
-                    pieces += Piece(i, i + 1, MARKER, !active)
-                    pieces += Piece(i + 1, close, ITALIC)
-                    pieces += Piece(close, close + 1, MARKER, !active)
-                    i = close + 1
-                    plain = i
-                } else {
-                    i++
-                }
-            }
-            else -> i++
-        }
+        pieces += Piece(from, to, style, hidden && !active)
+        cursor = to
     }
-    flush(end)
+    if (cursor < end) pieces += Piece(cursor, end, null)
     return pieces
-}
-
-private fun findItalicClose(source: String, from: Int, end: Int, marker: Char): Int? {
-    var i = from
-    while (i < end) {
-        if (source[i] == '\\') {
-            i += 2
-            continue
-        }
-        if (source[i] == marker && !source.startsWith("**", i)) return i
-        i++
-    }
-    return null
-}
-
-private fun canOpenItalic(source: String, i: Int, marker: Char): Boolean {
-    if (i + 1 >= source.length) return false
-    if (source[i + 1].isWhitespace()) return false
-    if (marker == '_' && i > 0 && source[i - 1].isLetterOrDigit()) return false
-    return true
-}
-
-private fun canCloseItalic(source: String, i: Int, marker: Char): Boolean {
-    if (i <= 0) return false
-    if (source[i - 1].isWhitespace()) return false
-    if (marker == '_' && i + 1 < source.length && source[i + 1].isLetterOrDigit()) return false
-    return true
-}
-
-private fun canOpenBold(source: String, i: Int): Boolean {
-    if (i + 2 >= source.length) return false
-    return !source[i + 2].isWhitespace()
-}
-
-private fun canCloseBold(source: String, i: Int): Boolean {
-    if (i <= 0) return false
-    return !source[i - 1].isWhitespace()
 }

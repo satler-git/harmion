@@ -42,10 +42,10 @@ class PropertiesTest {
     }
 
     @Test
-    fun `only user and daily wiki attributes are visible`() {
+    fun `only user attributes are visible`() {
         val page = pageFrom(view())!!
         assertEquals(
-            listOf("wiki.template", "wiki.date", "user.status"),
+            listOf("user.status"),
             visibleProperties(page).map { it.id },
         )
     }

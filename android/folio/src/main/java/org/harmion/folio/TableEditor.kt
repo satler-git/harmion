@@ -36,8 +36,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import org.harmion.sdk.Alignment as TableAlignment
-import org.harmion.sdk.Block as DocBlock
 
 /**
  * Edits a table cell by cell and adds/removes rows and columns. Cell-only saves
@@ -45,7 +43,7 @@ import org.harmion.sdk.Block as DocBlock
  */
 @Composable
 fun TableEditorDialog(
-    table: DocBlock.Table,
+    table: Block.Table,
     enabled: Boolean = true,
     onDismiss: () -> Unit,
     onSave: (List<List<String>>, List<TableAlignment>) -> Unit,

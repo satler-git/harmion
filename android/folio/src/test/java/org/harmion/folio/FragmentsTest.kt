@@ -1,8 +1,5 @@
 package org.harmion.folio
 
-import org.harmion.sdk.Block as DocBlock
-import org.harmion.sdk.BlockRange
-import org.harmion.sdk.Document
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -17,9 +14,9 @@ class FragmentsTest {
         return BlockRange(start, offset, 1, 1)
     }
 
-    private fun heading(level: Int, text: String) = DocBlock.Heading(range(), level, text)
+    private fun heading(level: Int, text: String) = Block.Heading(range(), level, text)
 
-    private fun paragraph(text: String) = DocBlock.Paragraph(range(), text)
+    private fun paragraph(text: String) = Block.Paragraph(range(), text)
 
     private val document =
         Document(
@@ -35,10 +32,10 @@ class FragmentsTest {
             ),
         )
 
-    private fun text(block: DocBlock): String =
+    private fun text(block: Block): String =
         when (block) {
-            is DocBlock.Heading -> block.text
-            is DocBlock.Paragraph -> block.text
+            is Block.Heading -> block.text
+            is Block.Paragraph -> block.text
             else -> ""
         }
 

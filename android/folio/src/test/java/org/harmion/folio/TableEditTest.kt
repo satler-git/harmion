@@ -1,11 +1,5 @@
 package org.harmion.folio
 
-import org.harmion.sdk.Alignment
-import org.harmion.sdk.Block as DocBlock
-import org.harmion.sdk.BlockRange
-import org.harmion.sdk.Document
-import org.harmion.sdk.TableCell
-import org.harmion.sdk.TableRow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -17,7 +11,7 @@ class TableEditTest {
 
     private val body = "| a | b |\n|---|---|\n| 1 | 2 |\n"
 
-    private fun tableOf(body: String): DocBlock.Table {
+    private fun tableOf(body: String): Block.Table {
         fun cell(text: String, from: Int): TableCell {
             val start = body.indexOf(text, from)
             require(start >= 0) { "missing $text" }
@@ -27,7 +21,7 @@ class TableEditTest {
         val b = cell("b", a.end)
         val one = cell("1", b.end)
         val two = cell("2", one.end)
-        return DocBlock.Table(
+        return Block.Table(
             range = BlockRange(0, body.length, 1, 3),
             align = listOf(Alignment.NONE, Alignment.NONE),
             rows =
@@ -79,7 +73,7 @@ class TableEditTest {
 
         assertEquals(tableOf(body), tableAt(document, 5))
         assertNull(tableAt(document, body.length))
-        assertNull(tableAt(Document(listOf(DocBlock.Paragraph(BlockRange(0, 3, 1, 1), "x"))), 1))
+        assertNull(tableAt(Document(listOf(Block.Paragraph(BlockRange(0, 3, 1, 1), "x"))), 1))
     }
 
     @Test
@@ -105,7 +99,7 @@ class TableEditTest {
     fun `replaceTable keeps the surrounding text and newline`() {
         val body = "p\n| a |\n|---|\nq\n"
         val table =
-            DocBlock.Table(
+            Block.Table(
                 BlockRange(2, 14, 1, 3),
                 listOf(Alignment.NONE),
                 listOf(TableRow(1, listOf(TableCell("a", 4, 5)))),
@@ -133,7 +127,7 @@ class TableEditTest {
     fun `a trailing backslash does not escape the closing pipe`() {
         val body = "| a | b |\n|---|---|\n| 1 |  |\n"
         val table =
-            DocBlock.Table(
+            Block.Table(
                 BlockRange(0, body.length, 1, 3),
                 listOf(Alignment.NONE, Alignment.NONE),
                 listOf(
@@ -153,7 +147,7 @@ class TableEditTest {
     fun `a compact table keeps the pipe after a trailing backslash`() {
         val body = "|a|b|\n|---|---|\n|1|2|\n"
         val table =
-            DocBlock.Table(
+            Block.Table(
                 BlockRange(0, body.length, 1, 3),
                 listOf(Alignment.NONE, Alignment.NONE),
                 listOf(
@@ -171,7 +165,7 @@ class TableEditTest {
     @Test
     fun `ragged padding stays on the cell path until it is filled`() {
         val table =
-            DocBlock.Table(
+            Block.Table(
                 BlockRange(0, 10, 1, 3),
                 listOf(Alignment.NONE),
                 listOf(
@@ -201,7 +195,7 @@ class TableEditTest {
     @Test
     fun `an alignment change becomes structural`() {
         val table =
-            DocBlock.Table(
+            Block.Table(
                 BlockRange(0, 10, 1, 3),
                 listOf(Alignment.NONE),
                 listOf(
@@ -222,7 +216,7 @@ class TableEditTest {
     @Test
     fun `a short delimiter row does not force a rewrite`() {
         val table =
-            DocBlock.Table(
+            Block.Table(
                 BlockRange(0, 10, 1, 3),
                 listOf(Alignment.LEFT),
                 listOf(

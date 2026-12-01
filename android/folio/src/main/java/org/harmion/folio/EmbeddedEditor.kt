@@ -151,6 +151,7 @@ internal fun EmbeddedEditor(
                 onOpen = { id -> leave { onOpen(id) } },
                 onCreate = { title -> leave { onCreate(title) } },
                 onRename = ::rename,
+                onSetTemplate = {},
                 onOpenDay = { days -> leave { onOpenDay(days) } },
                 onSetAttribute = ::setAttribute,
                 onReload = {

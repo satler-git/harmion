@@ -1,6 +1,15 @@
 package org.harmion.folio
 
 import java.text.Normalizer
+import org.harmion.folio.core.PageRef as CorePageRef
+import org.harmion.folio.core.isVisibleProperty as coreIsVisibleProperty
+import org.harmion.folio.core.linkGraphBacklinks as coreLinkGraphBacklinks
+import org.harmion.folio.core.linkGraphFree as coreLinkGraphFree
+import org.harmion.folio.core.linkGraphLinksOf as coreLinkGraphLinksOf
+import org.harmion.folio.core.linkGraphNew as coreLinkGraphNew
+import org.harmion.folio.core.linkGraphRelated as coreLinkGraphRelated
+import org.harmion.folio.core.linkGraphResolve as coreLinkGraphResolve
+import org.harmion.folio.core.linkGraphTitleCount as coreLinkGraphTitleCount
 import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
@@ -27,16 +36,15 @@ data class PageAttribute(
     val value: String,
 ) {
     val id: String get() = "$namespace.$key"
-    val editable: Boolean get() = namespace == "user"
+    val editable: Boolean get() = coreIsVisibleProperty(namespace, key)
 }
 
-private val SHOWN_WIKI_PROPERTIES = setOf("template", "date")
-
-/** user.* and the daily's wiki keys; other apps' attributes stay hidden by default. */
-fun visibleProperties(page: Page): List<PageAttribute> =
-    page.attributes.filter {
-        it.editable || (it.namespace == "wiki" && it.key in SHOWN_WIKI_PROPERTIES)
-    }
+/**
+ * Only `user.*` is useful to the reader. `wiki.*` is bookkeeping (title, date,
+ * template, updated_at) and stays out of the page; other apps' attributes are
+ * hidden by default so a page does not turn into a dump of metadata.
+ */
+fun visibleProperties(page: Page): List<PageAttribute> = page.attributes.filter { it.editable }
 
 /**
  * A link as written in a body: the raw text between `[[` and `]]`. It may carry a
@@ -58,148 +66,41 @@ data class Related(val page: String, val via: String, val weight: Int)
  * make `[[Title]]` unresolvable instead of silently picking one; the canonical
  * `id:` form is always resolvable.
  */
-class LinkIndex(private val pages: List<Page>) {
+class LinkIndex(pages: List<Page>) {
     private val byId = pages.associateBy { it.id }
-    private val byTitle = HashMap<String, MutableList<String>>()
-    private val outgoing = HashMap<String, List<Link>>()
-    private val incoming = HashMap<String, MutableSet<String>>()
-
-    init {
-        // Pass one: every title is known before any link is resolved.
-        for (page in pages) {
-            if (page.title.isNotEmpty()) byTitle.getOrPut(page.title) { ArrayList() }.add(page.id)
-        }
-        // Pass two: resolve and record edges.
-        for (page in pages) {
-            val links = parseLinks(page.body)
-            outgoing[page.id] = links
-            for (link in links) {
-                val target = resolveLink(link.target) ?: continue
-                if (target == page.id) continue
-                incoming.getOrPut(target) { LinkedHashSet() }.add(page.id)
-            }
-        }
-    }
+    private val handle =
+        coreLinkGraphNew(
+            pages.map { page -> CorePageRef(page.id, page.title, page.updatedAt) },
+            pages.associate { it.id to it.body },
+        )
 
     fun page(id: String): Page? = byId[id]
 
     /** How many pages carry this title; more than one makes a title link ambiguous. */
-    fun titleCount(title: String): Int = byTitle[title.trim()]?.size ?: 0
+    fun titleCount(title: String): Int = coreLinkGraphTitleCount(handle, title)
 
     /** Canonical id for an authored target, or null when it is missing or ambiguous. */
-    fun resolve(target: String): String? = resolveLink(target)
+    fun resolve(target: String): String? = coreLinkGraphResolve(handle, target)
 
-    private fun resolveLink(authored: String): String? {
-        val raw = authored.trim()
-        // `A|B` may be a label for page A, or the title of a page literally named A|B.
-        // Prefer the whole string so a title containing `|` still resolves.
-        byTitle[raw]?.let { ids -> if (ids.size == 1) return ids.single() }
-        val target = raw.substringBefore('|').trim()
-        if (target.startsWith("id:")) {
-            // Canonical `id:<hex>|label` and `id:<hex>#section` both name the Content.
-            val id = target.removePrefix("id:").substringBefore('#').trim()
-            return id.takeIf(byId::containsKey)
-        }
-        // Titles are matched without the `#section` suffix (`[[Title#section]]`).
-        val title = target.substringBefore('#').trim()
-        if (title.isNotEmpty()) {
-            byTitle[title]?.let { ids -> if (ids.size == 1) return ids.single() }
-        }
-        return null
-    }
+    fun linksOf(id: String): List<Link> = coreLinkGraphLinksOf(handle, id).map(::Link)
 
-    fun linksOf(id: String): List<Link> = outgoing[id].orEmpty()
-
-    fun backlinks(id: String): List<Page> =
-        incoming[id].orEmpty()
-            .asSequence()
-            .filter { it != id }
-            .mapNotNull(byId::get)
-            .sortedWith(compareByDescending<Page> { it.updatedAt }.thenBy { it.id })
-            .toList()
+    fun backlinks(id: String): List<Page> = coreLinkGraphBacklinks(handle, id).mapNotNull(byId::get)
 
     /**
      * Pages two steps away in the link graph, excluding direct neighbours (those
      * are already shown as links and backlinks). Ranked by how many distinct
      * intermediate pages reach them, then deterministically.
      */
-    fun related(id: String, limit: Int = 40): List<Related> {
-        val direct = LinkedHashSet<String>()
-        for (link in linksOf(id)) resolveLink(link.target)?.let(direct::add)
-        direct.addAll(incoming[id].orEmpty())
+    fun related(id: String, limit: Int = 40): List<Related> =
+        coreLinkGraphRelated(handle, id, limit).map { Related(it.page, it.via, it.weight) }
 
-        val weight = HashMap<String, Int>()
-        val via = HashMap<String, String>()
-        for (first in direct) {
-            val second = LinkedHashSet<String>()
-            for (link in linksOf(first)) resolveLink(link.target)?.let(second::add)
-            second.addAll(incoming[first].orEmpty())
-            for (target in second) {
-                if (target == id || target in direct) continue
-                weight[target] = (weight[target] ?: 0) + 1
-                via.putIfAbsent(target, first)
-            }
-        }
-        return weight.entries
-            .mapNotNull { (target, count) -> byId[target]?.let { Related(it.id, via[target] ?: "", count) } }
-            .sortedWith(
-                compareByDescending<Related> { it.weight }
-                    .thenByDescending { byId[it.page]?.updatedAt ?: 0 }
-                    .thenBy { byId[it.page]?.title ?: "" }
-                    .thenBy { it.page },
-            )
-            .take(limit)
+    @Suppress("deprecation")
+    protected fun finalize() {
+        runCatching { coreLinkGraphFree(handle) }
     }
 }
 
-private val LINK = Regex("""!?\[\[""")
-
-/**
- * Link targets in a body, in order. Fenced code and inline code are skipped: a
- * page that shows `[[x]]` inside a code block is not linking to x.
- */
-fun parseLinks(body: String): List<Link> {
-    val out = ArrayList<Link>()
-    var inFence = false
-    for (line in body.lineSequence()) {
-        if (line.trimStart().startsWith("```")) {
-            inFence = !inFence
-            continue
-        }
-        if (inFence) continue
-        scanLine(line, out)
-    }
-    return out
-}
-
-private fun scanLine(line: String, out: MutableList<Link>) {
-    var i = 0
-    while (i < line.length) {
-        if (line[i] == '`') {
-            // Skip an inline code span.
-            val close = line.indexOf('`', i + 1)
-            if (close > i) {
-                i = close + 1
-                continue
-            }
-        }
-        val match = LINK.find(line, i)
-        if (match == null) return
-        if (match.range.first > i && insideCodeSpan(line, match.range.first)) {
-            i = match.range.first + 2
-            continue
-        }
-        val start = match.range.last + 1
-        val end = line.indexOf("]]", start)
-        if (end < 0) return
-        val inner = line.substring(start, end).trim()
-        if (inner.isNotEmpty()) out += Link(inner)
-        i = end + 2
-    }
-}
-
-private fun insideCodeSpan(line: String, position: Int): Boolean =
-    line.take(position).count { it == '`' } % 2 == 1
+fun parseLinks(body: String): List<Link> = FolioDocuments.parseLinks(body)
 
 /** NFKC and case-insensitive comparison for "a page with this title already exists". */
 fun titlesMatch(a: String, b: String): Boolean = normalizeTitle(a) == normalizeTitle(b)
@@ -213,7 +114,8 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
     val kinds = content.optJSONArray("kinds")?.toStringSet().orEmpty()
     val attributesJson = content.optJSONArray("attributes") ?: JSONArray()
     var title = ""
-    var updatedAt = 0L
+    // The node stamps these; the wiki.* attributes are the fallback for an older node.
+    var updatedAt = view.optString("updated_at").toLongOrNull() ?: 0L
     val attributes = mutableListOf<PageAttribute>()
     for (i in 0 until attributesJson.length()) {
         val entry = attributesJson.optJSONObject(i) ?: continue
@@ -225,7 +127,7 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
             continue
         }
         if (namespace == "wiki" && key == "updated_at") {
-            updatedAt = entry.optLong("value")
+            if (updatedAt <= 0L) updatedAt = entry.optLong("value")
             continue
         }
         val value = if (entry.isNull("value")) "" else entry.opt("value").toString()

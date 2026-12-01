@@ -10,9 +10,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LivePreviewTest {
-    private fun transformed(source: String, cursor: Int = source.length, focused: Boolean = true) =
-        livePreview(TextFieldValue(source, selection = TextRange(cursor)), focused)
-            .filter(AnnotatedString(source))
+    private fun transformed(
+        source: String,
+        cursor: Int = source.length,
+        focused: Boolean = true,
+    ) =
+        livePreview(
+            TextFieldValue(source, selection = TextRange(cursor)),
+            focused,
+        ).filter(AnnotatedString(source))
 
     @Test
     fun `markers are hidden on an inactive line`() {
@@ -69,8 +75,16 @@ class LivePreviewTest {
     @Test
     fun `list and quote markers render on inactive lines`() {
         assertEquals(
-            "・ item\n1. first\n▎ quote\nx",
+            "・ item\n1. first\nquote\nx",
             transformed("- item\n1. first\n> quote\nx").text.text,
+        )
+    }
+
+    @Test
+    fun `consecutive quote lines share one block marker`() {
+        assertEquals(
+            "first\nsecond\nx",
+            transformed("> first\n> second\nx").text.text,
         )
     }
 

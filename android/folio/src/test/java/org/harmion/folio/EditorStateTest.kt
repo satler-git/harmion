@@ -2,22 +2,16 @@ package org.harmion.folio
 
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
-import org.harmion.sdk.Alignment
-import org.harmion.sdk.Block as DocBlock
-import org.harmion.sdk.BlockRange
-import org.harmion.sdk.Document
-import org.harmion.sdk.TableCell
-import org.harmion.sdk.TableRow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Test
 
 class EditorStateTest {
 
-    private fun paragraph(start: Int, end: Int) = DocBlock.Paragraph(BlockRange(start, end, 1, 1), "p")
+    private fun paragraph(start: Int, end: Int) = Block.Paragraph(BlockRange(start, end, 1, 1), "p")
 
     private fun table(start: Int, end: Int) =
-        DocBlock.Table(
+        Block.Table(
             range = BlockRange(start, end, 1, 1),
             align = listOf(Alignment.LEFT),
             rows = listOf(TableRow(1, listOf(TableCell("a", start + 2, start + 3)))),

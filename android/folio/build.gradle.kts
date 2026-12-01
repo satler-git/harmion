@@ -84,7 +84,7 @@ android {
             }
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig =
                 if (!System.getenv("HARMION_KEYSTORE").isNullOrBlank()) {
                     signingConfigs.getByName("release")
@@ -98,6 +98,13 @@ android {
         compose = true
         buildConfig = true
     }
+    sourceSets["main"].java.srcDir("build/generated/folio-core")
+    packaging {
+        resources {
+            excludes += "com/sun/jna/**"
+        }
+    }
+    sourceSets["main"].kotlin.srcDir("build/generated/folio-core")
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -113,8 +120,37 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons)
     implementation(libs.aboutlibraries.compose.m3)
+    implementation("net.java.dev.jna:jna:5.17.0")
     implementation(libs.highlights)
     implementation(libs.kotlinx.coroutines.android)
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20180813")
+}
+
+tasks.named("preBuild") {
+    dependsOn(":generateFolioCore")
+}
+
+// JNA's AAR carries the Android libjnidispatch; the plain jar is used for the
+// host JVM tests. Extract the Android natives into the APK's jniLibs.
+val jnaAndroid = configurations.create("jnaAndroid") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+dependencies {
+    jnaAndroid("net.java.dev.jna:jna:5.17.0@aar")
+}
+val extractJnaAndroid = tasks.register<Copy>("extractJnaAndroid") {
+    doFirst { layout.buildDirectory.dir("generated/jna-jni").get().asFile.deleteRecursively() }
+    from(zipTree(jnaAndroid.singleFile)) {
+        include("jni/arm64-v8a/**")
+        include("jni/x86_64/**")
+        eachFile { path = path.removePrefix("jni/") }
+        includeEmptyDirs = false
+    }
+    into(layout.buildDirectory.dir("generated/jna-jni"))
+}
+android.sourceSets["main"].jniLibs.srcDir("build/generated/jna-jni")
+tasks.named("preBuild") {
+    dependsOn(extractJnaAndroid)
 }

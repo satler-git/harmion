@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Harmion Node and SDK cdylibs for one or more Android ABIs.
+# Build the Harmion Node, SDK and Folio document cdylibs for one or more Android ABIs.
 #
 # Run inside the flake shell that provides the SDK, NDK and the Android Rust
 # targets:
@@ -23,6 +23,7 @@ TOOLCHAIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/${HOST_TAG}/bin"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 node_out="${repo_root}/android/app/src/main/jniLibs"
 sdk_out="${repo_root}/android/sdk/src/main/jniLibs"
+folio_out="${repo_root}/android/folio/src/main/jniLibs"
 
 abis=("$@")
 if [[ ${#abis[@]} -eq 0 ]]; then
@@ -70,4 +71,6 @@ for abi in "${abis[@]}"; do
     libharmion_android.so "${node_out}/${abi}"
   build_crate harmion-sdk-native "${target}" "${abi}" \
     libharmion_sdk_native.so "${sdk_out}/${abi}"
+  build_crate harmion-folio-ffi "${target}" "${abi}" \
+    libfolio_core.so "${folio_out}/${abi}"
 done

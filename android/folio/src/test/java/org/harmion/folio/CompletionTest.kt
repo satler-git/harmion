@@ -67,4 +67,25 @@ class CompletionTest {
         val removed = toggleHeadingLine(TextFieldValue("# title", TextRange(4)))
         assertEquals("title", removed.text)
     }
+
+    @Test
+    fun `embed completion keeps the leading bang`() {
+        val value = TextFieldValue("![[Al", TextRange(5))
+        val result = applyLinkCompletion(value, linkCompletion(value.text, 5)!!, "Alpha")
+        assertEquals("![[Alpha]]", result.text)
+    }
+
+    @Test
+    fun `code block wraps a blank line and keeps the caret inside`() {
+        val result = wrapCodeBlock(TextFieldValue("", TextRange(0)))
+        assertEquals("```\n\n```", result.text)
+        assertEquals(TextRange(4), result.selection)
+    }
+
+    @Test
+    fun `code block wraps the selected line`() {
+        val result = wrapCodeBlock(TextFieldValue("line", TextRange(4)))
+        assertEquals("```\nline\n```", result.text)
+        assertEquals(8, result.selection.start)
+    }
 }

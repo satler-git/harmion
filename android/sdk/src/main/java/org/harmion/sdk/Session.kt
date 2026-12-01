@@ -378,6 +378,7 @@ class HarmionSession internal constructor(
     suspend fun createContent(
         body: String,
         attributes: Map<String, Any?> = emptyMap(),
+        userAttributes: Map<String, String> = emptyMap(),
         kinds: List<String> = emptyList(),
         contentId: String = Requests.randomIdHex(),
         requestId: String = Requests.randomIdHex(),
@@ -385,6 +386,7 @@ class HarmionSession internal constructor(
     ): SaveResult {
         val fields = mutableListOf(Requests.body(body))
         attributes.forEach { (key, value) -> fields += Requests.attribute(namespace, key, value) }
+        userAttributes.forEach { (key, value) -> fields += Requests.attribute("user", key, value) }
         kinds.forEach { fields += Requests.kind(it) }
         return save(Requests.create(contentId, fields, requestId))
     }
@@ -413,6 +415,23 @@ class HarmionSession internal constructor(
     ): SaveResult = save(Requests.delete(contentId, token, requestId))
 
     /** Removes one attribute while keeping the rest of the Content. */
+    /** Adds or removes one Content kind, such as `template`. */
+    suspend fun setKind(
+        contentId: String,
+        token: String,
+        kind: String,
+        member: Boolean,
+        requestId: String = Requests.randomIdHex(),
+    ): SaveResult =
+        save(
+            Requests.edit(
+                contentId,
+                token,
+                listOf(Requests.kind(kind, member)),
+                requestId,
+            ),
+        )
+
     suspend fun clearAttribute(
         contentId: String,
         token: String,

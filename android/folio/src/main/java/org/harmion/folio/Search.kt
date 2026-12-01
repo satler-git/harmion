@@ -1,7 +1,8 @@
 package org.harmion.folio
 
-import java.text.Normalizer
-import java.util.Locale
+import org.harmion.folio.core.excerpt as coreExcerpt
+import org.harmion.folio.core.normalizeSearch as coreNormalizeSearch
+import org.harmion.folio.core.searchHighlight as coreSearchHighlight
 
 /** One result over the pages the app already holds, in display order. */
 data class SearchHit(
@@ -12,20 +13,8 @@ data class SearchHit(
 )
 
 /** Ranges of [query] in [text] for highlighting, matched case-insensitively. */
-fun searchHighlight(text: String, query: String): List<IntRange> {
-    val needle = query.trim().lowercase(Locale.ROOT)
-    if (needle.isEmpty()) return emptyList()
-    val haystack = text.lowercase(Locale.ROOT)
-    val ranges = mutableListOf<IntRange>()
-    var from = 0
-    while (from <= haystack.length - needle.length) {
-        val at = haystack.indexOf(needle, from)
-        if (at < 0) break
-        ranges += at until at + needle.length
-        from = at + needle.length
-    }
-    return ranges
-}
+fun searchHighlight(text: String, query: String): List<IntRange> =
+    coreSearchHighlight(text, query).map { it.start until it.end }
 
 /**
  * Immediate search over the subscribed pages (android-design §20): title matches
@@ -61,44 +50,7 @@ fun searchNeedsCreate(pages: List<Page>, query: String): Boolean {
     return pages.none { titlesMatch(it.title, trimmed) }
 }
 
-fun normalizeSearch(text: String): String =
-    Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
+fun normalizeSearch(text: String): String = coreNormalizeSearch(text)
 
-private val BLOCK_MARKER =
-    Regex("""(?m)^[ \t]*(?:#{1,6}[ \t]+|[-*+][ \t]+|\d{1,9}[.)][ \t]+|>[ \t]?)""")
-private val WIKI_LINK = Regex("""!?\[\[([^\]|#]+)(?:#[^\]]*)?(?:\|([^\]]+))?\]\]""")
-private val MARKDOWN_LINK = Regex("""!?\[([^\]]*)\]\([^)]*\)""")
-private val INLINE_CODE = Regex("""`([^`]*)`""")
-private val BOLD = Regex("""\*\*([^*]+)\*\*""")
-private val ITALIC_STAR = Regex("""(?<!\*)\*([^*]+)\*(?!\*)""")
-private val ITALIC_UNDERSCORE = Regex("""(?<!_)_([^_]+)_(?!_)""")
-private val STRIKE = Regex("""~~([^~]+)~~""")
-
-/** Plain text for the excerpt: markers and link brackets should not leak into results. */
-private fun plainExcerpt(body: String): String =
-    body
-        .lineSequence()
-        .filterNot { it.trimStart().startsWith("```") }
-        .joinToString("\n")
-        .let { WIKI_LINK.replace(it) { match -> match.groupValues[2].ifEmpty { match.groupValues[1] } } }
-        .let { MARKDOWN_LINK.replace(it, "$1") }
-        .let { INLINE_CODE.replace(it, "$1") }
-        .let { BOLD.replace(it, "$1") }
-        .let { ITALIC_STAR.replace(it, "$1") }
-        .let { ITALIC_UNDERSCORE.replace(it, "$1") }
-        .let { STRIKE.replace(it, "$1") }
-        .let { BLOCK_MARKER.replace(it, "") }
-        .replace(Regex("\\s+"), " ")
-        .trim()
-
-private fun excerpt(body: String, needle: String, radius: Int = 60): String {
-    val plain = plainExcerpt(body)
-    if (plain.isEmpty()) return ""
-    val at = normalizeSearch(plain).indexOf(needle)
-    if (at < 0) return plain.take(radius * 2).trim()
-    val start = (at - radius).coerceAtLeast(0)
-    val end = (at + needle.length + radius).coerceAtMost(plain.length)
-    val prefix = if (start > 0) "…" else ""
-    val suffix = if (end < plain.length) "…" else ""
-    return prefix + plain.substring(start, end).trim() + suffix
-}
+private fun excerpt(body: String, needle: String, radius: Int = 60): String =
+    coreExcerpt(body, needle, radius)

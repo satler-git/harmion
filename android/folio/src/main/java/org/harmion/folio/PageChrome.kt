@@ -1,4 +1,5 @@
 package org.harmion.folio
+import org.harmion.folio.core.dailyDate as coreDailyDate
 
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
@@ -84,20 +85,18 @@ private val MONTH_FORMAT = DateTimeFormatter.ofPattern("yyyy年M月", Locale.JAP
  * A page without either is an ordinary page, even when its title looks like a date.
  */
 internal fun dailyDate(page: Page): LocalDate? {
-    val attribute =
+    fun attribute(key: String): String? =
         page.attributes
-            .firstOrNull { it.namespace == "wiki" && it.key == "date" }
+            .firstOrNull { it.namespace == "wiki" && it.key == key }
             ?.value
             ?.trim()
-    val template =
-        page.attributes
-            .firstOrNull { it.namespace == "wiki" && it.key == "template" }
-            ?.value
-            ?.trim()
-    val candidate =
-        attribute?.takeIf { it.isNotEmpty() }
-            ?: page.title.trim().takeIf { template == "daily" && ISO_DATE.matches(it) }
-    return candidate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            ?.takeIf { it.isNotEmpty() }
+    return coreDailyDate(
+        date = attribute("date"),
+        period = attribute("period"),
+        template = attribute("template"),
+        title = page.title,
+    )?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
 }
 
 /** Outgoing links in source order, deduplicated by target (resolved id or raw name). */
@@ -138,6 +137,7 @@ internal fun PageHeader(
     page: Page,
     relatedCount: Int,
     backlinkCount: Int,
+    onTitleClick: (() -> Unit)? = null,
 ) {
     Text(
         text = page.title.ifEmpty { stringResource(R.string.untitled) },
@@ -145,7 +145,20 @@ internal fun PageHeader(
         fontSize = 26.sp,
         lineHeight = 33.sp,
         fontWeight = FontWeight.Bold,
-        modifier = Modifier.padding(top = 2.dp),
+        modifier =
+            Modifier
+                .padding(top = 2.dp)
+                .then(
+                    if (onTitleClick != null) {
+                        Modifier.clickable(
+                            role = Role.Button,
+                            onClickLabel = stringResource(R.string.action_rename_title),
+                            onClick = onTitleClick,
+                        )
+                    } else {
+                        Modifier
+                    },
+                ),
     )
     PageMetaLine(page, relatedCount, backlinkCount)
 }
@@ -165,7 +178,6 @@ private fun PageMetaLine(
                 add(dayLabel(page.updatedAt))
             }
             if (page.isTemplate) add(stringResource(R.string.label_template))
-            if (page.body.isBlank()) add(stringResource(R.string.label_empty_body))
             if (relatedCount > 0) add(stringResource(R.string.count_related, relatedCount))
             if (backlinkCount > 0) add(stringResource(R.string.count_backlinks, backlinkCount))
         }

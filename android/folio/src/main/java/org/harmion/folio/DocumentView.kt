@@ -40,12 +40,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import org.harmion.sdk.Alignment as TableAlignment
-import org.harmion.sdk.Block as DocBlock
-import org.harmion.sdk.Block.Embed as DocEmbed
-import org.harmion.sdk.Document
-import org.harmion.sdk.Documents
-import org.harmion.sdk.ListMarker
 
 private object DocumentCache {
     private val cache = object : LruCache<String, Document>(16) {}
@@ -53,7 +47,7 @@ private object DocumentCache {
     fun parse(page: Page): Document? {
         val key = page.id + "\u0000" + page.body
         cache.get(key)?.let { return it }
-        val document = runCatching { Documents.parse(page.body) }.getOrNull() ?: return null
+        val document = runCatching { FolioDocuments.parse(page.body) }.getOrNull() ?: return null
         cache.put(key, document)
         return document
     }
@@ -116,7 +110,7 @@ fun DocumentBody(
 
 @Composable
 private fun DocBlockView(
-    block: DocBlock,
+    block: Block,
     host: Page,
     index: LinkIndex,
     onOpen: (String) -> Unit,
@@ -127,7 +121,7 @@ private fun DocBlockView(
 ) {
     val resolve: (String) -> Page? = { target -> index.resolve(target)?.let(index::page) }
     when (block) {
-        is DocBlock.Heading ->
+        is Block.Heading ->
             Text(
                 text = inlineText(block.text, resolve, onOpen),
                 color = FolioColors.OnSurface,
@@ -141,7 +135,7 @@ private fun DocBlockView(
                     ),
             )
 
-        is DocBlock.Paragraph ->
+        is Block.Paragraph ->
             Text(
                 text = inlineText(block.text, resolve, onOpen),
                 color = FolioColors.BodyText,
@@ -150,7 +144,7 @@ private fun DocBlockView(
                 modifier = Modifier.padding(vertical = 3.dp),
             )
 
-        is DocBlock.Quote ->
+        is Block.Quote ->
             Row(
                 modifier =
                     Modifier
@@ -176,7 +170,7 @@ private fun DocBlockView(
                 )
             }
 
-        is DocBlock.Bullet ->
+        is Block.Bullet ->
             Row(
                 modifier =
                     Modifier.padding(
@@ -199,11 +193,11 @@ private fun DocBlockView(
                 )
             }
 
-        is DocBlock.Code -> CodeView(block.text, block.language)
+        is Block.Code -> CodeView(block.text, block.language)
 
-        is DocBlock.Table -> TableWidget(block, index, onOpen)
+        is Block.Table -> TableWidget(block, index, onOpen)
 
-        is DocBlock.Embed -> EmbedWidget(block, host, index, onOpen, depth, path, interactive, onEditTarget = onEditTarget)
+        is Block.Embed -> EmbedWidget(block, host, index, onOpen, depth, path, interactive, onEditTarget = onEditTarget)
     }
 }
 
@@ -232,7 +226,7 @@ private fun listMarker(marker: ListMarker): String =
 
 @Composable
 internal fun TableWidget(
-    block: DocBlock.Table,
+    block: Block.Table,
     index: LinkIndex,
     onOpen: (String) -> Unit,
     onEdit: (() -> Unit)? = null,
@@ -325,7 +319,7 @@ private fun tableAlign(alignment: TableAlignment?): TextAlign =
 
 @Composable
 internal fun EmbedWidget(
-    embed: DocEmbed,
+    embed: Block.Embed,
     host: Page,
     index: LinkIndex,
     onOpen: (String) -> Unit,
@@ -336,16 +330,16 @@ internal fun EmbedWidget(
     onEditTarget: ((Page, String?) -> Unit)? = null,
 ) {
     when (embed) {
-        is DocEmbed.Page ->
+        is Block.Embed.Page ->
             PageEmbed(embed, host, index, onOpen, depth, path, interactive, onRemove, onEditTarget)
-        is DocEmbed.Fence -> FenceEmbed(embed, index, onOpen, interactive, onRemove, onEditTarget)
-        is DocEmbed.Query ->
+        is Block.Embed.Fence -> FenceEmbed(embed, index, onOpen, interactive, onRemove, onEditTarget)
+        is Block.Embed.Query ->
             MarkerEmbed(
                 title = stringResource(R.string.embed_kind_query),
                 marker = "!{{ ${embed.text} }}",
                 onRemove = onRemove,
             )
-        is DocEmbed.Interpreter ->
+        is Block.Embed.Interpreter ->
             MarkerEmbed(
                 title = embed.provider,
                 marker = "![${embed.provider}(${embed.args})]",
@@ -357,7 +351,7 @@ internal fun EmbedWidget(
 
 @Composable
 private fun PageEmbed(
-    embed: DocEmbed.Page,
+    embed: Block.Embed.Page,
     host: Page,
     index: LinkIndex,
     onOpen: (String) -> Unit,
@@ -457,7 +451,7 @@ private fun PageEmbed(
     }
 }
 
-private fun capTitle(embed: DocEmbed.Page): String =
+private fun capTitle(embed: Block.Embed.Page): String =
     embed.label
         ?: embed.title
         ?: embed.fragment?.let { "… › $it" }
@@ -465,7 +459,7 @@ private fun capTitle(embed: DocEmbed.Page): String =
 
 @Composable
 private fun FenceEmbed(
-    embed: DocEmbed.Fence,
+    embed: Block.Embed.Fence,
     index: LinkIndex,
     onOpen: (String) -> Unit,
     interactive: Boolean,

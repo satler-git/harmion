@@ -38,6 +38,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.harmion.folio.core.codeFenceBody as coreCodeFenceBody
+import org.harmion.folio.core.isFenceLine as coreIsFenceLine
 
 /** Copies code to the platform clipboard. */
 fun copyCode(context: Context, text: String) {
@@ -46,20 +48,9 @@ fun copyCode(context: Context, text: String) {
 }
 
 /** The body of a fenced block, without its opening and closing fence lines. */
-fun codeFenceBody(text: String): String {
-    val lines = text.split('\n').toMutableList()
-    if (lines.isNotEmpty() && isFenceLine(lines.first())) lines.removeAt(0)
-    val lastNonBlank = lines.indexOfLast { it.isNotBlank() }
-    if (lastNonBlank >= 0 && isFenceLine(lines[lastNonBlank])) {
-        while (lines.size > lastNonBlank) lines.removeAt(lines.lastIndex)
-    }
-    return lines.joinToString("\n").trimEnd('\n')
-}
+fun codeFenceBody(text: String): String = coreCodeFenceBody(text)
 
-internal fun isFenceLine(line: String): Boolean {
-    val trimmed = line.trimStart()
-    return trimmed.startsWith("```") || trimmed.startsWith("~~~")
-}
+internal fun isFenceLine(line: String): Boolean = coreIsFenceLine(line)
 
 /** A shared cap for rendered and editable code: language, copy, and line rules. */
 @Composable
