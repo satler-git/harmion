@@ -276,6 +276,14 @@ mod tests {
     const ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000001";
 
     #[test]
+    fn bodies_end_with_one_newline() {
+        assert_eq!(normalize_body("text"), "text\n");
+        assert_eq!(normalize_body("text\n"), "text\n");
+        assert_eq!(normalize_body(""), "\n");
+        assert_eq!(normalize_body("a\n\n"), "a\n\n");
+    }
+
+    #[test]
     fn ledger_preset_has_ledger_language_and_kind() {
         let spec = parse_info("ledger", 1).unwrap();
         assert_eq!(spec.preset, "ledger");
@@ -749,3 +757,14 @@ mod link_tests {
     }
 }
 
+/// A saved body always ends with one newline; an empty body becomes one blank
+/// line. Every client and server uses this so the same text is stored.
+pub fn normalize_body(body: &str) -> String {
+    if body.ends_with('\n') {
+        body.to_owned()
+    } else {
+        let mut out = body.to_owned();
+        out.push('\n');
+        out
+    }
+}

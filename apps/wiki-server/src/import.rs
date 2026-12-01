@@ -10,6 +10,7 @@ use std::path::Path;
 
 use crate::model::{Content, with_wiki_kind};
 use crate::store::{new_content_id, now_micros, today_utc};
+use harmion_wiki_core::normalize_body;
 
 #[derive(Debug, Default, Serialize)]
 pub struct ImportReport {
@@ -123,6 +124,7 @@ fn parse(raw: &str, path: &Path) -> Option<Content> {
     } else {
         vec!["wiki".to_owned()]
     };
+    let body = normalize_body(&body);
     Some(Content {
         id,
         content_type: content_type.to_owned(),

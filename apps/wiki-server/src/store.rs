@@ -26,6 +26,7 @@ use crate::model::{
     clean_lines, excerpt, with_wiki_kind,
 };
 use crate::transclude;
+use harmion_wiki_core::normalize_body;
 
 const SAVE_LIMIT: usize = 1024 * 1024;
 const STORE_VERSION: u32 = 1;
@@ -392,7 +393,7 @@ impl State {
             id: self.fresh_id(),
             content_type: "page".to_owned(),
             title,
-            body,
+            body: normalize_body(&body),
             format: None,
             language: None,
             kinds: vec!["wiki".to_owned()],
@@ -451,7 +452,7 @@ impl State {
             id: self.fresh_id(),
             content_type: "snippet".to_owned(),
             title,
-            body,
+            body: normalize_body(&body),
             format,
             language,
             kinds: with_wiki_kind(requested_kinds),
@@ -551,7 +552,7 @@ impl State {
             id: self.fresh_id(),
             content_type: "snippet".to_owned(),
             title: snippet_title,
-            body: block.body.clone(),
+            body: normalize_body(&block.body),
             format: Some(block.spec.preset.clone()),
             language: Some(block.spec.language.clone()),
             // Every kind parsed from the fence is carried. The local backend
@@ -643,6 +644,7 @@ impl State {
     pub fn save(&mut self, id: &str, rev: u64, body: String) -> RpcResult<Content> {
         self.ensure_writable("save")?;
         let current = self.open(id)?;
+        let body = normalize_body(&body);
         if current.rev != rev {
             let conflict = json!({
                 "type": "revision_conflict",
@@ -1491,6 +1493,18 @@ mod tests {
         assert_eq!(leftovers, 0);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_normalizes_the_body_to_one_final_newline() {
+        let mut state = sample_state();
+        let page = state.open("p-test").unwrap();
+        let saved = state
+            .save("p-test", page.rev, "no newline".to_owned())
+            .unwrap();
+        assert_eq!(saved.body, "no newline\n");
+        let empty = state.save("p-test", saved.rev, String::new()).unwrap();
+        assert_eq!(empty.body, "\n");
     }
 
     #[test]
