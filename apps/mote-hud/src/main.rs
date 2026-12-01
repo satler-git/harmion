@@ -14,7 +14,7 @@ use mote_core::Capture;
 use serde_json::json;
 use session::{Model, Session, Status};
 use std::cell::RefCell;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -1046,6 +1046,13 @@ fn layer_view(
                 if let Some(id) = current_capture_id(&session, ui) {
                     ui.confirm_delete.set(false);
                     ui.confirm.set(Some(id));
+                }
+            }
+            Key::Character(text)
+                if text == "C" || (text.eq_ignore_ascii_case("c") && event.modifiers.shift) =>
+            {
+                if let Some(capture) = current_capture(&session, ui) {
+                    copy_after_clipboard(copy_body(&capture));
                 }
             }
             Key::Character(text) if text == "c" => {
@@ -3005,6 +3012,7 @@ fn help_sheet(ui: UiState) -> Div {
         ("p / P", "ピン / 絞り込み"),
         ("s", "スヌーズ"),
         ("c", "コピー"),
+        ("Shift+C", "コピーに追記"),
         ("d", "削除"),
         ("m", "処理"),
         ("Ctrl+K", "アクション"),
@@ -3540,6 +3548,79 @@ fn copy_body(capture: &Capture) -> String {
     capture.body.clone()
 }
 
+/// Shift+C: when the clipboard already holds text, the capture is copied after
+/// it so several captures can be gathered into one block. A clipboard without
+/// text just becomes the capture, like `c`.
+fn copy_after_clipboard(body: String) {
+    let clipboard = clipboard_text();
+    copy_text(join_clipboard(clipboard.as_deref(), &body));
+}
+
+fn join_clipboard(clipboard: Option<&str>, body: &str) -> String {
+    match clipboard {
+        Some(clipboard) if !clipboard.is_empty() => {
+            if clipboard.ends_with('\n') {
+                format!("{clipboard}{body}")
+            } else {
+                format!("{clipboard}\n{body}")
+            }
+        }
+        _ => body.to_owned(),
+    }
+}
+
+/// The clipboard's text, if it offers one. Both calls are bounded so a
+/// clipboard owner that stops answering cannot freeze the HUD.
+fn clipboard_text() -> Option<String> {
+    let types = wl_paste(&["--list-types"], 250)?;
+    let mime = types
+        .lines()
+        .map(str::trim)
+        .filter(|mime| mime.starts_with("text/") || matches!(*mime, "UTF8_STRING" | "STRING"))
+        .min_by_key(|mime| match *mime {
+            "text/plain;charset=utf-8" => 0,
+            mime if mime.starts_with("text/") => 1,
+            "UTF8_STRING" => 2,
+            _ => 3,
+        })?;
+    wl_paste(&["--no-newline", "--type", mime], 500)
+}
+
+fn wl_paste(args: &[&str], timeout_ms: u64) -> Option<String> {
+    let mut child = Command::new("wl-paste")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?;
+    match status {
+        Some(status) if status.success() => String::from_utf8(bytes).ok(),
+        _ => None,
+    }
+}
+
 fn bench_model(count: usize) -> Model {
     let fixture = fixture_model();
     let base = fixture
@@ -3902,6 +3983,14 @@ fn spool_capture(body: &str, reply_to: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appending_to_the_clipboard_keeps_a_single_separator() {
+        assert_eq!(join_clipboard(None, "二件目"), "二件目");
+        assert_eq!(join_clipboard(Some(""), "二件目"), "二件目");
+        assert_eq!(join_clipboard(Some("一件目"), "二件目"), "一件目\n二件目");
+        assert_eq!(join_clipboard(Some("一件目\n"), "二件目"), "一件目\n二件目");
+    }
 
     #[test]
     fn a_remembered_capture_outside_the_inbox_falls_back_to_the_newest_row() {
