@@ -23,6 +23,7 @@ use std::{
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
+use subtle::ConstantTimeEq;
 
 pub const MECHANISM_SSH: u8 = 1;
 pub const MAX_PENDING_CHALLENGES: u32 = 16;
@@ -523,7 +524,7 @@ pub fn recover(
 ) -> Result<OwnerCredential, Error> {
     let policy = tx.owner_policy()?;
     let expected = policy.recovery_hash.ok_or(Error::OwnerRecoveryInvalid)?;
-    if expected != recovery_hash(recovery_code) {
+    if !bool::from(expected.ct_eq(&recovery_hash(recovery_code))) {
         return Err(Error::OwnerRecoveryInvalid);
     }
     let mut credentials = tx.owner_credentials()?;

@@ -276,6 +276,14 @@ export class Node {
   }
 
   async peer(request, url, body) {
+    // The signed frame covers the canonical route, not an arbitrary query.
+    // Reject it so URL-based filtering cannot diverge from what is signed.
+    if (url.search !== "") {
+      return new Response("invalid peer request", {
+        status: 400,
+        headers: { "content-type": PEER, "cache-control": "no-store" },
+      });
+    }
     const result = rust.peer_handle(
       this.env.CLUSTER,
       this.env.NODE_ID,
@@ -294,7 +302,7 @@ export class Node {
     await this.storage.sync();
     return new Response(result.body, {
       status: result.status,
-      headers: { "content-type": PEER },
+      headers: { "content-type": PEER, "cache-control": "no-store" },
     });
   }
 

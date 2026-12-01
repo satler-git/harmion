@@ -153,7 +153,7 @@ pub(crate) fn verify(
     if !reader.remaining().is_empty() {
         return Err(VerifyError::Invalid);
     }
-    if namespace != harmion_protocol::owner::NAMESPACE.as_bytes() {
+    if namespace != harmion_protocol::owner::NAMESPACE.as_bytes() || !reserved.is_empty() {
         return Err(VerifyError::Invalid);
     }
     let material = match parse_key_blob(embedded_key) {

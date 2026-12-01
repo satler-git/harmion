@@ -415,10 +415,20 @@ impl Transaction for WorkerTransaction<'_> {
         epoch: LogEpoch,
         through: u64,
     ) -> Result<(), Error> {
+        // Re-insert on update so rowid order stays write order; latest_cursor
+        // selects the newest row by rowid.
         self.sql
             .execute(
-                "INSERT INTO membership_cursors(sender,epoch,through) VALUES(?,?,?)
-                 ON CONFLICT(sender,epoch) DO UPDATE SET through=excluded.through",
+                "DELETE FROM membership_cursors WHERE sender=?1 AND epoch=?2",
+                &[
+                    SqlValue::Blob(sender.0.to_vec()),
+                    SqlValue::Blob(epoch.0.to_vec()),
+                ],
+            )
+            .map_err(host_error)?;
+        self.sql
+            .execute(
+                "INSERT INTO membership_cursors(sender,epoch,through) VALUES(?,?,?)",
                 &[
                     SqlValue::Blob(sender.0.to_vec()),
                     SqlValue::Blob(epoch.0.to_vec()),
@@ -716,10 +726,20 @@ impl Transaction for WorkerTransaction<'_> {
     }
 
     fn set_cursor(&mut self, sender: NodeId, epoch: LogEpoch, through: u64) -> Result<(), Error> {
+        // Re-insert on update so rowid order stays write order; latest_cursor
+        // selects the newest row by rowid.
         self.sql
             .execute(
-                "INSERT INTO peer_cursors(sender,epoch,through) VALUES(?,?,?)
-                 ON CONFLICT(sender,epoch) DO UPDATE SET through=excluded.through",
+                "DELETE FROM peer_cursors WHERE sender=?1 AND epoch=?2",
+                &[
+                    SqlValue::Blob(sender.0.to_vec()),
+                    SqlValue::Blob(epoch.0.to_vec()),
+                ],
+            )
+            .map_err(host_error)?;
+        self.sql
+            .execute(
+                "INSERT INTO peer_cursors(sender,epoch,through) VALUES(?,?,?)",
                 &[
                     SqlValue::Blob(sender.0.to_vec()),
                     SqlValue::Blob(epoch.0.to_vec()),

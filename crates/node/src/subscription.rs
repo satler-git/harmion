@@ -436,5 +436,7 @@ impl Session {
 }
 
 fn count_visible(count: usize, before: bool, after: bool) -> usize {
-    count + usize::from(after) - usize::from(before)
+    count
+        .saturating_add(usize::from(after))
+        .saturating_sub(usize::from(before))
 }

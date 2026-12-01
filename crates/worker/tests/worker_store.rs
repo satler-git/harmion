@@ -724,3 +724,27 @@ fn provisioned_worker_exposes_only_the_read_only_admin_surface() {
     harmion_node::https_peer::verify_frame(&challenge, &signer(3).public_key()).unwrap();
     let _ = std::fs::remove_dir_all(&path);
 }
+
+#[test]
+fn latest_cursor_tracks_the_most_recent_write() {
+    let path = std::env::temp_dir().join(format!(
+        "harmion-worker-cursor-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    let mut store = WorkerStore::open(RusqliteHost::open(path.join("do.db")), identity()).unwrap();
+
+    store
+        .transaction(|tx| {
+            tx.set_cursor(node(2), LogEpoch([1; 32]), 1)?;
+            tx.set_cursor(node(2), LogEpoch([1; 32]), 5)?;
+            assert_eq!(tx.latest_cursor(node(2))?, Some((LogEpoch([1; 32]), 5)));
+            Ok(())
+        })
+        .unwrap();
+}

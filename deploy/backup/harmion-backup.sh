@@ -40,10 +40,14 @@ harmiond=${HARMIOND:-harmiond}
 keep=${HARMION_BACKUP_KEEP:-14}
 case "$keep" in
   '' | *[!0-9]*)
-    echo "harmion-backup: HARMION_BACKUP_KEEP must be a non-negative integer" >&2
+    echo "harmion-backup: HARMION_BACKUP_KEEP must be a positive integer" >&2
     exit 2
     ;;
 esac
+if [ "$keep" -lt 1 ]; then
+  echo "harmion-backup: HARMION_BACKUP_KEEP must be at least 1" >&2
+  exit 2
+fi
 kv_value_limit=26214400 # Workers KV: 25 MiB per value.
 kv_url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces/$HARMION_BACKUP_KV"
 
@@ -187,6 +191,8 @@ EOF
 printf '%s' "$listing" | jq -r '.result[].name' | sort -r | tail -n +$((keep + 1)) |
   while IFS= read -r old; do
     [ -n "$old" ] || continue
+    # Never delete the generation just uploaded.
+    [ "$old" = "$key" ] && continue
     old_encoded=$(jq -rn --arg key "$old" '$key | @uri')
     curl -fsS --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 5 \
       --request DELETE --config - "$kv_url/values/$old_encoded" <<EOF
