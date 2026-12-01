@@ -7,7 +7,7 @@ use harmion_client::{
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
     convert::Infallible,
     io,
@@ -28,6 +28,9 @@ const SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 const SESSION_IDLE: Duration = Duration::from_secs(10 * 60);
 /// How long a shutdown lets in-flight requests finish before closing them.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const CONNECTION_LIMIT: usize = 128;
+const REQUEST_LIMIT: usize = 16;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct State {
     client: Client,
@@ -39,6 +42,7 @@ pub(crate) struct State {
     signer: Option<SshSigner>,
     confirmer: Confirmer,
     enforce: bool,
+    request_slots: Arc<Semaphore>,
 }
 
 struct Access {
@@ -96,6 +100,7 @@ impl State {
                 signer,
                 confirmer,
                 enforce,
+                request_slots: Arc::new(Semaphore::new(REQUEST_LIMIT)),
             },
             link,
         ))
@@ -157,11 +162,11 @@ pub(crate) async fn run(
         bootstrap_ttl_secs = BOOTSTRAP_TTL.as_secs(),
         session_ttl_secs = SESSION_TTL.as_secs(),
         session_idle_secs = SESSION_IDLE.as_secs(),
-        max_connections = 16,
+        max_connections = CONNECTION_LIMIT,
         "admin UI listening"
     );
     let acceptor = TlsAcceptor::from(Arc::new(config));
-    let slots = Arc::new(Semaphore::new(16));
+    let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
     let mut connections = JoinSet::new();
     let (stop, connection_stop) = tokio::sync::watch::channel(false);
     let shutdown = shutdown_signal();
@@ -176,7 +181,10 @@ pub(crate) async fn run(
             incoming = listener.accept() => incoming?.0,
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
-            tracing::warn!(limit = 16, "connection limit reached; dropping connection");
+            tracing::warn!(
+                limit = CONNECTION_LIMIT,
+                "connection limit reached; dropping connection"
+            );
             continue;
         };
         let (acceptor, state) = (acceptor.clone(), state.clone());
@@ -185,7 +193,13 @@ pub(crate) async fn run(
             let _permit = permit;
             let _ = timeout(Duration::from_secs(150), async move {
                 let stream = tokio::select! {
-                    result = acceptor.accept(socket) => result,
+                    result = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(socket)) => match result {
+                        Ok(stream) => stream,
+                        Err(_) => {
+                            tracing::debug!("TLS handshake timed out");
+                            return;
+                        }
+                    },
                     _ = connection_stop.changed() => return,
                 };
                 let stream = match stream {
@@ -196,6 +210,8 @@ pub(crate) async fn run(
                     }
                 };
                 let conn = hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HANDSHAKE_TIMEOUT)
                     .max_headers(24)
                     .max_buf_size(16 * 1024)
                     .serve_connection(
@@ -305,6 +321,10 @@ fn header<'a>(request: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
 }
 
 async fn dispatch(state: &State, request: Request<Incoming>) -> Result<Response<Body>, StatusCode> {
+    let Ok(_request_permit) = state.request_slots.clone().try_acquire_owned() else {
+        tracing::warn!(status = 503, "request capacity exhausted");
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
     if header(&request, "host") != Some(state.host.as_str()) {
         tracing::warn!(reason = "host_mismatch", status = 400, "request rejected");
         return Err(StatusCode::BAD_REQUEST);

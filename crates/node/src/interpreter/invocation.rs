@@ -3,10 +3,10 @@ use crate::Error;
 use crate::access::{Credential, authenticate};
 use crate::application::Host;
 use crate::storage::{Store, read_content_graph};
-use harmion_domain::Life;
+use harmion_domain::{AttributeValue, Content, Life};
 use harmion_protocol::AppId;
 use harmion_protocol::interpreter::{
-    CONTRACT_VERSION, CallRequest, InvocationId, MAX_PROVIDER_MESSAGE_BYTES,
+    CONTRACT_VERSION, CallRequest, InvocationId, MAX_CALL_CONTENTS, MAX_PROVIDER_MESSAGE_BYTES,
     MAX_STREAM_INPUT_BYTES, ProviderContent, ProviderId, provider_content_json,
 };
 use serde_json::Value as Json;
@@ -33,6 +33,7 @@ pub struct PreparedCall {
 pub enum PrepareCallError {
     Call(Error),
     InputTooLarge { actual_bytes: u64, limit_bytes: u64 },
+    TooManyContents { count: usize, limit: usize },
 }
 
 /// Resolve a caller's fixed Content snapshots and the approved Provider in one
@@ -50,7 +51,9 @@ pub fn prepare_call(
     match prepare_call_bounded(store, host, credential, request, None) {
         Ok(prepared) => Ok(prepared),
         Err(PrepareCallError::Call(error)) => Err(error),
-        Err(PrepareCallError::InputTooLarge { .. }) => Err(Error::InterpreterInputTooLarge),
+        Err(PrepareCallError::InputTooLarge { .. } | PrepareCallError::TooManyContents { .. }) => {
+            Err(Error::InterpreterInputTooLarge)
+        }
     }
 }
 
@@ -150,7 +153,20 @@ fn prepare_call_in_tx(
     if manifest.contract_version != CONTRACT_VERSION {
         return Err(PrepareCallError::Call(Error::InterpreterUnavailable));
     }
+    if request.contents.len() > MAX_CALL_CONTENTS {
+        return Err(PrepareCallError::TooManyContents {
+            count: request.contents.len(),
+            limit: MAX_CALL_CONTENTS,
+        });
+    }
+    let budget = match stream_limit {
+        Some(limit) => limit as u64,
+        // Leave room for the invocation envelope; the WS frame cap remains
+        // authoritative for a non-streaming invoke.
+        None => (MAX_PROVIDER_MESSAGE_BYTES - 64 * 1024) as u64,
+    };
     let mut contents = Vec::with_capacity(request.contents.len());
+    let mut content_bytes = 0u64;
     for selection in &request.contents {
         let state = tx
             .token(selection.token)
@@ -169,37 +185,31 @@ fn prepare_call_in_tx(
         if !principal.app.grants.can_read(visible) {
             return Err(PrepareCallError::Call(Error::NotFound));
         }
-        contents.push(ProviderContent {
+        // Reject from a cheap raw-size estimate before cloning the Content.
+        // The exact serialized size is checked after the clone, so an
+        // underestimating estimate can overshoot the budget by at most one item.
+        let estimate = provider_content_estimate(visible);
+        if content_bytes.saturating_add(estimate) > budget {
+            return Err(PrepareCallError::InputTooLarge {
+                actual_bytes: content_bytes.saturating_add(estimate),
+                limit_bytes: budget,
+            });
+        }
+        let item = ProviderContent {
             content: provider_content_json(visible),
             conflict: snapshot.life == Life::Conflict,
-        });
-    }
-    let encoded =
-        serde_json::to_vec(&contents).map_err(|_| PrepareCallError::Call(Error::InvalidRequest))?;
-    let content_bytes = contents.iter().try_fold(0u64, |total, item| {
-        let bytes =
-            serde_json::to_vec(item).map_err(|_| PrepareCallError::Call(Error::InvalidRequest))?;
-        Ok::<u64, PrepareCallError>(total.saturating_add(bytes.len() as u64))
-    })?;
-    match stream_limit {
-        Some(limit) => {
-            if content_bytes > limit as u64 {
-                return Err(PrepareCallError::InputTooLarge {
-                    actual_bytes: content_bytes,
-                    limit_bytes: limit as u64,
-                });
-            }
+        };
+        let item_bytes = serde_json::to_vec(&item)
+            .map_err(|_| PrepareCallError::Call(Error::InvalidRequest))?
+            .len() as u64;
+        content_bytes = content_bytes.saturating_add(item_bytes);
+        if content_bytes > budget {
+            return Err(PrepareCallError::InputTooLarge {
+                actual_bytes: content_bytes,
+                limit_bytes: budget,
+            });
         }
-        None => {
-            // Leave room for the invocation envelope; the WS frame cap remains
-            // authoritative for a non-streaming invoke.
-            if encoded.len() > MAX_PROVIDER_MESSAGE_BYTES - 64 * 1024 {
-                return Err(PrepareCallError::InputTooLarge {
-                    actual_bytes: encoded.len() as u64,
-                    limit_bytes: (MAX_PROVIDER_MESSAGE_BYTES - 64 * 1024) as u64,
-                });
-            }
-        }
+        contents.push(item);
     }
     Ok(PreparedCall {
         caller,
@@ -361,9 +371,84 @@ impl InvocationTable {
     }
 }
 
+/// Cheap lower-bound estimate of `provider_content_json` for one Content.
+///
+/// This runs before the Content value is cloned. The exact serialized length is
+/// checked after the clone, so the estimate does not need to model JSON escaping;
+/// it only has to stop a request from cloning thousands of records.
+fn provider_content_estimate(content: &Content) -> u64 {
+    let mut total = content.body.len() as u64;
+    total = total.saturating_add(48); // id, fixed keys and punctuation
+    for kind in &content.kinds {
+        total = total.saturating_add(kind.len() as u64).saturating_add(4);
+    }
+    for (key, value) in &content.attributes {
+        total = total
+            .saturating_add(key.namespace.len() as u64)
+            .saturating_add(key.key.len() as u64)
+            .saturating_add(40)
+            .saturating_add(attribute_estimate(value));
+    }
+    total
+}
+
+fn attribute_estimate(value: &AttributeValue) -> u64 {
+    match value {
+        AttributeValue::Null => 4,
+        AttributeValue::Bool(_) => 5,
+        AttributeValue::Number(number) => number.to_string().len() as u64,
+        AttributeValue::String(text) => (text.len() as u64).saturating_add(2),
+        AttributeValue::Array(values) => values
+            .iter()
+            .map(|value| attribute_estimate(value).saturating_add(1))
+            .fold(2u64, u64::saturating_add),
+        AttributeValue::Object(values) => values
+            .iter()
+            .map(|(key, value)| {
+                (key.len() as u64)
+                    .saturating_add(4)
+                    .saturating_add(attribute_estimate(value))
+            })
+            .fold(2u64, u64::saturating_add),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harmion_domain::{AttributeKey, ContentId};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn content_estimate_counts_body_attributes_and_kinds() {
+        let content = Content {
+            id: ContentId([1; 32]),
+            body: "hello".into(),
+            attributes: BTreeMap::from([(
+                AttributeKey {
+                    namespace: "wiki".into(),
+                    key: "title".into(),
+                },
+                AttributeValue::Object(BTreeMap::from([(
+                    "tags".into(),
+                    AttributeValue::Array(vec![
+                        AttributeValue::Null,
+                        AttributeValue::Bool(true),
+                        AttributeValue::String("a long tag value".into()),
+                    ]),
+                )])),
+            )]),
+            kinds: BTreeSet::from(["wiki".to_string()]),
+        };
+        let estimate = provider_content_estimate(&content);
+        assert!(estimate >= "hello".len() as u64);
+        assert!(
+            estimate >= 48 + "wiki".len() as u64 + 2 + "wiki".len() as u64 + "title".len() as u64
+        );
+        assert!(estimate > 100, "nested attribute values are counted");
+        assert_eq!(attribute_estimate(&AttributeValue::Null), 4);
+        assert_eq!(attribute_estimate(&AttributeValue::Bool(false)), 5);
+    }
 
     fn invocation(id: u8, app: u8, provider: u8, deadline: i64) -> ActiveInvocation {
         ActiveInvocation {

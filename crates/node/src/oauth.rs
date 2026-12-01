@@ -121,7 +121,11 @@ fn pkce_digest(verifier: &str) -> Result<[u8; 32], Error> {
 }
 
 /// Native public clients register a literal loopback address and exact path/query.
-fn redirect_parts(redirect: &str) -> Result<(&str, &str), Error> {
+///
+/// The result is the canonical form of the whole redirect target, including the
+/// port. OAuth requires an exact match, and comparing only host and path lets a
+/// request deliver a code to a different local port.
+fn redirect_target(redirect: &str) -> Result<String, Error> {
     if redirect.len() > 2048
         || !redirect.bytes().all(|b| b.is_ascii_graphic())
         || redirect.contains(['\\', '#'])
@@ -134,7 +138,8 @@ fn redirect_parts(redirect: &str) -> Result<(&str, &str), Error> {
         Some(UrlHost::Ipv6(ip)) => ip.is_loopback(),
         _ => false,
     };
-    if !loopback
+    if parsed.scheme() != "http"
+        || !loopback
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.port() == Some(0)
@@ -147,28 +152,10 @@ fn redirect_parts(redirect: &str) -> Result<(&str, &str), Error> {
     {
         return Err(Error::InvalidRequest);
     }
-    let raw = redirect
-        .strip_prefix("http://")
-        .ok_or(Error::InvalidRequest)?;
-    let boundary = raw.find(['/', '?']).unwrap_or(raw.len());
-    let (authority, remainder) = raw.split_at(boundary);
-    let host_end = if authority.starts_with('[') {
-        authority.find(']').ok_or(Error::InvalidRequest)? + 1
-    } else {
-        authority.find(':').unwrap_or(authority.len())
-    };
-    let (host, port) = authority.split_at(host_end);
-    if host != parsed.host_str().ok_or(Error::InvalidRequest)?
-        || (!port.is_empty()
-            && port
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok())
-                .filter(|p| *p != 0)
-                .is_none())
-    {
-        return Err(Error::InvalidRequest);
-    }
-    Ok((host, remainder))
+    // `Url` removes the default port, lowercases the host and normalizes the
+    // path, so this compares the full target while accepting equivalent spellings
+    // of the same loopback URL. A non-default port remains part of the string.
+    Ok(parsed.to_string())
 }
 
 pub fn register(
@@ -190,7 +177,7 @@ pub(crate) fn register_client_in_tx(
     name: String,
     redirect: String,
 ) -> Result<Client, Error> {
-    redirect_parts(&redirect)?;
+    redirect_target(&redirect)?;
     if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
         return Err(Error::InvalidRequest);
     }
@@ -251,7 +238,7 @@ pub fn start(
             .oauth_client(request.client)?
             .ok_or(Error::InvalidRequest)?;
         active_app(tx, client.id, now)?;
-        if redirect_parts(&client.redirect)? != redirect_parts(&request.redirect)? {
+        if redirect_target(&client.redirect)? != redirect_target(&request.redirect)? {
             return Err(Error::InvalidRequest);
         }
         tx.prune_oauth(now)?;
@@ -261,7 +248,9 @@ pub fn start(
         let authorization = Authorization {
             request: host.random_bytes()?,
             client: client.id,
-            redirect: request.redirect,
+            // Always return the code to the redirect URI registered for the
+            // client, never to a URI supplied by this request.
+            redirect: client.redirect,
             challenge,
             state: request.state,
             grants: request.grants,
@@ -353,8 +342,11 @@ pub fn exchange(
         let now = host.now_micros();
         let digest = digest(b"code", code);
         let code = tx.oauth_code(digest)?.ok_or(Error::OAuthInvalidGrant)?;
+        let registered_redirect =
+            redirect_target(&code.redirect).map_err(|_| Error::OAuthInvalidGrant)?;
+        let presented_redirect = redirect_target(redirect).map_err(|_| Error::OAuthInvalidGrant)?;
         if code.client != client
-            || code.redirect != redirect
+            || registered_redirect != presented_redirect
             || code.expires_at <= now
             || !bool::from(code.challenge.ct_eq(&challenge))
             || code.generation != tx.grant_generation(client)?
@@ -539,5 +531,44 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn redirect_target_includes_the_port_and_path() {
+        let original = redirect_target("http://127.0.0.1:43123/callback?user=1").unwrap();
+        assert_eq!(
+            original,
+            redirect_target("http://127.0.0.1:43123/callback?user=1").unwrap()
+        );
+        assert_ne!(
+            original,
+            redirect_target("http://127.0.0.1:9999/callback?user=1").unwrap(),
+            "a different local port must not match"
+        );
+        assert_ne!(
+            original,
+            redirect_target("http://127.0.0.1:43123/other").unwrap(),
+            "a different path must not match"
+        );
+        assert_eq!(
+            redirect_target("http://127.0.0.1/callback").unwrap(),
+            redirect_target("http://127.0.0.1:80/callback").unwrap(),
+            "the default port and its omission are the same target"
+        );
+        assert!(redirect_target("http://[::1]:43123/callback").is_ok());
+    }
+
+    #[test]
+    fn redirect_target_rejects_non_loopback_userinfo_and_reserved_query() {
+        for redirect in [
+            "https://127.0.0.1:43123/callback",
+            "http://example.com/callback",
+            "http://user@127.0.0.1:43123/callback",
+            "http://127.0.0.1:43123/callback?code=1",
+            "http://127.0.0.1:0/callback",
+            "http://127.0.0.1:43123/callback#fragment",
+        ] {
+            assert!(redirect_target(redirect).is_err(), "{redirect}");
+        }
     }
 }

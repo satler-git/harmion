@@ -18,6 +18,10 @@ pub const MAX_PROVIDER_SCHEMA_BYTES: usize = 64 * 1024;
 pub const MAX_DEFAULT_QUERY_KINDS: usize = 32;
 pub const MAX_REGISTRATION_BYTES: usize = 160 * 1024;
 pub const MAX_CALL_REQUEST_BYTES: usize = 1024 * 1024;
+/// One call may name at most this many Contents. The request body is already
+/// bounded, but each selection can materialize up to one record, so an
+/// unbounded selection count amplifies a small request into many gigabytes.
+pub const MAX_CALL_CONTENTS: usize = 256;
 pub const MAX_CALL_INPUT_BYTES: usize = 128 * 1024;
 /// Streaming input is an additive v1 extension. It is negotiated per call by
 /// using the streaming frame API instead of the single-request `interpreter-call`

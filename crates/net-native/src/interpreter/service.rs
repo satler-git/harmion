@@ -30,13 +30,19 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+/// A Provider that stops reading must not grow the node's memory without bound.
+/// The bounded queue plus a send deadline applies backpressure and closes a
+/// connection that cannot drain its queue.
+const PROVIDER_QUEUE_DEPTH: usize = 16;
+const PROVIDER_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
 enum ProviderCommand {
     Send(Json),
     Close,
 }
 #[derive(Clone)]
 struct SenderEntry {
-    tx: mpsc::UnboundedSender<ProviderCommand>,
+    tx: mpsc::Sender<ProviderCommand>,
 }
 enum Outcome {
     Success {
@@ -144,7 +150,7 @@ impl Service {
         }
         drop(inner);
         for sender in closes {
-            let _ = sender.tx.send(ProviderCommand::Close);
+            let _ = sender.tx.try_send(ProviderCommand::Close);
         }
         for (waiter, outcome) in failed {
             let _ = waiter.send(outcome);
@@ -433,6 +439,18 @@ impl Service {
                     "accepted_bytes": accepted_bytes,
                 }),
             )),
+            Err(PrepareCallError::TooManyContents { count, limit }) => Ok(stream_error(
+                stream_id,
+                "stream_contents_limit_exceeded",
+                "streamed Provider input names too many Contents",
+                json!({
+                    "partial": true,
+                    "count": count,
+                    "limit": limit,
+                    "accepted_contents": accepted_contents,
+                    "accepted_bytes": accepted_bytes,
+                }),
+            )),
             Err(PrepareCallError::Call(error)) => Err(error.into()),
         }
     }
@@ -518,8 +536,16 @@ impl Service {
             inner.waiters.insert(id, out_tx);
             sender
         };
+        // Sending is part of the invocation budget: a Provider that reads slowly
+        // must not extend the call by one send timeout per chunk.
+        let send_deadline = tokio::time::Instant::now() + timeout;
         for message in messages {
-            if sender.tx.send(ProviderCommand::Send(message)).is_err() {
+            let sent = tokio::time::timeout_at(
+                send_deadline,
+                sender.tx.send(ProviderCommand::Send(message)),
+            )
+            .await;
+            if !matches!(sent, Ok(Ok(()))) {
                 self.abort_local(id);
                 return Err(harmion_node::Error::InterpreterUnavailable.into());
             }
@@ -602,7 +628,7 @@ impl Service {
             (sender, failed)
         };
         if let Some(sender) = sender {
-            let _ = sender.tx.send(ProviderCommand::Close);
+            let _ = sender.tx.try_send(ProviderCommand::Close);
         }
         for (_, waiter) in failed {
             let _ = waiter.send(Outcome::Unavailable);
@@ -615,7 +641,9 @@ impl Service {
         };
         inner.waiters.remove(&id);
         if let Some(sender) = inner.senders.get(&active.provider) {
-            let _ = sender.tx.send(ProviderCommand::Send(cancel_message(id)));
+            let _ = sender
+                .tx
+                .try_send(ProviderCommand::Send(cancel_message(id)));
         }
         Ok(true)
     }
@@ -626,7 +654,9 @@ impl Service {
         };
         inner.waiters.remove(&id);
         if let Some(sender) = inner.senders.get(&active.provider) {
-            let _ = sender.tx.send(ProviderCommand::Send(cancel_message(id)));
+            let _ = sender
+                .tx
+                .try_send(ProviderCommand::Send(cancel_message(id)));
         }
     }
     fn complete(
@@ -669,7 +699,7 @@ impl Service {
         if let Some(sender) = sender {
             let _ = sender
                 .tx
-                .send(ProviderCommand::Send(cancel_message(active.id)));
+                .try_send(ProviderCommand::Send(cancel_message(active.id)));
         }
         Ok(json!({"canceled":true}))
     }
@@ -740,7 +770,7 @@ impl Service {
         registration: harmion_node::interpreter::Registration,
     ) -> Result<(), Error> {
         let now = SystemHost.now_micros();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(PROVIDER_QUEUE_DEPTH);
         let (generation, replaced, failed) = {
             let mut inner = self.lock()?;
             let attached = inner.sessions.attach(provider_id, registration.app, now);
@@ -765,7 +795,7 @@ impl Service {
             (attached.session.generation, old_sender, failed)
         };
         if let Some(sender) = replaced {
-            let _ = sender.tx.send(ProviderCommand::Close);
+            let _ = sender.tx.try_send(ProviderCommand::Close);
         }
         for (_, waiter) in failed {
             let _ = waiter.send(Outcome::Unavailable);
@@ -776,13 +806,15 @@ impl Service {
             "name": registration.name,
             "contract_version": registration.contract_version,
         });
-        if tx
-            .send(ProviderCommand::Send(wire::rpc_result(
+        let sent = tokio::time::timeout(
+            PROVIDER_SEND_TIMEOUT,
+            tx.send(ProviderCommand::Send(wire::rpc_result(
                 &request_id,
                 attached,
-            )))
-            .is_err()
-        {
+            ))),
+        )
+        .await;
+        if !matches!(sent, Ok(Ok(()))) {
             return Err(harmion_node::Error::InterpreterUnavailable.into());
         }
         let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
@@ -867,7 +899,7 @@ impl Service {
     async fn handle_provider_text(
         &self,
         ws: &mut WsConnection,
-        tx: &mpsc::UnboundedSender<ProviderCommand>,
+        tx: &mpsc::Sender<ProviderCommand>,
         text: &str,
     ) -> Result<bool, Error> {
         let message = match wire::decode_rpc(text.as_bytes()) {
@@ -907,8 +939,12 @@ impl Service {
                     (wire::RPC_METHOD_NOT_FOUND, "method not found")
                 };
                 let error = wire::rpc_error(&id, code, message);
-                let _ = tx.send(ProviderCommand::Send(error));
-                Ok(true)
+                let sent = tokio::time::timeout(
+                    PROVIDER_SEND_TIMEOUT,
+                    tx.send(ProviderCommand::Send(error)),
+                )
+                .await;
+                Ok(matches!(sent, Ok(Ok(()))))
             }
             RpcMessage::Notification { .. } => Ok(true),
         }
@@ -1213,13 +1249,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provider_queue_is_bounded() {
+        let (tx, _rx) = mpsc::channel(PROVIDER_QUEUE_DEPTH);
+        for _ in 0..PROVIDER_QUEUE_DEPTH {
+            tx.try_send(ProviderCommand::Close).unwrap();
+        }
+        assert!(
+            tx.try_send(ProviderCommand::Close).is_err(),
+            "a Provider that does not read must not grow its queue"
+        );
+    }
+
+    #[test]
     fn name_narrowing_closes_only_disallowed_sessions() {
         let service = Service::new();
         let app = AppId([1; 32]);
         let allowed = ProviderId([2; 32]);
         let denied = ProviderId([3; 32]);
-        let (allowed_tx, mut allowed_rx) = mpsc::unbounded_channel();
-        let (denied_tx, mut denied_rx) = mpsc::unbounded_channel();
+        let (allowed_tx, mut allowed_rx) = mpsc::channel(PROVIDER_QUEUE_DEPTH);
+        let (denied_tx, mut denied_rx) = mpsc::channel(PROVIDER_QUEUE_DEPTH);
         {
             let mut inner = service.lock().unwrap();
             inner.sessions.attach(allowed, app, 1);

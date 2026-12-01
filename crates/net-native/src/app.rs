@@ -12,7 +12,7 @@ use harmion_node::{
 use harmion_protocol::*;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Value as Json, json};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{
@@ -25,6 +25,11 @@ use tokio_rustls::TlsAcceptor;
 use crate::export::Body;
 use crate::interpreter::{Service, switching_protocols, validate_upgrade};
 const DEADLINE: Duration = Duration::from_secs(60);
+/// Idle TCP/TLS connections are cheap to hold, so the connection cap is larger
+/// than the number of requests the node will process at once.
+const CONNECTION_LIMIT: usize = 128;
+const REQUEST_LIMIT: usize = 16;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct RequestContext<S> {
     store: SharedStore<S>,
@@ -33,6 +38,9 @@ struct RequestContext<S> {
     subscriptions: Arc<crate::subscriptions::Service>,
     interpreter: Arc<Service>,
     export_slot: Arc<Semaphore>,
+    /// Bounds request processing, not idle connections: a client that opens a
+    /// TLS connection and sends nothing must not consume a request slot.
+    request_slots: Arc<Semaphore>,
 }
 
 pub async fn serve<S: Store + Send + 'static>(
@@ -68,7 +76,7 @@ pub async fn serve_with_transport<S: Store + Send + 'static>(
         return Err(harmion_node::Error::InvalidRequest.into());
     }
     let acceptor = TlsAcceptor::from(Arc::new(identity.tls.app_server_config()?));
-    let slots = Arc::new(Semaphore::new(16));
+    let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
     let interpreter = store.interpreter.clone();
     let context = Arc::new(RequestContext {
         store,
@@ -77,6 +85,7 @@ pub async fn serve_with_transport<S: Store + Send + 'static>(
         subscriptions: Arc::new(crate::subscriptions::Service::new()),
         interpreter,
         export_slot: Arc::new(Semaphore::new(1)),
+        request_slots: Arc::new(Semaphore::new(REQUEST_LIMIT)),
     });
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -104,10 +113,14 @@ pub async fn serve_with_transport<S: Store + Send + 'static>(
                 while let Ok(Ok(())) = timeout(DEADLINE, progress.changed()).await {}
             };
             let serve = async {
-                let tls = acceptor.accept(tcp).await.map_err(transport)?;
+                let tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+                    .await
+                    .map_err(|_| Error::Timeout)??;
                 let service =
                     service_fn(move |request| respond(context.clone(), activity.clone(), request));
                 hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HANDSHAKE_TIMEOUT)
                     .max_headers(32)
                     .max_buf_size(16 * 1024)
                     .serve_connection(TokioIo::new(tls), service)
@@ -308,6 +321,12 @@ async fn respond<S: Store + Send + 'static>(
     activity: watch::Sender<()>,
     mut request: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
+    let Ok(_request_permit) = context.request_slots.clone().try_acquire_owned() else {
+        return Ok(response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"capacity"}),
+        ));
+    };
     if request.uri().query().is_some()
         || request.headers().get_all("host").iter().count() != 1
         || request.headers().get("host").and_then(|v| v.to_str().ok()) != Some(TLS_NAME)

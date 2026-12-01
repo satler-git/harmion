@@ -71,11 +71,11 @@ def flow(node, directory):
             app.close()
 
     state = "client-owned random state +%"
-    registered = node.cli("oauth-register", "Example app", "http://127.0.0.1/callback?x=y")
+    callback = "http://127.0.0.1:49152/callback?x=y"
+    registered = node.cli("oauth-register", "Example app", callback)
     client = registered["client_id"]
     assert registered["authorization_endpoint"] == origin + "/oauth/authorize"
     assert registered["token_endpoint"] == origin + "/oauth/token"
-    callback = "http://127.0.0.1:49152/callback?x=y"
     desired_grants = {"read": {"type": "kinds", "kinds": ["Note"]}, "write": None,
                       "manage_apps": False, "manage_nodes": False}
     params = {"response_type": "code", "client_id": client, "redirect_uri": callback,
@@ -115,6 +115,7 @@ def flow(node, directory):
         return json.loads(browser("/oauth/token", data, status=status))
 
     for invalid in [{"redirect_uri": callback.replace("/callback", "/other")},
+                    {"redirect_uri": callback.replace("49152", "49153")},
                     {"scope": "manage_apps"}, {"code_challenge_method": "plain"}]:
         browser("/oauth/authorize?" + urlencode({**params, **invalid}), status=400)
     assert authorize("deny")["error"] == ["access_denied"]

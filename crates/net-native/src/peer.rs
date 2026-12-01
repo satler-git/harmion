@@ -13,7 +13,7 @@ use harmion_node::{
 use harmion_protocol::*;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -69,6 +69,9 @@ pub(crate) fn validate_membership_page(
 }
 
 const DEADLINE: Duration = Duration::from_secs(15);
+const CONNECTION_LIMIT: usize = 128;
+const REQUEST_LIMIT: usize = 16;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 type Body = Full<Bytes>;
 
 pub async fn serve<S: Store + Send + 'static>(
@@ -77,7 +80,8 @@ pub async fn serve<S: Store + Send + 'static>(
     identity: Arc<TlsIdentity>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
-    let slots = Arc::new(Semaphore::new(16));
+    let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
+    let request_slots = Arc::new(Semaphore::new(REQUEST_LIMIT));
     let mut connections = tokio::task::JoinSet::new();
     loop {
         let (tcp, _) = tokio::select! {
@@ -97,15 +101,19 @@ pub async fn serve<S: Store + Send + 'static>(
         };
         let store = store.clone();
         let identity = identity.clone();
+        let request_slots = request_slots.clone();
         connections.spawn(async move {
             let _permit = permit;
             let result = timeout(DEADLINE, async {
                 let peers = store.run(|s| s.transaction(|tx| tx.peers())).await?;
                 let config = identity.peer_server_config(&peers)?;
-                let tls = TlsAcceptor::from(Arc::new(config))
-                    .accept(tcp)
-                    .await
-                    .map_err(transport)?;
+                let tls = timeout(
+                    HANDSHAKE_TIMEOUT,
+                    TlsAcceptor::from(Arc::new(config)).accept(tcp),
+                )
+                .await
+                .map_err(|_| Error::Timeout)?
+                .map_err(transport)?;
                 let certificate = tls
                     .get_ref()
                     .1
@@ -113,9 +121,17 @@ pub async fn serve<S: Store + Send + 'static>(
                     .and_then(|chain| chain.first())
                     .ok_or(Error::InvalidResponse)?
                     .to_vec();
-                let service =
-                    service_fn(move |request| respond(store.clone(), certificate.clone(), request));
+                let service = service_fn(move |request| {
+                    respond(
+                        store.clone(),
+                        certificate.clone(),
+                        request_slots.clone(),
+                        request,
+                    )
+                });
                 hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HANDSHAKE_TIMEOUT)
                     .max_headers(32)
                     .max_buf_size(16 * 1024)
                     .serve_connection(TokioIo::new(tls), service)
@@ -139,6 +155,7 @@ fn response(status: StatusCode, bytes: impl Into<Bytes>) -> Response<Body> {
 async fn respond<S: Store + Send + 'static>(
     store: SharedStore<S>,
     certificate: Vec<u8>,
+    request_slots: Arc<Semaphore>,
     request: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
     if request.method() != hyper::Method::POST
@@ -149,6 +166,9 @@ async fn respond<S: Store + Send + 'static>(
     {
         return Ok(response(StatusCode::BAD_REQUEST, "invalid peer request"));
     }
+    let Ok(_request_permit) = request_slots.try_acquire_owned() else {
+        return Ok(response(StatusCode::SERVICE_UNAVAILABLE, "peer capacity"));
+    };
     let body = match Limited::new(request.into_body(), MAX_PEER_BYTES)
         .collect()
         .await

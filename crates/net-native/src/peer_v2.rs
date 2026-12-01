@@ -24,7 +24,7 @@ use harmion_protocol::{
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -35,6 +35,9 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const DEADLINE: Duration = Duration::from_secs(45);
+const CONNECTION_LIMIT: usize = 128;
+const REQUEST_LIMIT: usize = 16;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTENT_TYPE: &str = "application/vnd.harmion.https-peer-v2";
 
 fn random_nonce() -> Result<Nonce, harmion_node::Error> {
@@ -92,7 +95,8 @@ pub async fn serve<S: Store + ChallengeStore + Send + 'static>(
 ) -> Result<(), Error> {
     let accepted_host = authority(&config.origin)?;
     let acceptor = TlsAcceptor::from(Arc::new(identity.app_server_config()?));
-    let slots = Arc::new(Semaphore::new(8));
+    let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
+    let request_slots = Arc::new(Semaphore::new(REQUEST_LIMIT));
     let mut connections = tokio::task::JoinSet::new();
     loop {
         let (tcp, _) = tokio::select! {
@@ -117,20 +121,27 @@ pub async fn serve<S: Store + ChallengeStore + Send + 'static>(
             accepted_host.clone(),
         );
         let acceptor = acceptor.clone();
+        let request_slots = request_slots.clone();
         connections.spawn(async move {
             let _permit = permit;
             let result = timeout(DEADLINE, async {
-                let tls = acceptor.accept(tcp).await.map_err(transport)?;
+                let tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+                    .await
+                    .map_err(|_| Error::Timeout)?
+                    .map_err(transport)?;
                 let service = service_fn(move |request| {
                     respond(
                         store.clone(),
                         signer.clone(),
                         config.clone(),
                         accepted_host.clone(),
+                        request_slots.clone(),
                         request,
                     )
                 });
                 hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HANDSHAKE_TIMEOUT)
                     .max_headers(32)
                     .max_buf_size(16 * 1024)
                     .serve_connection(TokioIo::new(tls), service)
@@ -148,6 +159,7 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
     signer: Arc<MembershipSigner>,
     config: Config,
     accepted_host: String,
+    request_slots: Arc<Semaphore>,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let path = request.uri().path().to_owned();
@@ -160,6 +172,9 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
     {
         return Ok(generic(StatusCode::BAD_REQUEST));
     }
+    let Ok(_request_permit) = request_slots.try_acquire_owned() else {
+        return Ok(generic(StatusCode::SERVICE_UNAVAILABLE));
+    };
     let limit = if path == CHALLENGE_PATH {
         harmion_protocol::https_peer::MAX_METADATA_BYTES
     } else {

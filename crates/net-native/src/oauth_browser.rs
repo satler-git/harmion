@@ -12,7 +12,7 @@ use harmion_node::{
 use harmion_protocol::{AppId, GrantSpec, hex, unhex};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -33,11 +33,16 @@ use url::{Url, form_urlencoded};
 type Body = Full<Bytes>;
 const MAX_FORM: usize = 16 * 1024;
 const TICKET_TTL: i64 = 120_000_000;
+/// Idle TLS connections must not consume request processing slots.
+const CONNECTION_LIMIT: usize = 128;
+const REQUEST_LIMIT: usize = 16;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Service {
     origin: String,
     tickets: Mutex<BTreeMap<[u8; 32], Ticket>>,
     provider_tickets: Mutex<BTreeMap<[u8; 32], ProviderTicket>>,
+    request_slots: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -71,6 +76,7 @@ pub fn configure<S: Store + Send + 'static>(
             origin: origin.clone(),
             tickets: Mutex::new(BTreeMap::new()),
             provider_tickets: Mutex::new(BTreeMap::new()),
+            request_slots: Arc::new(Semaphore::new(REQUEST_LIMIT)),
         }))
         .map_err(|_| invalid())?;
     Ok(origin)
@@ -148,7 +154,7 @@ pub async fn serve<S: Store + Send + 'static>(
         return Err(invalid().into());
     }
     let acceptor = TlsAcceptor::from(Arc::new(tls.server_config()?));
-    let slots = Arc::new(Semaphore::new(16));
+    let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
     let mut tasks = JoinSet::new();
     loop {
         let tcp = tokio::select! {
@@ -169,8 +175,13 @@ pub async fn serve<S: Store + Send + 'static>(
         tasks.spawn(async move {
             let _permit = permit;
             let result = timeout(Duration::from_secs(30), async {
-                let stream = acceptor.accept(tcp).await.map_err(transport)?;
+                let stream = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+                    .await
+                    .map_err(|_| Error::Timeout)?
+                    .map_err(transport)?;
                 hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HANDSHAKE_TIMEOUT)
                     .max_headers(32)
                     .max_buf_size(24 * 1024)
                     .serve_connection(
@@ -192,6 +203,12 @@ async fn handle<S: Store + Send + 'static>(
     state: Arc<Service>,
     mut request: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
+    let Ok(_request_permit) = state.request_slots.clone().try_acquire_owned() else {
+        return Ok(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+        ));
+    };
     if provided(&request, "host") != state.origin.strip_prefix("https://") {
         return Ok(error(StatusCode::BAD_REQUEST, "invalid_request"));
     }
@@ -955,6 +972,7 @@ fn provider_tickets_are_single_use_and_bounded_per_app() {
         origin: "https://127.0.0.1:8443".into(),
         tickets: Mutex::new(BTreeMap::new()),
         provider_tickets: Mutex::new(BTreeMap::new()),
+        request_slots: Arc::new(Semaphore::new(REQUEST_LIMIT)),
     };
     let app = AppId([1; 32]);
     let other = AppId([2; 32]);

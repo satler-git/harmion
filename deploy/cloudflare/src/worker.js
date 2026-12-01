@@ -25,6 +25,9 @@ const BODY_LIMITS = new Map([
   ["/internal/alarm", 0],
 ]);
 const ADMIN_BODY_LIMIT = 64 * 1024;
+// Bodies are buffered before the serialization queue. Bound the queue itself so
+// unauthenticated 4 MiB peer frames cannot fill the isolate while they wait.
+const MAX_QUEUED_REQUESTS = 8;
 const ADMIN_PATHS = [
   "/capabilities",
   "/overview",
@@ -168,6 +171,7 @@ export class Node {
     // globalThis.__harmionDo. Serialize handlers so an awaiting request cannot
     // overwrite that context while another handler resumes after an await.
     this.tail = Promise.resolve();
+    this.queueDepth = 0;
     this.state.blockConcurrencyWhile(async () => {
       const interval = Number(this.env.SYNC_INTERVAL_MS ?? "0");
       if (interval > 0 && (await this.state.storage.getAlarm()) === null) {
@@ -213,16 +217,28 @@ export class Node {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
     }
-    // Read a bounded body before taking the serialization slot: a slow client
-    // must not hold up every other operation on this Durable Object.
-    const body = await readBoundedBody(request, limit);
-    if (body === null) {
-      return new Response(JSON.stringify({ error: "payload_too_large" }), {
-        status: 413,
-        headers: { "content-type": JSON_TYPE },
+    // Bound the wait for the serialization slot before buffering the body: a
+    // slow client must not hold up every other operation on this Durable
+    // Object, and unauthenticated bodies must not accumulate without limit.
+    if (this.queueDepth >= MAX_QUEUED_REQUESTS) {
+      return new Response(JSON.stringify({ error: "busy" }), {
+        status: 503,
+        headers: { "content-type": JSON_TYPE, "retry-after": "1" },
       });
     }
-    return this.runExclusive(() => this.handle(request, url, body));
+    this.queueDepth += 1;
+    try {
+      const body = await readBoundedBody(request, limit);
+      if (body === null) {
+        return new Response(JSON.stringify({ error: "payload_too_large" }), {
+          status: 413,
+          headers: { "content-type": JSON_TYPE },
+        });
+      }
+      return await this.runExclusive(() => this.handle(request, url, body));
+    } finally {
+      this.queueDepth -= 1;
+    }
   }
 
   runExclusive(task) {

@@ -35,7 +35,7 @@ fn oauth_expiry_uses_persisted_deadlines_and_ipv6_loopback_callback() {
     use harmion_node::{access, oauth};
     let mut t = Test::new();
     let admin = t.admin.clone();
-    let registered = "http://[::1]/callback";
+    let registered = "http://[::1]:49152/callback";
     let callback = "http://[::1]:49152/callback";
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let challenge = oauth::pkce_challenge(verifier).unwrap();
@@ -48,6 +48,22 @@ fn oauth_expiry_uses_persisted_deadlines_and_ipv6_loopback_callback() {
         registered.into(),
     )
     .unwrap();
+    // The registered callback is port-exact: a different local port must not
+    // receive the authorization code.
+    assert!(matches!(
+        oauth::start(
+            &mut t.store,
+            &mut t.host,
+            oauth::Start {
+                client: client.id,
+                redirect: "http://[::1]:49153/callback".into(),
+                challenge: challenge.clone(),
+                state: "state".into(),
+                grants: read_write(),
+            },
+        ),
+        Err(Error::InvalidRequest)
+    ));
     let mut code = || {
         let authorization = oauth::start(
             &mut t.store,
