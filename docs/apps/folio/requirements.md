@@ -115,7 +115,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 
 ### 4.1 Content への割り当て
 
-- 1つの Content がページ・スニペット・スナップショットのいずれか。基本 kind は `wiki`、属性の namespace は `wiki`。雛形は通常のページに kind `template` を足して表す（§4.1 の補足）。
+- 1つの Content がページ・スニペット・スナップショットのいずれか。基本 kind は `wiki`、属性の namespace は `wiki`。テンプレートは通常のページに kind `template` を足して表す（§4.1 の補足）。
 - body は Markdown 本文（UTF-8、CommonMark + GFM の範囲）。リンクと埋め込みの式も body に含む。
 - 再利用・解釈する非 Markdown の文書（ledger ジャーナル、コード、SQL など）は、`type=snippet` の Content として保存し、ページから埋め込む（§5.4）。小さな説明用のコードブロックは通常のフェンスとしてインラインに置ける。
 - `wiki/type` でページ・スニペット・スナップショットを区別する。基本 kind は `wiki` とし、snippet はフェンス由来の追加 kind を持つ（§5.4）。
@@ -127,17 +127,19 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 | `schema` | 整数 | ○ | スキーマ版。v1 は `1` |
 | `title` | 文字列 | ○ | 表示タイトル。一意でなくてよい（§4.5）。定期ノートは期間の識別子 |
 | `tags` | 文字列の配列 | - | **使わない**（D-38）。既存データは保持するが、UI・検索・タグ画面の対象にしない |
-| `template` | 文字列 | - | 定期ノートの種類（`daily` / `weekly` / `monthly` / `yearly`）。[core の契約](../../core/requirements.md#35-定期ノートデイリー週次年次) |
+| `period` | 文字列 | - | 定期ノートの種類（`daily` / `weekly` / `monthly` / `yearly`）。[core の契約](../../core/requirements.md#35-定期ノートデイリー週次年次) |
+| `template` | 文字列 | - | 生成に使ったテンプレートの Content ID。定期ノートの種類ではない。[core の契約](../../core/requirements.md#35-定期ノートデイリー週次年次) |
 | `date` | 文字列 | - | 期間の識別子（`YYYY-MM-DD` など）。タイトルと同じ値にする |
 | `aliases` | 文字列の配列 | - | Folioリンク解決の別名 |
-| `created_at` | 整数（UTC µs） | - | アプリが初回保存時に設定 |
+| `created_at` | 整数（UTC µs） | - | ノードが read view で返す作成時刻。アプリは属性として書かない |
 | `workspace` | 文字列 | - | アプリ内の絞り込み用。権限境界ではない |
 | `format` | 文字列 | - | snippet の preset（`hledger` / `rust` / `ledger` など、`type=snippet`） |
 | `language` | 文字列 | - | シンタックスハイライト用の言語（`hledger` → `ledger`、`type=snippet`） |
 | `name` | 文字列 | - | snippet の名前（`type=snippet`） |
 | `filename` | 文字列 | - | snippet の元ファイル名（任意） |
 
-- 雛形は `kind=template, wiki` の Content として持つ（D-41）。通常のページとして開いて編集でき、一覧・検索にも出る。`template.name` / `template.for` は雛形の名前と用途を示す（[android-design.md](android-design.md#22-テンプレート)）。
+- 定期ノートは `wiki.period` で種類を、`wiki.date` で期間を持ち、`wiki.template` はテンプレートの Content ID だけを表す。`wiki.template_id` は持たない。`wiki.period` が無く `wiki.template=daily` を持つ旧データは互換のため読み、新しいページには書かない。
+- テンプレートは `kind=template, wiki` の Content として持つ（D-41）。通常のページとして開いて編集でき、一覧・検索にも出る。`template.name` / `template.for` はテンプレートの名前と用途を示す（[android-design.md](android-design.md#22-テンプレート)）。
 - snippet の Harmion kinds は `wiki` + フェンスで指定した kind。`hledger|ledger,free` のフェンスなら kinds は `wiki`, `ledger`, `free`。kind は所属と権限の単位で、`wiki/type` はアプリ内の分類。
 - `format` はフェンスの preset、`language` はシンタックスハイライト用の言語。kind は Content の kinds であり属性ではない。
 
@@ -461,9 +463,9 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 | FR-52 | レイアウトプリセットの保存・復元 | Should | 横並び / GUI のみ / エディタのみ |
 | FR-54 | wiki 固有構文の semantic tokens（必要に応じて） | Could | canonical fence / provider / kind が強調される |
 | FR-55 | コードスニペットの syntax highlight | Must | `language` に応じて強調され、未知の言語でも本文が読める |
-| FR-56 | デイリーノートの生成（雛形、ISO 日付タイトル、`wiki.template` / `wiki.date`） | Must | 「今日のデイリー」で無ければ作られ、日付リンクが解決する（D-7・D-15・D-41） |
+| FR-56 | デイリーノートの生成（テンプレート、ISO 日付タイトル、`wiki.period` / `wiki.date` / `wiki.template`） | Must | 「今日のデイリー」で無ければ作られ、日付リンクが解決する（D-7・D-15・D-41） |
 | FR-57 | デイリーノートのセクション合成（literal / include / collection / computed） | Must | `!{{ query }}` の結果が ID 順に出て、合成結果を保存しない（D-36・D-19） |
-| FR-58 | 雛形の変数置換（`{title}` / `{today}` / `{yesterday}` と書式） | Should | 生成時に置換し、ページには結果を保存する（D-37） |
+| FR-58 | テンプレートの変数置換（`{title}` / `{today}` / `{yesterday}` と書式） | Should | 生成時に置換し、ページには結果を保存する（D-37） |
 
 ## 7. 非機能要件
 
@@ -617,7 +619,7 @@ flowchart LR
 - IPC: Unix domain socket（0600）または stdio。既定で TCP を開かない。ピアの OS 資格情報を検査する。プロトコルは版付き JSON-RPC。
 - 起動: ユーザーごとに `wiki-server` を1つ。GUI/Neovim が接続し、なければ起動する。
 - 配布: `wiki` バイナリ（server / CLI）＋ GUI バイナリ＋ Neovim プラグイン。
-- Android: `wiki-core` の文書モデルを SDK（FFI）経由で使う。UI は Compose。IPC の代わりにプロセス内呼び出しにする（§15）。
+- Android: `wiki-core` の文書モデルを Folio 専用の FFI（`crates/folio-ffi`、UniFFI）経由で使う。UI は Compose。IPC の代わりにプロセス内呼び出しにする（§15）。SDK（`crates/client-ffi`）は文書解析を持たない。
 
 ## 11. 同期・競合の要件
 
@@ -743,7 +745,7 @@ wiki-export/
 | kind の any-kind 認可 | `wiki` を含むだけで他の kind を付けられる可能性 | アプリ側で kind ごとの Write を検査。プラットフォーム側の制約を要望 |
 | アプリから復元・削除競合の解決ができない | ゴミ箱・Undo が作れない | 削除確認を強くし、管理ツールへ誘導 |
 | アプリ向けの同期状態 API がない | 到達性の表示が限定的 | 購読状態と保存結果で表現 |
-| `created_at` がない | 作成日時を Harmion から取れない | `wiki/created_at` をアプリが設定 |
+| `created_at` がない | 作成日時を Harmion から取れない | ノードの receipt / read view を使い、旧ノードでは表示しない |
 | 初期の Query が Content ID 昇順のみ | 更新順のサーバーソートができない | クライアント側でソート |
 | Android ノードのライフサイクル API | 起動・常駐の扱いがアプリ依存 | 実装済み（Binder + 承認 UI）。アプリは SDK の connect を使う |
 | MCP の標準経路がない | 外部エージェント連携が別実装になる | v1 対象外。別プロセスのブリッジを将来検討 |
@@ -770,7 +772,7 @@ wiki-export/
 | Q14 | 競合 UX | ノードアプリの競合画面で解決。アプリは解決 UI を持たない（D-42・C-11） | 決定 |
 | Q15 | 検索実装 | ノードの SQLite FTS5 trigram＋短語フォールバック。端末内の索引は持たない（D-25） | 決定 |
 | Q16 | 配布形態 | `wiki` バイナリ＋GUI＋Neovim プラグイン | 未決 |
-| Q17 | Android UI | Compose。Desktop と同じ文書モデルを SDK 経由で使う | 決定（実装済み） |
+| Q17 | Android UI | Compose。Desktop と同じ文書モデルを Folio 専用の UniFFI（`crates/folio-ffi`）経由で使う | 決定（実装済み） |
 | Q18 | 複数 Folio | `wiki/workspace` 属性＋フィルタ（権限境界ではない） | 未決 |
 | Q19 | タイトル一意性 | 非一意＋曖昧解決 UI。定期ノートは期間の識別子 | 決定 |
 | Q20 | snippet を解釈の入力にする方法 | `source:` 引数で snippet を指定し、Query 結果に加える | 未決 |

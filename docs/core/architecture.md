@@ -77,6 +77,9 @@ workspaceの主要なビルド・依存境界を示す。
 | crates/local-web / harmion-local-web | ブラウザ用loopback TLS証明書発行 | なし |
 | crates/client / harmion-client | Rustのアプリ用SDK・Provider SDK・管理クライアント | protocol |
 | crates/mote-core / mote-core | Moteのcapture投影、属性、並び順、フィルタ、保存field | protocol |
+| crates/wiki-core / harmion-wiki-core | 文書のブロック解析、リンク、フェンス、正規形 | なし |
+| crates/client-ffi / harmion-sdk-native | Android SDK の JNI データプレーン（App API・購読・キャッシュ）。文書解析は持たない | client、protocol |
+| crates/folio-ffi / harmion-folio-ffi | Folio の文書セマンティクスを UniFFI で公開（`libfolio_core`）。Folio だけが使う | wiki-core |
 | apps/daemon / harmiond | nativeノードの構成・起動・設定 | node、store-sqlite、net-native |
 | apps/admin / harmion-admin | 所有者セッション、標準競合解決UI、管理操作 | client、local-web |
 | apps/cli / harmion | 管理・診断・export等のCLI | client |

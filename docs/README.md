@@ -55,6 +55,7 @@
 | [folio/daily-note.md](apps/folio/daily-note.md) | デイリーノートの要件 | 要件 |
 | [folio/android-design.md](apps/folio/android-design.md) | Folio Android の画面設計 | 設計 |
 | [folio/status.md](apps/folio/status.md) | Folio の実装状況（唯一の実装状況） | 実装済み |
+| [folio/core-boundary.md](apps/folio/core-boundary.md) | 文書セマンティクスを core と Kotlin のどちらに置くか | 設計 |
 
 Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書は実装開始時に作る。
 

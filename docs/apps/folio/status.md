@@ -24,8 +24,21 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 
 - `!` フェンスの解析（preset・language・kinds、正規形 `preset|kinds||id`）、`[[target|label]]`、`![[target]]`、`![provider(args)]`、`!{{ query }}`。
 - Markdown の見出し抽出、コードフェンスのマスク、リンク索引（outgoing・backlinks・2-hop）。
-- 文書ブロックモデル `Document` / `Block`（行範囲・バイト範囲・表セル・埋め込み）。Desktop は crate を直接、Android は FFI で使う。
-- 37 テストが通る（2026-11-29）。
+- 文書ブロックモデル `Document` / `Block`（行範囲・バイト範囲・表セル・埋め込み）。Desktop は crate を直接使う。
+- インライン span（太字・斜体・コード・`[[link]]`）と、フェンス・インラインコードを避けるリンク抽出。
+- 引用・箇条書き・インデント・リスト継続・行頭 Backspace の編集規則。
+- 81 テストが通る（2026-12-01）。
+
+### `crates/folio-ffi`
+
+- `wiki-core` の文書セマンティクスを UniFFI で公開する（`libfolio_core`、Kotlin package `org.harmion.folio.core`）。
+- `parse_document`、`normalize_body`、`inline_spans`、`parse_links`、`toggle_bullet` / `toggle_quote` / `indent_selection` / `backspace_outdent` / `continue_list`。オフセットは UTF-16 に変換して返す。
+- **Folio だけ**がリンクする。SDK（`crates/client-ffi`）は依存しない。
+
+### `crates/client-ffi`（Android SDK）
+
+- App API のデータプレーンだけ。文書解析・`wiki-core` 依存を持たない。
+- Mote と Folio が共有する。Folio は `:sdk` に加えて `libfolio_core` を同梱する。
 
 ### `apps/wiki-server`
 
@@ -99,31 +112,36 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | ホーム（デイリーのカード・最近・すべて）・すべてのページ（更新順/大きい順/孤立のセグメント、月見出し、リンク数）・ドロワー（アイコン付き、ホーム）・最後に開いたページの復帰 | `FolioApp.kt`、`FolioViewModel.kt`、`RecentStore.kt` |
 | 検索（購読済みページの即時検索、ページ/本文のグループ、Markdown 記号を除いた抜粋、空ページ、『X』を作る） | `Search.kt`、`FolioApp.kt` |
 | ページ面（大きなタイトル、日付・関連・リンク元のメタ行、関連/リンク元/リンク先、全件シート、未作成リンクの作成） | `PageChrome.kt`、`FolioApp.kt` |
-| デイリー（今日のデイリー、設定の雛形、ISO 日付タイトル、`wiki.template=daily` / `wiki.date`、前日/翌日。無い日は雛形から生成） | `SettingsStore.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
+| ページ内ドロワー（ホーム・検索・一覧・デイリー・テンプレート・同期・設定・新規）と、検索/一覧から開いたページの戻り先の保持 | `FolioApp.kt`、`FolioViewModel.kt` |
+| 本文タイトルのタップで変更（デイリーは除く）。上バーの重複タイトルを廃止 | `PageChrome.kt`、`FolioApp.kt` |
+| デイリー（今日のデイリー、設定のテンプレート、ISO 日付タイトル、`wiki.period=daily` / `wiki.date` / `wiki.template` = テンプレートの Content ID、前日/翌日。無い日はテンプレートから生成） | `SettingsStore.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | タイトル変更（`wiki.title`。デイリーの期間タイトルは変更しない） | `FolioViewModel.kt`、`PageChrome.kt` |
-| 雛形から作る（一覧・プレビュー、`{title}` / `{today}` / `{yesterday}` と strftime 風の書式） | `Template.kt`、`FolioApp.kt` |
-| プロパティ（折りたたみ、`user.*` の追加・編集・削除、`wiki.template` / `wiki.date` は読み取り専用） | `Page.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
+| テンプレートから作る（一覧・プレビュー、`{title}` / `{today}` / `{yesterday}` と strftime 風の書式） | `Template.kt`、`FolioApp.kt` |
+| プロパティ（折りたたみ、`user.*` だけを表で表示・追加・編集・削除。`wiki.*` と他アプリは出さない） | `Page.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | アバウト（バージョン、AboutLibraries とネイティブのライセンス） | `build.gradle.kts`、`FolioApp.kt` |
 | エディタ（文書1本、テキスト連続＋表/コード/埋め込みのウィジェット、下書きの即時保存・デバウンス・失敗表示・遠隔更新の検知） | `EditorDocument.kt`、`EditorTextRun.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
-| エディタの常設ツールバー（選択時は書式、カーソル時は折りたたみ・上下移動、undo/redo） | `EditorTextRun.kt`、`EditorHistory.kt`、`FolioApp.kt` |
+| エディタの常設ツールバー（選択時は書式、カーソル時は折りたたみ・上下移動、undo/redo、コードブロック挿入） | `EditorTextRun.kt`、`EditorHistory.kt`、`FolioApp.kt` |
 | アウトライナー（点のタップで折りたたみ、ツールバーと Alt+↑/↓ で兄弟内を上下移動） | `OutlineEdit.kt`、`LivePreview.kt`、`FolioApp.kt` |
 | 本文リンクのタップ（解決済みは開く、未作成は作る。コード内のリンクは除外） | `EditorTextRun.kt`、`OutlineEdit.kt` |
 | 文書全体の undo/redo（本文。Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y） | `EditorHistory.kt`、`FolioApp.kt` |
 | インラインのライブプレビュー（見出し・強調・コード・リンク・リスト・引用。カーソル行は生、他行は記号を隠す） | `LivePreview.kt` |
-| 引用（ツールバーで `>` を切替、編集中は ▎、読み面は左罫線） | `Outliner.kt`、`DocumentView.kt`、`LivePreview.kt` |
+| 引用（ツールバーで `>` を切替。空行でも付けられ、連続行のグループは core の `Quote` ブロックから取る） | `Outliner.kt`、`DocumentView.kt`、`LivePreview.kt`、`wiki-core` |
 | コードブロック（言語ラベル、行番号、コピー、行背景、フォーカス外のフェンス非表示、Highlights の18言語 + ledger） | `CodeHighlight.kt`、`CodeBlock.kt`、`FolioApp.kt` |
+| 入力が止まったときの再解析（新しく書いたコードフェンス・表・`![[...]]` をその場でウィジェット化） | `FolioApp.kt`、`EditorDocument.kt` |
 | リストの Enter 継続・空項目のアウトデント、Tab/Shift+Tab、行頭 Backspace（設定で Enter 継続を無効化） | `ListContinuation.kt`、`Outliner.kt`、`FolioApp.kt` |
 | 表エディタ（セル範囲の書き戻し、行・列・整列） | `TableEdit.kt`、`TableEditor.kt` |
 | 埋め込みのキャップ（折りたたみ／開く、ページで開く、取り込み先のその場編集、取り込みを解除、冒頭プレビュー、深さ3・循環の表示） | `DocumentView.kt`、`EmbeddedEditor.kt`、`FolioApp.kt` |
 | `[[` の補完（ページタイトル・『X』を作る）とツールバーの書式（太字・リンク・見出し・箇条書き・インデント/アウトデント） | `Completion.kt`、`Outliner.kt`、`EditorTextRun.kt`、`FolioApp.kt` |
-| 設定（デイリーの雛形、本文の文字の大きさ、箇条書きの自動継続、ノードの状態、アバウト） | `SettingsStore.kt`、`BodyTextSize.kt`、`FolioApp.kt` |
-| 保存時の `wiki.updated_at` 更新（一覧の月見出し・日付表示のため）と、`view` が `null` の保存を削除と扱わない修正 | `FolioViewModel.kt`、SDK `Session.kt` |
+| 設定（デイリーのテンプレート、本文の文字の大きさ、箇条書きの自動継続、ノードの状態、アバウト） | `SettingsStore.kt`、`BodyTextSize.kt`、`FolioApp.kt` |
+| 日時はノードの `created_at` / `updated_at` を読み、アプリは `wiki.updated_at` を書かない。`view` が `null` の保存は削除と扱わず、receipt の `edit_token` と `updated_at` を使う | `FolioViewModel.kt`、`Page.kt`、SDK `Session.kt` |
+| 本文末尾の改行の正規化（`wiki_core::normalize_body`。Android は `folio-ffi`、Desktop/Neovim は wiki-server から同じ関数） | `crates/wiki-core`、`crates/folio-ffi`、`apps/wiki-server` |
+| 作成時の `wiki.type` / `wiki.schema` | `FolioViewModel.kt` |
 | 下書きの永続化と復帰 | `DraftStore.kt` |
 | 購読キャッシュ（起動時とオフラインの表示、本文・リンク・検索・デイリー） | `Harmion.loadSaved`、`Session.observeCached`、`FolioViewModel.preloadCache`。表示は保存済みスナップショット、書込みは接続中のみ。保存済みの主体と接続先の node が違えば表示しない |
 | ページ削除（確認、ノード受理後に一覧・最近・下書きから除去） | `FolioViewModel.delete`、`DeletePageDialog` |
 | 競合（項目別の表示と、「解決」からノードアプリの競合画面を content_id 付きで開く） | `FolioApp.kt`、SDK `NodeConflicts.kt` |
 
-- 179 unit テストが通る（24クラス、2026-11-30）。CI は `:folio:lintDebug` も実行する。テストは純粋関数が中心で、`FolioViewModel` の保存・競合・下書き・削除の経路とダイアログの UI テストは無い。
+- 202 unit テストが通る（2026-12-01）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。`FolioViewModel` の保存・競合・下書き・削除の経路とダイアログの UI テストは無い。
 
 ### できないこと・未確認
 
@@ -133,17 +151,15 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - 購読ビューに更新 ID が無いため、古い保存の遅延エコーを遠隔更新と誤認し得る。下書きは1スロットだけで、ノードが遠隔更新後に受理した保存はアプリから取り消せない。
 - 検索は購読範囲のローカル検索。ノードの `search` は未接続（C-10）。Query 相当のフィルター（§24）は無い。
 - ノードが落ちている間は、最後に購読したスナップショットを表示する。編集は下書きに残るが、保存・作成・削除はノードに届くまで失敗する（D-43 の SDK キャッシュを接続した）。
-- アプリ内で雛形を作る・印を付ける入口が無い。雛形はノード側で作る。
 - 添付画像・PDF は未対応（C-9 の後）。
 - ページ削除はアプリから行え、確認のうえノードの受理後に一覧から消える。取り消しは無く、復元は管理ツールで行う。競合中のページは削除できない。
-- 表・コード・埋め込みのウィジェットは、テキスト行に新しく書いただけでは保存か再オープンまでウィジェットにならない。表ダイアログの未保存内容は回転で失われる。
-- 取り込み先のその場編集はフラグメント付きの取り込みが対象外。Desktop は未対応。保存競合は汎用のエラー表示で、取り込み UI は無い。
-- `#^block` 参照は未対応。補完のキーボード操作、`![[` / `!{{` の補完は未実装または未確認。
+- 表ダイアログの未保存内容は回転で失われる。入力したウィジェットは入力停止後に再解析される（2026-12-01）。
+- `#^block` 参照は未対応。補完のキーボード操作は未実装。`![[` は `[[` の補完として動く（`!` を残したまま `![[タイトル]]` になる。2026-12-01）。`!{{` の補完は未対応。
 - アウトライナーのドラッグ並べ替えは未実装（上下移動のみ）。複数項目にまたがる選択範囲の移動も未対応。
 - 折りたたみは1つのテキスト欄内の部分木だけ。表・埋め込みをまたぐ部分木は畳めない。
 - undo は本文のみで、プロパティ・折りたたみ状態・ページ移動は対象外。
 - コードの着色は `dev.snipme:highlights`（Apache-2.0）に委譲している。Rust/Kotlin/Java/Python/JavaScript/TypeScript/C/C++/C#/Go/Swift/Ruby/PHP/Bash/Dart/Perl/CoffeeScript と、JavaScript 文法を使う JSON に対応する。HTML/CSS/SQL/YAML/TOML はライブラリ非対応のためプレーンテキスト。`ledger`/`hledger` はライブラリに文法がないため、日付・状態・勘定科目・金額・`;` コメントだけの小さな専用ハイライタで補っている。コードブロックはフォーカス外ではフェンスを隠した CodeView、フォーカス中は生のフェンス付き CodeEditor を出す。高さが変わらないよう、CodeView はフェンス分の余白を確保する。
-- アプリが保存したページは `wiki.updated_at` を書くが、それ以前に作られたページは日付が無く、一覧の月見出しが平坦になる。
+- 日時はノードが返す `created_at` / `updated_at` を使う。それ以前のノードでは `wiki.updated_at` 属性へフォールバックし、どちらも無いページは日付が空で一覧の月見出しが平坦になる。
 - 実機の IME 挙動と、ダイアログ・Home の UI テストは未整備。
 
 ## 5. 残作業（roadmap の ID）
@@ -184,4 +200,32 @@ nix develop .#android --command bash -lc \
   'cd android && gradle :folio:testDebugUnitTest :folio:assembleDebug'
 ```
 
-- 2026-11-30: core 37、server 64 + 3、LSP 21 + 1、GUI 8（1 ignored）、Android 179 が通る。
+- 2026-12-01: core 81、folio-ffi 12、server 66 + 4、SDK native 14、Android 202 が通る。Mote の APK に `libfolio_core.so` と JNA が入らないことを確認。
+
+## 初回 UX 指摘の状態（2026-12-01）
+
+| 指摘 | 状態 |
+|---|---|
+| 本文末尾に改行を付ける | 修正済み（core `normalize_body` を保存経路で使用） |
+| `wiki.template` がテンプレート ID であるべき | 修正済み（`wiki.period` = 種類、`wiki.template` = テンプレートの Content ID、`wiki.template_id` は廃止。旧 `template=daily` は読む） |
+| テンプレートの既定・同梱 | 同梱しない（決定）。既定は `null`。ページメニューから `kind=template` を付与してテンプレートを作れる |
+| 空行で引用・箇条書き | 修正済み（core `edits` が空行に `> ` / `- ` を挿入） |
+| 普通のコードブロック | 修正済み（ツールバー + core `wrap_code_block`） |
+| 「本文なし」を出さない | 修正済み |
+| 複数行引用の表示 | 変更済み。連続する引用行を1本の 3dp バーとして描き、カーソル行は `>` を出す。実画面での確認は未実施 |
+| ページ内のフルメニュー | 修正済み（ページ画面にも drawer） |
+| 1 行目の高さ | 修正済み（見出しの `ParagraphStyle` 行高 32/28/26/24sp） |
+| タイトルのタップで変更 | 修正済み（`PageHeader` のタップ） |
+| frontmatter / プロパティ | 本文の `---` は解析しない（決定）。`user.*` だけを表で表示。テンプレートだけ frontmatter の `user.*` を新規ページの属性へコピーする |
+
+### テンプレート
+
+- 同梱テンプレートは置かない。ページメニューの「テンプレートにする」で `kind=template` を付与し、既存のテンプレート選択ダイアログから新規ページを作る。
+- テンプレート本文の先頭にある `--- ... ---` だけを解析し、`user.<key>: value` を新規ページの `user.*` 属性へコピーする。通常のページ本文の frontmatter は解析しない（[template.rs](../../../crates/wiki-core/src/template.rs)）。
+
+## core に移したもののテスト
+
+- `cargo test -p harmion-wiki-core`: 81 tests。各モジュール（inline、edits、editor、outline、completion、link graph、search、table、daily、properties）に直接テストがある。
+- `cargo test -p harmion-folio-ffi`: 12 tests。UTF-16 変換、編集操作、アウトライン、リンクグラフのハンドル、テンプレート、表のセル置換を FFI 境界で検証する。
+- `:folio:testDebugUnitTest`: 202 tests。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JNA 経由で実際の UniFFI を呼ぶ。Kotlin のラッパーだけをテストしているわけではない。
+- `:sdk` / `:mote` の unit test と APK build も通る。UI の見た目・IME・ジェスチャは引き続き instrumented test が必要。

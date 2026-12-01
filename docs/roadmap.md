@@ -53,7 +53,7 @@
 | D-38 | タグ | 属性タグ・タグ画面を持たない。**空のページへのリンクをタグとして扱う**（Scrapbox 式） | リンク元がそのまま「タグ付けされたページ」になる。FR-01/09/21/22 を読み替える |
 | D-39 | ナビゲーション | ページ中心・タブなし。左からのドロワー。ホーム（一覧）は持つ | ホームで一覧できる画面は残す。すべてのページはドロワーの奥 |
 | D-40 | 2-hop | 件数制限なし。共通リンク数で重み付け | 関連はページ本文の下に、スクロールで見える位置に置く |
-| D-41 | テンプレートの用途 | デイリー以外にもテンプレートを作れる。デイリーに使うテンプレートを指定できる | 雛形はページとして持つ（[daily-note.md](apps/folio/daily-note.md)） |
+| D-41 | テンプレートの用途 | デイリー以外にもテンプレートを作れる。デイリーに使うテンプレートを指定できる | テンプレートはページとして持つ（[daily-note.md](apps/folio/daily-note.md)） |
 | D-42 | 競合の解決 UI | 基盤（Android ノード・管理画面）を充実させ、アプリでは作らない | 解決はノードアプリの競合画面で行い、Folio は「解決」から開く。ノードアプリ側の画面を強化する（C-11）。本文はどれもテキストなので、アプリごとの解決画面は不要（[android-design.md](apps/folio/android-design.md)） |
 | D-43 | オフライン | SDK が共通の購読・オフラインキャッシュ API を提供し、各アプリはそれを使う | ノードが落ちていても読み書きを続ける。読み取りキャッシュは Rust SDK の永続化と Android SDK の保存先・認可主体の受け渡しで実装し、Mote は SDK を使う。未送信操作の永続化は未実装。2026-11-30 改訂 |
 | D-44 | 意味検索 | 後回しにする。全文検索を先に完成させ、試作の結果で判断する | C-10 は全文検索のみ（[search.md](core/search.md)） |
@@ -145,9 +145,9 @@ D-10 の判断は正しい。影響範囲は限られる。
 |---|---|---|---|---|
 | W-0 | 属性の名前空間と定期ノートの契約を決める | S | — | 完了（[core の要件](core/requirements.md#34-属性の名前空間) §3.4・§3.5）。`user` 名前空間と `wiki.template` / `wiki.date` |
 | W-1a | `import` を node バックエンドへ配線 | S | — | node モードで 501 を返さない（[store.rs:825](../apps/wiki-server/src/store.rs#L825) の許可リスト）。部分失敗をレポートし、再実行で重複しない |
-| W-1b | 取込: Obsidian 2 vault（958ページ）と Scrapbox 2 プロジェクト（93ページ） | M | W-0, W-1a | リンク名→タイトル解決、frontmatter→`user.*`、定期ノートは `wiki.template` / `wiki.date` で最後に入れる。`.trash` / `Templates` / `tpl` は除外。`Attachment` の画像は C-9 の後に含める |
+| W-1b | 取込: Obsidian 2 vault（958ページ）と Scrapbox 2 プロジェクト（93ページ） | M | W-0, W-1a | リンク名→タイトル解決、frontmatter→`user.*`、定期ノートは `wiki.period` / `wiki.date` で最後に入れる。`.trash` / `Templates` / `tpl` は除外。`Attachment` の画像は C-9 の後に含める |
 | W-2 | 取込後の整理（リンク修復・重複統合・タグ付与） | M | A-1, D-13 | 取込はそのまま入れ、整理は継続的に行う。まず機械的な候補列挙から |
-| W-3 | デイリーノート | M | D-7, D-15, U-1 | 雛形からの生成と「今日のデイリー」は Android で実装済み。短文ストリーム（Mote）から選別して1本にまとめる部分が残る（M-4）。`wiki.template=daily` と `wiki.date` を書く |
+| W-3 | デイリーノート | M | D-7, D-15, U-1 | テンプレートからの生成と「今日のデイリー」は Android で実装済み。短文ストリーム（Mote）から選別して1本にまとめる部分が残る（M-4）。`wiki.period=daily` と `wiki.date` を書き、テンプレートを使った場合は `wiki.template` に Content ID を入れる |
 | W-4 | 鮮度: 起動時スナップショットをやめ、ノードの Subscribe に繋ぐ | S–M | — | Android は SDK の購読を使う。Desktop は `watch` の long-poll のままで、[store.rs:120](../apps/wiki-server/src/store.rs#L120) の一括ロードを置き換える。ノード側の Subscribe/Resume は実装済み（[app-api.md](core/app-api.md#L113-L120)） |
 | W-5 | 添付画像・SVG の埋め込み表示 | S | — | GUI の既知ギャップ |
 | W-6 | 競合: 3-way マージ、アプリからの kind/delete 競合解決 | M | — | 複数端末で書く前に必要。それまでは後回し |

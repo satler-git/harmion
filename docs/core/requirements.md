@@ -77,11 +77,13 @@ OCR等はアプリの通常処理。Interpreterの利用は任意で、通常の
 
 定期ノートは kind を分けず、`wiki` 名前空間の属性で種類と期間を持つ。
 
-- `wiki.template` に `daily` / `weekly` / `monthly` / `yearly` のいずれかを置く。
+- `wiki.period` に種類を置く。`daily` / `weekly` / `monthly` / `yearly` のいずれか。
 - `wiki.date` に期間の識別子を置く。`daily` は `YYYY-MM-DD`、`weekly` は `YYYY-Www`、`monthly` は `YYYY-MM`、`yearly` は `YYYY`。
 - ページのタイトルは期間の識別子と同じ文字列にする。`[[2024-12-15]]` が定期ノートへ解決する。
-- ライブラリの既定の一覧では `wiki.template` を持つページを折りたたむ。検索と明示的な絞り込みでは対象にする。
-- デイリーノートの生成も同じ2属性を書く。過去に取り込んだ定期ノートと、生成したノートを同じ列で扱う。
+- `wiki.template` には、生成に使ったテンプレートの Content ID を置く。定期ノートの種類ではない。テンプレートを使わないページでは持たない。テンプレート ID 専用の属性（`wiki.template_id`）は持たない。
+- ライブラリの既定の一覧では `wiki.period` を持つページを折りたたむ。検索と明示的な絞り込みでは対象にする。
+- デイリーノートの生成も `wiki.period` と `wiki.date` を書き、テンプレートを使った場合は `wiki.template` にその Content ID を書く。過去に取り込んだ定期ノートと、生成したノートを同じ列で扱う。
+- 旧データとの互換: `wiki.period` が無いページでは、`wiki.template=daily` を種類のフォールバックとして読む。新しいページは `wiki.template` に種類を書かない。
 - 別 kind にしない理由: Wiki の読み出しと grant は kind 単位で、分けると対象と許可を二重に持つ。種類の区別は属性で足りる。読み取り専用のフィードとして分けたくなった時点で再検討する。
 
 ## 4. 競合・解決・削除
