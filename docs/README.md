@@ -79,7 +79,10 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | 文書 | 内容 |
 |---|---|
 | [implementation-review.md](records/implementation-review.md) | 実装レビューの台帳（`R` 番号の正本） |
+| [2026-12-01-folio-android-ux-review.md](records/2026-12-01-folio-android-ux-review.md) | Folio Android の UI/UX・仕様適合の調査（2026-12-01） |
+| [2026-12-01-folio-android-change-review.md](records/2026-12-01-folio-android-change-review.md) | Folio Android の現行変更（core 分離・UI 調整）のレビュー（2026-12-01） |
 | [2026-12-01-android-node-health.md](records/2026-12-01-android-node-health.md) | Android ノードの健全性・自動復旧と CI テスト範囲（2026-12-01） |
+| [2026-12-01-adversarial-security-review.md](records/2026-12-01-adversarial-security-review.md) | core・harmiond・Worker・Android の敵対的セキュリティ／堅牢性レビュー（2026-12-01） |
 | [implementation-progress.md](records/implementation-progress.md) | 2ノード同期までの実装記録 |
 | [review.md](records/review.md) | 仕様との照合レビュー |
 | [handoff-2026-11-20.md](records/handoff-2026-11-20.md) | 実用化改善の引継ぎ（2026-11-20） |

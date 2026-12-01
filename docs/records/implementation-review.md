@@ -679,3 +679,10 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - 追記（同日）: Folio Android を新しい書き込み経路へ移した。保存・タイトル変更・プロパティ・埋め込みは `wiki.updated_at` を書かず、一覧の日時は read view / receipt の `updated_at`（無ければ旧ノードの属性）を使う。保存の basis はキー入力時ではなく書き込みロック取得後に state から読み、直前の保存が返した `result.editToken` を次の basis にする。デバウンスの取り消しで飛行中の保存を捨てない（書き込みは viewModelScope の別ジョブ）。`saveAttempt` は本文変更・外部変更・エディタを閉じた後の追い書きを弾き、タイトルとプロパティは本文を送らない（本文の偽の候補を作らない）。「上書き」は `get` で新しい basis を取ってから書くので、競合ではなく本当に置き換える。下書きは `request_id` を保持し、再送・再起動・終了時の flush が同じ request を再送する。[FolioViewModel.kt](../../android/folio/src/main/java/org/harmion/folio/FolioViewModel.kt)・[DraftStore.kt](../../android/folio/src/main/java/org/harmion/folio/DraftStore.kt)・[Page.kt](../../android/folio/src/main/java/org/harmion/folio/Page.kt)
 - 追記の検証: `gradle :folio:testDebugUnitTest :folio:lintDebug`（187件。日時の view 優先と旧ノードのフォールバック2件を追加）、`:mote:compileDebugKotlin`、`:sdk:testDebugUnitTest` が成功。
 - 残り: 実機で2端末の同時編集と、同期中に保存が重なる状況を通していない。本文の `request_id` 再送は、応答が失われた後に同じ本文を再送した場合だけ receipt を引き当てる（新しい本文は新しい更新）。
+### R73 — 敵対的セキュリティ・堅牢性レビュー
+
+確認日: 2026-12-01。core、harmiond、Cloudflare Worker、Android node の4領域を独立に敵対的レビューした。Critical 0、High 5、Medium 15、Low 24。指摘、攻撃前提、修正案、既知残件の再評価は [2026-12-01-adversarial-security-review.md](2026-12-01-adversarial-security-review.md) に置く。コードは未修正。
+
+- High: OAuth redirect のポート無視（H-01）、認証前の接続スロット枯渇（H-02）、Provider 送信の無制限キュー（H-03）、Worker の未認証 body 滞留（H-04）、Interpreter 入力の実体化順序（H-05）。
+- 再評価: R64 の OAuth client 束縛は H-01 で悪化。R64 の `decode_app_json` と `connect-start` の 60回/分は未解消。R68 の staging 一意化は確認、symlink 検証は残る。
+- 未実施: 攻撃実行、負荷試験、実 Cloudflare / Android 実機での確認。
