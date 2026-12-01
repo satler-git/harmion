@@ -120,6 +120,14 @@ internal fun syncFailureLabel(code: String?): String =
         else -> "同期エラー"
     }
 
+/** Runtime failures carry the peer ID first; the UI only needs the class. */
+internal fun syncErrorLabel(raw: String?): String? {
+    val text = raw?.trim().orEmpty()
+    if (text.isEmpty()) return null
+    val code = text.substringAfterLast(": ", missingDelimiterValue = "")
+    return if (code.isEmpty()) text else syncFailureLabel(code)
+}
+
 /**
  * User-facing text for admin/App API failures. The SDK reports transport
  * status as `Http(403)`; showing that verbatim tells the user nothing.

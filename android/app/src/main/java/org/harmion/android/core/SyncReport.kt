@@ -3,27 +3,30 @@ package org.harmion.android.core
 import org.json.JSONObject
 
 /** Per-peer outcome of one manual sync call. */
-internal data class SyncOutcome(val synced: Int, val failed: Int)
+internal data class SyncOutcome(val synced: Int, val unreachable: Int, val failed: Int)
 
 /**
  * Reads the per-peer report returned by `sync_now`. A transport-level success
  * can still have failed every peer, so the UI must not show success without
  * looking at the report. Retired and conflicted peers are expected to be
- * skipped by the runtime and are not failures the user needs to fix.
+ * skipped by the runtime. Reachability failures are ordinary (nodes are not
+ * assumed to be online) and stay out of the error count.
  */
 internal fun readSyncOutcome(reply: JSONObject): SyncOutcome {
-    val peers = reply.optJSONObject("report")?.optJSONArray("peers") ?: return SyncOutcome(0, 0)
+    val peers = reply.optJSONObject("report")?.optJSONArray("peers") ?: return SyncOutcome(0, 0, 0)
     var synced = 0
+    var unreachable = 0
     var failed = 0
     for (index in 0 until peers.length()) {
         val peer = peers.optJSONObject(index) ?: continue
         when (peer.optString("error")) {
             "" -> synced++
             "membership" -> Unit
+            "timeout", "transport_error", "capacity" -> unreachable++
             else -> failed++
         }
     }
-    return SyncOutcome(synced, failed)
+    return SyncOutcome(synced, unreachable, failed)
 }
 
 /** What WorkManager should do after one background sync attempt. */

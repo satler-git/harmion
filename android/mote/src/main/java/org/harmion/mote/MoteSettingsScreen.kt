@@ -310,7 +310,7 @@ private fun SettingsSync(state: MoteUiState, onSync: () -> Unit) {
                 sync.lastSuccessAtMicros?.let {
                     Text("最終成功 ${formatSyncTime(it)}", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                 }
-                (sync.blockedMessage ?: sync.lastError)?.let {
+                sync.blockedMessage?.let {
                     Text(it, style = MaterialTheme.typography.labelSmall, color = colors.tertiary)
                 }
             }

@@ -13,6 +13,9 @@ pub struct SyncStatusView {
     pub blocked: Option<BlockReason>,
     pub inflight: Vec<String>,
     pub retrying: BTreeMap<String, u32>,
+    /// Peers that failed to be reached for several consecutive rounds. They
+    /// keep retrying with backoff; this is a warning, not an error.
+    pub unreachable: usize,
     pub last_trigger: Option<String>,
     pub last_round_at: Option<i64>,
     pub last_success_at: Option<i64>,

@@ -126,6 +126,7 @@ fun HomeScreen(
             result
                 .onSuccess { reply ->
                     val outcome = readSyncOutcome(reply)
+                    val total = outcome.synced + outcome.unreachable + outcome.failed
                     when {
                         outcome.failed > 0 -> {
                             phase = SyncActionPhase.Idle
@@ -135,7 +136,17 @@ fun HomeScreen(
                                     "同期できませんでした（${outcome.failed} 台で失敗）"
                                 } else {
                                     "一部の peer と同期できませんでした" +
-                                        "（${outcome.failed}/${outcome.synced + outcome.failed} 台）"
+                                        "（${outcome.failed}/$total 台）"
+                                }
+                        }
+                        outcome.unreachable > 0 -> {
+                            phase = SyncActionPhase.Idle
+                            feedbackIsError = false
+                            feedback =
+                                if (outcome.synced == 0) {
+                                    "接続できませんでした（${outcome.unreachable} 台）"
+                                } else {
+                                    "同期しました（${outcome.unreachable} 台に接続できません）"
                                 }
                         }
                         outcome.synced == 0 -> {
@@ -287,16 +298,18 @@ fun HomeScreen(
         item {
             HarmionCard {
                 SectionHeader("同期")
-                snapshot?.retrying?.let { if (it > 0) InfoRow("再試行待ち", "$it 台") }
                 snapshot?.lastSuccessAtMicros?.let {
                     InfoRow(
                         "最終成功",
                         formatMicrosWithClock(it),
                     )
                 }
+                snapshot?.unreachable?.takeIf { it > 0 }?.let {
+                    InfoRow("未接続の peer", "$it 台")
+                }
                 snapshot?.lastError?.let {
                     Text(
-                        it,
+                        syncErrorLabel(it) ?: it,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )

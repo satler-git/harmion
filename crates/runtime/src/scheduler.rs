@@ -17,6 +17,11 @@ use std::{
 };
 use tokio::time::Instant;
 
+/// Consecutive reachability failures before a peer is reported as unreachable.
+/// A single timeout is ordinary; only a peer that stays away for several rounds
+/// is worth telling the user about.
+const UNREACHABLE_AFTER_FAILURES: u32 = 3;
+
 /// Why sync was requested. The trigger is diagnostic only; it never bypasses
 /// the gate and never expands what is synchronized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -174,10 +179,19 @@ pub struct SchedulerState {
     pub blocked: Option<BlockReason>,
     pub inflight: Vec<String>,
     pub retrying: BTreeMap<String, u32>,
+    /// Peers whose latest consecutive attempts all failed for reachability
+    /// reasons. They keep retrying with backoff; this is a warning, not an error.
+    pub unreachable: usize,
     pub last_trigger: Option<String>,
     pub last_round_at: Option<i64>,
     pub last_success_at: Option<i64>,
+    /// The latest non-reachability failure. Reachability failures are normal
+    /// and never appear here.
     pub last_error: Option<String>,
+    /// The peer `last_error` belongs to, so another peer's success does not
+    /// clear it. Not part of the status JSON.
+    #[serde(skip)]
+    pub last_error_peer: Option<String>,
     pub rounds_completed: u64,
     pub rounds_failed: u64,
 }
@@ -190,6 +204,7 @@ impl SchedulerState {
             blocked: self.blocked.clone(),
             inflight: self.inflight.clone(),
             retrying: self.retrying.clone(),
+            unreachable: self.unreachable,
             last_trigger: self.last_trigger.clone(),
             last_round_at: self.last_round_at,
             last_success_at: self.last_success_at,
@@ -200,9 +215,19 @@ impl SchedulerState {
     }
 }
 
+/// The latest attempt's failure code, retained so status can tell ordinary
+/// reachability failures from failures that need attention.
+#[derive(Clone, Copy)]
+struct Retry {
+    failures: u32,
+    /// Consecutive reachability failures. A success or a real failure resets it.
+    reachability_streak: u32,
+    next: Instant,
+}
+
 #[derive(Default)]
 struct SyncSchedule {
-    retries: BTreeMap<NodeId, (u32, Instant)>,
+    retries: BTreeMap<NodeId, Retry>,
     inflight: BTreeSet<NodeId>,
     pending_saves: BTreeSet<NodeId>,
     pending_recovery: BTreeSet<NodeId>,
@@ -243,10 +268,10 @@ impl SyncSchedule {
         for node in peers {
             if self.inflight.contains(&node)
                 || self.ready.contains(&node)
-                || self.retries.get(&node).is_some_and(|(failures, next)| {
-                    *next > now
+                || self.retries.get(&node).is_some_and(|retry| {
+                    retry.next > now
                         && !self.pending_recovery.contains(&node)
-                        && (*failures != 0 || !self.pending_saves.contains(&node))
+                        && (retry.failures != 0 || !self.pending_saves.contains(&node))
                 })
             {
                 continue;
@@ -264,9 +289,33 @@ impl SyncSchedule {
         starting
     }
 
-    fn complete(&mut self, node: NodeId, failures: u32, next: Instant) {
+    fn complete(&mut self, node: NodeId, failures: u32, next: Instant, code: Option<&'static str>) {
         self.inflight.remove(&node);
-        self.retries.insert(node, (failures, next));
+        let reachability_streak = if code.is_some_and(is_reachability) {
+            self.retries
+                .get(&node)
+                .map_or(1, |retry| retry.reachability_streak.saturating_add(1))
+        } else {
+            0
+        };
+        self.retries.insert(
+            node,
+            Retry {
+                failures,
+                reachability_streak,
+                next,
+            },
+        );
+    }
+
+    /// Peers that stayed unreachable for several consecutive rounds. Only the
+    /// latest attempt counts: a success or a real failure resets the streak, so
+    /// this never accumulates over unrelated problems.
+    fn unreachable(&self) -> usize {
+        self.retries
+            .values()
+            .filter(|retry| retry.reachability_streak >= UNREACHABLE_AFTER_FAILURES)
+            .count()
     }
 }
 
@@ -395,6 +444,8 @@ impl Scheduler {
                     .iter()
                     .map(|node| harmion_protocol::hex(&node.0))
                     .collect();
+                state.retrying = retrying_of(&schedule);
+                state.unreachable = schedule.unreachable();
             }
             for node in started {
                 let store = store.clone();
@@ -408,8 +459,11 @@ impl Scheduler {
                 completed = rounds.join_next(), if !rounds.is_empty() => {
                     match completed {
                         Some(Ok((node, result))) => {
-                            let previous = schedule.retries.get(&node).map_or(0, |(failures, _)| *failures);
-                            let failed = match result {
+                            let previous = schedule
+                                .retries
+                                .get(&node)
+                                .map_or(0, |retry| retry.failures);
+                            let (failed, code) = match result {
                                 Ok(report) => {
                                     if previous != 0 {
                                         tracing::info!(peer = %harmion_protocol::hex(&node.0), "peer reconnected");
@@ -417,13 +471,21 @@ impl Scheduler {
                                     let mut state = state.lock().expect("scheduler state");
                                     state.rounds_completed = state.rounds_completed.saturating_add(1);
                                     state.last_success_at = Some(SystemHost.now_micros());
-                                    state.last_error = None;
+                                    // Only the peer that failed clears its own error; a
+                                    // healthy peer succeeding does not hide a real problem.
+                                    let node_hex = harmion_protocol::hex(&node.0);
+                                    if state.last_error_peer.as_deref().is_none()
+                                        || state.last_error_peer.as_deref() == Some(node_hex.as_str())
+                                    {
+                                        state.last_error = None;
+                                        state.last_error_peer = None;
+                                    }
                                     let _ = report;
-                                    0
+                                    (0, None)
                                 }
                                 Err(harmion_net_native::Error::Node(
                                     harmion_node::Error::PeerRetired | harmion_node::Error::MembershipConflict,
-                                )) => 0,
+                                )) => (0, None),
                                 Err(error) => {
                                     if previous == 0 {
                                         tracing::warn!(peer = %harmion_protocol::hex(&node.0), %error, "peer unavailable; retrying");
@@ -431,8 +493,12 @@ impl Scheduler {
                                     let code = failure_code(&error);
                                     let mut state = state.lock().expect("scheduler state");
                                     state.rounds_failed = state.rounds_failed.saturating_add(1);
-                                    state.last_error = Some(format!("{}: {code}", harmion_protocol::hex(&node.0)));
-                                    previous.saturating_add(1)
+                                    if !is_reachability(code) {
+                                        let node_hex = harmion_protocol::hex(&node.0);
+                                        state.last_error = Some(format!("{node_hex}: {code}"));
+                                        state.last_error_peer = Some(node_hex);
+                                    }
+                                    (previous.saturating_add(1), Some(code))
                                 }
                             };
                             let delay = base.saturating_mul(1u32 << failed.min(5)).min(Duration::from_secs(3600));
@@ -440,7 +506,7 @@ impl Scheduler {
                                 SystemHost.random_bytes().map(|bytes| [bytes[0], bytes[1]]).unwrap_or([0, 0]),
                             ) as u64 % 1000;
                             tracing::debug!(peer = %harmion_protocol::hex(&node.0), failures = failed, delay_ms = delay.as_millis() + u128::from(jitter), "next sync scheduled");
-                            schedule.complete(node, failed, Instant::now() + delay + Duration::from_millis(jitter));
+                            schedule.complete(node, failed, Instant::now() + delay + Duration::from_millis(jitter), code);
                             {
                                 let mut state = state.lock().expect("scheduler state");
                                 state.inflight = schedule
@@ -448,12 +514,8 @@ impl Scheduler {
                                     .iter()
                                     .map(|node| harmion_protocol::hex(&node.0))
                                     .collect();
-                                state.retrying = schedule
-                                    .retries
-                                    .iter()
-                                    .filter(|(_, (failures, _))| *failures > 0)
-                                    .map(|(node, (failures, _))| (harmion_protocol::hex(&node.0), *failures))
-                                    .collect();
+                                state.retrying = retrying_of(&schedule);
+                                state.unreachable = schedule.unreachable();
                             }
                         }
                         Some(Err(error)) => {
@@ -461,6 +523,7 @@ impl Scheduler {
                             let mut state = state.lock().expect("scheduler state");
                             state.rounds_failed = state.rounds_failed.saturating_add(1);
                             state.last_error = Some("sync task failed".into());
+                            state.last_error_peer = None;
                             schedule.inflight.clear();
                         }
                         None => {}
@@ -485,6 +548,23 @@ impl Scheduler {
             }
         }
     }
+}
+
+/// Peers with at least one consecutive failure, and how many.
+fn retrying_of(schedule: &SyncSchedule) -> BTreeMap<String, u32> {
+    schedule
+        .retries
+        .iter()
+        .filter(|(_, retry)| retry.failures > 0)
+        .map(|(node, retry)| (harmion_protocol::hex(&node.0), retry.failures))
+        .collect()
+}
+
+/// Failure classes that only mean the peer could not be reached in this round.
+/// They are retried with backoff but never reported as errors: Harmion does not
+/// assume every node stays online.
+pub(crate) fn is_reachability(code: &str) -> bool {
+    matches!(code, "timeout" | "transport_error" | "capacity")
 }
 
 /// Stable failure codes; never persist transport messages or payloads.
@@ -535,14 +615,58 @@ mod tests {
     }
 
     #[test]
+    fn only_reachability_codes_are_unreachable() {
+        for code in ["timeout", "transport_error", "capacity"] {
+            assert!(is_reachability(code), "{code}");
+        }
+        for code in [
+            "invalid_response",
+            "record_rejected",
+            "peer_retired",
+            "membership_conflict",
+            "unauthenticated",
+            "identity_mismatch",
+            "storage_error",
+            "sync_error",
+        ] {
+            assert!(!is_reachability(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_peer_becomes_unreachable_after_three_reachability_failures() {
+        let node = NodeId([1; 32]);
+        let now = Instant::now();
+        let mut schedule = SyncSchedule::default();
+        schedule.start_ready(BTreeSet::from([node]), false, now);
+
+        schedule.complete(node, 1, now, Some("timeout"));
+        assert_eq!(schedule.unreachable(), 0);
+        schedule.complete(node, 2, now, Some("transport_error"));
+        assert_eq!(schedule.unreachable(), 0);
+        schedule.complete(node, 3, now, Some("capacity"));
+        assert_eq!(schedule.unreachable(), 1);
+        schedule.complete(node, 4, now, Some("timeout"));
+        assert_eq!(schedule.unreachable(), 1);
+        // A real failure ends the streak: the next timeout starts over.
+        schedule.complete(node, 5, now, Some("record_rejected"));
+        assert_eq!(schedule.unreachable(), 0);
+        schedule.complete(node, 6, now, Some("timeout"));
+        assert_eq!(schedule.unreachable(), 0);
+        // A success clears it too.
+        schedule.complete(node, 0, now, None);
+        assert_eq!(schedule.unreachable(), 0);
+    }
+
+    #[test]
     fn schedule_backs_off_and_recovers() {
         let now = Instant::now();
         let peers: BTreeSet<NodeId> = [NodeId([1; 32]), NodeId([2; 32])].into_iter().collect();
         let mut schedule = SyncSchedule::default();
         assert_eq!(schedule.start_ready(peers.clone(), false, now).len(), 2);
         let retry = now + Duration::from_secs(30);
-        schedule.complete(NodeId([1; 32]), 1, retry);
-        schedule.complete(NodeId([2; 32]), 0, retry);
+        schedule.complete(NodeId([1; 32]), 1, retry, Some("timeout"));
+        schedule.complete(NodeId([2; 32]), 0, retry, None);
         // Neither the failed peer nor the successful one is due before `retry`.
         assert_eq!(schedule.start_ready(peers.clone(), false, now).len(), 0);
         // A recovery hint waits for interfaces to settle and then bypasses backoff.
@@ -571,10 +695,10 @@ mod tests {
             [a, b, c, d]
         );
         assert!(schedule.start_ready(peers.clone(), true, now).is_empty());
-        schedule.complete(a, 0, periodic_due);
+        schedule.complete(a, 0, periodic_due, None);
         assert_eq!(schedule.start_ready(peers.clone(), true, now), [e]);
 
-        schedule.complete(b, 0, periodic_due);
+        schedule.complete(b, 0, periodic_due, None);
         assert_eq!(schedule.start_ready(peers, true, now), [a]);
     }
 
@@ -585,7 +709,7 @@ mod tests {
         let now = Instant::now();
         let mut schedule = SyncSchedule::default();
         assert_eq!(schedule.start_ready(peers.clone(), false, now), [node]);
-        schedule.complete(node, 4, now + Duration::from_secs(3600));
+        schedule.complete(node, 4, now + Duration::from_secs(3600), Some("timeout"));
         schedule.request_recovery(now);
         assert!(
             schedule
@@ -596,8 +720,8 @@ mod tests {
             schedule.start_ready(peers.clone(), false, now + Duration::from_secs(2)),
             [node]
         );
-        assert_eq!(schedule.retries[&node].0, 4);
-        schedule.complete(node, 5, now + Duration::from_secs(3600));
+        assert_eq!(schedule.retries[&node].failures, 4);
+        schedule.complete(node, 5, now + Duration::from_secs(3600), Some("timeout"));
         assert!(
             schedule
                 .start_ready(peers, true, now + Duration::from_secs(3))
@@ -618,12 +742,12 @@ mod tests {
                 .start_ready(peers.clone(), false, now + Duration::from_secs(2))
                 .is_empty()
         );
-        schedule.complete(node, 3, now + Duration::from_secs(3600));
+        schedule.complete(node, 3, now + Duration::from_secs(3600), Some("timeout"));
         assert_eq!(
             schedule.start_ready(peers.clone(), false, now + Duration::from_secs(3)),
             [node]
         );
-        schedule.complete(node, 4, now + Duration::from_secs(3600));
+        schedule.complete(node, 4, now + Duration::from_secs(3600), Some("timeout"));
         assert!(
             schedule
                 .start_ready(peers, false, now + Duration::from_secs(4))
@@ -638,14 +762,14 @@ mod tests {
         let now = Instant::now();
         let mut schedule = SyncSchedule::default();
         schedule.start_ready(peers.clone(), false, now);
-        schedule.complete(node, 1, now + Duration::from_secs(3600));
+        schedule.complete(node, 1, now + Duration::from_secs(3600), Some("timeout"));
         schedule.request_recovery(now);
         schedule.request_recovery(now + Duration::from_secs(1));
         assert_eq!(
             schedule.start_ready(peers.clone(), false, now + Duration::from_secs(2)),
             [node]
         );
-        schedule.complete(node, 2, now + Duration::from_secs(3600));
+        schedule.complete(node, 2, now + Duration::from_secs(3600), Some("timeout"));
         schedule.request_recovery(now + Duration::from_secs(3));
         schedule.request_recovery(now + Duration::from_secs(20));
         assert!(
@@ -675,12 +799,12 @@ mod tests {
                 .start_ready(peers.clone(), false, now + Duration::from_secs(2))
                 .is_empty()
         );
-        schedule.complete(a, 3, now + Duration::from_secs(3600));
+        schedule.complete(a, 3, now + Duration::from_secs(3600), Some("timeout"));
         assert_eq!(
             schedule.start_ready(peers.clone(), false, now + Duration::from_secs(3)),
             [e]
         );
-        schedule.complete(b, 2, now + Duration::from_secs(3600));
+        schedule.complete(b, 2, now + Duration::from_secs(3600), Some("timeout"));
         assert_eq!(
             schedule.start_ready(peers, false, now + Duration::from_secs(4)),
             [a]
@@ -696,7 +820,7 @@ mod tests {
         let mut schedule = SyncSchedule::default();
 
         assert_eq!(schedule.start_ready(peers.clone(), false, now), [node]);
-        schedule.complete(node, 1, retry_due);
+        schedule.complete(node, 1, retry_due, Some("timeout"));
         assert!(schedule.start_ready(peers.clone(), true, now).is_empty());
         assert_eq!(schedule.start_ready(peers, false, retry_due), [node]);
     }

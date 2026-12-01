@@ -734,7 +734,7 @@ mod tests {
             restored.get(&attribute(ARCHIVED_AT)),
             Some(Value::Absent)
         ));
-        assert!(restored.get(&attribute(SNOOZED_UNTIL)).is_none());
+        assert!(!restored.contains_key(&attribute(SNOOZED_UNTIL)));
 
         let snoozed = snooze_fields(Some(1_700_000_000_000_002)).unwrap();
         assert!(matches!(

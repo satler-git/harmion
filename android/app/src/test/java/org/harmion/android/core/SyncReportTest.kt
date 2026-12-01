@@ -19,7 +19,17 @@ class SyncReportTest {
         val outcome = readSyncOutcome(report("", "io"))
 
         assertEquals(1, outcome.synced)
+        assertEquals(0, outcome.unreachable)
         assertEquals(1, outcome.failed)
+    }
+
+    @Test
+    fun reachabilityFailuresAreNotErrors() {
+        val outcome = readSyncOutcome(report("timeout", "transport_error", "capacity", ""))
+
+        assertEquals(1, outcome.synced)
+        assertEquals(3, outcome.unreachable)
+        assertEquals(0, outcome.failed)
     }
 
     @Test
@@ -27,6 +37,7 @@ class SyncReportTest {
         val outcome = readSyncOutcome(report("", "membership", ""))
 
         assertEquals(2, outcome.synced)
+        assertEquals(0, outcome.unreachable)
         assertEquals(0, outcome.failed)
     }
 
@@ -35,6 +46,7 @@ class SyncReportTest {
         val outcome = readSyncOutcome(JSONObject("""{"ok":true}"""))
 
         assertEquals(0, outcome.synced)
+        assertEquals(0, outcome.unreachable)
         assertEquals(0, outcome.failed)
     }
 
@@ -44,6 +56,7 @@ class SyncReportTest {
         val outcome = readSyncOutcome(JSONObject().put("report", JSONObject().put("peers", peers)))
 
         assertEquals(1, outcome.synced)
+        assertEquals(0, outcome.unreachable)
         assertEquals(0, outcome.failed)
     }
 

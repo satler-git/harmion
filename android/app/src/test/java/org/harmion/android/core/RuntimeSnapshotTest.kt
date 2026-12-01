@@ -27,6 +27,7 @@ class RuntimeSnapshotTest {
                         "blocked": {"code": "wifi_only", "message": "waiting"},
                         "inflight": ["peer-a", "peer-b"],
                         "retrying": {"peer-c": 2},
+                        "unreachable": 1,
                         "last_success_at": 123456789,
                         "last_error": "peer-c failed"
                       },
@@ -48,6 +49,7 @@ class RuntimeSnapshotTest {
         assertEquals("waiting", snapshot.syncBlockedMessage)
         assertEquals(listOf("peer-a", "peer-b"), snapshot.inflight)
         assertEquals(1, snapshot.retrying)
+        assertEquals(1, snapshot.unreachable)
         assertEquals(123456789L, snapshot.lastSuccessAtMicros)
         assertEquals("peer-c failed", snapshot.lastError)
         assertEquals(4096L, snapshot.databaseBytes)
@@ -80,6 +82,7 @@ class RuntimeSnapshotTest {
         assertNull(snapshot.syncBlockedMessage)
         assertTrue(snapshot.inflight.isEmpty())
         assertEquals(0, snapshot.retrying)
+        assertEquals(0, snapshot.unreachable)
         assertNull(snapshot.lastSuccessAtMicros)
         assertNull(snapshot.lastError)
         assertEquals(0L, snapshot.databaseBytes)

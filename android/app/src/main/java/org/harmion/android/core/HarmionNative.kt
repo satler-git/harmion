@@ -78,6 +78,7 @@ data class RuntimeSnapshot(
     val syncBlockedMessage: String?,
     val inflight: List<String>,
     val retrying: Int,
+    val unreachable: Int,
     val lastSuccessAtMicros: Long?,
     val lastError: String?,
     val databaseBytes: Long,
@@ -87,6 +88,7 @@ data class RuntimeSnapshot(
             val sync = json.optJSONObject("sync") ?: JSONObject()
             val blocked = sync.optJSONObject("blocked")
             val retrying = sync.optJSONObject("retrying")?.length() ?: 0
+            val unreachable = sync.optInt("unreachable", 0)
             val inflight =
                 sync.optJSONArray("inflight")?.let { array ->
                     (0 until array.length()).map { array.getString(it) }
@@ -104,6 +106,7 @@ data class RuntimeSnapshot(
                 syncBlockedMessage = blocked?.optString("message")?.ifEmpty { null },
                 inflight = inflight,
                 retrying = retrying,
+                unreachable = unreachable,
                 lastSuccessAtMicros =
                     if (sync.has("last_success_at") && !sync.isNull("last_success_at")) {
                         sync.optLong("last_success_at")
@@ -134,6 +137,7 @@ data class RuntimeSnapshot(
                 syncBlockedMessage = status.syncBlockedMessage,
                 inflight = emptyList(),
                 retrying = 0,
+                unreachable = 0,
                 lastSuccessAtMicros = status.lastSuccessAtMicros,
                 lastError = status.lastError,
                 databaseBytes = 0L,
