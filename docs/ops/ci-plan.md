@@ -1,6 +1,6 @@
 # CI/CD 実行プラン（2026-11-26 決定版）
 
-状態: 計画（未実装） / 前提: [shipping.md](shipping.md) の設計を、次の決定で具体化したもの
+状態: 実装済み（Rust・Android・Worker のテスト。path filter と action の SHA pin は未実装） / 前提: [shipping.md](shipping.md) の設計を、次の決定で具体化したもの
 
 ## 0. 決定事項
 
@@ -488,3 +488,19 @@ Phase 3 と 4 は Phase 1 の後に並行できる。最初の 1 週間で「`ha
 3. 最初のタグは `v0.1.0` でよいか（CI 整備後の最初のリリースを `v0.2.0` にするか）。
 4. Cachix（`satler.cachix.org`）へ `.#default` を push してよいか。
 5. 1Password の専用 vault 名は `harmion`、Worker の prod domain は `hub.satler.dev` のままでよいか。
+
+## 13. 2026-12-01 のテスト範囲
+
+`.github/workflows/ci.yml` は次のテストを PR と main で実行する。
+
+| job | 実行内容 |
+|---|---|
+| `rust` | `cargo fmt --check`、`cargo clippy --workspace --all-targets`、`cargo test --workspace --locked`。native・Android JNI・Worker の Rust 側を含む |
+| `android` | `:app` / `:sdk` / `:mote` / `:folio` の debug ビルド、4アプリの `testDebugUnitTest`、4アプリの `lintDebug` |
+| `worker` | wasm bridge と admin UI のビルド、`node --check` による Worker スクリプトの構文検査 |
+| `nix` | `nix build .#default`（harmiond・harmion・admin・mote・mote-hud） |
+
+Android の `:app` テストは、健全性モデル（バックオフ・再試行上限・状態監視の閾値）、
+status JSON の欠損処理、ネイティブ応答のエラー変換、同期レポートの集計、
+WorkManager の再試行判定を対象にする。`lintDebug` は API 29–33 で承認画面が
+クラッシュし得た `getLaunchedFromPackage()` の呼び出しも検出する。

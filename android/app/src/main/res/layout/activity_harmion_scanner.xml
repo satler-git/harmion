@@ -32,8 +32,7 @@
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="閉じる"
             android:scaleType="centerInside"
-            android:src="@drawable/ic_scanner_close"
-            android:tint="#FFFFFFFF" />
+            android:src="@drawable/ic_scanner_close" />
 
         <LinearLayout
             android:layout_width="0dp"
@@ -59,8 +58,7 @@
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="ライト"
             android:scaleType="centerInside"
-            android:src="@drawable/ic_scanner_torch"
-            android:tint="#FFFFFFFF" />
+            android:src="@drawable/ic_scanner_torch" />
     </LinearLayout>
 
     <LinearLayout

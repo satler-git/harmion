@@ -8,6 +8,7 @@ import android.content.Intent
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.CancellationException
 import org.harmion.android.HarmionApplication
 import org.harmion.android.R
 import org.harmion.android.core.NodeRuntimeController
@@ -21,15 +22,31 @@ class IssueCheckWorker(
     override suspend fun doWork(): Result {
         val application = applicationContext as? HarmionApplication ?: return Result.success()
         val controller: NodeRuntimeController = application.runtime
-        controller.acquire()
+        if (!controller.isInitialized) return Result.success()
+        controller.acquire(resetRetryBudget = false)
         return try {
-            if (!controller.ensureStarted()) return Result.success()
-            val conflicts = runCatching { countConflicts(controller) }.getOrDefault(0 to false)
+            if (!controller.ensureStarted()) {
+                // A node that cannot start may recover after the next process
+                // launch. Retry a few times, then wait for the periodic window.
+                return if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.success()
+            }
+            val conflicts =
+                try {
+                    countConflicts(controller)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    0 to false
+                }
             val storage = storageProblem(controller.snapshot.value?.lastError)
             notify(conflicts.first, conflicts.second, storage)
             Result.success()
+        } catch (cancel: CancellationException) {
+            throw cancel
         } catch (_: Throwable) {
-            Result.retry()
+            // A periodic worker must not retry forever; stop this round and let
+            // the next period try again.
+            if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.success()
         } finally {
             controller.release()
         }
@@ -112,5 +129,6 @@ class IssueCheckWorker(
     private companion object {
         const val CONFLICT_ID = 0x4842
         const val STORAGE_ID = 0x4843
+        const val MAX_ATTEMPTS = 3
     }
 }

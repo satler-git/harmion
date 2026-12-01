@@ -94,23 +94,27 @@ jobs:
             cd android
             gradle --no-daemon \
               -PharmionRustAbis=arm64-v8a \
-              :app:assembleDebug :sdk:assembleDebug :mote:assembleDebug :folio:assembleDebug
+              :app:assembleDebug :sdk:assembleDebug :mote:assembleDebug \
+              :folio:assembleDebug
           '
 
-      - name: SDK and Folio unit tests
+      - name: Android unit tests
         run: |
           set -euo pipefail
           nix develop .#android --command bash -euo pipefail -c '
             cd android
-            gradle --no-daemon -PharmionRustAbis=arm64-v8a :sdk:testDebugUnitTest :folio:testDebugUnitTest
+            gradle --no-daemon -PharmionRustAbis=arm64-v8a \
+              :app:testDebugUnitTest :sdk:testDebugUnitTest \
+              :mote:testDebugUnitTest :folio:testDebugUnitTest
           '
 
-      - name: SDK and Folio lint
+      - name: Android lint
         run: |
           set -euo pipefail
           nix develop .#android --command bash -euo pipefail -c '
             cd android
-            gradle --no-daemon -PharmionRustAbis=arm64-v8a :sdk:lintDebug :folio:lintDebug
+            gradle --no-daemon -PharmionRustAbis=arm64-v8a \
+              :app:lintDebug :sdk:lintDebug :mote:lintDebug :folio:lintDebug
           '
 
   worker:
@@ -133,4 +137,12 @@ jobs:
           nix develop --command bash -euo pipefail -c '
             cargo fetch --locked
             deploy/cloudflare/build.sh
+          '
+
+      - name: Check the Worker scripts
+        run: |
+          set -euo pipefail
+          nix develop --command bash -euo pipefail -c '
+            node --check deploy/cloudflare/src/worker.js
+            node --check deploy/cloudflare/src/host-api.js
           '

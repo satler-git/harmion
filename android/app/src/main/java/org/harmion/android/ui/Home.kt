@@ -52,12 +52,14 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import org.json.JSONObject
+import org.harmion.android.core.NodePhase
 import org.harmion.android.core.NodeRuntimeController
 import org.harmion.android.core.SyncBlockCode
 import org.harmion.android.core.RuntimeSnapshot
+import org.harmion.android.core.readSyncOutcome
 import org.harmion.android.ui.theme.HarmionSuccess
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -72,6 +74,17 @@ fun HomeScreen(
     var feedback by remember { mutableStateOf<String?>(null) }
     var feedbackIsError by remember { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
+    val health by controller.health.collectAsStateWithLifecycle()
+    var recovering by remember { mutableStateOf(false) }
+
+    fun recover() {
+        if (recovering) return
+        recovering = true
+        scope.launch {
+            runCatching { controller.restart() }
+            recovering = false
+        }
+    }
 
     val running = snapshot?.running == true
     // sync.enabled in the status snapshot is fixed at runtime start. Use the
@@ -88,6 +101,8 @@ fun HomeScreen(
     val inFlight = snapshot?.inflight?.isNotEmpty() == true
     val statusTitle =
         when {
+            health.phase == NodePhase.STARTING -> "起動しています"
+            health.phase == NodePhase.FAILED -> "起動できません"
             !running -> "停止中"
             autoSyncOff -> "手動同期のみ"
             blocked != null -> "同期を待機中"
@@ -218,6 +233,31 @@ fun HomeScreen(
                             contentColor = MaterialTheme.colorScheme.onSurface,
                             icon = Icons.Rounded.Storage,
                         )
+                    }
+                    if (health.phase == NodePhase.FAILED) {
+                        Button(
+                            onClick = { recover() },
+                            enabled = !recovering,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (recovering) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Text(
+                                if (recovering) "再試行しています…" else "再試行",
+                                modifier = Modifier.padding(start = 8.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -397,30 +437,6 @@ private fun SyncActionButton(
             }
         }
     }
-}
-
-private data class SyncOutcome(val synced: Int, val failed: Int)
-
-/**
- * Manual sync returns a report per peer. A call that succeeds at the transport
- * level can still have failed every peer, so the UI must not show the green
- * success state without reading the report.
- */
-private fun readSyncOutcome(reply: JSONObject): SyncOutcome {
-    val peers = reply.optJSONObject("report")?.optJSONArray("peers") ?: return SyncOutcome(0, 0)
-    var synced = 0
-    var failed = 0
-    for (index in 0 until peers.length()) {
-        val peer = peers.optJSONObject(index) ?: continue
-        when (peer.optString("error")) {
-            "" -> synced++
-            // Retired and conflicted peers are expected to be skipped by the
-            // runtime; they are not a sync failure the user needs to fix.
-            "membership" -> Unit
-            else -> failed++
-        }
-    }
-    return SyncOutcome(synced, failed)
 }
 
 private const val SUCCESS_DISPLAY_MILLIS = 2_800L

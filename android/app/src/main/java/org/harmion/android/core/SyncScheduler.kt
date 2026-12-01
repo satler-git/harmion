@@ -1,6 +1,7 @@
 package org.harmion.android.core
 
 import android.content.Context
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -10,6 +11,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.harmion.android.HarmionApplication
@@ -48,6 +50,7 @@ object SyncScheduler {
                 TimeUnit.MINUTES,
             )
                 .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
         manager.enqueueUniquePeriodicWork(
             PERIODIC_WORK,
@@ -58,7 +61,10 @@ object SyncScheduler {
 
     /** One-off pass, for example after the network came back. */
     fun requestImmediate(context: Context) {
-        val request = OneTimeWorkRequestBuilder<SyncWorker>().build()
+        val request =
+            OneTimeWorkRequestBuilder<SyncWorker>()
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+                .build()
         WorkManager.getInstance(context).enqueueUniqueWork(
             IMMEDIATE_WORK,
             androidx.work.ExistingWorkPolicy.REPLACE,
@@ -78,12 +84,50 @@ class SyncWorker(
         val decision = application.policy.evaluate()
         controller.applyPolicy(decision)
         if (!decision.permitted) return@withContext Result.success()
-        controller.acquire()
+        controller.acquire(resetRetryBudget = false)
         try {
-            if (!controller.ensureStarted()) return@withContext Result.retry()
-            // Gate-respecting: a periodic wake-up must not override the policy.
-            runCatching { controller.syncGated() }
-            Result.success()
+            val started = controller.ensureStarted()
+            val error =
+                if (!started) {
+                    null
+                } else {
+                    try {
+                        // Gate-respecting: a periodic wake-up must not override
+                        // the policy.
+                        controller.syncGated()
+                        null
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (failure: Throwable) {
+                        failure
+                    }
+                }
+            val code =
+                when {
+                    !started -> "start_failed"
+                    error is NativeFailure -> error.code
+                    error != null -> "bridge"
+                    else -> null
+                }
+            when (
+                SyncWorkerPolicy.decide(
+                    initialized = true,
+                    permitted = true,
+                    started = started,
+                    errorCode = code,
+                    attempt = runAttemptCount,
+                )
+            ) {
+                SyncWorkerOutcome.SUCCESS -> Result.success()
+                SyncWorkerOutcome.RETRY -> Result.retry()
+                SyncWorkerOutcome.FAILURE -> {
+                    // WorkManager never re-enqueues a periodic request that
+                    // returned failure. Stop this period's retries and let the
+                    // next period (or the user) try again instead of silently
+                    // killing background sync.
+                    Result.success()
+                }
+            }
         } finally {
             controller.release()
         }

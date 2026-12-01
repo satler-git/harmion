@@ -570,6 +570,33 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_second_start_does_not_poison_the_runtime() {
+        let base = Base::new();
+        let root = base.0.join("node");
+        let root = root.to_str().unwrap();
+        assert_eq!(parse(&initialize(root, ""))["ok"], true);
+
+        let first = parse(&start(root, &offline()));
+        assert_eq!(first["ok"], true, "{first}");
+        let handle = first["handle"].as_u64().unwrap();
+
+        // A second writer must fail without registering a handle.
+        let second = parse(&start(root, &offline()));
+        assert_eq!(second["ok"], false, "{second}");
+        assert_eq!(second["error"]["code"], "io");
+
+        // The failed attempt must not disturb the first runtime, and after it
+        // stops a fresh start must work again.
+        assert_eq!(parse(&status(handle))["ok"], true);
+        assert_eq!(parse(&stop(handle))["stopped"], true);
+
+        let restarted = parse(&start(root, &offline()));
+        assert_eq!(restarted["ok"], true, "{restarted}");
+        let restarted_handle = restarted["handle"].as_u64().unwrap();
+        assert_eq!(parse(&stop(restarted_handle))["stopped"], true);
+    }
+
+    #[test]
     fn invalid_inputs_are_rejected_with_codes() {
         let base = Base::new();
         let root = base.0.join("node");

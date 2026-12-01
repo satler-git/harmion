@@ -225,8 +225,8 @@ private fun MainScaffold(
         val status =
             when {
                 !running -> "停止中"
-                snapshot?.syncBlockedCode != null -> "同期待機"
-                !snapshot?.inflight.isNullOrEmpty() -> "同期中"
+                snapshot.syncBlockedCode != null -> "同期待機"
+                !snapshot.inflight.isNullOrEmpty() -> "同期中"
                 else -> "稼働中"
             }
         RuntimeSettings.writeWidgetState(context, status, snapshot?.peers ?: 0)

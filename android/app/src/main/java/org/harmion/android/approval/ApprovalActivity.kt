@@ -113,8 +113,16 @@ class ApprovalActivity : FragmentActivity() {
             runCatching { window.setHideOverlayWindows(true) }
         }
         val pending = token?.let { ApprovalRegistry.peek(it) }
-        @Suppress("DEPRECATION")
-        val launchedFrom = getLaunchedFromPackage()
+        // getLaunchedFromPackage() is API 34+. On older releases the referrer is
+        // the only public way to see the launching package; without it the
+        // approval screen would crash on the supported API 29-33 range.
+        val launchedFrom =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                getLaunchedFromPackage()
+            } else {
+                @Suppress("DEPRECATION")
+                referrer?.takeIf { it.scheme == "android-app" }?.host
+            }
         error =
             when {
                 connectionId == null || token == null || pending == null ->

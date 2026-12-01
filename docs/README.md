@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-11-30
+最終更新: 2026-12-01
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md#L79) は入口だけを持つ。
 
@@ -78,6 +78,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | 文書 | 内容 |
 |---|---|
 | [implementation-review.md](records/implementation-review.md) | 実装レビューの台帳（`R` 番号の正本） |
+| [2026-12-01-android-node-health.md](records/2026-12-01-android-node-health.md) | Android ノードの健全性・自動復旧と CI テスト範囲（2026-12-01） |
 | [implementation-progress.md](records/implementation-progress.md) | 2ノード同期までの実装記録 |
 | [review.md](records/review.md) | 仕様との照合レビュー |
 | [handoff-2026-11-20.md](records/handoff-2026-11-20.md) | 実用化改善の引継ぎ（2026-11-20） |

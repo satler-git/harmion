@@ -1,8 +1,9 @@
 # Harmion for Android — 設計・実装状態
 本ドキュメントは [android-node.md](requirements.md) の要求に対するAndroid固有の設計判断と、
 現時点の実装範囲・既存仕様との差分をまとめる。要求文書を置き換えるものではない。
-最終更新: 2026-11-26。ノード本体・SDK・所有者承認・M3 Expressive UI・
-アプリ認可管理・競合解決・ウィジェット・通知・回復コード再登録/再発行まで実装。
+最終更新: 2026-12-01。ノード本体・SDK・所有者承認・M3 Expressive UI・
+アプリ認可管理・競合解決・ウィジェット・通知・回復コード再登録/再発行・
+起動失敗の自動再試行と状態監視による再起動まで実装。
 x86_64 API 36 エミュレータで動作確認済み（物理端末は未検証、第14節）。
 ## 1. スコープと方針
 - 既存Rust Core（`crates/node`、`crates/protocol`、`crates/store-sqlite`、
@@ -81,6 +82,38 @@ Android固有設定（同期ポリシー等）はSharedPreferences側に置き�
   低優先度の継続通知に状態とピア数を表示する。通知権限が無くても常駐自体は動く。
 - ロック画面（Direct Boot）中はCEデータを持つアプリのActivityが解決されないため、
   端末の初回アンロックまでアプリを起動できない（Androidの仕様）。ノードの自動起動はしない。
+
+### 4.1 健全性と自動復旧
+
+`NodeRuntimeController` は起動の成否と状態取得の成否を `NodeHealth` として保持する。
+`NodePhase` は `STOPPED` / `STARTING` / `RUNNING` / `DEGRADED` / `FAILED` の5つで、
+ネイティブのstatus（同期進捗・ピア数）とは独立に管理する。
+
+- 起動失敗（irohとHTTPSフォールバックの両方）はコードとメッセージを保持し、
+  1秒・5秒・15秒・60秒の指数バックオフで最大4回まで自動再試行する。
+  上限に達したら `FAILED` にして自動再試行を止め、UIから明示的に再試行できる。
+  新しい利用者（`acquire` で参照が0から1になる）には再試行予算を戻す。
+- 状態取得が3回連続で失敗したら、ハンドルを捨てずにランタイムを停止・再起動する。
+  `unknown_handle` は閾値を待たずに即座に再起動する。停止・再起動は `startMutex` で直列化し、
+  再起動中の多重実行は `recoveryJob` で1本に畳む。状態監視による再起動は最大3回までで、
+  3回連続の status 成功で予算を戻す。上限に達したら `FAILED` にして自動再起動を止める。
+- 停止は `NonCancellable` で実行し、呼び出し元のキャンセルでネイティブの停止が
+  抜けないようにする。起動は `Dispatchers.IO` で行い、UI スレッドをブロックしない。
+- 手動同期・バックグラウンド同期が `unknown_handle` / `not_running` を返した場合は、
+  一度だけランタイムを起動し直して同じ呼び出しを再試行する。
+- WorkManager の `SyncWorker` は、ノードが起動できない場合と一時的なネイティブエラー
+  （`io` / `start_failed` / `unknown_handle` / `transport` など）だけを
+  `Result.retry()` にする。未初期化・ポリシーによる停止は成功として扱う。
+  再試行は指数バックオフで最大4回。上限に達したら、その周期では `Result.success()` にして
+  次の周期で再挑戦する（periodic work の `failure` は再投入されないため）。
+- `IssueCheckWorker` も起動失敗と一時的な失敗を3回まで再試行する。
+- 起動時は App API を毎回 `127.0.0.1:0` に bind する。前回の解決済みポートを
+  使い回すと、衝突で全ての再起動が失敗するため。
+- ホーム画面の状態カードは `FAILED` のときだけ「起動できません」と「再試行」を出す。
+  理由の詳細は出さない。設定に再起動ボタンは置かない。ウィジェットは従来どおり
+  「停止中」を使い、失敗専用の文言は持たない。
+- 承認画面の起動元パッケージ取得は `getLaunchedFromPackage()`（API 34+）だけに依存せず、
+  API 29–33 では referrer の `android-app://` host を使う。
 ## 5. ストレージ・鍵
 - ルート: `filesDir/harmion/node`（アプリ専用領域）。`HOME` には依存しない。
 - 既存の `harmion_local::ProtectedDir` をそのまま使う（0700ディレクトリ、0600ファイル、
@@ -340,6 +373,12 @@ AIDL `IHarmionNodeService`:
   → `connect-status=approved` → リプレイ拒否を検証する。検証は内製実装のみで、
   `ssh-keygen`は使わない。
 - `gradle :app:assembleDebug`: Kotlin/AIDL/ComposeのコンパイルとAPK生成。
+- `gradle :app:testDebugUnitTest`: `NodeHealth` / `RecoveryPolicy` のバックオフと上限、
+  `RuntimeSnapshot.fromJson` の欠損・null処理、ネイティブ応答のエラー変換、
+  同期レポートの集計、`SyncWorkerPolicy` の再試行判定。
+- `gradle :app:lintDebug`: 承認画面のAPIレベル、スキャナlayoutのAppCompat属性を含む。
+- CI は `:app` / `:sdk` / `:mote` / `:folio` の `testDebugUnitTest` と `lintDebug` を
+  すべて実行し、`cargo test --workspace` と Worker の構文検査も回す。
 - daemonの実プロセス検証（`design_checks/two_process_sync.py`、`oauth_process.py`、
   `connect_process.py`、`restore_process.py`、`admin_process.py`、
   `multi_process_sync.py`、`membership_process_sync.py`）は、daemonを
