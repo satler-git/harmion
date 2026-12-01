@@ -212,10 +212,13 @@ service account token は、0600 の `backup.env` に **環境変数として直
 出るため、`EnvironmentFile` に置く）。
 
 ```sh
-cat >> "$HOME/.config/harmion/backup.env" <<'EOF'
+config="$HOME/.config/harmion/backup.env"
+mkdir -p "$(dirname "$config")"
+[ -e "$config" ] || install -m 600 /dev/null "$config"
+chmod 600 "$config"
+cat >> "$config" <<'EOF'
 OP_SERVICE_ACCOUNT_TOKEN=ops_...
 EOF
-chmod 600 "$HOME/.config/harmion/backup.env"
 ```
 
 ファイルパスを渡す `HARMION_OP_SERVICE_ACCOUNT_TOKEN=/path/to/token` でも同じように動く。
@@ -226,7 +229,7 @@ chmod 600 "$HOME/.config/harmion/backup.env"
 家族ごと失効する。OAuth 経路を使う場合は wrangler と設定を共有しない。
 `harmion-backup@main.service` は snapshot を作るだけで daemon を停止しない。
 timer は日次で動く。アップロード後、同じ node の古い世代を `HARMION_BACKUP_KEEP`
-（既定 14）だけ残して削除する。暗号化後の archive が Workers KV の値上限
+（既定 14、1以上）だけ残して削除する。暗号化後の archive が Workers KV の値上限
 （25 MiB）を超える場合は、アップロードせず失敗する。`curl` には接続・全体の
 timeout と再試行を設定し、unit にも `TimeoutStartSec` を設定している。
 復元は **新しい Node ID** で行うため、次のように別 directory へ

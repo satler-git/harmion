@@ -710,3 +710,14 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - M-11/M-14/M-15: 起動時の host admin grant 復元を attenuation 対応にし、`owner-recover` を `--recovery-code-file` に変更し、CLI の R2 承認に内容要約を付けた。[runtime.rs](../../crates/runtime/src/runtime.rs)・[cli.rs](../../apps/cli/src/cli.rs)・[main.rs](../../apps/cli/src/main.rs)
 - 検証: fmt、clippy（protocol・node・runtime・store-sqlite・admin・cli・net-native、`-D warnings`）、`cargo test -p harmion-protocol -p harmion-node -p harmion-runtime -p harmion-net-native -p harmion-admin`、`cargo test -p harmion-store-sqlite --test application --test connect --test provisioning --test large_reads`、Android `:app:testDebugUnitTest`・`:sdk:testDebugUnitTest`・`:app:lintDebug`・`:sdk:lintDebug`、release dry-run、`node --check`、`design_checks/oauth_process.py`・`connect_process.py`・`admin_process.py` が成功。
 - 残り: Worker の実 Cloudflare 応答サイズ、isolate 単位キャッシュ、実 ClockReversal 復旧、Android 実機の承認・再接続は未確認。
+
+### R76 — 敵対的レビューの Low 一部修正
+
+確認日: 2026-12-02。R73 の Low のうち、作業単位の小さい9件を修正した。
+
+- L-01/L-02: バックアップ保持は1世代以上を必須にし、アップロード直後のキーを削除しない。`backup.env` は 0600 で先に作る。[harmion-backup.sh](../../deploy/backup/harmion-backup.sh)・[linux-service.md](../ops/linux-service.md)
+- L-08/L-09: Worker の cursor 更新を delete→insert にし、Peer 入口の query 拒否と `no-store` を追加した。[store.rs](../../crates/worker/src/store.rs)・[worker.js](../../deploy/cloudflare/src/worker.js)
+- L-10/L-12/L-13: SSHSIG の `reserved` 非空を拒否し、`count_visible` を saturating にし、回復コードを `ct_eq` で比較する。[sshsig.rs](../../crates/node/src/sshsig.rs)・[subscription.rs](../../crates/node/src/subscription.rs)・[owner.rs](../../crates/node/src/owner.rs)
+- L-20/L-22: 同一 UID では承認済み package を優先し、Peer コードの展開を 1 MiB で制限する。[HarmionNodeService.kt](../../android/app/src/main/java/org/harmion/android/service/HarmionNodeService.kt)・[Qr.kt](../../android/app/src/main/java/org/harmion/android/ui/Qr.kt)
+- 保留: L-03〜L-07、L-11、L-14〜L-19、L-21、L-23、L-24。
+- 検証: `bash -n`、fmt、clippy（node・worker、`-D warnings`）、`cargo test -p harmion-node -p harmion-worker`、wasm check、Android tests/lint、`node --check` が成功。

@@ -326,3 +326,19 @@ M-01〜M-15 を修正した。Low は未着手。
 - M-15: CLI の R2 承認は change-grants/approve/join/provision の内容を要約する。[main.rs](../../apps/cli/src/main.rs)
 - 検証: `cargo fmt --all -- --check`、clippy（protocol・node・runtime・store-sqlite・admin・cli・net-native、`-D warnings`）、`cargo test -p harmion-protocol -p harmion-node -p harmion-runtime -p harmion-net-native -p harmion-admin`、`cargo test -p harmion-store-sqlite --test application --test connect --test provisioning --test large_reads`、Android `:app:testDebugUnitTest`・`:sdk:testDebugUnitTest`・`:app:lintDebug`・`:sdk:lintDebug`、release dry-run（property なしで失敗、ありで成功）、`node --check`、`design_checks/oauth_process.py`・`connect_process.py`・`admin_process.py` が成功。
 - 残り: M-02 の実 Cloudflare での応答サイズ、M-03 の isolate 単位キャッシュ、M-13 の実 ClockReversal からの復旧は実環境で未確認。M-05/M-08 は Android 実機での承認・再接続を未確認。
+
+## 12. 追記（2026-12-02）— Low の一部修正
+
+作業単位の小さい Low を修正した。大きいものは保留する。
+
+- L-01: `HARMION_BACKUP_KEEP` は 1 以上を必須にし、アップロード直後の世代を削除対象から除外した。[harmion-backup.sh](../../deploy/backup/harmion-backup.sh)
+- L-02: `backup.env` を 0600 で先に作り、追記前に mode を固定する手順にした。[linux-service.md](../ops/linux-service.md)
+- L-08: Worker の cursor は更新時に delete→insert し、`latest_cursor` の rowid 順が書き込み順になるようにした。回帰テストを追加。[store.rs](../../crates/worker/src/store.rs)
+- L-09: Worker の Peer 入口は query string を 400 で拒否し、応答に `cache-control: no-store` を付けた。[worker.js](../../deploy/cloudflare/src/worker.js)
+- L-10: SSHSIG の `reserved` が非空なら拒否する。[sshsig.rs](../../crates/node/src/sshsig.rs)
+- L-12: `count_visible` を saturating 演算にした。[subscription.rs](../../crates/node/src/subscription.rs)
+- L-13: 回復コードの照合を `ct_eq` にした。[owner.rs](../../crates/node/src/owner.rs)
+- L-20: 同一 UID の複数 package では、承認済み package を優先して選ぶ。[HarmionNodeService.kt](../../android/app/src/main/java/org/harmion/android/service/HarmionNodeService.kt)
+- L-22: Peer コードの gzip 展開を 1 MiB、入力文字列を 2 MiB で制限した。[Qr.kt](../../android/app/src/main/java/org/harmion/android/ui/Qr.kt)
+- 保留: L-03（systemd 隔離）、L-04（snapshot の鍵除外）、L-05（background 失敗監視）、L-06（`/ready` の情報量）、L-07（`/internal/*` の rate limit）、L-11（JSON パーサ）、L-14（OAuth 開始の rate limit）、L-15（DB TOCTOU）、L-16（lock の unlink race）、L-17（API 29–33 の referrer）、L-18（`sync` extra）、L-19（`CallerAccess` の期限）、L-21（承認画面の再表示）、L-23（CI の audit）、L-24（cache の symlink）。
+- 検証: `bash -n deploy/backup/harmion-backup.sh`、`cargo fmt --all -- --check`、`cargo clippy -p harmion-node -p harmion-worker --all-targets -- -D warnings`、`cargo test -p harmion-node -p harmion-worker`、`cargo check -p harmion-worker --target wasm32-unknown-unknown`、Android `:app:testDebugUnitTest`・`:sdk:testDebugUnitTest`・`:app:lintDebug`、`node --check deploy/cloudflare/src/worker.js` が成功。
