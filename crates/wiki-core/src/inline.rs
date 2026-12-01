@@ -1,0 +1,577 @@
+//! Inline Markdown spans shared by the editor preview and the read view.
+//!
+//! Spans cover a line completely and never cross a newline. Syntax markers are
+//! separate spans so an editor can hide them on inactive lines while the read
+//! view always drops them. The parser is deliberately small: bold, italic,
+//! inline code and `[[links]]`; block syntax stays in `document.rs`.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineKind {
+    Text,
+    Code,
+    Link,
+    Marker,
+    Hidden,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSpan {
+    pub start: usize,
+    pub end: usize,
+    pub kind: InlineKind,
+    pub bold: bool,
+    pub italic: bool,
+    /// Link target for `Link` spans (the part before `|`).
+    pub target: Option<String>,
+    /// Authored label for `Link` spans, when present.
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ch {
+    byte: usize,
+    ch: char,
+}
+
+fn chars(line: &str) -> Vec<Ch> {
+    line.char_indices()
+        .map(|(byte, ch)| Ch { byte, ch })
+        .collect()
+}
+
+/// Parse every line independently; offsets are bytes into [text].
+pub fn inline_spans(text: &str) -> Vec<InlineSpan> {
+    let mut out = Vec::new();
+    let mut line_start = 0usize;
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let chars = chars(content);
+        parse_range(
+            content,
+            &chars,
+            line_start,
+            0,
+            chars.len(),
+            false,
+            false,
+            &mut out,
+        );
+        if line.ends_with('\n') {
+            out.push(InlineSpan {
+                start: line_start + content.len(),
+                end: line_start + content.len() + 1,
+                kind: InlineKind::Text,
+                bold: false,
+                italic: false,
+                target: None,
+                label: None,
+            });
+        }
+        line_start += line.len();
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_range(
+    line: &str,
+    chars: &[Ch],
+    base: usize,
+    start: usize,
+    end: usize,
+    bold: bool,
+    italic: bool,
+    out: &mut Vec<InlineSpan>,
+) {
+    let mut i = start;
+    let mut plain = start;
+
+    fn push(
+        out: &mut Vec<InlineSpan>,
+        line: &str,
+        base: usize,
+        chars: &[Ch],
+        start: usize,
+        end: usize,
+        kind: InlineKind,
+        bold: bool,
+        italic: bool,
+    ) {
+        if end <= start {
+            return;
+        }
+        let from = base + chars[start].byte;
+        let to = if end < chars.len() {
+            base + chars[end].byte
+        } else {
+            base + line.len()
+        };
+        out.push(InlineSpan {
+            start: from,
+            end: to,
+            kind,
+            bold,
+            italic,
+            target: None,
+            label: None,
+        });
+    }
+
+    fn flush(
+        out: &mut Vec<InlineSpan>,
+        line: &str,
+        base: usize,
+        chars: &[Ch],
+        from: usize,
+        to: usize,
+        bold: bool,
+        italic: bool,
+    ) {
+        push(
+            out,
+            line,
+            base,
+            chars,
+            from,
+            to,
+            InlineKind::Text,
+            bold,
+            italic,
+        );
+    }
+
+    while i < end {
+        if chars[i].ch == '\\' && i + 1 < end {
+            i += 2;
+            continue;
+        }
+        if chars[i].ch == '*' && i + 1 < end && chars[i + 1].ch == '*' {
+            let mut close = find_seq(chars, i + 2, end, &['*', '*']);
+            while let Some(candidate) = close {
+                if can_close_bold(chars, candidate) {
+                    break;
+                }
+                close = find_seq(chars, candidate + 2, end, &['*', '*']);
+            }
+            if let Some(close) = close
+                && can_open_bold(chars, i, end)
+                && can_close_bold(chars, close)
+            {
+                flush(out, line, base, chars, plain, i, bold, italic);
+                push(
+                    out,
+                    line,
+                    base,
+                    chars,
+                    i,
+                    i + 2,
+                    InlineKind::Marker,
+                    false,
+                    false,
+                );
+                parse_range(line, chars, base, i + 2, close, true, italic, out);
+                push(
+                    out,
+                    line,
+                    base,
+                    chars,
+                    close,
+                    close + 2,
+                    InlineKind::Marker,
+                    false,
+                    false,
+                );
+                i = close + 2;
+                plain = i;
+                continue;
+            }
+        }
+        if chars[i].ch == '`'
+            && let Some(close) = find_char(chars, i + 1, end, '`')
+        {
+            flush(out, line, base, chars, plain, i, bold, italic);
+            push(
+                out,
+                line,
+                base,
+                chars,
+                i,
+                i + 1,
+                InlineKind::Marker,
+                false,
+                false,
+            );
+            push(
+                out,
+                line,
+                base,
+                chars,
+                i + 1,
+                close,
+                InlineKind::Code,
+                false,
+                false,
+            );
+            push(
+                out,
+                line,
+                base,
+                chars,
+                close,
+                close + 1,
+                InlineKind::Marker,
+                false,
+                false,
+            );
+            i = close + 1;
+            plain = i;
+            continue;
+        }
+        if let Some((marker_start, inner_start)) = link_open_at(chars, i, end)
+            && let Some(close) = find_seq(chars, inner_start, end, &[']', ']'])
+        {
+            let pipe = find_char(chars, inner_start, close, '|');
+            flush(out, line, base, chars, plain, marker_start, bold, italic);
+            push(
+                out,
+                line,
+                base,
+                chars,
+                marker_start,
+                inner_start,
+                InlineKind::Marker,
+                false,
+                false,
+            );
+            let target = slice(line, chars, inner_start, pipe.unwrap_or(close));
+            if let Some(pipe) = pipe {
+                let label = slice(line, chars, pipe + 1, close);
+                if label.is_empty() {
+                    push(
+                        out,
+                        line,
+                        base,
+                        chars,
+                        inner_start,
+                        pipe,
+                        InlineKind::Link,
+                        bold,
+                        italic,
+                    );
+                    push(
+                        out,
+                        line,
+                        base,
+                        chars,
+                        pipe,
+                        pipe + 1,
+                        InlineKind::Marker,
+                        false,
+                        false,
+                    );
+                } else {
+                    push(
+                        out,
+                        line,
+                        base,
+                        chars,
+                        inner_start,
+                        pipe + 1,
+                        InlineKind::Hidden,
+                        false,
+                        false,
+                    );
+                    push(
+                        out,
+                        line,
+                        base,
+                        chars,
+                        pipe + 1,
+                        close,
+                        InlineKind::Link,
+                        bold,
+                        italic,
+                    );
+                    if let Some(span) = out.last_mut() {
+                        span.target = Some(target.clone());
+                        span.label = Some(label.clone());
+                    }
+                }
+            } else {
+                push(
+                    out,
+                    line,
+                    base,
+                    chars,
+                    inner_start,
+                    close,
+                    InlineKind::Link,
+                    bold,
+                    italic,
+                );
+                if let Some(span) = out.last_mut() {
+                    span.target = Some(target.clone());
+                }
+            }
+            push(
+                out,
+                line,
+                base,
+                chars,
+                close,
+                close + 2,
+                InlineKind::Marker,
+                false,
+                false,
+            );
+            i = close + 2;
+            plain = i;
+            continue;
+        }
+        if (chars[i].ch == '*' || chars[i].ch == '_')
+            && !(chars[i].ch == '*' && i + 1 < end && chars[i + 1].ch == '*')
+        {
+            let marker = chars[i].ch;
+            let mut close = find_italic_close(chars, i + 1, end, marker);
+            while let Some(candidate) = close {
+                if can_close_italic(chars, candidate, end, marker) {
+                    break;
+                }
+                close = find_italic_close(chars, candidate + 1, end, marker);
+            }
+            if let Some(close) = close
+                && can_open_italic(chars, i, end, marker)
+                && can_close_italic(chars, close, end, marker)
+            {
+                flush(out, line, base, chars, plain, i, bold, italic);
+                push(
+                    out,
+                    line,
+                    base,
+                    chars,
+                    i,
+                    i + 1,
+                    InlineKind::Marker,
+                    false,
+                    false,
+                );
+                parse_range(line, chars, base, i + 1, close, bold, true, out);
+                push(
+                    out,
+                    line,
+                    base,
+                    chars,
+                    close,
+                    close + 1,
+                    InlineKind::Marker,
+                    false,
+                    false,
+                );
+                i = close + 1;
+                plain = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    flush(out, line, base, chars, plain, end, bold, italic);
+}
+
+fn link_open_at(chars: &[Ch], i: usize, end: usize) -> Option<(usize, usize)> {
+    if chars[i].ch == '[' && i + 1 < end && chars[i + 1].ch == '[' {
+        Some((i, i + 2))
+    } else if chars[i].ch == '!' && i + 2 < end && chars[i + 1].ch == '[' && chars[i + 2].ch == '['
+    {
+        Some((i, i + 3))
+    } else {
+        None
+    }
+}
+
+fn slice(line: &str, chars: &[Ch], start: usize, end: usize) -> String {
+    let from = chars.get(start).map_or(line.len(), |c| c.byte);
+    let to = chars.get(end).map_or(line.len(), |c| c.byte);
+    line[from..to].to_owned()
+}
+
+fn find_char(chars: &[Ch], from: usize, end: usize, needle: char) -> Option<usize> {
+    (from..end).find(|&i| chars[i].ch == needle)
+}
+
+fn find_seq(chars: &[Ch], from: usize, end: usize, needle: &[char]) -> Option<usize> {
+    if from >= end {
+        return None;
+    }
+    (from..end.saturating_sub(needle.len() - 1)).find(|&i| {
+        needle
+            .iter()
+            .enumerate()
+            .all(|(offset, ch)| chars.get(i + offset).is_some_and(|c| c.ch == *ch))
+    })
+}
+
+fn find_italic_close(chars: &[Ch], from: usize, end: usize, marker: char) -> Option<usize> {
+    let mut i = from;
+    while i < end {
+        if chars[i].ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if chars[i].ch == marker && !(i + 1 < end && chars[i + 1].ch == marker) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn can_open_bold(chars: &[Ch], i: usize, end: usize) -> bool {
+    i + 2 < end && !chars[i + 2].ch.is_whitespace()
+}
+
+fn can_close_bold(chars: &[Ch], i: usize) -> bool {
+    i > 0 && !chars[i - 1].ch.is_whitespace()
+}
+
+fn can_open_italic(chars: &[Ch], i: usize, end: usize, marker: char) -> bool {
+    if i + 1 >= end || chars[i + 1].ch.is_whitespace() {
+        return false;
+    }
+    !(marker == '_' && i > 0 && chars[i - 1].ch.is_alphanumeric())
+}
+
+fn can_close_italic(chars: &[Ch], i: usize, end: usize, marker: char) -> bool {
+    if i == 0 || chars[i - 1].ch.is_whitespace() {
+        return false;
+    }
+    !(marker == '_' && i + 1 < end && chars[i + 1].ch.is_alphanumeric())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(text: &str) -> Vec<(InlineKind, &str)> {
+        inline_spans(text)
+            .into_iter()
+            .map(|span| (span.kind, &text[span.start..span.end]))
+            .collect()
+    }
+
+    #[test]
+    fn bold_and_italic_are_markers_plus_text() {
+        assert_eq!(
+            kinds("a **bold** *it*"),
+            vec![
+                (InlineKind::Text, "a "),
+                (InlineKind::Marker, "**"),
+                (InlineKind::Text, "bold"),
+                (InlineKind::Marker, "**"),
+                (InlineKind::Text, " "),
+                (InlineKind::Marker, "*"),
+                (InlineKind::Text, "it"),
+                (InlineKind::Marker, "*"),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_hides_its_backticks() {
+        assert_eq!(
+            kinds("a `x` b"),
+            vec![
+                (InlineKind::Text, "a "),
+                (InlineKind::Marker, "`"),
+                (InlineKind::Code, "x"),
+                (InlineKind::Marker, "`"),
+                (InlineKind::Text, " b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn links_keep_the_target_and_label() {
+        let spans = inline_spans("[[A|B]]");
+        assert_eq!(spans[0].kind, InlineKind::Marker);
+        assert_eq!(spans[1].kind, InlineKind::Hidden);
+        let link = spans
+            .iter()
+            .find(|span| span.kind == InlineKind::Link)
+            .unwrap();
+        assert_eq!(link.target.as_deref(), Some("A"));
+        assert_eq!(link.label.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn a_link_inside_bold_is_still_a_link() {
+        let spans = inline_spans("**[[A]]**");
+        let link = spans
+            .iter()
+            .find(|span| span.kind == InlineKind::Link)
+            .unwrap();
+        assert!(link.bold);
+        assert_eq!(link.target.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn spaces_do_not_open_bold_or_italic() {
+        assert_eq!(kinds("a * b * c"), vec![(InlineKind::Text, "a * b * c")]);
+    }
+
+    #[test]
+    fn intraword_underscores_stay_literal() {
+        assert_eq!(
+            kinds("snake_case_name"),
+            vec![(InlineKind::Text, "snake_case_name")]
+        );
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn bold_with_inner_spaces_stays_literal() {
+        assert_eq!(
+            inline_spans("** spaced **"),
+            vec![InlineSpan {
+                start: 0,
+                end: 12,
+                kind: InlineKind::Text,
+                bold: false,
+                italic: false,
+                target: None,
+                label: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_later_italic_close_wins() {
+        let spans = inline_spans("*a * b*");
+        let text: String = spans
+            .iter()
+            .filter(|span| span.kind == InlineKind::Text)
+            .map(|span| &"*a * b*"[span.start..span.end])
+            .collect();
+        assert_eq!(text, "a * b");
+    }
+}
+
+#[cfg(test)]
+mod embed_link_tests {
+    use super::*;
+
+    #[test]
+    fn inline_embed_marker_includes_the_bang() {
+        let spans = inline_spans("![[A]]");
+        assert_eq!(spans[0].kind, InlineKind::Marker);
+        assert_eq!(&"![[A]]"[spans[0].start..spans[0].end], "![[");
+        let link = spans
+            .iter()
+            .find(|span| span.kind == InlineKind::Link)
+            .unwrap();
+        assert_eq!(link.target.as_deref(), Some("A"));
+    }
+}

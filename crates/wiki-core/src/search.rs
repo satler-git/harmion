@@ -1,0 +1,339 @@
+//! Search normalization and excerpts. The query and body are NFKC-normalized
+//! and case-folded; excerpts are plain text with syntax markers removed.
+
+use unicode_normalization::UnicodeNormalization;
+
+pub fn normalize_search(text: &str) -> String {
+    text.nfkc().collect::<String>().to_lowercase()
+}
+
+fn strip_wiki_links(text: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < text.len() {
+        let (open, embed) = if text[i..].starts_with("![[") {
+            (i + 1, true)
+        } else if text[i..].starts_with("[[") {
+            (i, false)
+        } else {
+            out.push_str(&text[i..i + text[i..].chars().next().unwrap().len_utf8()]);
+            i += text[i..].chars().next().unwrap().len_utf8();
+            continue;
+        };
+        let content_start = open + 2;
+        let Some(close_rel) = text[content_start..].find("]]") else {
+            out.push_str(&text[i..]);
+            break;
+        };
+        let close = content_start + close_rel;
+        let content = &text[content_start..close];
+        let (target, label) = content
+            .split_once('|')
+            .map_or((content, None), |(target, label)| (target, Some(label)));
+        if embed {
+            out.push_str(label.unwrap_or(target));
+        } else {
+            out.push_str(label.unwrap_or_else(|| target.split('#').next().unwrap_or(target)));
+        }
+        i = close + 2;
+    }
+    out
+}
+
+fn strip_inline_code(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        out.push_str(&after[..end]);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_emphasis(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        let mut found = None;
+        for marker in ["**", "__", "~~", "*", "_"] {
+            if let Some(at) = rest.find(marker)
+                && found.is_none_or(|(best, _)| at < best)
+            {
+                found = Some((at, marker));
+            }
+        }
+        let Some((at, marker)) = found else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..at]);
+        rest = &rest[at + marker.len()..];
+    }
+    out
+}
+
+fn strip_block_markers(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    let rest = if let Some(after) = trimmed.strip_prefix('#') {
+        let hashes = after.bytes().take_while(|byte| *byte == b'#').count();
+        if hashes <= 5 {
+            after[hashes..].strip_prefix(' ').unwrap_or(after)
+        } else {
+            trimmed
+        }
+    } else if trimmed.starts_with(['-', '*', '+'])
+        && trimmed
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_whitespace)
+    {
+        &trimmed[2..]
+    } else if let Some(rest) = trimmed.strip_prefix('>') {
+        rest.strip_prefix(' ').unwrap_or(rest)
+    } else {
+        trimmed
+    };
+    let _ = indent;
+    rest
+}
+
+/// Plain text for an excerpt: code fences, markers and link brackets removed.
+pub fn plain_excerpt(body: &str) -> String {
+    let text = body
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .map(strip_block_markers)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = strip_wiki_links(&text);
+    let text = strip_inline_code(&text);
+    let text = strip_emphasis(&text);
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// One stretch of normalized text and the original characters it came from.
+struct NormalizedSegment {
+    normalized_start: usize,
+    normalized_end: usize,
+    original_start: usize,
+    original_end: usize,
+}
+
+/// Map normalized byte offsets back to character boundaries in the original
+/// text, so a match found after NFKC or case folding can be sliced safely.
+struct NormalizedMap {
+    segments: Vec<NormalizedSegment>,
+}
+
+impl NormalizedMap {
+    /// `normalized` must be `normalize_search(original)`.
+    fn new(original: &str, normalized: &str) -> Self {
+        // NFKC and lowercasing can compose across a character boundary, so
+        // grow a window until its normalized form matches the whole string.
+        const MAX_WINDOW: usize = 8;
+        let bounds: Vec<usize> = original
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(original.len()))
+            .collect();
+        let mut segments = Vec::new();
+        let mut out = 0;
+        let mut index = 0;
+        while index + 1 < bounds.len() && out < normalized.len() {
+            let mut window = None;
+            for take in 1..=MAX_WINDOW {
+                if index + take >= bounds.len() {
+                    break;
+                }
+                let piece = normalize_search(&original[bounds[index]..bounds[index + take]]);
+                if normalized[out..].starts_with(&piece) {
+                    window = Some((take, piece.len()));
+                    break;
+                }
+            }
+            let (take, length) = window.unwrap_or_else(|| {
+                let piece = normalize_search(&original[bounds[index]..bounds[index + 1]]);
+                let remaining = normalized.len() - out;
+                let length = piece.len().min(remaining);
+                // Keep `out` on a normalized character boundary even when a
+                // window does not line up with the whole-string normalization.
+                let length = if normalized.is_char_boundary(out + length) {
+                    length
+                } else {
+                    remaining
+                };
+                (1, length)
+            });
+            if length > 0 {
+                segments.push(NormalizedSegment {
+                    normalized_start: out,
+                    normalized_end: out + length,
+                    original_start: bounds[index],
+                    original_end: bounds[index + take],
+                });
+            }
+            out += length;
+            index += take;
+        }
+        Self { segments }
+    }
+
+    /// The original range covering normalized bytes `start..end`.
+    fn original_range(&self, start: usize, end: usize) -> Option<(usize, usize)> {
+        if end <= start {
+            return None;
+        }
+        let first = self.segment_at(start)?;
+        let last = self.segment_at(end - 1)?;
+        Some((first.original_start, last.original_end))
+    }
+
+    fn segment_at(&self, normalized: usize) -> Option<&NormalizedSegment> {
+        let index = match self
+            .segments
+            .binary_search_by(|segment| segment.normalized_start.cmp(&normalized))
+        {
+            Ok(index) => index,
+            Err(0) => return None,
+            Err(index) => index - 1,
+        };
+        let segment = &self.segments[index];
+        (normalized < segment.normalized_end).then_some(segment)
+    }
+}
+
+/// A window around the first match in the plain body.
+pub fn excerpt(body: &str, needle: &str, radius: usize) -> String {
+    let plain = plain_excerpt(body);
+    if plain.is_empty() {
+        return String::new();
+    }
+    let needle = normalize_search(needle);
+    if needle.is_empty() {
+        return String::new();
+    }
+    let normalized = normalize_search(&plain);
+    let Some(at) = normalized.find(&needle) else {
+        return plain
+            .chars()
+            .take(radius.saturating_mul(2))
+            .collect::<String>()
+            .trim()
+            .to_owned();
+    };
+    let map = NormalizedMap::new(&plain, &normalized);
+    let Some((match_start, match_end)) = map.original_range(at, at + needle.len()) else {
+        return plain
+            .chars()
+            .take(radius.saturating_mul(2))
+            .collect::<String>()
+            .trim()
+            .to_owned();
+    };
+    let start = if radius == 0 {
+        match_start
+    } else {
+        plain[..match_start]
+            .char_indices()
+            .rev()
+            .nth(radius - 1)
+            .map_or(0, |(byte, _)| byte)
+    };
+    let end = plain[match_end..]
+        .char_indices()
+        .nth(radius)
+        .map_or(plain.len(), |(byte, _)| match_end + byte);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.push_str(plain[start..end].trim());
+    if end < plain.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// Byte ranges of `query` in `text`, case-insensitively. Every range falls on
+/// character boundaries of the original `text`, not of the normalized copy.
+pub fn search_highlight(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let needle = normalize_search(query.trim());
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let haystack = normalize_search(text);
+    let mut map = None;
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while from + needle.len() <= haystack.len() {
+        let Some(at) = haystack[from..].find(&needle) else {
+            break;
+        };
+        let start = from + at;
+        let end = start + needle.len();
+        let map = map.get_or_insert_with(|| NormalizedMap::new(text, &haystack));
+        if let Some((original_start, original_end)) = map.original_range(start, end) {
+            ranges.push((original_start, original_end));
+        }
+        from = end;
+    }
+    ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_markers_and_links() {
+        assert_eq!(
+            plain_excerpt("# Title\n\n> a [[B|bee]] and `code` **bold**"),
+            "Title a bee and code bold"
+        );
+    }
+
+    #[test]
+    fn excerpts_a_window() {
+        let text = "alpha beta gamma delta";
+        assert!(excerpt(text, "beta", 2).contains("beta"));
+    }
+
+    #[test]
+    fn highlight_is_case_insensitive() {
+        assert_eq!(search_highlight("Abc abc", "abc"), vec![(0, 3), (4, 7)]);
+    }
+
+    #[test]
+    fn excerpt_keeps_characters_that_normalization_rewrites() {
+        // NFKC maps ㈱ to 株 and changes the byte length; slicing the original
+        // with the normalized offset used to panic here.
+        assert_eq!(excerpt("abc㈱", "株", 0), "…㈱");
+        assert_eq!(excerpt("ＡＢＣ ㈱ stock", "stock", 0), "…stock");
+        // NFKC composes across the character boundary here.
+        assert_eq!(excerpt("e\u{301} stock", "stock", 0), "…stock");
+    }
+
+    #[test]
+    fn excerpt_keeps_original_characters_in_a_long_mixed_body() {
+        let body = format!("{}needle{}", "Ａ".repeat(120), "㈱".repeat(120));
+        let out = excerpt(&body, "needle", 3);
+        assert!(out.contains("needle"));
+        assert!(out.contains('Ａ'));
+        assert!(out.contains('㈱'));
+    }
+
+    #[test]
+    fn highlight_ranges_stay_on_original_character_boundaries() {
+        assert_eq!(search_highlight("abc㈱", "株"), vec![(3, 6)]);
+        assert_eq!(search_highlight("ＡＢＣ", "abc"), vec![(0, 9)]);
+        assert_eq!(search_highlight("ＡＢＣ stock", "stock"), vec![(10, 15)]);
+    }
+}

@@ -6,9 +6,31 @@
 
 use std::fmt;
 
+mod completion;
+mod daily;
 mod document;
+mod editor;
+mod edits;
+mod inline;
+mod link_graph;
+mod outline_edit;
+mod properties;
+mod search;
+mod table;
+mod template;
 
+pub use completion::*;
+pub use daily::*;
 pub use document::*;
+pub use editor::*;
+pub use edits::*;
+pub use inline::*;
+pub use link_graph::*;
+pub use outline_edit::*;
+pub use properties::*;
+pub use search::*;
+pub use table::*;
+pub use template::*;
 
 /// Metadata carried by an `!`-prefixed fenced block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,6 +379,8 @@ mod tests {
 /// A `[[target|label]]` or `![[target|label]]` link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WikiLink {
+    /// The text between `[[` and `]]`, trimmed, including an optional `|label`.
+    pub raw: String,
     pub target: String,
     pub label: Option<String>,
     pub embed: bool,
@@ -437,6 +461,7 @@ pub fn parse_links(doc: &str) -> Vec<WikiLink> {
             };
             if !target.is_empty() {
                 links.push(WikiLink {
+                    raw: content.trim().to_owned(),
                     target: target.to_owned(),
                     label,
                     embed,
@@ -723,3 +748,4 @@ mod link_tests {
         );
     }
 }
+

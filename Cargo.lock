@@ -1811,6 +1811,9 @@ dependencies = [
 [[package]]
 name = "harmion-wiki-core"
 version = "0.1.1"
+dependencies = [
+ "unicode-normalization",
+]
 
 [[package]]
 name = "harmion-wiki-gui"
