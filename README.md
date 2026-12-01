@@ -10,6 +10,7 @@ Harmion は、アプリから独立した個人データ基盤です。データ
 |---|---|---|
 | Harmion node | Android 10+。ノード本体・管理UI・接続承認 | Obtainium / GitHub Releases |
 | Mote | Android 10+。Capture アプリ | Obtainium / GitHub Releases |
+| Folio | Android 10+。Wiki の閲覧と編集（0.0.x は開発中） | GitHub Releases |
 | native | Linux。`harmiond`、`harmion` CLI、`harmion-admin`、`mote` CLI | flake / `harmion-update` |
 | Worker | Cloudflare Workers + Durable Objects。任意の中継 | [`deploy/cloudflare`](deploy/cloudflare/README.md) |
 
@@ -22,21 +23,22 @@ Harmion は、アプリから独立した個人データ基盤です。データ
 | Harmion node | <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22dev.satler.harmion%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fsatler-git%2Fharmion%22%2C%22author%22%3A%22satler-git%22%2C%22name%22%3A%22Harmion%22%2C%22additionalSettings%22%3A%22%7B%5C%22filterReleaseTitlesByRegEx%5C%22%3A%5C%22%5Enode-v%5C%22%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22%5Eharmion-node-%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v%28%5B0-9%5D%2B%5C%5C%5C%5C.%5B0-9%5D%2B%5C%5C%5C%5C.%5B0-9%5D%2B%29%5C%22%2C%5C%22matchGroupToUse%5C%22%3A%5C%221%5C%22%2C%5C%22includePrereleases%5C%22%3Afalse%7D%22%7D"><img src="docs/assets/obtainium-badge.png" alt="Add Harmion node to Obtainium" width="180"></a> |
 | Mote | <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22dev.satler.mote%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fsatler-git%2Fharmion%22%2C%22author%22%3A%22satler-git%22%2C%22name%22%3A%22Mote%22%2C%22additionalSettings%22%3A%22%7B%5C%22filterReleaseTitlesByRegEx%5C%22%3A%5C%22%5Emote-v%5C%22%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22%5Emote-%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v%28%5B0-9%5D%2B%5C%5C%5C%5C.%5B0-9%5D%2B%5C%5C%5C%5C.%5B0-9%5D%2B%29%5C%22%2C%5C%22matchGroupToUse%5C%22%3A%5C%221%5C%22%2C%5C%22includePrereleases%5C%22%3Afalse%7D%22%7D"><img src="docs/assets/obtainium-badge.png" alt="Add Mote to Obtainium" width="180"></a> |
 
-ボタンを使わず手動で追加する場合の設定は次のとおりです。ボタンで失敗する場合も、Obtainium の Add App に `https://github.com/satler-git/harmion` を貼り、この表を設定してください。Obtainium の filter は **APK ファイル名**に対する正規表現で、パッケージ名では絞れません。同じリポジトリに node と Mote の Release があるため、release title と APK filename の両方で分けます。
+ボタンを使わず手動で追加する場合の設定は次のとおりです。ボタンで失敗する場合も、Obtainium の Add App に `https://github.com/satler-git/harmion` を貼り、この表を設定してください。Obtainium の filter は **APK ファイル名**に対する正規表現で、パッケージ名では絞れません。同じリポジトリに node・Mote・Folio の Release があるため、release title と APK filename の両方で分けます。
 
-| 設定 | Harmion node | Mote |
-|---|---|---|
-| App Source URL | `https://github.com/satler-git/harmion` | 同じ |
-| Filter release titles by regex | `^node-v` | `^mote-v` |
-| Filter APKs by regex | `^harmion-node-` | `^mote-` |
-| Trim version string by regex | `v([0-9]+\.[0-9]+\.[0-9]+)` | 同じ |
-| Match group | `1` | `1` |
-| Include prereleases | off | off |
+| 設定 | Harmion node | Mote | Folio |
+|---|---|---|---|
+| App Source URL | `https://github.com/satler-git/harmion` | 同じ | 同じ |
+| Filter release titles by regex | `^node-v` | `^mote-v` | `^folio-v` |
+| Filter APKs by regex | `^harmion-node-` | `^mote-` | `^folio-` |
+| Trim version string by regex | `v([0-9]+\.[0-9]+\.[0-9]+)` | 同じ | 同じ |
+| Match group | `1` | `1` | `1` |
+| Include prereleases | off | off | off |
 
 パッケージ名は、インストール済みアプリの確認に使えます。
 
 - Harmion node: `dev.satler.harmion`
 - Mote: `dev.satler.mote`
+- Folio: `dev.satler.folio`
 
 初回起動後のノード設定・参加は[Androidノードの要件定義](docs/apps/node/requirements.md)、Mote の使い方は[Mote の設計・起動手順](docs/apps/mote/design.md)を参照してください。新しい Release は `node-v*` / `mote-v*` タグで作られます。
 
@@ -47,15 +49,17 @@ native のバイナリは GitHub Release に置きません。flake が唯一の
 インストール済みの `harmion-update` を使う場合:
 
 ```sh
-harmion-update --version v0.1.1
+harmion-update
 harmion-update --rollback
 ```
 
 clone から初めて入れる場合:
 
 ```sh
-./scripts/harmion-update --version v0.1.1
+./scripts/harmion-update
 ```
+
+版を固定する場合は `--version v0.2.0` のようにタグを渡す。
 
 `~/.local/bin` に symlink し、`~/.local/share/harmion/profiles/<tag>` を GC root として保持します。dotfiles や home-manager は介しません。`--systemd` で unit を配置し、`--restart` で `harmion@main.service` を再起動できます。
 

@@ -5,7 +5,7 @@
 他の Harmion アプリと同じく、`harmion-update` がタグからビルドし、`~/.local/bin` に symlink します。
 
 ```sh
-harmion-update --version v0.2.0
+harmion-update
 ```
 
 作業ツリーの HUD だけを差し替えるときは `scripts/install-mote-hud` を使います。
@@ -15,7 +15,7 @@ harmion-update --version v0.2.0
 git add apps/mote-hud apps/mote/src/lib.rs docs/apps/mote/hud.md docs/apps/mote/hud-install.md
 
 ./scripts/install-mote-hud
-# installed /home/.../.local/bin/mote-hud -> /nix/store/...-mote-hud-0.1.1/bin/mote-hud
+# installed /home/.../.local/bin/mote-hud -> /nix/store/...-mote-hud-<version>/bin/mote-hud
 ```
 
 `mote-hud` が PATH に入ったら、niri のキーはこれだけです。

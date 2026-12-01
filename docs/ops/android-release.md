@@ -7,7 +7,8 @@
 - 署名を変えると同一applicationIdの更新としてインストールできない。release鍵は
   **アプリの寿命と同じ**期間保持する。
 - `versionName` はGitHub Actionsのrelease workflowだけが `HARMION_OFFICIAL_RELEASE=true`
-  で `0.1.1` にする。debugとローカルの `release-app.sh` は `0.1.1-dev`。
+  で `version.properties` の値にする。debugとローカルの `release-app.sh` は
+  `<versionName>-dev`。
 
 ## 2. 鍵の保管（1Password）
 1Passwordの **1つのDocumentアイテム** にkeystoreとメタデータをまとめる。
