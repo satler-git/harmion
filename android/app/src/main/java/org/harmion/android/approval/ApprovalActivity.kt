@@ -64,7 +64,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.harmion.android.HarmionApplication
-import org.harmion.android.service.CallerAccess
 import org.harmion.android.ui.HarmionCard
 import org.harmion.android.ui.SectionHeader
 import org.harmion.android.ui.absoluteMicros
@@ -304,11 +303,11 @@ class ApprovalActivity : FragmentActivity() {
                                 throw IllegalStateException("拒否を完了できませんでした。")
                             }
                             if (allow) {
-                                CallerAccess.record(
-                                    this@ApprovalActivity,
+                                ApprovalRegistry.rememberApproved(
+                                    pending.connectionId,
+                                    pending.uid,
                                     pending.packageName,
                                     pending.certificateSha256,
-                                    result.optString("app_id"),
                                 )
                             }
                             result

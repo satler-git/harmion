@@ -6,6 +6,12 @@ import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.IBinder
 import java.security.MessageDigest
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.harmion.android.HarmionApplication
 import org.harmion.android.approval.ApprovalRegistry
@@ -27,6 +33,7 @@ import org.json.JSONObject
  */
 class HarmionNodeService : Service() {
     private lateinit var controller: NodeRuntimeController
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val binder = HarmionBinder()
     private val throttleLock = Any()
     private val startThrottle = mutableMapOf<Int, Long>()
@@ -41,6 +48,12 @@ class HarmionNodeService : Service() {
     override fun onCreate() {
         super.onCreate()
         controller = (application as HarmionApplication).runtime
+    }
+
+    override fun onDestroy() {
+        // Cancelling a pending bootstrap hold releases its runtime reference.
+        serviceScope.cancel()
+        super.onDestroy()
     }
 
     // Binding no longer keeps the runtime alive: any app can bind, so a held
@@ -118,7 +131,20 @@ class HarmionNodeService : Service() {
                 if (now - lastGlobalStart < GLOBAL_START_GATE_MILLIS) return false
                 lastGlobalStart = now
             }
-            return runBlocking { controller.ensureStarted() }
+            val started = runBlocking { controller.ensureStarted() }
+            if (started) {
+                // A bootstrap start must not leave the node resident forever.
+                // Hold it for a short window, then let the normal idle stop run.
+                controller.acquire()
+                serviceScope.launch {
+                    try {
+                        delay(BOOTSTRAP_HOLD_MILLIS)
+                    } finally {
+                        controller.release()
+                    }
+                }
+            }
+            return started
         }
 
         override fun requestSync() {
@@ -218,6 +244,18 @@ class HarmionNodeService : Service() {
                     }
                 }.getOrNull()
             if (verified == null) return false
+            // Only the package the owner approved for this connection may be
+            // recorded, even if another app learned the request secret.
+            if (
+                !ApprovalRegistry.takeApproved(
+                    connectionId,
+                    identity.uid,
+                    identity.packageName,
+                    identity.certificateSha256,
+                )
+            ) {
+                return false
+            }
             CallerAccess.record(
                 this@HarmionNodeService,
                 identity.packageName,
@@ -310,6 +348,7 @@ class HarmionNodeService : Service() {
         const val GLOBAL_START_GATE_MILLIS = 5_000L
         const val APPROVAL_THROTTLE_MILLIS = 1_000L
         const val SYNC_THROTTLE_MILLIS = 60_000L
+        const val BOOTSTRAP_HOLD_MILLIS = 15_000L
         const val DISCOVERY_THROTTLE_MILLIS = 500L
         const val STATUS_THROTTLE_MILLIS = 1_000L
         const val CALLER_REGISTRATION_THROTTLE_MILLIS = 1_000L
