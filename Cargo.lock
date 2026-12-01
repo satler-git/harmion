@@ -1926,7 +1926,6 @@ dependencies = [
  "harmion-client",
  "harmion-domain",
  "harmion-protocol",
- "harmion-wiki-core",
  "jni 0.22.4",
  "serde",
  "serde_json",

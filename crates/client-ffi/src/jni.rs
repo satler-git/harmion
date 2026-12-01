@@ -342,18 +342,6 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_randomHex<'local>
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_parseDocument<'local>(
-    mut env: EnvUnowned<'local>,
-    _this: JObject<'local>,
-    body: JString<'local>,
-) -> JString<'local> {
-    call(&mut env, |env| {
-        let body = read(env, &body);
-        Ok(crate::document::parse_document(&body))
-    })
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_ownerChallenge<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
