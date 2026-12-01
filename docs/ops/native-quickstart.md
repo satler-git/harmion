@@ -231,8 +231,11 @@ target/debug/harmion --node ./node-a owner-status
 target/debug/harmion --node ./node-a --owner-key ~/.ssh/id_ed25519.pub \
   owner-enroll ~/.ssh/backup.pub --label backup
 
-# 回復コードで全credentialを置き換える
-target/debug/harmion --node ./node-a owner-recover RECOVERY_CODE ~/.ssh/new.pub
+# 回復コードで全credentialを置き換える（コードは0600のファイルから読む）
+printf '%s\n' 'RECOVERY_CODE' > ~/.config/harmion/recovery-code
+chmod 600 ~/.config/harmion/recovery-code
+target/debug/harmion --node ./node-a owner-recover \
+  --recovery-code-file ~/.config/harmion/recovery-code ~/.ssh/new.pub
 ```
 
 管理アプリもR2に署名する。`--owner-key`または`HARMION_OWNER_SSH_KEY`を指定する。指定がない場合は`~/.ssh/id_ed25519.pub`を使う。

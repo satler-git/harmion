@@ -87,6 +87,9 @@ Initial deployment uses the app-layer boundary explicitly:
 - `/admin/host-status` returns configuration validity, provisioning fingerprint
   match, alarm timing and the last inbound data exchange time to the admin UI. It
   never returns secret values.
+- `/admin/reset-transport` (bearer) resets the durable challenge generation when
+  a platform clock jump left the high-water ahead of wall time. It fences every
+  outstanding challenge; use it only for `ClockReversal` recovery.
 - `/peer/v2/*` is public by design and authenticated by signed frames, pinned
   node keys and durable challenges.
 - `/provision` requires the one-time bootstrap token **and** `ALLOW_PROVISION=1`.

@@ -697,3 +697,16 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - H-04: Worker の直列化キューを 8 件に制限し、枠を取ってから body を読む。[worker.js](../../deploy/cloudflare/src/worker.js)
 - H-05: `MAX_CALL_CONTENTS = 256` と clone 前のサイズ見積りを追加した。[invocation.rs](../../crates/node/src/interpreter/invocation.rs)・[interpreter.rs](../../crates/protocol/src/interpreter.rs)
 - 検証: fmt、clippy（node・protocol・net-native・admin・store-sqlite、`-D warnings`）、`cargo test -p harmion-node -p harmion-net-native -p harmion-admin`、`cargo test -p harmion-protocol`、`cargo test -p harmion-store-sqlite --test application --test connect`、`node --check` が成功。
+
+### R75 — 敵対的レビューの Medium 修正
+
+確認日: 2026-12-02。R73 の Medium 15件を修正した。Low は未着手。
+
+- M-01: `connect-start` の容量時に最古の未承認 pending を追い出し、burst を 8回/分に下げた。[connect.rs](../../crates/node/src/connect.rs)・[connect.rs](../../crates/net-native/src/connect.rs)
+- M-02/M-03/M-12/M-13: Worker の outbound 応答を 4 MiB + 16 KiB で打ち切り、管理 API は bearer 検査後に store を開き、Peer 入口は frame decode 後に開く。再 provisioning は既存 pin の部分集合だけ許可し、`/admin/reset-transport` で challenge generation を再生成する。[host-api.js](../../deploy/cloudflare/src/host-api.js)・[do_bridge.rs](../../crates/worker/src/do_bridge.rs)・[provisioning.rs](../../crates/node/src/provisioning.rs)
+- M-04: 管理セッションは `SHA-256(token)` を相関 ID として送る。[server.rs](../../apps/admin/src/server.rs)
+- M-05〜M-08: Android の `ensureRunning` に期限付き参照、承認 token の再利用と追い出し、release の certificate property 強制、承認済み connection の package/cert 束縛を追加した。[HarmionNodeService.kt](../../android/app/src/main/java/org/harmion/android/service/HarmionNodeService.kt)・[ApprovalRegistry.kt](../../android/app/src/main/java/org/harmion/android/approval/ApprovalRegistry.kt)・[build.gradle.kts](../../android/sdk/build.gradle.kts)
+- M-09/M-10: `risk()` の default を Owner にし、既知の操作を明示。`get`/`save` は認可の事前検査と 64 MiB の履歴上限を先に適用する。[owner.rs](../../crates/protocol/src/owner.rs)・[application.rs](../../crates/node/src/application.rs)
+- M-11/M-14/M-15: 起動時の host admin grant 復元を attenuation 対応にし、`owner-recover` を `--recovery-code-file` に変更し、CLI の R2 承認に内容要約を付けた。[runtime.rs](../../crates/runtime/src/runtime.rs)・[cli.rs](../../apps/cli/src/cli.rs)・[main.rs](../../apps/cli/src/main.rs)
+- 検証: fmt、clippy（protocol・node・runtime・store-sqlite・admin・cli・net-native、`-D warnings`）、`cargo test -p harmion-protocol -p harmion-node -p harmion-runtime -p harmion-net-native -p harmion-admin`、`cargo test -p harmion-store-sqlite --test application --test connect --test provisioning --test large_reads`、Android `:app:testDebugUnitTest`・`:sdk:testDebugUnitTest`・`:app:lintDebug`・`:sdk:lintDebug`、release dry-run、`node --check`、`design_checks/oauth_process.py`・`connect_process.py`・`admin_process.py` が成功。
+- 残り: Worker の実 Cloudflare 応答サイズ、isolate 単位キャッシュ、実 ClockReversal 復旧、Android 実機の承認・再接続は未確認。

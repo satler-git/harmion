@@ -304,3 +304,25 @@ H-01〜H-05 を修正した。Medium 以降は未着手。
 - H-05: `MAX_CALL_CONTENTS = 256` を追加し、clone 前に raw サイズを見積もって予算超過を拒否する。exact サイズは clone 後に逐次検査する。
 - 検証: `cargo fmt --all -- --check`、`cargo clippy -p harmion-node -p harmion-protocol -p harmion-net-native -p harmion-admin -p harmion-store-sqlite --all-targets -- -D warnings`、`cargo test -p harmion-node -p harmion-net-native -p harmion-admin`、`cargo test -p harmion-protocol`、`cargo test -p harmion-store-sqlite --test application --test connect`、`node --check deploy/cloudflare/src/worker.js` が成功。
 - 残り: H-02 の 128 接続を保持する局所 DoS、H-04 の slow body による queue 占有、H-03 の Provider ごとのバイト予算（現在は件数上限）は、負荷試験で確認する。
+
+## 11. 追記（2026-12-02）— Medium の修正
+
+M-01〜M-15 を修正した。Low は未着手。
+
+- M-01: `connect-start` が容量に達したら最古の未承認 pending を追い出し、burst を 8回/分に下げた。[connect.rs](../../crates/node/src/connect.rs)
+- M-02: Worker の outbound 応答を 4 MiB + 16 KiB でストリーム打ち切りする。[host-api.js](../../deploy/cloudflare/src/host-api.js)
+- M-03: Worker 管理 API は bearer 検査後に store を開き、Peer 入口は frame を decode してから開く。[do_bridge.rs](../../crates/worker/src/do_bridge.rs)
+- M-04: 管理セッションは `SHA-256(token)` を相関 ID としてノードへ送り、生 bearer を audit に出さない。[server.rs](../../apps/admin/src/server.rs)
+- M-05: Android の `ensureRunning` は 15 秒の期限付き参照を取得し、idle stop を復活させた。[HarmionNodeService.kt](../../android/app/src/main/java/org/harmion/android/service/HarmionNodeService.kt)
+- M-06: 承認 token は `(uid, connectionId)` で再利用し、アプリごと1件、満杯時は最古を追い出す。[ApprovalRegistry.kt](../../android/app/src/main/java/org/harmion/android/approval/ApprovalRegistry.kt)
+- M-07: SDK の release ビルドは `-PharmionNodeCertSha256` がないと失敗する。[build.gradle.kts](../../android/sdk/build.gradle.kts)
+- M-08: 承認済み connection の package/cert を記録し、`registerCaller` が一致を要求する。[ApprovalActivity.kt](../../android/app/src/main/java/org/harmion/android/approval/ApprovalActivity.kt)
+- M-09: `risk()` の default を `Risk::Owner` にし、既知の Read/Content 操作を明示した。`owner-challenge` は Read。[owner.rs](../../crates/protocol/src/owner.rs)
+- M-10: `get`/`save` は Read/Write の安価な事前検査と 64 MiB の履歴上限を先に適用する。[application.rs](../../crates/node/src/application.rs)
+- M-11: 起動時の host admin grant 復元は revoked/expiry を保持し、`manage_apps`/`manage_nodes` だけ戻す。[runtime.rs](../../crates/runtime/src/runtime.rs)
+- M-12: 再 provisioning は既存 pin の部分集合だけ許可する。[provisioning.rs](../../crates/node/src/provisioning.rs)
+- M-13: `/admin/reset-transport` で durable challenge generation を再生成する。[challenge.rs](../../crates/worker/src/challenge.rs)
+- M-14: `owner-recover` は `--recovery-code-file`（0600）から読む。[cli.rs](../../apps/cli/src/cli.rs)
+- M-15: CLI の R2 承認は change-grants/approve/join/provision の内容を要約する。[main.rs](../../apps/cli/src/main.rs)
+- 検証: `cargo fmt --all -- --check`、clippy（protocol・node・runtime・store-sqlite・admin・cli・net-native、`-D warnings`）、`cargo test -p harmion-protocol -p harmion-node -p harmion-runtime -p harmion-net-native -p harmion-admin`、`cargo test -p harmion-store-sqlite --test application --test connect --test provisioning --test large_reads`、Android `:app:testDebugUnitTest`・`:sdk:testDebugUnitTest`・`:app:lintDebug`・`:sdk:lintDebug`、release dry-run（property なしで失敗、ありで成功）、`node --check`、`design_checks/oauth_process.py`・`connect_process.py`・`admin_process.py` が成功。
+- 残り: M-02 の実 Cloudflare での応答サイズ、M-03 の isolate 単位キャッシュ、M-13 の実 ClockReversal からの復旧は実環境で未確認。M-05/M-08 は Android 実機での承認・再接続を未確認。
