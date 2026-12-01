@@ -1,0 +1,22 @@
+[package]
+name = "harmion-folio-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "folio_core"
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+uniffi = { version = "0.33", features = ["cli"] }
+harmion-wiki-core = { path = "../wiki-core" }
+thiserror.workspace = true
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[lints]
+workspace = true
