@@ -122,7 +122,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     /** Identity of the preloaded cache; the bound node must match it. */
     private var cachedIdentity: AuthorizationIdentity? = null
 
-    private var pendingDraft: Draft? = drafts.load()
+    /**
+     * Unpublished drafts, one per page. A draft for a page the user is not
+     * editing must survive edits on another page; the single-slot store used to
+     * drop it.
+     */
+    private val pendingDrafts: MutableMap<String, Draft> = drafts.loadAll().toMutableMap()
+    private var draftSeq: Long = pendingDrafts.values.maxOfOrNull { it.seq } ?: 0L
+    private var retryJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -294,11 +301,18 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun publish(pages: List<Page>, live: Boolean = true) {
         if (!live && _state.value.live) return
         fun watchedRemote(st: FolioViewModel.State): Boolean {
-            val pending = pendingDraft
-            val id = st.open ?: pending?.pageId
-            val base = if (st.open != null) st.savedBody else pending?.base
-            val incoming = id?.let { target -> pages.firstOrNull { it.id == target } }
-            return id != null && base != null && incoming != null && incoming.body != base
+            val id = st.open
+            if (id != null) {
+                val base = st.savedBody ?: return false
+                val incoming = pages.firstOrNull { it.id == id } ?: return false
+                return incoming.body != base
+            }
+            // No editor is open, but a stored draft may be about to be retried.
+            // A remote change to its page must stop the retry, not be overwritten.
+            return pendingDrafts.values.any { draft ->
+                val page = pages.firstOrNull { it.id == draft.pageId }
+                page != null && page.body != draft.base
+            }
         }
         val start = _state.value
         if (watchedRemote(start) && !start.externalChange) editEpoch++
@@ -393,32 +407,61 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        retryPendingDraft()
+        retryPendingDrafts()
     }
 
-    /** Publishes a draft left over from a previous process, once, when the node is reachable. */
-    private fun retryPendingDraft() {
-        val draft = pendingDraft ?: return
+    /**
+     * Publishes drafts left over from a previous process, once, when the node is
+     * reachable. Each page is independent: a draft that changed on another device
+     * stays on disk until the user opens it, and retrying one page never clears
+     * another page's draft.
+     */
+    private fun retryPendingDrafts() {
+        if (pendingDrafts.isEmpty()) return
         if (_state.value.status != Status.Ready) return
-        if (_state.value.editing) return
-        val page = _state.value.index.page(draft.pageId)
-        if (page == null) {
-            pendingDraft = null
-            viewModelScope.launch(Dispatchers.IO) { drafts.clear() }
-            return
-        }
-        // The page changed while the draft was on disk; keep the draft and let the
-        // editor surface it with the conflict banner when the page is opened.
-        if (page.body != draft.base) return
-        viewModelScope.launch {
-            save(
-                draft.pageId,
-                draft.token,
-                draft.body,
-                retryToken = true,
-                allowClosed = true,
-                requestId = draft.requestId,
-            )
+        if (_state.value.editing || _state.value.finishing) return
+        if (retryJob?.isActive == true) return
+        retryJob = viewModelScope.launch {
+            try {
+                val snapshot = pendingDrafts.values.toList()
+                for (draft in snapshot) {
+                    if (_state.value.editing || _state.value.status != Status.Ready) break
+                    // The map is replaced on every keystroke. If this snapshot is
+                    // no longer the current draft, leave the newer one alone.
+                    if (pendingDrafts[draft.pageId] != draft) continue
+                    val page = _state.value.index.page(draft.pageId)
+                    if (page == null) {
+                        // The page was deleted or is no longer readable. The node
+                        // never accepted this body, so it cannot be restored; the
+                        // discard is the documented behaviour (android-design §11).
+                        pendingDrafts.remove(draft.pageId)
+                        withContext(Dispatchers.IO) { drafts.clear(draft.pageId) }
+                        continue
+                    }
+                    // The node already has this body (another device accepted it
+                    // or the draft was a duplicate): nothing left to publish.
+                    if (page.body == draft.body) {
+                        pendingDrafts.remove(draft.pageId)
+                        withContext(Dispatchers.IO) { drafts.clear(draft.pageId, draft.seq) }
+                        continue
+                    }
+                    // The page changed while the draft was on disk; keep the draft
+                    // and let the editor surface it with the conflict banner when
+                    // the page is opened.
+                    if (page.body != draft.base) continue
+                    if (pendingDrafts[draft.pageId] != draft) continue
+                    save(
+                        draft.pageId,
+                        draft.token,
+                        draft.body,
+                        retryToken = true,
+                        allowClosed = true,
+                        requestId = draft.requestId,
+                    )
+                }
+            } finally {
+                retryJob = null
+            }
         }
     }
 
@@ -706,8 +749,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val page = state.current
         val text = state.draft
         val token = state.editToken
-        if (!state.editing || state.finishing || state.externalChange ||
-            page == null || text == null || token == null || bodyEqualsPage(text, page.body)
+        // A conflict or an in-flight write must not be jumped over by creating a
+        // new page: the open body would be left only in the single-slot draft.
+        if (leaveBlocked(state.editing, state.finishing, state.externalChange)) return
+        if (!state.editing || page == null || text == null || token == null ||
+            bodyEqualsPage(text, page.body)
         ) {
             create(title, body, attributes, userAttributes)
             return
@@ -749,9 +795,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         editEpoch++
         val state = _state.value
         val page = state.index.page(id) ?: return
-        val pending = pendingDraft
+        val pending = pendingDrafts[id]
         val pendingBody =
-            if (pending != null && pending.pageId == id && pending.body != page.body) {
+            if (pending != null && pending.body != page.body) {
                 pending.body
             } else {
                 null
@@ -792,7 +838,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val state = _state.value
         // done() and home() also stay on a conflict; opening another page would
         // throw the local draft away, so leave the list/search up.
-        if (state.finishing || (state.externalChange && state.open != null)) return
+        if (leaveBlocked(state.editing, state.finishing, state.externalChange)) return
         val page = state.current
         val text = state.draft
         val token = state.editToken
@@ -816,8 +862,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val remote = state.index.page(page.id) ?: return
         debounceJob?.cancel()
         editEpoch++
-        pendingDraft = null
-        viewModelScope.launch(Dispatchers.IO) { drafts.clear() }
+        pendingDrafts.remove(page.id)
+        viewModelScope.launch(Dispatchers.IO) { drafts.clear(page.id) }
         _state.value = state.copy(
             draft = remote.body,
             savedBody = remote.body,
@@ -871,6 +917,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         attributes: Map<String, Any?> = emptyMap(),
         userAttributes: Map<String, String> = emptyMap(),
     ) {
+        val state = _state.value
+        // Also guards direct callers of create(): never replace an editor that
+        // still has an unresolved body.
+        if (leaveBlocked(state.editing, state.finishing, state.externalChange)) return
         val trimmed = title.trim()
         if (trimmed.isEmpty() || _state.value.creating) return
         val origin =
@@ -1116,10 +1166,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun applyDeletion(id: String) {
         debounceJob?.cancel()
         editEpoch++
-        if (pendingDraft?.pageId == id) pendingDraft = null
+        pendingDrafts.remove(id)
         withContext(Dispatchers.IO) {
-            // A draft for another page is still the single slot; keep it.
-            if (drafts.load()?.pageId == id) drafts.clear()
+            // Drafts for other pages are independent; only this page's file goes.
+            drafts.clear(id)
         }
         val before = _state.value
         val pages = before.pages.filterNot { it.id == id }
@@ -1264,8 +1314,15 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = state.copy(draft = text)
         val page = state.current ?: return
         val token = state.editToken ?: return
-        val draft = Draft(page.id, text, token, state.savedBody ?: page.body)
-        pendingDraft = draft
+        val draft =
+            Draft(
+                pageId = page.id,
+                body = text,
+                token = token,
+                base = state.savedBody ?: page.body,
+                seq = ++draftSeq,
+            )
+        pendingDrafts[page.id] = draft
         viewModelScope.launch(Dispatchers.IO) { drafts.save(draft) }
         if (state.externalChange) return
         debounceJob?.cancel()
@@ -1415,10 +1472,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                         )
                 }
                 if (text != null) {
-                    val pending = pendingDraft
-                    if (pending != null && pending.pageId == pageId && pending.body == text) {
-                        pendingDraft = null
-                        withContext(Dispatchers.IO) { drafts.clear() }
+                    val pending = pendingDrafts[pageId]
+                    if (pending != null && pending.body == text) {
+                        pendingDrafts.remove(pageId)
+                        withContext(Dispatchers.IO) { drafts.clear(pageId, pending.seq) }
                     }
                 }
                 return applied()
@@ -1472,14 +1529,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             }
             val resultApplied = applied()
             if (resultApplied && text != null) {
-                val pending = pendingDraft
-                if (pending != null && pending.pageId == pageId) {
+                val pending = pendingDrafts[pageId]
+                if (pending != null) {
                     if (pending.body == text) {
-                        pendingDraft = null
-                        withContext(Dispatchers.IO) { drafts.clear() }
+                        pendingDrafts.remove(pageId)
+                        withContext(Dispatchers.IO) { drafts.clear(pageId, pending.seq) }
                     } else if (forOpen()) {
                         val updated = pending.copy(base = saved.body)
-                        pendingDraft = updated
+                        pendingDrafts[pageId] = updated
                         withContext(Dispatchers.IO) { drafts.save(updated) }
                     }
                 }
@@ -1566,11 +1623,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val state = _state.value
         val previous = state.history.lastOrNull()
         val page = previous?.let(state.index::page)
-        val pending = pendingDraft
+        val pending = page?.let { pendingDrafts[it.id] }
         val pendingForPage =
-            if (page != null && pending != null && pending.pageId == page.id &&
-                pending.body != page.body
-            ) {
+            if (page != null && pending != null && pending.body != page.body) {
                 pending
             } else {
                 null
@@ -1623,8 +1678,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     if (pending.editing && draft != null && pending.editToken != null) {
                         val page = pending.current
                         if (page != null && !bodyEqualsPage(draft, page.body)) {
-                            val requestId =
-                                pendingDraft?.takeIf { it.pageId == page.id }?.requestId
+                            val requestId = pendingDrafts[page.id]?.requestId
                             kotlinx.coroutines.runBlocking {
                                 current.editContent(
                                     page.id,

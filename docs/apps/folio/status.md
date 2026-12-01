@@ -1,6 +1,6 @@
 # Folio の実装状況
 
-状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-11-30
+状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-01
 正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)、[apps/wiki-lsp](../../../apps/wiki-lsp)、[apps/wiki/nvim](../../../apps/wiki/nvim)
 
 Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は閲覧と外部 Neovim での編集、Android は本文と取り込み先のその場編集（全ページエディタ）まで実装済み。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は Desktop の領域編集（W-9）、原子保存（C-8・W-10）、購読の追従（W-4）、標準検索 API（C-10）。
@@ -120,6 +120,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | プロパティ（折りたたみ、`user.*` だけを表で表示・追加・編集・削除。`wiki.*` と他アプリは出さない） | `Page.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | アバウト（バージョン、AboutLibraries とネイティブのライセンス） | `build.gradle.kts`、`FolioApp.kt` |
 | エディタ（文書1本、テキスト連続＋表/コード/埋め込みのウィジェット、下書きの即時保存・デバウンス・失敗表示・遠隔更新の検知） | `EditorDocument.kt`、`EditorTextRun.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
+| 競合中・保存中は、新規作成・デイリー・他ページへの移動を開かない（本文は下書きに残る） | `FolioViewModel.kt` |
 | エディタの常設ツールバー（選択時は書式、カーソル時は折りたたみ・上下移動、undo/redo、コードブロック挿入） | `EditorTextRun.kt`、`EditorHistory.kt`、`FolioApp.kt` |
 | アウトライナー（点のタップで折りたたみ、ツールバーと Alt+↑/↓ で兄弟内を上下移動） | `OutlineEdit.kt`、`LivePreview.kt`、`FolioApp.kt` |
 | 本文リンクのタップ（解決済みは開く、未作成は作る。コード内のリンクは除外） | `EditorTextRun.kt`、`OutlineEdit.kt` |
@@ -130,25 +131,26 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | 入力が止まったときの再解析（新しく書いたコードフェンス・表・`![[...]]` をその場でウィジェット化） | `FolioApp.kt`、`EditorDocument.kt` |
 | リストの Enter 継続・空項目のアウトデント、Tab/Shift+Tab、行頭 Backspace（設定で Enter 継続を無効化） | `ListContinuation.kt`、`Outliner.kt`、`FolioApp.kt` |
 | 表エディタ（セル範囲の書き戻し、行・列・整列） | `TableEdit.kt`、`TableEditor.kt` |
-| 埋め込みのキャップ（折りたたみ／開く、ページで開く、取り込み先のその場編集、取り込みを解除、冒頭プレビュー、深さ3・循環の表示） | `DocumentView.kt`、`EmbeddedEditor.kt`、`FolioApp.kt` |
+| 埋め込みのキャップ（折りたたみ／開く、ページで開く、取り込み先のその場編集、取り込みを解除、冒頭プレビュー、深さ3・循環の表示）。その場編集は保存に失敗したまま閉じず、再試行・破棄を確認する | `DocumentView.kt`、`EmbeddedEditor.kt`、`FolioApp.kt` |
 | `[[` の補完（ページタイトル・『X』を作る）とツールバーの書式（太字・リンク・見出し・箇条書き・インデント/アウトデント） | `Completion.kt`、`Outliner.kt`、`EditorTextRun.kt`、`FolioApp.kt` |
 | 設定（デイリーのテンプレート、本文の文字の大きさ、箇条書きの自動継続、ノードの状態、アバウト） | `SettingsStore.kt`、`BodyTextSize.kt`、`FolioApp.kt` |
 | 日時はノードの `created_at` / `updated_at` を読み、アプリは `wiki.updated_at` を書かない。`view` が `null` の保存は削除と扱わず、receipt の `edit_token` と `updated_at` を使う | `FolioViewModel.kt`、`Page.kt`、SDK `Session.kt` |
 | 本文末尾の改行の正規化（`wiki_core::normalize_body`。Android は `folio-ffi`、Desktop/Neovim は wiki-server から同じ関数） | `crates/wiki-core`、`crates/folio-ffi`、`apps/wiki-server` |
 | 作成時の `wiki.type` / `wiki.schema` | `FolioViewModel.kt` |
-| 下書きの永続化と復帰 | `DraftStore.kt` |
+| ページごとの下書きの永続化と復帰（別ページの編集で上書きしない） | `DraftStore.kt`、`FolioViewModel.kt` |
 | 購読キャッシュ（起動時とオフラインの表示、本文・リンク・検索・デイリー） | `Harmion.loadSaved`、`Session.observeCached`、`FolioViewModel.preloadCache`。表示は保存済みスナップショット、書込みは接続中のみ。保存済みの主体と接続先の node が違えば表示しない |
 | ページ削除（確認、ノード受理後に一覧・最近・下書きから除去） | `FolioViewModel.delete`、`DeletePageDialog` |
 | 競合（項目別の表示と、「解決」からノードアプリの競合画面を content_id 付きで開く） | `FolioApp.kt`、SDK `NodeConflicts.kt` |
 
-- 202 unit テストが通る（2026-12-01）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。`FolioViewModel` の保存・競合・下書き・削除の経路とダイアログの UI テストは無い。
+- 209 unit テストが通る（2026-12-01）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。ページ別の下書き（`DraftStore`）と離脱ガードはテストする。`FolioViewModel` の保存・競合・削除の経路とダイアログの UI テストは無い。
 
 ### できないこと・未確認
 
 - デイリーのセクション合成（`literal` / `include` / `collection` / `computed`）、週次・月次は未実装。`!{{ query }}` はマーカー表示だけ。
 - 解釈（`![provider(...)]`）はマーカー表示だけで、結果を描画しない。
 - 競合は項目ごとに表示し、「解決」からノードアプリの競合画面を content_id 付きで開く（C-11）。解決はノードアプリで行い、Folio は解決操作を持たない。解決後の本文は購読で反映され、編集中なら「別の端末で更新されました」から読み直すか上書きを選ぶ。
-- 購読ビューに更新 ID が無いため、古い保存の遅延エコーを遠隔更新と誤認し得る。下書きは1スロットだけで、ノードが遠隔更新後に受理した保存はアプリから取り消せない。
+- 購読ビューに更新 ID が無いため、古い保存の遅延エコーを遠隔更新と誤認し得る。下書きはページごとに保持するが、ノードが遠隔更新後に受理した保存はアプリから取り消せない。
+- 他端末で削除された、または読み取り権限を失ったページは購読から消える。未保存の本文と下書きは破棄する（想定。ノードが受理していない編集は復元できず、競合画面にも出ない。[android-design §11](android-design.md#11-競合オフライン)）。
 - 検索は購読範囲のローカル検索。ノードの `search` は未接続（C-10）。Query 相当のフィルター（§24）は無い。
 - ノードが落ちている間は、最後に購読したスナップショットを表示する。編集は下書きに残るが、保存・作成・削除はノードに届くまで失敗する（D-43 の SDK キャッシュを接続した）。
 - 添付画像・PDF は未対応（C-9 の後）。
@@ -200,7 +202,7 @@ nix develop .#android --command bash -lc \
   'cd android && gradle :folio:testDebugUnitTest :folio:assembleDebug'
 ```
 
-- 2026-12-01: core 81、folio-ffi 12、server 66 + 4、SDK native 14、Android 202 が通る。Mote の APK に `libfolio_core.so` と JNA が入らないことを確認。
+- 2026-12-01: core 81、folio-ffi 12、server 66 + 4、SDK native 14、Android 209 が通る。Mote の APK に `libfolio_core.so` と JNA が入らないことを確認。
 
 ## 初回 UX 指摘の状態（2026-12-01）
 
@@ -227,5 +229,5 @@ nix develop .#android --command bash -lc \
 
 - `cargo test -p harmion-wiki-core`: 81 tests。各モジュール（inline、edits、editor、outline、completion、link graph、search、table、daily、properties）に直接テストがある。
 - `cargo test -p harmion-folio-ffi`: 12 tests。UTF-16 変換、編集操作、アウトライン、リンクグラフのハンドル、テンプレート、表のセル置換を FFI 境界で検証する。
-- `:folio:testDebugUnitTest`: 202 tests。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JNA 経由で実際の UniFFI を呼ぶ。Kotlin のラッパーだけをテストしているわけではない。
+- `:folio:testDebugUnitTest`: 209 tests。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JNA 経由で実際の UniFFI を呼ぶ。Kotlin のラッパーだけをテストしているわけではない。
 - `:sdk` / `:mote` の unit test と APK build も通る。UI の見た目・IME・ジェスチャは引き続き instrumented test が必要。

@@ -1,9 +1,13 @@
 package org.harmion.folio
 
 import android.content.Context
+import android.util.Log
 import org.harmion.sdk.Requests
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /** One unpublished edit, kept on disk so a process death cannot lose it. */
 data class Draft(
@@ -14,42 +18,136 @@ data class Draft(
     /// Kept across retries so the node can return the first receipt instead of
     /// appending a second update from the same basis.
     val requestId: String = Requests.randomIdHex(),
+    /** Larger wins; an older write that lands late must not replace a newer body. */
+    val seq: Long = 0L,
 )
 
 /**
- * The last edit the node has not acknowledged. A single slot is enough: the editor
- * publishes one page at a time, and a newer draft always supersedes the older one.
+ * The last edit per page that the node has not acknowledged. One file per page:
+ * editing another page must not overwrite a draft that is still unresolved.
+ *
+ * Writes are serialized and go through a temporary file. A draft with a lower
+ * [Draft.seq] than the file already on disk is ignored, so a slow write cannot
+ * resurrect an older body.
  */
-class DraftStore(context: Context) {
-    private val file = File(context.filesDir, "draft.json")
+class DraftStore internal constructor(
+    private val directory: File,
+    private val legacy: File?,
+) {
+    constructor(context: Context) : this(
+        directory = File(context.filesDir, "drafts"),
+        legacy = File(context.filesDir, "draft.json"),
+    )
 
-    fun load(): Draft? = runCatching {
-        if (!file.exists()) return null
-        val json = JSONObject(file.readText())
-        Draft(
-            pageId = json.getString("pageId"),
-            body = json.getString("body"),
-            token = json.getString("token"),
-            base = json.optString("base", json.optString("body", "")),
-            requestId = json.optString("requestId").ifEmpty { Requests.randomIdHex() },
-        )
-    }.getOrNull()
+    /** Every usable draft, keyed by page ID. Unreadable files are skipped. */
+    @Synchronized
+    fun loadAll(): Map<String, Draft> {
+        val drafts = LinkedHashMap<String, Draft>()
+        directory.listFiles()?.forEach { file ->
+            if (!file.isFile || !file.name.endsWith(".json")) return@forEach
+            val draft = draftOf(file) ?: return@forEach
+            val current = drafts[draft.pageId]
+            if (current == null || draft.seq >= current.seq) drafts[draft.pageId] = draft
+        }
+        // The pre-per-page store kept one file. Read it once so an upgrade does
+        // not drop the draft a user already had.
+        val old = legacy?.takeIf { it.isFile }?.let { file -> draftOf(file) }
+        if (old != null) {
+            val current = drafts[old.pageId]
+            if (current == null || old.seq > current.seq) drafts[old.pageId] = old
+        }
+        return drafts
+    }
 
+    @Synchronized
     fun save(draft: Draft) {
-        runCatching {
-            val json = JSONObject()
-                .put("pageId", draft.pageId)
-                .put("body", draft.body)
-                .put("token", draft.token)
-                .put("base", draft.base)
-                .put("requestId", draft.requestId)
-            val temp = File(file.parentFile, file.name + ".tmp")
-            temp.writeText(json.toString())
-            temp.renameTo(file)
+        var temp: File? = null
+        try {
+            directory.mkdirs()
+            val target = fileFor(draft.pageId)
+            if (draftOf(target)?.let { it.seq > draft.seq } == true) return
+            val file = File(directory, "${target.name}.${System.nanoTime()}.tmp")
+            temp = file
+            val bytes = draftJson(draft).toByteArray(Charsets.UTF_8)
+            FileOutputStream(file).use { out ->
+                out.write(bytes)
+                out.fd.sync()
+            }
+            moveReplacing(file, target)
+            // Only retire the legacy slot when it belongs to the page just saved;
+            // another page's draft may still be living there.
+            if (legacy != null && draftOf(legacy)?.pageId == draft.pageId) legacy.delete()
+        } catch (failure: Exception) {
+            temp?.delete()
+            Log.w("Folio", "cannot save draft for ${draft.pageId}", failure)
         }
     }
 
-    fun clear() {
-        runCatching { file.delete() }
+    /**
+     * Clears the draft for [pageId] up to [seq]. A draft written after the save
+     * that clears this one (a keystroke that landed while the response arrived)
+     * must survive.
+     */
+    @Synchronized
+    fun clear(pageId: String, seq: Long = Long.MAX_VALUE) {
+        try {
+            directory.listFiles()?.forEach { file ->
+                val draft = draftOf(file)
+                if (draft != null && draft.pageId == pageId && draft.seq <= seq) file.delete()
+            }
+            val old = legacy?.let { file -> draftOf(file) }
+            if (old != null && old.pageId == pageId && old.seq <= seq) legacy?.delete()
+        } catch (failure: Exception) {
+            Log.w("Folio", "cannot clear draft for $pageId", failure)
+        }
+    }
+
+    private fun fileFor(pageId: String): File {
+        // Content IDs are hex. Encode anything else so a title-like ID can never
+        // escape the directory or collide through path separators.
+        val safe =
+            if (pageId.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+                pageId
+            } else {
+                pageId.toByteArray(Charsets.UTF_8).joinToString("") { "%02x".format(it) }
+            }
+        return File(directory, "$safe.json")
+    }
+
+    private fun draftJson(draft: Draft): String =
+        JSONObject()
+            .put("pageId", draft.pageId)
+            .put("body", draft.body)
+            .put("token", draft.token)
+            .put("base", draft.base)
+            .put("requestId", draft.requestId)
+            .put("seq", draft.seq)
+            .toString()
+
+    private fun draftOf(file: File): Draft? =
+        runCatching {
+            if (!file.isFile) return@runCatching null
+            val json = JSONObject(file.readText())
+            Draft(
+                pageId = json.getString("pageId"),
+                body = json.getString("body"),
+                token = json.getString("token"),
+                base = json.optString("base", json.optString("body", "")),
+                requestId = json.optString("requestId").ifEmpty { Requests.randomIdHex() },
+                seq = json.optLong("seq", 0L),
+            )
+        }.getOrNull()
+
+    private fun moveReplacing(source: File, target: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (_: Exception) {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
     }
 }

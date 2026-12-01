@@ -12,6 +12,9 @@
     <string name="action_prev_day">前日</string>
     <string name="action_next_day">翌日</string>
     <string name="state_save_failed">保存できません</string>
+    <string name="embedded_discard_warning">保存できていません。閉じると編集内容は失われます。</string>
+    <string name="action_keep_editing">編集を続ける</string>
+    <string name="action_discard">破棄</string>
     <string name="state_conflict_open_blocked">競合を解決すると開けます</string>
     <string name="state_saving">保存中</string>
     <string name="state_changed_elsewhere">別の端末で更新されました</string>

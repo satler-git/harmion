@@ -1,7 +1,11 @@
 package org.harmion.folio
 
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -11,6 +15,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
@@ -19,6 +24,15 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 internal data class EmbeddedEdit(val page: Page, val language: String?)
+
+/** The operation that failed, so closing can retry the same write, not just the body. */
+private sealed interface EmbeddedFailure {
+    data object Body : EmbeddedFailure
+
+    data class Title(val title: String) : EmbeddedFailure
+
+    data class Attribute(val namespace: String, val key: String, val value: String?) : EmbeddedFailure
+}
 
 /**
  * Edits the Content behind an embedded block with the full page editor, without
@@ -49,37 +63,81 @@ internal fun EmbeddedEditor(
     var draft by remember(target.id) { mutableStateOf(target.body) }
     var savedBody by remember(target.id) { mutableStateOf(target.body) }
     var editSession by remember(target.id) { mutableIntStateOf(1) }
-    var failed by remember(target.id) { mutableStateOf(false) }
+    var failure by remember(target.id) { mutableStateOf<EmbeddedFailure?>(null) }
     var closing by remember(target.id) { mutableStateOf(false) }
+    var discardOpen by remember(target.id) { mutableStateOf(false) }
+    val failed = failure != null
 
     suspend fun saveBody(): Boolean =
         saveMutex.withLock {
-            if (draft == savedBody) return@withLock true
+            if (draft == savedBody) {
+                if (failure == EmbeddedFailure.Body) failure = null
+                return@withLock true
+            }
             val saved = onSaveBody(page, draft)
             if (saved == null) {
-                failed = true
+                // Keep a failed title/attribute; retryClose retries it before the
+                // body, so replacing it with Body would silently drop that write.
+                if (failure == null || failure == EmbeddedFailure.Body) {
+                    failure = EmbeddedFailure.Body
+                }
                 false
             } else {
+                if (failure == EmbeddedFailure.Body) failure = null
                 page = saved
                 savedBody = saved.body
                 true
             }
         }
 
+    suspend fun saveTitle(title: String): Boolean {
+        val saved = saveMutex.withLock { onSaveTitle(page, title) }
+        if (saved == null) {
+            failure = EmbeddedFailure.Title(title)
+            return false
+        }
+        if (failure is EmbeddedFailure.Title) failure = null
+        page = saved
+        if (draft == savedBody) savedBody = saved.body
+        return true
+    }
+
+    suspend fun saveAttribute(namespace: String, key: String, value: String?): Boolean {
+        val saved = saveMutex.withLock { onSaveAttribute(page, namespace, key, value) }
+        if (saved == null) {
+            failure = EmbeddedFailure.Attribute(namespace, key, value)
+            return false
+        }
+        if (failure is EmbeddedFailure.Attribute) failure = null
+        page = saved
+        return true
+    }
+
     fun close() {
         if (closing) return
+        // A failed save means closing would throw the only copy away. Ask
+        // explicitly instead of dismissing the dialog.
         if (failed) {
-            onDismiss()
+            discardOpen = true
             return
         }
         closing = true
         scope.launch {
-            if (saveBody()) onDismiss() else closing = false
+            if (saveBody()) {
+                onDismiss()
+            } else {
+                closing = false
+                discardOpen = true
+            }
         }
     }
 
     fun leave(action: () -> Unit) {
         if (closing) return
+        if (failed) {
+            discardOpen = true
+            return
+        }
         closing = true
         scope.launch {
             if (saveBody()) {
@@ -87,6 +145,7 @@ internal fun EmbeddedEditor(
                 action()
             } else {
                 closing = false
+                discardOpen = true
             }
         }
     }
@@ -94,21 +153,32 @@ internal fun EmbeddedEditor(
     fun rename(title: String) {
         val trimmed = title.trim()
         if (trimmed.isEmpty() || trimmed == page.title) return
-        scope.launch {
-            val saved = saveMutex.withLock { onSaveTitle(page, trimmed) }
-            if (saved == null) {
-                failed = true
-            } else {
-                page = saved
-                if (draft == savedBody) savedBody = saved.body
-            }
-        }
+        scope.launch { saveTitle(trimmed) }
     }
 
     fun setAttribute(namespace: String, key: String, value: String?) {
+        scope.launch { saveAttribute(namespace, key, value) }
+    }
+
+    fun retryClose() {
+        if (closing) return
+        discardOpen = false
+        closing = true
         scope.launch {
-            val saved = saveMutex.withLock { onSaveAttribute(page, namespace, key, value) }
-            if (saved == null) failed = true else page = saved
+            val retried =
+                when (val current = failure) {
+                    null -> true
+                    EmbeddedFailure.Body -> saveBody()
+                    is EmbeddedFailure.Title -> saveTitle(current.title)
+                    is EmbeddedFailure.Attribute ->
+                        saveAttribute(current.namespace, current.key, current.value)
+                }
+            if (retried && saveBody()) {
+                onDismiss()
+            } else {
+                closing = false
+                discardOpen = true
+            }
         }
     }
 
@@ -116,6 +186,34 @@ internal fun EmbeddedEditor(
         if (draft == savedBody) return@LaunchedEffect
         delay(700)
         saveBody()
+    }
+
+    if (discardOpen) {
+        AlertDialog(
+            onDismissRequest = { discardOpen = false },
+            title = { Text(stringResource(R.string.state_save_failed)) },
+            text = { Text(stringResource(R.string.embedded_discard_warning)) },
+            confirmButton = {
+                TextButton(onClick = { retryClose() }) {
+                    Text(stringResource(R.string.action_retry))
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { discardOpen = false }) {
+                        Text(stringResource(R.string.action_keep_editing))
+                    }
+                    TextButton(
+                        onClick = {
+                            discardOpen = false
+                            onDismiss()
+                        },
+                    ) {
+                        Text(stringResource(R.string.action_discard))
+                    }
+                }
+            },
+        )
     }
 
     Dialog(
@@ -143,7 +241,7 @@ internal fun EmbeddedEditor(
                 deleteEnabled = false,
                 onChange = {
                     draft = it
-                    failed = false
+                    if (failure == EmbeddedFailure.Body) failure = null
                 },
                 onSaveEmbedded = onSaveBody,
                 onSaveEmbeddedTitle = onSaveTitle,
@@ -159,7 +257,7 @@ internal fun EmbeddedEditor(
                     page = current
                     draft = current.body
                     savedBody = current.body
-                    failed = false
+                    failure = null
                     editSession += 1
                 },
                 onOverwrite = {},

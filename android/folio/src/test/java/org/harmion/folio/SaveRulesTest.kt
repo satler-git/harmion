@@ -41,4 +41,13 @@ class SaveRulesTest {
         assertTrue(bodyEqualsPage("\n", "\n"))
         assertFalse(bodyEqualsPage("", ""))
     }
+
+    @Test
+    fun `a conflict or an in-flight write blocks opening another page`() {
+        assertTrue(leaveBlocked(editing = true, finishing = false, externalChange = true))
+        assertTrue(leaveBlocked(editing = true, finishing = true, externalChange = false))
+        // With no editor open there is no draft to leave behind.
+        assertFalse(leaveBlocked(editing = false, finishing = false, externalChange = true))
+        assertFalse(leaveBlocked(editing = true, finishing = false, externalChange = false))
+    }
 }
