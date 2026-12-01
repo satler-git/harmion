@@ -1479,6 +1479,7 @@ MIT License (MIT)
 
 Used by:
   - unicode-bidi 0.3.18 <https://github.com/servo/unicode-bidi>
+  - unicode-normalization 0.1.26 <https://github.com/unicode-rs/unicode-normalization>
   - unicode-segmentation 1.13.3 <https://github.com/unicode-rs/unicode-segmentation>
   - unicode-width 0.2.3 <https://github.com/unicode-rs/unicode-width>
 
@@ -4452,6 +4453,7 @@ Unicode License v3 (Unicode-3.0)
 
 Used by:
   - unicode-ident 1.0.27 <https://github.com/dtolnay/unicode-ident>
+  - unicode-normalization 0.1.26 <https://github.com/unicode-rs/unicode-normalization>
 
 UNICODE LICENSE V3
 
