@@ -209,6 +209,9 @@ struct UiState {
     query: Signal<String>,
     selected: Signal<usize>,
     selected_id: Signal<Option<String>>,
+    /// The cursor of the previous summon. It outlives the surface, so the list
+    /// opens on the last capture instead of the top.
+    last_selected: Signal<Option<String>>,
     search: NodeRef,
     search_focused: Signal<bool>,
     root: NodeRef,
@@ -237,10 +240,15 @@ struct UiState {
 
 impl UiState {
     fn new() -> Self {
+        Self::with_last_selected(signal(None))
+    }
+
+    fn with_last_selected(last_selected: Signal<Option<String>>) -> Self {
         Self {
             query: signal(String::new()),
             selected: signal(0usize),
             selected_id: signal(None),
+            last_selected,
             search: node_ref(),
             search_focused: signal(false),
             root: node_ref(),
@@ -506,6 +514,7 @@ fn daemon() {
     let session = Session::start(None);
     spawn_signal_quit();
     let result = Shell::new().namespace("mote-hud").run(move || {
+        let last_selected: Signal<Option<String>> = signal(None);
         let layer: Rc<RefCell<Option<LayerHandle>>> = Rc::new(RefCell::new(None));
         let layer_for_channel = layer.clone();
         let session = session.clone();
@@ -545,7 +554,7 @@ fn daemon() {
             let view_session = session.clone();
             let view_layer = layer.clone();
             let handle = open_layer(options(mode), move || {
-                let ui = UiState::new();
+                let ui = UiState::with_last_selected(last_selected);
                 if let Some(id) = open_id.clone() {
                     if let Some(capture) = view_session
                         .model()
@@ -566,7 +575,10 @@ fn daemon() {
                             pinned: false,
                         });
                     }
+                    ui.selected_id.set(Some(id.clone()));
                     ui.detail.set(Some(id));
+                } else {
+                    ui.selected_id.set(last_selected.get_untracked());
                 }
                 layer_view(mode, view_session, ui, view_layer)
             });
@@ -1636,26 +1648,35 @@ enum ListItem {
     Entry(usize, f32),
 }
 
+/// The row to select on the next render. A remembered capture wins while it is
+/// still in the filtered list; otherwise the current row stays, and a list
+/// that contains neither opens at the top. At summon time the current row is
+/// the top, so a capture that was archived or snoozed selects the newest Inbox
+/// row.
+fn selected_index(entries: &[Entry<'_>], current: usize, id: Option<&str>) -> usize {
+    if entries.is_empty() {
+        return 0;
+    }
+    let selected = id
+        .and_then(|id| entries.iter().position(|entry| entry_key(entry) == id))
+        .unwrap_or(current);
+    selected.min(entries.len() - 1)
+}
+
 fn list(model: &Model, ui: UiState) -> Div {
     let filter = ui.filter.get();
     let now = now();
     let entries = filtered_entries(model, &ui.query.get(), filter, now);
-    let mut selected = ui.selected.get();
-    if entries.is_empty() {
-        selected = 0;
-        ui.selected_id.set(None);
-    } else {
-        if let Some(id) = ui.selected_id.get()
-            && let Some(position) = entries.iter().position(|entry| entry_key(entry) == id)
-        {
-            selected = position;
-        }
-        if selected >= entries.len() {
-            selected = entries.len() - 1;
-        }
+    let selected = selected_index(&entries, ui.selected.get(), ui.selected_id.get().as_deref());
+    // An empty list keeps `selected_id`: the model is still loading, and the id
+    // it holds is where the list should open once the captures arrive.
+    if !entries.is_empty() {
         let id = entry_key(&entries[selected]);
         if ui.selected_id.get().as_deref() != Some(id.as_str()) {
-            ui.selected_id.set(Some(id));
+            ui.selected_id.set(Some(id.clone()));
+        }
+        if ui.last_selected.get_untracked().as_deref() != Some(id.as_str()) {
+            ui.last_selected.set(Some(id));
         }
     }
     ui.selected.set(selected);
@@ -3881,6 +3902,19 @@ fn spool_capture(body: &str, reply_to: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remembered_capture_outside_the_inbox_falls_back_to_the_newest_row() {
+        let mut model = fixture_model();
+        model.captures[1].archived = true;
+        let archived = model.captures[1].id.clone();
+        model.captures[2].snoozed_until_micros = Some(now() + 3_600_000_000);
+        let snoozed = model.captures[2].id.clone();
+        let inbox = entries(&model, ListFilter::inbox(), now());
+        assert_eq!(selected_index(&inbox, 0, Some(&archived)), 0);
+        assert_eq!(selected_index(&inbox, 0, Some(&snoozed)), 0);
+        assert_eq!(selected_index(&inbox, 0, Some(&entry_key(&inbox[1]))), 1);
+    }
 
     #[test]
     fn preview_wraps_but_does_not_mark_a_short_overflow_as_truncated() {
