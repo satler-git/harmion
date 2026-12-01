@@ -53,9 +53,17 @@ case "$lane" in
             || die "invalid semver version: $version"
         tag="v$version"
         command -v cargo >/dev/null 2>&1 || die "cargo is required"
+        old_version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n1)"
+        [[ -n "$old_version" ]] || die "could not read the workspace version"
         perl -0pi -e "s/^version = \"[^\"]+\"\$/version = \"$version\"/m" Cargo.toml
+        # Path dependencies that pin the workspace version must move with it,
+        # or cargo update cannot resolve the new workspace version.
+        while IFS= read -r manifest; do
+            perl -0pi -e "s/^([A-Za-z0-9_-]+ = \{ version = )\"\Q$old_version\E\"([^}]*path = )/\$1\"$version\"\$2/mg" "$manifest"
+        done < <(git ls-files '*Cargo.toml')
         cargo update --workspace
         git add Cargo.toml Cargo.lock
+        git ls-files -m -- '*Cargo.toml' | xargs -r git add
         git commit -m "chore(release): native v$version"
         ;;
     android)
