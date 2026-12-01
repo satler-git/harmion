@@ -2,10 +2,16 @@
 
 ## 動的インストール
 
-他の Harmion アプリと同じく、ビルドしたバイナリを `~/.local/bin` に symlink します。
+他の Harmion アプリと同じく、`harmion-update` がタグからビルドし、`~/.local/bin` に symlink します。
 
 ```sh
-# 初回だけ。新規ファイルが未追跡だと nix build に含まれない。
+harmion-update --version v0.2.0
+```
+
+作業ツリーの HUD だけを差し替えるときは `scripts/install-mote-hud` を使います。
+
+```sh
+# 新規ファイルが未追跡だと nix build に含まれない。
 git add apps/mote-hud apps/mote/src/lib.rs docs/apps/mote/hud.md docs/apps/mote/hud-install.md
 
 ./scripts/install-mote-hud
