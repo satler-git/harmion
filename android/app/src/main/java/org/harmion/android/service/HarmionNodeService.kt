@@ -304,23 +304,27 @@ class HarmionNodeService : Service() {
     /**
      * Package names and signing certificates are read from the package manager,
      * never from the caller's self-report. Multiple packages sharing one UID are
-     * treated as one identity and the first owning package is recorded.
+     * one identity: prefer the package that is already approved so the choice
+     * does not depend on PackageManager ordering.
      */
     private fun callerIdentity(uid: Int): CallerIdentity? {
         val packages = packageManager.getPackagesForUid(uid) ?: return null
-        for (name in packages) {
-            val info =
-                try {
-                    packageManager.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES)
-                } catch (_: PackageManager.NameNotFoundException) {
-                    continue
-                }
-            val signers = info.signingInfo?.apkContentsSigners ?: continue
-            val signer = signers.firstOrNull() ?: continue
-            val digest = MessageDigest.getInstance("SHA-256").digest(signer.toByteArray())
-            return CallerIdentity(uid, name, Hex.encode(digest))
-        }
-        return null
+        val candidates =
+            packages.mapNotNull { name ->
+                val info =
+                    try {
+                        packageManager.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES)
+                    } catch (_: PackageManager.NameNotFoundException) {
+                        return@mapNotNull null
+                    }
+                val signers = info.signingInfo?.apkContentsSigners ?: return@mapNotNull null
+                val signer = signers.firstOrNull() ?: return@mapNotNull null
+                val digest = MessageDigest.getInstance("SHA-256").digest(signer.toByteArray())
+                CallerIdentity(uid, name, Hex.encode(digest))
+            }
+        return candidates.firstOrNull {
+            CallerAccess.isAllowed(this, it.packageName, it.certificateSha256)
+        } ?: candidates.firstOrNull()
     }
 
     /** Per-UID minimum interval. Guarded because binder calls arrive concurrently. */

@@ -22,6 +22,8 @@ object PeerCode {
     private const val GZIP_PREFIX = "harmion-peer:v1:z:"
 
     private const val FLAGS = Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
+    private const val MAX_TEXT_BYTES = 2 * 1024 * 1024
+    private const val MAX_DECODED_BYTES = 1024 * 1024
 
     fun encode(registrationJson: ByteArray): String {
         val output = ByteArrayOutputStream()
@@ -31,6 +33,7 @@ object PeerCode {
 
     fun decode(text: String): ByteArray? {
         val trimmed = text.trim()
+        if (trimmed.length > MAX_TEXT_BYTES) return null
         return runCatching {
             when {
                 trimmed.startsWith(GZIP_PREFIX) ->
@@ -43,7 +46,21 @@ object PeerCode {
     }
 
     private fun gunzip(bytes: ByteArray): ByteArray =
-        GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }
+        GZIPInputStream(ByteArrayInputStream(bytes)).use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8 * 1024)
+            var total = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > MAX_DECODED_BYTES) {
+                    throw IllegalArgumentException("peer code expands beyond the limit")
+                }
+                output.write(buffer, 0, read)
+            }
+            output.toByteArray()
+        }
 }
 
 object QrCode {
