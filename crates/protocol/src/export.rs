@@ -53,7 +53,8 @@ impl<W: Write> ExportWriter<W> {
                 Life::Deleted => "deleted",
                 Life::Conflict => "conflict",
             },
-            "last_edited_at": snapshot.last_edited_at.to_string(),
+            "last_edited_at": snapshot.updated_at.to_string(),
+            "created_at": snapshot.created_at.to_string(),
         }))?;
         for head in &snapshot.basis {
             self.emit(json!({

@@ -162,7 +162,7 @@ fn evaluate(snapshot: &ContentSnapshot, condition: &Condition) -> bool {
         Condition::LastEditedAt {
             operator,
             utc_micros,
-        } => matches_order(*operator, snapshot.last_edited_at.cmp(utc_micros)),
+        } => matches_order(*operator, snapshot.updated_at.cmp(utc_micros)),
         Condition::Attribute { key, predicate } => snapshot
             .content
             .attributes

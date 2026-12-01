@@ -49,6 +49,8 @@ pub(crate) fn view(snapshot: &ContentSnapshot, token: EditToken, grants: &Grants
     ReadView {
         content: snapshot.content.clone(),
         edit_token: token,
+        created_at: snapshot.created_at,
+        updated_at: snapshot.updated_at,
         conflicts: snapshot
             .fields
             .iter()
@@ -415,9 +417,18 @@ fn save_response(
         && current.life != Life::Deleted
         && grants.can_read(&saved.content)
         && grants.can_read(&current.content);
+    let view = readable.then(|| self::view(&saved, result.snapshot_token, grants));
     Ok(SaveResult {
         update_id: result.update_id,
-        view: readable.then(|| view(&saved, result.snapshot_token, grants)),
+        edit_token: result.snapshot_token,
+        created_at: saved.created_at,
+        updated_at: saved.updated_at,
+        conflicts: view
+            .as_ref()
+            .map(|view| view.conflicts.clone())
+            .unwrap_or_default(),
+        deletion_conflict: view.as_ref().is_some_and(|view| view.deletion_conflict),
+        view,
     })
 }
 

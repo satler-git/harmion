@@ -16,7 +16,7 @@ Content ID と更新 ID は32バイトを小文字の16進で表した文字列�
 
 | type | 記録する内容 |
 |---|---|
-| `content` | `life` は `live`、`deleted`、`conflict` のいずれか。 `last_edited_at` は通常表示に選ばれる項目版から算出した時刻 |
+| `content` | `life` は `live`、`deleted`、`conflict` のいずれか。 `last_edited_at` は通常表示に選ばれる項目版から算出した時刻（App API の `updated_at` と同じ値）。 `created_at` は作成更新を受け入れた時刻 |
 | `existence_head` | 現在の存在グラフの末端ごとの `revision` |
 | `body` | 通常本文の相対ファイル名 `file` と選択された `revision`。生存・削除競合中の Content に出力 |
 | `field` | 通常表示で選択された属性・kind の `field`、`value`、`revision`。属性の unset と kind の非所属も含む |

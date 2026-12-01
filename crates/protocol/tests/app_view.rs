@@ -30,6 +30,8 @@ fn json_view_keeps_arbitrary_object_keys_and_exact_numbers() {
             kinds: BTreeSet::new(),
         },
         edit_token: EditToken([2; 32]),
+        created_at: -1,
+        updated_at: -1,
         conflicts: BTreeSet::new(),
         deletion_conflict: false,
     };
@@ -123,4 +125,54 @@ fn export_preserves_attribute_types_and_kind_membership() {
         records.last().unwrap()["records"].as_u64(),
         Some(records.len() as u64 - 2)
     );
+}
+
+#[test]
+fn save_receipt_carries_the_next_token_timestamps_and_conflicts_without_a_view() {
+    let conflict = Field::Attribute {
+        namespace: "wiki".into(),
+        key: "title".into(),
+    };
+    let result = SaveResult {
+        update_id: UpdateId([7; 32]),
+        edit_token: EditToken([8; 32]),
+        created_at: -5,
+        updated_at: 7,
+        conflicts: BTreeSet::from([conflict]),
+        deletion_conflict: true,
+        view: None,
+    };
+    let receipt = save_result_json(&result);
+    assert_eq!(receipt["saved"], true);
+    assert_eq!(receipt["update_id"], hex(&[7; 32]));
+    assert_eq!(receipt["edit_token"], hex(&[8; 32]));
+    // Microseconds travel as strings so a JavaScript reader cannot round them.
+    assert_eq!(receipt["created_at"], "-5");
+    assert_eq!(receipt["updated_at"], "7");
+    assert_eq!(receipt["conflicts"][0]["type"], "attribute");
+    assert_eq!(receipt["conflicts"][0]["namespace"], "wiki");
+    assert_eq!(receipt["conflicts"][0]["key"], "title");
+    assert_eq!(receipt["deletion_conflict"], true);
+    assert!(receipt["view"].is_null());
+    // A receipt with a view repeats the same token, so either shape advances it.
+    let mut with_view = result.clone();
+    with_view.view = Some(ReadView {
+        content: Content {
+            id: ContentId([9; 32]),
+            body: "body".into(),
+            attributes: BTreeMap::new(),
+            kinds: BTreeSet::new(),
+        },
+        edit_token: result.edit_token,
+        created_at: result.created_at,
+        updated_at: result.updated_at,
+        conflicts: BTreeSet::new(),
+        deletion_conflict: false,
+    });
+    let receipt = save_result_json(&with_view);
+    // Every read view carries the token; the receipt repeats it for a null view.
+    assert_eq!(receipt["edit_token"], hex(&[8; 32]));
+    assert_eq!(receipt["edit_token"], receipt["view"]["edit_token"]);
+    assert_eq!(receipt["view"]["created_at"], "-5");
+    assert_eq!(receipt["view"]["updated_at"], "7");
 }

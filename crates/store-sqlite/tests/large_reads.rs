@@ -171,6 +171,14 @@ fn oversized_reads_never_mint_tokens_and_saved_receipts_survive() {
     assert_eq!(receipt["saved"], true);
     assert_eq!(receipt["view_error"], "response_too_large");
     assert!(receipt["view"].is_null());
+    // The next basis must not be lost just because the view was too large.
+    assert_eq!(
+        receipt["edit_token"].as_str().map(str::len),
+        Some(64),
+        "a large save still returns the next edit token"
+    );
+    assert!(receipt["created_at"].is_string());
+    assert!(receipt["updated_at"].is_string());
     let current = saved.view.unwrap().edit_token;
     let (_, denied) =
         app::issue_app(&mut t.store, &mut t.host, &t.admin, Grants::default(), 1000).unwrap();

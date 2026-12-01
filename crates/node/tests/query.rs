@@ -40,7 +40,8 @@ fn attribute_predicates_use_exact_values_and_distinguish_missing_keys() {
             kinds: Default::default(),
         },
         life: Life::Live,
-        last_edited_at: 0,
+        created_at: 0,
+        updated_at: 0,
         basis: Default::default(),
         fields: Default::default(),
     };

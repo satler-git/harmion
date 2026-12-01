@@ -77,7 +77,8 @@ fn fixture() -> ContentSnapshot {
             kinds: BTreeSet::from(["wiki\"\n".into()]),
         },
         life: Life::Conflict,
-        last_edited_at: 0,
+        created_at: 0,
+        updated_at: 0,
         basis: BTreeSet::from([UpdateId([1; 32])]),
         fields,
     }
@@ -88,6 +89,8 @@ fn output(snapshot: &ContentSnapshot, include_kinds: bool) -> ConflictView {
         view: ReadView {
             content: snapshot.content.clone(),
             edit_token: EditToken([3; 32]),
+            created_at: snapshot.created_at,
+            updated_at: snapshot.updated_at,
             conflicts: snapshot
                 .fields
                 .iter()

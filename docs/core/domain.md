@@ -36,6 +36,8 @@
 | basis | 操作開始時の存在グラフの末端更新ID集合 |
 | changes | 項目キー、setまたはunset、値、replacesの集合 |
 
+Contentの `created_at` は root更新（`root_id`）の `edited_at`、`updated_at` は通常表示に選ばれた項目版の `edited_at` の最大値。どちらも表示用のメタデータで、因果関係や版の同一性には使わない。ノード間で時計がずれると `created_at` が `updated_at` を上回り得るため、順序を検証しない。既存Contentも履歴から導出でき、データ移行を要しない。
+
 Node ID、Content IDも独立したランダムIDとし、IDの外部表現は固定長小文字hexを初期案とする。時刻・整数はwire上で精度を落とさない表現を使う。具体codecでは重複キー・不正文字列・整数範囲外等を拒否する。
 
 一つのContentには一つのcreateを認める。同じContent IDに別root_idが届いたら衝突エラーとし、時刻で選ばない。更新の同一性はupdate_idで判定し、同IDの内容不一致は破損・プロトコル違反として停止する。送信元ごとに別の更新として採用しない。

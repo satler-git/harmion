@@ -87,7 +87,7 @@ pub(super) fn put_projection(sql: &Connection, snapshot: &ContentSnapshot) -> Re
     };
     sql.execute(
         "INSERT INTO search_contents VALUES (?1,?2,?3)",
-        params![id, snapshot.last_edited_at, conflict_state(snapshot)],
+        params![id, snapshot.updated_at, conflict_state(snapshot)],
     )
     .map_err(db)?;
     let title = content
@@ -488,7 +488,8 @@ mod search_tests {
                 kinds: Default::default(),
             },
             life: Life::Live,
-            last_edited_at: 0,
+            created_at: 0,
+            updated_at: 0,
             basis: Default::default(),
             fields: Default::default(),
         }

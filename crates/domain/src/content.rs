@@ -52,8 +52,12 @@ impl<V> FieldState<V> {
 pub struct ContentSnapshot<V = AttributeValue> {
     pub content: Content<V>,
     pub life: Life,
+    /// UTC Unix timestamp (microseconds) of the root update: when the creating
+    /// node accepted it. Display metadata only; never used for causality.
+    pub created_at: i64,
     /// Largest UTC Unix timestamp (microseconds) of the selected field versions.
-    pub last_edited_at: i64,
+    /// Delete and keep change no field version, so they do not move it.
+    pub updated_at: i64,
     pub basis: BTreeSet<UpdateId>,
     pub fields: BTreeMap<Field, FieldState<V>>,
 }

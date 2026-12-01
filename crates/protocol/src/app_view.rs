@@ -11,6 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct ReadView {
     pub content: Content,
     pub edit_token: EditToken,
+    /// UTC Unix microseconds of the creating update. Display metadata only.
+    pub created_at: i64,
+    /// UTC Unix microseconds of the latest selected field version. Display
+    /// metadata only; delete and keep do not move it.
+    pub updated_at: i64,
     pub conflicts: BTreeSet<Field>,
     pub deletion_conflict: bool,
 }
@@ -23,6 +28,16 @@ pub struct ConflictView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SaveResult {
     pub update_id: UpdateId,
+    /// The token for the basis this write produced, returned even when the view
+    /// does not fit the response. It is minted per save and kept for replay.
+    pub edit_token: EditToken,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// Publicly visible conflicted fields, gated the same way as the view.
+    pub conflicts: BTreeSet<Field>,
+    pub deletion_conflict: bool,
+    /// The saved view. It carries the same `edit_token` as the receipt, except
+    /// that the token is also returned at the top level when this view is dropped.
     pub view: Option<ReadView>,
 }
 
@@ -132,6 +147,8 @@ impl<'a> From<&'a Content> for ContentRef<'a> {
 struct ReadViewRef<'a, C> {
     content: ContentRef<'a>,
     edit_token: String,
+    created_at: String,
+    updated_at: String,
     conflicts: C,
     deletion_conflict: bool,
 }
@@ -139,6 +156,8 @@ fn read_view_ref(view: &ReadView) -> impl Serialize + '_ {
     ReadViewRef {
         content: ContentRef::from(&view.content),
         edit_token: hex(&view.edit_token.0),
+        created_at: view.created_at.to_string(),
+        updated_at: view.updated_at.to_string(),
         conflicts: Sequence(view.conflicts.iter().map(FieldRef::from)),
         deletion_conflict: view.deletion_conflict,
     }
@@ -151,6 +170,8 @@ fn snapshot_read_ref(snapshot: &ContentSnapshot, include_kinds: bool) -> impl Se
         content: ContentRef::from(&snapshot.content),
         // The placeholder has exactly the same wire length as any minted token.
         edit_token: hex(&[0; 32]),
+        created_at: snapshot.created_at.to_string(),
+        updated_at: snapshot.updated_at.to_string(),
         conflicts: Sequence(
             snapshot
                 .fields
@@ -288,11 +309,29 @@ pub fn snapshot_conflict_view_size(
     encoded_size(&snapshot_conflict_ref(snapshot, include_kinds), limit)
 }
 pub fn save_result_json(result: &SaveResult) -> Json {
-    // The required receipt must fit regardless of the accumulated Content size.
-    const ENVELOPE_BYTES: usize = br#"{"update_id":"","saved":true,"view":}"#.len() + 64;
-    let mut receipt = json!({"update_id":hex(&result.update_id.0),"saved":true,"view":null});
-    if let Some(view) = &result.view {
-        if read_view_size(view, MAX_APP_RESPONSE_BYTES - ENVELOPE_BYTES).is_some() {
+    // The receipt (update id, next edit token, timestamps, conflicts) must fit
+    // regardless of the accumulated Content size. Only the conflict list can
+    // grow with the Content, so it is dropped and flagged when it alone would.
+    let mut receipt = json!({
+        "update_id": hex(&result.update_id.0),
+        "saved": true,
+        "edit_token": hex(&result.edit_token.0),
+        "created_at": result.created_at.to_string(),
+        "updated_at": result.updated_at.to_string(),
+        "conflicts": Sequence(result.conflicts.iter().map(FieldRef::from)),
+        "deletion_conflict": result.deletion_conflict,
+        "view": null,
+    });
+    let mut envelope = encoded_size(&receipt, MAX_APP_RESPONSE_BYTES);
+    if envelope.is_none() {
+        receipt["conflicts"] = json!([]);
+        receipt["conflicts_omitted"] = json!(true);
+        envelope = encoded_size(&receipt, MAX_APP_RESPONSE_BYTES);
+    }
+    // The placeholder `null` becomes the view body, so it frees four bytes.
+    let used = envelope.map(|size| size.saturating_sub(4));
+    if let (Some(used), Some(view)) = (used, &result.view) {
+        if read_view_size(view, MAX_APP_RESPONSE_BYTES.saturating_sub(used)).is_some() {
             receipt["view"] = read_view_json(view);
         } else {
             receipt["view_error"] = json!("response_too_large");

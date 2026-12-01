@@ -94,14 +94,15 @@ fn exact_decimal_order_handles_sign_scale_and_exponent_boundaries() {
 }
 
 #[test]
-fn last_edited_at_is_projected_from_selected_fields() {
+fn updated_at_is_projected_from_selected_fields_and_created_at_stays_at_the_root() {
     let mut g = graph();
     g.accept(Update {
         edited_at: -100,
         ..root()
     })
     .unwrap();
-    assert_eq!(g.snapshot(content_id()).unwrap().last_edited_at, -100);
+    assert_eq!(g.snapshot(content_id()).unwrap().updated_at, -100);
+    assert_eq!(g.snapshot(content_id()).unwrap().created_at, -100);
     g.accept(Update {
         edited_at: 5000,
         ..op(
@@ -135,13 +136,11 @@ fn last_edited_at_is_projected_from_selected_fields() {
 
     let current = g.snapshot(content_id()).unwrap();
     assert_eq!(current.content.body, "second");
-    assert_eq!(current.last_edited_at, -50);
-    assert_eq!(
-        g.snapshot_at(content_id(), &ids(&[2]))
-            .unwrap()
-            .last_edited_at,
-        5000
-    );
+    assert_eq!(current.updated_at, -50);
+    assert_eq!(current.created_at, -100);
+    let fixed = g.snapshot_at(content_id(), &ids(&[2])).unwrap();
+    assert_eq!(fixed.updated_at, 5000);
+    assert_eq!(fixed.created_at, -100);
 
     let field = attr("test", "title");
     g.accept(op(
@@ -155,7 +154,7 @@ fn last_edited_at_is_projected_from_selected_fields() {
         )],
     ))
     .unwrap();
-    assert_eq!(g.snapshot(content_id()).unwrap().last_edited_at, 5);
+    assert_eq!(g.snapshot(content_id()).unwrap().updated_at, 5);
     g.accept(op(
         6,
         Action::Edit,
@@ -165,7 +164,7 @@ fn last_edited_at_is_projected_from_selected_fields() {
     .unwrap();
     let unset = g.snapshot(content_id()).unwrap();
     assert!(unset.content.attributes.is_empty());
-    assert_eq!(unset.last_edited_at, 6);
+    assert_eq!(unset.updated_at, 6);
 }
 
 #[test]

@@ -164,14 +164,17 @@ impl<V: Eq + Clone> Graph<V> {
         };
         let mut fields = BTreeMap::new();
         // Every accepted Content has a body, so at least one field contributes.
-        let mut last_edited_at = i64::MIN;
+        let mut updated_at = i64::MIN;
+        let mut root_id = None;
         for (field, versions) in heads.fields {
             let selected = *versions
                 .iter()
                 .max_by_key(|id| (self.updates[id].edited_at, **id))
                 .expect("accepted fields have at least one head");
             let update = &self.updates[&selected];
-            last_edited_at = last_edited_at.max(update.edited_at);
+            updated_at = updated_at.max(update.edited_at);
+            // The root of any selected version is the creating update.
+            root_id.get_or_insert(update.root_id);
             let value = &update.changes[&field].value;
             match (&field, value) {
                 (Field::Body, Value::Body(text)) => content.body = text.clone(),
@@ -211,10 +214,15 @@ impl<V: Eq + Clone> Graph<V> {
                 },
             );
         }
+        let created_at = root_id
+            .and_then(|root| self.updates.get(&root))
+            .map(|root| root.edited_at)
+            .unwrap_or(updated_at);
         ContentSnapshot {
             content,
             life,
-            last_edited_at,
+            created_at,
+            updated_at,
             basis: heads.life,
             fields,
         }
