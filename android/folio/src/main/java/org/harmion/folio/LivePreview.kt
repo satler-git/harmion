@@ -13,6 +13,7 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextIndent
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.sp
 
 /**
@@ -30,11 +31,13 @@ fun livePreview(
     focused: Boolean = true,
     foldedStarts: Set<Int> = emptySet(),
     inlineSpans: List<InlineSpan> = emptyList(),
+    textSize: BodyTextSize = BodyTextSize.Medium,
 ): VisualTransformation =
     LivePreview(
         activeLines = if (focused) activeLines(value) else emptySet(),
         composing = value.composition != null,
         foldedStarts = foldedStarts,
+        textSize = textSize,
         inlineSpans =
             inlineSpans.ifEmpty {
                 runCatching { FolioDocuments.inlineSpans(value.text) }.getOrElse { emptyList() }
@@ -134,20 +137,21 @@ private fun headingStyle(level: Int): SpanStyle =
 
 private fun headingLineHeight(level: Int) =
     when (level) {
-        1 -> 32.sp
-        2 -> 28.sp
-        3 -> 26.sp
-        else -> 24.sp
+        1 -> 32
+        2 -> 28
+        3 -> 26
+        else -> 24
     }
 
 /** Keeps quote text clear of the 3dp bar [EditorTextRun] draws at the left edge. */
-private val QUOTE_PARAGRAPH =
-    ParagraphStyle(textIndent = TextIndent(firstLine = 8.sp, restLine = 8.sp))
+private val quoteIndent = TextIndent(firstLine = 8.sp, restLine = 8.sp)
+internal val editorLineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None)
 
 private class LivePreview(
     private val activeLines: Set<Int>,
     private val composing: Boolean,
     private val foldedStarts: Set<Int>,
+    private val textSize: BodyTextSize,
     private val inlineSpans: List<InlineSpan>,
 ) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {
@@ -328,9 +332,12 @@ private class LivePreview(
                 builder.append('\n')
                 visible++
             }
-            if (heading != null && !plainActive && visible > lineVisibleStart) {
+            if (heading != null && visible > lineVisibleStart) {
                 builder.addStyle(
-                    ParagraphStyle(lineHeight = headingLineHeight(heading.groupValues[1].length)),
+                    ParagraphStyle(
+                        lineHeight = maxOf(textSize.lineSp, headingLineHeight(heading.groupValues[1].length)).sp,
+                        lineHeightStyle = editorLineHeightStyle,
+                    ),
                     lineVisibleStart,
                     visible,
                 )
@@ -339,7 +346,15 @@ private class LivePreview(
             // is shown (cursor line) or hidden. restLine keeps wrapped lines
             // clear of the bar too.
             if (block != null && block.quote && visible > lineVisibleStart) {
-                builder.addStyle(QUOTE_PARAGRAPH, lineVisibleStart, visible)
+                builder.addStyle(
+                    ParagraphStyle(
+                        lineHeight = (textSize.lineSp - 4).sp,
+                        lineHeightStyle = editorLineHeightStyle,
+                        textIndent = quoteIndent,
+                    ),
+                    lineVisibleStart,
+                    visible,
+                )
             }
             lineStart = lineEnd + 1
             lineIndex++

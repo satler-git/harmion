@@ -2,6 +2,7 @@ package org.harmion.folio
 import org.harmion.folio.core.dailyDate as coreDailyDate
 
 import androidx.annotation.StringRes
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,20 +16,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -43,9 +42,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -138,7 +142,13 @@ internal fun PageHeader(
     relatedCount: Int,
     backlinkCount: Int,
     onTitleClick: (() -> Unit)? = null,
+    titleEditor: (@Composable () -> Unit)? = null,
 ) {
+    if (titleEditor != null) {
+        titleEditor()
+        PageMetaLine(page, relatedCount, backlinkCount)
+        return
+    }
     Text(
         text = page.title.ifEmpty { stringResource(R.string.untitled) },
         color = FolioColors.OnSurface,
@@ -147,7 +157,7 @@ internal fun PageHeader(
         fontWeight = FontWeight.Bold,
         modifier =
             Modifier
-                .padding(top = 2.dp)
+                .fillMaxWidth()
                 .then(
                     if (onTitleClick != null) {
                         Modifier.clickable(
@@ -158,7 +168,8 @@ internal fun PageHeader(
                     } else {
                         Modifier
                     },
-                ),
+                )
+                .padding(top = 2.dp),
     )
     PageMetaLine(page, relatedCount, backlinkCount)
 }
@@ -511,7 +522,7 @@ private fun EmptyLinks() {
 }
 
 @Composable
-internal fun RenameDialog(
+internal fun InlineTitleEditor(
     current: String,
     existingTitles: List<String>,
     onRename: (String) -> Unit,
@@ -523,79 +534,54 @@ internal fun RenameDialog(
         trimmed.isNotEmpty() && !titlesMatch(trimmed, current) &&
             existingTitles.any { titlesMatch(it, trimmed) }
     val focus = remember { FocusRequester() }
-    val colors =
-        OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = FolioColors.Primary,
-            unfocusedBorderColor = FolioColors.Hairline,
-            errorBorderColor = MaterialTheme.colorScheme.error,
-            focusedTextColor = FolioColors.OnSurface,
-            unfocusedTextColor = FolioColors.OnSurface,
-            cursorColor = FolioColors.Primary,
-        )
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            color = FolioColors.Surface1,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).imePadding(),
-        ) {
-            Column(modifier = Modifier.padding(20.dp)) {
-                Text(
-                    text = stringResource(R.string.action_rename_title),
-                    color = FolioColors.OnSurface,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text(stringResource(R.string.label_title), fontSize = 12.sp) },
-                    singleLine = true,
-                    isError = duplicate,
-                    supportingText =
-                        if (duplicate) {
-                            {
-                                Text(
-                                    text = stringResource(R.string.error_title_taken),
-                                    color = MaterialTheme.colorScheme.error,
-                                    fontSize = 11.sp,
-                                )
-                            }
-                        } else {
-                            null
-                        },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions =
-                        KeyboardActions(
-                            onDone = {
-                                if (trimmed.isNotEmpty() && !duplicate && trimmed != current) {
-                                    onRename(trimmed)
-                                }
-                            },
-                        ),
-                    textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 15.sp),
-                    colors = colors,
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(top = 12.dp)
-                            .focusRequester(focus),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    TextButton(onClick = onDismiss) {
-                        Text(stringResource(R.string.action_cancel))
-                    }
-                    TextButton(
-                        onClick = { onRename(trimmed) },
-                        enabled = trimmed.isNotEmpty() && !duplicate && trimmed != current,
-                    ) {
-                        Text(stringResource(R.string.action_save))
-                    }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val label = stringResource(R.string.label_title)
+    val valid = trimmed.isNotEmpty() && !duplicate
+    var wasFocused by remember { mutableStateOf(false) }
+    fun commitTitle() {
+        if (!valid) return
+        if (trimmed == current) onDismiss() else onRename(trimmed)
+    }
+    BackHandler {
+        if (valid) commitTitle() else onDismiss()
+        keyboard?.hide()
+    }
+    BasicTextField(
+        value = title,
+        onValueChange = { title = it },
+        singleLine = true,
+        textStyle = TextStyle(
+            color = FolioColors.OnSurface,
+            fontSize = 26.sp,
+            lineHeight = 33.sp,
+            fontWeight = FontWeight.Bold,
+        ),
+        cursorBrush = SolidColor(FolioColors.Primary),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = {
+            if (valid) {
+                focusManager.clearFocus()
+                keyboard?.hide()
+            }
+        }),
+        modifier = Modifier.fillMaxWidth().padding(top = 2.dp).focusRequester(focus)
+            .onFocusChanged {
+                if (it.isFocused) {
+                    wasFocused = true
+                } else if (wasFocused) {
+                    wasFocused = false
+                    if (trimmed.isEmpty()) onDismiss() else commitTitle()
                 }
             }
-        }
+            .semantics { contentDescription = label },
+    )
+    if (duplicate) {
+        Text(
+            stringResource(R.string.error_title_taken),
+            color = MaterialTheme.colorScheme.error,
+            fontSize = 12.sp,
+        )
     }
     LaunchedEffect(Unit) { focus.requestFocus() }
 }

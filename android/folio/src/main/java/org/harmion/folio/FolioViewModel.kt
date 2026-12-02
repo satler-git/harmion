@@ -11,12 +11,14 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -36,9 +38,12 @@ import org.json.JSONObject
 
 private const val WIKI = "wiki"
 private const val CONNECT_TIMEOUT_MS = 8_000L
-private const val SNAPSHOT_TIMEOUT_MS = 20_000L
+// A resumed subscription with no changes is confirmed by the node's 20-second idle reply.
+private const val SNAPSHOT_TIMEOUT_MS = 35_000L
 private const val STATUS_TIMEOUT_MS = 5_000L
 private const val DEBOUNCE_MS = 700L
+private val SUBSCRIPTION_RETRY_CODES =
+    setOf("transport", "io", "timeout", "node_unavailable", "http_503", "reauthorize")
 
 /** The node answers a stale or missing edit token with one of these. */
 private val TOKEN_RETRY_CODES =
@@ -66,6 +71,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val savedBody: String? = null,
         val saving: Boolean = false,
         val finishing: Boolean = false,
+        val titleSaving: Boolean = false,
         val saveFailed: Boolean = false,
         val deleting: Boolean = false,
         val editToken: String? = null,
@@ -147,9 +153,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     fun start(forceAuthorize: Boolean = false) {
         if (forceAuthorize) clearCachedPages()
         val previous = job
+        previous?.cancel()
         job = viewModelScope.launch {
             startMutex.withLock {
-                runSession(forceAuthorize, previous)
+                writeMutex.withLock { closeSession() }
+                runSession(forceAuthorize)
             }
         }
     }
@@ -194,22 +202,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             )
     }
 
-    private suspend fun runSession(forceAuthorize: Boolean, previous: Job?) {
-        previous?.let {
-            it.cancelAndJoin()
-            closeSession()
-        }
+    private suspend fun runSession(forceAuthorize: Boolean) {
         val self = currentCoroutineContext()[Job]
-        // A bind can wait for a node process that never comes up, and a bind
-        // timeout arrives as a cancellation. Bound the whole path so the screen
-        // cannot stay on 接続中 forever.
-        val watchdog = viewModelScope.launch {
-            delay(SNAPSHOT_TIMEOUT_MS)
-            if (self?.isActive == true && _state.value.status != Status.Ready) {
-                publishFailure("timeout")
-                self.cancel()
-            }
-        }
+        var watchdog: Job? = null
         try {
             _state.value = _state.value.copy(status = Status.Connecting)
             val opened = withTimeout(CONNECT_TIMEOUT_MS) { Harmion.connect(getApplication()) }
@@ -235,6 +230,13 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 val scope = Filter.Kinds(listOf(WIKI))
                 opened.authorize(AuthorizationRequest(read = scope, write = scope), "Folio")
             }
+            watchdog = viewModelScope.launch {
+                delay(SNAPSHOT_TIMEOUT_MS)
+                if (self?.isActive == true && _state.value.status != Status.Ready) {
+                    publishFailure("timeout")
+                    self.cancel()
+                }
+            }
             observeCached(opened)
         } catch (timeout: TimeoutCancellationException) {
             publishFailure("timeout")
@@ -245,7 +247,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         } catch (_: Exception) {
             publishFailure(null)
         } finally {
-            watchdog.cancel()
+            watchdog?.cancel()
         }
     }
 
@@ -265,9 +267,27 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun retry() = start(forceAuthorize = _state.value.status == Status.Denied)
 
-    private suspend fun observeCached(session: HarmionSession) {
-        session
-            .observeCached(wikiCondition())
+    private suspend fun observeCached(initial: HarmionSession) {
+        val identity = withTimeout(STATUS_TIMEOUT_MS) { initial.authorizationIdentity() }
+        var connected = initial
+        var retries = 0
+        var needsBinding = false
+        flow {
+            if (needsBinding) {
+                connected = rebind(identity)
+                needsBinding = false
+            }
+            emitAll(connected.observeCached(wikiCondition(), identity))
+        }
+            .retryWhen { error, _ ->
+                // A short interruption should neither move the page nor flash the offline banner.
+                val code = (error as? HarmionException)?.code
+                if (code !in SUBSCRIPTION_RETRY_CODES || retries >= 2) return@retryWhen false
+                retries++
+                if (code == "node_unavailable") needsBinding = true
+                delay(500L * retries)
+                true
+            }
             .collect { event ->
                 when (event) {
                     CachedSubscriptionEvent.Unavailable -> {
@@ -279,6 +299,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     // there is nothing to publish until the new snapshot arrives.
                     CachedSubscriptionEvent.Refetching -> Unit
                     is CachedSubscriptionEvent.Snapshot -> {
+                        if (event.live) retries = 0
                         // A flow restart can replay the stored copy after a live
                         // snapshot; never let the older file rewind the page set.
                         if (event.live || !_state.value.live) {
@@ -287,6 +308,24 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
+    }
+
+    private suspend fun rebind(identity: AuthorizationIdentity): HarmionSession {
+        val opened = withTimeout(CONNECT_TIMEOUT_MS) { Harmion.connect(getApplication()) }
+        try {
+            if (withTimeout(STATUS_TIMEOUT_MS) { opened.authorizationIdentity() } != identity) {
+                throw HarmionException("not_authorized", "the authorization identity changed")
+            }
+            writeMutex.withLock {
+                closeSession()
+                session = opened
+            }
+            return opened
+        } finally {
+            if (session !== opened) {
+                withContext(NonCancellable + Dispatchers.IO) { opened.close() }
+            }
+        }
     }
 
 
@@ -467,7 +506,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun publishFailure(code: String?) {
         val status = when (code) {
-            "denied", "approval_expired", "approval_timeout" -> Status.Denied
+            "denied", "approval_denied", "approval_expired", "approval_timeout",
+            "not_authorized", "http_401", "oauth_invalid_grant", "reauthorize",
+            -> Status.Denied
             else -> Status.Failed
         }
         val state = _state.value
@@ -719,7 +760,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         if (dailyDate(page) != null) return
         if (state.pages.any { it.id != page.id && titlesMatch(it.title, trimmed) }) return
         val token = state.editToken ?: return
-        _state.value = state.copy(finishing = true, saving = true, saveFailed = false)
+        _state.value = state.copy(finishing = true, titleSaving = true, saving = true, saveFailed = false)
         viewModelScope.launch {
             // Only the title: sending the body here would add a body candidate
             // that can conflict with a concurrent body edit.
@@ -731,7 +772,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 attributes = mapOf("title" to trimmed),
                 attributeNamespace = WIKI,
             )
-            _state.value = _state.value.copy(finishing = false, saving = false)
+            _state.value = _state.value.copy(finishing = false, titleSaving = false, saving = false)
         }
     }
 
@@ -1310,7 +1351,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun updateBody(text: String) {
         val state = _state.value
-        if (!state.editing || state.finishing) return
+        if (!state.editing || (state.finishing && !state.titleSaving)) return
         _state.value = state.copy(draft = text)
         val page = state.current ?: return
         val token = state.editToken ?: return

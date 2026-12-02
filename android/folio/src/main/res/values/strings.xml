@@ -55,6 +55,7 @@
     <string name="action_make_template">テンプレートにする</string>
     <string name="action_remove_template">テンプレートを解除</string>
     <string name="action_delete_page">ページを削除</string>
+    <string name="action_delete_code">コードブロックを削除</string>
     <string name="state_delete_failed">削除できません</string>
     <string name="state_deleting">削除中</string>
     <string name="delete_page_warning">元に戻せません</string>
@@ -119,7 +120,6 @@
     <string name="action_quote">引用</string>
     <string name="action_code_block">コードブロック</string>
     <string name="action_copy">コピー</string>
-    <string name="action_edit_code">コードを編集</string>
     <string name="code_label">コード</string>
     <string name="action_outdent">アウトデント</string>
     <string name="action_bullet">箇条書き</string>
@@ -128,8 +128,10 @@
     <string name="action_redo">やり直す</string>
     <string name="action_fold">折りたたむ</string>
     <string name="action_unfold">開く</string>
-    <string name="action_move_up">上へ移動</string>
-    <string name="action_move_down">下へ移動</string>
+    <string name="action_move_up">リスト項目を上へ</string>
+    <string name="action_move_down">リスト項目を下へ</string>
+    <string name="action_insert_link_start">リンクの開始記号を入力</string>
+    <string name="action_edit_body_end">本文の末尾を編集</string>
     <string name="search_group_pages">ページ</string>
     <string name="search_group_body">本文</string>
     <string name="settings_section_display">表示</string>

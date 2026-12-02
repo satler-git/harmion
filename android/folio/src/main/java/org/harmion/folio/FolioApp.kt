@@ -16,6 +16,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -102,9 +104,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -122,6 +129,7 @@ import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -137,6 +145,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -229,6 +238,13 @@ fun FolioApp(viewModel: FolioViewModel) {
                 onCreate = viewModel::createSaving,
                 onQueryChange = viewModel::setSearchQuery,
             )
+        state.sync ->
+            SyncScreen(
+                status = state.status,
+                cached = state.cached,
+                onBack = viewModel::closeSync,
+                onRetry = viewModel::retry,
+            )
         state.settings ->
             SettingsScreen(
                 state = state,
@@ -238,12 +254,6 @@ fun FolioApp(viewModel: FolioViewModel) {
                 onSelectTextSize = viewModel::setTextSize,
                 onAbout = viewModel::openAbout,
                 onSync = viewModel::openSync,
-            )
-        state.sync ->
-            SyncScreen(
-                status = state.status,
-                onBack = viewModel::closeSync,
-                onRetry = viewModel::retry,
             )
         open != null && !state.allPages ->
             key(open.id) {
@@ -301,6 +311,8 @@ fun FolioApp(viewModel: FolioViewModel) {
                         onDelete = viewModel::delete,
                         onRetry = viewModel::retry,
                         onDone = viewModel::done,
+                        bodyReadOnly = state.finishing && !state.titleSaving,
+                        cached = state.cached,
                         onMenu = { scope.launch { drawerState.open() } },
                     )
                 }
@@ -599,6 +611,7 @@ private fun SortSelector(sort: AllPagesSort, onSort: (AllPagesSort) -> Unit) {
 @Composable
 private fun SyncScreen(
     status: FolioViewModel.Status,
+    cached: Boolean,
     onBack: () -> Unit,
     onRetry: () -> Unit,
 ) {
@@ -622,7 +635,7 @@ private fun SyncScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusDot(status)
                 Spacer(Modifier.width(10.dp))
-                Text(statusText(status), color = FolioColors.OnSurface, fontSize = 15.sp)
+                Text(statusText(status, cached), color = FolioColors.OnSurface, fontSize = 15.sp)
             }
             if (status == FolioViewModel.Status.Denied || status == FolioViewModel.Status.Failed) {
                 TextButton(onClick = onRetry) {
@@ -1220,13 +1233,14 @@ private fun PageLazyList(
 }
 
 @Composable
-private fun statusText(status: FolioViewModel.Status): String =
+private fun statusText(status: FolioViewModel.Status, cached: Boolean = false): String =
     when (status) {
         FolioViewModel.Status.Ready -> stringResource(R.string.status_ready)
         FolioViewModel.Status.Connecting -> stringResource(R.string.state_connecting)
         FolioViewModel.Status.AwaitingApproval -> stringResource(R.string.state_awaiting_approval)
         FolioViewModel.Status.Denied -> stringResource(R.string.state_denied)
-        FolioViewModel.Status.Failed -> stringResource(R.string.state_unavailable)
+        FolioViewModel.Status.Failed ->
+            stringResource(if (cached) R.string.state_offline else R.string.state_unavailable)
     }
 
 @Composable
@@ -1398,23 +1412,26 @@ private fun CodeEditor(
     onKeyEvent: (KeyEvent) -> Boolean,
     readOnly: Boolean,
     modifier: Modifier,
+    onDelete: (() -> Unit)?,
 ) {
     val context = LocalContext.current
-    val lines = remember(value.text) { value.text.split('\n') }
-    val lineCount = lines.size
+    var focused by remember { mutableStateOf(false) }
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val lineNumbers =
         remember(value.text) {
+            val lines = value.text.split('\n')
+            val last = lines.indexOfLast { it.isNotEmpty() }
+            var offset = 0
             var codeLine = 0
-            lines.map { line ->
-                if (isFenceLine(line)) {
-                    ""
-                } else {
-                    codeLine += 1
-                    codeLine.toString()
+            buildList {
+                lines.forEachIndexed { index, line ->
+                    if (index <= last && !((index == 0 || index == last) && isFenceLine(line))) {
+                        add(offset to (++codeLine).toString())
+                    }
+                    offset += line.length + 1
                 }
             }
         }
-    val lineHeight = with(LocalDensity.current) { 20.sp.toDp() }
     Column(
         modifier =
             Modifier
@@ -1427,61 +1444,59 @@ private fun CodeEditor(
         CodeHeader(
             language = language,
             onCopy = { copyCode(context, codeFenceBody(value.text)) },
+            onDelete = onDelete,
         )
         HorizontalDivider(color = FolioColors.OutlineVariant)
-        Box(Modifier.fillMaxWidth()) {
-            Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
-                repeat(lineCount) { index ->
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(lineHeight)
-                            .background(
-                                if (index % 2 == 1) {
-                                    FolioColors.Surface2.copy(alpha = 0.45f)
-                                } else {
-                                    Color.Transparent
-                                },
-                            ),
+        val measured = layout?.takeIf { it.layoutInput.text.text == value.text }
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 12.dp).drawBehind {
+                val codeLayout = measured ?: return@drawBehind
+                lineNumbers.forEachIndexed { index, (offset, _) ->
+                    if (index % 2 == 0) return@forEachIndexed
+                    val end = value.text.indexOf('\n', offset).let { if (it < 0) value.text.length else it }
+                    val top = codeLayout.getLineTop(codeLayout.getLineForOffset(offset))
+                    val bottom = codeLayout.getLineBottom(codeLayout.getLineForOffset(end))
+                    drawRect(
+                        color = FolioColors.Surface2.copy(alpha = 0.45f),
+                        topLeft = Offset(0f, top),
+                        size = Size(size.width, bottom - top),
+                    )
+                }
+            }.padding(end = 12.dp),
+        ) {
+            Box(Modifier.padding(start = 10.dp, end = 4.dp).width(28.dp)) {
+                if (measured != null) for ((offset, number) in lineNumbers) {
+                    val top = measured.getLineTop(measured.getLineForOffset(offset))
+                    Text(
+                        text = number,
+                        color = FolioColors.Outline,
+                        fontSize = 11.sp,
+                        lineHeight = 20.sp,
+                        style = TextStyle(lineHeightStyle = editorLineHeightStyle),
+                        fontFamily = FontFamily.Monospace,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.fillMaxWidth().offset { IntOffset(0, top.toInt()) },
                     )
                 }
             }
-            Row(Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(start = 10.dp, top = 12.dp, end = 4.dp),
-                ) {
-                    repeat(lineCount) { index ->
-                        Text(
-                            text = lineNumbers[index],
-                            color = FolioColors.Outline,
-                            fontSize = 11.sp,
-                            lineHeight = 20.sp,
-                            fontFamily = FontFamily.Monospace,
-                            textAlign = TextAlign.End,
-                            modifier = Modifier.width(28.dp),
-                        )
-                    }
-                }
-                BasicTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    readOnly = readOnly,
-                    modifier =
-                        modifier
-                            .weight(1f)
-                            .padding(start = 4.dp, top = 12.dp, end = 12.dp, bottom = 12.dp)
-                            .onPreviewKeyEvent(onKeyEvent),
-                    textStyle =
-                        TextStyle(
-                            color = FolioColors.CodeText,
-                            fontSize = 12.sp,
-                            lineHeight = 20.sp,
-                            fontFamily = FontFamily.Monospace,
-                        ),
-                    cursorBrush = SolidColor(FolioColors.Primary),
-                    visualTransformation = remember(language) { CodeStyle(language) },
-                )
-            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                readOnly = readOnly,
+                modifier = modifier.weight(1f).padding(start = 4.dp)
+                    .onFocusChanged { focused = it.isFocused }
+                    .onPreviewKeyEvent(onKeyEvent),
+                textStyle = TextStyle(
+                    color = FolioColors.CodeText,
+                    fontSize = 12.sp,
+                    lineHeight = 20.sp,
+                    lineHeightStyle = editorLineHeightStyle,
+                    fontFamily = FontFamily.Monospace,
+                ),
+                cursorBrush = SolidColor(FolioColors.Primary),
+                visualTransformation = remember(language, focused) { CodeStyle(language, hideFences = !focused) },
+                onTextLayout = { layout = it },
+            )
         }
     }
 }
@@ -1523,6 +1538,8 @@ internal fun EditorScreen(
     onRetry: () -> Unit,
     onDone: () -> Unit,
     onMenu: (() -> Unit)? = null,
+    cached: Boolean = false,
+    bodyReadOnly: Boolean = finishing,
 ) {
     var baseBody by remember(editSession) { mutableStateOf(draft) }
     var segments by remember(editSession) {
@@ -1565,12 +1582,41 @@ internal fun EditorScreen(
     var codeFocusTick by remember { mutableIntStateOf(0) }
     var reparseTick by remember(editSession) { mutableIntStateOf(0) }
     val bodyScroll = rememberScrollState()
+    val editorScope = rememberCoroutineScope()
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val bottomFocus = remember { FocusRequester() }
+    val lastText = segments.indexOfLast { it is TextSegment }
+    var bodyHasFocus by remember(editSession) { mutableStateOf(false) }
     val canRenameTitle = dailyDate(page) == null && !finishing && !externalChange
     val titleHeightPx = with(LocalDensity.current) { (2.dp + 33.sp.toDp()).toPx() }
     val titleScrolledOff by
         remember(titleHeightPx) {
             derivedStateOf { bodyScroll.value >= titleHeightPx }
         }
+
+    fun startRenaming() {
+        if (!canRenameTitle || renameOpen) return
+        editorScope.launch {
+            bodyScroll.scrollTo(0)
+            renameOpen = true
+        }
+    }
+
+    fun focusBodyEnd() {
+        if (!bodyReadOnly) {
+            if (codeLanguage != null) {
+                codeText = codeText.copy(selection = TextRange(codeText.text.length))
+            } else if (lastText >= 0) {
+                val value = texts[lastText]
+                texts[lastText] = value.copy(selection = TextRange(value.text.length))
+            }
+            if (codeLanguage != null || lastText >= 0) {
+                bottomFocus.requestFocus()
+                keyboard?.show()
+            }
+        }
+    }
 
     fun currentTexts(): List<String> = texts.map { it.text }
     fun currentBody(): String = assembleBody(baseBody, segments, currentTexts())
@@ -1622,6 +1668,7 @@ internal fun EditorScreen(
                 editingCodeSegment = target
                 codeFocusTick++
             } else {
+                editingCodeSegment = -1
                 historyFocusSegment = target
                 historyFocusTick++
             }
@@ -1644,11 +1691,8 @@ internal fun EditorScreen(
     LaunchedEffect(historyFocusTick) {
         if (historyFocusSegment >= 0) historyFocus.requestFocus()
     }
-    LaunchedEffect(editingCodeSegment) {
-        if (editingCodeSegment >= 0) {
-            kotlinx.coroutines.delay(80)
-            codeFocus.requestFocus()
-        }
+    LaunchedEffect(codeFocusTick) {
+        if (codeFocusTick > 0 && editingCodeSegment >= 0) codeFocus.requestFocus()
     }
     val focusedValue =
         (segments.getOrNull(focusedSegment) as? TextSegment)
@@ -1685,6 +1729,7 @@ internal fun EditorScreen(
         if (next.text == old.text) {
             texts[segmentIndex] = next
             reconcileFolds(segmentIndex, next)
+            if (old.composition != null && next.composition == null) reparseTick++
             return
         }
         recordHistory(segmentIndex, coalesce)
@@ -1692,7 +1737,7 @@ internal fun EditorScreen(
         reconcileFolds(segmentIndex, next)
         tableError = false
         onChange(assembleBody(baseBody, segments, currentTexts()))
-        if (segments.getOrNull(segmentIndex) is TextSegment) reparseTick++
+        reparseTick++
     }
 
     /**
@@ -1714,21 +1759,24 @@ internal fun EditorScreen(
         }
         val value = texts.getOrNull(focusedSegment) ?: return
         if (value.composition != null) return
-        val body = currentBody()
+        val layout = layoutEditor(baseBody, segments, currentTexts())
+        val body = layout.body
         val document = runCatching { FolioDocuments.parse(body) }.getOrNull() ?: return
         val nextSegments = editorSegments(document, body)
         if (segments.size == nextSegments.size &&
             segments.indices.all { index ->
-                segments[index]::class == nextSegments[index]::class &&
-                    segments[index].start == nextSegments[index].start &&
-                    segments[index].end == nextSegments[index].end
+                val segment = segments[index]
+                val next = nextSegments[index]
+                val start = layout.segmentStarts[index]
+                val length =
+                    if (segment is WidgetSegment) segment.end - segment.start else texts[index].text.length
+                segment::class == next::class && start == next.start && start + length == next.end &&
+                    (segment !is CodeSegment || next !is CodeSegment || segment.block.language == next.block.language)
             }
         ) {
             return
         }
-        val offset =
-            editorSegmentStart(baseBody, segments, currentTexts(), focusedSegment) +
-                value.selection.min
+        val offset = layout.segmentStarts[focusedSegment] + value.selection.min
         val fresh = initialTexts(nextSegments, body)
         val target = textSegmentIndexForOffset(nextSegments, offset)
         if (target != null) {
@@ -1752,31 +1800,40 @@ internal fun EditorScreen(
             focusedSegment = target
             if (nextSegments[target] is CodeSegment) {
                 editingCodeSegment = target
-                codeFocusTick++
+                if (bodyHasFocus) codeFocusTick++
             } else {
                 editingCodeSegment = -1
                 historyFocusSegment = target
-                historyFocusTick++
+                if (bodyHasFocus) historyFocusTick++
             }
         }
     }
 
     LaunchedEffect(reparseTick) {
         if (reparseTick > 0) {
-            kotlinx.coroutines.delay(1200)
+            kotlinx.coroutines.delay(250)
             reparseNow()
         }
     }
 
-    fun removeEmbed(segmentIndex: Int) {
+    fun removeBlock(segmentIndex: Int) {
         val segment = segments.getOrNull(segmentIndex) ?: return
-        if (segment !is WidgetSegment) return
-        val current = currentBody()
-        val start = editorOffset(baseBody, segments, currentTexts(), segmentIndex)
+        val layout = layoutEditor(baseBody, segments, currentTexts())
+        val body = layout.body
+        val start = layout.segmentStarts[segmentIndex]
         if (start < 0) return
+        val length = when (segment) {
+            is WidgetSegment -> segment.end - segment.start
+            is CodeSegment -> texts[segmentIndex].text.length
+            else -> return
+        }
         val range =
-            embedRemovalRange(current, start, segment.end - segment.start) ?: return
-        val newBody = current.removeRange(range.first, range.last + 1)
+            if (segment is WidgetSegment && segment.block is Block.Embed.Page && body.startsWith("![[", start)) {
+                start..start
+            } else {
+                embedRemovalRange(body, start, length) ?: return
+            }
+        val newBody = body.removeRange(range.first, range.last + 1)
         recordHistory(focusedSegment, coalesce = false)
         applyHistorySnapshot(EditorSnapshot(newBody, range.first))
     }
@@ -1879,8 +1936,22 @@ internal fun EditorScreen(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            BackButton(onDone)
-            if (onMenu != null) MenuButton(onClick = onMenu)
+            BackButton {
+                if (renameOpen) {
+                    focusManager.clearFocus()
+                    renameOpen = false
+                    keyboard?.hide()
+                } else {
+                    onDone()
+                }
+            }
+            if (onMenu != null) {
+                MenuButton(onClick = {
+                    focusManager.clearFocus()
+                    keyboard?.hide()
+                    onMenu()
+                })
+            }
             if (titleScrolledOff) {
                 Text(
                     text = page.title.ifEmpty { stringResource(R.string.untitled) },
@@ -1898,7 +1969,7 @@ internal fun EditorScreen(
                                     Modifier.clickable(
                                         role = Role.Button,
                                         onClickLabel = stringResource(R.string.action_rename_title),
-                                    ) { renameOpen = true }
+                                    ) { startRenaming() }
                                 } else {
                                     Modifier
                                 },
@@ -1927,23 +1998,12 @@ internal fun EditorScreen(
                 )
             }
             Box {
-                PageMenuButton(onClick = { pageMenu = true })
+                PageMenuButton(onClick = {
+                    focusManager.clearFocus()
+                    keyboard?.hide()
+                    pageMenu = true
+                })
                 DropdownMenu(expanded = pageMenu, onDismissRequest = { pageMenu = false }) {
-                    if (dailyDate(page) == null) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = stringResource(R.string.action_rename_title),
-                                    fontSize = 13.sp,
-                                )
-                            },
-                            enabled = !finishing && !externalChange,
-                            onClick = {
-                                pageMenu = false
-                                renameOpen = true
-                            },
-                        )
-                    }
                     DropdownMenuItem(
                         text = {
                             Text(
@@ -2029,7 +2089,7 @@ internal fun EditorScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = statusText(status),
+                    text = statusText(status, cached),
                     color = FolioColors.OnSurfaceVariant,
                     fontSize = 12.sp,
                     modifier = Modifier.weight(1f),
@@ -2088,24 +2148,36 @@ internal fun EditorScreen(
                 )
             }
         }
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
         Column(
             modifier =
                 Modifier
-                    .weight(1f)
                     .fillMaxWidth()
                     .verticalScroll(bodyScroll)
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                    .heightIn(min = maxHeight)
+                    .padding(vertical = 8.dp),
         ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
             PageHeader(
                 page = page,
                 relatedCount = relatedAll.size,
                 backlinkCount = backlinks.size,
-                onTitleClick =
-                    if (canRenameTitle) {
-                        { renameOpen = true }
-                    } else {
-                        null
-                    },
+                onTitleClick = if (canRenameTitle) ::startRenaming else null,
+                titleEditor = if (renameOpen) {
+                    {
+                        InlineTitleEditor(
+                            current = page.title,
+                            existingTitles = pages.filter { it.id != page.id }.map { it.title },
+                            onRename = {
+                                renameOpen = false
+                                onRename(it)
+                            },
+                            onDismiss = { renameOpen = false },
+                        )
+                    }
+                } else {
+                    null
+                },
             )
             PropertiesSection(
                 page = page,
@@ -2123,7 +2195,8 @@ internal fun EditorScreen(
                         codeText = it
                         onChange(it.text)
                     },
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    readOnly = bodyReadOnly,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).focusRequester(bottomFocus),
                     textStyle =
                         TextStyle(
                             color = FolioColors.CodeText,
@@ -2140,6 +2213,7 @@ internal fun EditorScreen(
                     is TextSegment -> {
                         val modifier =
                             Modifier
+                                .then(if (segmentIndex == lastText) Modifier.focusRequester(bottomFocus) else Modifier)
                                 .then(
                                     if (segmentIndex == historyFocusSegment &&
                                         historyFocusTick > 0
@@ -2152,6 +2226,9 @@ internal fun EditorScreen(
                                     },
                                 )
                                 .onFocusChanged { state ->
+                                    if (state.isFocused || focusedSegment == segmentIndex) {
+                                        bodyHasFocus = state.isFocused
+                                    }
                                     if (state.isFocused) {
                                         focusedSegment = segmentIndex
                                         editingCodeSegment = -1
@@ -2161,7 +2238,7 @@ internal fun EditorScreen(
                             value = texts[segmentIndex],
                             segmentIndex = segmentIndex,
                             textSize = textSize,
-                            readOnly = finishing,
+                            readOnly = bodyReadOnly,
                             foldedStarts = foldedSegments[segmentIndex].orEmpty(),
                             onValueChange = { value ->
                                 val continued =
@@ -2185,54 +2262,33 @@ internal fun EditorScreen(
                                 if (resolved != null) {
                                     if (resolved.id != page.id) onOpen(resolved.id)
                                 } else {
-                                    onCreate(target.substringBefore('#').trim())
+                                    val title = target.substringBefore('#').trim()
+                                    if (title.isNotEmpty() && !title.startsWith("id:") && index.titleCount(title) == 0) {
+                                        onCreate(title)
+                                    }
                                 }
                             },
                             onKeyEvent = { event -> handleEditorKey(segmentIndex, event) },
                             modifier = modifier,
                         )
                     }
-                    is CodeSegment -> {
-                        Box(Modifier.fillMaxWidth()) {
-                            CodeEditor(
-                                value = texts[segmentIndex],
-                                language = segment.block.language,
-                                onValueChange = { value ->
-                                    applyTextChange(segmentIndex, value)
+                    is CodeSegment ->
+                        CodeEditor(
+                            value = texts[segmentIndex],
+                            language = segment.block.language,
+                            onValueChange = { applyTextChange(segmentIndex, it) },
+                            onKeyEvent = { handleEditorKey(segmentIndex, it) },
+                            readOnly = bodyReadOnly,
+                            modifier = Modifier
+                                .then(if (editingCodeSegment == segmentIndex) Modifier.focusRequester(codeFocus) else Modifier)
+                                .onFocusChanged {
+                                    if (it.isFocused || focusedSegment == segmentIndex) {
+                                        bodyHasFocus = it.isFocused
+                                    }
+                                    if (it.isFocused) focusedSegment = segmentIndex
                                 },
-                                onKeyEvent = { event -> handleEditorKey(segmentIndex, event) },
-                                readOnly = finishing,
-                                modifier =
-                                    Modifier
-                                        .focusRequester(codeFocus)
-                                        .onFocusChanged { state ->
-                                            if (state.isFocused) {
-                                                focusedSegment = segmentIndex
-                                                editingCodeSegment = segmentIndex
-                                            }
-                                        },
-                            )
-                            if (editingCodeSegment != segmentIndex) {
-                                CodeView(
-                                    text = codeFenceBody(texts[segmentIndex].text),
-                                    language = segment.block.language,
-                                    onEdit =
-                                        if (finishing) {
-                                            null
-                                        } else {
-                                            {
-                                                editingCodeSegment = segmentIndex
-                                                focusedSegment = segmentIndex
-                                                codeFocusTick++
-                                                codeFocus.requestFocus()
-                                            }
-                                        },
-                                    reserveFenceSpace = true,
-                                    modifier = Modifier.matchParentSize(),
-                                )
-                            }
-                        }
-                    }
+                            onDelete = if (finishing || externalChange) null else { { removeBlock(segmentIndex) } },
+                        )
                     is WidgetSegment ->
                         when (val block = segment.block) {
                             is Block.Table -> {
@@ -2289,7 +2345,7 @@ internal fun EditorScreen(
                                         if (finishing || externalChange) {
                                             null
                                         } else {
-                                            { removeEmbed(segmentIndex) }
+                                            { removeBlock(segmentIndex) }
                                         },
                                     onEditTarget =
                                         if (finishing || externalChange || editDepthRemaining <= 0) {
@@ -2346,7 +2402,15 @@ internal fun EditorScreen(
                     onCreate = onCreate,
                 )
             }
-            Spacer(Modifier.height(40.dp))
+            }
+            val editSpace = Modifier.fillMaxWidth().clickable(
+                enabled = !bodyReadOnly,
+                onClickLabel = stringResource(R.string.action_edit_body_end),
+                onClick = ::focusBodyEnd,
+            )
+            Spacer(editSpace.height(40.dp))
+            Spacer(editSpace.weight(1f))
+        }
         }
         if (codeLanguage == null) {
             EditorToolbar(
@@ -2418,6 +2482,7 @@ internal fun EditorScreen(
                 onCreate = onCreate,
                 onOpenDay = onOpenDay,
                 onDismiss = { editingEmbed = null },
+                cached = cached,
             )
         }
         if (propertyAdd || propertyEdit != null) {
@@ -2453,17 +2518,6 @@ internal fun EditorScreen(
                 onDismiss = { linksTab = null },
                 onOpen = onOpen,
                 onCreate = onCreate,
-            )
-        }
-        if (renameOpen) {
-            RenameDialog(
-                current = page.title,
-                existingTitles = pages.filter { it.id != page.id }.map { it.title },
-                onRename = {
-                    renameOpen = false
-                    onRename(it)
-                },
-                onDismiss = { renameOpen = false },
             )
         }
         if (deleteOpen) {
@@ -2679,6 +2733,17 @@ private fun EditorToolbar(
                     }
                 }
                 ToolbarDivider()
+                ToolbarTextAction(
+                    label = "[[",
+                    description = stringResource(R.string.action_insert_link_start),
+                    enabled = value != null,
+                ) {
+                    if (value != null) {
+                        val start = value.selection.min
+                        val text = value.text.replaceRange(start, value.selection.max, "[[")
+                        onApply(value.copy(text = text, selection = TextRange(start + 2), composition = null))
+                    }
+                }
                 ToolbarTextAction(
                     label = "•",
                     description = stringResource(R.string.action_bullet),
@@ -3150,7 +3215,7 @@ private fun SettingsScreen(
             SettingsSectionLabel(R.string.settings_section_sync)
             SettingsRow(
                 title = stringResource(R.string.settings_node_status),
-                value = statusText(state.status),
+                value = statusText(state.status, state.cached),
             ) { onSync() }
             SettingsSectionLabel(R.string.settings_section_about)
             SettingsRow(title = stringResource(R.string.settings_about)) { onAbout() }

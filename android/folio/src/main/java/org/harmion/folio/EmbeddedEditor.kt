@@ -56,6 +56,7 @@ internal fun EmbeddedEditor(
     onCreate: (String) -> Unit,
     onOpenDay: (Long) -> Unit,
     onDismiss: () -> Unit,
+    cached: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
     val saveMutex = remember(target.id) { Mutex() }
@@ -264,6 +265,7 @@ internal fun EmbeddedEditor(
                 onDelete = {},
                 onRetry = {},
                 onDone = ::close,
+                cached = cached,
             )
         }
     }

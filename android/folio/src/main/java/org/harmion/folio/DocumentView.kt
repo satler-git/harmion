@@ -21,6 +21,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -29,6 +30,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -165,7 +169,7 @@ private fun DocBlockView(
                     text = inlineText(block.text, resolve, onOpen),
                     color = FolioColors.OnSurfaceVariant,
                     fontSize = 14.sp,
-                    lineHeight = 24.sp,
+                    lineHeight = 21.sp,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -173,11 +177,19 @@ private fun DocBlockView(
         is Block.Bullet ->
             Row(
                 modifier =
-                    Modifier.padding(
-                        start = (block.depth * 18).dp,
-                        top = 2.dp,
-                        bottom = 2.dp,
-                    ),
+                    Modifier
+                        .drawBehind {
+                            repeat(block.depth) { level ->
+                                val x = (level * 18 + 9).dp.toPx()
+                                drawLine(
+                                    FolioColors.OutlineVariant,
+                                    Offset(x, 0f),
+                                    Offset(x, size.height),
+                                    strokeWidth = 1.dp.toPx(),
+                                )
+                            }
+                        }
+                        .padding(start = (block.depth * 18).dp, top = 2.dp, bottom = 2.dp),
             ) {
                 Text(
                     text = listMarker(block.marker),
@@ -437,6 +449,11 @@ private fun PageEmbed(
                     fontSize = 12.sp,
                 )
             collapsed -> CollapsedPreview(target.body) { collapsed = false }
+            target.body.isBlank() && editTarget != null -> {
+                TextButton(onClick = editTarget) {
+                    Text(stringResource(R.string.action_edit_embed))
+                }
+            }
             else -> DocumentBody(
                 target,
                 index,
@@ -540,6 +557,7 @@ private fun CapFrame(
     body: @Composable ColumnScope.() -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
+    val keyboard = LocalSoftwareKeyboardController.current
     Column(
         modifier =
             Modifier
@@ -585,7 +603,10 @@ private fun CapFrame(
                         fontSize = 16.sp,
                         modifier =
                             Modifier
-                                .clickable(role = Role.Button) { menuOpen = true }
+                                .clickable(role = Role.Button) {
+                                    keyboard?.hide()
+                                    menuOpen = true
+                                }
                                 .semantics { contentDescription = menu }
                                 .padding(horizontal = 8.dp, vertical = 2.dp),
                     )

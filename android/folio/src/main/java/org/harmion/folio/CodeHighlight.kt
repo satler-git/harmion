@@ -112,9 +112,23 @@ private val FOLIO_THEME =
     )
 
 /** Highlights a code field without changing its text or cursor offsets. */
-class CodeStyle(private val language: String) : VisualTransformation {
-    override fun filter(text: AnnotatedString): TransformedText =
-        TransformedText(highlightCode(text.text, language), OffsetMapping.Identity)
+class CodeStyle(
+    private val language: String,
+    private val hideFences: Boolean = false,
+) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val highlighted = highlightCode(text.text, language)
+        if (!hideFences) return TransformedText(highlighted, OffsetMapping.Identity)
+        val builder = AnnotatedString.Builder(highlighted)
+        val openingEnd = text.indexOf('\n').let { if (it < 0) text.length else it }
+        val closingStart = text.lastIndexOf('\n', text.trimEnd('\n', '\r').lastIndex) + 1
+        val fence = SpanStyle(color = Color.Transparent)
+        if (isFenceLine(text.substring(0, openingEnd))) builder.addStyle(fence, 0, openingEnd)
+        if (closingStart > openingEnd && isFenceLine(text.substring(closingStart).trimEnd('\n', '\r'))) {
+            builder.addStyle(fence, closingStart, text.length)
+        }
+        return TransformedText(builder.toAnnotatedString(), OffsetMapping.Identity)
+    }
 }
 
 private fun isLedgerLanguage(language: String): Boolean =

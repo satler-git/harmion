@@ -55,12 +55,25 @@ internal fun EditorTextRun(
         remember(value.text) {
             runCatching { FolioDocuments.inlineSpans(value.text) }.getOrElse { emptyList() }
         }
-    val preview = livePreview(value, focused, foldedStarts, inlineSpans = inlineSpans)
-    val transformed = remember(value, focused, foldedStarts, inlineSpans) {
+    val preview = livePreview(value, focused, foldedStarts, inlineSpans = inlineSpans, textSize = textSize)
+    val transformed = remember(value, focused, foldedStarts, inlineSpans, textSize) {
         preview.filter(AnnotatedString(value.text))
     }
     var layout by remember(segmentIndex) { mutableStateOf<TextLayoutResult?>(null) }
     val quoteBars = remember(value.text) { quoteBarRanges(value.text) }
+    val indentedItems = remember(value.text, foldedStarts) {
+        val hidden = if (foldedStarts.isEmpty()) emptySet() else hiddenLineIndices(value.text, foldedStarts)
+        var start = 0
+        buildList {
+            value.text.splitToSequence('\n').forEachIndexed { index, line ->
+                val indent = INDENTED_LIST_ITEM.find(line)?.groupValues?.get(1).orEmpty()
+                if (indent.isNotEmpty() && index !in hidden) {
+                    add(Triple(start, start + line.length, indent))
+                }
+                start += line.length + 1
+            }
+        }
+    }
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
@@ -71,9 +84,29 @@ internal fun EditorTextRun(
                 .defaultMinSize(minHeight = 24.dp)
                 .drawBehind {
                     val textLayout = layout ?: return@drawBehind
-                    if (quoteBars.isEmpty()) return@drawBehind
+                    if (textLayout.layoutInput.text.text != transformed.text.text) return@drawBehind
                     val mapping = transformed.offsetMapping
                     val lastOffset = transformed.text.length
+                    for ((start, end, indent) in indentedItems) {
+                        val firstLine = textLayout.getLineForOffset(mapping.originalToTransformed(start))
+                        val lastLine = textLayout.getLineForOffset(mapping.originalToTransformed(end))
+                        var column = 0
+                        for ((index, character) in indent.withIndex()) {
+                            if (column % 2 == 0 && (character == '\t' || index + 1 < indent.length)) {
+                                val offset = mapping.originalToTransformed(start + index)
+                                val left = textLayout.getHorizontalPosition(offset, usePrimaryDirection = true)
+                                val right = textLayout.getHorizontalPosition(offset + 1, usePrimaryDirection = true)
+                                val x = (left + right) / 2
+                                drawLine(
+                                    color = FolioColors.OutlineVariant,
+                                    start = Offset(x, textLayout.getLineTop(firstLine)),
+                                    end = Offset(x, textLayout.getLineBottom(lastLine)),
+                                    strokeWidth = 1.dp.toPx(),
+                                )
+                            }
+                            column += if (character == '\t') 2 else 1
+                        }
+                    }
                     val barWidth = QUOTE_BAR_WIDTH.toPx()
                     val corner = QUOTE_BAR_RADIUS.toPx()
                     for (bar in quoteBars) {
@@ -134,11 +167,7 @@ internal fun EditorTextRun(
                             return@awaitEachGesture
                         }
                         val link = linkAt(value.text, sourceOffset) ?: return@awaitEachGesture
-                        val target = link.target.substringBefore('#').trim()
-                        if (target.isEmpty() || link.target.startsWith("id:")) {
-                            return@awaitEachGesture
-                        }
-                        onOpenLink(target)
+                        onOpenLink(link.target)
                     }
                 },
         textStyle =
@@ -146,6 +175,7 @@ internal fun EditorTextRun(
                 color = FolioColors.BodyText,
                 fontSize = textSize.bodySp.sp,
                 lineHeight = textSize.lineSp.sp,
+                lineHeightStyle = editorLineHeightStyle,
             ),
         cursorBrush = SolidColor(FolioColors.Primary),
         interactionSource = interaction,
@@ -157,6 +187,7 @@ internal fun EditorTextRun(
 /** Matches the reading view's quote bar: 3dp wide with 2dp rounded ends. */
 private val QUOTE_BAR_WIDTH = 3.dp
 private val QUOTE_BAR_RADIUS = 2.dp
+private val INDENTED_LIST_ITEM = Regex("""^([ \t]+)(?:[-*+]|\d{1,9}[.)])[ \t]+""")
 
 /** A run of consecutive quote lines, in source (original text) offsets. */
 private data class QuoteBar(val start: Int, val end: Int)
