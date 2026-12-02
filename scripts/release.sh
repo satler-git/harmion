@@ -62,6 +62,15 @@ case "$lane" in
             perl -0pi -e "s/^([A-Za-z0-9_-]+ = \{ version = )\"\Q$old_version\E\"([^}]*path = )/\$1\"$version\"\$2/mg" "$manifest"
         done < <(git ls-files '*Cargo.toml')
         cargo update --workspace
+        # The Android AboutLibraries metadata carries the native artifact
+        # version. Update that one field with the version bump instead of
+        # rerunning cargo-about for a snapshot whose license text and inputs
+        # are otherwise unchanged.
+        license_metadata="android/licenses/libraries/harmion-native.json"
+        if [[ -f "$license_metadata" ]]; then
+            perl -0pi -e "s/\"artifactVersion\": \"[^\"]*\"/\"artifactVersion\": \"$version\"/" "$license_metadata"
+            git add "$license_metadata"
+        fi
         git add Cargo.toml Cargo.lock
         git ls-files -m -- '*Cargo.toml' | xargs -r git add
         git commit -m "chore(release): native v$version"
