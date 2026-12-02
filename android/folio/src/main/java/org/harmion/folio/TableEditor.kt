@@ -23,7 +23,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,6 +37,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+
+private val cellsSaver = listSaver<List<List<String>>, ArrayList<String>>(
+    save = { rows -> rows.map { ArrayList(it) } },
+    restore = { rows -> rows },
+)
+
+private val alignmentSaver = listSaver<List<TableAlignment>, String>(
+    save = { columns -> columns.map { it.name } },
+    restore = { names -> names.map { TableAlignment.valueOf(it) } },
+)
 
 /**
  * Edits a table cell by cell and adds/removes rows and columns. Cell-only saves
@@ -50,14 +61,14 @@ fun TableEditorDialog(
 ) {
     val initialColumns =
         maxOf(table.rows.maxOfOrNull { it.cells.size } ?: 1, table.align.size, 1)
-    var cells by remember(table) {
+    var cells by rememberSaveable(table, stateSaver = cellsSaver) {
         mutableStateOf(
             table.rows.map { row ->
                 List(initialColumns) { index -> row.cells.getOrNull(index)?.text ?: "" }
             },
         )
     }
-    var align by remember(table) {
+    var align by rememberSaveable(table, stateSaver = alignmentSaver) {
         mutableStateOf(
             List(initialColumns) { index ->
                 table.align.getOrNull(index) ?: TableAlignment.NONE

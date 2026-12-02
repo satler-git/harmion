@@ -101,6 +101,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -1551,7 +1552,19 @@ internal fun EditorScreen(
     }
     val texts = remember(editSession) { initialTexts(segments, baseBody) }
     var codeText by remember(editSession) { mutableStateOf(TextFieldValue(draft)) }
-    var editingTable by remember { mutableStateOf<Pair<Block.Table, String>?>(null) }
+    // The ViewModel retains the current draft across configuration changes.
+    // Reparse it to restore the table's absolute cell spans.
+    val tableTargetSaver = Saver<Pair<Block.Table, String>?, Int>(
+        save = { target -> target?.first?.range?.start },
+        restore = { start ->
+            runCatching { FolioDocuments.parse(draft) }.getOrNull()?.blocks
+                ?.filterIsInstance<Block.Table>()?.firstOrNull { it.range.start == start }
+                ?.let { it to draft }
+        },
+    )
+    var editingTable by rememberSaveable(page.id, editSession, stateSaver = tableTargetSaver) {
+        mutableStateOf<Pair<Block.Table, String>?>(null)
+    }
     var editingEmbed by remember(editSession) { mutableStateOf<EmbeddedEdit?>(null) }
     var tableError by remember { mutableStateOf(false) }
     val host = remember(page, baseBody) { page.copy(body = baseBody) }
