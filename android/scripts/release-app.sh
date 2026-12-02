@@ -210,6 +210,21 @@ fi
 echo "SDK node certificate SHA-256: $node_cert_sha256" >&2
 
 release_abis="${HARMION_RELEASE_ABIS:-arm64-v8a}"
+
+# Resolve the root plugins before the long release build. Repository blips at
+# configuration time otherwise fail after the signing material is fetched, and
+# a retry reuses the Gradle cache populated by an earlier attempt.
+for attempt in 1 2 3; do
+    if (cd android && gradle --no-daemon help --stacktrace); then
+        break
+    fi
+    if ((attempt == 3)); then
+        echo "could not configure the Android build after 3 attempts" >&2
+        exit 1
+    fi
+    sleep $((attempt * 10))
+done
+
 (
     cd android
     HARMION_KEYSTORE="$HARMION_KEYSTORE" \

@@ -1,6 +1,7 @@
 name: cache-native
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"

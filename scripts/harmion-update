@@ -123,9 +123,12 @@ pointer() {
 
 case "$action" in
     list)
-        if compgen -G "$profiles/v*" >/dev/null; then
-            ls -1 "$profiles" | sort -V
-        fi
+        # Nix's bash is built without programmable completion, so compgen
+        # is unavailable. Match the profile links with a glob instead.
+        for profile in "$profiles"/v*; do
+            [[ -e "$profile" ]] || continue
+            echo "${profile##*/}"
+        done | sort -V
         if [[ -L "$state/current" ]]; then
             echo "current -> $(readlink "$state/current")"
         fi

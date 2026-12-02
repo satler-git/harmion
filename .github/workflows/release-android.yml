@@ -13,7 +13,9 @@ on:
         required: true
 
 concurrency:
-  group: release-android-${{ github.ref_name }}
+  # A manual dispatch runs on main for every app, so the tag input is what
+  # keeps two dispatches from queueing behind (and cancelling) each other.
+  group: release-android-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
