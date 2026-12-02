@@ -58,13 +58,14 @@ internal class CaptureRepository(
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { session.status() }
 
     /** Always reuse the exact payload and authorization identity, even on manual retry. */
-    suspend fun create(pending: PendingCapture) {
+    suspend fun create(pending: PendingCapture): String {
         if (pending.identity != identity) {
             throw HarmionException("pending_authorization_changed", "pending capture belongs to another approval")
         }
         // A null view is allowed on success. The receipt, not the view or peer sync, confirms the save.
         val result = session.save(pending.requestJson, pending.identity)
         check(result.updateId.isNotBlank()) { "missing save receipt" }
+        return JSONObject(pending.requestJson).getString("content_id")
     }
 
     private fun createRequest(id: String, body: String, open: Boolean, replyTo: String? = null): String = boundedRequest(Requests.create(

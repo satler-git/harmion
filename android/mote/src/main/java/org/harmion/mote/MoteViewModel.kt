@@ -72,6 +72,7 @@ internal data class MoteUiState(
     val replyTo: String? = null,
     /** Short capture being edited in the home composer. */
     val editingId: String? = null,
+    val submittedCaptureId: String? = null,
     val sync: SyncUi = SyncUi(),
     val syncRequestBusy: Boolean = false,
 ) {
@@ -295,10 +296,12 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 bound = captures
                 if (generation != connectionGeneration) return@launch
                 repository = captures
+                updateConnection(MoteConnection.Ready, preserveTransient = quiet)
                 startSyncPolling(captures)
                 watchdog = launch {
-                    delay(20_000L)
-                    if (generation == connectionGeneration && _state.value.connection != MoteConnection.Ready) {
+                    // A resumed list can take 20 seconds to receive an idle reply.
+                    delay(35_000L)
+                    if (generation == connectionGeneration) {
                         updateConnection(
                             MoteConnection.Unavailable,
                             "Harmion から一覧を取得できませんでした。",
@@ -311,7 +314,6 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                     val retryable = (failure as? HarmionException)?.code in setOf("transport", "timeout", "reauthorize")
                     if (generation == connectionGeneration && retryable && attempt < 2L) {
                         // Reopen only the read subscription. Outstanding saves are never replayed here.
-                        updateConnection(MoteConnection.Loading, preserveTransient = quiet)
                         delay(650)
                         true
                     } else false
@@ -347,10 +349,8 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                         CaptureSnapshot.Refetching -> {
                             watchdog?.cancel()
                             watchdog = launch {
-                                delay(20_000L)
-                                if (generation == connectionGeneration &&
-                                    _state.value.connection != MoteConnection.Ready
-                                ) {
+                                delay(35_000L)
+                                if (generation == connectionGeneration) {
                                     updateConnection(
                                         MoteConnection.Unavailable,
                                         "Harmion から一覧を取得できませんでした。",
@@ -361,7 +361,6 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                             }
                             change {
                                 copy(
-                                    connection = MoteConnection.Loading,
                                     cacheLoaded = cacheLoaded || snapshotLoaded,
                                 )
                             }
@@ -541,7 +540,8 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             // Do not cross the network boundary until the exact request is durable. A failed
             // journal write also keeps the same in-memory request for the next explicit retry.
             persist(CaptureDraft(body, pending, replyTo))
-            captures.create(pending)
+            val submittedId = captures.create(pending)
+            change { copy(submittedCaptureId = submittedId) }
             haptic(MoteHapticEvent.Saved)
             try {
                 persist(CaptureDraft())

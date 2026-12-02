@@ -125,6 +125,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.foundation.interaction.DragInteraction
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
@@ -243,6 +244,8 @@ internal fun MoteScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val haptics = rememberMoteHaptics(preferences.haptics)
     val homeList = rememberLazyListState()
+    var followSubmission by remember { mutableStateOf(false) }
+    var previousSubmission by remember { mutableStateOf<String?>(null) }
     var expandAnchor by remember { mutableStateOf<ExpandAnchor?>(null) }
     val replyFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     var requestReplyFocus by remember { mutableStateOf(false) }
@@ -470,6 +473,7 @@ internal fun MoteScreen(
     }
     LaunchedEffect(replyScroll) {
         val request = replyScroll ?: return@LaunchedEffect
+        followSubmission = false
         // Let a filter change and the new list settle before measuring what is on screen.
         withFrameNanos { }
         withFrameNanos { }
@@ -491,6 +495,24 @@ internal fun MoteScreen(
         revealListItem(homeList, index, safeTop, safeBottom, margin)
         highlightId = request.id
         replyScroll = null
+    }
+
+    LaunchedEffect(homeList) {
+        homeList.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) followSubmission = false
+        }
+    }
+    LaunchedEffect(state.submittedCaptureId, filtered, archiveView, pinnedOnly) {
+        if (!followSubmission) return@LaunchedEffect
+        if (archiveView != ArchiveView.Inbox || pinnedOnly) {
+            followSubmission = false
+            return@LaunchedEffect
+        }
+        val submitted = state.submittedCaptureId
+        if (submitted != previousSubmission && filtered.any { it.id == submitted }) {
+            homeList.requestScrollToItem(0)
+            followSubmission = false
+        }
     }
 
     LaunchedEffect(pendingLongOpen, imeVisible) {
@@ -602,6 +624,7 @@ internal fun MoteScreen(
                                 val waitingForFirstList = !state.snapshotLoaded && !state.cacheLoaded
                                 Text(
                                     when {
+                                        waitingForFirstList && ready -> "読み込み中"
                                         waitingForFirstList && state.connection == MoteConnection.Loading -> "接続しています"
                                         waitingForFirstList -> "Harmion に未接続"
                                         pinnedOnly -> "ピン留めはありません"
@@ -613,7 +636,7 @@ internal fun MoteScreen(
                                     color = colors.onSurfaceVariant,
                                     textAlign = TextAlign.Center,
                                 )
-                                if (waitingForFirstList && state.connection == MoteConnection.Loading) {
+                                if (waitingForFirstList && (ready || state.connection == MoteConnection.Loading)) {
                                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                                 }
                             }
@@ -728,7 +751,14 @@ internal fun MoteScreen(
                     },
                     focusRequester = replyFocus,
                     onDraft = onDraft,
-                    onSubmit = onSubmit,
+                    onSubmit = {
+                        previousSubmission = state.submittedCaptureId
+                        followSubmission =
+                            archiveView == ArchiveView.Inbox && !pinnedOnly &&
+                                state.editingId == null && !homeList.canScrollBackward &&
+                                !homeList.isScrollInProgress
+                        onSubmit()
+                    },
                     editing = state.editingId != null,
                     onCancelEdit = onCancelEdit,
                     onArchiveView = {
@@ -1917,7 +1947,7 @@ private fun ReplyQuote(target: Capture?, onOpen: (() -> Unit)?) {
     val colors = MaterialTheme.colorScheme
     Row(
         Modifier.fillMaxWidth()
-            .heightIn(min = 44.dp)
+            .heightIn(min = if (onOpen != null) 36.dp else 24.dp)
             .clip(RoundedCornerShape(10.dp))
             .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else Modifier)
             .padding(horizontal = 2.dp, vertical = 2.dp),
