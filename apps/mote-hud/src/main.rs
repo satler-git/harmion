@@ -2014,9 +2014,8 @@ fn row(item: &Row) -> Div {
         .child(
             div()
                 .w(44.0_f32)
+                .h(item.height)
                 .flex_none()
-                .self_start()
-                .pt(11.0_f32)
                 .flex()
                 .items_center()
                 .child(mono_text(item.time.clone(), 10.5, TEXT_SECONDARY)),

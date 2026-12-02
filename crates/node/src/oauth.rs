@@ -17,6 +17,12 @@ const PENDING_TTL: i64 = 5 * 60 * SECOND;
 const CODE_TTL: i64 = 60 * SECOND;
 pub const ACCESS_TTL_SECONDS: i64 = 10 * 60;
 const FAMILY_TTL: i64 = 30 * 24 * 60 * 60 * SECOND;
+/// A client can lose a refresh response (timeout, suspend, node restart) and
+/// retry with the token it still has. The retry must not look like theft, so a
+/// token consumed this recently may be replayed once more for the same family.
+/// The window is shorter than the access-token lifetime and only covers the
+/// rotation the client just missed.
+pub const REFRESH_REPLAY_GRACE: i64 = 120 * SECOND;
 pub const MAX_PENDING: usize = 128;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -56,6 +62,8 @@ pub struct Refresh {
     pub app: AppId,
     pub expires_at: i64,
     pub used: bool,
+    /// When the token was consumed, in UTC microseconds; 0 if it never was.
+    pub used_at: i64,
 }
 
 pub struct Decision {
@@ -93,7 +101,7 @@ pub trait Storage {
     ) -> Result<(), Error>;
     fn oauth_refresh(&mut self, digest: [u8; 32]) -> Result<Option<Refresh>, Error>;
     fn put_oauth_refresh(&mut self, digest: [u8; 32], family: [u8; 32]) -> Result<(), Error>;
-    fn consume_oauth_refresh(&mut self, digest: [u8; 32]) -> Result<(), Error>;
+    fn consume_oauth_refresh(&mut self, digest: [u8; 32], now: i64) -> Result<(), Error>;
     fn put_oauth_family(
         &mut self,
         family: [u8; 32],
@@ -385,11 +393,21 @@ pub fn refresh(
         }
         let app = active_app(tx, client, now)?;
         if token.used {
-            tx.revoke_oauth_family(token.family)?;
-            return Ok(None);
+            // The refresh token rotates on every use. Presenting a consumed
+            // token again is normally reuse and revokes the family, but a
+            // client that lost the response keeps the old token and retries:
+            // treat a second presentation inside the grace window as that
+            // retry and issue a fresh pair for the same family.
+            let replayed =
+                token.used_at > 0 && now.saturating_sub(token.used_at) <= REFRESH_REPLAY_GRACE;
+            if !replayed {
+                tx.revoke_oauth_family(token.family)?;
+                return Ok(None);
+            }
+        } else {
+            tx.consume_oauth_refresh(digest, now)?;
         }
         tx.prune_oauth(now)?;
-        tx.consume_oauth_refresh(digest)?;
         Ok(Some(issue_tokens(
             tx,
             host,

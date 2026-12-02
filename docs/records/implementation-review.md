@@ -721,3 +721,13 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - L-20/L-22: 同一 UID では承認済み package を優先し、Peer コードの展開を 1 MiB で制限する。[HarmionNodeService.kt](../../android/app/src/main/java/org/harmion/android/service/HarmionNodeService.kt)・[Qr.kt](../../android/app/src/main/java/org/harmion/android/ui/Qr.kt)
 - 保留: L-03〜L-07、L-11、L-14〜L-19、L-21、L-23、L-24。
 - 検証: `bash -n`、fmt、clippy（node・worker、`-D warnings`）、`cargo test -p harmion-node -p harmion-worker`、wasm check、Android tests/lint、`node --check` が成功。
+
+### R77 — refresh 応答喪失後の再認証と HUD 一覧の時刻位置
+
+確認日: 2026-12-02。Mote HUD の更新後に「Mote の認証がありません／再接続」になる事象を追った。手元の `mote-credentials.json` は残っていたが、対応する OAuth の family がノード側から消えており、アプリ自体は有効だった。refresh token は使用のたびに回転し、消費済み token の再送は系列全体の失効になるため、ノード再起動や suspend で refresh 応答を取りこぼした後の再試行が再利用と判定された事故と判断した。
+
+- ノード: 消費時刻 `used_at` を `oauth_refresh` に保存し（schema v21）、消費から120秒以内の再送は応答喪失からの再試行として同じ系列で新しい組を発行する。120秒を超えた再送は従来どおり系列を失効させる。猶予は直前の回転を取りこぼした場合だけを想定し、access token の寿命（10分）より短い。[oauth.rs](../../crates/node/src/oauth.rs)・[store-sqlite/oauth.rs](../../crates/store-sqlite/src/oauth.rs)・[store-sqlite/lib.rs](../../crates/store-sqlite/src/lib.rs)
+- 契約: [app-api.md](../core/app-api.md#6-oauthとローカル構成) のトークン節と D-45 に、120秒の再送猶予と、盗難検知が最大120秒遅れることを記した。
+- HUD: 一覧の時刻を固定幅のまま行の高さいっぱいの垂直中央に置いた。1行の行も複数行の行も時刻だけを中央にし、本文と末尾は1行目に揃える。[main.rs](../../apps/mote-hud/src/main.rs)
+- 検証: `cargo fmt --all`、`cargo clippy -p harmion-node -p harmion-store-sqlite -p harmion-worker -p mote-hud --all-targets -- -D warnings`、`cargo test -p harmion-node`、`cargo test -p harmion-store-sqlite`（v20→21 の列追加を含む `--test startup` 8件）、`cargo test -p mote-hud`（17件）が成功。`--snapshot` と niri 上の実画面（scale 1.3）で、時刻が行の中央に来ることを確認した。
+- 残り: 既に family が失効した credential は復旧できないため、その場合は `mote connect` で一度承認し直す。新しいノードを起動するまで schema は v20 のまま。

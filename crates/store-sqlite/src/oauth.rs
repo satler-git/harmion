@@ -40,7 +40,8 @@ pub(super) fn initialize(sql: &Connection) -> Result<(), Error> {
         CREATE TABLE oauth_refresh (
             digest BLOB PRIMARY KEY NOT NULL CHECK(length(digest)=32),
             family BLOB NOT NULL REFERENCES oauth_families(id) ON DELETE CASCADE,
-            used INTEGER NOT NULL CHECK(used IN (0,1)));
+            used INTEGER NOT NULL CHECK(used IN (0,1)),
+            used_at INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX oauth_refresh_family ON oauth_refresh(family);",
     )
     .map_err(db)
@@ -218,15 +219,16 @@ impl Storage for SqlTransaction<'_> {
 
     fn oauth_refresh(&mut self, digest: [u8; 32]) -> Result<Option<Refresh>, Error> {
         let row = self.sql.query_row(
-            "SELECT f.id,f.app,f.expires_at,t.used FROM oauth_refresh t JOIN oauth_families f ON f.id=t.family WHERE t.digest=?1",
-            [digest], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, row.get(2)?, row.get(3)?)),
+            "SELECT f.id,f.app,f.expires_at,t.used,t.used_at FROM oauth_refresh t JOIN oauth_families f ON f.id=t.family WHERE t.digest=?1",
+            [digest], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         ).optional().map_err(db)?;
-        row.map(|(family, app, expires_at, used)| {
+        row.map(|(family, app, expires_at, used, used_at)| {
             Ok(Refresh {
                 family: fixed(family)?,
                 app: AppId(fixed(app)?),
                 expires_at,
                 used,
+                used_at,
             })
         })
         .transpose()
@@ -235,19 +237,19 @@ impl Storage for SqlTransaction<'_> {
     fn put_oauth_refresh(&mut self, digest: [u8; 32], family: [u8; 32]) -> Result<(), Error> {
         self.sql
             .execute(
-                "INSERT INTO oauth_refresh VALUES (?1,?2,0)",
+                "INSERT INTO oauth_refresh VALUES (?1,?2,0,0)",
                 params![digest, family],
             )
             .map_err(db)?;
         Ok(())
     }
 
-    fn consume_oauth_refresh(&mut self, digest: [u8; 32]) -> Result<(), Error> {
+    fn consume_oauth_refresh(&mut self, digest: [u8; 32], now: i64) -> Result<(), Error> {
         let changed = self
             .sql
             .execute(
-                "UPDATE oauth_refresh SET used=1 WHERE digest=?1 AND used=0",
-                [digest],
+                "UPDATE oauth_refresh SET used=1, used_at=?2 WHERE digest=?1 AND used=0",
+                params![digest, now],
             )
             .map_err(db)?;
         if changed != 1 {

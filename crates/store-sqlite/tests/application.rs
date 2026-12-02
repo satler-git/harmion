@@ -133,6 +133,77 @@ fn oauth_expiry_uses_persisted_deadlines_and_ipv6_loopback_callback() {
 }
 
 #[test]
+fn replaying_a_just_rotated_refresh_token_does_not_revoke_the_family() {
+    use harmion_node::{access, oauth};
+    let mut t = Test::new();
+    let admin = t.admin.clone();
+    let redirect = "http://127.0.0.1:49152/callback";
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = oauth::pkce_challenge(verifier).unwrap();
+    let client = oauth::register(
+        &mut t.store,
+        &mut t.host,
+        &admin,
+        "mote".into(),
+        redirect.into(),
+    )
+    .unwrap();
+    let authorization = oauth::start(
+        &mut t.store,
+        &mut t.host,
+        oauth::Start {
+            client: client.id,
+            redirect: redirect.into(),
+            challenge,
+            state: "state".into(),
+            grants: read_write(),
+        },
+    )
+    .unwrap();
+    let code = oauth::decide(
+        &mut t.store,
+        &mut t.host,
+        &admin,
+        authorization.request,
+        true,
+    )
+    .unwrap()
+    .code
+    .unwrap();
+    let tokens = oauth::exchange(
+        &mut t.store,
+        &mut t.host,
+        client.id,
+        code,
+        redirect,
+        verifier,
+    )
+    .unwrap();
+
+    // The first rotation consumes the original refresh token.
+    let rotated = oauth::refresh(&mut t.store, &mut t.host, client.id, tokens.refresh).unwrap();
+    // Retrying with that token inside the grace window is a lost response, not
+    // reuse: it gets a fresh pair and the family survives.
+    let replayed = oauth::refresh(&mut t.store, &mut t.host, client.id, tokens.refresh).unwrap();
+    assert_eq!(
+        access::permissions(&mut t.store, &replayed.access, t.host.now).unwrap(),
+        read_write()
+    );
+    oauth::refresh(&mut t.store, &mut t.host, client.id, rotated.refresh).unwrap();
+
+    // Past the window the same presentation is reuse and revokes the family.
+    t.host.now += oauth::REFRESH_REPLAY_GRACE + 1;
+    assert!(matches!(
+        oauth::refresh(&mut t.store, &mut t.host, client.id, tokens.refresh),
+        Err(Error::OAuthInvalidGrant)
+    ));
+    assert!(matches!(
+        oauth::refresh(&mut t.store, &mut t.host, client.id, replayed.refresh),
+        Err(Error::OAuthInvalidGrant)
+    ));
+}
+
+#[test]
 fn v3_peer_migration_preserves_tls_binding_and_separates_iroh_keys() {
     use harmion_node::membership::{self, Peer, PeerKey};
     let mut t = Test::new();
@@ -1675,7 +1746,7 @@ fn migration_preserves_v1_records_and_cursor_generation() {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 21);
 }
 
 #[test]
@@ -1765,7 +1836,7 @@ fn an_existing_database_gains_the_body_index_on_open() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 21);
 }
 
 #[test]

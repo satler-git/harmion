@@ -2,7 +2,7 @@
 
 導入手順とキー一覧は [mote-hud-install.md](hud-install.md)。
 
-2026-11-28 / 状態: 計画（主要な決定済み）/ 対象: Linux (niri + Wayland)
+2026-12-02 / 状態: 計画（主要な決定済み）/ 対象: Linux (niri + Wayland)
 
 [UX 草案](desktop.md) の v2 Quick Panel を、既存の CLI と `mote-core` の上に実装する。画面の正は OpenPencil の `mote-desktop`（Page 2 `v2 — Quick Panel`）とし、v1 HUD の広い2ペインは今回の対象から外す。
 
@@ -77,7 +77,7 @@ apps/mote-hud            新規
 - 1つの `Session actor` がノードとキャッシュを所有し、`Arc<Model>` を `SharedSignal` で UI に渡す。UI はコマンドを channel で送る。
 - 書き込みは楽観更新。ローカルに適用して表示し、保存が失敗したら戻して status に出す。アーカイブとピンは取り消せる。
 - outbox は CLI と同じ `~/.local/state/mote/outbox`。Capture は spool に書いてから送る。成功したら spool を消し、同じ content ID の行をノードの Capture に置き換える。
-- credential は期限前に更新する。ファイルロックと「更新前に読み直す」処理を追加し、CLI と HUD が同時に refresh して片方が refresh token を失う事故を防ぐ。
+- credential は期限前に更新する。ファイルロックと「更新前に読み直す」処理を追加し、CLI と HUD が同時に refresh して片方が refresh token を失う事故を防ぐ。refresh 応答を取りこぼした再試行は、消費から120秒以内ならノードが同じ系列で新しい組を発行する（[app-api.md](../../core/app-api.md#6-oauthとローカル構成)）。
 
 ### 3.4 永続化
 
@@ -103,7 +103,7 @@ Status 40       ● 接続済み 12:31  未送信 1      j/k 移動  Ctrl+K ア�
 ```
 
 - 日付ヘッダは `11月27日（金）`。sticky は V1 では行わない（後に追加）。
-- 行は左から 2px のアクセント（選択時）、固定幅の時刻（10.5 mono）、本文（13.5/19、最大3行）、末尾の字数・返信・ピン・未送信。
+- 行は左から 2px のアクセント（選択時）、固定幅で行の高さいっぱいに上下中央の時刻（10.5 mono）、本文（13.5/19、最大3行）、末尾の字数・返信・ピン・未送信。
 - 行の高さは `max(44, 21 + 19 × 行数)`。行数は本文の文字幅から決定的に見積もる（測ってから変わらないのでスクロールが飛ばない）。
 - ヘッダ右の `Snoozed` / `Inbox` / `Archived` は archive 軸の切替で、既定は Inbox。ピンは独立した絞り込みで、どの一覧にも効く（[要件 §3.3](requirements.md#33-フィルター)）。
 - スヌーズは `s` か処理・アクションから。未来の `snoozed_until_micros` を持つものは Inbox から外れて Snoozed に入り、期限が近いものを下に並べる。
@@ -349,6 +349,12 @@ Mod+Shift+S { spawn "mote-hud" "capture"; }
 - `mote hud` から `mote-hud` を起動する薄い入口。
 - nix の `mote-hud` パッケージと niri 設定の例。
 - パフォーマンス（開くまで、1,000件、メモリ）と受入チェック。
+
+### 2026-12-02 の追加修正
+
+- 一覧の時刻を行の高さいっぱいに対して上下中央に置いた。複数行の行でも時刻だけを中央にし、本文と末尾は1行目に揃える。
+- refresh 応答を取りこぼした後の再試行が「消費済み refresh token の再利用」と判定され、系列ごと失効して再認証になる事故を直した。ノードは消費から120秒以内の再送を同じ系列の再試行として扱い、系列を失効させずに新しい組を発行する。契約は [app-api.md](../../core/app-api.md#6-oauthとローカル構成)。120秒を超えた再利用は従来どおり系列を失効させる。
+- 既に失効した系列は復旧できない。その場合は `mote connect` で一度だけ承認し直す。
 
 ## 6. 検証
 

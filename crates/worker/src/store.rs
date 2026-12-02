@@ -978,7 +978,7 @@ impl harmion_node::oauth::Storage for WorkerTransaction<'_> {
     fn put_oauth_refresh(&mut self, _digest: [u8; 32], _family: [u8; 32]) -> Result<(), Error> {
         Err(Error::Storage(UNSUPPORTED.into()))
     }
-    fn consume_oauth_refresh(&mut self, _digest: [u8; 32]) -> Result<(), Error> {
+    fn consume_oauth_refresh(&mut self, _digest: [u8; 32], _now: i64) -> Result<(), Error> {
         Err(Error::Storage(UNSUPPORTED.into()))
     }
     fn put_oauth_family(

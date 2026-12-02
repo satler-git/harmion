@@ -156,6 +156,29 @@ fn interleaved_content_histories_with_gaps_conflicts_and_deletion_reopen() {
 }
 
 #[test]
+fn version_20_database_gains_refresh_consumption_time() {
+    let test = Test::new();
+    let sql = test.sql();
+    // Recreate the deployed v20 shape: the column and the version bump.
+    sql.execute_batch("ALTER TABLE oauth_refresh DROP COLUMN used_at; PRAGMA user_version=20;")
+        .unwrap();
+    test.reopen().unwrap();
+    assert_eq!(
+        sql.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        21
+    );
+    let columns: i64 = sql
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('oauth_refresh') WHERE name='used_at'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(columns, 1);
+}
+
+#[test]
 fn indexed_legacy_versions_still_migrate_after_stream_verification() {
     for version in [7, 8, 9] {
         let test = Test::new();
@@ -178,7 +201,7 @@ fn indexed_legacy_versions_still_migrate_after_stream_verification() {
         assert_eq!(
             sql.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            20
+            21
         );
         assert_eq!(test.counts(), (6, 6));
     }

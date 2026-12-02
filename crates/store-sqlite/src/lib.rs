@@ -313,7 +313,7 @@ impl SqliteStore {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(db)?;
-        if !(0..=20).contains(&version) {
+        if !(0..=21).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
@@ -635,6 +635,18 @@ impl SqliteStore {
         if version < 20 {
             tx.pragma_update(None, "user_version", 20).map_err(db)?;
         }
+        if version < 21 {
+            // The token endpoint records when a refresh token was consumed so a
+            // client that lost the response can retry inside a short window
+            // without the retry being mistaken for reuse.
+            if !has_column(&tx, "oauth_refresh", "used_at")? {
+                tx.execute_batch(
+                    "ALTER TABLE oauth_refresh ADD COLUMN used_at INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(db)?;
+            }
+            tx.pragma_update(None, "user_version", 21).map_err(db)?;
+        }
         tx.commit().map_err(db)?;
         Ok(Self {
             connection,
@@ -664,7 +676,7 @@ impl SqliteStore {
         let version: i64 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db)?;
-        if !(1..=20).contains(&version) {
+        if !(1..=21).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
