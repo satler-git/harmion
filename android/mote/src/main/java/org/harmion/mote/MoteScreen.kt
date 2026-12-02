@@ -532,7 +532,11 @@ internal fun MoteScreen(
         return
     }
 
-    if (!ready && !state.snapshotLoaded && !state.cacheLoaded) {
+    // Approval is the only state that replaces the home: nothing can be read
+    // or written until the request is decided. Connecting and reconnecting stay
+    // on the home screen so the composer is available and the local draft can
+    // still be written while the node is unreachable.
+    if (blocksHomeForConnection(state.connection)) {
         Column(
             Modifier.fillMaxSize()
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
@@ -546,7 +550,7 @@ internal fun MoteScreen(
                     onDismiss = null,
                 )
             }
-            ConnectionStatus(state.connection, onConnect, onAuthorize, Modifier.weight(1f))
+            ConnectionStatus(state.connection, onAuthorize, Modifier.weight(1f))
         }
         return
     }
@@ -588,16 +592,18 @@ internal fun MoteScreen(
                     }
                 }
                 else -> {
-                    if (filtered.isEmpty() && (state.snapshotLoaded || state.cacheLoaded)) {
+                    if (filtered.isEmpty()) {
                         BoxWithSafeHorizontal(Modifier.fillMaxSize()) {
                             Column(
                                 Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                val waitingForFirstList = !state.snapshotLoaded && !state.cacheLoaded
                                 Text(
                                     when {
-                                        state.connection == MoteConnection.Loading -> "再接続しています"
+                                        waitingForFirstList && state.connection == MoteConnection.Loading -> "接続しています"
+                                        waitingForFirstList -> "Harmion に未接続"
                                         pinnedOnly -> "ピン留めはありません"
                                         archiveView == ArchiveView.Snoozed -> "スヌーズはありません"
                                         archiveView == ArchiveView.Archived -> "アーカイブはありません"
@@ -607,7 +613,9 @@ internal fun MoteScreen(
                                     color = colors.onSurfaceVariant,
                                     textAlign = TextAlign.Center,
                                 )
-                                if (state.connection == MoteConnection.Loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                if (waitingForFirstList && state.connection == MoteConnection.Loading) {
+                                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                }
                             }
                         }
                     } else {
@@ -1126,22 +1134,23 @@ private fun MessageBanner(
     }
 }
 
+/**
+ * Only an undecided approval owns the whole screen. Connecting and reconnect
+ * failures keep the home and the composer so the local draft stays writable.
+ */
+internal fun blocksHomeForConnection(connection: MoteConnection): Boolean =
+    connection == MoteConnection.NeedsApproval || connection == MoteConnection.Approving
+
 @Composable
-private fun ConnectionStatus(connection: MoteConnection, onConnect: () -> Unit, onAuthorize: () -> Unit, modifier: Modifier) {
+private fun ConnectionStatus(connection: MoteConnection, onAuthorize: () -> Unit, modifier: Modifier) {
     when (connection) {
-        MoteConnection.Loading -> CenteredState("Harmion に接続中", "この端末で下書きを続けられます。", modifier, loading = true) {
-            TextButton(onClick = onConnect) { Text("再接続") }
-        }
         MoteConnection.Approving -> CenteredState("承認を待っています", "Harmion でアクセスを許可してください。", modifier, loading = true) {
             TextButton(onClick = onAuthorize) { Text("承認をやり直す") }
         }
         MoteConnection.NeedsApproval -> CenteredState("Harmion とつなぐ", "Mote の capture だけにアクセスします。", modifier, mark = true) {
             Button(onClick = onAuthorize) { Text("承認をリクエスト") }
         }
-        MoteConnection.Unavailable, MoteConnection.Failed -> CenteredState("Harmion に未接続", "入力した下書きはこの端末に残ります。", modifier, glyph = MoteGlyph.Link) {
-            Button(onClick = onConnect) { Text("再接続") }
-        }
-        MoteConnection.Ready -> Unit
+        else -> Unit
     }
 }
 
