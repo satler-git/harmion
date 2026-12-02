@@ -5,7 +5,9 @@ use harmion_node::{
     application::{self as app, Host},
     storage::{Identity, Store, read_graph},
 };
-use harmion_protocol::{AppId, Command, EditToken, LogEpoch, RequestId, SaveRequest};
+use harmion_protocol::{
+    AppId, Command, EditToken, LogEpoch, RequestId, SaveRequest, query::Condition,
+};
 use harmion_store_sqlite::SqliteStore;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1673,7 +1675,7 @@ fn migration_preserves_v1_records_and_cursor_generation() {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
 }
 
 #[test]
@@ -1703,6 +1705,67 @@ fn granting_read_later_does_not_add_historical_content_to_a_write_only_receipt()
         receipt
     );
     assert_eq!(t.get(&writer).content.body, "base");
+}
+
+#[test]
+fn an_existing_database_gains_the_body_index_on_open() {
+    let mut t = Test::new();
+    let created = t.create();
+    let token = created.view.unwrap().edit_token;
+    let admin = t.admin.clone();
+    // Simulate a store created before the body index was added: the table is
+    // absent while the schema is otherwise current.
+    {
+        let sql = rusqlite::Connection::open(t.path.join("node.db")).unwrap();
+        sql.execute_batch("DROP TABLE search_bodies; PRAGMA user_version=19;")
+            .unwrap();
+    }
+    t.restart();
+
+    // Opening created the table and backfilled the existing body.
+    let found = t
+        .store
+        .transaction(|tx| {
+            tx.search_text_content_ids(
+                "base",
+                &Condition::Kind("wiki".into()),
+                &Filter::All,
+                None,
+                10,
+            )
+        })
+        .unwrap();
+    assert_eq!(found, vec![content()]);
+
+    // A normal edit must now succeed and keep the index current.
+    t.save(
+        &admin,
+        2,
+        Command::Edit {
+            token,
+            fields: body("edited"),
+        },
+    )
+    .unwrap();
+    let found = t
+        .store
+        .transaction(|tx| {
+            tx.search_text_content_ids(
+                "edited",
+                &Condition::Kind("wiki".into()),
+                &Filter::All,
+                None,
+                10,
+            )
+        })
+        .unwrap();
+    assert_eq!(found, vec![content()]);
+
+    let version: i64 = rusqlite::Connection::open(t.path.join("node.db"))
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 20);
 }
 
 #[test]

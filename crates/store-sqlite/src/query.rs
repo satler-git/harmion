@@ -1,7 +1,9 @@
 //! SQLite projection and execution for collection queries.
 
 use crate::{db, fixed};
-use harmion_domain::{AttributeValue, ContentId, ContentSnapshot, FieldState, Graph, Life, Number};
+use harmion_domain::{
+    AttributeValue, Content, ContentId, ContentSnapshot, FieldState, Graph, Life, Number,
+};
 use harmion_node::{Error, access::Filter};
 use harmion_protocol::AppId;
 use harmion_protocol::query::{
@@ -73,6 +75,57 @@ pub(super) fn initialize_version_refs(sql: &Connection, graph: &Graph) -> Result
     Ok(())
 }
 
+/// Creates the body index for a database that predates it.
+///
+/// `initialize` only runs for databases created by this version. A store that
+/// was created before the body index existed opens at the current schema
+/// version and never executes that path, so its writes would otherwise fail
+/// on the missing virtual table.
+pub(super) fn ensure_bodies(sql: &Connection) -> Result<(), Error> {
+    sql.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS search_bodies USING fts5(
+            content UNINDEXED, title, body, tokenize='trigram');",
+    )
+    .map_err(db)
+}
+
+/// Rebuilds the body index from the materialized graph.
+///
+/// The index is a projection, so replacing it wholesale is safe and also
+/// repairs entries left behind by an interrupted write.
+pub(super) fn backfill_bodies(sql: &Connection, graph: &Graph) -> Result<(), Error> {
+    sql.execute("DELETE FROM search_bodies", []).map_err(db)?;
+    let mut insert = sql
+        .prepare("INSERT INTO search_bodies(content,title,body) VALUES (?1,?2,?3)")
+        .map_err(db)?;
+    for id in graph.content_ids() {
+        let snapshot = graph.snapshot(id).ok_or(Error::CorruptLog)?;
+        let Some(content) = snapshot.visible_content() else {
+            continue;
+        };
+        insert
+            .execute(params![
+                harmion_protocol::hex(&id.0),
+                body_title(content),
+                content.body
+            ])
+            .map_err(db)?;
+    }
+    Ok(())
+}
+
+fn body_title(content: &Content) -> &str {
+    content
+        .attributes
+        .iter()
+        .find(|(key, _)| key.namespace == "wiki" && key.key == "title")
+        .and_then(|(_, value)| match value {
+            AttributeValue::String(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap_or("")
+}
+
 pub(super) fn put_projection(sql: &Connection, snapshot: &ContentSnapshot) -> Result<(), Error> {
     let id = snapshot.content.id.0;
     sql.execute("DELETE FROM search_contents WHERE content=?1", [id])
@@ -90,18 +143,13 @@ pub(super) fn put_projection(sql: &Connection, snapshot: &ContentSnapshot) -> Re
         params![id, snapshot.updated_at, conflict_state(snapshot)],
     )
     .map_err(db)?;
-    let title = content
-        .attributes
-        .iter()
-        .find(|(key, _)| key.namespace == "wiki" && key.key == "title")
-        .and_then(|(_, value)| match value {
-            AttributeValue::String(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .unwrap_or("");
     sql.execute(
         "INSERT INTO search_bodies(content,title,body) VALUES (?1,?2,?3)",
-        params![harmion_protocol::hex(&id), title, content.body],
+        params![
+            harmion_protocol::hex(&id),
+            body_title(content),
+            content.body
+        ],
     )
     .map_err(db)?;
     let mut basis = sql

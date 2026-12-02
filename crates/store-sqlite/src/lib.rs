@@ -313,7 +313,7 @@ impl SqliteStore {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(db)?;
-        if !(0..=19).contains(&version) {
+        if !(0..=20).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
@@ -592,6 +592,12 @@ impl SqliteStore {
             }
             tx.pragma_update(None, "user_version", 19).map_err(db)?;
         }
+        if version < 20 {
+            // The body index was added after the last schema bump. A database
+            // created before it only ran the fresh-create path, so create the
+            // table here and backfill it from the graph below.
+            query::ensure_bodies(&tx)?;
+        }
         {
             let mut storage = SqlTransaction { sql: &tx, identity };
             // Reject broken bytes/dependencies at startup; never salvage only the
@@ -608,9 +614,12 @@ impl SqliteStore {
                 membership
             } else {
                 startup::verify_content_history(&tx, identity)?;
-                if version < 19 {
+                if version < 20 {
                     let graph = harmion_node::storage::read_graph(&mut storage)?;
-                    query::backfill_conflicts(&tx, &graph)?;
+                    if version < 19 {
+                        query::backfill_conflicts(&tx, &graph)?;
+                    }
+                    query::backfill_bodies(&tx, &graph)?;
                 }
                 harmion_node::membership_state::state(&mut storage)?
             };
@@ -623,6 +632,9 @@ impl SqliteStore {
                 harmion_node::identity::verify_active_identities(&mut storage, state)?;
             }
         };
+        if version < 20 {
+            tx.pragma_update(None, "user_version", 20).map_err(db)?;
+        }
         tx.commit().map_err(db)?;
         Ok(Self {
             connection,
@@ -652,7 +664,7 @@ impl SqliteStore {
         let version: i64 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db)?;
-        if !(1..=19).contains(&version) {
+        if !(1..=20).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
