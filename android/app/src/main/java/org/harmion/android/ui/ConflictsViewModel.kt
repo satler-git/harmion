@@ -163,15 +163,7 @@ internal class ConflictsViewModel(
                             val group =
                                 parsed.groups.firstOrNull { it.field.key == fieldKey }
                                     ?: continue
-                            val candidate = group.candidates.getOrNull(index) ?: continue
-                            val replaces = JSONArray()
-                            group.candidates.flatMap { it.versions }.forEach(replaces::put)
-                            selections.put(
-                                JSONObject()
-                                    .put("field", group.field.specJson())
-                                    .put("version", candidate.versions.first())
-                                    .put("replaces", replaces),
-                            )
+                            group.selectionSpec(index)?.let(selections::put)
                         }
                         check(selections.length() > 0)
                         admin.select(parsed.contentId, parsed.token, selections)

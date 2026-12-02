@@ -89,6 +89,19 @@ class ConflictModelsTest {
     }
 
     @Test
+    fun serializesCandidateSelectionsAsFlatNativeFieldSpecs() {
+        val detail = ConflictDetail.parse(inspectJson())
+        val selections = detail.groups.map { checkNotNull(it.selectionSpec(1)) }
+        assertEquals(listOf("body", "attribute", "kind"), selections.map { it.getString("field") })
+        assertEquals("wiki", selections[1].getString("namespace"))
+        assertEquals("title", selections[1].getString("key"))
+        assertEquals("note", selections[2].getString("name"))
+        assertEquals(hex('2'), selections[0].getString("version"))
+        assertEquals(hex('1'), selections[0].getJSONArray("replaces").getString(0))
+        assertEquals(hex('2'), selections[0].getJSONArray("replaces").getString(1))
+    }
+
+    @Test
     fun keepsNullAndEmptyStringDistinctFromAbsent() {
         assertEquals("null", attributeText(org.json.JSONObject.NULL))
         assertEquals("\"\"", attributeText(""))

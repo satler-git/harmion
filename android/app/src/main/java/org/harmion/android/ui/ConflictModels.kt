@@ -90,7 +90,14 @@ internal data class Candidate(
 internal data class FieldGroup(
     val field: ConflictField,
     val candidates: List<Candidate>,
-)
+) {
+    fun selectionSpec(index: Int): JSONObject? {
+        val version = candidates.getOrNull(index)?.versions?.firstOrNull() ?: return null
+        return field.specJson()
+            .put("version", version)
+            .put("replaces", JSONArray(candidates.flatMap { it.versions }))
+    }
+}
 
 internal data class CurrentContent(
     val body: String,
@@ -319,6 +326,8 @@ internal fun Throwable.conflictMessage(): String {
         this is JSONException -> "データを読み取れませんでした。"
         code == "http_410" || code == "token_expired" || code == "expired" ->
             "編集元の有効期限が切れました。再取得してください。"
+        code == "invalid_request" || code == "http_400" ->
+            "競合の解決内容を受け付けられませんでした。候補を確認してください。"
         code == "http_404" || code == "not_found" -> "対象のデータが見つかりません。"
         code == "http_403" || code == "forbidden" -> "この操作に必要な権限がありません。"
         code == "http_413" || code == "response_too_large" -> "データが大きすぎて表示できません。"
