@@ -989,6 +989,9 @@ impl harmion_node::oauth::Storage for WorkerTransaction<'_> {
     ) -> Result<(), Error> {
         Err(Error::Storage(UNSUPPORTED.into()))
     }
+    fn oauth_app_has_family(&mut self, _app: AppId, _now: i64) -> Result<bool, Error> {
+        Err(Error::Storage(UNSUPPORTED.into()))
+    }
     fn revoke_oauth_family(&mut self, _family: [u8; 32]) -> Result<(), Error> {
         Err(Error::Storage(UNSUPPORTED.into()))
     }

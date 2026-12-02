@@ -247,6 +247,8 @@ export interface ConnectionRequest {
   web_origin: string | null;
   client_id: string | null;
   status: ConnectionStatus;
+  /** A completed request whose app and OAuth family are still usable. */
+  active?: boolean;
   grants: Grants;
   /** Legacy singular field; equals the first entry of `providers`. */
   provider: ProviderManifest | null;

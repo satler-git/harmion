@@ -48,7 +48,7 @@ mote auth logout
 - access tokenの期限が近づくと、`harmion-client` のOAuth refreshで自動更新する。refresh tokenはrotateされるため、新しいaccess tokenを使う前に保存する。
 - nodeが `oauth_origin` を公開していない場合、connectは成功するが自動更新できない。期限後は `mote connect` をやり直す。
 - `--token-file` / `MOTE_TOKEN` は保存済みcredentialより優先される。`--owner` はさらに明示的な管理者フォールバック。優先順は token > `--owner` > 保存済みcredential。
-- `mote connect` はnodeに接続要求を作るだけで、承認は所有者が行う。
+- `mote connect` はnodeに接続要求を作るだけで、承認は所有者が行う。再接続では、新しいcredentialを保存する前に、前のclientのgrantとOAuth系列をbest-effortで `revoke-self` する。失敗しても新接続は成立し、古い系列は期限（最長30日）で消える。
 - `mote auth logout` はnodeの `revoke-self` でgrantとOAuth系列を失効させ、成功後にローカルcredentialを消す。ノードに到達できない場合はローカルcredentialを残して再試行できる。
 
 ## コマンド

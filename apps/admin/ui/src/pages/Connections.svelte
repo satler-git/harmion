@@ -13,8 +13,8 @@
   import ProviderList from '../lib/ProviderList.svelte';
   import {
     approvalModeLabel,
-    connectionStatusLabel,
-    connectionStatusTone,
+    connectionStateLabel,
+    connectionStateTone,
     formatDateTime,
     microsDate,
     prettyJson,
@@ -74,7 +74,9 @@
       case 'approved':
         return 'アプリの完了通知待ち';
       case 'completed':
-        return `接続完了 ${formatDateTime(request.completed_at)}`;
+        return request.active === false
+          ? `失効 ${formatDateTime(request.completed_at)}`
+          : `接続完了 ${formatDateTime(request.completed_at)}`;
       case 'denied':
         return '拒否';
       case 'expired':
@@ -197,8 +199,8 @@
             <div class="connection-title">
               <div class="title-line">
                 <h3>{request.name}</h3>
-                <span class="badge {connectionStatusTone(status)}">
-                  {connectionStatusLabel(status)}
+                <span class="badge {connectionStateTone(status, request.active)}">
+                  {connectionStateLabel(status, request.active)}
                 </span>
               </div>
               <p class="mono muted small">{request.connection_id}</p>

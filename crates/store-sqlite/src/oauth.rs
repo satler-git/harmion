@@ -273,6 +273,16 @@ impl Storage for SqlTransaction<'_> {
         Ok(())
     }
 
+    fn oauth_app_has_family(&mut self, app: AppId, now: i64) -> Result<bool, Error> {
+        self.sql
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM oauth_families WHERE app=?1 AND expires_at>?2)",
+                rusqlite::params![app.0, now],
+                |row| row.get(0),
+            )
+            .map_err(db)
+    }
+
     fn revoke_oauth_family(&mut self, family: [u8; 32]) -> Result<(), Error> {
         self.sql
             .execute("DELETE FROM oauth_families WHERE id=?1", [family])

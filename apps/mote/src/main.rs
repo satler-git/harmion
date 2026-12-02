@@ -371,6 +371,10 @@ async fn retry(client: &Client, id: Option<String>, output: Output) -> Result<()
 async fn connect_cmd(args: ConnectArgs, node: Option<String>, output: Output) -> Result<()> {
     let directory = resolve_mote_node(&node_spec(node)?)?;
     let info = auth::connection_info(&directory)?;
+    // Keep the credential being replaced so the old grant can be revoked once
+    // the new one is saved. Otherwise every reconnect leaves a second app and
+    // family behind, which the admin UI then shows as another connection.
+    let previous = Credentials::load(&directory)?;
     // The integrated flow returns tokens from connect-complete. Bind a
     // loopback port only to satisfy the offer's redirect URI; no callback is
     // served.
@@ -487,6 +491,18 @@ async fn connect_cmd(args: ConnectArgs, node: Option<String>, output: Output) ->
         scope,
         oauth_origin: info.oauth_origin.clone(),
     };
+    // Revoke the old grant before saving the replacement: `revoke_credentials`
+    // may refresh the stored credential, and after the save it would reload the
+    // new one and revoke the connection that just succeeded.
+    if let Some(mut previous) = previous
+        && previous.client_id != credentials.client_id
+        && let Err(error) = revoke_credentials(&directory, &mut previous).await
+    {
+        eprintln!(
+            "mote: warning: the previous Mote connection could not be revoked: {}",
+            render_error(&error)
+        );
+    }
     credentials.save(&directory)?;
     if info.oauth_origin.is_none() {
         eprintln!(

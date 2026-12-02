@@ -144,6 +144,15 @@ export function connectionStatusTone(status: ConnectionStatus): string {
   }
 }
 
+/** A completed connection whose app/family is gone is history, not active. */
+export function connectionStateLabel(status: ConnectionStatus, active?: boolean): string {
+  return status === 'completed' && active === false ? '失効' : connectionStatusLabel(status);
+}
+
+export function connectionStateTone(status: ConnectionStatus, active?: boolean): string {
+  return status === 'completed' && active === false ? 'badge-muted' : connectionStatusTone(status);
+}
+
 export function interpreterStatusLabel(status: InterpreterStatus): string {
   switch (status) {
     case 'approved':

@@ -44,7 +44,9 @@
   const oauthEnabled = $derived(overview?.capabilities.oauth ?? false);
   const connected = $derived(
     connections.filter(
-      (request) => request.status === 'approved' || request.status === 'completed',
+      (request) =>
+        request.status === 'approved' ||
+        (request.status === 'completed' && request.active !== false),
     ),
   );
   const approvedProviders = $derived(
@@ -53,9 +55,9 @@
   const history = $derived(
     connections.filter(
       (request) =>
-        request.status === 'completed' ||
         request.status === 'denied' ||
-        request.status === 'expired',
+        request.status === 'expired' ||
+        (request.status === 'completed' && request.active === false),
     ),
   );
 
@@ -72,7 +74,8 @@
     return parts.length ? parts.join(' / ') : 'なし';
   }
   function connectionState(request: ConnectionRequest): string {
-    return request.status === 'completed' ? '接続中' : '承認済み';
+    if (request.status === 'approved') return '承認済み';
+    return request.active === false ? '失効' : '接続中';
   }
   async function loadStatus() {
     statusError = '';
@@ -294,12 +297,12 @@
         <div class="data-row" role="row">
           <strong>{request.name}</strong>
           <span class="muted small">接続</span>
-          <span class="badge {request.status === 'completed' ? 'badge-ok' : 'badge-muted'}">
-            {request.status === 'completed'
-              ? '接続'
-              : request.status === 'denied'
-                ? '拒否'
-                : '期限切れ'}
+          <span class="badge badge-muted">
+            {request.status === 'denied'
+              ? '拒否'
+              : request.status === 'expired'
+                ? '期限切れ'
+                : '失効'}
           </span>
           <span class="muted small">
             {formatDateTime(request.completed_at ?? request.approved_at ?? request.created_at)}

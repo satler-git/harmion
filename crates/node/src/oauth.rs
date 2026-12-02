@@ -108,6 +108,10 @@ pub trait Storage {
         app: AppId,
         expires_at: i64,
     ) -> Result<(), Error>;
+    /// Whether the app still has an OAuth family. A completed connection that
+    /// lost its family is stale: the app remains registered, but no token for it
+    /// can refresh.
+    fn oauth_app_has_family(&mut self, app: AppId, now: i64) -> Result<bool, Error>;
     fn revoke_oauth_family(&mut self, family: [u8; 32]) -> Result<(), Error>;
     fn revoke_oauth_app(&mut self, app: AppId) -> Result<(), Error>;
     fn prune_oauth(&mut self, now: i64) -> Result<(), Error>;

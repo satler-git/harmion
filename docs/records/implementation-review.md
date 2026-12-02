@@ -731,3 +731,13 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - HUD: 一覧の時刻を固定幅のまま行の高さいっぱいの垂直中央に置いた。1行の行も複数行の行も時刻だけを中央にし、本文と末尾は1行目に揃える。[main.rs](../../apps/mote-hud/src/main.rs)
 - 検証: `cargo fmt --all`、`cargo clippy -p harmion-node -p harmion-store-sqlite -p harmion-worker -p mote-hud --all-targets -- -D warnings`、`cargo test -p harmion-node`、`cargo test -p harmion-store-sqlite`（v20→21 の列追加を含む `--test startup` 8件）、`cargo test -p mote-hud`（17件）が成功。`--snapshot` と niri 上の実画面（scale 1.3）で、時刻が行の中央に来ることを確認した。
 - 残り: 既に family が失効した credential は復旧できないため、その場合は `mote connect` で一度承認し直す。新しいノードを起動するまで schema は v20 のまま。
+
+### R78 — 再接続後の旧接続と管理画面の「接続済み」
+
+確認日: 2026-12-02。Mote を再接続すると、古い OAuth アプリと接続要求が管理画面の「接続済み」に残り、使えない接続が増える問題を直した。再接続は毎回新しい client を登録し、完了した接続要求を管理画面がすべて「接続中」と表示していた。
+
+- 再接続: 新しい credential を保存する前に、保存済みの旧 client を `revoke-self` で失効させる（best-effort）。`revoke-self` は旧 credential の refresh を使うため、新 credential の保存後ではなく保存前に呼ぶ。失敗しても新接続は成立し、旧系列は最長30日で期限切れになる。[main.rs](../../apps/mote/src/main.rs)
+- `connect-list`: 完了した接続要求に `active` を付ける。app が revoked/expired でなく、期限内の OAuth family を持つ場合だけ true。[oauth.rs](../../crates/node/src/oauth.rs)・[connect.rs](../../crates/net-native/src/connect.rs)
+- 管理画面: 「接続済み」は `active` の完了要求（と承認済み）だけにし、系列を失った完了要求は「接続履歴」へ「失効」として出す。既存の使えない2件も自動で失効側に落ちる。履歴は7日で prune される。[Apps.svelte](../../apps/admin/ui/src/pages/Apps.svelte)・[Admin Connections](../../apps/admin/ui/src/pages/Connections.svelte)・[format.ts](../../apps/admin/ui/src/lib/format.ts)
+- 検証: `cargo fmt --all`、clippy（net-native・node・store-sqlite・worker・mote、`-D warnings`）、`cargo test -p harmion-store-sqlite --test application replaying`（family の有無を含む）、`cargo test -p harmion-net-native connection_json`、`npm run check`（0 errors）、`npm run build` が成功。
+- 残り: 既存の失効した接続要求は履歴に残り、7日で消える。即時削除の導線は未追加。新しい接続要求の追加後、管理画面を新しい `harmion-admin` に入れ替えて確認する。

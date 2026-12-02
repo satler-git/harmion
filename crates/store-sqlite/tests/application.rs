@@ -179,6 +179,12 @@ fn replaying_a_just_rotated_refresh_token_does_not_revoke_the_family() {
         verifier,
     )
     .unwrap();
+    let now = t.host.now;
+    assert!(
+        t.store
+            .transaction(|tx| tx.oauth_app_has_family(client.id, now))
+            .unwrap()
+    );
 
     // The first rotation consumes the original refresh token.
     let rotated = oauth::refresh(&mut t.store, &mut t.host, client.id, tokens.refresh).unwrap();
@@ -201,6 +207,12 @@ fn replaying_a_just_rotated_refresh_token_does_not_revoke_the_family() {
         oauth::refresh(&mut t.store, &mut t.host, client.id, replayed.refresh),
         Err(Error::OAuthInvalidGrant)
     ));
+    let now = t.host.now;
+    assert!(
+        !t.store
+            .transaction(|tx| tx.oauth_app_has_family(client.id, now))
+            .unwrap()
+    );
 }
 
 #[test]

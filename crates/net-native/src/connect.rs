@@ -13,7 +13,7 @@ use harmion_protocol::interpreter::ProviderId;
 use harmion_protocol::{GrantSpec, hex, unhex};
 use serde_json::{Value as Json, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{Mutex, OnceLock},
 };
 
@@ -250,12 +250,29 @@ pub(crate) async fn handle_admin<S: Store + Send + 'static>(
 ) -> Result<Json, Error> {
     match operation {
         "connect-list" if body.is_empty() => {
+            let now = SystemHost.now_micros();
             let requests = store
-                .run(move |s| node_connect::list(s, &credential, SystemHost.now_micros()))
+                .run(move |s| node_connect::list(s, &credential, now))
+                .await?;
+            let active_apps = store
+                .run(move |s| {
+                    s.transaction(|tx| {
+                        let mut active = HashSet::new();
+                        for app in tx.apps()? {
+                            if app.revoked || app.expires_at <= now {
+                                continue;
+                            }
+                            if tx.oauth_app_has_family(app.id, now)? {
+                                active.insert(app.id.0);
+                            }
+                        }
+                        Ok(active)
+                    })
+                })
                 .await?;
             let connections = requests
                 .iter()
-                .map(connection_json)
+                .map(|request| connection_json(request, &active_apps))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(json!({"connections": connections}))
         }
@@ -348,7 +365,10 @@ pub(crate) async fn provider_ticket<S: Store + Send + 'static>(
     }))
 }
 
-fn connection_json(request: &node_connect::ConnectionRequest) -> Result<Json, Error> {
+fn connection_json(
+    request: &node_connect::ConnectionRequest,
+    active_apps: &HashSet<[u8; 32]>,
+) -> Result<Json, Error> {
     let providers = request.provider_registrations()?;
     let provider_names = providers
         .iter()
@@ -359,6 +379,10 @@ fn connection_json(request: &node_connect::ConnectionRequest) -> Result<Json, Er
         .iter()
         .map(|provider| hex(&provider.0))
         .collect::<Vec<_>>();
+    // A completed request is only still usable if its app is not revoked or
+    // expired and keeps an OAuth family. Anything else is history.
+    let active = request.status == harmion_protocol::connect::ConnectionStatus::Completed
+        && request.app.is_some_and(|app| active_apps.contains(&app.0));
     Ok(json!({
         "connection_id": hex_connection_id(request.id),
         "name": request.name,
@@ -366,6 +390,7 @@ fn connection_json(request: &node_connect::ConnectionRequest) -> Result<Json, Er
         "web_origin": request.web_origin,
         "client_id": request.client.map(|app| hex(&app.0)),
         "status": request.status.as_str(),
+        "active": active,
         "grants": GrantSpec::from(request.grants.clone()),
         "provider": providers.first(),
         "providers": providers,
@@ -410,7 +435,7 @@ mod tests {
     #[test]
     fn connection_json_lists_every_provider_and_keeps_the_legacy_first() {
         let providers = vec![registration("ledger/balance"), registration("wiki/outline")];
-        let request = node_connect::ConnectionRequest {
+        let mut request = node_connect::ConnectionRequest {
             id: ConnectionId([1; 32]),
             secret_verifier: [0; 32],
             name: "Multi provider app".into(),
@@ -439,7 +464,7 @@ mod tests {
             provider_id: None,
             provider_ids: Vec::new(),
         };
-        let value = connection_json(&request).unwrap();
+        let value = connection_json(&request, &HashSet::new()).unwrap();
         assert_eq!(value["provider"]["name"], "ledger/balance");
         assert_eq!(value["providers"].as_array().unwrap().len(), 2);
         assert_eq!(
@@ -451,5 +476,15 @@ mod tests {
             json!(["ledger/balance", "wiki/outline"])
         );
         assert_eq!(value["provider_replace"], true);
+        assert_eq!(value["active"], false);
+
+        request.status = ConnectionStatus::Completed;
+        request.app = Some(harmion_protocol::AppId([7; 32]));
+        let active: HashSet<[u8; 32]> = [[7; 32]].into_iter().collect();
+        assert_eq!(connection_json(&request, &active).unwrap()["active"], true);
+        assert_eq!(
+            connection_json(&request, &HashSet::new()).unwrap()["active"],
+            false
+        );
     }
 }
