@@ -10,7 +10,7 @@ Harmion は、アプリから独立した個人データ基盤です。データ
 |---|---|---|
 | Harmion node | Android 10+。ノード本体・管理UI・接続承認 | Obtainium / GitHub Releases |
 | Mote | Android 10+。Capture アプリ | Obtainium / GitHub Releases |
-| Folio | Android 10+。Wiki の閲覧と編集（0.0.x は開発中） | GitHub Releases |
+| Folio | Android 10+。Wiki の閲覧と編集（0.0.x は開発中） | Obtainium / GitHub Releases |
 | native | Linux。`harmiond`、`harmion` CLI、`harmion-admin`、`mote` CLI | flake / `harmion-update` |
 | Worker | Cloudflare Workers + Durable Objects。任意の中継 | [`deploy/cloudflare`](deploy/cloudflare/README.md) |
 
@@ -22,6 +22,7 @@ Harmion は、アプリから独立した個人データ基盤です。データ
 |---|---|
 | Harmion node | <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22dev.satler.harmion%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fsatler-git%2Fharmion%22%2C%22author%22%3A%22satler-git%22%2C%22name%22%3A%22Harmion%22%2C%22additionalSettings%22%3A%22%7B%5C%22filterReleaseTitlesByRegEx%5C%22%3A%5C%22%5Enode-v%5C%22%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22%5Eharmion-node-%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v%28%5B0-9%5D%2B%5C%5C%5C%5C.%5B0-9%5D%2B%5C%5C%5C%5C.%5B0-9%5D%2B%29%5C%22%2C%5C%22matchGroupToUse%5C%22%3A%5C%221%5C%22%2C%5C%22includePrereleases%5C%22%3Afalse%7D%22%7D"><img src="docs/assets/obtainium-badge.png" alt="Add Harmion node to Obtainium" width="180"></a> |
 | Mote | <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22dev.satler.mote%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fsatler-git%2Fharmion%22%2C%22author%22%3A%22satler-git%22%2C%22name%22%3A%22Mote%22%2C%22additionalSettings%22%3A%22%7B%5C%22filterReleaseTitlesByRegEx%5C%22%3A%5C%22%5Emote-v%5C%22%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22%5Emote-%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v%28%5B0-9%5D%2B%5C%5C%5C%5C.%5B0-9%5D%2B%5C%5C%5C%5C.%5B0-9%5D%2B%29%5C%22%2C%5C%22matchGroupToUse%5C%22%3A%5C%221%5C%22%2C%5C%22includePrereleases%5C%22%3Afalse%7D%22%7D"><img src="docs/assets/obtainium-badge.png" alt="Add Mote to Obtainium" width="180"></a> |
+| Folio | <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22dev.satler.folio%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fsatler-git%2Fharmion%22%2C%22author%22%3A%22satler-git%22%2C%22name%22%3A%22Folio%22%2C%22additionalSettings%22%3A%22%7B%5C%22filterReleaseTitlesByRegEx%5C%22%3A%5C%22%5Efolio-v%5C%22%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22%5Efolio-%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v%28%5B0-9%5D%2B%5C%5C%5C%5C.%5B0-9%5D%2B%5C%5C%5C%5C.%5B0-9%5D%2B%29%5C%22%2C%5C%22matchGroupToUse%5C%22%3A%5C%221%5C%22%2C%5C%22includePrereleases%5C%22%3Afalse%7D%22%7D"><img src="docs/assets/obtainium-badge.png" alt="Add Folio to Obtainium" width="180"></a> |
 
 ボタンを使わず手動で追加する場合の設定は次のとおりです。ボタンで失敗する場合も、Obtainium の Add App に `https://github.com/satler-git/harmion` を貼り、この表を設定してください。Obtainium の filter は **APK ファイル名**に対する正規表現で、パッケージ名では絞れません。同じリポジトリに node・Mote・Folio の Release があるため、release title と APK filename の両方で分けます。
 
