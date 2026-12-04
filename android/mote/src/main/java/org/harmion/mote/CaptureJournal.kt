@@ -28,6 +28,7 @@ internal data class CaptureDraft(
     val pending: PendingCapture? = null,
     /** Target of the reply being composed; null for an ordinary capture. */
     val replyTo: String? = null,
+    val photoId: String? = null,
 ) {
     override fun toString(): String = "CaptureDraft(redacted)"
 }
@@ -106,6 +107,7 @@ internal class DurableJournalFile(
 /** Private, versioned binary envelope; request JSON is sealed and replayed verbatim. */
 internal object CaptureJournalCodec {
     private const val MAGIC_VERSION = 0x4d4f5402 // MOT + version 2 (reply target)
+    private const val PHOTO_VERSION = 0x4d4f5403
     private const val LEGACY_VERSION = 0x4d4f5401 // version 1 (no reply target)
     // Bound reads of corrupt lengths. The local draft can exceed the network request limit.
     private const val MAX_TEXT_BYTES = 8 * 1024 * 1024
@@ -115,9 +117,10 @@ internal object CaptureJournalCodec {
         val digest = MessageDigest.getInstance("SHA-256")
         val checksummed = DigestOutputStream(target, digest)
         val output = DataOutputStream(checksummed)
-        output.writeInt(MAGIC_VERSION)
+        output.writeInt(PHOTO_VERSION)
         output.writeText(state.body, MAX_TEXT_BYTES)
         output.writeOptionalText(state.replyTo)
+        output.writeOptionalText(state.photoId)
         val pending = state.pending
         output.writeByte(if (pending == null) 0 else 1)
         if (pending != null) {
@@ -135,9 +138,10 @@ internal object CaptureJournalCodec {
         val checksummed = DigestInputStream(source, digest)
         val input = DataInputStream(checksummed)
         val version = input.readInt()
-        if (version != MAGIC_VERSION && version != LEGACY_VERSION) malformed()
+        if (version != MAGIC_VERSION && version != LEGACY_VERSION && version != PHOTO_VERSION) malformed()
         val body = input.readText(MAX_TEXT_BYTES)
-        val replyTo = if (version == MAGIC_VERSION) input.readOptionalText() else null
+        val replyTo = if (version != LEGACY_VERSION) input.readOptionalText() else null
+        val photoId = if (version == PHOTO_VERSION) input.readOptionalText() else null
         val pending = when (input.readUnsignedByte()) {
             0 -> null
             1 -> PendingCapture(
@@ -154,7 +158,7 @@ internal object CaptureJournalCodec {
         checksummed.on(false)
         val checksum = ByteArray(expected.size).also(input::readFully)
         if (!MessageDigest.isEqual(checksum, expected) || input.read() != -1) malformed()
-        return CaptureDraft(body, pending, replyTo)
+        return CaptureDraft(body, pending, replyTo, photoId)
     }
 
     private fun DataOutputStream.writeOptionalText(value: String?) {

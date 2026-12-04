@@ -24,7 +24,7 @@ class CaptureJournalTest {
     fun roundTripsReplyTargetWithPendingRequest() {
         val identity = AuthorizationIdentity(clusterId = "cluster", nodeId = "node", clientId = "client")
         val request = """{ "request_id":"request", "content_id":"content" }"""
-        val state = CaptureDraft("reply draft", PendingCapture(identity, request), replyTo = "b".repeat(64))
+        val state = CaptureDraft("reply draft", PendingCapture(identity, request), replyTo = "b".repeat(64), photoId = "a".repeat(64))
         assertEquals(state, decode(encode(state)))
     }
 
@@ -57,7 +57,7 @@ class CaptureJournalTest {
 
     @Test
     fun rejectsUnsupportedVersionAndOversizedLength() {
-        val wrongVersion = encode(CaptureDraft()).also { it[3] = 3 }
+        val wrongVersion = encode(CaptureDraft()).also { it[3] = 4 }
         val oversizedBody = encode(CaptureDraft()).also { ByteBuffer.wrap(it).putInt(4, Int.MAX_VALUE) }
         assertThrows(IOException::class.java) { decode(wrongVersion) }
         assertThrows(IOException::class.java) { decode(oversizedBody) }

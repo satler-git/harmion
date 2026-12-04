@@ -299,7 +299,9 @@ pub fn commit(
         }
     }
     let page = decode_save_request(body)?;
-    if !matches!(page.command, Command::Edit { .. }) || images.contains_key(&page.content_id) {
+    if !matches!(page.command, Command::Create { .. } | Command::Edit { .. })
+        || images.contains_key(&page.content_id)
+    {
         return Err(Error::InvalidRequest);
     }
     // Stable across directory enumeration order on the retrying device. Normal

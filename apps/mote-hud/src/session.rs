@@ -37,6 +37,8 @@ pub enum Status {
 
 #[derive(Clone)]
 pub struct Model {
+    pub gallery: Option<Arc<crate::photos::Gallery>>,
+    pub photo_commands: std::sync::Weak<Sender<Command>>,
     /// Newest first, archived included so filters stay local.
     pub captures: Vec<Capture>,
     pub pending: Vec<PendingCapture>,
@@ -49,6 +51,8 @@ pub struct Model {
 impl Model {
     fn loading() -> Self {
         Self {
+            gallery: None,
+            photo_commands: Default::default(),
             captures: Vec::new(),
             pending: Vec::new(),
             status: Status::Connecting,
@@ -61,6 +65,7 @@ impl Model {
 
 #[derive(Clone, Debug)]
 pub enum Command {
+    Photo(String),
     Refresh,
     Archive(String),
     Unarchive(String),
@@ -73,13 +78,17 @@ pub enum Command {
 #[derive(Clone)]
 pub struct Session {
     model: SharedSignal<Arc<Model>>,
-    commands: Sender<Command>,
+    commands: Arc<Sender<Command>>,
 }
 
 impl Session {
     pub fn start(node: Option<String>) -> Self {
-        let model = shared_signal(Arc::new(Model::loading()));
         let (commands, receiver) = mpsc::channel();
+        let commands = Arc::new(commands);
+        let model = shared_signal(Arc::new(Model {
+            photo_commands: Arc::downgrade(&commands),
+            ..Model::loading()
+        }));
         let worker = model.clone();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -109,6 +118,13 @@ impl Session {
                             announce_due(&worker);
                             if !worker.get().pending.is_empty() {
                                 retry_pending(&worker, &node).await;
+                            }
+                        }
+                        Ok(Command::Photo(id)) => {
+                            let current = worker.get();
+                            if let Some(gallery) = &current.gallery {
+                                gallery.load(id).await;
+                                worker.set(current);
                             }
                         }
                         Ok(Command::Archive(id)) => {
@@ -480,7 +496,15 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
     };
     let captures = parse_views(&views);
     let pending = pending_now();
+    let previous = model.get();
     let next = Model {
+        gallery: Some(crate::photos::Gallery::new(
+            client,
+            credentials.client_id,
+            previous.photo_commands.clone(),
+            previous.gallery.as_ref(),
+        )),
+        photo_commands: previous.photo_commands.clone(),
         captures,
         pending,
         status: Status::Connected,
@@ -523,6 +547,7 @@ fn pending_now() -> Vec<PendingCapture> {
 fn publish_error(model: &SharedSignal<Arc<Model>>, status: Status, error: String) {
     eprintln!("mote-hud: session: {error}");
     let mut next = (*model.get()).clone();
+    next.gallery = None;
     next.status = status;
     next.error = Some(error);
     next.pending = pending_now();

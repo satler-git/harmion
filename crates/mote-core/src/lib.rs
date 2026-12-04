@@ -57,6 +57,8 @@ pub struct Capture {
     pub session_open: bool,
     pub long: bool,
     pub reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo_id: Option<String>,
     pub kinds: Vec<String>,
     pub conflicted: bool,
     pub deletion_conflict: bool,
@@ -149,6 +151,11 @@ impl Capture {
             session_open: attribute_bool(&attributes, SESSION_OPEN)?,
             long: attributes.contains_key(SESSION_OPEN),
             reply_to,
+            photo_id: attributes
+                .get("photo_id")
+                .and_then(|v| v.as_str())
+                .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned),
             kinds: kinds.into_iter().collect(),
             conflicted,
             deletion_conflict,
@@ -504,6 +511,7 @@ mod tests {
                 {"namespace":"capture","key":"snoozed_until_micros","value":1_700_000_000_200_000i64},
                 {"namespace":"capture","key":"session_open","value":false},
                 {"namespace":"capture","key":"reply_to","value":"33".repeat(32)},
+                {"namespace":"capture","key":"photo_id","value":"44".repeat(32)},
                 {"namespace":"other","key":"ignored","value":"x"}
             ]),
         ))
@@ -517,6 +525,7 @@ mod tests {
         assert_eq!(capture.snoozed_until_micros, Some(1_700_000_000_200_000));
         assert!(!capture.session_open);
         assert_eq!(capture.reply_to, Some("33".repeat(32)));
+        assert_eq!(capture.photo_id, Some("44".repeat(32)));
         assert!(capture.token().is_some());
         let json = serde_json::to_value(&capture).unwrap();
         assert!(json.get("edit_token").is_none());
@@ -626,6 +635,7 @@ mod tests {
                 session_open: false,
                 long: false,
                 reply_to: None,
+                photo_id: None,
                 kinds: vec![CAPTURE_KIND.into()],
                 conflicted: false,
                 deletion_conflict: false,
@@ -642,6 +652,7 @@ mod tests {
                 session_open: false,
                 long: false,
                 reply_to: None,
+                photo_id: None,
                 kinds: vec![CAPTURE_KIND.into()],
                 conflicted: false,
                 deletion_conflict: false,
@@ -658,6 +669,7 @@ mod tests {
                 session_open: false,
                 long: false,
                 reply_to: None,
+                photo_id: None,
                 kinds: vec![CAPTURE_KIND.into()],
                 conflicted: false,
                 deletion_conflict: false,

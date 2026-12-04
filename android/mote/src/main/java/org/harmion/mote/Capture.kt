@@ -30,6 +30,7 @@ data class Capture(
     val conflictFields: Set<String> = emptySet(),
     /** The Content was deleted on one side and edited on the other. */
     val deletionConflict: Boolean = false,
+    val photoId: String? = null,
 ) {
     val conflicted: Boolean get() = conflictFields.isNotEmpty() || deletionConflict
 

@@ -46,9 +46,9 @@ internal class CaptureRepository(
     fun observe(): Flow<CaptureSnapshot> =
         captureSnapshots(session.observeCached(captureCondition(), identity))
 
-    fun prepareCreate(body: String, replyTo: String? = null): PendingCapture {
-        require(body.isNotBlank())
-        return PendingCapture(identity, createRequest(Requests.randomIdHex(), body, open = false, replyTo = replyTo))
+    fun prepareCreate(body: String, replyTo: String? = null, photoId: String? = null): PendingCapture {
+        require(body.isNotBlank() || photoId != null)
+        return PendingCapture(identity, createRequest(Requests.randomIdHex(), body, open = false, replyTo = replyTo, photoId = photoId))
     }
 
     /** A pause-free nudge for the node scheduler; the node still applies its own policy. */
@@ -58,22 +58,41 @@ internal class CaptureRepository(
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { session.status() }
 
     /** Always reuse the exact payload and authorization identity, even on manual retry. */
-    suspend fun create(pending: PendingCapture): String {
+    suspend fun create(pending: PendingCapture, descriptor: String? = null): String {
         if (pending.identity != identity) {
             throw HarmionException("pending_authorization_changed", "pending capture belongs to another approval")
         }
         // A null view is allowed on success. The receipt, not the view or peer sync, confirms the save.
-        val result = session.save(pending.requestJson, pending.identity)
+        val result = if (descriptor == null) session.save(pending.requestJson, pending.identity) else {
+            session.saveOriginals(pending.requestJson, listOf(descriptor), identity)
+        }
         check(result.updateId.isNotBlank()) { "missing save receipt" }
         return JSONObject(pending.requestJson).getString("content_id")
     }
 
-    private fun createRequest(id: String, body: String, open: Boolean, replyTo: String? = null): String = boundedRequest(Requests.create(
+    suspend fun preparePhoto(photo: StagedPhoto) = session.prepareOriginal(photo.id, photo.name, photo.media, photo.bytes, identity)
+
+    suspend fun photo(id: String): ByteArray? {
+        val attrs = session.get(id, identity).getJSONObject("content").getJSONArray("attributes")
+        for (index in 0 until attrs.length()) {
+            val attr = attrs.getJSONObject(index)
+            if (attr.optString("namespace") == "attachment" && attr.optString("key") == "size") {
+                val size = attr.optLong("value", -1)
+                if (size in 1..MAX_PHOTO.toLong()) return session.readOriginal(id, size.toInt(), identity)
+            }
+        }
+        return null
+    }
+
+    private fun createRequest(id: String, body: String, open: Boolean, replyTo: String? = null, photoId: String? = null): String = boundedRequest(Requests.create(
         id,
         buildList {
             add(Requests.body(body))
             add(Requests.kind(CAPTURE_KIND))
             add(Requests.attribute(CAPTURE_NAMESPACE, CREATED_AT, nowMicros()))
+            if (photoId != null) {
+                add(Requests.attribute(CAPTURE_NAMESPACE, "photo_id", photoId))
+            }
             if (open) add(Requests.attribute(CAPTURE_NAMESPACE, SESSION_OPEN, true))
             if (replyTo != null) add(Requests.attribute(CAPTURE_NAMESPACE, REPLY_TO, replyTo))
         },
@@ -192,7 +211,7 @@ internal class CaptureRepository(
     }
 
     suspend fun editBody(capture: Capture, body: String) {
-        require(body.isNotBlank())
+        require(body.isNotBlank() || capture.photoId != null)
         val current = currentView(capture.id)
         val latest = current.capture()
         if (latest.isLong || current.hasDeletionConflict || current.hasConflicts ||
@@ -350,6 +369,7 @@ private class CaptureReadView(view: JSONObject, expectedId: String) {
         token = token,
         sessionOpen = attributeFlag(SESSION_OPEN),
         isLong = attributes[SESSION_OPEN] is Boolean,
+        photoId = attributes["photo_id"] as? String,
         replyTo = (attributes[REPLY_TO] as? String)?.takeIf { it.isNotBlank() },
         conflictFields = conflictFields,
         deletionConflict = hasDeletionConflict,

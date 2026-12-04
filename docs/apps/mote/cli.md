@@ -25,17 +25,17 @@ MOTE_NODE=main mote list
 
 ### 認可
 
-- 初回は `mote connect` で所有者に接続を承認してもらい、`capture` の Read / Write だけを持つaccess tokenとrefresh tokenを `<node>/mote-credentials.json`（0600）へ保存する。以後のコマンドは保存済みcredentialを使う。
+- 初回は `mote connect` で所有者に接続を承認してもらい、`capture` と `attachment` を読み、`capture` を書ける access tokenとrefresh tokenを `<node>/mote-credentials.json`（0600）へ保存する。以後のコマンドは保存済みcredentialを使う。
 - access tokenは最長10分。期限が近づくとrefresh tokenで自動更新し、rotate後のrefresh tokenを先に保存する。
 - `mote connect` はブラウザを自動で開かない。表示されたURLまたはHarmion Adminの「接続」画面で承認する。
 - `--token-file FILE` / `MOTE_TOKEN` は既存のaccess tokenを一時的に使う経路。argvの `--token` は廃止した（プロセス一覧と shell history に残るため）。token と `--node` は同じ信頼境界として扱う。他者から渡されたノードディレクトリの `connection.json` に token を送らない。
-- `--owner` はノードディレクトリの `admin.secret` を使う明示的なローカル管理者フォールバック。capture-only ではなく、実行時に警告を出す。Release の通常経路にしない。
-- ノードの Read / Write Filter は **Content 全体**に対する Kind フィルタで、field 単位の制限ではない。`capture` を含む Content への token は、その Content の他の Kind や属性も編集できる。CLI の builder は `capture.*` の field だけを送るが、capture-only は field-level の境界ではない。
+- `--owner` はノードディレクトリの `admin.secret` を使う明示的なローカル管理者フォールバック。管理者権限で、実行時に警告を出す。Release の通常経路にしない。
+- ノードの Read / Write Filter は **Content 全体**に対する Kind フィルタで、field 単位の制限ではない。`capture` を含む Content への token は、その Content の他の Kind や属性も編集できる。CLI の builder は `capture.*` の field だけを送るが、Kind フィルタは field-level の境界ではない。
 - `MOTE_NODE` / `MOTE_TOKEN` は非 UTF-8 や空文字ならエラーにする。空 token で所有者経路へフォールバックしない。
 
 ### 接続とcredential
 
-`mote connect` はnodeの `connect-start` にcapture-only grantを出し、`connect-complete` で得たtokenを `<node>/mote-credentials.json` に保存する。所有者は表示されたURL、またはHarmion Adminの「接続」画面で承認する。Mote自身は `admin.secret` を読まない。
+`mote connect` はnodeの `connect-start` に読取 `capture`・`attachment`／書込 `capture` の grantを出し、`connect-complete` で得たtokenを `<node>/mote-credentials.json` に保存する。所有者は表示されたURL、またはHarmion Adminの「接続」画面で承認する。Mote自身は `admin.secret` を読まない。
 
 ```sh
 mote connect --timeout 600
@@ -53,7 +53,7 @@ mote auth logout
 
 ## コマンド
 
-以下は capture-only token を設定済みの例。初回は `mote connect` を実行する。
+以下は Mote token を設定済みの例。初回は `mote connect` を実行する。
 
 ```sh
 # 初回接続（所有者がHarmion Admin > 接続で承認）
@@ -211,7 +211,7 @@ cargo test -p mote-core -p mote --offline
 cargo clippy -p mote-core -p mote --offline --all-targets -- -D warnings
 ```
 
-一時ノードでの確認。`--owner` はローカル確認専用で、通常運用では capture-only token を使う。
+一時ノードでの確認。`--owner` はローカル確認専用で、通常運用では Mote token を使う。
 
 ```sh
 tmp="$(mktemp -d)"

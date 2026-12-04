@@ -37,8 +37,7 @@ async fn main() {
 fn render_error(error: &Error) -> String {
     match error {
         Error::Client(harmion_client::Error::Http(401)) => {
-            "authentication failed; refresh the capture-only token or use --owner for local admin"
-                .into()
+            "authentication failed; refresh the Mote token or use --owner for local admin".into()
         }
         Error::Client(harmion_client::Error::Http(403)) => {
             "permission denied for this capture operation".into()
@@ -1058,7 +1057,7 @@ async fn open_client(
     };
     if owner && token.is_some() {
         return Err(Error::Message(
-            "--owner cannot be combined with a capture-only token".into(),
+            "--owner cannot be combined with a Mote token".into(),
         ));
     }
     let directory = resolve_mote_node(&node_spec)?;
@@ -1070,7 +1069,7 @@ async fn open_client(
         }
         None if owner => {
             eprintln!(
-                "mote: warning: using the node admin credential (--owner); this is wider than capture-only"
+                "mote: warning: using the node admin credential (--owner); this is wider than the Mote grants"
             );
             Ok(Client::from_directory(&directory)?)
         }
@@ -1129,12 +1128,12 @@ fn env_value(name: &str) -> Result<Option<String>> {
 fn validate_token(token: &str) -> Result<()> {
     if token.is_empty() {
         return Err(Error::Message(
-            "capture-only token is empty; refusing the owner fallback".into(),
+            "Mote token is empty; refusing the owner fallback".into(),
         ));
     }
     if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Error::Message(
-            "capture-only token must be a 64-character hex string".into(),
+            "Mote token must be a 64-character hex string".into(),
         ));
     }
     Ok(())

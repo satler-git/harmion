@@ -2,6 +2,7 @@
 //! process that is summoned through a Unix socket.
 
 mod notifications;
+mod photos;
 mod session;
 
 use anti_webui::core::geometry::RectI;
@@ -1728,6 +1729,16 @@ fn list(model: &Model, ui: UiState) -> Div {
     let mut last_end = 0.0_f32;
     let mut top_added = false;
     for item in items {
+        let height = match &item {
+            ListItem::Node(_, h) | ListItem::Entry(_, h) => *h,
+        };
+        if at + height < view_start {
+            at += height;
+            continue;
+        }
+        if at > view_end {
+            break;
+        }
         let (child, height) = match item {
             ListItem::Node(child, height) => (child, height),
             ListItem::Entry(index, height) => {
@@ -1742,24 +1753,24 @@ fn list(model: &Model, ui: UiState) -> Div {
                 };
                 let was_selected = index == selected;
                 let key = entry_key(&entries[index]);
-                let row = row(&item).cursor(CursorIcon::Pointer).on_click(move |_| {
-                    ui.selected.set(index);
-                    ui.selected_id.set(Some(key.clone()));
-                    if was_selected && let Some(id) = id.clone() {
-                        ui.detail.set(Some(id));
-                    }
-                });
+                let photo_id = match entries[index].kind {
+                    EntryKind::Capture(c) => c.photo_id.as_deref(),
+                    _ => None,
+                };
+                let row = row(&item, photo_id.map(|id| photo_view(model, id, 128.0)))
+                    .cursor(CursorIcon::Pointer)
+                    .on_click(move |_| {
+                        ui.selected.set(index);
+                        ui.selected_id.set(Some(key.clone()));
+                        if was_selected && let Some(id) = id.clone() {
+                            ui.detail.set(Some(id));
+                        }
+                    });
                 (row, height)
             }
         };
         let start = at;
         at += height;
-        if start + height < view_start {
-            continue;
-        }
-        if start > view_end {
-            break;
-        }
         if !top_added {
             if start > 0.0 {
                 children.push(div().h(start).flex_none());
@@ -1883,7 +1894,15 @@ fn row_of(entry: &Entry<'_>, selected: bool, reply_parent: Option<String>) -> Ro
     let parent_height = if reply_parent.is_some() { 16.0 } else { 0.0 };
     Row {
         time: hhmm(entry.micros),
-        height: (21.0_f32 + 19.0_f32 * lines as f32 + parent_height).max(44.0_f32),
+        height: (21.0_f32
+            + 19.0_f32 * lines as f32
+            + parent_height
+            + if capture.is_some_and(|c| c.photo_id.is_some()) {
+                128.0
+            } else {
+                0.0
+            })
+        .max(44.0_f32),
         selected,
         trailer: truncated.then(|| format!("{}字", grouped(character_count))),
         pin: capture.is_some_and(|capture| capture.pinned),
@@ -1934,7 +1953,26 @@ fn date_header(date: &str) -> Div {
         .child(ui_text(date.to_owned(), 12.5, 0xece7f3).font_weight(FontWeight::SEMIBOLD))
 }
 
-fn row(item: &Row) -> Div {
+fn photo_view(model: &Model, id: &str, size: f32) -> Div {
+    let frame = div().h(size).flex_none().flex().justify_center();
+    if let Some(photo) = model
+        .gallery
+        .as_ref()
+        .and_then(|gallery| gallery.preview(id))
+    {
+        let scale = size / photo.width.max(photo.height) as f32;
+        frame.child(
+            img(photo.pixels)
+                .w(photo.width as f32 * scale)
+                .h(photo.height as f32 * scale)
+                .flex_none(),
+        )
+    } else {
+        frame.child(ui_text("写真", 12.0, TEXT_MUTED))
+    }
+}
+
+fn row(item: &Row, photo: Option<Div>) -> Div {
     let mut content = div()
         .flex_1()
         .min_w(0.0_f32)
@@ -1956,6 +1994,9 @@ fn row(item: &Row) -> Div {
                     ui_text(parent.clone(), 10.0, TEXT_MUTED).line_height(LineHeight::Px(16.0_f32)),
                 ),
         );
+    }
+    if let Some(photo) = photo {
+        content = content.child(photo);
     }
     content = content.child(
         ui_text(item.body.clone(), 13.5, TEXT)
@@ -3317,6 +3358,9 @@ fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHa
                 .child(ui_text("進行中", 10.5, TEXT_SECONDARY)),
         );
     }
+    if let Some(id) = &capture.photo_id {
+        body = body.child(photo_view(&model, id, 384.0));
+    }
     for paragraph in capture.body.split("\n\n") {
         let paragraph = paragraph.trim().replace('\n', " ");
         if paragraph.is_empty() {
@@ -3738,6 +3782,8 @@ fn fixture_model() -> Model {
         .filter_map(|view| Capture::from_view(view).ok())
         .collect();
     Model {
+        gallery: None,
+        photo_commands: Default::default(),
         captures,
         pending: Vec::new(),
         status: Status::Connected,

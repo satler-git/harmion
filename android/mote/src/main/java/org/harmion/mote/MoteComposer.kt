@@ -66,6 +66,7 @@ internal fun MoteComposer(
     focusRequester: FocusRequester? = null,
     translucent: Boolean = false,
     actionCount: Int = 1,
+    leading: (@Composable () -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -103,7 +104,7 @@ internal fun MoteComposer(
                 value = value,
                 onValueChange = onValueChange,
                 modifier = Modifier.fillMaxWidth()
-                    .padding(end = actionPadding)
+                    .padding(start = if (leading == null) 0.dp else 48.dp, end = actionPadding)
                     .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
                     .background(fieldColor, fieldShape)
                     .semantics { contentDescription = accessibilityLabel },
@@ -126,6 +127,7 @@ internal fun MoteComposer(
                     }
                 },
             )
+            if (leading != null) Box(Modifier.align(Alignment.BottomStart)) { leading() }
             Row(
                 Modifier.align(Alignment.BottomEnd).padding(end = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,

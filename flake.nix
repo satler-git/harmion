@@ -320,7 +320,7 @@
             };
             extraInstall = ''
               wrapProgram $out/bin/mote-hud \
-                --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.wl-clipboard ]} \
+                --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.wl-clipboard pkgs.imagemagick ]} \
                 --prefix LD_LIBRARY_PATH : ${
                   pkgs.lib.makeLibraryPath [
                     pkgs.wayland

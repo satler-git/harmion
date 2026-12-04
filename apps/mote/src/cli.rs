@@ -13,10 +13,10 @@ pub struct Cli {
     /// Node directory, or a name under ~/.local/share/harmion. Defaults to main.
     #[arg(long, global = true, value_name = "DIR|NAME")]
     pub node: Option<String>,
-    /// Capture-only App API access token file (0600, hex).
+    /// Mote App API access token file (0600, hex).
     #[arg(long, global = true, value_name = "FILE", conflicts_with = "owner")]
     pub token_file: Option<PathBuf>,
-    /// Use the node directory's admin credential. This is not capture-only.
+    /// Use the node directory's admin credential. This grants administrator access.
     #[arg(long, global = true)]
     pub owner: bool,
     /// Print machine-readable JSON.
@@ -54,7 +54,7 @@ pub enum Command {
     Retry { id: Option<String> },
     /// Discard one pending capture by ID prefix without sending it.
     Forget { id: String },
-    /// Connect this node to Mote and store capture-only credentials.
+    /// Connect this node to Mote and store credentials to read captures and attachments and write captures.
     Connect(ConnectArgs),
     /// Inspect or remove stored Mote credentials.
     Auth {

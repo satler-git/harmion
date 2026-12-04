@@ -10,7 +10,8 @@
 
 - 描画は **AntiWebUI の layer surface**。`mote-hud` という常駐プロセスが、召喚のたびに 1 枚の surface を開く。
 - 召喚はコンポジタのキーバインドから `mote-hud toggle`。Unix socket で常駐プロセスに伝えるため、2回目以降は待ちなしで開く。
-- データは CLI と同じ capture-only credential と `harmion-client` を直接使う。CLI を subprocess で叩かない。
+- データは CLI と同じ認可（読取は `capture`・`attachment`、書込は `capture`） と `harmion-client` を直接使う。CLI を subprocess で叩かない。
+- 短文の `capture.photo_id` で画像 Content を参照する。一覧の写真は長辺 128、詳細は長辺 384 論理 px に収める。縦横比を維持し、画面付近の投稿で原本を取得する。
 - `mote-core` は純粋なまま保ち、認証・outbox・ノード読み書きを `apps/mote` の lib に寄せて CLI と HUD で共有する。
 - 一覧 640×680、詳細 720×800。Capture・処理・コマンドは同じ surface の中のシート。
 - 実装は P0（spike）→ P1（共有データ層）→ P2（一覧）→ P3（詳細・処理）→ P4（Capture・outbox）→ P5（仕上げ）。

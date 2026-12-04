@@ -439,6 +439,23 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         Err(harmion_client::Error::Http(409))
     ));
     assert_eq!(writer.open_original(image).await.unwrap(), bytes);
+    let mut create = decode_save_request(&descriptor).unwrap();
+    create.content_id = ContentId([230; 32]);
+    create.request_id = RequestId([231; 32]);
+    if let Command::Create { fields } = &mut create.command {
+        fields.retain(|field, _| matches!(field, Field::Kind(_)));
+        fields.insert(
+            Field::Body,
+            Value::Body(format!("![[id:{}]]", hex(&image.0))),
+        );
+    }
+    let mut new_batch = batch[..6 + descriptor.len()].to_vec();
+    new_batch.extend(encode_save_request(&create).unwrap());
+    let saved = writer.call("original-commit", &new_batch).await.unwrap();
+    assert_eq!(
+        writer.call("original-commit", &new_batch).await.unwrap(),
+        saved
+    );
     // Copying readable metadata to another Content must not grant a read of the
     // same bytes. Only the uploaded bytes can produce a binding for the new ID.
     let mut copied = decode_save_request(&descriptor).unwrap();

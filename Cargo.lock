@@ -2965,10 +2965,12 @@ dependencies = [
  "anti-webui-symbols-outlined",
  "harmion-client",
  "harmion-local",
+ "image",
  "mote",
  "mote-core",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "time",
  "tokio",
 ]

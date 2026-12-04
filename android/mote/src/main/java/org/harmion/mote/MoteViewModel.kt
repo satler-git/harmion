@@ -46,6 +46,7 @@ internal data class MoteUiState(
     val connection: MoteConnection = MoteConnection.Loading,
     val captures: List<Capture> = emptyList(),
     val draft: String = "",
+    val photoId: String? = null,
     val pending: Boolean = false,
     val busy: Boolean = false,
     val message: String? = null,
@@ -110,6 +111,7 @@ internal data class LongCaptureUi(
 internal class MoteViewModel(application: Application) : AndroidViewModel(application) {
     private val journal = CaptureJournal(application)
     private val shareJournal = CaptureJournal(application, shared = true)
+    private val draftLoaded = CompletableDeferred<Unit>()
     private val shareLoaded = CompletableDeferred<Unit>()
     private val shareUse = Mutex()
     private var shareWriter: Job? = null
@@ -181,7 +183,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 draftOnDisk = draft
                 change {
                     copy(
-                        draft = draft.body,
+                        draft = draft.body, photoId = draft.photoId,
                         pending = draft.pending != null,
                         draftAvailable = true,
                         replyTo = draft.replyTo,
@@ -191,6 +193,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 // Do not overwrite a journal we could not recover.
                 change { copy(message = "端末の下書きを読み込めません。記録を上書きしないため入力を停止しました。") }
             }
+            draftLoaded.complete(Unit)
             try {
                 longRecord = withContext(Dispatchers.IO) { longJournal.load() }
                 change { copy(longCaptureAvailable = true, longCapture = longRecord?.toUi()) }
@@ -284,7 +287,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                     }
                 }
                 if (approve) {
-                    val scope = Filter.Kinds(listOf(CAPTURE_KIND))
+                    val scope = Filter.Kinds(listOf(CAPTURE_KIND, "attachment"))
                     session.authorize(AuthorizationRequest(read = scope, write = scope), "Mote")
                     updateConnection(MoteConnection.Loading, preserveTransient = quiet)
                 }
@@ -432,6 +435,38 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    val photos = MotePhotos(getApplication())
+    suspend fun readPhoto(id: String): ByteArray? = repository?.photo(id)
+
+    fun cameraUnavailable() = change { copy(message = "カメラを開けません。") }
+
+    fun setPhoto(uri: android.net.Uri?, cameraFile: java.io.File? = null) {
+        viewModelScope.launch {
+            draftLoaded.await()
+            val current = _state.value
+            if (!current.draftAvailable || current.pending || current.busy || current.editingId != null) {
+                cameraFile?.delete()
+                return@launch
+            }
+            change { copy(busy = true) }
+            var staged: String? = null
+            try {
+                draftWriter?.join()
+                staged = uri?.let { withContext(Dispatchers.IO) { photos.stage(it) } }
+                persist(CaptureDraft(current.draft, replyTo = current.replyTo, photoId = staged))
+                change { copy(photoId = staged, message = null) }
+                current.photoId?.let(photos::remove)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                staged?.let(photos::remove)
+                change { copy(message = "写真を保存できません。10 MiB 以下の画像を選んでください。") }
+            } finally {
+                cameraFile?.delete()
+                change { copy(busy = false) }
+            }
+        }
+    }
+
     fun setDraft(body: String) {
         if (!_state.value.draftAvailable || frozen != null || _state.value.busy) return
         if (body.length > MAX_DRAFT_CHARS) {
@@ -484,7 +519,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         val original = editCapture ?: return
         if (state.editingId == null) return
         val body = state.draft
-        if (body.isBlank() || body == original.body) return
+        if ((body.isBlank() && original.photoId == null) || body == original.body) return
         val backupDraft = editBackupDraft ?: ""
         val backupReplyTo = editBackupReplyTo
         mutate(
@@ -498,7 +533,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             editBackupReplyTo = null
             editCapture = null
             change { copy(editingId = null, draft = backupDraft, replyTo = backupReplyTo, message = null) }
-            runCatching { persist(CaptureDraft(backupDraft, replyTo = backupReplyTo)) }
+            runCatching { persist(CaptureDraft(backupDraft, replyTo = backupReplyTo, photoId = state.photoId)) }
         }
     }
 
@@ -509,7 +544,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             while (!_state.value.busy && frozen == null) {
                 if (_state.value.editingId != null) break
                 val current = _state.value
-                val latest = CaptureDraft(current.draft, replyTo = current.replyTo)
+                val latest = CaptureDraft(current.draft, replyTo = current.replyTo, photoId = current.photoId)
                 if (latest == draftOnDisk) break
                 try {
                     persist(latest)
@@ -529,18 +564,30 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             return
         }
         val body = state.draft
-        if (body.isBlank()) return
+        if (body.isBlank() && state.photoId == null) return
         val replyTo = state.replyTo
         mutate(create = true) { captures ->
             draftWriter?.join()
-            val pending = frozen ?: captures.prepareCreate(body, replyTo).also {
+            val photo = state.photoId?.let { withContext(Dispatchers.IO) { photos.load(it) } }
+            if (frozen?.let { it.identity != captures.identity } == true) {
+                throw HarmionException("pending_authorization_changed", "approval changed")
+            }
+            val descriptor = photo?.let {
+                try { captures.preparePhoto(it) } catch (e: HarmionException) {
+                    if (e.code != "http_403" && e.code != "forbidden") throw e
+                    connectionJob?.cancel()
+                    updateConnection(MoteConnection.NeedsApproval, "写真を送るには添付の権限を承認してください。")
+                    return@mutate
+                }
+            }
+            val pending = frozen ?: captures.prepareCreate(body, replyTo, photo?.id).also {
                 frozen = it
                 change { copy(pending = true) }
             }
             // Do not cross the network boundary until the exact request is durable. A failed
             // journal write also keeps the same in-memory request for the next explicit retry.
-            persist(CaptureDraft(body, pending, replyTo))
-            val submittedId = captures.create(pending)
+            persist(CaptureDraft(body, pending, replyTo, state.photoId))
+            val submittedId = captures.create(pending, descriptor)
             change { copy(submittedCaptureId = submittedId) }
             haptic(MoteHapticEvent.Saved)
             try {
@@ -550,7 +597,8 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 return@mutate
             }
             frozen = null
-            change { copy(draft = "", pending = false, replyTo = null, message = "Harmion に保存しました。") }
+            state.photoId?.let(photos::remove)
+            change { copy(draft = "", photoId = null, pending = false, replyTo = null, message = "Harmion に保存しました。") }
         }
     }
 
@@ -561,7 +609,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             try {
                 draftWriter?.join()
                 val state = _state.value
-                persist(CaptureDraft(state.draft, replyTo = state.replyTo))
+                persist(CaptureDraft(state.draft, replyTo = state.replyTo, photoId = state.photoId))
                 frozen = null
                 change { copy(pending = false, message = "保留を解除しました。本文は下書きに残っています。") }
             } catch (_: IOException) {
@@ -706,7 +754,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             change { copy(longCaptureVisible = true, longCapture = longCapture?.copy(message = null)) }
             return
         }
-        if (_state.value.pending) return
+        if (_state.value.pending || _state.value.photoId != null) return
         val movedDraft = _state.value.draft.takeIf { it.isNotBlank() }
         localLongOperation {
             draftWriter?.join()
@@ -852,7 +900,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             return
         }
         val selected = state.captures
-            .filter { it.id in ids && !it.isLong && it.body.isNotBlank() }
+            .filter { it.id in ids && !it.isLong && (it.body.isNotBlank() || it.photoId != null) }
             .sortedWith(compareBy(Capture::createdAtMicros, Capture::id))
         if (selected.isEmpty()) return
         mutate(onFailure = { error -> change { copy(message = longFailure(error)) } }) { captures ->
@@ -860,7 +908,10 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             val record = longRecord ?: LongCaptureRecord(Requests.randomIdHex())
             val parts = buildList {
                 record.draft.trim().takeIf { it.isNotEmpty() }?.let(::add)
-                selected.forEach { add(it.body.trim()) }
+                selected.forEach { item ->
+                    item.body.trim().takeIf { it.isNotEmpty() }?.let(::add)
+                    item.photoId?.let { add("![[id:$it]]") }
+                }
             }
             LongCaptureSession(captures) { persistLong(it) }.append(
                 record.copy(draft = parts.joinToString("\n\n")),

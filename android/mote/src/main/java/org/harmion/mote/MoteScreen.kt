@@ -1237,9 +1237,9 @@ private fun HomeDock(
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    val editingBody = if (editing) state.captures.firstOrNull { it.id == state.editingId }?.body else null
-    val canSubmit = ready && state.draftAvailable && !state.busy && state.draft.isNotBlank() &&
-        (!editing || state.draft != editingBody)
+    val editingCapture = if (editing) state.captures.firstOrNull { it.id == state.editingId } else null
+    val canSubmit = ready && state.draftAvailable && !state.busy && (state.draft.isNotBlank() || (if (editing) editingCapture?.photoId else state.photoId) != null) &&
+        (!editing || state.draft != editingCapture?.body)
     val canOpenLong = state.longCaptureAvailable && !state.busy
     val canStartLong = canOpenLong && !state.pending
     val long = state.longCapture
@@ -1285,6 +1285,19 @@ private fun HomeDock(
                         TextButton(onClick = onRelease, enabled = !state.busy) { Text("下書きを編集") }
                     }
                 }
+                val photoModel: MoteViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
+                var photoMenu by remember { mutableStateOf(false) }
+                if (!editing) {
+                    PhotoMenu(photoMenu, canStartLong && long == null && state.photoId == null, onOpenLong, { photoMenu = false })
+                    state.photoId?.let { id ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CapturePhoto(id, draft = true, ready = ready)
+                            IconButton(onClick = { photoModel.setPhoto(null) }, enabled = !state.busy && !state.pending) {
+                                MoteIcon(MoteGlyph.Close, "写真を外す", Modifier.size(20.dp), colors.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
                 MoteComposer(
                     state.draft,
                     onDraft,
@@ -1294,26 +1307,14 @@ private fun HomeDock(
                     readOnly = state.pending || state.busy,
                     focusRequester = focusRequester,
                     translucent = false,
-                    actionCount = if (editing || long == null) 2 else 1,
+                    actionCount = if (editing) 2 else 1,
+                    leading = if (editing) null else ({
+                        PhotoToggle(photoMenu, state.draftAvailable && !state.pending && !state.busy) { photoMenu = !photoMenu }
+                    }),
                 ) {
-                    AnimatedContent(
-                        targetState = editing,
-                        transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) },
-                        label = "composer edit action",
-                    ) { isEditing ->
-                        if (isEditing) {
-                            IconButton(onClick = onCancelEdit, enabled = !state.busy && !state.pending) {
-                                MoteIcon(MoteGlyph.Close, "編集をやめる", Modifier.size(20.dp), colors.onSurfaceVariant)
-                            }
-                        } else if (long == null) {
-                            IconButton(onClick = onOpenLong, enabled = canStartLong) {
-                                MoteIcon(
-                                    MoteGlyph.Expand,
-                                    "long capture を書く",
-                                    Modifier.size(20.dp),
-                                    colors.onSurfaceVariant.copy(alpha = if (canStartLong) 1f else .45f),
-                                )
-                            }
+                    if (editing) {
+                        IconButton(onClick = onCancelEdit, enabled = !state.busy && !state.pending) {
+                            MoteIcon(MoteGlyph.Close, "編集をやめる", Modifier.size(20.dp), colors.onSurfaceVariant)
                         }
                     }
                     MoteSendButton(canSubmit, if (editing) "保存" else if (state.pending) "再送" else "送信", onSubmit)
@@ -1895,6 +1896,7 @@ private fun CaptureRow(
                                     onOpen = if (selecting) null else replyTarget?.let { target -> { onOpenReplyTarget(target) } },
                                 )
                             }
+                            capture.photoId?.let { CapturePhoto(it, draft = false, ready = enabled) }
                             if (capture.isLong) {
                                 Text(
                                     preview,
@@ -1903,7 +1905,7 @@ private fun CaptureRow(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             } else {
-                                Text(
+                                if (capture.body.isNotBlank() || capture.photoId == null) Text(
                                     text = preview.ifBlank { "（本文なし）" },
                                     style = MaterialTheme.typography.bodyMedium,
                                     maxLines = if (expanded) Int.MAX_VALUE else CollapsedShortLines,
@@ -2034,6 +2036,7 @@ private fun CaptureDetail(
             LazyColumn(
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = topPadding, bottom = bottomPadding),
             ) {
+                capture.photoId?.let { id -> item(key = "photo") { CapturePhoto(id, draft = false, ready = true) } }
                 item(key = "metadata") {
                     Column(Modifier.padding(bottom = 14.dp)) { CaptureMetadata(capture) }
                 }

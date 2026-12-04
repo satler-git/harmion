@@ -351,7 +351,7 @@ pub fn offer(
 ) -> Result<ConnectionOffer> {
     let grants = GrantSpec {
         read: Some(FilterSpec::Kinds {
-            kinds: vec!["capture".into()],
+            kinds: vec!["attachment".into(), "capture".into()],
         }),
         write: Some(FilterSpec::Kinds {
             kinds: vec!["capture".into()],
@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn pkce_and_offer_are_capture_only() {
+    fn pkce_and_offer_allow_reading_photos() {
         let pkce = generate_pkce().unwrap();
         assert_eq!(pkce.verifier.len(), 43);
         assert_eq!(pkce.challenge.len(), 43);
@@ -436,7 +436,12 @@ mod tests {
         let capture = FilterSpec::Kinds {
             kinds: vec!["capture".into()],
         };
-        assert_eq!(offer.grants.read, Some(capture.clone()));
+        assert_eq!(
+            offer.grants.read,
+            Some(FilterSpec::Kinds {
+                kinds: vec!["attachment".into(), "capture".into()]
+            })
+        );
         assert_eq!(offer.grants.write, Some(capture));
         assert!(!offer.grants.call);
         assert!(!offer.grants.provide);
