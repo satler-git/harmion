@@ -163,7 +163,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 | M-1 | OS 音声入力で日常運用を1週間試し、不足を記録する | S | D-1 | 不足が要件（背景・長時間・元音声）に戻るなら D-2 を見直す |
 | M-2 | 整形（LLM）と派生 Content | M | A-1, U-4 | 旧 Mote の整形ステップ（roadmap の ID に置き換え済み）。`derived_from` の定義が前提（[mote-design.md](apps/mote/design.md) で未定義） |
 | M-3 | 検索 | S | — | 要件のみ（[mote-search-requirements.md](apps/mote/search.md)）、コード無し |
-| M-4 | デイリーノートへ追記する経路の実装 | M | U-1 | W-3 の入力側。Mote の Inbox とは別のストリームにする（D-7） |
+| M-4 | デイリーノートへ追記する経路の実装 | M | U-1 | Mote Android・HUD の「Wiki へ」と、Folio Android の collection・ID リンクを実装済み。[設計と受け入れ条件](apps/mote/design.md) |
 | M-5 | Pebble 連携: AppMessage 受信サービス、UUID 登録、短文 capture 生成、outbox 再利用 | M | S-1 | 切断・再送・認可エラー表示まで。watch に認可情報を置かない |
 | M-6 | Capture のスヌーズと期限での Inbox 復帰 | M | — | Android・Linux の通知を含む。[Mote 要件](apps/mote/requirements.md) |
 
@@ -226,7 +226,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 
 2026-11-30 の着手判断。直近の実装は **W-1a → W-1b の本文・属性・リンク → G1 の実使用確認** を推す。node の import が部分失敗を報告し、再実行で重複しないことを小さな入力で確認してから、既存4ソースを取り込む。画像は C-9 後に追加する。W-3 のデイリー生成と D-43 の読み取りキャッシュは利用できる。週1回 Folio で整理する際にどこで困るかを見て、次を選ぶ。
 
-- Mote の短文をまとめる手間が大きければ U-1 → M-4・W-3。検索範囲が足りなければ C-10 → M-3。
+- Mote の短文の集約は M-4・W-3（U-1 は解決済み）。検索範囲が足りなければ C-10 → M-3。
 - 複数 Content の保存が課題なら、C-4・C-8 で競合時の受理規則を揃え、C-8 → W-10。画像は C-9 の原本保存を W-1b の移行につなぎ、C-8 の一括保存を使う Folio の貼付と W-5 の表示をつなぐ。
 - D-43 の未送信操作は通信断で投稿に困った時点で再評価する。P-1・C-6 と短い S-1・S-2・S-4 は Wiki の取込と独立に進められる。S-3 と P-2 は完了済み。
 
@@ -249,12 +249,12 @@ D-10 の判断は正しい。影響範囲は限られる。
 - S-1 が落ちた場合、M-5 が消え、Stage 5 が縮む。
 - G1 に2週間で届かない場合、Wiki の残りを止めて不足を要件に戻す（機能追加を先行しない）。
 
-## 7. 未決
+## 7. 未決と解決済みの論点
 
 | ID | 論点 |
 |---|---|
-| U-1 | Mote から Wiki のデイリーノートへ追記する権限の設計。書込み grant は kind 単位で、特定の1ページだけに絞る表現がない。案は3つ: ① デイリーノート専用の kind を作り、Write をその kind に限定する ② Wiki が `daily/append` を Interpreter として提供し、Mote は grant を持たずに call する ③ Mote 側に置いて人がまとめる |
+| U-1 | 解決済み。Mote は `capture-copy` の Write で `wiki`・`capture-copy` を持つ集約を作成し、Folio が `wiki.daily-ext-date` で合成する。デイリー本文への直接の書き込みは不要。[表示契約](apps/folio/daily-note.md) |
 | U-2 | 取込時の Agent 整理の粒度（全文整形 / リンク修復 / 重複統合 / タグ付与のどれまで） |
-| U-3 | `capture-copy` kind の形（D-5 の将来分）。誰が・いつ整理済みと判定するか |
+| U-3 | `capture-copy` kind の形（D-5 の将来分）。M-4 の手動選択・保存契約は決定済み。他用途で誰が・いつ整理済みと判定するか |
 | U-4 | Mote の整形結果を Content として持つか、本文の書き換えにするか（`derived_from` の設計） |
 | U-5 | 進め方: C-1 を SSH assertion のまま完成させるか、S-4 の結論を待つか |

@@ -127,6 +127,26 @@ class HarmionSession internal constructor(
             checkedAuthorization().stored.identity()
         }
 
+    /** Read the node's current grant for apps whose linked content can belong to any Kind. */
+    suspend fun hasReadAllGrant(): Boolean =
+        permissions().optJSONObject("read")?.optString("type") == "all"
+
+    /** Advisory only. Each save still checks the current grant on the node. */
+    suspend fun hasWriteGrantForKind(kind: String, expected: AuthorizationIdentity): Boolean {
+        val write = permissions(expected).optJSONObject("write") ?: return false
+        return when (write.optString("type")) {
+            "all" -> true
+            "kinds" -> write.optJSONArray("kinds")?.let { kinds ->
+                (0 until kinds.length()).any { kinds.optString(it) == kind }
+            } == true
+            else -> false
+        }
+    }
+
+    private suspend fun permissions(expected: AuthorizationIdentity? = null): JSONObject = authed(expected) { handle ->
+        nativeReply(HarmionNative.callRaw(handle, "permissions", "")) { it.getJSONObject("response") }
+    }
+
     suspend fun authorize(request: AuthorizationRequest, appName: String): Authorization =
         serialized {
             require(
@@ -484,6 +504,24 @@ class HarmionSession internal constructor(
                 } ?: emptyList()
             QueryPage(items = items, next = response.optString("next").ifEmpty { null })
         }
+
+    /** A complete paginated read, scoped to the same principal across pages. */
+    suspend fun queryAll(condition: JSONObject, expected: AuthorizationIdentity): List<JSONObject> {
+        val items = mutableListOf<JSONObject>()
+        var cursor: String? = null
+        do {
+            val next = cursor
+            val page = authed(expected) { handle ->
+                val reply = if (next == null) HarmionNative.query(handle, condition.toString(), 32)
+                    else HarmionNative.queryNext(handle, next, 32)
+                nativeReply(reply) { it }
+            }
+            val rows = page.getJSONArray("items")
+            for (index in 0 until rows.length()) items.add(rows.getJSONObject(index))
+            cursor = if (page.isNull("next")) null else page.getString("next")
+        } while (cursor != null)
+        return items
+    }
 
     /** Owner-only historical replication confirmation. */
     suspend fun syncStatus(updateId: String? = null): JSONObject =

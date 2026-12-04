@@ -3,6 +3,14 @@
 use crate::parse_links;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A canonical Content ID can be opened even if it is outside the local link index.
+pub fn canonical_content_id(authored: &str) -> Option<String> {
+    let target = authored.split('|').next()?.trim().strip_prefix("id:")?;
+    let id = target.split('#').next()?.trim();
+    (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| id.to_ascii_lowercase())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageRef {
     pub id: String,

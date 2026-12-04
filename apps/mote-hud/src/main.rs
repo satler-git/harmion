@@ -4,6 +4,8 @@
 mod notifications;
 mod photos;
 mod session;
+mod wiki_copy;
+mod wiki_picker;
 
 use anti_webui::core::geometry::RectI;
 use anti_webui::prelude::*;
@@ -233,10 +235,22 @@ struct UiState {
     capture_open: Signal<bool>,
     help: Signal<bool>,
     filter: Signal<ListFilter>,
-    process: Signal<bool>,
+    process: Signal<Option<String>>,
     process_selected: Signal<usize>,
     scroll_y: Signal<f32>,
     detail_scroll: NodeRef,
+    wiki_selection: Signal<Vec<String>>,
+    wiki_sources: Signal<Vec<Capture>>,
+    wiki_open: Signal<bool>,
+    wiki_month: Signal<Option<time::Date>>,
+    wiki_date: Signal<Option<time::Date>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionBarMode {
+    Capture,
+    Selection,
+    Overlay,
 }
 
 impl UiState {
@@ -270,10 +284,36 @@ impl UiState {
             capture_open: signal(false),
             help: signal(false),
             filter: signal(ListFilter::inbox()),
-            process: signal(false),
+            process: signal(None),
             process_selected: signal(0usize),
             scroll_y: signal(0.0f32),
             detail_scroll: node_ref(),
+            wiki_selection: signal(Vec::new()),
+            wiki_sources: signal(Vec::new()),
+            wiki_open: signal(false),
+            wiki_month: signal(None),
+            wiki_date: signal(None),
+        }
+    }
+
+    fn has_overlay(self) -> bool {
+        self.command.get()
+            || self.confirm.get().is_some()
+            || self.reply.get().is_some()
+            || self.snooze.get().is_some()
+            || self.wiki_open.get()
+            || self.capture_open.get()
+            || self.help.get()
+            || self.process.get().is_some()
+    }
+
+    fn action_bar_mode(self) -> ActionBarMode {
+        if self.has_overlay() {
+            ActionBarMode::Overlay
+        } else if self.wiki_selection.get().is_empty() {
+            ActionBarMode::Capture
+        } else {
+            ActionBarMode::Selection
         }
     }
 }
@@ -310,6 +350,7 @@ fn toggle_pin_filter(ui: UiState) {
 fn reset_selection(ui: UiState) {
     ui.selected.set(0);
     ui.selected_id.set(None);
+    ui.wiki_selection.set(Vec::new());
     reset_scroll(ui);
 }
 
@@ -722,15 +763,16 @@ fn layer_view(
             }
             return;
         }
-        if ui.process.get() {
-            let archived = current_capture(&session, ui).is_some_and(|capture| capture.archived);
+        if let Some(id) = ui.process.get() {
+            let capture = capture_by_id(&session, &id);
+            let actions = process_actions(&session, ui, capture.as_ref());
             match &event.key {
                 Key::Named(NamedKey::Escape) => {
-                    ui.process.set(false);
+                    ui.process.set(None);
                     ui.root.focus();
                 }
                 Key::Named(NamedKey::ArrowDown) => {
-                    let next = (ui.process_selected.get() + 1).min(ProcessAction::ALL.len() - 1);
+                    let next = (ui.process_selected.get() + 1).min(actions.len() - 1);
                     ui.process_selected.set(next);
                 }
                 Key::Named(NamedKey::ArrowUp) => {
@@ -738,30 +780,12 @@ fn layer_view(
                     ui.process_selected.set(next);
                 }
                 Key::Named(NamedKey::Enter) => {
-                    let action = ProcessAction::ALL
-                        [ui.process_selected.get().min(ProcessAction::ALL.len() - 1)];
-                    if action == ProcessAction::Snooze && archived {
-                        return;
-                    }
-                    ui.process.set(false);
-                    run_process(action, &session, ui, &layer);
-                    ui.root.focus();
+                    let action = actions[ui.process_selected.get().min(actions.len() - 1)];
+                    activate_process(action, &session, ui, &layer);
                 }
                 Key::Character(text) => {
-                    let action = match text.as_str() {
-                        "a" => Some(ProcessAction::Archive),
-                        "s" => Some(ProcessAction::Snooze),
-                        "c" => Some(ProcessAction::Copy),
-                        "r" => Some(ProcessAction::Reply),
-                        _ => None,
-                    };
-                    if let Some(action) = action {
-                        if action == ProcessAction::Snooze && archived {
-                            return;
-                        }
-                        ui.process.set(false);
-                        run_process(action, &session, ui, &layer);
-                        ui.root.focus();
+                    if let Some(action) = actions.into_iter().find(|action| action.shortcut() == text) {
+                        activate_process(action, &session, ui, &layer);
                     }
                 }
                 _ => {}
@@ -818,6 +842,22 @@ fn layer_view(
                 },
                 _ => {}
             }
+            return;
+        }
+        if ui.wiki_open.get() {
+            wiki_picker::key(&session, ui, &event.key);
+            return;
+        }
+        if ui.action_bar_mode() == ActionBarMode::Selection
+            && (event.modifiers.ctrl
+                || !matches!(
+                    &event.key,
+                    Key::Named(NamedKey::Escape | NamedKey::ArrowDown | NamedKey::ArrowUp)
+                ) && !matches!(
+                    &event.key,
+                    Key::Character(text) if matches!(text.as_str(), "j" | "k" | "J" | "K" | "x" | "w")
+                ))
+        {
             return;
         }
         if event.modifiers.ctrl
@@ -884,6 +924,8 @@ fn layer_view(
                 if ui.detail.get().is_some() {
                     ui.detail.set(None);
                     set_surface(&layer, false);
+                } else if !ui.wiki_selection.get().is_empty() {
+                    ui.wiki_selection.set(Vec::new());
                 } else if !ui.query.get().is_empty() {
                     ui.query.set(String::new());
                     reset_scroll(ui);
@@ -952,6 +994,12 @@ fn layer_view(
                 } else {
                     move_selection(&session, ui, 1);
                 }
+            }
+            Key::Character(text) if text == "x" && ui.detail.get().is_none() => {
+                wiki_picker::toggle_current(&session, ui);
+            }
+            Key::Character(text) if text == "w" && ui.detail.get().is_none() => {
+                wiki_picker::open(&session, ui);
             }
             Key::Character(text) if text == "k" => {
                 if ui.detail.get().is_some() {
@@ -1087,8 +1135,7 @@ fn layer_view(
                 ui.help.set(true);
             }
             Key::Character(text) if text == "m" => {
-                ui.process_selected.set(0);
-                ui.process.set(true);
+                open_process(&session, ui);
             }
             Key::Character(text) if text == "/" => {
                 let search = ui.search;
@@ -1106,7 +1153,8 @@ fn current_capture_id(session: &Session, ui: UiState) -> Option<String> {
 fn selected_capture(session: &Session, ui: UiState) -> Option<String> {
     let model = session.model().get();
     let entries = filtered_entries(&model, &ui.query.get(), ui.filter.get(), now());
-    match entries.get(ui.selected.get()).map(|entry| entry.kind) {
+    let cursor = selected_index(&entries, ui.selected.get(), ui.selected_id.get().as_deref());
+    match entries.get(cursor).map(|entry| entry.kind) {
         Some(EntryKind::Capture(capture)) => Some(capture.id.clone()),
         _ => None,
     }
@@ -1183,139 +1231,135 @@ fn hud_overlays(
     layer: Rc<RefCell<Option<LayerHandle>>>,
 ) -> impl IntoView {
     let session = session.clone();
-    let show_any = {
+    show(
+        move || ui.has_overlay(),
         move || {
-            ui.command.get()
-                || ui.confirm.get().is_some()
-                || ui.reply.get().is_some()
-                || ui.snooze.get().is_some()
-                || ui.capture_open.get()
-                || ui.help.get()
-                || ui.process.get()
-        }
-    };
-    show(show_any, move || {
-        div()
-            .absolute()
-            .inset(0.0_f32)
-            .z_index(20)
-            .child(show(move || ui.process.get(), {
-                let session = session.clone();
-                let layer = layer.clone();
-                move || {
-                    div()
-                        .absolute()
-                        .inset(0.0_f32)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(Color::from_rgba(0x00000080))
-                        .child(process_sheet(&session, ui, layer.clone()))
-                }
-            }))
-            .child(show(move || ui.command.get(), {
-                let session = session.clone();
-                let layer = layer.clone();
-                move || {
-                    div()
-                        .absolute()
-                        .inset(0.0_f32)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(Color::from_rgba(0x00000080))
-                        .child(command_menu(&session, ui, layer.clone()))
-                }
-            }))
-            .child(show(move || ui.capture_open.get(), {
-                let session = session.clone();
-                move || {
-                    div()
-                        .absolute()
-                        .inset(0.0_f32)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(Color::from_rgba(0x00000080))
-                        .child(compose_sheet("新しいCapture", None, None, &session, {
-                            let ui = ui;
-                            move || {
-                                ui.capture_open.set(false);
-                                ui.root.focus();
-                            }
-                        }))
-                }
-            }))
-            .child(show(move || ui.reply.get().is_some(), {
-                let session = session.clone();
-                move || {
-                    let id = ui.reply.get();
-                    let quote = id.as_ref().and_then(|id| {
-                        session
-                            .model()
-                            .get()
-                            .captures
-                            .iter()
-                            .find(|capture| capture.id == *id)
-                            .map(|capture| preview(&capture.body, 46, 1).0)
-                    });
-                    let reply_to = id.clone();
-                    div()
-                        .absolute()
-                        .inset(0.0_f32)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(Color::from_rgba(0x00000080))
-                        .child(compose_sheet("返信", quote, reply_to, &session, {
-                            let ui = ui;
-                            move || {
-                                ui.reply.set(None);
-                                ui.root.focus();
-                            }
-                        }))
-                }
-            }))
-            .child(show(move || ui.snooze.get().is_some(), {
-                let session = session.clone();
-                move || {
-                    div()
-                        .absolute()
-                        .inset(0.0_f32)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(Color::from_rgba(0x00000080))
-                        .child(snooze_sheet(&session, ui))
-                }
-            }))
-            .child(show(move || ui.confirm.get().is_some(), {
-                let session = session.clone();
-                let layer = layer.clone();
-                move || {
-                    div()
-                        .absolute()
-                        .inset(0.0_f32)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(Color::from_rgba(0x00000099))
-                        .child(confirm_sheet(&session, ui, layer.clone()))
-                }
-            }))
-            .child(show(move || ui.help.get(), {
-                move || {
-                    div()
-                        .absolute()
-                        .inset(0.0_f32)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(Color::from_rgba(0x00000080))
-                        .child(help_sheet(ui))
-                }
-            }))
-    })
+            div()
+                .absolute()
+                .inset(0.0_f32)
+                .z_index(20)
+                .child(show(move || ui.wiki_open.get(), {
+                    let session = session.clone();
+                    move || wiki_picker::overlay(&session, ui)
+                }))
+                .child(show(move || ui.process.get().is_some(), {
+                    let session = session.clone();
+                    let layer = layer.clone();
+                    move || {
+                        div()
+                            .absolute()
+                            .inset(0.0_f32)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(Color::from_rgba(0x00000080))
+                            .child(process_sheet(&session, ui, layer.clone()))
+                    }
+                }))
+                .child(show(move || ui.command.get(), {
+                    let session = session.clone();
+                    let layer = layer.clone();
+                    move || {
+                        div()
+                            .absolute()
+                            .inset(0.0_f32)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(Color::from_rgba(0x00000080))
+                            .child(command_menu(&session, ui, layer.clone()))
+                    }
+                }))
+                .child(show(move || ui.capture_open.get(), {
+                    let session = session.clone();
+                    move || {
+                        div()
+                            .absolute()
+                            .inset(0.0_f32)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(Color::from_rgba(0x00000080))
+                            .child(compose_sheet("新しいCapture", None, None, &session, {
+                                let ui = ui;
+                                move || {
+                                    ui.capture_open.set(false);
+                                    ui.root.focus();
+                                }
+                            }))
+                    }
+                }))
+                .child(show(move || ui.reply.get().is_some(), {
+                    let session = session.clone();
+                    move || {
+                        let id = ui.reply.get();
+                        let quote = id.as_ref().and_then(|id| {
+                            session
+                                .model()
+                                .get()
+                                .captures
+                                .iter()
+                                .find(|capture| capture.id == *id)
+                                .map(|capture| preview(&capture.body, 46, 1).0)
+                        });
+                        let reply_to = id.clone();
+                        div()
+                            .absolute()
+                            .inset(0.0_f32)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(Color::from_rgba(0x00000080))
+                            .child(compose_sheet("返信", quote, reply_to, &session, {
+                                let ui = ui;
+                                move || {
+                                    ui.reply.set(None);
+                                    ui.root.focus();
+                                }
+                            }))
+                    }
+                }))
+                .child(show(move || ui.snooze.get().is_some(), {
+                    let session = session.clone();
+                    move || {
+                        div()
+                            .absolute()
+                            .inset(0.0_f32)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(Color::from_rgba(0x00000080))
+                            .child(snooze_sheet(&session, ui))
+                    }
+                }))
+                .child(show(move || ui.confirm.get().is_some(), {
+                    let session = session.clone();
+                    let layer = layer.clone();
+                    move || {
+                        div()
+                            .absolute()
+                            .inset(0.0_f32)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(Color::from_rgba(0x00000099))
+                            .child(confirm_sheet(&session, ui, layer.clone()))
+                    }
+                }))
+                .child(show(move || ui.help.get(), {
+                    move || {
+                        div()
+                            .absolute()
+                            .inset(0.0_f32)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(Color::from_rgba(0x00000080))
+                            .child(help_sheet(ui))
+                    }
+                }))
+        },
+    )
 }
 
 /// Everything between the status bar and the action bar. Data changes rebuild
@@ -1334,7 +1378,7 @@ fn live_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHand
         action_bar_live(session, ui, layer.clone()),
         dyn_view({
             let model = model.clone();
-            move || status_bar(&model.get())
+            move || status_bar(&model.get(), ui.action_bar_mode())
         }),
         hud_overlays(session, ui, layer),
     )
@@ -1376,7 +1420,7 @@ fn static_panel(model: &Model, ui: UiState) -> Div {
         header(ui),
         scroll_list(ui, list(model, ui)),
         action_bar(),
-        status_bar(model),
+        status_bar(model, ActionBarMode::Capture),
         div(),
     )
 }
@@ -1582,7 +1626,7 @@ struct Row {
     time: String,
     body: String,
     height: f32,
-    selected: bool,
+    cursor: bool,
     trailer: Option<String>,
     pin: bool,
     pending: bool,
@@ -1682,6 +1726,7 @@ fn list(model: &Model, ui: UiState) -> Div {
     let now = now();
     let entries = filtered_entries(model, &ui.query.get(), filter, now);
     let selected = selected_index(&entries, ui.selected.get(), ui.selected_id.get().as_deref());
+    let wiki_selection = ui.wiki_selection.get();
     // An empty list keeps `selected_id`: the model is still loading, and the id
     // it holds is where the list should open once the captures arrive.
     if !entries.is_empty() {
@@ -1742,6 +1787,10 @@ fn list(model: &Model, ui: UiState) -> Div {
         let (child, height) = match item {
             ListItem::Node(child, height) => (child, height),
             ListItem::Entry(index, height) => {
+                let marked = match entries[index].kind {
+                    EntryKind::Capture(capture) => wiki_selection.contains(&capture.id),
+                    EntryKind::Pending => false,
+                };
                 let item = row_of(
                     &entries[index],
                     index == selected,
@@ -1751,18 +1800,28 @@ fn list(model: &Model, ui: UiState) -> Div {
                     EntryKind::Capture(capture) => Some(capture.id.clone()),
                     EntryKind::Pending => None,
                 };
+                let wiki_eligible = match entries[index].kind {
+                    EntryKind::Capture(capture) => wiki_copy::eligible(capture, now),
+                    EntryKind::Pending => false,
+                };
                 let was_selected = index == selected;
                 let key = entry_key(&entries[index]);
                 let photo_id = match entries[index].kind {
                     EntryKind::Capture(c) => c.photo_id.as_deref(),
                     _ => None,
                 };
-                let row = row(&item, photo_id.map(|id| photo_view(model, id, 128.0)))
+                let mark =
+                    (!wiki_selection.is_empty() && (wiki_eligible || marked)).then_some(marked);
+                let row = row(&item, photo_id.map(|id| photo_view(model, id, 128.0)), mark)
                     .cursor(CursorIcon::Pointer)
                     .on_click(move |_| {
                         ui.selected.set(index);
                         ui.selected_id.set(Some(key.clone()));
-                        if was_selected && let Some(id) = id.clone() {
+                        if !ui.wiki_selection.get().is_empty() {
+                            if let Some(id) = id.as_deref() {
+                                wiki_picker::toggle(ui, id, wiki_eligible);
+                            }
+                        } else if was_selected && let Some(id) = id.clone() {
                             ui.detail.set(Some(id));
                         }
                     });
@@ -1884,7 +1943,7 @@ fn reply_parent_preview(model: &Model, entry: &Entry<'_>) -> Option<String> {
     )
 }
 
-fn row_of(entry: &Entry<'_>, selected: bool, reply_parent: Option<String>) -> Row {
+fn row_of(entry: &Entry<'_>, cursor: bool, reply_parent: Option<String>) -> Row {
     let (body, lines, truncated) = preview(entry.body, 34, 3);
     let character_count = entry.body.chars().count();
     let capture = match entry.kind {
@@ -1903,7 +1962,7 @@ fn row_of(entry: &Entry<'_>, selected: bool, reply_parent: Option<String>) -> Ro
                 0.0
             })
         .max(44.0_f32),
-        selected,
+        cursor,
         trailer: truncated.then(|| format!("{}字", grouped(character_count))),
         pin: capture.is_some_and(|capture| capture.pinned),
         pending: matches!(entry.kind, EntryKind::Pending),
@@ -1972,7 +2031,7 @@ fn photo_view(model: &Model, id: &str, size: f32) -> Div {
     }
 }
 
-fn row(item: &Row, photo: Option<Div>) -> Div {
+fn row(item: &Row, photo: Option<Div>, mark: Option<bool>) -> Div {
     let mut content = div()
         .flex_1()
         .min_w(0.0_f32)
@@ -2025,13 +2084,13 @@ fn row(item: &Row, photo: Option<Div>) -> Div {
         trailer = trailer.child(mono_text("未送信", 9.5, WARNING));
     }
 
-    div()
+    let row = div()
         .h(item.height)
         .w_full()
         .flex_none()
         .overflow_hidden()
         .rounded(8.0_f32)
-        .bg(if item.selected {
+        .bg(if item.cursor {
             rgb(SELECTED)
         } else {
             Color::TRANSPARENT
@@ -2046,7 +2105,7 @@ fn row(item: &Row, photo: Option<Div>) -> Div {
                 .h(item.height - 20.0_f32)
                 .flex_none()
                 .rounded(1.0_f32)
-                .bg(if item.selected {
+                .bg(if item.cursor {
                     rgb(ACCENT)
                 } else {
                     Color::TRANSPARENT
@@ -2062,21 +2121,58 @@ fn row(item: &Row, photo: Option<Div>) -> Div {
                 .child(mono_text(item.time.clone(), 10.5, TEXT_SECONDARY)),
         )
         .child(content)
-        .child(trailer)
+        .child(trailer);
+    if let Some(marked) = mark {
+        row.child(
+            div()
+                .w(26.0_f32)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    icon(
+                        if marked {
+                            icons::CHECK_BOX
+                        } else {
+                            icons::CHECK_BOX_OUTLINE_BLANK
+                        },
+                        17.0_f32,
+                    )
+                    .text_color(rgb(if marked { ACCENT } else { TEXT_MUTED })),
+                ),
+        )
+    } else {
+        row
+    }
 }
 
 fn action_bar_live(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
-    let open_session = session.clone();
-    let open_layer = layer.clone();
-    let archive_session = session.clone();
-    let archive_label_session = archive_session.clone();
-    let menu_ui = ui;
+    let session = session.clone();
     div()
         .h(56.0_f32)
         .w_full()
         .flex_none()
         .bg(rgb(ACTION_BAR))
         .px(16.0_f32)
+        .flex()
+        .items_center()
+        .child(dyn_view(move || match ui.action_bar_mode() {
+            ActionBarMode::Capture => capture_actions(&session, ui, layer.clone()),
+            ActionBarMode::Selection => wiki_picker::selection_actions(&session, ui),
+            ActionBarMode::Overlay => div(),
+        }))
+}
+
+fn capture_actions(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
+    let process_session = session.clone();
+    let open_session = session.clone();
+    let open_layer = layer.clone();
+    let archive_session = session.clone();
+    let archive_label_session = archive_session.clone();
+    let menu_ui = ui;
+    div()
+        .w_full()
         .flex()
         .flex_row()
         .items_center()
@@ -2090,10 +2186,7 @@ fn action_bar_live(session: &Session, ui: UiState, layer: Rc<RefCell<Option<Laye
                 .flex()
                 .items_center()
                 .cursor(CursorIcon::Pointer)
-                .on_click(move |_| {
-                    menu_ui.process_selected.set(0);
-                    menu_ui.process.set(true);
-                })
+                .on_click(move |_| open_process(&process_session, ui))
                 .gap(6.0_f32)
                 .child(ui_text("処理", 11.5, TEXT_SECONDARY))
                 .child(keycap("m")),
@@ -2159,6 +2252,10 @@ fn action_bar_live(session: &Session, ui: UiState, layer: Rc<RefCell<Option<Laye
                 .child(icon(icons::MORE_HORIZ, 16.0_f32).text_color(rgb(TEXT_MUTED))),
         )
         .child(div().flex_1())
+        .child(dyn_view({
+            let session = session.clone();
+            move || wiki_picker::entry_action(&session, ui)
+        }))
         .child(
             div()
                 .h(32.0_f32)
@@ -2281,7 +2378,7 @@ fn error_label(error: &str) -> &'static str {
     }
 }
 
-fn status_bar(model: &Model) -> Div {
+fn status_bar(model: &Model, mode: ActionBarMode) -> Div {
     let healthy =
         model.status == Status::Connected && model.pending.is_empty() && model.error.is_none();
     let (color, label) = match model.status {
@@ -2324,11 +2421,20 @@ fn status_bar(model: &Model) -> Div {
     if model.status == Status::NoCredentials {
         bar = bar.child(ui_text("mote connect", 10.5, WARNING));
     }
-    bar.child(div().flex_1()).child(mono_text(
-        "j/k 移動   J/K 5件   H/L フィルタ   r 返信   i Capture   Ctrl+K   ?",
-        10.5,
-        TEXT_MUTED,
-    ))
+    if mode == ActionBarMode::Capture
+        && let Some(message) = model.wiki_message.as_deref()
+    {
+        return bar.child(ui_text(message, 10.5, TEXT_SECONDARY));
+    }
+    let shortcuts = match mode {
+        ActionBarMode::Capture => {
+            "j/k 移動   J/K 5件   H/L フィルタ   r 返信   i Capture   Ctrl+K   ?"
+        }
+        ActionBarMode::Selection => "j/k 移動   x 選択切替   Esc 解除",
+        ActionBarMode::Overlay => return bar,
+    };
+    bar.child(div().flex_1())
+        .child(mono_text(shortcuts, 10.5, TEXT_MUTED))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2368,6 +2474,10 @@ impl MenuAction {
 
 fn current_capture(session: &Session, ui: UiState) -> Option<Capture> {
     let id = current_capture_id(session, ui)?;
+    capture_by_id(session, &id)
+}
+
+fn capture_by_id(session: &Session, id: &str) -> Option<Capture> {
     session
         .model()
         .get()
@@ -2384,10 +2494,14 @@ fn open_snooze(session: &Session, ui: UiState) {
     if capture.archived {
         return;
     }
+    open_snooze_for(ui, capture.id);
+}
+
+fn open_snooze_for(ui: UiState, id: String) {
     ui.snooze_input.set(String::new());
     ui.snooze_error.set(None);
     ui.snooze_focused.set(false);
-    ui.snooze.set(Some(capture.id));
+    ui.snooze.set(Some(id));
 }
 
 fn apply_snooze(session: &Session, ui: UiState, until: Option<i64>) {
@@ -2766,11 +2880,10 @@ enum ProcessAction {
     Snooze,
     Copy,
     Reply,
+    Select,
 }
 
 impl ProcessAction {
-    const ALL: [Self; 4] = [Self::Archive, Self::Snooze, Self::Copy, Self::Reply];
-
     fn label(self, archived: bool) -> &'static str {
         match self {
             Self::Archive if archived => "アーカイブ解除",
@@ -2778,6 +2891,7 @@ impl ProcessAction {
             Self::Snooze => "スヌーズ",
             Self::Copy => "コピー",
             Self::Reply => "返信",
+            Self::Select => "選択",
         }
     }
 
@@ -2787,21 +2901,58 @@ impl ProcessAction {
             Self::Snooze => "s",
             Self::Copy => "c",
             Self::Reply => "r",
+            Self::Select => "x",
         }
     }
 }
 
-fn run_process(
+fn open_process(session: &Session, ui: UiState) {
+    if let Some(id) = current_capture_id(session, ui) {
+        ui.process_selected.set(0);
+        ui.process.set(Some(id));
+        ui.root.focus();
+    }
+}
+
+fn process_actions(
+    session: &Session,
+    ui: UiState,
+    capture: Option<&Capture>,
+) -> Vec<ProcessAction> {
+    let mut actions = vec![
+        ProcessAction::Archive,
+        ProcessAction::Snooze,
+        ProcessAction::Copy,
+        ProcessAction::Reply,
+    ];
+    if ui.filter.get().view == ArchiveView::Inbox
+        && session.model().get().status == Status::Connected
+        && capture.is_some_and(|capture| wiki_copy::eligible(capture, now()))
+    {
+        actions.push(ProcessAction::Select);
+    }
+    actions
+}
+
+fn activate_process(
     action: ProcessAction,
     session: &Session,
     ui: UiState,
     layer: &Rc<RefCell<Option<LayerHandle>>>,
 ) {
+    let Some(capture) = ui.process.get().and_then(|id| capture_by_id(session, &id)) else {
+        ui.process.set(None);
+        return;
+    };
+    if (action == ProcessAction::Snooze && capture.archived)
+        || !process_actions(session, ui, Some(&capture)).contains(&action)
+    {
+        return;
+    }
+    ui.process.set(None);
+    ui.root.focus();
     match action {
         ProcessAction::Archive => {
-            let Some(capture) = current_capture(session, ui) else {
-                return;
-            };
             if capture.archived {
                 session.unarchive(&capture.id);
             } else {
@@ -2812,32 +2963,37 @@ fn run_process(
                 }
             }
         }
-        ProcessAction::Snooze => {
-            if current_capture(session, ui).is_some_and(|capture| !capture.archived) {
-                ui.process.set(false);
-                open_snooze(session, ui);
+        ProcessAction::Snooze => open_snooze_for(ui, capture.id),
+        ProcessAction::Copy => copy_text(copy_body(&capture)),
+        ProcessAction::Reply => ui.reply.set(Some(capture.id)),
+        ProcessAction::Select => {
+            let model = session.model().get();
+            let filter = ui.filter.get();
+            let visible = filtered_entries(&model, &ui.query.get(), filter, now())
+                .iter()
+                .any(
+                    |entry| matches!(entry.kind, EntryKind::Capture(item) if item.id == capture.id),
+                );
+            if !visible {
+                ui.query.set(String::new());
+                ui.filter.set(ListFilter::inbox());
             }
-        }
-        ProcessAction::Copy => {
-            if let Some(capture) = current_capture(session, ui) {
-                copy_text(copy_body(&capture));
-            }
-        }
-        ProcessAction::Reply => {
-            if let Some(id) = current_capture_id(session, ui) {
-                ui.reply.set(Some(id));
-            }
+            ui.detail.set(None);
+            ui.selected_id.set(Some(capture.id.clone()));
+            ui.wiki_selection.set(vec![capture.id]);
         }
     }
 }
 
 fn process_sheet(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
-    let selected = ui.process_selected.get().min(ProcessAction::ALL.len() - 1);
-    let archived = current_capture(session, ui).is_some_and(|capture| capture.archived);
+    let capture = ui.process.get().and_then(|id| capture_by_id(session, &id));
+    let actions = process_actions(session, ui, capture.as_ref());
+    let height = 248.0_f32 + 44.0_f32 * (actions.len() - 4) as f32;
+    let selected = ui.process_selected.get().min(actions.len() - 1);
+    let archived = capture.as_ref().is_some_and(|capture| capture.archived);
     let mut rows = div().w_full().flex().flex_col();
-    for (index, action) in ProcessAction::ALL.iter().enumerate() {
-        let action = *action;
-        let enabled = action != ProcessAction::Snooze || !archived;
+    for (index, action) in actions.into_iter().enumerate() {
+        let enabled = capture.is_some() && (action != ProcessAction::Snooze || !archived);
         let session = session.clone();
         let layer = layer.clone();
         rows = rows.child(
@@ -2862,9 +3018,7 @@ fn process_sheet(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerH
                     if !enabled {
                         return;
                     }
-                    ui.process.set(false);
-                    run_process(action, &session, ui, &layer);
-                    ui.root.focus();
+                    activate_process(action, &session, ui, &layer);
                 })
                 .child(ui_text(
                     action.label(archived),
@@ -2877,7 +3031,7 @@ fn process_sheet(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerH
     }
     div()
         .w(600.0_f32)
-        .h(248.0_f32)
+        .h(height)
         .rounded(16.0_f32)
         .bg(rgb(PANEL))
         .border(1.0_f32)
@@ -2904,7 +3058,7 @@ fn process_sheet(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerH
                     div()
                         .cursor(CursorIcon::Pointer)
                         .on_click(move |_| {
-                            ui.process.set(false);
+                            ui.process.set(None);
                             ui.root.focus();
                         })
                         .child(icon(icons::CLOSE, 16.0_f32).text_color(rgb(TEXT_MUTED))),
@@ -3061,6 +3215,8 @@ fn help_sheet(ui: UiState) -> Div {
         ("Shift+C", "コピーに追記"),
         ("d", "削除"),
         ("m", "処理"),
+        ("x", "Wiki へ送るメモを選択"),
+        ("w", "Wiki へ / 送信を再開"),
         ("Ctrl+K", "アクション"),
         ("Esc", "戻る / 閉じる"),
         ("?", "ヘルプ"),
@@ -3074,7 +3230,7 @@ fn help_sheet(ui: UiState) -> Div {
         .gap(16.0_f32)
         .px(20.0_f32)
         .py(8.0_f32);
-    for chunk in keys.chunks(11) {
+    for chunk in keys.chunks(keys.len().div_ceil(2)) {
         let mut column = div().flex_1().flex().flex_col();
         for &(key, label) in chunk {
             column = column.child(
@@ -3790,6 +3946,9 @@ fn fixture_model() -> Model {
         last_sync: Some(now_micros().unwrap_or(0)),
         error: None,
         from_cache: false,
+        wiki_pending: false,
+        wiki_granted: true,
+        wiki_message: None,
     }
 }
 

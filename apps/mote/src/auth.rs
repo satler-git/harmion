@@ -354,7 +354,7 @@ pub fn offer(
             kinds: vec!["attachment".into(), "capture".into()],
         }),
         write: Some(FilterSpec::Kinds {
-            kinds: vec!["capture".into()],
+            kinds: vec!["capture".into(), "capture-copy".into()],
         }),
         call: false,
         provide: false,
@@ -434,7 +434,7 @@ mod tests {
         )
         .unwrap();
         let capture = FilterSpec::Kinds {
-            kinds: vec!["capture".into()],
+            kinds: vec!["capture".into(), "capture-copy".into()],
         };
         assert_eq!(
             offer.grants.read,

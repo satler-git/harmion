@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +28,8 @@ import org.harmion.sdk.AuthorizationIdentity
 import org.harmion.sdk.AuthorizationRequest
 import org.harmion.sdk.CachedSubscriptionEvent
 import org.harmion.folio.core.parseTemplate as coreParseTemplate
+import org.harmion.folio.core.CollectionTerm
+import org.harmion.folio.core.collectionMembers
 import org.harmion.sdk.Filter
 import org.harmion.sdk.Harmion
 import org.harmion.sdk.HarmionException
@@ -154,14 +157,25 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun readOriginal(id: String, size: Int, hash: String): ByteArray {
         val identity = requireNotNull(cachedIdentity)
         require(size in 0..10 * 1024 * 1024 && hash.matches(Regex("[0-9a-f]{64}")))
+        fun matches(bytes: ByteArray) = bytes.size == size &&
+            java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) } == hash
+        if (_state.value.index.page(id) == null) {
+            val live = requireNotNull(session)
+            val attachment = pageFrom(live.get(id, identity))
+            check(attachment?.kinds?.contains("attachment") == true && attachment.attributes.any {
+                it.namespace == "attachment" && it.key == "hash" && it.value == hash
+            })
+            return live.readOriginal(id, size, identity).also {
+                check(identity == cachedIdentity && live === session)
+                check(matches(it))
+            }
+        }
         fun visible() = identity == cachedIdentity && _state.value.index.page(id)?.attributes?.any {
             it.namespace == "attachment" && it.key == "hash" && it.value == hash
         } == true
         check(visible())
         val dir = java.io.File(originalCache, "${imageScope(identity)}/$id")
         val file = android.util.AtomicFile(java.io.File(dir, hash))
-        fun matches(bytes: ByteArray) = bytes.size == size &&
-            java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) } == hash
         val cached = withContext(Dispatchers.IO) {
             try { file.readFully().takeIf(::matches) } catch (_: java.io.FileNotFoundException) { null }
         }
@@ -180,6 +194,106 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         }
         check(visible())
         return bytes
+    }
+
+    internal suspend fun readLinkedContent(id: String): Page? {
+        val identity = cachedIdentity ?: return null
+        val live = session ?: return null
+        val result = pageFrom(live.get(id, identity))
+        return result?.takeIf { identity == cachedIdentity && live === session }
+    }
+
+    private data class CollectionKey(val session: HarmionSession, val identity: AuthorizationIdentity, val query: String)
+    private class CollectionRead {
+        val pages = MutableStateFlow<Result<List<Page>>?>(null)
+        var readers = 0
+        lateinit var job: Job
+    }
+
+    // Accessed on the main dispatcher by collection composables. Leave subscription slots for other apps.
+    private val collections = mutableMapOf<CollectionKey, CollectionRead>()
+    private val collectionSlots = Semaphore(3)
+    private val querySlots = Semaphore(1)
+
+    internal suspend fun readCollection(
+        terms: List<CollectionTerm>,
+        ancestors: Set<String>,
+        connected: Boolean,
+        emit: (List<Page>) -> Unit,
+    ) {
+        val identity = cachedIdentity ?: return
+        val condition = Requests.and(*terms.map { term ->
+            when (term) {
+                is CollectionTerm.Kind -> Requests.kindIs(term.name)
+                is CollectionTerm.StringEquals -> Requests.attributeEquals(term.namespace, term.key, term.value)
+            }
+        }.toTypedArray())
+        suspend fun project(items: Map<String, JSONObject>): List<Page> = withContext(Dispatchers.Default) {
+            val ids = collectionMembers(items.keys.toList(), ancestors.toList())
+            ids.mapNotNull { items[it]?.let(::pageFrom) }
+        }
+        if (!connected) {
+            val saved = withContext(Dispatchers.IO) { Harmion.loadSaved(getApplication(), condition) }
+            if (saved?.identity == identity) {
+                val pages = project(saved.items)
+                if (identity == cachedIdentity) emit(pages)
+            }
+            return
+        }
+        val live = session ?: return
+        val key = CollectionKey(live, identity, condition.toString())
+        val read = collections.getOrPut(key) {
+            CollectionRead().also { shared ->
+                shared.job = viewModelScope.launch {
+                    try {
+                        while (isActive) {
+                            if (collectionSlots.tryAcquire()) {
+                                try {
+                                    live.observeCached(condition, identity).collect { event ->
+                                        if (event is CachedSubscriptionEvent.Snapshot) {
+                                            shared.pages.value = Result.success(paged(event.items).sortedBy(Page::id))
+                                        }
+                                    }
+                                } catch (error: HarmionException) {
+                                    if (error.code != "http_429") throw error
+                                } finally {
+                                    collectionSlots.release()
+                                }
+                            }
+                            // Overflow uses paginated reads until a live slot becomes available.
+                            querySlots.acquire()
+                            try {
+                                val items = live.queryAll(condition, identity)
+                                val pages = withContext(Dispatchers.Default) { items.mapNotNull(::pageFrom).sortedBy(Page::id) }
+                                shared.pages.value = Result.success(pages)
+                            } catch (error: HarmionException) {
+                                if (error.code != "http_429") throw error
+                            } finally {
+                                querySlots.release()
+                            }
+                            delay(20_000)
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        shared.pages.value = Result.failure(error)
+                    }
+                }
+            }
+        }
+        read.readers++
+        try {
+            read.pages.collect { result ->
+                if (result != null && identity == cachedIdentity && live === session) {
+                    emit(result.getOrThrow().filterNot { it.id in ancestors })
+                }
+            }
+        } finally {
+            if (--read.readers == 0) {
+                collections.remove(key)
+                read.job.cancel()
+            }
+        }
     }
 
     private val originalCache = java.io.File(app.cacheDir, "originals")
@@ -291,13 +405,16 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             val authorized = withTimeout(STATUS_TIMEOUT_MS) {
-                withContext(Dispatchers.IO) { !forceAuthorize && opened.isAuthorized() }
+                withContext(Dispatchers.IO) { !forceAuthorize && opened.isAuthorized() } && opened.hasReadAllGrant()
             }
             if (!authorized) {
                 if (self?.isActive != true) return
                 _state.value = _state.value.copy(status = Status.AwaitingApproval)
                 val scope = Filter.Kinds(listOf(WIKI))
-                opened.authorize(AuthorizationRequest(read = scope, write = scope), "Folio")
+                opened.authorize(
+                    AuthorizationRequest(read = Filter.All, write = scope),
+                    "Folio",
+                )
             }
             watchdog = viewModelScope.launch {
                 delay(SNAPSHOT_TIMEOUT_MS)

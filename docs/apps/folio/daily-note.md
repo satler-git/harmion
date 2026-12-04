@@ -1,8 +1,8 @@
 # デイリーノート — 要件
 
 状態: 要件 / 対象: Folio（+ Mote, Ledger）
-最終更新: 2026-11-30
-正となる実装: [android/folio](../../../android/folio)（デイリーの生成、前日/翌日移動、無い日の生成。セクション合成は未実装）
+最終更新: 2026-12-04
+正となる実装: [android/folio](../../../android/folio)（生成、前日/翌日移動、collection 表示）、[wiki-core](../../../crates/wiki-core)（collection の意味と順序）
 
 その日の断片を1枚に集め、あとから読める形にする。Harmion のアプリ横断の合成点。
 関連: [実装状況](status.md)、[参照表示と合成編集の整理](composition.md)、[Folio の要件](requirements.md)、[定期ノートの契約](../../core/requirements.md#35-定期ノートデイリー週次年次)。
@@ -58,7 +58,7 @@
 上の例との対応:
 
 - **Folio のノート** → `include`（その日に手で書いたページ）または `literal`
-- **Mote のつぶやき** → `collection`（`kind=capture` の当日分）
+- **Mote のつぶやき** → `collection`（Mote で選んだ短文をまとめた Content。掲載日は `wiki.daily-ext-date`）
 - **今日の支出** → `computed`（`ledger/...`）または `collection`（`kind=ledger` の当日分）
 
 ## 4. 合成の指定（D-36）
@@ -70,7 +70,7 @@
 
 メインコンテンツ（このページ自身の本文）
 
-!{{ kind=daily-exts, daily-exts.date = {today} }}
+!{{ kind=wiki, wiki.daily-ext-date = {today} }}
 
 !```ledger
 2026-11-28 * 昼食
@@ -81,7 +81,8 @@
 ````
 
 - `!{{ ... }}` は **Folio 構文として解釈する**（D-29）。中身は Markdown として描画し、リンクも解決する。
-- 条件の書き方は仮。`kind=…`、`属性名 = 値`。`{today}` は**テンプレート変数**（§5）。
+- M-4 / W-3 の初版では Kind と文字列属性の完全一致を AND で扱う。上の条件を使うかはユーザーがテンプレートで選ぶ。同じ掲載日に別のアプリが作った Wiki Content も表示できる。Mote 由来に絞る場合は Kind を `capture-copy` にする。対象 Content の本文を既存の Folio 描画で展開し、画像埋め込みも解決する。
+- 一般の条件の書き方は仮。`kind=…`、`属性名 = 値`。`{today}` は**テンプレート変数**（§5）。
 - 並び順は既定で **Content ID 順**。`sort=` で並び順を指定する予定だが、書式は未決（§9）。
 - 1件だけを差し込むときは `![[id]]`、条件でまとめて差し込むときは `!{{ ... }}`。
 - 解釈の結果は `![provider(args)]`（既存の §5.5）。`![[...]]` は Content の参照なので、この用途には使わない。
@@ -122,7 +123,7 @@
 
 ## 7. 権限
 
-- `collection` は対象 kind の Read が要る（例: Folio に `capture` の Read を足す）。
+- M-4 / W-3 の Folio Android は全 Content の Read と `wiki` の Write を要求する。ライブラリと通常検索は `wiki` を対象にする。ID リンクは任意の Kind を取得でき、`wiki` を持たない元 capture は汎用の読み取り専用ビューで本文を表示する。写真は集約本文の画像埋め込みから表示する。`capture.photo_id` の解釈は Mote が担当する。
 - `computed` は provider の Call。
 - `include` は対象の Read。編集するなら Write。
 - 権限がないセクションは「参照不可」と表示し、他のセクションは出す（§5.2 と同じ）。
@@ -155,7 +156,7 @@
 | # | 論点 | 選択肢 |
 |---|---|---|
 | 1 | 並び順の指定 | `sort=` の書式（属性名のみか、方向を含むか） |
-| 2 | collection の既定 | 当日の全 capture / 印（`capture.digest`）を付けたものだけ |
+| 2 | collection の既定 | M-4 はユーザーのテンプレートで指定（解決済み、§4） |
 | 3 | 合成の実行場所 | Folio のクライアント（[composition.md](composition.md) §7 の方針）/ Interpreter（`wiki/compose`） / 両方 |
 | 4 | セクションの順序 | テンプレートが決める / 本文で手で並べる |
 | 5 | 「今日の支出」の出所 | Ledger は未実装。hledger の provider か、`kind=ledger` の一覧か |
@@ -169,6 +170,6 @@
 
 | アプリ | 役割 |
 |---|---|
-| Mote | その日のつぶやきを書く。必要なら印を付ける |
+| Mote | Inbox の短文を選別し、掲載日付きの集約 Content を作る |
 | Folio | 合成して見せる。literal と include を編集する |
 | Ledger（未着手） | 支出を Content として書く。集計を provider で出す |

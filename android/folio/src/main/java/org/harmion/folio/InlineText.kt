@@ -11,6 +11,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.sp
+import org.harmion.folio.core.canonicalContentId
 
 /** Render inline Markdown (links, bold, italic, inline code) for one block's text. */
 fun inlineText(
@@ -61,14 +62,15 @@ private fun AnnotatedString.Builder.appendLink(
     val target = span.target ?: chunk
     val page = resolve(target)
     val label = page?.title?.takeIf { it.isNotEmpty() } ?: span.label ?: chunk
-    if (page == null) {
+    val id = page?.id ?: canonicalContentId(target)
+    if (id == null) {
         withStyle(SpanStyle(color = FolioColors.OnSurfaceVariant)) { append(label) }
         return
     }
     withLink(
         LinkAnnotation.Clickable(
-            tag = page.id,
-            linkInteractionListener = { onOpen(page.id) },
+            tag = id,
+            linkInteractionListener = { onOpen(id) },
         ),
     ) {
         withStyle(

@@ -43,7 +43,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 
 ## 2. 利用者・環境
 
-- 所有者1人。共有・共同編集・公開はしない。認可は Harmion の Read/Write（kind `wiki`）に従う。
+- 所有者1人。共有・共同編集・公開はしない。M-4 / W-3 の Android は全 Content の Read と `wiki` の Write を要求する。ライブラリ・通常検索は Wiki ページが対象。任意 Kind への ID リンクと表示の範囲は [デイリーノートの権限](daily-note.md#7-権限) に従う。
 - 主端末は Linux デスクトップ。GUI シェルで読み・探し、external Neovim（Neovide または terminal）を編集に使う。Desktop のインライン編集は W-9。Android（ノード内蔵）からも同じ Content を編集する（D-17・D-28）。
 - WM は niri を想定するが、連携は任意（off 可能）。Windows は現時点で対象外。
 - 日本語入力は Neovim 上では **SKK**、GUI と Android の入力欄（タイトル・検索・プロパティ）は OS の IME を使う。
@@ -357,7 +357,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 - provider の登録・承認はノードローカル。クラスタ全体で使えることを保証しない。端末ごとに「使える / 使えない」を表示する。
 - v1 は自動起動しない。未接続なら unavailable と起動の案内を出す。D-Bus 的な service activation は Harmion の将来機能として要望する（§15）。
 - Folio は `call` と `provide` を要求する。`provide_names` に `wiki/backlinks` / `wiki/outline` / `wiki/transclude` を含め、統合接続の承認で provider 登録も確定する。`provide` は Read/Write を含意しない。
-- grant は `read:kind:wiki`、`write:kind:wiki`、snippet で使う kind の write、`call`、`provide`（`provide_names`）を含む。snippet の追加 kind は設定で許可したものだけを使う。
+- grant は `write:kind:wiki`、snippet で使う kind の write、`call`、`provide`（`provide_names`）を含む。Read は通常の Wiki 購読に `read:kind:wiki`、Android の任意 Kind 参照に `read:all` を使う。snippet の追加 kind は設定で許可したものだけを使う。
 - provider の一覧・説明・入出力 schema・default query・接続状態は `interpreter-list` / `interpreter-describe` から取得する。
 - 引数フォームを schema から生成するのは Should。v1 は手書きの引数と補完でよい。
 - MCP は v1 では Folio が直接話さない。解釈の呼び出し経路は Harmion の Interpreter に一本化する。外部エージェント向けの MCP ブリッジは別プロセスで将来検討する。
@@ -623,7 +623,7 @@ flowchart LR
 
 ## 11. 同期・競合の要件
 
-- 購読条件は kind `wiki`。Read filter は `read:kind:wiki`（権限が all なら all）。snippet の追加 kind は Write 権限と設定の許可 kind に従う。
+- 通常の購読条件は kind `wiki`。Android は任意 Kind の参照用に `read:all` を使う。snippet の追加 kind は Write 権限と設定の許可 kind に従う。
 - snippet に付ける kind は、Folio の Write 権限にあるものだけ。grant と設定の許可 kind を一致させ、権限外の kind は変換を失敗させる（§5.4）。
 - Folio 自身の provider 登録はノードローカル。各端末で承認が必要で、クラスタ全体の可用性を保証しない。
 - 起動時はローカルキャッシュを即表示し、`subscribe` の初期スナップショットで追いつく。初期取得中の内容は仮状態として扱い、完了後に確定する。

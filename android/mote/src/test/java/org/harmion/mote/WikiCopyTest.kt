@@ -1,0 +1,135 @@
+package org.harmion.mote
+
+import java.io.ByteArrayOutputStream
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import kotlinx.coroutines.runBlocking
+import org.harmion.sdk.AuthorizationIdentity
+import org.harmion.sdk.HarmionException
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WikiCopyTest {
+    private val identity = AuthorizationIdentity("cluster", "node", "client")
+    private val date = LocalDate.parse("2026-12-03")
+    private val zone = ZoneId.of("Asia/Tokyo")
+    private val text = capture('1', "本文", "2026-12-04T05:32:00Z")
+    private val photo = capture('2', "", "2026-12-04T05:33:00Z").copy(photoId = "a".repeat(64))
+
+    @Test
+    fun freezesOneCreateWithChronologicalTextAndTheExistingPhotoReference() {
+        val pending = freezeWikiCopy(identity, listOf(photo, text), date, zone)
+        val request = JSONObject(pending.requestJson)
+        val command = request.getJSONObject("command")
+        val fields = command.getJSONArray("fields")
+        assertEquals(pending.contentId, request.getString("content_id"))
+        assertEquals("create", command.getString("type"))
+        assertEquals(listOf(text.id, photo.id), pending.sourceIds)
+        assertEquals(
+            "[[id:${text.id}|14:32]] 本文\n\n[[id:${photo.id}|14:33]]\n\n![[id:${photo.photoId}]]",
+            fields.getJSONObject(0).getString("text"),
+        )
+        assertEquals("wiki", fields.getJSONObject(1).getString("name"))
+        assertEquals("capture-copy", fields.getJSONObject(2).getString("name"))
+        val dateField = fields.getJSONObject(3)
+        assertEquals("wiki", dateField.getString("namespace"))
+        assertEquals("daily-ext-date", dateField.getString("key"))
+        assertEquals("2026-12-03", dateField.getString("value"))
+        assertTrue(photo.canCopyToWiki(Long.MAX_VALUE))
+        assertEquals(pending, writeAndRead(pending))
+    }
+
+    @Test
+    fun rejectionLeavesAllSourcesInInbox() {
+        var journal = freezeWikiCopy(identity, listOf(text, photo), date, zone)
+        val frozen = journal
+        val node = FakeNode().apply { failCreateBeforeCommit = true }
+        assertThrows(HarmionException::class.java) {
+            runBlocking { finishWikiCopy(journal, node) { journal = checkNotNull(writeAndRead(it)) } }
+        }
+        assertEquals(frozen, journal)
+        assertTrue(node.archived.isEmpty())
+        assertTrue(node.created.isEmpty())
+    }
+
+    @Test
+    fun reloadReplaysOneCreateAndContinuesAfterLastRecordedArchive() {
+        val frozen = freezeWikiCopy(identity, listOf(text, photo), date, zone)
+        var journal: PendingWikiCopy? = writeAndRead(frozen)
+        val node = FakeNode().apply { loseCreateReceipt = true }
+        suspend fun resume() = finishWikiCopy(checkNotNull(journal), node) { journal = writeAndRead(it) }
+
+        assertThrows(HarmionException::class.java) { runBlocking { resume() } }
+        assertEquals(frozen, journal)
+        assertTrue(node.archived.isEmpty())
+
+        node.loseCreateReceipt = false
+        node.loseArchiveReceipt = photo.id
+        assertThrows(HarmionException::class.java) { runBlocking { resume() } }
+        assertEquals(frozen.copy(created = true, archivedCount = 1), journal)
+
+        node.loseArchiveReceipt = null
+        runBlocking { resume() }
+        assertEquals(listOf(frozen.requestJson, frozen.requestJson), node.creates)
+        assertEquals(setOf(frozen.contentId), node.created)
+        assertEquals(listOf(text.id, photo.id, photo.id), node.archiveCalls)
+        assertEquals(setOf(text.id, photo.id), node.archived)
+        assertNull(journal)
+    }
+
+    @Test
+    fun changedPhotoStaysInInboxWhileOtherArchivesComplete() = runBlocking {
+        val copy = freezeWikiCopy(identity, listOf(text, photo), date, zone)
+        assertTrue(photo.copy(photoId = "b".repeat(64)).wikiSourceDigest() != copy.sourceDigests[photo.id])
+        val node = FakeNode().apply { current[photo.id] = photo.copy(photoId = null) }
+        assertEquals(1, finishWikiCopy(copy, node) { writeAndRead(it) })
+        assertEquals(setOf(text.id), node.archived)
+    }
+
+    private fun capture(id: Char, body: String, at: String) = Capture(
+        id = id.toString().repeat(64),
+        body = body,
+        createdAtMicros = Instant.parse(at).toEpochMilli() * 1_000,
+        archived = false,
+        pinned = false,
+        token = "token",
+    )
+
+    private fun writeAndRead(pending: PendingWikiCopy?): PendingWikiCopy? {
+        val bytes = ByteArrayOutputStream()
+        WikiCopyJournalCodec.write(pending, bytes)
+        return WikiCopyJournalCodec.read(bytes.toByteArray().inputStream())
+    }
+
+    private inner class FakeNode : WikiCopyNode {
+        override val identity = this@WikiCopyTest.identity
+        var failCreateBeforeCommit = false
+        var loseCreateReceipt = false
+        var loseArchiveReceipt: String? = null
+        val current = mutableMapOf(text.id to text, photo.id to photo)
+        val creates = mutableListOf<String>()
+        val created = mutableSetOf<String>()
+        val archiveCalls = mutableListOf<String>()
+        val archived = mutableSetOf<String>()
+
+        override suspend fun createWikiCopy(requestJson: String) {
+            creates.add(requestJson)
+            if (failCreateBeforeCommit) throw HarmionException("http_403", "save rejected")
+            created.add(JSONObject(requestJson).getString("content_id"))
+            if (loseCreateReceipt) throw HarmionException("transport", "create response lost")
+        }
+
+        override suspend fun archiveWikiSource(id: String, digest: String?): Boolean {
+            archiveCalls.add(id)
+            if (current.getValue(id).wikiSourceDigest() != digest) return false
+            archived.add(id)
+            if (loseArchiveReceipt == id) throw HarmionException("transport", "archive response lost")
+            return true
+        }
+    }
+}

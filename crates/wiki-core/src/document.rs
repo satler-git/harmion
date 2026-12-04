@@ -120,6 +120,8 @@ pub enum Embed {
     Query {
         /// Text between `!{{` and `}}`, trimmed.
         text: String,
+        /// Typed collection conditions, if the body uses the supported Query subset.
+        terms: Option<Vec<crate::CollectionTerm>>,
     },
     Interpreter {
         provider: String,
@@ -173,12 +175,13 @@ pub fn parse_document(body: &str) -> Result<Document, ParseError> {
             continue;
         }
         if let Some(text) = query_embed(line.content) {
+            let terms = crate::parse_collection_query(&text);
             blocks.push(block(
                 line,
                 line,
                 i,
                 i,
-                BlockKind::Embed(Embed::Query { text }),
+                BlockKind::Embed(Embed::Query { text, terms }),
             ));
             i += 1;
             continue;
@@ -842,7 +845,8 @@ mod tests {
         assert_eq!(
             doc.blocks[0].kind,
             BlockKind::Embed(Embed::Query {
-                text: "kind=capture".into()
+                text: "kind=capture".into(),
+                terms: Some(vec![crate::CollectionTerm::Kind("capture".into())]),
             })
         );
         assert_eq!(

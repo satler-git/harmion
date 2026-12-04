@@ -1,5 +1,6 @@
 package org.harmion.folio
 
+import org.harmion.folio.core.CollectionTerm
 
 /**
  * One parsed wiki body, in the same shape the desktop GUI uses.
@@ -73,6 +74,7 @@ sealed interface Block {
         data class Query(
             override val range: BlockRange,
             val text: String,
+            val terms: List<CollectionTerm>?,
         ) : Embed
 
         data class Interpreter(

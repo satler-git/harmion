@@ -25,7 +25,7 @@ MOTE_NODE=main mote list
 
 ### 認可
 
-- 初回は `mote connect` で所有者に接続を承認してもらい、`capture` と `attachment` を読み、`capture` を書ける access tokenとrefresh tokenを `<node>/mote-credentials.json`（0600）へ保存する。以後のコマンドは保存済みcredentialを使う。
+- 初回は `mote connect` で所有者に接続を承認してもらい、`capture` と `attachment` を読み、`capture` と `capture-copy` を書ける access token と refresh token を `<node>/mote-credentials.json`（0600）へ保存する。HUD の「Wiki へ」は同じ認可を使う。
 - access tokenは最長10分。期限が近づくとrefresh tokenで自動更新し、rotate後のrefresh tokenを先に保存する。
 - `mote connect` はブラウザを自動で開かない。表示されたURLまたはHarmion Adminの「接続」画面で承認する。
 - `--token-file FILE` / `MOTE_TOKEN` は既存のaccess tokenを一時的に使う経路。argvの `--token` は廃止した（プロセス一覧と shell history に残るため）。token と `--node` は同じ信頼境界として扱う。他者から渡されたノードディレクトリの `connection.json` に token を送らない。
@@ -35,7 +35,7 @@ MOTE_NODE=main mote list
 
 ### 接続とcredential
 
-`mote connect` はnodeの `connect-start` に読取 `capture`・`attachment`／書込 `capture` の grantを出し、`connect-complete` で得たtokenを `<node>/mote-credentials.json` に保存する。所有者は表示されたURL、またはHarmion Adminの「接続」画面で承認する。Mote自身は `admin.secret` を読まない。
+`mote connect` はノードの `connect-start` に読取 `capture`・`attachment` と書込 `capture`・`capture-copy` の grant を出し、`connect-complete` で得た token を `<node>/mote-credentials.json` に保存する。所有者は表示された URL または Harmion Admin の「接続」画面で承認する。Mote 自身は `admin.secret` を読まない。
 
 ```sh
 mote connect --timeout 600

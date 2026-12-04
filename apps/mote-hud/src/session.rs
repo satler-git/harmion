@@ -1,7 +1,7 @@
 //! The data behind the HUD: credentials, the node read, the local outbox and the
 //! snapshot shown before the node answers.
 
-use crate::notifications;
+use crate::{notifications, wiki_copy};
 use anti_webui::prelude::{SharedSignal, shared_signal};
 use harmion_client::protocol::{
     Command as SaveCommand, EditToken, RequestId, SaveRequest, domain::ContentId, unhex,
@@ -46,6 +46,9 @@ pub struct Model {
     pub last_sync: Option<i64>,
     pub error: Option<String>,
     pub from_cache: bool,
+    pub wiki_pending: bool,
+    pub wiki_granted: bool,
+    pub wiki_message: Option<String>,
 }
 
 impl Model {
@@ -59,11 +62,13 @@ impl Model {
             last_sync: None,
             error: None,
             from_cache: false,
+            wiki_pending: false,
+            wiki_granted: false,
+            wiki_message: None,
         }
     }
 }
 
-#[derive(Clone, Debug)]
 pub enum Command {
     Photo(String),
     Refresh,
@@ -73,6 +78,8 @@ pub enum Command {
     Snooze(String, Option<i64>),
     Delete(String),
     Retry,
+    WikiCopy(Vec<Capture>, time::Date),
+    ResumeWikiCopy,
 }
 
 #[derive(Clone)]
@@ -108,6 +115,7 @@ impl Session {
                 announce_due(&worker);
                 refresh(&worker, &node).await;
                 announce_due(&worker);
+                let mut resumed_wiki = resume_wiki_on_connect(&worker, &node).await;
                 loop {
                     let wait =
                         next_snooze_wait(&worker.get().captures, mote::now_micros().unwrap_or(0));
@@ -115,6 +123,9 @@ impl Session {
                         Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => {
                             announce_due(&worker);
                             refresh(&worker, &node).await;
+                            if !resumed_wiki {
+                                resumed_wiki = resume_wiki_on_connect(&worker, &node).await;
+                            }
                             announce_due(&worker);
                             if !worker.get().pending.is_empty() {
                                 retry_pending(&worker, &node).await;
@@ -144,6 +155,12 @@ impl Session {
                         }
                         Ok(Command::Retry) => {
                             retry_pending(&worker, &node).await;
+                        }
+                        Ok(Command::WikiCopy(captures, date)) => {
+                            send_wiki(&worker, &node, Some((&captures, date))).await;
+                        }
+                        Ok(Command::ResumeWikiCopy) => {
+                            send_wiki(&worker, &node, None).await;
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
@@ -184,6 +201,52 @@ impl Session {
     pub fn retry(&self) {
         let _ = self.commands.send(Command::Retry);
     }
+
+    pub fn copy_to_wiki(&self, captures: Vec<Capture>, date: time::Date) {
+        let _ = self.commands.send(Command::WikiCopy(captures, date));
+    }
+
+    pub fn resume_wiki(&self) {
+        let _ = self.commands.send(Command::ResumeWikiCopy);
+    }
+}
+
+async fn resume_wiki_on_connect(model: &SharedSignal<Arc<Model>>, node: &Option<String>) -> bool {
+    let current = model.get();
+    if current.status != Status::Connected {
+        return false;
+    }
+    if current.wiki_pending {
+        send_wiki(model, node, None).await;
+    }
+    true
+}
+
+async fn send_wiki(
+    model: &SharedSignal<Arc<Model>>,
+    node: &Option<String>,
+    selected: Option<(&[Capture], time::Date)>,
+) {
+    let result = async {
+        let directory = node_dir(node)?;
+        let (client, credentials) = client_and_credentials(&directory).await?;
+        wiki_copy::send(&directory, &client, &credentials.client_id, selected).await
+    }
+    .await;
+    refresh(model, node).await;
+    let mut next = (*model.get()).clone();
+    if let Ok(directory) = node_dir(node) {
+        next.wiki_pending = wiki_copy::pending(&directory);
+    }
+    next.wiki_message = match result {
+        Ok(Some(0)) => Some("Wiki に送りました".into()),
+        Ok(Some(n)) => Some(format!(
+            "Wiki に送りました。変更された{n}件はアーカイブしていません。"
+        )),
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
+    model.set(Arc::new(next));
 }
 
 async fn delete_capture(model: &SharedSignal<Arc<Model>>, node: &Option<String>, id: &str) {
@@ -434,6 +497,12 @@ async fn save_change(
 }
 
 async fn client_for(directory: &Path) -> Result<Client, String> {
+    client_and_credentials(directory)
+        .await
+        .map(|(client, _)| client)
+}
+
+async fn client_and_credentials(directory: &Path) -> Result<(Client, Credentials), String> {
     let mut credentials = Credentials::load(directory)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Mote の認証がありません".to_owned())?;
@@ -443,8 +512,9 @@ async fn client_for(directory: &Path) -> Result<Client, String> {
     {
         return Err(error.to_string());
     }
-    Client::from_directory_with_token(directory, credentials.token())
-        .map_err(|error| error.to_string())
+    let client = Client::from_directory_with_token(directory, credentials.token())
+        .map_err(|error| error.to_string())?;
+    Ok((client, credentials))
 }
 
 async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
@@ -487,6 +557,17 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
             return;
         }
     };
+    let grants = match client.permissions().await {
+        Ok(grants) => grants,
+        Err(harmion_client::Error::Http(401 | 403)) => {
+            publish_error(model, Status::NoCredentials, "Mote の承認が必要です".into());
+            return;
+        }
+        Err(error) => {
+            publish_error(model, Status::Offline, format!("{error:?}"));
+            return;
+        }
+    };
     let views = match fetch_views(&client).await {
         Ok(views) => views,
         Err(error) => {
@@ -497,6 +578,7 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
     let captures = parse_views(&views);
     let pending = pending_now();
     let previous = model.get();
+    let wiki_granted = wiki_copy::can_copy(&grants);
     let next = Model {
         gallery: Some(crate::photos::Gallery::new(
             client,
@@ -511,6 +593,9 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
         last_sync: Some(mote::now_micros().unwrap_or(0)),
         error: None,
         from_cache: false,
+        wiki_pending: wiki_copy::pending(&directory),
+        wiki_granted,
+        wiki_message: previous.wiki_message.clone(),
     };
     model.set(Arc::new(next));
     let _ = save_snapshot(&views);

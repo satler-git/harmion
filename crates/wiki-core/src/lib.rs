@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+mod collection;
 mod completion;
 mod daily;
 mod document;
@@ -19,6 +20,7 @@ mod search;
 mod table;
 mod template;
 
+pub use collection::*;
 pub use completion::*;
 pub use daily::*;
 pub use document::*;

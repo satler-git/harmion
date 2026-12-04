@@ -346,11 +346,7 @@ internal fun EmbedWidget(
             PageEmbed(embed, host, index, onOpen, depth, path, interactive, onRemove, onEditTarget)
         is Block.Embed.Fence -> FenceEmbed(embed, index, onOpen, interactive, onRemove, onEditTarget)
         is Block.Embed.Query ->
-            MarkerEmbed(
-                title = stringResource(R.string.embed_kind_query),
-                marker = "!{{ ${embed.text} }}",
-                onRemove = onRemove,
-            )
+            CollectionEmbed(embed, index, onOpen, depth, path, onRemove)
         is Block.Embed.Interpreter ->
             MarkerEmbed(
                 title = embed.provider,
@@ -403,7 +399,9 @@ private fun PageEmbed(
             }
         }
         val imageId = embed.id
-        if (imageId == null) missing() else PendingImage(host.id, imageId, onRemove, missing)
+        if (imageId == null) missing() else PendingImage(host.id, imageId, onRemove) {
+            AttachmentEmbed(imageId, onRemove, missing)
+        }
         return
     }
     val untitled = stringResource(R.string.untitled)

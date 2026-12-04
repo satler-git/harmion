@@ -132,6 +132,8 @@ class MainActivity : ComponentActivity() {
                             onReply = mote::startReply,
                             onCancelReply = mote::cancelReply,
                             onPushToLong = mote::pushToLong,
+                            onCopyToWiki = mote::copyToWiki,
+                            onResumeWikiCopy = mote::resumeWikiCopy,
                             onBeginEdit = mote::beginEdit,
                             onCancelEdit = mote::cancelEdit,
                             onSync = mote::requestSync,

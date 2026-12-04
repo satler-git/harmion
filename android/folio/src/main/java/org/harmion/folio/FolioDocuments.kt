@@ -146,7 +146,7 @@ object FolioDocuments {
                     body = embed.body,
                     closed = embed.closed,
                 )
-            is CoreEmbed.Query -> Block.Embed.Query(range, embed.text)
+            is CoreEmbed.Query -> Block.Embed.Query(range, embed.text, embed.terms)
             is CoreEmbed.Interpreter -> Block.Embed.Interpreter(range, embed.provider, embed.args)
         }
 

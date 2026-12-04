@@ -325,6 +325,10 @@ Mote独自のゴミ箱機能は必須としない。復元については、Harm
 - 元の短文はHarmionから削除する。アーカイブによる重複は残さない。実行前に確認画面を出す。
 - 長文の本文中では、元の短文ごとに一つのまとまりとして扱う。
 
+### 3.6.3. 複数選択から Wiki へ（M-4）
+
+Inbox の短文を選択し、掲載日を指定して本文と写真参照を1件の Wiki Content にまとめる。保存を確認したら元の短文をアーカイブする。Android と HUD の操作、保存形式、再送の条件は [Mote の設計](design.md) に従う。
+
 ### 3.7. 長文Captureビュー
 
 - メッセージアプリのスレッドに近いUIとする。
@@ -420,8 +424,7 @@ Kindは、Contentを解釈・利用するアプリケーションやInterpreter�
 - 元Captureには`capture` Kindを付与する。
 - LLMによって生成された派生Contentにも、初期状態では`capture` Kindのみを付与する。
 - LLM整形によって`wiki`などのKindを自動的に付与しない。
-- Moteは原則として`capture` Kindに必要な権限のみを要求する。
-- Wikiアプリの権限をMoteとの連携だけを目的として拡大する必要はない。
+- 短文は `capture`、写真は `attachment` の権限で扱う。「Wiki へ」の集約作成には `capture-copy` の Write を使う。
 - Harmion全体のKindベースのアクセス制御を尊重する。
 - `capture`と他のKindが共存できるというHarmionの既存の設計は維持する。
 

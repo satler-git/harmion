@@ -1,5 +1,7 @@
 package org.harmion.mote
 
+import java.time.LocalDate
+import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -42,7 +44,7 @@ internal fun captureCondition(): JSONObject = Requests.kindIs(CAPTURE_KIND)
 internal class CaptureRepository(
     private val session: HarmionSession,
     override val identity: AuthorizationIdentity,
-) : LongCaptureNode {
+) : LongCaptureNode, WikiCopyNode {
     fun observe(): Flow<CaptureSnapshot> =
         captureSnapshots(session.observeCached(captureCondition(), identity))
 
@@ -97,6 +99,34 @@ internal class CaptureRepository(
             if (replyTo != null) add(Requests.attribute(CAPTURE_NAMESPACE, REPLY_TO, replyTo))
         },
     ))
+
+    suspend fun prepareWikiCopy(captures: List<Capture>, date: LocalDate): PendingWikiCopy {
+        for (capture in captures) {
+            val current = currentView(capture.id).capture()
+            if (!current.canCopyToWiki(nowMicros()) || current.body != capture.body || current.photoId != capture.photoId) changed()
+        }
+        return freezeWikiCopy(identity, captures, date, ZoneId.systemDefault())
+    }
+
+    override suspend fun createWikiCopy(requestJson: String) {
+        val receipt = session.save(requestJson, identity)
+        check(receipt.updateId.isNotBlank()) { "missing save receipt" }
+    }
+
+    override suspend fun archiveWikiSource(id: String, digest: String?): Boolean {
+        val current = currentView(id)
+        if (current.hasDeletionConflict || current.hasAttributeConflict(ARCHIVED) ||
+            current.hasAttributeConflict(ARCHIVED_AT) || current.hasAttributeConflict(SNOOZED_UNTIL)
+        ) changed()
+        // The archive may already have landed before its progress was recorded.
+        if (current.attributeFlag(ARCHIVED)) return true
+        val capture = current.capture()
+        if (!capture.canCopyToWiki(nowMicros()) || capture.wikiSourceDigest() != digest) return false
+        val receipt = session.save(Requests.edit(id, current.token, archiveEditFields(true, nowMicros())), identity)
+        if (receipt.conflicted) changed()
+        check(receipt.updateId.isNotBlank()) { "missing save receipt" }
+        return true
+    }
 
     override fun createLongRequest(id: String, body: String): String = createRequest(id, body, open = true)
 
@@ -228,7 +258,7 @@ internal class CaptureRepository(
 }
 
 // Bound the encoded request before it is journaled; the node enforces its own binary limits.
-private fun boundedRequest(request: String): String {
+internal fun boundedRequest(request: String): String {
     if (request.toByteArray(Charsets.UTF_8).size > 1024 * 1024) {
         throw HarmionException("capture_too_large", "encoded capture is too large")
     }

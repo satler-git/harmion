@@ -31,6 +31,15 @@ class InlineTextTest {
     }
 
     @Test
+    fun `canonical Content outside the wiki index keeps its label and can be opened`() {
+        val id = "a".repeat(64)
+        val rendered = inlineText("[[id:$id|14:32]]", ::resolve) {}
+        assertEquals("14:32", rendered.text)
+        assertEquals(id, rendered.getLinkAnnotations(0, rendered.length)
+            .single().item.let { (it as androidx.compose.ui.text.LinkAnnotation.Clickable).tag })
+    }
+
+    @Test
     fun `syntax markers are not rendered`() {
         assertEquals("a bold code", inlineText("a **bold** `code`", ::resolve) {}.text)
     }

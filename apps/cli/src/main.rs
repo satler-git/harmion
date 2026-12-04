@@ -239,10 +239,10 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
         }
         CliCommand::Node { .. } => unreachable!("node list is handled before opening a node"),
         CliCommand::Licenses => unreachable!("licenses is handled before opening a node"),
-        CliCommand::Identity
-        | CliCommand::Capabilities
-        | CliCommand::Permissions
-        | CliCommand::Members => Ok(client.call(command, &[]).await?),
+        CliCommand::Identity | CliCommand::Capabilities | CliCommand::Members => {
+            Ok(client.call(command, &[]).await?)
+        }
+        CliCommand::Permissions => Ok(serde_json::to_value(client.permissions().await?)?),
         CliCommand::SyncStatus { update } => {
             let update = update
                 .as_ref()

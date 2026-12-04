@@ -158,6 +158,7 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import org.harmion.sdk.NodeConflicts
+import org.harmion.folio.core.canonicalContentId
 
 
 @Composable
@@ -227,6 +228,18 @@ private fun FolioContent(viewModel: FolioViewModel) {
     }
     var createOpen by remember { mutableStateOf(false) }
     var templatesOpen by remember { mutableStateOf(false) }
+    var linkedId by remember { mutableStateOf<String?>(null) }
+    val openLink: (String) -> Unit = { id ->
+        if (state.index.page(id) != null) {
+            linkedId = null
+            viewModel.openSaving(id)
+        } else {
+            linkedId = id
+        }
+    }
+    linkedId?.let { id ->
+        LinkedContentDialog(id, state.index, openLink, onDismiss = { linkedId = null })
+    }
     val open = state.current
     when {
         state.licenses ->
@@ -306,7 +319,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
                         onSaveEmbedded = viewModel::saveEmbeddedBody,
                         onSaveEmbeddedTitle = viewModel::saveEmbeddedTitle,
                         onSaveEmbeddedAttribute = viewModel::saveEmbeddedAttribute,
-                        onOpen = viewModel::openSaving,
+                        onOpen = openLink,
                         onCreate = viewModel::createSaving,
                         onRename = viewModel::rename,
                         onSetTemplate = viewModel::setTemplate,
@@ -2304,9 +2317,9 @@ internal fun EditorScreen(
                                     )
                             },
                             onOpenLink = { target ->
-                                val resolved = index.resolve(target)?.let(index::page)
-                                if (resolved != null) {
-                                    if (resolved.id != page.id) onOpen(resolved.id)
+                                val id = index.resolve(target) ?: canonicalContentId(target)
+                                if (id != null) {
+                                    if (id != page.id) onOpen(id)
                                 } else {
                                     val title = target.substringBefore('#').trim()
                                     if (title.isNotEmpty() && !title.startsWith("id:") && index.titleCount(title) == 0) {

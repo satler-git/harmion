@@ -27,7 +27,7 @@ use protocol::connect::{
 use protocol::interpreter::{CallRequest, InvocationId, ProviderId, ProviderRegistration};
 use protocol::owner::{Challenge, ChallengeRequest};
 use protocol::query::{Condition, QueryCursor, QueryRequest};
-use protocol::{ConnectionInfo, MAX_APP_RESPONSE_BYTES, MAX_RECORD_BYTES, TLS_NAME};
+use protocol::{ConnectionInfo, GrantSpec, MAX_APP_RESPONSE_BYTES, MAX_RECORD_BYTES, TLS_NAME};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 use std::{
     fs,
@@ -461,6 +461,12 @@ impl Client {
             return Err(Error::Http(response.status().as_u16()));
         }
         Ok((response, connection))
+    }
+
+    /// Read the current grants for this connection from the node.
+    pub async fn permissions(&self) -> Result<GrantSpec, Error> {
+        serde_json::from_value(self.call("permissions", &[]).await?)
+            .map_err(|_| Error::InvalidResponse)
     }
 
     pub async fn save(&self, request: &protocol::SaveRequest) -> Result<serde_json::Value, Error> {

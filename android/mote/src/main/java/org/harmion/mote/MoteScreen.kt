@@ -81,6 +81,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -216,6 +217,8 @@ internal fun MoteScreen(
     onReply: (Capture) -> Unit,
     onCancelReply: () -> Unit,
     onPushToLong: (List<String>) -> Unit,
+    onCopyToWiki: (List<Capture>, LocalDate) -> Unit,
+    onResumeWikiCopy: () -> Unit,
     onBeginEdit: (Capture) -> Unit,
     onCancelEdit: () -> Unit,
     onSync: () -> Unit,
@@ -257,6 +260,7 @@ internal fun MoteScreen(
     var confirmRelease by remember { mutableStateOf(false) }
     var confirmDeleteDraft by remember { mutableStateOf(false) }
     var confirmPush by remember { mutableStateOf(false) }
+    var wikiSources by remember { mutableStateOf<List<Capture>?>(null) }
     var selecting by rememberSaveable { mutableStateOf(false) }
     val selectedIds = rememberSaveable(
         saver = listSaver(save = { it.toList() }, restore = { it.toMutableStateList() }),
@@ -288,6 +292,11 @@ internal fun MoteScreen(
     val pushableIds = selectedIds.filter { id ->
         byId[id]?.let { !it.isLong && it.body.isNotBlank() } == true
     }
+    val wikiSelection = selectedIds.mapNotNull(byId::get)
+    val canCopyToWiki = canMutate && state.snapshotLoaded && !state.cacheLoaded &&
+        state.wikiCopyAvailable && !state.wikiCopyPending &&
+        wikiSelection.isNotEmpty() && wikiSelection.size == selectedIds.size &&
+        wikiSelection.all { it.canCopyToWiki(nowMicros) && it.id !in state.archivePreviews }
     val imeVisible = WindowInsets.isImeVisible
     var pendingLongOpen by remember { mutableStateOf(false) }
     val localLongId = state.longCapture?.captureId
@@ -435,8 +444,8 @@ internal fun MoteScreen(
         if (!state.pending) confirmRelease = false
     }
 
-    LaunchedEffect(state.captures) {
-        val ids = state.captures.mapTo(HashSet()) { it.id }
+    LaunchedEffect(filtered) {
+        val ids = filtered.mapTo(HashSet(), Capture::id)
         selectedIds.retainAll { it in ids }
         if (selecting && selectedIds.isEmpty()) selecting = false
     }
@@ -729,10 +738,17 @@ internal fun MoteScreen(
                     .takeIf { it > 0.dp } ?: 164.dp
                 Box(Modifier.align(Alignment.BottomCenter).height(selectionHeight)) {
                     SelectionDock(
-                        count = pushableIds.size,
+                        count = selectedIds.size,
                         canPush = canMutate && pushableIds.isNotEmpty(),
                         onCancel = { leaveSelection() },
                         onPush = { confirmPush = true },
+                        canCopyToWiki = canCopyToWiki,
+                        onWiki = if (archiveView == ArchiveView.Inbox && state.wikiCopyAvailable) {
+                            {
+                                if (state.wikiCopyGranted) wikiSources = wikiSelection.toList()
+                                else onAuthorize()
+                            }
+                        } else null,
                         modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
                     )
                 }
@@ -821,6 +837,14 @@ internal fun MoteScreen(
                     Modifier.padding(horizontal = 16.dp),
                     onDismiss = null,
                 )
+            }
+            if (state.wikiCopyPending && !state.wikiCopyBusy && ready) {
+                FilledTonalButton(
+                    onClick = if (state.wikiCopyGranted) onResumeWikiCopy else onAuthorize,
+                    enabled = canMutate && state.snapshotLoaded && !state.cacheLoaded,
+                ) {
+                    Text(if (state.wikiCopyGranted) "Wiki への送信を再開" else "Wiki への送信を承認")
+                }
             }
             SnackbarHost(
                 hostState = snackbar,
@@ -933,6 +957,16 @@ internal fun MoteScreen(
                 ) { Text("移動") }
             },
             dismissButton = { TextButton(onClick = { confirmPush = false }) { Text("キャンセル") } },
+        )
+    }
+    wikiSources?.let { sources ->
+        WikiCopyDateDialog(
+            enabled = canCopyToWiki && state.wikiCopyGranted,
+            onDismiss = { wikiSources = null },
+            onDate = { date ->
+                wikiSources = null
+                onCopyToWiki(sources, date)
+            },
         )
     }
     if (confirmRelease && state.pending && state.draftAvailable) {
@@ -1177,7 +1211,7 @@ private fun ConnectionStatus(connection: MoteConnection, onAuthorize: () -> Unit
         MoteConnection.Approving -> CenteredState("承認を待っています", "Harmion でアクセスを許可してください。", modifier, loading = true) {
             TextButton(onClick = onAuthorize) { Text("承認をやり直す") }
         }
-        MoteConnection.NeedsApproval -> CenteredState("Harmion とつなぐ", "Mote の capture だけにアクセスします。", modifier, mark = true) {
+        MoteConnection.NeedsApproval -> CenteredState("Harmion とつなぐ", null, modifier, mark = true) {
             Button(onClick = onAuthorize) { Text("承認をリクエスト") }
         }
         else -> Unit
@@ -1186,7 +1220,7 @@ private fun ConnectionStatus(connection: MoteConnection, onAuthorize: () -> Unit
 
 @Composable
 private fun CenteredState(
-    title: String, note: String, modifier: Modifier, loading: Boolean = false, mark: Boolean = false,
+    title: String, note: String?, modifier: Modifier, loading: Boolean = false, mark: Boolean = false,
     glyph: MoteGlyph = MoteGlyph.Inbox, action: @Composable () -> Unit = {},
 ) {
     BoxWithSafeHorizontal(modifier) {
@@ -1201,7 +1235,9 @@ private fun CenteredState(
             }
             Spacer(Modifier.height(4.dp))
             Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
-            Text(note, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+            if (note != null) {
+                Text(note, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+            }
             action()
         }
     }
@@ -2176,6 +2212,8 @@ private fun SelectionDock(
     canPush: Boolean,
     onCancel: () -> Unit,
     onPush: () -> Unit,
+    canCopyToWiki: Boolean,
+    onWiki: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -2200,6 +2238,9 @@ private fun SelectionDock(
                 MoteIcon(MoteGlyph.Expand, null, Modifier.size(17.dp))
                 Spacer(Modifier.width(5.dp))
                 Text("long capture へ")
+            }
+            if (onWiki != null) {
+                TextButton(onClick = onWiki, enabled = canCopyToWiki) { Text("Wiki へ") }
             }
         }
     }
@@ -2424,6 +2465,50 @@ private fun SnoozeRow(label: String, whenText: String?, onClick: () -> Unit) {
         if (whenText != null) {
             Text(whenText, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun WikiCopyDateDialog(
+    enabled: Boolean,
+    onDismiss: () -> Unit,
+    onDate: (LocalDate) -> Unit,
+) {
+    val today = LocalDate.now()
+    var showCalendar by rememberSaveable { mutableStateOf(false) }
+    if (showCalendar) {
+        val date = rememberDatePickerState(
+            initialSelectedDateMillis = today.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
+        )
+        DatePickerDialog(
+            onDismissRequest = onDismiss,
+            confirmButton = {
+                val millis = date.selectedDateMillis
+                TextButton(
+                    enabled = enabled && millis != null,
+                    onClick = {
+                        millis?.let { onDate(Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate()) }
+                    },
+                ) { Text("送る") }
+            },
+            dismissButton = { TextButton(onClick = onDismiss) { Text("キャンセル") } },
+        ) {
+            DatePicker(state = date)
+        }
+    } else {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("掲載日") },
+            text = {
+                Column {
+                    TextButton(onClick = { onDate(today) }, enabled = enabled) { Text("今日") }
+                    TextButton(onClick = { onDate(today.minusDays(1)) }, enabled = enabled) { Text("昨日") }
+                    TextButton(onClick = { showCalendar = true }, enabled = enabled) { Text("日付を選ぶ") }
+                }
+            },
+            confirmButton = { TextButton(onClick = onDismiss) { Text("キャンセル") } },
+        )
     }
 }
 

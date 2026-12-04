@@ -5,6 +5,7 @@ import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.IOException
+import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -76,6 +77,10 @@ internal data class MoteUiState(
     val submittedCaptureId: String? = null,
     val sync: SyncUi = SyncUi(),
     val syncRequestBusy: Boolean = false,
+    val wikiCopyAvailable: Boolean = false,
+    val wikiCopyGranted: Boolean = false,
+    val wikiCopyPending: Boolean = false,
+    val wikiCopyBusy: Boolean = false,
 ) {
     override fun toString(): String = "MoteUiState(connection=$connection)"
 }
@@ -118,6 +123,9 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
     private var sharedOnDisk = CaptureDraft()
     private var returnFromShare = false
     private val longJournal = LongCaptureJournal(application)
+    private val wikiCopyJournal = WikiCopyJournal(application)
+    private var wikiCopy: PendingWikiCopy? = null
+    private var resumeWikiCopyOnSnapshot = false
     private var longRecord: LongCaptureRecord? = null
     private var longSaveJob: Job? = null
     private var longDraftWriter: Job? = null
@@ -208,6 +216,15 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             } finally {
                 shareLoaded.complete(Unit)
             }
+            try {
+                wikiCopy = withContext(Dispatchers.IO) { wikiCopyJournal.load() }
+                resumeWikiCopyOnSnapshot = wikiCopy != null
+                change { copy(wikiCopyAvailable = true, wikiCopyPending = wikiCopy != null) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                change { copy(message = "端末の Wiki 送信記録を読み込めません。") }
+            }
             connect()
         }
     }
@@ -242,6 +259,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
 
     private fun startConnection(approve: Boolean, force: Boolean = false, quiet: Boolean = false) {
         val current = _state.value
+        if (current.wikiCopyBusy) return
         if (!force && (current.busy || (approve && current.connection != MoteConnection.NeedsApproval))) return
         if (force && current.busy) change { copy(busy = false) }
         if (approve) {
@@ -251,7 +269,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         }
         val previous = connectionJob
         val generation = ++connectionGeneration
-        if (!quiet && _state.value.draftAvailable) change { copy(message = null) }
+        if (!quiet && current.draftAvailable && current.wikiCopyAvailable) change { copy(message = null) }
         updateConnection(
             if (approve) MoteConnection.Approving else MoteConnection.Loading,
             preserveTransient = quiet,
@@ -287,11 +305,15 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                     }
                 }
                 if (approve) {
-                    val scope = Filter.Kinds(listOf(CAPTURE_KIND, "attachment"))
-                    session.authorize(AuthorizationRequest(read = scope, write = scope), "Mote")
+                    val kinds = listOf(CAPTURE_KIND, "attachment")
+                    session.authorize(
+                        AuthorizationRequest(read = Filter.Kinds(kinds), write = Filter.Kinds(kinds + CAPTURE_COPY_KIND)),
+                        "Mote",
+                    )
                     updateConnection(MoteConnection.Loading, preserveTransient = quiet)
                 }
                 val identity = session.authorizationIdentity()
+                val wikiCopyGranted = session.hasWriteGrantForKind(CAPTURE_COPY_KIND, identity)
                 cachedIdentity?.let { saved ->
                     if (saved != identity) clearCachedReads()
                 }
@@ -299,6 +321,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 bound = captures
                 if (generation != connectionGeneration) return@launch
                 repository = captures
+                change { copy(wikiCopyGranted = wikiCopyGranted) }
                 updateConnection(MoteConnection.Ready, preserveTransient = quiet)
                 startSyncPolling(captures)
                 watchdog = launch {
@@ -386,6 +409,10 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                                 )
                             }
                             lastConnectionMessage = null
+                            if (resumeWikiCopyOnSnapshot && wikiCopyGranted && !_state.value.busy) {
+                                resumeWikiCopyOnSnapshot = false
+                                resumeWikiCopy()
+                            }
                         }
                     }
                 }
@@ -936,6 +963,49 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    fun copyToWiki(selected: List<Capture>, date: LocalDate) {
+        val state = _state.value
+        if (!state.wikiCopyAvailable || !state.wikiCopyGranted || wikiCopy != null || selected.isEmpty()) return
+        val now = System.currentTimeMillis() * 1_000L
+        if (selected.any { !it.canCopyToWiki(now) || it.id in state.archivePreviews }) return
+        runWikiCopy { captures ->
+            captures.prepareWikiCopy(selected, date).also { persistWikiCopy(it) }
+        }
+    }
+
+    fun resumeWikiCopy() {
+        if (!_state.value.wikiCopyGranted) return
+        val pending = wikiCopy ?: return
+        runWikiCopy { pending }
+    }
+
+    private fun runWikiCopy(prepare: suspend (CaptureRepository) -> PendingWikiCopy) {
+        mutate(
+            onBegin = { change { copy(wikiCopyBusy = true) } },
+            onFinished = { change { copy(wikiCopyBusy = false) } },
+            onFailure = { error ->
+                val message = when ((error as? HarmionException)?.code) {
+                    "pending_authorization_changed" -> "送信時と承認先が異なるため、Wiki への送信を再開できません。"
+                    "capture_too_large" -> "選んだメモが長すぎます。件数を減らしてください。"
+                    "capture_changed", "http_404", "http_410" -> "選んだメモの最新状態を確認してください。"
+                    "http_403" -> "Wiki への送信に必要な Harmion の権限がありません。"
+                    else -> "Wiki への送信を完了できませんでした。"
+                }
+                change { copy(message = message) }
+            },
+        ) { captures ->
+            val skipped = finishWikiCopy(prepare(captures), captures, ::persistWikiCopy)
+            haptic(MoteHapticEvent.Saved)
+            change { copy(message = if (skipped == 0) "Wiki に送りました。" else "Wiki に送りました。変更された${skipped}件はアーカイブしていません。") }
+        }
+    }
+
+    private suspend fun persistWikiCopy(pending: PendingWikiCopy?) {
+        withContext(Dispatchers.IO) { wikiCopyJournal.write(pending) }
+        wikiCopy = pending
+        change { copy(wikiCopyPending = pending != null) }
+    }
+
     /**
      * Long captures save in the background: the screen is not globally busy and the user can
      * leave it while the frozen write completes. The journal/pending state still serializes the
@@ -1116,6 +1186,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         create: Boolean = false,
         onBegin: (() -> Unit)? = null,
         onFailure: ((Exception) -> Unit)? = null,
+        onFinished: (() -> Unit)? = null,
         action: suspend (CaptureRepository) -> Unit,
     ) {
         val captures = repository ?: return
@@ -1143,6 +1214,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 }
             } finally {
                 change { copy(busy = false) }
+                onFinished?.invoke()
             }
         }
     }

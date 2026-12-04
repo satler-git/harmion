@@ -24,7 +24,8 @@
 | インライン Markdown の span（太字・斜体・コード・リンク・記号） | [inline.rs](../../../crates/wiki-core/src/inline.rs) | `FolioDocuments.inlineSpans` → `InlineSpan` |
 | `[[...]]` / `![[...]]` の抽出（フェンス・インラインコードを除く） | `parse_links` | `FolioDocuments.parseLinks` / `sourceLinks` |
 | 引用・箇条書き・インデント・リスト継続・行頭 Backspace | [edits.rs](../../../crates/wiki-core/src/edits.rs) | `FolioDocuments.toggleBullet` など |
-| リンク索引・タイトル/id/曖昧性・backlink・2-hop | [link_graph.rs](../../../crates/wiki-core/src/link_graph.rs) | `LinkIndex` |
+| リンク索引・タイトル/id/曖昧性・backlink・2-hop | [link_graph.rs](../../../crates/wiki-core/src/link_graph.rs) | `LinkIndex` と、索引に無い Content への正規 ID 抽出 |
+| collection の条件・結果順 | [collection.rs](../../../crates/wiki-core/src/collection.rs) | ブロックの条件を Query／Subscribe に渡し、Core が返した ID 順で描く |
 | アウトライン項目・折りたたみ・上下移動 | [outline_edit.rs](../../../crates/wiki-core/src/outline_edit.rs) | `OutlineEdit` ラッパー |
 | エディタのセグメント分割・組み立て | [editor.rs](../../../crates/wiki-core/src/editor.rs) | `EditorDocument` ラッパー |
 | 見出し・リンク補完・コードブロック挿入 | [completion.rs](../../../crates/wiki-core/src/completion.rs) | `Completion` ラッパー |

@@ -104,11 +104,34 @@ pub enum Embed {
     },
     Query {
         text: String,
+        terms: Option<Vec<CollectionTerm>>,
     },
     Interpreter {
         provider: String,
         args: String,
     },
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum CollectionTerm {
+    Kind {
+        name: String,
+    },
+    StringEquals {
+        namespace: String,
+        key: String,
+        value: String,
+    },
+}
+
+#[uniffi::export]
+pub fn canonical_content_id(target: String) -> Option<String> {
+    core::canonical_content_id(&target)
+}
+
+#[uniffi::export]
+pub fn collection_members(ids: Vec<String>, ancestors: Vec<String>) -> Vec<String> {
+    core::collection_members(ids, &ancestors)
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -274,7 +297,28 @@ fn embed_json(embed: &core::Embed) -> Embed {
             body: body.clone(),
             closed: *closed,
         },
-        core::Embed::Query { text } => Embed::Query { text: text.clone() },
+        core::Embed::Query { text, terms } => Embed::Query {
+            text: text.clone(),
+            terms: terms.as_ref().map(|terms| {
+                terms
+                    .iter()
+                    .map(|term| match term {
+                        core::CollectionTerm::Kind(name) => {
+                            CollectionTerm::Kind { name: name.clone() }
+                        }
+                        core::CollectionTerm::StringEquals {
+                            namespace,
+                            key,
+                            value,
+                        } => CollectionTerm::StringEquals {
+                            namespace: namespace.clone(),
+                            key: key.clone(),
+                            value: value.clone(),
+                        },
+                    })
+                    .collect()
+            }),
+        },
         core::Embed::Interpreter { provider, args } => Embed::Interpreter {
             provider: provider.clone(),
             args: args.clone(),
