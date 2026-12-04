@@ -14,6 +14,27 @@ pub const SCOPE: &str = "current-conflicts-and-deletions";
 pub const CONTENT_TYPE: &str = "application/x-ndjson";
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+pub fn original_hashes(graph: &Graph, id: ContentId) -> Vec<[u8; 32]> {
+    use harmion_domain::{AttributeValue, Value};
+    let Some(snapshot) = graph.snapshot(id) else {
+        return Vec::new();
+    };
+    let key = Field::Attribute {
+        namespace: "attachment".into(),
+        key: "hash".into(),
+    };
+    snapshot
+        .fields
+        .get(&key)
+        .into_iter()
+        .flat_map(|field| &field.candidates)
+        .filter_map(|candidate| match &candidate.value {
+            Value::Attribute(AttributeValue::String(s)) => crate::unhex(s).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
 pub struct ExportWriter<W> {
     output: W,
     count: u64,
@@ -41,6 +62,22 @@ impl<W: Write> ExportWriter<W> {
         line(&mut self.output, &value)?;
         self.count += 1;
         Ok(())
+    }
+
+    pub fn original(&mut self, hash: [u8; 32], data: Option<&[u8]>) -> io::Result<()> {
+        let hash = hex(&hash);
+        let Some(data) = data else {
+            return self.emit(json!({"type":"original_missing","hash":hash}));
+        };
+        let mut offset = 0;
+        loop {
+            let end = (offset + 64 * 1024).min(data.len());
+            self.emit(json!({"type":"original_chunk","hash":hash,"offset":offset,"size":data.len(),"hex":hex(&data[offset..end])}))?;
+            offset = end;
+            if offset == data.len() {
+                return Ok(());
+            }
+        }
     }
 
     pub fn content(&mut self, graph: &Graph, id: ContentId) -> io::Result<()> {

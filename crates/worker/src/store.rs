@@ -7,6 +7,7 @@
 //! 8-byte big-endian BLOBs so 64-bit values never pass through a JS Number.
 use crate::sql::{SqlHost, SqlTransaction, SqlValue, blob_u64};
 use harmion_domain::{ContentId, NodeId, UpdateId};
+use harmion_node::storage::{OriginalScan, OriginalStream};
 use harmion_node::{
     Error,
     access::{App, Filter},
@@ -35,7 +36,10 @@ pub struct WorkerStore<H: SqlHost> {
     identity: Identity,
 }
 
-const SCHEMA: [&str; 13] = [
+const SCHEMA: [&str; 16] = [
+    "CREATE TABLE IF NOT EXISTS original_scans(peer BLOB PRIMARY KEY, pushing INTEGER NOT NULL, after_hash BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS original_incoming(sender BLOB NOT NULL, hash BLOB NOT NULL, part INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(sender,part)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS original_chunks (hash BLOB NOT NULL, part INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(hash, part)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL)",
     "CREATE TABLE IF NOT EXISTS accept_log (seq BLOB PRIMARY KEY, update_id BLOB NOT NULL UNIQUE, bytes BLOB NOT NULL, digest BLOB NOT NULL)",
     "CREATE TABLE IF NOT EXISTS content_records (content BLOB NOT NULL, seq BLOB NOT NULL, PRIMARY KEY(content,seq))",
@@ -285,6 +289,193 @@ impl WorkerTransaction<'_> {
 }
 
 impl Transaction for WorkerTransaction<'_> {
+    fn original_scan(&mut self, peer: NodeId) -> Result<OriginalScan, Error> {
+        let rows = self
+            .sql
+            .query(
+                "SELECT pushing,after_hash FROM original_scans WHERE peer=?",
+                &[SqlValue::Blob(peer.0.to_vec())],
+            )
+            .map_err(host_error)?;
+        let Some(row) = rows.first() else {
+            return Ok(OriginalScan::default());
+        };
+        let after = value(row, 1)?;
+        Ok(OriginalScan {
+            pushing: small(row, 0)? != 0,
+            after: if after.is_empty() {
+                None
+            } else {
+                Some(fixed(after)?)
+            },
+        })
+    }
+    fn set_original_scan(&mut self, peer: NodeId, scan: OriginalScan) -> Result<(), Error> {
+        self.sql
+            .execute(
+                "INSERT OR REPLACE INTO original_scans VALUES (?,?,?)",
+                &[
+                    SqlValue::Blob(peer.0.to_vec()),
+                    SqlValue::Int(i64::from(scan.pushing)),
+                    SqlValue::Blob(scan.after.map(Vec::from).unwrap_or_default()),
+                ],
+            )
+            .map_err(host_error)?;
+        Ok(())
+    }
+    fn original_next_part(
+        &mut self,
+        stream: OriginalStream,
+        hash: &[u8; 32],
+    ) -> Result<u32, Error> {
+        let rows = self
+            .sql
+            .query(
+                "SELECT count(*) FROM original_incoming WHERE sender=? AND hash=?",
+                &[
+                    SqlValue::Blob(stream.storage_key()),
+                    SqlValue::Blob(hash.to_vec()),
+                ],
+            )
+            .map_err(host_error)?;
+        nonnegative(rows.first().ok_or(Error::CorruptLog)?, 0)?
+            .try_into()
+            .map_err(|_| Error::CorruptLog)
+    }
+    fn stage_original_chunk(
+        &mut self,
+        stream: OriginalStream,
+        hash: &[u8; 32],
+        part: u32,
+        bytes: &[u8],
+        last: bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let sender = SqlValue::Blob(stream.storage_key());
+        let hash = SqlValue::Blob(hash.to_vec());
+        if part == 0 {
+            self.sql
+                .execute(
+                    "DELETE FROM original_incoming WHERE sender=?",
+                    std::slice::from_ref(&sender),
+                )
+                .map_err(host_error)?;
+        }
+        self.sql
+            .execute(
+                "INSERT OR REPLACE INTO original_incoming(sender,hash,part,bytes) VALUES (?,?,?,?)",
+                &[
+                    sender.clone(),
+                    hash.clone(),
+                    SqlValue::Int(i64::from(part)),
+                    SqlValue::Blob(bytes.to_vec()),
+                ],
+            )
+            .map_err(host_error)?;
+        if !last {
+            return Ok(None);
+        }
+        let rows = self
+            .sql
+            .query(
+                "SELECT bytes FROM original_incoming WHERE sender=? AND hash=? ORDER BY part",
+                &[sender.clone(), hash],
+            )
+            .map_err(host_error)?;
+        let mut original = Vec::new();
+        for row in rows {
+            original.extend(value(&row, 0)?);
+        }
+        self.sql
+            .execute("DELETE FROM original_incoming WHERE sender=?", &[sender])
+            .map_err(host_error)?;
+        Ok(Some(original))
+    }
+    fn has_original(&mut self, hash: &[u8; 32]) -> Result<bool, Error> {
+        Ok(!self
+            .sql
+            .query(
+                "SELECT 1 FROM original_chunks WHERE hash=? AND part=0",
+                &[SqlValue::Blob(hash.to_vec())],
+            )
+            .map_err(host_error)?
+            .is_empty())
+    }
+    fn original_list(&mut self, after: Option<[u8; 32]>) -> Result<Vec<([u8; 32], u32)>, Error> {
+        let rows = self.sql.query(
+            "SELECT hash, sum(length(bytes)) FROM original_chunks WHERE hash > ? GROUP BY hash ORDER BY hash LIMIT ?",
+            &[SqlValue::Blob(after.map(Vec::from).unwrap_or_default()),SqlValue::Int(harmion_protocol::MAX_PAGE_ENTRIES as i64)],
+        ).map_err(host_error)?;
+        rows.iter()
+            .map(|row| {
+                let Some(SqlValue::Int(size)) = row.get(1) else {
+                    return Err(Error::CorruptLog);
+                };
+                let hash = value(row, 0)?.try_into().map_err(|_| Error::CorruptLog)?;
+                Ok((hash, u32::try_from(*size).map_err(|_| Error::CorruptLog)?))
+            })
+            .collect()
+    }
+    fn original_chunk(&mut self, hash: &[u8; 32], part: u32) -> Result<Option<Vec<u8>>, Error> {
+        self.sql
+            .query(
+                "SELECT bytes FROM original_chunks WHERE hash=? AND part=?",
+                &[
+                    SqlValue::Blob(hash.to_vec()),
+                    SqlValue::Int(i64::from(part)),
+                ],
+            )
+            .map_err(host_error)?
+            .first()
+            .map(|row| value(row, 0))
+            .transpose()
+    }
+    fn insert_original(&mut self, hash: &[u8; 32], bytes: &[u8]) -> Result<(), Error> {
+        // Keep each SQL row small enough for a Durable Object. All chunks commit together.
+        let key = SqlValue::Blob(hash.to_vec());
+        let mut chunks = bytes
+            .chunks(harmion_protocol::ORIGINAL_CHUNK_BYTES)
+            .peekable();
+        if chunks.peek().is_none() {
+            self.sql
+                .execute(
+                    "INSERT OR IGNORE INTO original_chunks VALUES (?,0,x'')",
+                    &[key],
+                )
+                .map_err(host_error)?;
+            return Ok(());
+        }
+        for (part, chunk) in chunks.enumerate() {
+            self.sql
+                .execute(
+                    "INSERT OR IGNORE INTO original_chunks VALUES (?,?,?)",
+                    &[
+                        key.clone(),
+                        SqlValue::Int(part as i64),
+                        SqlValue::Blob(chunk.to_vec()),
+                    ],
+                )
+                .map_err(host_error)?;
+        }
+        Ok(())
+    }
+
+    fn original(&mut self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
+        let rows = self
+            .sql
+            .query(
+                "SELECT bytes FROM original_chunks WHERE hash=? ORDER BY part",
+                &[SqlValue::Blob(hash.to_vec())],
+            )
+            .map_err(host_error)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        for row in rows {
+            bytes.extend(value(&row, 0)?);
+        }
+        Ok(Some(bytes))
+    }
     fn identity(&self) -> Identity {
         self.identity
     }

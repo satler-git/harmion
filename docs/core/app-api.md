@@ -262,3 +262,11 @@ scopeは空白区切りで `read:all`、`write:all`、`read:kind:BASE64URL`、`w
 主体と要求 ID で重複を検査する。receipt 保持中は並行送信を含む同一要求に同じ結果を返し、内容の異なる ID 再利用は拒否する。応答喪失後は SDK が一括要求を結果不明として保持する。receipt が回収され得るので自動再送しない。非対応ノードには単件保存へ分解せず未対応を返す。
 
 受け入れ試験では、2 件目の権限不足とコミット直前の異常終了で更新が 0 件、コミット直後の異常終了で全件と receipt が残ることを確認する。応答喪失後に receipt 保持中の同一要求から同じ更新 ID 列が返ることも確認する。
+
+## 画像原本の登録・保存・取得
+
+native と Android のローカル App API は次の POST を提供する。数値はビッグエンディアン。Android SDK は `prepareOriginal`、`saveOriginals`、`readOriginal` で扱う。
+
+- `original-prepare` は Content ID（32バイト）、ファイル名と MIME 型の UTF-8 バイト長（各 u16）、両文字列、原本の順に受け取る。原本は最大10 MiB。原本を格納し、画像用 Content の作成要求を16進の `descriptor` として返す。Folio の画像は `wiki` と `attachment` に所属する。
+- `original-commit` は descriptor 数（u16、1〜128）、各 descriptor のバイト長（u32）とデコード済みバイト列、最後にページ編集の通常の保存要求を受け取る。受信ノードは原本の存在・長さ・hash・Content ID との対応を確認し、ページ編集と画像 Content の作成を一つのトランザクションで保存する。原本が未着の場合やページ編集で競合が残る場合は全体を取り消す。再送時は同じページ要求と同じ descriptor 集合を使う。
+- `original-open` は Content ID（32バイト）を受け取り、閲覧可能な Content が指定する原本を `application/octet-stream` で返す。参照先がない、不可視、未到着の場合は404。ノードは画像をデコードしない。

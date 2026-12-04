@@ -9,7 +9,7 @@ use harmion_node::{
     Error,
     membership::{self, Peer},
     membership_log, replication,
-    storage::{Identity, Store},
+    storage::{Identity, OriginalScan, OriginalStream, Store},
 };
 use harmion_protocol::{
     Page, PeerCommand, PeerReply,
@@ -18,6 +18,7 @@ use harmion_protocol::{
 
 #[derive(Debug)]
 pub enum OutboundError {
+    Continue,
     Node(Error),
     Transport(String),
     Invalid(String),
@@ -25,6 +26,7 @@ pub enum OutboundError {
 impl std::fmt::Display for OutboundError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Continue => write!(f, "round requires another invocation"),
             Self::Node(error) => write!(f, "node: {error}"),
             Self::Transport(message) => write!(f, "transport: {message}"),
             Self::Invalid(message) => write!(f, "invalid: {message}"),
@@ -57,6 +59,37 @@ pub trait Transport {
         peer: &Peer,
         command: PeerCommand,
     ) -> Result<PeerReply, OutboundError>;
+}
+
+// Each signed exchange makes two external fetches. Share one budget among
+// all due peers in a Cloudflare Free invocation (50 external subrequests).
+pub struct Invocation<'a, T> {
+    inner: &'a T,
+    remaining: std::cell::Cell<u8>,
+}
+impl<'a, T> Invocation<'a, T> {
+    pub fn new(transport: &'a T) -> Self {
+        Self {
+            inner: transport,
+            remaining: std::cell::Cell::new(25),
+        }
+    }
+}
+impl<T: Transport> Transport for Invocation<'_, T> {
+    async fn exchange(
+        &self,
+        local: Identity,
+        peer: &Peer,
+        command: PeerCommand,
+    ) -> Result<PeerReply, OutboundError> {
+        let next = self
+            .remaining
+            .get()
+            .checked_sub(1)
+            .ok_or(OutboundError::Continue)?;
+        self.remaining.set(next);
+        self.inner.exchange(local, peer, command).await
+    }
 }
 
 pub async fn sync<S: Store, T: Transport>(
@@ -273,6 +306,131 @@ pub async fn sync<S: Store, T: Transport>(
             report.downloaded += count;
         }
     }
+    let scan = store.transaction(|tx| tx.original_scan(peer.node))?;
+    let mut after = scan.after;
+    while !scan.pushing {
+        let PeerReply::OriginalList(items) = transport
+            .exchange(local, &peer, PeerCommand::OriginalList { after })
+            .await?
+        else {
+            return Err(OutboundError::Invalid("original inventory".into()));
+        };
+        let last = items.len() < harmion_protocol::MAX_PAGE_ENTRIES;
+        for (hash, size) in items {
+            if after.is_some_and(|prev| prev >= hash)
+                || size as usize > harmion_node::attachments::MAX_ORIGINAL_BYTES
+            {
+                return Err(OutboundError::Invalid("original descriptor".into()));
+            }
+            after = Some(hash);
+            if store.transaction(|tx| tx.has_original(&hash))? {
+                continue;
+            }
+            let stream = OriginalStream {
+                peer: peer.node,
+                pulling: true,
+            };
+            let next = store.transaction(|tx| tx.original_next_part(stream, &hash))?;
+            let count = (size as usize)
+                .div_ceil(harmion_protocol::ORIGINAL_CHUNK_BYTES)
+                .max(1) as u32;
+            for part in (if next < count { next } else { 0 })..count {
+                let reply = transport
+                    .exchange(local, &peer, PeerCommand::OriginalChunk { hash, part })
+                    .await?;
+                let PeerReply::OriginalChunk(bytes) = reply else {
+                    return Err(OutboundError::Invalid("original chunk".into()));
+                };
+                let accepted = store.transaction(|tx| {
+                    if membership::active_peer(tx, peer.node)? != peer {
+                        return Err(Error::IdentityMismatch);
+                    }
+                    harmion_node::attachments::receive_chunk(tx, stream, hash, size, part, &bytes)
+                })?;
+                if !accepted {
+                    return Err(OutboundError::Invalid("original hash".into()));
+                }
+            }
+        }
+        store.transaction(|tx| {
+            tx.set_original_scan(
+                peer.node,
+                OriginalScan {
+                    pushing: last,
+                    after: if last { None } else { after },
+                },
+            )
+        })?;
+        if last {
+            break;
+        }
+    }
+    if !scan.pushing {
+        after = None;
+    }
+    loop {
+        let offered = store.transaction(|tx| {
+            membership::active_peer(tx, peer.node)?;
+            tx.original_list(after)
+        })?;
+        if offered.is_empty() {
+            break;
+        }
+        let PeerReply::OriginalNeeded(needed) = transport
+            .exchange(
+                local,
+                &peer,
+                PeerCommand::OriginalOffer(offered.iter().map(|(hash, _)| *hash).collect()),
+            )
+            .await?
+        else {
+            return Err(OutboundError::Invalid("original offer".into()));
+        };
+        for (hash, size, next) in harmion_node::attachments::requested_originals(&offered, needed)?
+        {
+            for part in next..(size as usize)
+                .div_ceil(harmion_protocol::ORIGINAL_CHUNK_BYTES)
+                .max(1) as u32
+            {
+                let bytes = store.transaction(|tx| {
+                    if membership::active_peer(tx, peer.node)? != peer {
+                        return Err(Error::Unauthenticated);
+                    }
+                    tx.original_chunk(&hash, part)?.ok_or(Error::NotFound)
+                })?;
+                if transport
+                    .exchange(
+                        local,
+                        &peer,
+                        PeerCommand::OriginalPut {
+                            hash,
+                            size,
+                            part,
+                            bytes,
+                        },
+                    )
+                    .await?
+                    != PeerReply::OriginalAccepted
+                {
+                    return Err(OutboundError::Invalid("original put".into()));
+                }
+            }
+        }
+        after = offered.last().map(|(hash, _)| *hash);
+        if offered.len() < harmion_protocol::MAX_PAGE_ENTRIES {
+            break;
+        }
+        store.transaction(|tx| {
+            tx.set_original_scan(
+                peer.node,
+                OriginalScan {
+                    pushing: true,
+                    after,
+                },
+            )
+        })?;
+    }
+    store.transaction(|tx| tx.set_original_scan(peer.node, OriginalScan::default()))?;
     Ok(report)
 }
 
@@ -413,7 +571,7 @@ mod fetch_transport {
                     && let Body::ChallengeError { error, .. } = &frame.body
                     && error.code == ErrorCode::Capacity
                 {
-                    return Err(OutboundError::Transport("peer capacity".into()));
+                    return Err(OutboundError::Continue);
                 }
                 return Err(invalid("challenge status"));
             }
@@ -565,8 +723,12 @@ mod fetch_transport {
             signer,
             allow_internal,
         };
+        let transport = super::Invocation::new(&transport);
         let mut results = Vec::new();
         for peer_hex in peers.split(',').filter(|value| !value.is_empty()) {
+            if transport.remaining.get() < 6 {
+                break;
+            }
             let peer_id = match harmion_protocol::unhex::<32>(peer_hex) {
                 Ok(value) => value,
                 Err(_) => continue,
@@ -582,6 +744,9 @@ mod fetch_transport {
                     "uploaded": report.uploaded,
                     "downloaded": report.downloaded,
                 }),
+                Err(OutboundError::Continue) => {
+                    serde_json::json!({"peer":peer_hex, "pending":true})
+                }
                 Err(error) => serde_json::json!({
                     "peer": peer_hex,
                     "ok": false,
@@ -617,9 +782,18 @@ mod fetch_transport {
             signer,
             allow_internal,
         };
-        let report = super::sync(&mut store, &transport, local, target)
-            .await
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let report = match super::sync(
+            &mut store,
+            &super::Invocation::new(&transport),
+            local,
+            target,
+        )
+        .await
+        {
+            Ok(report) => report,
+            Err(OutboundError::Continue) => return js_sys::JSON::parse(r#"{"pending":true}"#),
+            Err(error) => return Err(JsValue::from_str(&error.to_string())),
+        };
         let value = serde_json::json!({
             "uploaded": report.uploaded,
             "downloaded": report.downloaded,

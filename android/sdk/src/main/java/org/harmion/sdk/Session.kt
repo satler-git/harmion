@@ -449,6 +449,20 @@ class HarmionSession internal constructor(
         )
 
 
+    suspend fun saveOriginals(request: String, descriptors: List<String>, expected: AuthorizationIdentity): SaveResult =
+        authed(expected) { handle -> nativeReply(HarmionNative.saveOriginals(handle, request, descriptors.joinToString(","))) { saveResultFrom(it.getJSONObject("response")) } }
+
+    suspend fun prepareOriginal(id: String, name: String, media: String, data: ByteArray, expected: AuthorizationIdentity): String =
+        authed(expected) { handle -> nativeReply(HarmionNative.prepareOriginal(handle, id, name, media, data)) { it.getJSONObject("response").getString("descriptor") } }
+
+    suspend fun readOriginal(id: String, size: Int, expected: AuthorizationIdentity? = null): ByteArray {
+        require(size in 0..10 * 1024 * 1024)
+        return authed(expected) { handle ->
+            val bytes = ByteArray(size)
+            nativeReply(HarmionNative.readOriginal(handle, id, bytes)) { bytes }
+        }
+    }
+
     suspend fun get(contentId: String): JSONObject = getAuthed(contentId, null)
 
     /** Reads only under [expected], including any retry after refreshing the access token. */

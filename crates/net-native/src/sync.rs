@@ -260,6 +260,93 @@ async fn sync_round<S: Store + Send + 'static>(
             }
         }
     }
+    let mut after = None;
+    loop {
+        let PeerReply::OriginalList(items) =
+            original_exchange(transport, local, &peer, PeerCommand::OriginalList { after }).await?
+        else {
+            return Err(Error::InvalidResponse);
+        };
+        let last = items.len() < MAX_PAGE_ENTRIES;
+        for (hash, size) in items {
+            if after.is_some_and(|prev| prev >= hash)
+                || size as usize > harmion_node::attachments::MAX_ORIGINAL_BYTES
+            {
+                return Err(Error::InvalidResponse);
+            }
+            after = Some(hash);
+            if !store
+                .run(move |s| s.transaction(|tx| tx.has_original(&hash)))
+                .await?
+            {
+                fetch_original(store, transport, node, hash, size as usize).await?;
+            }
+        }
+        if last {
+            break;
+        }
+    }
+    let mut after = None;
+    loop {
+        let offered = store
+            .run(move |s| {
+                s.transaction(|tx| {
+                    membership::active_peer(tx, node)?;
+                    tx.original_list(after)
+                })
+            })
+            .await?;
+        if offered.is_empty() {
+            break;
+        }
+        let PeerReply::OriginalNeeded(needed) = original_exchange(
+            transport,
+            local,
+            &peer,
+            PeerCommand::OriginalOffer(offered.iter().map(|(hash, _)| *hash).collect()),
+        )
+        .await?
+        else {
+            return Err(Error::InvalidResponse);
+        };
+        for (hash, size, next) in harmion_node::attachments::requested_originals(&offered, needed)?
+        {
+            for part in next..(size as usize).div_ceil(ORIGINAL_CHUNK_BYTES).max(1) as u32 {
+                let expected = peer.clone();
+                let bytes = store
+                    .run(move |s| {
+                        s.transaction(|tx| {
+                            if membership::active_peer(tx, node)? != expected {
+                                return Err(harmion_node::Error::Unauthenticated);
+                            }
+                            tx.original_chunk(&hash, part)?
+                                .ok_or(harmion_node::Error::NotFound)
+                        })
+                    })
+                    .await?;
+                if original_exchange(
+                    transport,
+                    local,
+                    &peer,
+                    PeerCommand::OriginalPut {
+                        hash,
+                        size,
+                        part,
+                        bytes,
+                    },
+                )
+                .await?
+                    != PeerReply::OriginalAccepted
+                {
+                    return Err(Error::InvalidResponse);
+                }
+            }
+        }
+        after = offered.last().map(|(hash, _)| *hash);
+        if offered.len() < MAX_PAGE_ENTRIES {
+            break;
+        }
+    }
     let observation = sync_status::Observation {
         local_epoch: local.epoch,
         acknowledged_through: upload,
@@ -291,3 +378,77 @@ async fn sync_round<S: Store + Send + 'static>(
 
 #[cfg(test)]
 mod cancellation_tests;
+
+/// Pull an original described by replicated metadata from an approved peer.
+/// Partial data is private until the final hash matches. A missing first chunk lets the caller try another peer.
+pub async fn fetch_original<S: Store + Send + 'static>(
+    store: &SharedStore<S>,
+    transport: &(impl PeerTransport + ?Sized),
+    node: NodeId,
+    hash: [u8; 32],
+    size: usize,
+) -> Result<bool, Error> {
+    use harmion_node::attachments;
+    if size > attachments::MAX_ORIGINAL_BYTES {
+        return Err(Error::InvalidResponse);
+    }
+    let (local, peer) = store
+        .run(move |s| s.transaction(|tx| Ok((tx.identity(), membership::active_peer(tx, node)?))))
+        .await?;
+    let stream = harmion_node::storage::OriginalStream {
+        peer: node,
+        pulling: true,
+    };
+    let next = store
+        .run(move |s| s.transaction(|tx| tx.original_next_part(stream, &hash)))
+        .await?;
+    let count = size.div_ceil(ORIGINAL_CHUNK_BYTES).max(1) as u32;
+    for part in (if next < count { next } else { 0 })..count {
+        let reply = original_exchange(
+            transport,
+            local,
+            &peer,
+            PeerCommand::OriginalChunk { hash, part },
+        )
+        .await?;
+        let chunk = match reply {
+            PeerReply::OriginalMissing if part == 0 => return Ok(false),
+            PeerReply::OriginalChunk(chunk) => chunk,
+            _ => return Err(Error::InvalidResponse),
+        };
+        let expected = peer.clone();
+        let accepted = store
+            .run(move |s| {
+                s.transaction(|tx| {
+                    if membership::active_peer(tx, node)? != expected {
+                        return Err(harmion_node::Error::Unauthenticated);
+                    }
+                    attachments::receive_chunk(tx, stream, hash, size as u32, part, &chunk)
+                })
+            })
+            .await?;
+        if !accepted {
+            return Err(Error::InvalidResponse);
+        }
+    }
+    Ok(true)
+}
+
+/// The signed transport's challenge limiter refills between attempts. Keep the
+/// current inventory page and chunk in hand during a short capacity backoff.
+async fn original_exchange(
+    transport: &(impl PeerTransport + ?Sized),
+    local: Identity,
+    peer: &Peer,
+    command: PeerCommand,
+) -> Result<PeerReply, Error> {
+    for attempt in 0..=3 {
+        match transport.exchange(local, peer, command.clone()).await {
+            Err(Error::Capacity) if attempt < 3 => {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}

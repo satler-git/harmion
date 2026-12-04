@@ -463,223 +463,246 @@ pub fn save_with_outcome(
     credential: &Credential,
     request: &SaveRequest,
 ) -> Result<(SaveResult, bool), Error> {
-    store.transaction(|tx| {
-        let principal = authenticate(tx, credential, host.now_micros())?;
-        let grants = &principal.app.grants;
-        let bytes = encode_save_request(request)?;
-        if let Some(result) = tx.request(principal.app.id, request.request_id)? {
-            if result.request != bytes {
-                return Err(Error::RequestIdReuse);
+    store.transaction(|tx| save_in_transaction(tx, host, credential, request, SaveMode::Content))
+}
+
+pub(crate) enum SaveMode {
+    Content,
+    /// The page receipt identifies the entire batch, and a new page edit must
+    /// leave a conflict-free snapshot, including fields hidden from the caller.
+    AttachmentPage([u8; 32]),
+}
+
+pub(crate) fn save_in_transaction(
+    tx: &mut dyn Transaction,
+    host: &mut impl Host,
+    credential: &Credential,
+    request: &SaveRequest,
+    mode: SaveMode,
+) -> Result<(SaveResult, bool), Error> {
+    let principal = authenticate(tx, credential, host.now_micros())?;
+    let grants = &principal.app.grants;
+    let bytes = match mode {
+        SaveMode::Content => encode_save_request(request)?,
+        SaveMode::AttachmentPage(hash) => hash.to_vec(),
+    };
+    if let Some(result) = tx.request(principal.app.id, request.request_id)? {
+        if result.request != bytes {
+            return Err(Error::RequestIdReuse);
+        }
+        // No new write. Reauthorize response content against both saved and current kinds.
+        let graph = read_content_graph(tx, request.content_id)?;
+        return Ok((
+            save_response(tx, &graph, &result, request.content_id, grants)?,
+            false,
+        ));
+    }
+    // Only a write-capable app may create a new update. Check before the
+    // history is materialized and reject an oversized history up front.
+    if grants.write.is_none() {
+        return Err(Error::Forbidden);
+    }
+    if tx.content_history_bytes(request.content_id)? > MAX_CONTENT_HISTORY_BYTES {
+        return Err(Error::ResponseTooLarge);
+    }
+    let mut graph = read_content_graph(tx, request.content_id)?;
+    let before = graph.snapshot(request.content_id);
+    if let Some(snapshot) = &before
+        && !grants.can_write(&snapshot.content)
+    {
+        return Err(Error::Forbidden);
+    }
+    let fixed = request
+        .command
+        .token()
+        .map(|token| token_snapshot(tx, &graph, token, request.content_id))
+        .transpose()?;
+    let update_id = UpdateId(host.random_bytes()?);
+    let mut update = Update {
+        format_version: 1,
+        cluster_id: tx.identity().cluster,
+        content_id: request.content_id,
+        root_id: update_id,
+        update_id,
+        author_node_id: tx.identity().node,
+        edited_at: host.now_micros(),
+        action: Action::Create,
+        basis: BTreeSet::new(),
+        changes: BTreeMap::new(),
+    };
+    if let Some((_, snapshot)) = &fixed {
+        update.basis = snapshot.basis.clone();
+        update.root_id = graph
+            .update(*snapshot.basis.first().ok_or(Error::InvalidToken)?)
+            .ok_or(Error::InvalidToken)?
+            .root_id;
+    }
+    match &request.command {
+        Command::Create { fields } => {
+            if before.is_some() {
+                return Err(Error::InvalidRequest);
             }
-            // No new write. Reauthorize response content against both saved and current kinds.
-            let graph = read_content_graph(tx, request.content_id)?;
-            return Ok((
-                save_response(tx, &graph, &result, request.content_id, grants)?,
-                false,
-            ));
-        }
-        // Only a write-capable app may create a new update. Check before the
-        // history is materialized and reject an oversized history up front.
-        if grants.write.is_none() {
-            return Err(Error::Forbidden);
-        }
-        if tx.content_history_bytes(request.content_id)? > MAX_CONTENT_HISTORY_BYTES {
-            return Err(Error::ResponseTooLarge);
-        }
-        let mut graph = read_content_graph(tx, request.content_id)?;
-        let before = graph.snapshot(request.content_id);
-        if let Some(snapshot) = &before
-            && !grants.can_write(&snapshot.content)
-        {
-            return Err(Error::Forbidden);
-        }
-        let fixed = request
-            .command
-            .token()
-            .map(|token| token_snapshot(tx, &graph, token, request.content_id))
-            .transpose()?;
-        let update_id = UpdateId(host.random_bytes()?);
-        let mut update = Update {
-            format_version: 1,
-            cluster_id: tx.identity().cluster,
-            content_id: request.content_id,
-            root_id: update_id,
-            update_id,
-            author_node_id: tx.identity().node,
-            edited_at: host.now_micros(),
-            action: Action::Create,
-            basis: BTreeSet::new(),
-            changes: BTreeMap::new(),
-        };
-        if let Some((_, snapshot)) = &fixed {
-            update.basis = snapshot.basis.clone();
-            update.root_id = graph
-                .update(*snapshot.basis.first().ok_or(Error::InvalidToken)?)
-                .ok_or(Error::InvalidToken)?
-                .root_id;
-        }
-        match &request.command {
-            Command::Create { fields } => {
-                if before.is_some() {
-                    return Err(Error::InvalidRequest);
-                }
-                update.changes = fields
-                    .iter()
-                    .map(|(field, value)| {
-                        (
-                            field.clone(),
-                            Change {
-                                value: value.clone(),
-                                replaces: BTreeSet::new(),
-                            },
-                        )
-                    })
-                    .collect();
-            }
-            Command::Edit { fields, .. } => {
-                let (purpose, snapshot) = fixed.as_ref().ok_or(Error::InvalidToken)?;
-                if !matches!(purpose, TokenPurpose::Edit | TokenPurpose::Manage) {
-                    return Err(Error::InvalidToken);
-                }
-                if fields.is_empty() {
-                    return Err(Error::InvalidRequest);
-                }
-                update.action = Action::Edit;
-                let parents = snapshot.edit_parents();
-                for (field, value) in fields {
-                    if matches!(field, Field::Kind(_))
-                        && !grants.is_administrator()
-                        && (snapshot
-                            .fields
-                            .get(field)
-                            .is_some_and(FieldState::is_conflicted)
-                            || before
-                                .as_ref()
-                                .and_then(|s| s.fields.get(field))
-                                .is_some_and(FieldState::is_conflicted))
-                    {
-                        return Err(Error::Forbidden);
-                    }
-                    update.changes.insert(
+            update.changes = fields
+                .iter()
+                .map(|(field, value)| {
+                    (
                         field.clone(),
                         Change {
                             value: value.clone(),
-                            replaces: parents.get(field).cloned().unwrap_or_default(),
+                            replaces: BTreeSet::new(),
                         },
-                    );
-                }
+                    )
+                })
+                .collect();
+        }
+        Command::Edit { fields, .. } => {
+            let (purpose, snapshot) = fixed.as_ref().ok_or(Error::InvalidToken)?;
+            if !matches!(purpose, TokenPurpose::Edit | TokenPurpose::Manage) {
+                return Err(Error::InvalidToken);
             }
-            Command::Resolve { .. } | Command::Select { .. } => {
-                let (purpose, snapshot) = fixed.as_ref().ok_or(Error::InvalidToken)?;
-                if !matches!(purpose, TokenPurpose::Resolve | TokenPurpose::Manage) {
-                    return Err(Error::InvalidToken);
-                }
-                let changes = match &request.command {
-                    Command::Resolve { changes, .. } => changes.clone(),
-                    Command::Select { selections, .. } => selections
-                        .iter()
-                        .map(|(field, selection)| {
-                            if matches!(field, Field::Kind(_)) && !grants.is_administrator() {
-                                return Err(Error::Forbidden);
-                            }
-                            let value = candidate_value(snapshot, field, selection.version)
-                                .filter(|_| selection.replaces.contains(&selection.version))
-                                .ok_or(Error::InvalidRequest)?;
-                            Ok((
-                                field.clone(),
-                                Change {
-                                    value: value.clone(),
-                                    replaces: selection.replaces.clone(),
-                                },
-                            ))
-                        })
-                        .collect::<Result<_, Error>>()?,
-                    _ => unreachable!(),
-                };
-                if changes.is_empty() {
-                    return Err(Error::InvalidRequest);
-                }
-                for (field, change) in &changes {
-                    if matches!(field, Field::Kind(_)) && !grants.is_administrator() {
-                        return Err(Error::Forbidden);
-                    }
-                    let state = snapshot.fields.get(field).ok_or(Error::InvalidRequest)?;
-                    let allowed: BTreeSet<_> = state
-                        .candidates
-                        .iter()
-                        .flat_map(|c| c.versions.iter().copied())
-                        .collect();
-                    if change.replaces.is_empty() || !change.replaces.is_subset(&allowed) {
-                        return Err(Error::InvalidRequest);
-                    }
-                }
-                update.action = Action::Edit;
-                update.changes = changes;
+            if fields.is_empty() {
+                return Err(Error::InvalidRequest);
             }
-            Command::Delete { .. } => {
-                let (_, snapshot) = fixed.as_ref().ok_or(Error::InvalidToken)?;
-                if !grants.is_administrator()
-                    && (snapshot.life == Life::Conflict
-                        || before.as_ref().is_some_and(|s| s.life == Life::Conflict))
+            update.action = Action::Edit;
+            let parents = snapshot.edit_parents();
+            for (field, value) in fields {
+                if matches!(field, Field::Kind(_))
+                    && !grants.is_administrator()
+                    && (snapshot
+                        .fields
+                        .get(field)
+                        .is_some_and(FieldState::is_conflicted)
+                        || before
+                            .as_ref()
+                            .and_then(|s| s.fields.get(field))
+                            .is_some_and(FieldState::is_conflicted))
                 {
                     return Err(Error::Forbidden);
                 }
-                update.action = Action::Delete;
+                update.changes.insert(
+                    field.clone(),
+                    Change {
+                        value: value.clone(),
+                        replaces: parents.get(field).cloned().unwrap_or_default(),
+                    },
+                );
             }
-            Command::Keep { .. } | Command::Restore { .. } | Command::RestoreFrom { .. } => {
-                let (purpose, snapshot) = fixed.as_ref().ok_or(Error::InvalidToken)?;
-                if !grants.is_administrator() {
+        }
+        Command::Resolve { .. } | Command::Select { .. } => {
+            let (purpose, snapshot) = fixed.as_ref().ok_or(Error::InvalidToken)?;
+            if !matches!(purpose, TokenPurpose::Resolve | TokenPurpose::Manage) {
+                return Err(Error::InvalidToken);
+            }
+            let changes = match &request.command {
+                Command::Resolve { changes, .. } => changes.clone(),
+                Command::Select { selections, .. } => selections
+                    .iter()
+                    .map(|(field, selection)| {
+                        if matches!(field, Field::Kind(_)) && !grants.is_administrator() {
+                            return Err(Error::Forbidden);
+                        }
+                        let value = candidate_value(snapshot, field, selection.version)
+                            .filter(|_| selection.replaces.contains(&selection.version))
+                            .ok_or(Error::InvalidRequest)?;
+                        Ok((
+                            field.clone(),
+                            Change {
+                                value: value.clone(),
+                                replaces: selection.replaces.clone(),
+                            },
+                        ))
+                    })
+                    .collect::<Result<_, Error>>()?,
+                _ => unreachable!(),
+            };
+            if changes.is_empty() {
+                return Err(Error::InvalidRequest);
+            }
+            for (field, change) in &changes {
+                if matches!(field, Field::Kind(_)) && !grants.is_administrator() {
                     return Err(Error::Forbidden);
                 }
-                if *purpose != TokenPurpose::Manage {
-                    return Err(Error::InvalidToken);
-                }
-                match &request.command {
-                    Command::Restore { fields, .. } => {
-                        update.action = Action::Restore;
-                        update.changes = graph.restore_changes(&update.basis, fields.clone())?;
-                    }
-                    Command::RestoreFrom { body, fields, .. } => {
-                        let mut values = BTreeMap::from([(Field::Body, Value::Body(body.clone()))]);
-                        for (field, version) in fields {
-                            let value = candidate_value(snapshot, field, *version)
-                                .ok_or(Error::InvalidRequest)?;
-                            values.insert(field.clone(), value.clone());
-                        }
-                        update.action = Action::Restore;
-                        update.changes = graph.restore_changes(&update.basis, values)?;
-                    }
-                    _ => update.action = Action::Keep,
+                let state = snapshot.fields.get(field).ok_or(Error::InvalidRequest)?;
+                let allowed: BTreeSet<_> = state
+                    .candidates
+                    .iter()
+                    .flat_map(|c| c.versions.iter().copied())
+                    .collect();
+                if change.replaces.is_empty() || !change.replaces.is_subset(&allowed) {
+                    return Err(Error::InvalidRequest);
                 }
             }
+            update.action = Action::Edit;
+            update.changes = changes;
         }
-        let record = Record::from_update(update)?;
-        if tx.accepted_record(update_id)?.is_some() {
-            return Err(Error::Domain(harmion_domain::Error::IdMismatch));
+        Command::Delete { .. } => {
+            let (_, snapshot) = fixed.as_ref().ok_or(Error::InvalidToken)?;
+            if !grants.is_administrator()
+                && (snapshot.life == Life::Conflict
+                    || before.as_ref().is_some_and(|s| s.life == Life::Conflict))
+            {
+                return Err(Error::Forbidden);
+            }
+            update.action = Action::Delete;
         }
-        if graph.accept(record.update().clone())? != Acceptance::Inserted {
-            return Err(Error::InvalidRequest);
+        Command::Keep { .. } | Command::Restore { .. } | Command::RestoreFrom { .. } => {
+            let (purpose, snapshot) = fixed.as_ref().ok_or(Error::InvalidToken)?;
+            if !grants.is_administrator() {
+                return Err(Error::Forbidden);
+            }
+            if *purpose != TokenPurpose::Manage {
+                return Err(Error::InvalidToken);
+            }
+            match &request.command {
+                Command::Restore { fields, .. } => {
+                    update.action = Action::Restore;
+                    update.changes = graph.restore_changes(&update.basis, fields.clone())?;
+                }
+                Command::RestoreFrom { body, fields, .. } => {
+                    let mut values = BTreeMap::from([(Field::Body, Value::Body(body.clone()))]);
+                    for (field, version) in fields {
+                        let value = candidate_value(snapshot, field, *version)
+                            .ok_or(Error::InvalidRequest)?;
+                        values.insert(field.clone(), value.clone());
+                    }
+                    update.action = Action::Restore;
+                    update.changes = graph.restore_changes(&update.basis, values)?;
+                }
+                _ => update.action = Action::Keep,
+            }
         }
-        let after = graph.snapshot(request.content_id).ok_or(Error::NotFound)?;
-        if !grants.can_write(&after.content) {
-            return Err(Error::Forbidden);
-        }
-        tx.append(&record)?;
-        tx.put_search_projection(&after)?;
-        let token = mint_token(tx, host, &after, TokenPurpose::Edit)?;
-        let result = RequestResult {
-            request: bytes,
-            update_id,
-            snapshot_token: token,
-            return_view: after.life != Life::Deleted && grants.can_read(&after.content),
-            created_at: host.now_micros(),
-        };
-        tx.insert_request(principal.app.id, request.request_id, &result)?;
-        Ok((
-            save_response(tx, &graph, &result, request.content_id, grants)?,
-            true,
-        ))
-    })
+    }
+    let record = Record::from_update(update)?;
+    if tx.accepted_record(update_id)?.is_some() {
+        return Err(Error::Domain(harmion_domain::Error::IdMismatch));
+    }
+    if graph.accept(record.update().clone())? != Acceptance::Inserted {
+        return Err(Error::InvalidRequest);
+    }
+    let after = graph.snapshot(request.content_id).ok_or(Error::NotFound)?;
+    if !grants.can_write(&after.content) {
+        return Err(Error::Forbidden);
+    }
+    if matches!(mode, SaveMode::AttachmentPage(_))
+        && (after.life != Life::Live || after.fields.values().any(FieldState::is_conflicted))
+    {
+        return Err(Error::InvalidRequest);
+    }
+    tx.append(&record)?;
+    tx.put_search_projection(&after)?;
+    let token = mint_token(tx, host, &after, TokenPurpose::Edit)?;
+    let result = RequestResult {
+        request: bytes,
+        update_id,
+        snapshot_token: token,
+        return_view: after.life != Life::Deleted && grants.can_read(&after.content),
+        created_at: host.now_micros(),
+    };
+    tx.insert_request(principal.app.id, request.request_id, &result)?;
+    Ok((
+        save_response(tx, &graph, &result, request.content_id, grants)?,
+        true,
+    ))
 }
 
 /// Lists app credentials for the management surface. Reading the list requires

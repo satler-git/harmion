@@ -32,3 +32,5 @@ Content ID と更新 ID は32バイトを小文字の16進で表した文字列�
 ネイティブ daemon は同時に1件の Export を受け付ける。既に転送中なら HTTP 429。転送中に読み取りが失敗した場合や資格情報が失効した場合は、転送を終了する。
 
 レスポンスは `application/x-ndjson`。先頭の `header` は `format`、`version`、`scope` を持ち、次にメタデータと同じデータ行が続く。本文行だけは `file` に代えて `text` に本文を載せる。末尾の `end` はデータ行数 `records` を持つ。クライアントは1行あたり最大8 MiBを読み、`end` と行数、レスポンスの終端を確認する。
+
+ノードは Content の現在の `attachment.hash` 候補ごとに原本を一度出力する。`original_chunk` は `hash`、バイト位置 `offset`、総バイト数 `size`、最大64 KiB分の小文字16進文字列 `hex` を持つ。チャンクは連続し、空の原本も1行を占める。未取得なら `original_missing` に hash を記録する。ディレクトリ出力は長さ・SHA-256を検証し、`originals/<hash>` と対応するメタデータ行を保存する。manifest の `original_files` と `missing_originals` はそれぞれの件数。

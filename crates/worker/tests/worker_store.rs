@@ -748,3 +748,91 @@ fn latest_cursor_tracks_the_most_recent_write() {
         })
         .unwrap();
 }
+
+#[test]
+fn attachment_originals_round_trip_across_worker_reopen() {
+    use harmion_node::attachments::{MAX_ORIGINAL_BYTES, read, register};
+    let mut test = Test::new();
+    for size in [0, MAX_ORIGINAL_BYTES] {
+        let bytes: Vec<_> = (0..size).map(|index| (index % 251) as u8).collect();
+        assert!(register(&mut test.store, &bytes, Some([0; 32])).is_err());
+        let hash = register(&mut test.store, &bytes, None).unwrap();
+        test.reopen();
+        assert_eq!(read(&mut test.store, &hash).unwrap(), Some(bytes));
+    }
+}
+
+#[test]
+fn signed_peer_reads_original_in_bounded_parts() {
+    use harmion_node::attachments::register;
+    let mut test = Test::new();
+    let mut bytes = vec![23; harmion_protocol::ORIGINAL_CHUNK_BYTES];
+    bytes.extend([1, 2, 3]);
+    let hash = register(&mut test.store, &bytes, None).unwrap();
+    for (part, chunk) in bytes
+        .chunks(harmion_protocol::ORIGINAL_CHUNK_BYTES)
+        .enumerate()
+    {
+        assert_eq!(
+            test.exchange(
+                PeerCommand::OriginalChunk {
+                    hash,
+                    part: part as u32
+                },
+                100 + part as i64
+            ),
+            PeerReply::OriginalChunk(chunk.to_vec())
+        );
+    }
+    assert_eq!(
+        test.exchange(
+            PeerCommand::OriginalChunk {
+                hash: [0; 32],
+                part: 0
+            },
+            110
+        ),
+        PeerReply::OriginalMissing
+    );
+}
+
+#[test]
+fn worker_receives_a_multi_chunk_original_and_skips_it_on_next_offer() {
+    use harmion_node::attachments;
+    let mut test = Test::new();
+    let mut src = harmion_store_sqlite::SqliteStore::open(":memory:", identity()).unwrap();
+    let bytes = vec![19; harmion_protocol::ORIGINAL_CHUNK_BYTES + 5];
+    let hash = attachments::register(&mut src, &bytes, None).unwrap();
+    let offer = PeerCommand::OriginalOffer(vec![hash]);
+    assert_eq!(
+        test.exchange(offer.clone(), 100),
+        PeerReply::OriginalNeeded(vec![(hash, 0)])
+    );
+    for (i, chunk) in bytes
+        .chunks(harmion_protocol::ORIGINAL_CHUNK_BYTES)
+        .enumerate()
+    {
+        assert!(attachments::read(&mut test.store, &hash).unwrap().is_none());
+        assert_eq!(
+            test.exchange(
+                PeerCommand::OriginalPut {
+                    hash,
+                    size: bytes.len() as u32,
+                    part: i as u32,
+                    bytes: chunk.to_vec()
+                },
+                101 + i as i64
+            ),
+            PeerReply::OriginalAccepted
+        );
+        test.reopen();
+    }
+    assert_eq!(
+        attachments::read(&mut test.store, &hash).unwrap(),
+        Some(bytes)
+    );
+    assert_eq!(
+        test.exchange(offer, 110),
+        PeerReply::OriginalNeeded(Vec::new())
+    );
+}

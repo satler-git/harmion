@@ -1179,3 +1179,74 @@ pub fn parse_template(body: String) -> TemplateContent {
             .collect(),
     }
 }
+
+fn svg_fonts() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
+    use std::sync::{Arc, OnceLock};
+    static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut fonts = resvg::usvg::fontdb::Database::new();
+            #[cfg(target_os = "android")]
+            {
+                fonts.load_fonts_dir("/system/fonts");
+                fonts.set_sans_serif_family("Roboto");
+                fonts.set_serif_family("Noto Serif");
+                fonts.set_monospace_family("Droid Sans Mono");
+            }
+            #[cfg(not(target_os = "android"))]
+            fonts.load_system_fonts();
+            Arc::new(fonts)
+        })
+        .clone()
+}
+
+/// Produce a bounded preview without resolving URLs, files, or nested images.
+#[uniffi::export]
+pub fn svg_preview(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    if bytes.len() > 10 * 1024 * 1024 {
+        return None;
+    }
+    let select_font = resvg::usvg::FontResolver::default_font_selector();
+    let options = resvg::usvg::Options {
+        font_resolver: resvg::usvg::FontResolver {
+            select_font: Box::new(move |font, database| {
+                if database.is_empty() {
+                    *database = svg_fonts();
+                }
+                select_font(font, database)
+            }),
+            ..Default::default()
+        },
+        font_family: "sans-serif".to_owned(),
+        image_href_resolver: resvg::usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            resolve_data: Box::new(|_, _, _| None),
+        },
+        ..Default::default()
+    };
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let tree = resvg::usvg::Tree::from_str(text, &options).ok()?;
+    let size = tree.size();
+    let scale = (1280.0 / size.width().max(size.height())).min(1.0);
+    let mut pixmap = tiny_skia::Pixmap::new(
+        (size.width() * scale).ceil() as u32,
+        (size.height() * scale).ceil() as u32,
+    )?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    pixmap.encode_png().ok()
+}
+
+#[cfg(test)]
+mod svg_text_tests {
+    #[test]
+    fn renders_text_only_diagram_labels() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><text x="2" y="28" font-family="sans-serif" font-size="24">Folio</text></svg>"#;
+        let png = super::svg_preview(svg.as_bytes().to_vec()).unwrap();
+        let image = tiny_skia::Pixmap::decode_png(&png).unwrap();
+        assert!(image.pixels().iter().any(|p| p.alpha() > 0));
+    }
+}

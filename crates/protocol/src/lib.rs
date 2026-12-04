@@ -33,8 +33,12 @@ pub mod resolution;
 pub mod subscription;
 pub mod sync_status;
 pub use peer::{
-    LogEntry, LogEpoch, MAX_PAGE_ENTRIES, MAX_PAGE_RECORD_BYTES, MAX_PEER_BYTES, Page, PeerCommand,
-    PeerReply, PeerRequest, PeerResponse, Rejection, decode_peer_request, decode_peer_response,
-    encode_peer_request, encode_peer_response,
+    LogEntry, LogEpoch, MAX_PAGE_ENTRIES, MAX_PAGE_RECORD_BYTES, MAX_PEER_BYTES,
+    ORIGINAL_CHUNK_BYTES, Page, PeerCommand, PeerReply, PeerRequest, PeerResponse, Rejection,
+    decode_peer_request, decode_peer_response, encode_peer_request, encode_peer_response,
 };
 pub use record::{CodecError, MAX_DEPTH, MAX_ITEMS, MAX_RECORD_BYTES, Record, decode, encode};
+
+/// App transport limits for a binary original and its bounded upload descriptor.
+pub const MAX_ORIGINAL_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_ORIGINAL_UPLOAD: usize = MAX_ORIGINAL_BYTES + 36 + 1024 + 128;

@@ -145,4 +145,9 @@
     <string name="embed_kind_snippet">スニペット</string>
     <string name="embed_kind_query">条件</string>
     <string name="embed_kind_interpreter">解釈</string>
+    <string name="original_image">画像</string>
+    <string name="original_insert">画像を挿入</string>
+    <string name="original_retry">画像を再読み込み</string>
+    <string name="original_failed">画像を追加できませんでした</string>
+    <string name="original_large">画像は10 MiBまでです</string>
 </resources>

@@ -431,8 +431,19 @@ export class Node {
       peer,
       false,
     );
+    if (result.pending) {
+      const schedule = (await this.storage.get("sync/schedule")) ?? {};
+      schedule[peer] = { ...schedule[peer], pending: true, next: Date.now() + 4000 };
+      await this.storage.put("sync/schedule", schedule);
+      await this.wakeAt(schedule[peer].next);
+    }
     await this.storage.sync();
     return Response.json(result);
+  }
+
+  async wakeAt(time) {
+    const alarm = await this.storage.getAlarm();
+    if (alarm === null || alarm > time) await this.storage.setAlarm(time);
   }
 
   async alarmNow(request) {
@@ -447,7 +458,7 @@ export class Node {
       const previous = globalThis.__harmionDo;
       globalThis.__harmionDo = this;
       try {
-        await this.scheduledSync();
+        await this.scheduledSync(Number(this.env.SYNC_INTERVAL_MS ?? "0") === 0);
       } catch (error) {
         console.error("scheduled sync failed", error);
       } finally {
@@ -455,12 +466,12 @@ export class Node {
       }
       const interval = Number(this.env.SYNC_INTERVAL_MS ?? "0");
       if (interval > 0) {
-        await this.state.storage.setAlarm(Date.now() + interval);
+        await this.wakeAt(Date.now() + interval);
       }
     });
   }
 
-  async scheduledSync() {
+  async scheduledSync(pendingOnly = false) {
     const now = Date.now();
     const storedSchedule = await this.storage.get("sync/schedule");
     const schedule =
@@ -475,9 +486,12 @@ export class Node {
     const due = [];
     for (const peer of peers) {
       const entry = schedule[peer] ?? { failures: 0, next: 0 };
+      if (pendingOnly && !entry.pending) continue;
       if (entry.next <= now) due.push(peer);
+      else if (entry.pending) await this.wakeAt(entry.next);
     }
     if (due.length === 0) return { results: [] };
+    due.sort((a, b) => (schedule[a]?.last_at ?? 0) - (schedule[b]?.last_at ?? 0));
     const results = await rust.outbound_sync_list(
       this.env.CLUSTER,
       this.env.NODE_ID,
@@ -489,16 +503,23 @@ export class Node {
     for (const result of results) {
       const entry = schedule[result.peer] ?? { failures: 0, next: 0 };
       entry.last_at = now;
-      entry.last_ok = result.ok;
-      if (result.ok) {
+      if (result.pending) {
+        entry.pending = true;
+        entry.next = Date.now() + 4000;
+      } else if (result.ok) {
+        entry.pending = false;
+        entry.last_ok = true;
         entry.failures = 0;
         entry.next = now + Number(this.env.SYNC_INTERVAL_MS ?? "300000");
       } else {
-        entry.failures += 1;
+        entry.last_ok = false;
+        entry.failures = (entry.failures ?? 0) + 1;
         entry.next = now + Math.min(1800000, 1000 * 2 ** Math.min(entry.failures, 10));
       }
       schedule[result.peer] = entry;
+      if (entry.pending) await this.wakeAt(entry.next);
     }
+    if (results.length < due.length) await this.wakeAt(Date.now() + 4000);
     await this.storage.put("sync/schedule", schedule);
     await this.storage.sync();
     return { results };

@@ -741,3 +741,17 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - 管理画面: 「接続済み」は `active` の完了要求（と承認済み）だけにし、系列を失った完了要求は「接続履歴」へ「失効」として出す。既存の使えない2件も自動で失効側に落ちる。履歴は7日で prune される。[Apps.svelte](../../apps/admin/ui/src/pages/Apps.svelte)・[Admin Connections](../../apps/admin/ui/src/pages/Connections.svelte)・[format.ts](../../apps/admin/ui/src/lib/format.ts)
 - 検証: `cargo fmt --all`、clippy（net-native・node・store-sqlite・worker・mote、`-D warnings`）、`cargo test -p harmion-store-sqlite --test application replaying`（family の有無を含む）、`cargo test -p harmion-net-native connection_json`、`npm run check`（0 errors）、`npm run build`、`nix build .#mote-hud .#harmiond` が成功。`harmion connect-list` で現行 Mote が active、旧 Mote（family なし）が inactive になることを確認した。
 - 残り: 管理画面の実表示はセッションがロック中だったため未確認。`harmion-admin run main` で開いて「アプリ」の接続済み／履歴を確認する。既存の失効した接続要求は履歴に残り、7日で消える。即時削除の導線は未追加。
+
+## 2026-12-03 — C-9 / W-5 Folio Android の画像添付
+
+API 36 の隔離したエミュレータで、通常の wiki 読み書き権限を承認し、デイリーのページメニューから端末内の SVG を挿入した。ノードへの保存失敗時は原本と本文が下書きに残り、ノード更新後に同じ下書きを保存できた。SQLite の原本は1件、保存済みの下書き用原本は0件。Folio の再起動後に本文中の SVG を表示し、中央と背景の画素が元ファイルの指定色と一致することを確認した。
+
+HTTPS App API のテストは通常アプリの原本登録・一括保存・取得と、失敗時のロールバック、再送、所有者 Export を通す。native と Worker の同期を検証するテストには、一方だけが接続を開始して双方の原本を複製するケースがある。
+
+同じラウンドで同期した送信元を停止し、受信ノード側で複製済み Content の ID から原本を取得するテストも通した。Android は arm64-v8a・x86_64 向け release ビルド、Folio・SDK の単体テストを実行した。Worker はローカルのストア・同期テストと wasm32 ビルドで確認した。
+
+## 2026-12-04 — C-9 / W-5 画像添付のレビュー修正
+
+Worker の同期テストで双方に別々の 10 MiB の原本を置き、署名付き交換 25 回ごとにストアを開き直した。送受信とも最後の保存済みチャンクの続きから再開し、両方の原本が一致した。ローカル workerd とネイティブノード間では TLS 経由のレコードの送受信を確認した。
+
+App API では原本が欠けている要求、再送時に画像情報を変更した要求、読取権限がない書き手からの競合する保存要求を検査した。Folio の描画テストではテキストだけの SVG が可視画素を持つことを確認した。

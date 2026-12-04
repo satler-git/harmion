@@ -739,3 +739,31 @@ fn fixed_high_multiple_pages_and_concurrent_connections_use_durable_cursor() {
     transfer(&mut a, &mut b);
     assert_eq!(count(&mut b), 131);
 }
+
+#[test]
+fn attachment_originals_survive_backup_and_enforce_size_limit() {
+    let directory = Directory::new();
+    let mut source = directory.store(1);
+    let bytes = vec![0x42; 10 * 1024 * 1024];
+    let hash = harmion_node::attachments::register(&mut source, &bytes, None).unwrap();
+    assert_eq!(
+        harmion_node::attachments::register(&mut source, &bytes, None).unwrap(),
+        hash
+    );
+    assert!(
+        harmion_node::attachments::register(&mut source, &vec![0; bytes.len() + 1], None).is_err()
+    );
+    assert!(
+        harmion_node::attachments::read(&mut source, &[0; 32])
+            .unwrap()
+            .is_none()
+    );
+    let mut target = directory.store(2);
+    target
+        .restore_backup(&directory.path("1.db"), source.identity())
+        .unwrap();
+    assert_eq!(
+        harmion_node::attachments::read(&mut target, &hash).unwrap(),
+        Some(bytes)
+    );
+}

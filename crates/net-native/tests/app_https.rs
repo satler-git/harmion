@@ -146,7 +146,11 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         )
         .await
         .unwrap();
-    let reader = Client::new(info, unhex(issued["credential"].as_str().unwrap()).unwrap()).unwrap();
+    let reader = Client::new(
+        info.clone(),
+        unhex(issued["credential"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
     assert!(matches!(
         reader.call("metrics", &[]).await,
         Err(harmion_client::Error::Http(403))
@@ -330,6 +334,178 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         reader.get(oversized).await,
         Err(harmion_client::Error::Http(401))
     ));
+    // The page edit and image creation share one receipt boundary. A rejected
+    // descriptor must leave the previous body intact, and replay is harmless.
+    let image = ContentId([190; 32]);
+    let bytes = b"image bytes";
+    let mut upload = image.0.to_vec();
+    upload.extend(5_u16.to_be_bytes());
+    upload.extend(9_u16.to_be_bytes());
+    upload.extend(b"a.pngimage/png");
+    upload.extend(bytes);
+    let issued = client
+        .call(
+            "issue-app",
+            &serde_json::to_vec(&IssueAppRequest {
+                grants: GrantSpec {
+                    read: Some(FilterSpec::All),
+                    write: Some(FilterSpec::All),
+                    call: false,
+                    provide: false,
+                    provide_names: Vec::new(),
+                    manage_apps: false,
+                    manage_nodes: false,
+                },
+                expires_at: i64::MAX.to_string(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let writer = Client::new(info, unhex(issued["credential"].as_str().unwrap()).unwrap()).unwrap();
+    let descriptor = writer.call("original-prepare", &upload).await.unwrap();
+    let descriptor = unhex_bytes(descriptor["descriptor"].as_str().unwrap(), 8192).unwrap();
+    assert!(client.open_original(image).await.is_err());
+    let current = client.get(content).await.unwrap();
+    let attach = SaveRequest {
+        content_id: content,
+        request_id: RequestId([191; 32]),
+        command: Command::Edit {
+            token: EditToken(unhex(current["edit_token"].as_str().unwrap()).unwrap()),
+            fields: [(
+                Field::Body,
+                Value::Body(format!("![[id:{}]]", hex(&image.0))),
+            )]
+            .into(),
+        },
+    };
+    let batch = |desc: &[u8]| {
+        let mut data = 1_u16.to_be_bytes().to_vec();
+        data.extend((desc.len() as u32).to_be_bytes());
+        data.extend(desc);
+        data.extend(encode_save_request(&attach).unwrap());
+        data
+    };
+    assert!(
+        client
+            .call(
+                "original-commit",
+                &batch(
+                    &encode_save_request(&SaveRequest {
+                        request_id: RequestId([192; 32]),
+                        ..second.clone()
+                    })
+                    .unwrap()
+                )
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        client.get(content).await.unwrap()["content"],
+        current["content"]
+    );
+    // A descriptor can arrive before the corresponding immutable CAS object.
+    // No page update or receipt may escape a failed commit.
+    let mut missing = decode_save_request(&descriptor).unwrap();
+    if let Command::Create { fields } = &mut missing.command {
+        fields.insert(
+            Field::Attribute {
+                namespace: "attachment".into(),
+                key: "hash".into(),
+            },
+            Value::Attribute(AttributeValue::String(hex(&[42; 32]))),
+        );
+    }
+    let missing_batch = batch(&encode_save_request(&missing).unwrap());
+    assert!(
+        writer
+            .call("original-commit", &missing_batch)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        client.get(content).await.unwrap()["content"],
+        current["content"]
+    );
+    let batch = batch(&descriptor);
+    let receipt = writer.call("original-commit", &batch).await.unwrap();
+    assert_eq!(
+        writer.call("original-commit", &batch).await.unwrap(),
+        receipt
+    );
+    assert!(matches!(
+        writer.call("original-commit", &missing_batch).await,
+        Err(harmion_client::Error::Http(409))
+    ));
+    assert_eq!(writer.open_original(image).await.unwrap(), bytes);
+    // Copying readable metadata to another Content must not grant a read of the
+    // same bytes. Only the uploaded bytes can produce a binding for the new ID.
+    let mut copied = decode_save_request(&descriptor).unwrap();
+    copied.content_id = ContentId([193; 32]);
+    copied.request_id = RequestId([194; 32]);
+    writer.save(&copied).await.unwrap();
+    assert!(matches!(
+        writer.open_original(copied.content_id).await,
+        Err(harmion_client::Error::Http(404))
+    ));
+    let mut original = None;
+    client
+        .export(|record| {
+            if record["type"] == "original_chunk" {
+                assert_eq!(record["offset"], 0);
+                assert_eq!(record["size"], bytes.len());
+                original = Some(record["hex"].as_str().unwrap().to_owned());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(original, Some(hex(bytes)));
+    assert!(wrong.open_original(image).await.is_err());
+    // The writer retained an edit token but no longer has read permission.
+    // A conflict visible only in the authoritative graph must roll back.
+    client
+        .call(
+            "change-grants",
+            &serde_json::to_vec(&ChangeGrantsRequest {
+                app_id: issued["app_id"].as_str().unwrap().into(),
+                grants: GrantSpec {
+                    read: None,
+                    write: Some(FilterSpec::All),
+                    call: false,
+                    provide: false,
+                    provide_names: Vec::new(),
+                    manage_apps: false,
+                    manage_nodes: false,
+                },
+                revoked: false,
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let stale = SaveRequest {
+        content_id: content,
+        request_id: RequestId([195; 32]),
+        command: Command::Edit {
+            token: EditToken(unhex(current["edit_token"].as_str().unwrap()).unwrap()),
+            fields: [(Field::Body, Value::Body("stale image edit".into()))].into(),
+        },
+    };
+    let mut stale_batch = 1u16.to_be_bytes().to_vec();
+    stale_batch.extend((descriptor.len() as u32).to_be_bytes());
+    stale_batch.extend(&descriptor);
+    stale_batch.extend(encode_save_request(&stale).unwrap());
+    assert!(matches!(
+        writer.call("original-commit", &stale_batch).await,
+        Err(harmion_client::Error::Http(400))
+    ));
+    assert_eq!(
+        client.get(content).await.unwrap()["content"],
+        receipt["view"]["content"]
+    );
     stop.send(true).unwrap();
     server.await.unwrap().unwrap();
 }

@@ -136,7 +136,9 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
     val body = content.optString("body")
     Page(
         id = id,
-        title = title.ifEmpty { headingOf(body) },
+        title = title.ifEmpty { headingOf(body) }.ifEmpty {
+            attributes.firstOrNull { "attachment" in kinds && it.namespace == "attachment" && it.key == "name" }?.value.orEmpty()
+        },
         body = body,
         kinds = kinds,
         updatedAt = updatedAt,

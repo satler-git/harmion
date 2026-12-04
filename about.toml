@@ -42,3 +42,23 @@ workarounds = ["ring", "rustls"]
 [private]
 # Workspace crates are first-party and are covered by the repository LICENSE.
 ignore = true
+
+# UniFFI is distributed with Folio. Include its upstream license in the APK.
+[uniffi]
+accepted = ["MPL-2.0"]
+[uniffi_bindgen]
+accepted = ["MPL-2.0"]
+[uniffi_core]
+accepted = ["MPL-2.0"]
+[uniffi_internal_macros]
+accepted = ["MPL-2.0"]
+[uniffi_macros]
+accepted = ["MPL-2.0"]
+[uniffi_meta]
+accepted = ["MPL-2.0"]
+[uniffi_parse_rs]
+accepted = ["MPL-2.0"]
+[uniffi_pipeline]
+accepted = ["MPL-2.0"]
+[uniffi_udl]
+accepted = ["MPL-2.0"]

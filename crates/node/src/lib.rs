@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod application;
+pub mod attachments;
 pub mod connect;
 pub mod export;
 pub mod https_peer;

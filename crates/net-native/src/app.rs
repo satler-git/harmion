@@ -400,10 +400,28 @@ async fn respond<S: Store + Send + 'static>(
             ));
         }
     };
-    let body = match Limited::new(request.into_body(), MAX_RECORD_BYTES)
-        .collect()
-        .await
-    {
+    let limit = if operation == "original-prepare" {
+        let Some(auth) = credential.clone() else {
+            return Ok(failure(harmion_node::Error::Unauthenticated.into()));
+        };
+        if let Err(err) = context
+            .store
+            .run(move |db| {
+                let grants = harmion_node::access::permissions(db, &auth, SystemHost.now_micros())?;
+                if grants.write.is_none() {
+                    return Err(harmion_node::Error::Forbidden);
+                }
+                Ok(())
+            })
+            .await
+        {
+            return Ok(failure(err));
+        }
+        MAX_ORIGINAL_UPLOAD
+    } else {
+        MAX_RECORD_BYTES
+    };
+    let body = match Limited::new(request.into_body(), limit).collect().await {
         Ok(body) => body.to_bytes(),
         Err(_) => {
             return Ok(response(
@@ -454,6 +472,33 @@ async fn respond<S: Store + Send + 'static>(
         {
             return Ok(failure(error));
         }
+    }
+    if operation == "original-open" {
+        let outcome = context
+            .store
+            .run(move |s| {
+                harmion_node::attachments::open(
+                    s,
+                    &credential,
+                    SystemHost.now_micros(),
+                    ContentId(id(&body)?),
+                )
+            })
+            .await;
+        return Ok(match outcome {
+            Ok(bytes) => Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/octet-stream")
+                .header("cache-control", "no-store")
+                .header("x-content-type-options", "nosniff")
+                .body(
+                    Full::new(Bytes::from(bytes))
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                )
+                .unwrap(),
+            Err(err) => failure(err),
+        });
     }
     if operation == "export" {
         if !body.is_empty() {
@@ -986,6 +1031,18 @@ async fn dispatch<S: Store + Send + 'static>(
                 let input = application::merge_input(s, &credential, host.now_micros(), request)?;
                 Ok(json!(input))
             },
+            "original-prepare" => {
+                let descriptor = harmion_node::attachments::prepare_image(s, &mut host, &credential, &body)?;
+                Ok(json!({"descriptor": hex(&descriptor)}))
+            }
+            "original-commit" => {
+                let (result, inserted) = harmion_node::attachments::commit(s, &mut host, &credential, &body)?;
+                if inserted {
+                    local_save.notify_one();
+                    changes.send_replace(());
+                }
+                Ok(save_result_json(&result))
+            }
             "save" => {
                 let request = decode_save_request(&body)?;
                 let (result, inserted) = application::save_with_outcome(s, &mut host, &credential, &request)?;
@@ -1042,7 +1099,7 @@ async fn dispatch<S: Store + Send + 'static>(
                     },
                     "permissions" => json!(GrantSpec::from(permissions)),
                     _ => {
-                        let mut methods = vec!["get","query","apps","subscribe","resume","unsubscribe","export","conflicts","inspect","merge-input","save","identity","permissions","capabilities","members","approve","provision-manifest","join","join-recovery","retire","confirm-retirement","dismiss-retirement","trust-recovery-peer","sync","issue-app","change-grants","revoke-self","interpreter-list","interpreter-describe","interpreter-register","interpreter-approve","interpreter-call","interpreter-call-stream","interpreter-cancel"];
+                        let mut methods = vec!["original-open","original-prepare","original-commit","get","query","apps","subscribe","resume","unsubscribe","export","conflicts","inspect","merge-input","save","identity","permissions","capabilities","members","approve","provision-manifest","join","join-recovery","retire","confirm-retirement","dismiss-retirement","trust-recovery-peer","sync","issue-app","change-grants","revoke-self","interpreter-list","interpreter-describe","interpreter-register","interpreter-approve","interpreter-call","interpreter-call-stream","interpreter-cancel"];
                         methods.extend(["metrics", "sync-status", "owner-status", "owner-challenge", "owner-enroll", "owner-revoke", "owner-recover", "owner-rotate-recovery", "owner-enforce"]);
                         if oauth.is_some() { methods.extend(["oauth-register","oauth-consent","oauth-preview"]); }
                         json!({"version":1,"oauth":oauth.is_some(),"query":true,"subscriptions":true,

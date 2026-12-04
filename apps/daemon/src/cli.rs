@@ -10,6 +10,14 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Import a Markdown note and local image embeds into a stopped node.
+    ImportNote {
+        dir: String,
+        vault: std::path::PathBuf,
+        note: std::path::PathBuf,
+        #[arg(long, help = "Stable name for this vault across imports")]
+        source: String,
+    },
     /// Initialize a node directory.
     Init {
         dir: String,

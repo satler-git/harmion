@@ -472,3 +472,70 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_inspect<'local>(
         Ok(api::inspect(handle as u64, &content))
     })
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_prepareOriginal<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    id: JString<'local>,
+    name: JString<'local>,
+    media: JString<'local>,
+    data: jni::objects::JByteArray<'local>,
+) -> JString<'local> {
+    call(&mut env, |env| {
+        if data.len(env)? > harmion_protocol::MAX_ORIGINAL_BYTES {
+            return Ok(api::error_reply("too_large", "attachment exceeds limit"));
+        }
+        Ok(api::prepare_original(
+            handle as u64,
+            &read(env, &id),
+            &read(env, &name),
+            &read(env, &media),
+            &env.convert_byte_array(&data)?,
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_readOriginal<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    id: JString<'local>,
+    output: jni::objects::JByteArray<'local>,
+) -> JString<'local> {
+    call(&mut env, |env| {
+        match api::read_original(handle as u64, &read(env, &id)) {
+            Ok(data) if data.len() == output.len(env)? => {
+                for (i, part) in data.chunks(65536).enumerate() {
+                    let signed: Vec<i8> = part.iter().map(|&b| b as i8).collect();
+                    output.set_region(env, (i * 65536) as i32, &signed)?;
+                }
+                Ok(api::ok(serde_json::json!({})))
+            }
+            Ok(_) => Ok(api::error_reply(
+                "original_changed",
+                "original size changed",
+            )),
+            Err(err) => Ok(err),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_saveOriginals<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    request: JString<'local>,
+    descriptors: JString<'local>,
+) -> JString<'local> {
+    call(&mut env, |env| {
+        Ok(api::save_originals(
+            handle as u64,
+            &read(env, &request),
+            &read(env, &descriptors),
+        ))
+    })
+}

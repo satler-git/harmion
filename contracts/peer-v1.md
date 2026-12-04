@@ -36,6 +36,10 @@ record-v1と同様、整数はbig-endian、IDは32 bytes。seqはu64。末尾byt
 | 5 MembershipCursor | 管理ログのepoch |
 | 6 MembershipPage | 管理ログのepoch、after、固定high |
 | 7 MembershipAccept | 管理証明ページ |
+| 8 OriginalChunk | SHA-256（32 bytes）、先頭を 0 とする u32 チャンク番号 |
+| 9 OriginalList | 開始位置（0 で先頭、1 の後に直前の SHA-256） |
+| 10 OriginalOffer | u32 件数（最大128）、発信側の原本ハッシュ一覧 |
+| 11 OriginalPut | SHA-256、u32 原本サイズ、u32 チャンク番号、u32 チャンク長、bytes |
 
 | response tag | payload |
 |---|---|
@@ -46,6 +50,14 @@ record-v1と同様、整数はbig-endian、IDは32 bytes。seqはu64。末尾byt
 | 4 CursorMismatch | epoch、現在の永続カーソル |
 | 5 Rejected | 失敗したupdate ID、u8理由（依存不足=0、同ID不一致=1、その他不正更新=2） |
 | 6 MembershipPage | 管理証明ページ |
+| 7 OriginalChunk | u32 長、最大 256 KiB の原本 bytes |
+| 8 OriginalMissing | 指定した原本またはチャンクが無い。payload は空 |
+| 9 OriginalList | u32 件数（最大128）、各原本の SHA-256 と u32 サイズ。hash 昇順、開始位置を含まない |
+| 10 OriginalNeeded | u32 件数。offer の順に、未完了の原本の SHA-256 と次に必要な u32 チャンク番号を返す |
+| 11 OriginalAccepted | チャンクの受理。最終チャンクへの応答は全体のサイズ・ハッシュ検証と原本保存の後 |
+
+原本は通常同期で有効なピアから取得する。空の原本は番号 0 の長さ 0 の応答で表す。受信側は原本一覧または送信要求に含まれるサイズ（最大 10 MiB）からチャンク数を決め、全体のサイズと SHA-256 が一致して初めて保存する。旧ピアは未知タグを拒否する。通常同期で相手の原本一覧を取得し、ローカルにない原本を順に取得する。
+発信側は自身の原本もページ単位で提示し、相手が要求したものだけを送る。受信側はピアおよび転送方向ごとに1原本分の連続したチャンクを永続化し、再接続後は次の番号から受信する。番号 0 でその送信元の転送を開始し直す。原本一覧と読み出しには検証が完了したものだけを出す。
 
 ページ: epoch、after、through、high、u32件数、各entryのseq・u32 record byte長・元のrecord bytes。最大128件、record bytes合計4 MiB。境界・順序・現在カーソル・依存を検査し、一部でも失敗すれば全体をrollbackする。Rejectedを返すために失敗トランザクションをcommitしてはならない。構造をdecodeできない入力はHTTP 400、認証・参加資格違反は403、保存失敗は500。
 

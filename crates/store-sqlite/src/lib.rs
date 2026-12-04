@@ -1,5 +1,6 @@
 //! Native SQLite adapter for the node transaction port.
 
+mod attachments;
 mod challenge;
 mod changes;
 mod oauth;
@@ -11,6 +12,7 @@ mod sync_status;
 use harmion_domain::{ClusterId, ContentId, ContentSnapshot, NodeId, UpdateId};
 use harmion_node::identity::{KnownIdentity, Provenance};
 use harmion_node::membership::{Peer, PeerKey};
+use harmion_node::storage::{OriginalScan, OriginalStream};
 use harmion_node::{
     Error,
     access::{App, Filter, Grants},
@@ -313,7 +315,7 @@ impl SqliteStore {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(db)?;
-        if !(0..=21).contains(&version) {
+        if !(0..=22).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
@@ -647,6 +649,12 @@ impl SqliteStore {
             }
             tx.pragma_update(None, "user_version", 21).map_err(db)?;
         }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS original_scans(peer BLOB PRIMARY KEY, pushing INTEGER NOT NULL, after_hash BLOB NOT NULL) WITHOUT ROWID").map_err(db)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS original_incoming(sender BLOB NOT NULL, hash BLOB NOT NULL, part INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(sender,part)) WITHOUT ROWID").map_err(db)?;
+        if version < 22 {
+            attachments::initialize(&tx)?;
+            tx.pragma_update(None, "user_version", 22).map_err(db)?;
+        }
         tx.commit().map_err(db)?;
         Ok(Self {
             connection,
@@ -676,7 +684,7 @@ impl SqliteStore {
         let version: i64 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db)?;
-        if !(1..=21).contains(&version) {
+        if !(1..=22).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
@@ -685,7 +693,15 @@ impl SqliteStore {
         let mut source = SqlTransaction { sql: &tx, identity };
         let high = source.accepted_high()?;
         let restored_at = wall_micros();
-        self.transaction(|destination| {
+        let output = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        {
+            let destination = &mut SqlTransaction {
+                sql: &output,
+                identity: self.identity,
+            };
             if destination.accepted_high()? != 0 {
                 return Err(Error::InvalidRequest);
             }
@@ -700,8 +716,11 @@ impl SqliteStore {
             // restore boundary. Enforce the owner boundary with no credential so
             // R2 fails closed until offline `owner-enroll` re-establishes a key.
             harmion_node::owner::require_rebootstrap(destination, restored_at)?;
-            Ok(())
-        })
+        }
+        if version >= 22 {
+            attachments::restore(&tx, &output)?;
+        }
+        output.commit().map_err(db)
     }
 }
 
@@ -809,6 +828,133 @@ fn all_flag(filter: &Option<Filter>) -> Option<i64> {
 }
 
 impl Transaction for SqlTransaction<'_> {
+    fn original_scan(&mut self, peer: NodeId) -> Result<OriginalScan, Error> {
+        let row = self
+            .sql
+            .query_row(
+                "SELECT pushing,after_hash FROM original_scans WHERE peer=?",
+                [peer.0],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(db)?;
+        let Some((pushing, after)) = row else {
+            return Ok(OriginalScan::default());
+        };
+        Ok(OriginalScan {
+            pushing,
+            after: if after.is_empty() {
+                None
+            } else {
+                Some(after.try_into().map_err(|_| Error::CorruptLog)?)
+            },
+        })
+    }
+    fn set_original_scan(&mut self, peer: NodeId, scan: OriginalScan) -> Result<(), Error> {
+        self.sql
+            .execute(
+                "INSERT OR REPLACE INTO original_scans VALUES (?,?,?)",
+                params![
+                    peer.0,
+                    scan.pushing,
+                    scan.after.as_ref().map_or(&[][..], |h| h.as_slice())
+                ],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+    fn original_next_part(
+        &mut self,
+        stream: OriginalStream,
+        hash: &[u8; 32],
+    ) -> Result<u32, Error> {
+        self.sql
+            .query_row(
+                "SELECT count(*) FROM original_incoming WHERE sender=? AND hash=?",
+                params![stream.storage_key(), hash],
+                |row| row.get(0),
+            )
+            .map_err(db)
+    }
+    fn stage_original_chunk(
+        &mut self,
+        stream: OriginalStream,
+        hash: &[u8; 32],
+        part: u32,
+        bytes: &[u8],
+        last: bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let sender = stream.storage_key();
+        if part == 0 {
+            self.sql
+                .execute("DELETE FROM original_incoming WHERE sender=?", [&sender])
+                .map_err(db)?;
+        }
+        self.sql
+            .execute(
+                "INSERT OR REPLACE INTO original_incoming(sender,hash,part,bytes) VALUES (?,?,?,?)",
+                params![sender, hash, part, bytes],
+            )
+            .map_err(db)?;
+        if !last {
+            return Ok(None);
+        }
+        let mut stmt = self
+            .sql
+            .prepare("SELECT bytes FROM original_incoming WHERE sender=? AND hash=? ORDER BY part")
+            .map_err(db)?;
+        let mut original = Vec::new();
+        let rows = stmt
+            .query_map(params![sender, hash], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(db)?;
+        for row in rows {
+            original.extend(row.map_err(db)?);
+        }
+        self.sql
+            .execute("DELETE FROM original_incoming WHERE sender=?", [&sender])
+            .map_err(db)?;
+        Ok(Some(original))
+    }
+    fn has_original(&mut self, hash: &[u8; 32]) -> Result<bool, Error> {
+        self.sql
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM attachment_originals WHERE hash=?)",
+                [hash],
+                |row| row.get(0),
+            )
+            .map_err(db)
+    }
+    fn original_list(&mut self, after: Option<[u8; 32]>) -> Result<Vec<([u8; 32], u32)>, Error> {
+        let mut stmt=self.sql.prepare("SELECT hash,length(bytes) FROM attachment_originals WHERE hash>? ORDER BY hash LIMIT ?").map_err(db)?;
+        stmt.query_map(
+            params![
+                after.as_ref().map_or(&[][..], |h| h.as_slice()),
+                harmion_protocol::MAX_PAGE_ENTRIES as i64
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(db)?
+        .collect::<Result<_, _>>()
+        .map_err(db)
+    }
+    fn original_chunk(&mut self, hash: &[u8; 32], part: u32) -> Result<Option<Vec<u8>>, Error> {
+        let len = harmion_protocol::ORIGINAL_CHUNK_BYTES as i64;
+        let offset = i64::from(part) * len;
+        self.sql.query_row("SELECT coalesce(substr(bytes,?2+1,?3),x'') FROM attachment_originals WHERE hash=?1 AND (?2=0 OR length(bytes)>?2)",params![hash,offset,len],|row|row.get(0)).optional().map_err(db)
+    }
+    fn insert_original(&mut self, hash: &[u8; 32], bytes: &[u8]) -> Result<(), Error> {
+        attachments::insert(self.sql, hash, bytes)
+    }
+    fn original(&mut self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
+        self.sql
+            .query_row(
+                "SELECT bytes FROM attachment_originals WHERE hash=?1",
+                [hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)
+    }
     fn membership_identity(&mut self) -> Result<Option<Certificate>, Error> {
         let bytes: Option<Vec<u8>> = self
             .sql

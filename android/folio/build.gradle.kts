@@ -50,6 +50,7 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         applicationId = "dev.satler.folio"
         minSdk = 29
         targetSdk = 36

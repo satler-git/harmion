@@ -98,9 +98,10 @@ impl Records {
                 self.ended = true;
                 return Ok(());
             }
-            Some("content" | "body" | "field" | "candidate" | "existence_head" | "deletion")
-                if self.header =>
-            {
+            Some(
+                "content" | "body" | "field" | "candidate" | "existence_head" | "deletion"
+                | "original_chunk" | "original_missing",
+            ) if self.header => {
                 self.count = self.count.checked_add(1).ok_or(Error::InvalidResponse)?;
             }
             _ => return Err(Error::InvalidResponse),

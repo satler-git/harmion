@@ -83,11 +83,10 @@ generate_artifact harmion-admin apps/admin/Cargo.toml
 generate_artifact wiki-gui apps/wiki-gui/Cargo.toml
 generate_artifact mote apps/mote/Cargo.toml
 
-# The Android APKs contain two JNI libraries: the node (crates/android) and the
-# app SDK (crates/client-ffi). Both are native dependencies of the app, so the
-# same file is bundled into the node and Mote AboutLibraries data.
+# Collect the node, SDK and Folio renderer in the shared Android notices.
 generate crates/android/Cargo.toml "$stage/android-node.txt" about-component.hbs
 generate crates/client-ffi/Cargo.toml "$stage/android-sdk.txt" about-component.hbs
+generate crates/folio-ffi/Cargo.toml "$stage/android-folio.txt" about-component.hbs
 mkdir -p "$stage/licenses/android-native"
 {
     echo "Harmion Android native third-party notices"
@@ -104,6 +103,10 @@ mkdir -p "$stage/licenses/android-native"
     echo "crates/client-ffi"
     echo "-----------------"
     cat "$stage/android-sdk.txt"
+    echo
+    echo "crates/folio-ffi"
+    echo "----------------"
+    sed -e 's/[[:space:]]*$//' "$stage/android-folio.txt" | awk 'NF {while (blank > 0) {print ""; blank--}; print; next} {blank++}'
 } > "$stage/licenses/android-native/THIRD-PARTY-NOTICES.txt"
 
 # Add the Rust notices to the AboutLibraries data as one searchable entry. The

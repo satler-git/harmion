@@ -133,7 +133,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
      * editing must survive edits on another page; the single-slot store used to
      * drop it.
      */
-    private val pendingDrafts: MutableMap<String, Draft> = drafts.loadAll().toMutableMap()
+    private val pendingImages = PendingImages(java.io.File(app.noBackupFilesDir, "pending-images")).apply { restore() }
+    private val pendingDrafts = drafts.loadAll().mapValues { (_, draft) ->
+        // Discover originals from versions that kept only a page body in the draft.
+        draft.copy(images = pendingImages.references(draft.body, draft.images))
+    }.toMutableMap()
     private var draftSeq: Long = pendingDrafts.values.maxOfOrNull { it.seq } ?: 0L
     private var retryJob: Job? = null
 
@@ -141,12 +145,76 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             // Restore the last complete subscription snapshot before connecting, so a
             // cold start with the node unreachable still opens the pages on this device.
+            pruneImages(null)
             preloadCache()
             start()
         }
     }
 
-    /** The one condition both the preload and the live cache subscription use. */
+    suspend fun readOriginal(id: String, size: Int, hash: String): ByteArray {
+        val identity = requireNotNull(cachedIdentity)
+        require(size in 0..10 * 1024 * 1024 && hash.matches(Regex("[0-9a-f]{64}")))
+        fun visible() = identity == cachedIdentity && _state.value.index.page(id)?.attributes?.any {
+            it.namespace == "attachment" && it.key == "hash" && it.value == hash
+        } == true
+        check(visible())
+        val dir = java.io.File(originalCache, "${imageScope(identity)}/$id")
+        val file = android.util.AtomicFile(java.io.File(dir, hash))
+        fun matches(bytes: ByteArray) = bytes.size == size &&
+            java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) } == hash
+        val cached = withContext(Dispatchers.IO) {
+            try { file.readFully().takeIf(::matches) } catch (_: java.io.FileNotFoundException) { null }
+        }
+        if (cached != null) { check(visible()); return cached }
+        val bytes = requireNotNull(session).readOriginal(id, size, identity)
+        check(visible())
+        withContext(Dispatchers.IO) {
+            check(matches(bytes))
+            if (dir.mkdirs() || dir.isDirectory) {
+                try {
+                    val stream = file.startWrite()
+                    try { stream.write(bytes); file.finishWrite(stream) }
+                    catch (e: java.io.IOException) { file.failWrite(stream) }
+                } catch (_: java.io.IOException) { /* The live original is still available. */ }
+            }
+        }
+        check(visible())
+        return bytes
+    }
+
+    private val originalCache = java.io.File(app.cacheDir, "originals")
+
+    private fun pruneImages(editingPage: String?) {
+        val unused = pendingImages.unused(pendingDrafts.values, editingPage)
+        if (unused.isNotEmpty()) viewModelScope.launch(Dispatchers.IO) {
+            unused.forEach(pendingImages::delete)
+        }
+    }
+
+    internal suspend fun pendingOriginal(pageId: String, imageId: String): PickedImage? {
+        val identity = cachedIdentity ?: return null
+        val image = pendingImages.find(imageId) ?: return null
+        if (image.scope != imageScope(identity) || _state.value.index.page(pageId) == null) return null
+        return withContext(Dispatchers.IO) {
+            try { pendingImages.read(image) } catch (_: java.io.FileNotFoundException) { null }
+        }?.takeIf { identity == cachedIdentity && _state.value.index.page(pageId) != null }
+    }
+
+    internal suspend fun stageOriginal(pageId: String, image: PickedImage): String {
+        val identity = requireNotNull(cachedIdentity)
+        require(_state.value.open == pageId)
+        val ref = StagedImage(imageScope(identity), pageId, Requests.randomIdHex())
+        try {
+            withContext(Dispatchers.IO) { pendingImages.stage(ref, image) }
+            check(cachedIdentity == identity && _state.value.open == pageId)
+        } catch (e: Throwable) {
+            withContext(Dispatchers.IO + NonCancellable) { pendingImages.delete(ref) }
+            throw e
+        }
+        pendingImages.track(ref)
+        return ref.id
+    }
+
     private fun wikiCondition() = Requests.kindIs(WIKI)
 
     /** Reconnects. [forceAuthorize] opens a fresh approval instead of trusting a stored grant. */
@@ -181,6 +249,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun clearCachedPages() {
         val state = _state.value
+        cachedIdentity = null
         if (!state.cached) return
         _state.value =
             state.copy(
@@ -303,7 +372,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                         // A flow restart can replay the stored copy after a live
                         // snapshot; never let the older file rewind the page set.
                         if (event.live || !_state.value.live) {
-                            paged(event.items).let { pages -> publish(pages, live = event.live) }
+                            paged(event.items).let { pages ->
+                                cachedIdentity = identity
+                                publish(pages, live = event.live)
+                            }
                         }
                     }
                 }
@@ -468,6 +540,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     // The map is replaced on every keystroke. If this snapshot is
                     // no longer the current draft, leave the newer one alone.
                     if (pendingDrafts[draft.pageId] != draft) continue
+                    if (draft.images.any { it.scope != cachedIdentity?.let(::imageScope) }) continue
                     val page = _state.value.index.page(draft.pageId)
                     if (page == null) {
                         // The page was deleted or is no longer readable. The node
@@ -479,7 +552,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     // The node already has this body (another device accepted it
                     // or the draft was a duplicate): nothing left to publish.
-                    if (page.body == draft.body) {
+                    if (bodyEqualsPage(draft.body, page.body) && draft.images.all { _state.value.index.page(it.id) != null }) {
                         pendingDrafts.remove(draft.pageId)
                         withContext(Dispatchers.IO) { drafts.clear(draft.pageId, draft.seq) }
                         continue
@@ -499,6 +572,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             } finally {
+                pruneImages(_state.value.open)
                 retryJob = null
             }
         }
@@ -862,6 +936,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             search = false,
             allPages = false,
         )
+        pruneImages(id)
         recordRecent(id)
     }
 
@@ -904,6 +979,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         debounceJob?.cancel()
         editEpoch++
         pendingDrafts.remove(page.id)
+        pruneImages(null)
         viewModelScope.launch(Dispatchers.IO) { drafts.clear(page.id) }
         _state.value = state.copy(
             draft = remote.body,
@@ -1108,6 +1184,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun finishToHome() {
+        pruneImages(null)
         editEpoch++
         _state.value =
             _state.value.copy(
@@ -1208,6 +1285,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         debounceJob?.cancel()
         editEpoch++
         pendingDrafts.remove(id)
+        pruneImages(_state.value.open?.takeUnless { it == id })
         withContext(Dispatchers.IO) {
             // Drafts for other pages are independent; only this page's file goes.
             drafts.clear(id)
@@ -1336,6 +1414,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun finishEdit() {
+        pruneImages(null)
         editEpoch++
         _state.value = _state.value.copy(
             editing = false,
@@ -1362,6 +1441,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 token = token,
                 base = state.savedBody ?: page.body,
                 seq = ++draftSeq,
+                images = pendingImages.references(text, pendingDrafts[page.id]?.images.orEmpty()),
             )
         pendingDrafts[page.id] = draft
         viewModelScope.launch(Dispatchers.IO) { drafts.save(draft) }
@@ -1473,15 +1553,34 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val writeNamespace =
             if (attributes.isEmpty() || attributeNamespace == WIKI) WIKI else attributeNamespace
         return try {
-            val result =
-                live.editContent(
-                    pageId,
-                    writeToken,
-                    body = text?.let(FolioDocuments::normalizeBody),
-                    attributes = attributes,
-                    namespace = writeNamespace,
-                    requestId = writeRequestId,
-                )
+            val body = text?.let(FolioDocuments::normalizeBody)
+            val pending = pendingImages.references(body, pendingDrafts[pageId]?.images.orEmpty())
+            val result = if (pending.isEmpty()) {
+                live.editContent(pageId, writeToken, body = body, attributes = attributes,
+                    namespace = writeNamespace, requestId = writeRequestId)
+            } else {
+                val expected = requireNotNull(cachedIdentity)
+                check(pending.all { it.scope == imageScope(expected) })
+                val descriptors = pending.mapNotNull { ref ->
+                    val image = withContext(Dispatchers.IO) {
+                        try { pendingImages.read(ref) } catch (_: java.io.FileNotFoundException) { null }
+                    }
+                    if (image == null) {
+                        // Another page may already have committed this shared image.
+                        // Require the node to confirm it exists under the original grant.
+                        live.get(ref.id, expected)
+                        null
+                    } else live.prepareOriginal(ref.id, image.name, image.media, image.bytes, expected)
+                }
+                val fields = mutableListOf(Requests.body(requireNotNull(body)))
+                attributes.forEach { (key, value) -> fields += Requests.attribute(writeNamespace, key, value) }
+                val request = Requests.edit(pageId, writeToken, fields, writeRequestId)
+                val receipt = if (descriptors.isEmpty()) live.save(request, expected)
+                    else live.saveOriginals(request, descriptors, expected)
+                val committed = pendingImages.release(pending)
+                withContext(Dispatchers.IO) { committed.forEach(pendingImages::delete) }
+                receipt
+            }
             val view = result.view
             if (view == null) {
                 // The node accepted the save but omitted the view because the
@@ -1586,6 +1685,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: HarmionException) {
+            Log.w("Folio", "page save failed: ${failure.code}")
             if (retryToken && (failure.code == "http_410" || failure.code == "token_expired")) {
                 if (!forceOverwrite && !current()) return false
                 val fresh = runCatching { live.get(pageId) }.getOrNull()?.let(::pageFrom)
@@ -1646,7 +1746,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = _state.value.copy(saving = false, saveFailed = true)
             }
             false
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            Log.w("Folio", "page save failed", failure)
             if (forOpen()) {
                 _state.value = _state.value.copy(saving = false, saveFailed = true)
             }
@@ -1711,31 +1812,30 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val current = session
         session = null
         val pending = _state.value
-        if (current != null) {
-            // Flush the last draft before the process may go away.
-            Thread {
-                runCatching {
-                    val draft = pending.draft
-                    if (pending.editing && draft != null && pending.editToken != null) {
-                        val page = pending.current
-                        if (page != null && !bodyEqualsPage(draft, page.body)) {
-                            val requestId = pendingDrafts[page.id]?.requestId
-                            kotlinx.coroutines.runBlocking {
-                                current.editContent(
-                                    page.id,
-                                    pending.editToken,
-                                    // The normal save path normalizes; the last
-                                    // flush must store the same text.
-                                    body = FolioDocuments.normalizeBody(draft),
-                                    requestId = requestId ?: Requests.randomIdHex(),
-                                )
-                            }
-                        }
+        val durableDraft = pending.open?.let(pendingDrafts::get)
+        // The debounce can be cancelled with this ViewModel, even offline.
+        // A draft with staged images is replayed through the atomic save path.
+        if (durableDraft == null && current == null) return
+        Thread {
+            try {
+                durableDraft?.let(drafts::save)
+                if (current != null && durableDraft != null && durableDraft.images.isEmpty() &&
+                    pending.editing && pending.current?.let { !bodyEqualsPage(durableDraft.body, it.body) } == true
+                ) {
+                    kotlinx.coroutines.runBlocking {
+                        current.editContent(
+                            durableDraft.pageId, pending.editToken ?: durableDraft.token,
+                            body = FolioDocuments.normalizeBody(durableDraft.body),
+                            requestId = durableDraft.requestId,
+                        )
                     }
                 }
-                runCatching { current.close() }
-            }.start()
-        }
+            } catch (failure: Exception) {
+                Log.w("Folio", "final draft flush failed", failure)
+            } finally {
+                runCatching { current?.close() }
+            }
+        }.start()
     }
 }
 

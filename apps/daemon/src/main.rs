@@ -1,4 +1,5 @@
 mod cli;
+mod import_note;
 
 use clap::Parser;
 use cli::{Cli, Command, Discovery, PeerTransport, RunOptions};
@@ -263,6 +264,12 @@ async fn main() {
         .init();
     let result = match cli.command {
         Command::Init { dir, cluster } => initialize_node(&dir, cluster.as_deref()),
+        Command::ImportNote {
+            dir,
+            vault,
+            note,
+            source,
+        } => import_note::run(&dir, &vault, &note, &source),
         Command::Restore {
             backup_dir,
             new_dir,

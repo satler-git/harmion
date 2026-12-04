@@ -389,20 +389,28 @@ private fun PageEmbed(
                 title != null && index.titleCount(title) > 1 -> R.string.embed_ambiguous
                 else -> R.string.embed_uncreated
             }
-        CapFrame(
-            title = capTitle(embed),
-            kind = stringResource(R.string.embed_kind_page),
-            onRemove = onRemove,
-        ) {
-            Text(
-                text = stringResource(message),
-                color = FolioColors.OnSurfaceVariant,
-                fontSize = 12.sp,
-            )
+        val missing: @Composable () -> Unit = {
+            CapFrame(
+                title = capTitle(embed),
+                kind = stringResource(R.string.embed_kind_page),
+                onRemove = onRemove,
+            ) {
+                Text(
+                    text = stringResource(message),
+                    color = FolioColors.OnSurfaceVariant,
+                    fontSize = 12.sp,
+                )
+            }
         }
+        val imageId = embed.id
+        if (imageId == null) missing() else PendingImage(host.id, imageId, onRemove, missing)
         return
     }
     val untitled = stringResource(R.string.untitled)
+    if ("attachment" in target.kinds) {
+        OriginalImage(target, onRemove)
+        return
+    }
     val base = target.title.ifEmpty { untitled }
     val fragment = embed.fragment
     // A same-page section is not a cycle; a real self-embed is.
@@ -545,7 +553,7 @@ private fun MarkerEmbed(
 }
 
 @Composable
-private fun CapFrame(
+internal fun CapFrame(
     title: String,
     kind: String,
     onClick: (() -> Unit)? = null,

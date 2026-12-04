@@ -69,6 +69,7 @@ impl PeerTransport for EmptyPeer {
             return Err(Error::Timeout);
         }
         match command {
+            PeerCommand::OriginalList { .. } => Ok(PeerReply::OriginalList(Vec::new())),
             PeerCommand::Status => Ok(PeerReply::Status {
                 epoch: LogEpoch([3; 32]),
                 high: 0,
@@ -106,7 +107,7 @@ async fn cancelled_terminal_write_retains_round_lock(initial_success: bool) {
         inner,
         transactions: 0,
         // Control, local high, then either failure or download cursor + success.
-        pause_at: if initial_success { 4 } else { 3 },
+        pause_at: if initial_success { 5 } else { 3 },
         gate: gate.clone(),
     });
     let first_store = store.clone();

@@ -52,6 +52,19 @@ impl Snapshot {
         })
     }
 
+    pub fn original(
+        &self,
+        store: &mut impl Store,
+        credential: &Credential,
+        now: i64,
+        hash: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        store.transaction(|tx| {
+            self.reauthorize(tx, credential, now)?;
+            tx.original(hash)
+        })
+    }
+
     fn reauthorize(
         &self,
         tx: &mut dyn Transaction,

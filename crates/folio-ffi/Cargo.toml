@@ -13,6 +13,8 @@ crate-type = ["cdylib", "lib"]
 uniffi = { version = "0.33", features = ["cli"] }
 harmion-wiki-core = { path = "../wiki-core" }
 thiserror.workspace = true
+resvg = { version = "0.49.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+tiny-skia = { version = "0.12.0", features = ["png-format"] }
 
 [[bin]]
 name = "uniffi-bindgen"

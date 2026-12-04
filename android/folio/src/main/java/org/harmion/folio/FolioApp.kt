@@ -203,6 +203,11 @@ private fun RelatedRow(entry: Related, index: LinkIndex, onOpen: (String) -> Uni
 
 @Composable
 fun FolioApp(viewModel: FolioViewModel) {
+    androidx.compose.runtime.CompositionLocalProvider(LocalOriginals provides viewModel) { FolioContent(viewModel) }
+}
+
+@Composable
+private fun FolioContent(viewModel: FolioViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     BackHandler(
         enabled =
@@ -1181,6 +1186,77 @@ private fun MenuButton(onClick: () -> Unit) {
 }
 
 @Composable
+private fun EditorPageMenu(
+    isTemplate: Boolean, finishing: Boolean, externalChange: Boolean,
+    deleteEnabled: Boolean, canInsert: Boolean, onOpen: () -> Unit,
+    onInsert: () -> Unit, onProperty: () -> Unit, onTemplate: () -> Unit, onDelete: () -> Unit,
+) {
+    var pageMenu by remember { mutableStateOf(false) }
+    Box {
+        PageMenuButton(onClick = {
+            onOpen()
+            pageMenu = true
+        })
+        DropdownMenu(expanded = pageMenu, onDismissRequest = { pageMenu = false }) {
+            ImageMenuItem(canInsert && !finishing && !externalChange) {
+                pageMenu = false
+                onInsert()
+            }
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = stringResource(R.string.action_add_property),
+                        fontSize = 13.sp,
+                    )
+                },
+                enabled = !finishing,
+                onClick = {
+                    pageMenu = false
+                    onProperty()
+                },
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text =
+                            stringResource(
+                                if (isTemplate) {
+                                    R.string.action_remove_template
+                                } else {
+                                    R.string.action_make_template
+                                },
+                            ),
+                        fontSize = 13.sp,
+                    )
+                },
+                enabled = !finishing && !externalChange,
+                onClick = {
+                    pageMenu = false
+                    onTemplate()
+                },
+            )
+            if (deleteEnabled) {
+                HorizontalDivider()
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = stringResource(R.string.action_delete_page),
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 13.sp,
+                        )
+                    },
+                    enabled = !finishing,
+                    onClick = {
+                        pageMenu = false
+                        onDelete()
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun PageMenuButton(onClick: () -> Unit) {
     IconAction(
         icon = Icons.Outlined.MoreVert,
@@ -1580,7 +1656,6 @@ internal fun EditorScreen(
     val initialFocus = remember { FocusRequester() }
     val initialText = segments.indexOfLast { it is TextSegment }
     var focusedSegment by remember(editSession) { mutableIntStateOf(maxOf(initialText, 0)) }
-    var pageMenu by remember { mutableStateOf(false) }
     var propertyEdit by remember { mutableStateOf<PageAttribute?>(null) }
     var propertyAdd by remember { mutableStateOf(false) }
     val history = remember(editSession) { EditorHistory() }
@@ -1688,6 +1763,15 @@ internal fun EditorScreen(
         }
         onChange(newBody)
     }
+    val pickImage = rememberImagePicker(page.id, { snapshotAt().selection }) { id, position ->
+        val body = currentBody()
+        val offset = position.coerceIn(0, body.length)
+        val prefix = if (offset > 0 && body[offset - 1] != '\n') "\n" else ""
+        val inserted = "${prefix}![[id:$id]]\n"
+        recordHistory(coalesce = false)
+        applyHistorySnapshot(EditorSnapshot(body.replaceRange(offset, offset, inserted), offset + inserted.length))
+    }
+
     fun undoEdit() {
         val previous = history.undo(snapshotAt()) ?: return
         applyHistorySnapshot(previous)
@@ -2010,66 +2094,15 @@ internal fun EditorScreen(
                     onClick = { onOpenDay(1) },
                 )
             }
-            Box {
-                PageMenuButton(onClick = {
-                    focusManager.clearFocus()
-                    keyboard?.hide()
-                    pageMenu = true
-                })
-                DropdownMenu(expanded = pageMenu, onDismissRequest = { pageMenu = false }) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = stringResource(R.string.action_add_property),
-                                fontSize = 13.sp,
-                            )
-                        },
-                        enabled = !finishing,
-                        onClick = {
-                            pageMenu = false
-                            propertyEdit = null
-                            propertyAdd = true
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text =
-                                    stringResource(
-                                        if (page.isTemplate) {
-                                            R.string.action_remove_template
-                                        } else {
-                                            R.string.action_make_template
-                                        },
-                                    ),
-                                fontSize = 13.sp,
-                            )
-                        },
-                        enabled = !finishing && !externalChange,
-                        onClick = {
-                            pageMenu = false
-                            onSetTemplate(!page.isTemplate)
-                        },
-                    )
-                    if (deleteEnabled) {
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = stringResource(R.string.action_delete_page),
-                                    color = MaterialTheme.colorScheme.error,
-                                    fontSize = 13.sp,
-                                )
-                            },
-                            enabled = !finishing,
-                            onClick = {
-                                pageMenu = false
-                                deleteOpen = true
-                            },
-                        )
-                    }
-                }
-            }
+            EditorPageMenu(
+                isTemplate = page.isTemplate, finishing = finishing, externalChange = externalChange,
+                deleteEnabled = deleteEnabled, canInsert = pickImage != null && focusedValue != null,
+                onOpen = { focusManager.clearFocus(); keyboard?.hide() },
+                onInsert = { pickImage?.invoke() },
+                onProperty = { propertyEdit = null; propertyAdd = true },
+                onTemplate = { onSetTemplate(!page.isTemplate) },
+                onDelete = { deleteOpen = true },
+            )
         }
         if (notice != null) {
             Text(

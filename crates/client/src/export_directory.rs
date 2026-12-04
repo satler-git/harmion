@@ -53,6 +53,10 @@ impl Client {
 struct Output {
     root: ProtectedDir,
     bodies: ProtectedDir,
+    originals: ProtectedDir,
+    pending: Option<([u8; 32], usize, Vec<u8>)>,
+    original_count: u64,
+    missing_count: u64,
     metadata: BufWriter<File>,
     body_count: u64,
     record_count: u64,
@@ -62,10 +66,15 @@ impl Output {
     fn new(path: &str) -> io::Result<Self> {
         let root = ProtectedDir::create(path)?;
         let bodies = ProtectedDir::create(root.path().join("bodies"))?;
+        let originals = ProtectedDir::create(root.path().join("originals"))?;
         let metadata = BufWriter::new(root.create_file("metadata.jsonl")?);
         Ok(Self {
             root,
             bodies,
+            originals,
+            pending: None,
+            original_count: 0,
+            missing_count: 0,
             metadata,
             body_count: 0,
             record_count: 0,
@@ -73,6 +82,46 @@ impl Output {
     }
 
     fn record(&mut self, mut record: Value) -> io::Result<()> {
+        if record["type"] == "original_chunk" {
+            use sha2::{Digest, Sha256};
+            let hash =
+                unhex::<32>(record["hash"].as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
+            let size = record["size"]
+                .as_u64()
+                .filter(|s| *s <= crate::protocol::MAX_ORIGINAL_BYTES as u64)
+                .ok_or_else(invalid)? as usize;
+            let chunk = crate::protocol::unhex_bytes(
+                record["hex"].as_str().ok_or_else(invalid)?,
+                64 * 1024,
+            )
+            .map_err(|_| invalid())?;
+            let (expected, total, data) =
+                self.pending.get_or_insert_with(|| (hash, size, Vec::new()));
+            if *expected != hash
+                || *total != size
+                || record["offset"].as_u64() != Some(data.len() as u64)
+                || data.len() + chunk.len() > size
+                || (chunk.is_empty() && size != 0)
+            {
+                return Err(invalid());
+            }
+            data.extend_from_slice(&chunk);
+            if data.len() < size {
+                return Ok(());
+            }
+            if <[u8; 32]>::from(Sha256::digest(&*data)) != hash {
+                return Err(invalid());
+            }
+            let name = hex(&hash);
+            self.originals.write_new(&name, data)?;
+            self.pending = None;
+            self.original_count += 1;
+            record = json!({"type":"original","hash":name,"size":size,"file":format!("originals/{name}")});
+        } else if self.pending.is_some() {
+            return Err(invalid());
+        } else if record["type"] == "original_missing" {
+            self.missing_count += 1;
+        }
         if record["type"] == "body" {
             let id = record["content_id"]
                 .as_str()
@@ -93,11 +142,15 @@ impl Output {
     }
 
     fn finish(mut self) -> io::Result<Value> {
+        if self.pending.is_some() {
+            return Err(invalid());
+        }
         self.metadata.flush()?;
         self.metadata.get_ref().sync_all()?;
         let manifest = json!({
             "format":format::FORMAT, "version":format::VERSION, "scope":format::SCOPE,
             "metadata":"metadata.jsonl", "records":self.record_count, "body_files":self.body_count,
+            "original_files":self.original_count,"missing_originals":self.missing_count,
         });
         // Publishing the manifest is the completion point for a new directory.
         self.root

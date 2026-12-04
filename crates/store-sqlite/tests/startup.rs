@@ -166,7 +166,7 @@ fn version_20_database_gains_refresh_consumption_time() {
     assert_eq!(
         sql.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        21
+        22
     );
     let columns: i64 = sql
         .query_row(
@@ -201,7 +201,7 @@ fn indexed_legacy_versions_still_migrate_after_stream_verification() {
         assert_eq!(
             sql.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            21
+            22
         );
         assert_eq!(test.counts(), (6, 6));
     }

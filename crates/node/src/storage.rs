@@ -63,9 +63,71 @@ pub trait Store {
     }
 }
 
+/// One bounded staging slot per peer and transfer direction. A peer's inbound
+/// upload and our concurrent fetch from it must not overwrite each other.
+#[derive(Clone, Copy)]
+pub struct OriginalStream {
+    pub peer: NodeId,
+    pub pulling: bool,
+}
+
+impl OriginalStream {
+    pub fn storage_key(self) -> Vec<u8> {
+        let mut key = self.peer.0.to_vec();
+        if self.pulling {
+            key.push(1);
+        }
+        key
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct OriginalScan {
+    pub pushing: bool,
+    pub after: Option<[u8; 32]>,
+}
+
 /// Storage operations, not application policy. Called only within a transaction.
 /// Full-log reads are the initial reference implementation, not an indexing plan.
 pub trait Transaction: crate::oauth::Storage {
+    fn original_scan(&mut self, _peer: NodeId) -> Result<OriginalScan, Error> {
+        Err(Error::Unsupported)
+    }
+    fn set_original_scan(&mut self, _peer: NodeId, _scan: OriginalScan) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    fn original_next_part(
+        &mut self,
+        _stream: OriginalStream,
+        _hash: &[u8; 32],
+    ) -> Result<u32, Error> {
+        Err(Error::Unsupported)
+    }
+    fn stage_original_chunk(
+        &mut self,
+        _stream: OriginalStream,
+        _hash: &[u8; 32],
+        _part: u32,
+        _bytes: &[u8],
+        _last: bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Err(Error::Unsupported)
+    }
+    fn original_list(&mut self, _after: Option<[u8; 32]>) -> Result<Vec<([u8; 32], u32)>, Error> {
+        Err(Error::Unsupported)
+    }
+    fn has_original(&mut self, hash: &[u8; 32]) -> Result<bool, Error> {
+        Ok(self.original_chunk(hash, 0)?.is_some())
+    }
+    fn original_chunk(&mut self, _hash: &[u8; 32], _part: u32) -> Result<Option<Vec<u8>>, Error> {
+        Err(Error::Unsupported)
+    }
+    fn insert_original(&mut self, _hash: &[u8; 32], _bytes: &[u8]) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    fn original(&mut self, _hash: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
+        Err(Error::Unsupported)
+    }
     fn membership_identity(
         &mut self,
     ) -> Result<Option<harmion_protocol::membership::Certificate>, Error>;

@@ -238,6 +238,53 @@ pub fn handle(
         let principal = authenticate_peer(tx, verified_key, request)?;
         let identity = tx.identity();
         let reply = match &request.command {
+            PeerCommand::OriginalOffer(hashes) => {
+                let mut needed = Vec::new();
+                for hash in hashes {
+                    if !tx.has_original(hash)? {
+                        needed.push((
+                            *hash,
+                            tx.original_next_part(
+                                crate::storage::OriginalStream {
+                                    peer: principal.node,
+                                    pulling: false,
+                                },
+                                hash,
+                            )?,
+                        ));
+                    }
+                }
+                PeerReply::OriginalNeeded(needed)
+            }
+            PeerCommand::OriginalPut {
+                hash,
+                size,
+                part,
+                bytes,
+            } => {
+                if crate::attachments::receive_chunk(
+                    tx,
+                    crate::storage::OriginalStream {
+                        peer: principal.node,
+                        pulling: false,
+                    },
+                    *hash,
+                    *size,
+                    *part,
+                    bytes,
+                )? {
+                    PeerReply::OriginalAccepted
+                } else {
+                    PeerReply::OriginalRejected
+                }
+            }
+            PeerCommand::OriginalList { after } => {
+                PeerReply::OriginalList(tx.original_list(*after)?)
+            }
+            PeerCommand::OriginalChunk { hash, part } => match tx.original_chunk(hash, *part)? {
+                Some(bytes) => PeerReply::OriginalChunk(bytes),
+                None => PeerReply::OriginalMissing,
+            },
             PeerCommand::MembershipStatus => PeerReply::Status {
                 epoch: identity.epoch,
                 high: crate::membership_log::high(tx)?,

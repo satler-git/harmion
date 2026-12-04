@@ -915,3 +915,135 @@ async fn ui_shaped_merge_plan_and_resolve_clear_a_body_conflict() {
     a.finish().await;
     b.finish().await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn original_is_pulled_on_demand_and_partial_transfer_is_never_published() {
+    use harmion_node::attachments;
+    let dir = Directory::new();
+    let local = Node::start(&dir, 1).await;
+    let remote = Node::start(&dir, 2).await;
+    local.approve(&remote).await;
+    remote.approve(&local).await;
+    let transport = peer::HttpsTransport(&local.tls);
+    for size in [0, harmion_protocol::ORIGINAL_CHUNK_BYTES + 17] {
+        let data: Vec<_> = (0..size).map(|i| (i % 233) as u8).collect();
+        let input = data.clone();
+        let hash = remote
+            .store
+            .run(move |s| attachments::register(s, &input, None))
+            .await
+            .unwrap();
+        let fetch = |size| {
+            harmion_net_native::sync::fetch_original(
+                &local.store,
+                &transport,
+                remote.identity.node,
+                hash,
+                size,
+            )
+        };
+        assert!(fetch(size + 1).await.is_err());
+        assert_eq!(
+            local
+                .store
+                .run(move |s| attachments::read(s, &hash))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(fetch(size).await.unwrap());
+        assert_eq!(
+            local
+                .store
+                .run(move |s| attachments::read(s, &hash))
+                .await
+                .unwrap(),
+            Some(data)
+        );
+    }
+    assert!(
+        !harmion_net_native::sync::fetch_original(
+            &local.store,
+            &transport,
+            remote.identity.node,
+            [0; 32],
+            1
+        )
+        .await
+        .unwrap()
+    );
+    local.finish().await;
+    remote.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_outgoing_round_copies_originals_in_both_directions() {
+    use harmion_node::attachments;
+    let dir = Directory::new();
+    let a = Node::start(&dir, 1).await;
+    let b = Node::start(&dir, 2).await;
+    a.approve(&b).await;
+    b.approve(&a).await;
+    let large = vec![42; harmion_protocol::ORIGINAL_CHUNK_BYTES + 7];
+    let input = large.clone();
+    let from_a = a
+        .store
+        .run(move |s| attachments::register(s, &input, None))
+        .await
+        .unwrap();
+    let from_b = b
+        .store
+        .run(|s| attachments::register(s, b"from B", None))
+        .await
+        .unwrap();
+    // Associate A's bytes with an ordinary Content. A can then go offline:
+    // B must be able to open its own verified copy by the replicated Content ID.
+    let id = ContentId([1; 32]);
+    let attr = |key: &str, text| {
+        (
+            Field::Attribute {
+                namespace: "attachment".into(),
+                key: key.into(),
+            },
+            Value::Attribute(AttributeValue::String(text)),
+        )
+    };
+    a.save(
+        7,
+        Command::Create {
+            fields: [
+                (Field::Body, Value::Body("diagram".into())),
+                attr("hash", hex(&from_a)),
+                attr("binding", attachments::binding(id, &large)),
+            ]
+            .into(),
+        },
+    )
+    .await;
+    peer::sync_once(&a.store, &a.tls, b.identity.node)
+        .await
+        .unwrap();
+    assert_eq!(
+        b.store
+            .run(move |s| attachments::read(s, &from_a))
+            .await
+            .unwrap(),
+        Some(large)
+    );
+    assert_eq!(
+        a.store
+            .run(move |s| attachments::read(s, &from_b))
+            .await
+            .unwrap(),
+        Some(b"from B".to_vec())
+    );
+    a.finish().await;
+    let credential = b.admin.clone();
+    assert_eq!(
+        b.store
+            .run(move |db| attachments::open(db, &credential, SystemHost.now_micros(), id))
+            .await
+            .unwrap(),
+        vec![42; ORIGINAL_CHUNK_BYTES + 7]
+    );
+    b.finish().await;
+}

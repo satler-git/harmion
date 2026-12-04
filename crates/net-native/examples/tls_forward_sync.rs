@@ -24,7 +24,7 @@ use tokio::{net::TcpListener, time::timeout};
 use tokio_rustls::TlsAcceptor;
 
 const CLUSTER: ClusterId = ClusterId([1; 32]);
-const BOOTSTRAP: &str = "local-test-bootstrap-token";
+const BOOTSTRAP: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
 fn signer(n: u8) -> MembershipSigner {
     MembershipSigner::from_bytes(&[n; 32])

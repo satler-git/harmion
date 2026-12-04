@@ -28,6 +28,9 @@ internal object HarmionNative {
     external fun save(handle: Long, request: String): String
 
     external fun get(handle: Long, content: String): String
+    external fun saveOriginals(handle: Long, request: String, descriptors: String): String
+    external fun prepareOriginal(handle: Long, id: String, name: String, media: String, data: ByteArray): String
+    external fun readOriginal(handle: Long, id: String, output: ByteArray): String
 
     external fun query(handle: Long, condition: String, limit: Int): String
 

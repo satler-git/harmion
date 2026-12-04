@@ -395,7 +395,12 @@ impl Client {
             || !operation
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b == b'-')
-            || body.len() > MAX_RECORD_BYTES
+            || body.len()
+                > if operation == "original-prepare" {
+                    protocol::MAX_ORIGINAL_UPLOAD
+                } else {
+                    MAX_RECORD_BYTES
+                }
         {
             return Err(Error::InvalidRequest);
         }
@@ -476,6 +481,21 @@ impl Client {
         let bytes = serde_json::to_vec(&registration).map_err(|_| Error::InvalidResponse)?;
         directory.replace("peer.json", &bytes)?;
         Ok(registration)
+    }
+    pub async fn open_original(&self, id: protocol::domain::ContentId) -> Result<Vec<u8>, Error> {
+        timeout(DEADLINE, async {
+            let (response, _connection) = self.request("original-open", &id.0, None).await?;
+            Ok(
+                Limited::new(response.into_body(), protocol::MAX_ORIGINAL_BYTES)
+                    .collect()
+                    .await
+                    .map_err(|_| Error::InvalidResponse)?
+                    .to_bytes()
+                    .to_vec(),
+            )
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
     }
     pub async fn get(
         &self,

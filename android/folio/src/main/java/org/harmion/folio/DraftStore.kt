@@ -3,6 +3,7 @@ package org.harmion.folio
 import android.content.Context
 import android.util.Log
 import org.harmion.sdk.Requests
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -20,6 +21,7 @@ data class Draft(
     val requestId: String = Requests.randomIdHex(),
     /** Larger wins; an older write that lands late must not replace a newer body. */
     val seq: Long = 0L,
+    val images: List<StagedImage> = emptyList(),
 )
 
 /**
@@ -122,6 +124,9 @@ class DraftStore internal constructor(
             .put("base", draft.base)
             .put("requestId", draft.requestId)
             .put("seq", draft.seq)
+            .put("images", JSONArray().apply {
+                draft.images.forEach { put(JSONObject().put("scope", it.scope).put("page", it.page).put("id", it.id)) }
+            })
             .toString()
 
     private fun draftOf(file: File): Draft? =
@@ -135,6 +140,12 @@ class DraftStore internal constructor(
                 base = json.optString("base", json.optString("body", "")),
                 requestId = json.optString("requestId").ifEmpty { Requests.randomIdHex() },
                 seq = json.optLong("seq", 0L),
+                images = json.optJSONArray("images")?.let { refs ->
+                    List(refs.length()) { index ->
+                        val ref = refs.getJSONObject(index)
+                        StagedImage(ref.getString("scope"), ref.getString("page"), ref.getString("id"))
+                    }
+                }.orEmpty(),
             )
         }.getOrNull()
 

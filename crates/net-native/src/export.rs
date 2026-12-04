@@ -59,6 +59,7 @@ fn stream<S: Store + Send + 'static>(
 ) -> io::Result<()> {
     let mut writer = harmion_protocol::export::ExportWriter::start(output)?;
     let mut after = None;
+    let mut exported = std::collections::BTreeSet::new();
     loop {
         let ids = store
             .run_blocking(|db| snapshot.ids(db, credential, SystemHost.now_micros(), after))
@@ -71,6 +72,16 @@ fn stream<S: Store + Send + 'static>(
                 .run_blocking(|db| snapshot.content(db, credential, SystemHost.now_micros(), id))
                 .map_err(io::Error::other)?;
             writer.content(&graph, id)?;
+            for hash in harmion_protocol::export::original_hashes(&graph, id) {
+                if exported.insert(hash) {
+                    let data = store
+                        .run_blocking(|db| {
+                            snapshot.original(db, credential, SystemHost.now_micros(), &hash)
+                        })
+                        .map_err(io::Error::other)?;
+                    writer.original(hash, data.as_deref())?;
+                }
+            }
             after = Some(id);
         }
     }

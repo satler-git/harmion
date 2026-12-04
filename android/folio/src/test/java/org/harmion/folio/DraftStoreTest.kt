@@ -23,6 +23,22 @@ class DraftStoreTest {
     ) = Draft(pageId = pageId, body = body, token = "token-$pageId", base = "base", requestId = requestId, seq = seq)
 
     @Test
+    fun `attachment manifest survives restart and moving an aliased link to another draft`() {
+        val ref = StagedImage("1".repeat(64), "2".repeat(64), "3".repeat(64))
+        val pending = PendingImages(temp.root)
+        pending.track(ref)
+        val linked = "[[id:${ref.id}|図]]"
+        val page = draft("another-page", linked).copy(images = pending.references(linked))
+        store().save(page)
+        val restored = store().loadAll().getValue(page.pageId)
+        assertEquals(listOf(ref), restored.images)
+        assertTrue(pending.unused(listOf(restored), null).isEmpty())
+        assertEquals(listOf(ref), pending.references("![[id:${ref.id}]]"))
+        assertEquals(listOf(ref), pending.unused(emptyList(), null))
+        assertEquals(listOf(ref), pending.references(linked, restored.images))
+    }
+
+    @Test
     fun `drafts for two pages coexist`() {
         val store = store()
         store.save(draft("a", "A"))
