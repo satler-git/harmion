@@ -290,6 +290,21 @@ fn owner_headers(headers: &hyper::HeaderMap) -> Result<OwnerHeaders, harmion_nod
     })
 }
 
+fn read_mode(headers: &hyper::HeaderMap) -> Result<bool, ()> {
+    let mut values = headers.get_all(harmion_protocol::EDIT_TOKENS_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(true);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    match value.to_str().map_err(|_| ())? {
+        "edit" | "1" => Ok(true),
+        "none" | "0" => Ok(false),
+        _ => Err(()),
+    }
+}
+
 fn single_header<'a>(
     headers: &'a hyper::HeaderMap,
     name: &str,
@@ -397,6 +412,15 @@ async fn respond<S: Store + Send + 'static>(
             return Ok(response(
                 StatusCode::BAD_REQUEST,
                 json!({"error":"invalid_owner_headers"}),
+            ));
+        }
+    };
+    let edit_tokens = match read_mode(request.headers()) {
+        Ok(mode) => mode,
+        Err(()) => {
+            return Ok(response(
+                StatusCode::BAD_REQUEST,
+                json!({"error":"invalid_read_mode"}),
             ));
         }
     };
@@ -518,7 +542,7 @@ async fn respond<S: Store + Send + 'static>(
             },
         );
     }
-    let result = dispatch(&context, credential, operation, body.to_vec()).await;
+    let result = dispatch(&context, credential, operation, body.to_vec(), edit_tokens).await;
     Ok(match result {
         Ok(value) => response(StatusCode::OK, value),
         Err(error) => failure(error),
@@ -709,6 +733,7 @@ async fn dispatch<S: Store + Send + 'static>(
     credential: Credential,
     operation: String,
     body: Vec<u8>,
+    edit_tokens: bool,
 ) -> Result<Json, Error> {
     let store = &context.store;
     let identity = context.identity.as_ref();
@@ -997,14 +1022,23 @@ async fn dispatch<S: Store + Send + 'static>(
                     Ok(json!({"members":nodes,"confirmed_certificates":state.confirmed.len(),"pending_retirements":pending}))
                 }
             },
-            "get" => Ok(read_view_json(&application::get(s, &mut host, &credential, ContentId(id(&body)?))?)),
+            "get" => {
+                let view = application::get_with_tokens(
+                    s,
+                    &mut host,
+                    &credential,
+                    ContentId(id(&body)?),
+                    edit_tokens,
+                )?;
+                Ok(read_view_json(&view, edit_tokens))
+            }
             "query" => {
                 use harmion_protocol::query::QueryRequest;
                 let page = match harmion_protocol::query::decode_request(&body)? {
-                    QueryRequest::Start { condition, limit } => harmion_node::query::start(s, &mut host, &credential, &condition, limit)?,
-                    QueryRequest::Next { cursor, limit } => harmion_node::query::next(s, &mut host, &credential, cursor, limit)?,
+                    QueryRequest::Start { condition, limit } => harmion_node::query::start(s, &mut host, &credential, &condition, limit, edit_tokens)?,
+                    QueryRequest::Next { cursor, limit } => harmion_node::query::next(s, &mut host, &credential, cursor, limit, edit_tokens)?,
                 };
-                let items: Vec<_> = page.items.iter().map(read_view_json).collect();
+                let items: Vec<_> = page.items.iter().map(|item| read_view_json(item, edit_tokens)).collect();
                 Ok(json!({"items":items,"next":page.next.map(|cursor| hex(&cursor.0))}))
             },
             "apps" => {
@@ -1178,5 +1212,39 @@ mod response_tests {
         assert_eq!(output.bytes, b"abcde");
         assert!(output.write_all(b"f").is_err());
         assert_eq!(output.bytes.len(), output.limit);
+    }
+}
+
+#[cfg(test)]
+mod read_mode_tests {
+    use super::read_mode;
+
+    fn headers(value: Option<&'static str>) -> hyper::HeaderMap {
+        let mut headers = hyper::HeaderMap::new();
+        if let Some(value) = value {
+            headers.insert(harmion_protocol::EDIT_TOKENS_HEADER, value.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn absent_or_explicit_edit_keeps_tokens() {
+        assert_eq!(read_mode(&headers(None)), Ok(true));
+        assert_eq!(read_mode(&headers(Some("edit"))), Ok(true));
+        assert_eq!(read_mode(&headers(Some("1"))), Ok(true));
+    }
+
+    #[test]
+    fn none_disables_tokens_and_invalid_values_are_rejected() {
+        assert_eq!(read_mode(&headers(Some("none"))), Ok(false));
+        assert_eq!(read_mode(&headers(Some("0"))), Ok(false));
+        assert!(read_mode(&headers(Some("maybe"))).is_err());
+
+        let mut duplicate = headers(Some("none"));
+        duplicate.append(
+            harmion_protocol::EDIT_TOKENS_HEADER,
+            "edit".parse().unwrap(),
+        );
+        assert!(read_mode(&duplicate).is_err());
     }
 }

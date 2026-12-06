@@ -42,3 +42,7 @@ pub use record::{CodecError, MAX_DEPTH, MAX_ITEMS, MAX_RECORD_BYTES, Record, dec
 /// App transport limits for a binary original and its bounded upload descriptor.
 pub const MAX_ORIGINAL_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_ORIGINAL_UPLOAD: usize = MAX_ORIGINAL_BYTES + 36 + 1024 + 128;
+
+/// App request header that selects display-only reads. Absent or `edit` keeps
+/// the default (mint an edit token); `none` omits it from get/query responses.
+pub const EDIT_TOKENS_HEADER: &str = "x-harmion-edit-tokens";

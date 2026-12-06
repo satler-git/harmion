@@ -35,7 +35,7 @@ fn json_view_keeps_arbitrary_object_keys_and_exact_numbers() {
         conflicts: BTreeSet::new(),
         deletion_conflict: false,
     };
-    let response = read_view_json(&view);
+    let response = read_view_json(&view, true);
     let encoded = serde_json::to_vec(&response).unwrap();
     assert_eq!(read_view_size(&view, encoded.len()), Some(encoded.len()));
     assert_eq!(read_view_size(&view, encoded.len() - 1), None);
@@ -175,4 +175,29 @@ fn save_receipt_carries_the_next_token_timestamps_and_conflicts_without_a_view()
     assert_eq!(receipt["edit_token"], receipt["view"]["edit_token"]);
     assert_eq!(receipt["view"]["created_at"], "-5");
     assert_eq!(receipt["view"]["updated_at"], "7");
+}
+
+#[test]
+fn display_read_omits_the_edit_token() {
+    let view = ReadView {
+        content: Content {
+            id: ContentId([1; 32]),
+            body: "body".into(),
+            attributes: BTreeMap::new(),
+            kinds: BTreeSet::new(),
+        },
+        edit_token: EditToken([2; 32]),
+        created_at: 0,
+        updated_at: 0,
+        conflicts: BTreeSet::new(),
+        deletion_conflict: false,
+    };
+    assert!(
+        read_view_json(&view, false).get("edit_token").is_none(),
+        "display-only views must not carry a token"
+    );
+    assert_eq!(
+        read_view_json(&view, true)["edit_token"].as_str().unwrap(),
+        "02".repeat(32)
+    );
 }

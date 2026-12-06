@@ -45,6 +45,7 @@ pub fn start(
     credential: &Credential,
     condition: &Condition,
     limit: u32,
+    edit_tokens: bool,
 ) -> Result<QueryPage, Error> {
     validate_limit(limit)?;
     store.transaction(|tx| {
@@ -65,6 +66,7 @@ pub fn start(
                 expires_at,
             },
             limit,
+            edit_tokens,
         )?;
         if result.next.is_none() {
             tx.discard_query(session)?;
@@ -79,6 +81,7 @@ pub fn next(
     credential: &Credential,
     cursor: QueryCursor,
     limit: u32,
+    edit_tokens: bool,
 ) -> Result<QueryPage, Error> {
     validate_limit(limit)?;
     store.transaction(|tx| {
@@ -91,7 +94,7 @@ pub fn next(
         if app.grants.read.is_none() {
             return Err(Error::Forbidden);
         }
-        page(tx, host, &app.grants, position, limit)
+        page(tx, host, &app.grants, position, limit, edit_tokens)
     })
 }
 
@@ -109,6 +112,7 @@ pub(crate) fn page(
     grants: &Grants,
     position: QueryPosition,
     limit: u32,
+    edit_tokens: bool,
 ) -> Result<QueryPage, Error> {
     // Bound work per request even when a grant change hides every candidate.
     let revisions = tx.query_revisions(&position, limit + 1)?;
@@ -132,7 +136,9 @@ pub(crate) fn page(
                     break;
                 };
                 remaining -= size;
-                item.edit_token = mint_token(tx, host, &frozen, TokenPurpose::Edit)?;
+                if edit_tokens {
+                    item.edit_token = mint_token(tx, host, &frozen, TokenPurpose::Edit)?;
+                }
                 items.push(item);
             }
         }

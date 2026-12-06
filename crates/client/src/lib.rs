@@ -325,8 +325,26 @@ impl Client {
         body: &[u8],
         owner: Option<&OwnerAssertion>,
     ) -> Result<serde_json::Value, Error> {
+        self.call_mode(operation, body, owner, false).await
+    }
+
+    async fn call_read_only(
+        &self,
+        operation: &str,
+        body: &[u8],
+    ) -> Result<serde_json::Value, Error> {
+        self.call_mode(operation, body, None, true).await
+    }
+
+    async fn call_mode(
+        &self,
+        operation: &str,
+        body: &[u8],
+        owner: Option<&OwnerAssertion>,
+        read_only: bool,
+    ) -> Result<serde_json::Value, Error> {
         timeout(DEADLINE, async {
-            let (response, _connection) = self.request(operation, body, owner).await?;
+            let (response, _connection) = self.request(operation, body, owner, read_only).await?;
             let bytes = Limited::new(response.into_body(), MAX_APP_RESPONSE_BYTES)
                 .collect()
                 .await
@@ -390,6 +408,7 @@ impl Client {
         operation: &str,
         body: &[u8],
         owner: Option<&OwnerAssertion>,
+        read_only: bool,
     ) -> Result<(Response<Incoming>, Connection), Error> {
         if operation.is_empty()
             || !operation
@@ -450,6 +469,9 @@ impl Client {
                     URL_SAFE_NO_PAD.encode(&owner.signature),
                 );
         }
+        if read_only {
+            builder = builder.header(protocol::EDIT_TOKENS_HEADER, "none");
+        }
         let request = builder
             .body(Full::new(Bytes::copy_from_slice(body)))
             .map_err(|_| Error::InvalidRequest)?;
@@ -490,7 +512,7 @@ impl Client {
     }
     pub async fn open_original(&self, id: protocol::domain::ContentId) -> Result<Vec<u8>, Error> {
         timeout(DEADLINE, async {
-            let (response, _connection) = self.request("original-open", &id.0, None).await?;
+            let (response, _connection) = self.request("original-open", &id.0, None, false).await?;
             Ok(
                 Limited::new(response.into_body(), protocol::MAX_ORIGINAL_BYTES)
                     .collect()
@@ -508,6 +530,14 @@ impl Client {
         content: protocol::domain::ContentId,
     ) -> Result<serde_json::Value, Error> {
         self.call("get", &content.0).await
+    }
+
+    /// Read without minting an edit token. Use for display-only views.
+    pub async fn get_read_only(
+        &self,
+        content: protocol::domain::ContentId,
+    ) -> Result<serde_json::Value, Error> {
+        self.call_read_only("get", &content.0).await
     }
 
     /// Public connection endpoints do not require an app credential; the
@@ -621,18 +651,44 @@ impl Client {
     }
 
     pub async fn query(&self, condition: Condition, limit: u32) -> Result<QueryPage, Error> {
-        self.query_page(QueryRequest::Start { condition, limit })
+        self.query_page(QueryRequest::Start { condition, limit }, true)
+            .await
+    }
+
+    /// Display-only query: the node omits edit tokens from every item.
+    pub async fn query_read_only(
+        &self,
+        condition: Condition,
+        limit: u32,
+    ) -> Result<QueryPage, Error> {
+        self.query_page(QueryRequest::Start { condition, limit }, false)
             .await
     }
 
     pub async fn query_next(&self, cursor: QueryCursor, limit: u32) -> Result<QueryPage, Error> {
-        self.query_page(QueryRequest::Next { cursor, limit }).await
+        self.query_page(QueryRequest::Next { cursor, limit }, true)
+            .await
     }
 
-    async fn query_page(&self, request: QueryRequest) -> Result<QueryPage, Error> {
+    pub async fn query_next_read_only(
+        &self,
+        cursor: QueryCursor,
+        limit: u32,
+    ) -> Result<QueryPage, Error> {
+        self.query_page(QueryRequest::Next { cursor, limit }, false)
+            .await
+    }
+
+    async fn query_page(
+        &self,
+        request: QueryRequest,
+        edit_tokens: bool,
+    ) -> Result<QueryPage, Error> {
         let request =
             protocol::query::encode_request(&request).map_err(|_| Error::InvalidRequest)?;
-        let mut response = self.call("query", &request).await?;
+        let mut response = self
+            .call_mode("query", &request, None, !edit_tokens)
+            .await?;
         let items = match response.get_mut("items").map(serde_json::Value::take) {
             Some(serde_json::Value::Array(items)) => items,
             _ => return Err(Error::InvalidResponse),

@@ -228,7 +228,7 @@ impl Session {
                     return Ok(Step::Reset);
                 }
                 let position = QueryPosition { ..*position };
-                let page = query::page(tx, host, grants, position, MAX_QUERY_PAGE_ITEMS)?;
+                let page = query::page(tx, host, grants, position, MAX_QUERY_PAGE_ITEMS, true)?;
                 if self.visible.len() + page.items.len() > MAX_VISIBLE_CONTENTS {
                     return Ok(Step::Reset);
                 }

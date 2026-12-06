@@ -115,7 +115,7 @@ fn snapshot_and_owned_sizes_match_exact_complete_wire_envelopes() {
         snapshot.life = life;
         for include_kinds in [false, true] {
             let result = output(&snapshot, include_kinds);
-            let read_bytes = serde_json::to_vec(&read_view_json(&result.view)).unwrap();
+            let read_bytes = serde_json::to_vec(&read_view_json(&result.view, true)).unwrap();
             let conflict_json = conflict_view_json(&result);
             let conflict_bytes = serde_json::to_vec(&conflict_json).unwrap();
             let n = read_bytes.len();

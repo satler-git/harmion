@@ -218,6 +218,17 @@ pub fn get(
     credential: &Credential,
     id: ContentId,
 ) -> Result<ReadView, Error> {
+    get_with_tokens(store, host, credential, id, true)
+}
+
+/// `edit_tokens = false` serves a display-only view without minting a token.
+pub fn get_with_tokens(
+    store: &mut impl Store,
+    host: &mut impl Host,
+    credential: &Credential,
+    id: ContentId,
+    edit_tokens: bool,
+) -> Result<ReadView, Error> {
     store.transaction(|tx| {
         let principal = authenticate(tx, credential, host.now_micros())?;
         let grants = &principal.app.grants;
@@ -244,7 +255,11 @@ pub fn get(
             harmion_protocol::MAX_APP_RESPONSE_BYTES,
         )
         .ok_or(Error::ResponseTooLarge)?;
-        let token = mint_token(tx, host, &snapshot, TokenPurpose::Edit)?;
+        let token = if edit_tokens {
+            mint_token(tx, host, &snapshot, TokenPurpose::Edit)?
+        } else {
+            EditToken([0; 32])
+        };
         Ok(view(&snapshot, token, &principal.app.grants))
     })
 }

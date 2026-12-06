@@ -250,6 +250,14 @@ async fn send_wiki(
 }
 
 async fn delete_capture(model: &SharedSignal<Arc<Model>>, node: &Option<String>, id: &str) {
+    if model.get().status != Status::Connected {
+        publish_error(
+            model,
+            Status::Offline,
+            "接続してから操作してください".into(),
+        );
+        return;
+    }
     let Some(before) = model
         .get()
         .captures
@@ -259,14 +267,6 @@ async fn delete_capture(model: &SharedSignal<Arc<Model>>, node: &Option<String>,
     else {
         return;
     };
-    let Some(token) = before.token().map(str::to_owned) else {
-        publish_error(
-            model,
-            Status::Offline,
-            "接続してから操作してください".into(),
-        );
-        return;
-    };
     let mut next = (*model.get()).clone();
     next.captures.retain(|capture| capture.id != id);
     model.set(Arc::new(next));
@@ -274,12 +274,11 @@ async fn delete_capture(model: &SharedSignal<Arc<Model>>, node: &Option<String>,
     let result = async {
         let directory = node_dir(node)?;
         let client = client_for(&directory).await?;
+        let token = edit_token(&client, id).await?;
         let request = SaveRequest {
             request_id: RequestId(random_id().map_err(|error| format!("{error:?}"))?),
             content_id: ContentId(unhex::<32>(id).map_err(|_| "invalid content ID".to_owned())?),
-            command: SaveCommand::Delete {
-                token: EditToken(unhex::<32>(&token).map_err(|_| "invalid edit token".to_owned())?),
-            },
+            command: SaveCommand::Delete { token },
         };
         let result = client
             .save(&request)
@@ -380,6 +379,14 @@ enum Change {
 }
 
 async fn mutate(model: &SharedSignal<Arc<Model>>, node: &Option<String>, id: &str, change: Change) {
+    if model.get().status != Status::Connected {
+        publish_error(
+            model,
+            Status::Offline,
+            "接続してから操作してください".into(),
+        );
+        return;
+    }
     let Some(before) = model
         .get()
         .captures
@@ -389,14 +396,6 @@ async fn mutate(model: &SharedSignal<Arc<Model>>, node: &Option<String>, id: &st
     else {
         return;
     };
-    if before.token().is_none() {
-        publish_error(
-            model,
-            Status::Offline,
-            "接続してから操作してください".into(),
-        );
-        return;
-    }
     if before.session_open && matches!(change, Change::Archive) {
         publish_error(
             model,
@@ -456,9 +455,7 @@ async fn save_change(
 ) -> Result<(), String> {
     let directory = node_dir(node)?;
     let client = client_for(&directory).await?;
-    let token = capture
-        .token()
-        .ok_or_else(|| "読み取り専用のキャッシュです".to_owned())?;
+    let token = edit_token(&client, &capture.id).await?;
     let fields = match change {
         Change::Archive => {
             mote_core::archive_fields(true, Some(mote::now_micros().map_err(|e| e.to_string())?))
@@ -477,10 +474,7 @@ async fn save_change(
         content_id: ContentId(
             unhex::<32>(&capture.id).map_err(|_| "invalid content ID".to_owned())?,
         ),
-        command: SaveCommand::Edit {
-            token: EditToken(unhex::<32>(token).map_err(|_| "invalid edit token".to_owned())?),
-            fields,
-        },
+        command: SaveCommand::Edit { token, fields },
     };
     let result = client
         .save(&request)
@@ -500,6 +494,23 @@ async fn client_for(directory: &Path) -> Result<Client, String> {
     client_and_credentials(directory)
         .await
         .map(|(client, _)| client)
+}
+
+/// Fetch the current edit token only when the user acts. Display reads omit
+/// tokens, so the list never pins a basis the node must retain.
+async fn edit_token(client: &Client, id: &str) -> Result<EditToken, String> {
+    let content = ContentId(unhex::<32>(id).map_err(|_| "invalid content ID".to_owned())?);
+    let view = client
+        .get(content)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let token = view
+        .get("edit_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "編集トークンを取得できません".to_owned())?;
+    Ok(EditToken(
+        unhex::<32>(token).map_err(|_| "invalid edit token".to_owned())?,
+    ))
 }
 
 async fn client_and_credentials(directory: &Path) -> Result<(Client, Credentials), String> {
@@ -667,7 +678,7 @@ async fn fetch_views(client: &Client) -> Result<Vec<Value>, String> {
     let mut restarted = false;
     'pages: loop {
         let mut page = client
-            .query(condition.clone(), PAGE)
+            .query_read_only(condition.clone(), PAGE)
             .await
             .map_err(|error| format!("{error:?}"))?;
         let mut views = Vec::new();
@@ -677,7 +688,7 @@ async fn fetch_views(client: &Client) -> Result<Vec<Value>, String> {
                 return Err(format!("{MAX_CAPTURES} 件を超えています"));
             }
             match page.next {
-                Some(cursor) => match client.query_next(cursor, PAGE).await {
+                Some(cursor) => match client.query_next_read_only(cursor, PAGE).await {
                     Ok(next) => page = next,
                     Err(harmion_client::Error::Http(410)) if !restarted => {
                         restarted = true;

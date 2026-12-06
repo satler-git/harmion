@@ -146,16 +146,17 @@ impl<'a> From<&'a Content> for ContentRef<'a> {
 #[derive(Serialize)]
 struct ReadViewRef<'a, C> {
     content: ContentRef<'a>,
-    edit_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit_token: Option<String>,
     created_at: String,
     updated_at: String,
     conflicts: C,
     deletion_conflict: bool,
 }
-fn read_view_ref(view: &ReadView) -> impl Serialize + '_ {
+fn read_view_ref(view: &ReadView, include_token: bool) -> impl Serialize + '_ {
     ReadViewRef {
         content: ContentRef::from(&view.content),
-        edit_token: hex(&view.edit_token.0),
+        edit_token: include_token.then(|| hex(&view.edit_token.0)),
         created_at: view.created_at.to_string(),
         updated_at: view.updated_at.to_string(),
         conflicts: Sequence(view.conflicts.iter().map(FieldRef::from)),
@@ -169,7 +170,7 @@ fn snapshot_read_ref(snapshot: &ContentSnapshot, include_kinds: bool) -> impl Se
     ReadViewRef {
         content: ContentRef::from(&snapshot.content),
         // The placeholder has exactly the same wire length as any minted token.
-        edit_token: hex(&[0; 32]),
+        edit_token: Some(hex(&[0; 32])),
         created_at: snapshot.created_at.to_string(),
         updated_at: snapshot.updated_at.to_string(),
         conflicts: Sequence(
@@ -235,7 +236,7 @@ struct ConflictViewRef<V, C> {
 }
 fn conflict_view_ref(view: &ConflictView) -> impl Serialize + '_ {
     ConflictViewRef {
-        view: read_view_ref(&view.view),
+        view: read_view_ref(&view.view, true),
         candidates: Sequence(
             view.candidates
                 .iter()
@@ -277,12 +278,12 @@ fn encoded_size(value: &impl Serialize, limit: usize) -> Option<usize> {
     serde_json::to_writer(&mut budget, value).ok()?;
     Some(limit - budget.0)
 }
-pub fn read_view_json(view: &ReadView) -> Json {
-    serde_json::to_value(read_view_ref(view)).expect("read view is serializable")
+pub fn read_view_json(view: &ReadView, include_token: bool) -> Json {
+    serde_json::to_value(read_view_ref(view, include_token)).expect("read view is serializable")
 }
 /// Counts the complete encoded read view without constructing JSON or a body.
 pub fn read_view_size(view: &ReadView, limit: usize) -> Option<usize> {
-    encoded_size(&read_view_ref(view), limit)
+    encoded_size(&read_view_ref(view, true), limit)
 }
 pub fn conflict_view_json(view: &ConflictView) -> Json {
     serde_json::to_value(conflict_view_ref(view)).expect("conflict view is serializable")
@@ -332,7 +333,7 @@ pub fn save_result_json(result: &SaveResult) -> Json {
     let used = envelope.map(|size| size.saturating_sub(4));
     if let (Some(used), Some(view)) = (used, &result.view) {
         if read_view_size(view, MAX_APP_RESPONSE_BYTES.saturating_sub(used)).is_some() {
-            receipt["view"] = read_view_json(view);
+            receipt["view"] = read_view_json(view, true);
         } else {
             receipt["view_error"] = json!("response_too_large");
         }

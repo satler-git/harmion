@@ -17,7 +17,7 @@ impl Client {
         owner: Option<&OwnerAssertion>,
         mut consume: impl FnMut(Value) -> io::Result<()>,
     ) -> Result<(), Error> {
-        let (response, _connection) = timeout(DEADLINE, self.request("export", &[], owner))
+        let (response, _connection) = timeout(DEADLINE, self.request("export", &[], owner, false))
             .await
             .map_err(|_| Error::Timeout)??;
         if response

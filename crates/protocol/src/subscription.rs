@@ -48,7 +48,7 @@ pub fn event_json(event: &Event) -> serde_json::Value {
             "type":"snapshot_begin", "subscription":hex(&subscription.0), "cursor":hex(&cursor.0)
         }),
         Event::SnapshotChunk { items, cursor } => json!({
-            "type":"snapshot_chunk", "items":items.iter().map(read_view_json).collect::<Vec<_>>(),
+            "type":"snapshot_chunk", "items":items.iter().map(|item| read_view_json(item, true)).collect::<Vec<_>>(),
             "cursor":hex(&cursor.0)
         }),
         Event::SnapshotEnd { cursor } => json!({"type":"snapshot_end","cursor":hex(&cursor.0)}),
@@ -59,7 +59,7 @@ pub fn event_json(event: &Event) -> serde_json::Value {
             cursor,
         } => json!({
             "type":"changes", "sequence":sequence.to_string(), "cursor":hex(&cursor.0),
-            "upserts":upserts.iter().map(read_view_json).collect::<Vec<_>>(),
+            "upserts":upserts.iter().map(|item| read_view_json(item, true)).collect::<Vec<_>>(),
             "removes":removes.iter().map(|id|hex(&id.0)).collect::<Vec<_>>()
         }),
         Event::ResetRequired => json!({"type":"reset_required"}),

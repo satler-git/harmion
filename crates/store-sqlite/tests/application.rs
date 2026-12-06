@@ -1461,6 +1461,7 @@ fn public_query_uses_persisted_read_kinds_for_large_grants() {
         &credential,
         &harmion_protocol::query::Condition::And(vec![]),
         1,
+        true,
     )
     .unwrap();
     assert_eq!(page.items[0].content.id, content());
@@ -1504,6 +1505,7 @@ fn queries_filter_conflicted_contents_and_survive_the_projection_upgrade() {
         &reader,
         &Condition::Conflicted,
         32,
+        true,
     )
     .unwrap();
     assert_eq!(page.items.len(), 1);
@@ -1526,6 +1528,7 @@ fn queries_filter_conflicted_contents_and_survive_the_projection_upgrade() {
         &reader,
         &Condition::Conflicted,
         32,
+        true,
     )
     .unwrap();
     assert_eq!(page.items.len(), 1);
@@ -1569,12 +1572,13 @@ fn query_pages_freeze_membership_value_and_edit_basis_with_current_read_checks()
         &reader,
         &Condition::Kind("wiki".into()),
         1,
+        true,
     )
     .unwrap();
     assert_eq!(first.items[0].content.id, ContentId([1; 32]));
     let cursor = first.next.unwrap();
     assert!(matches!(
-        query::next(&mut t.store, &mut t.host, &admin, cursor, 1),
+        query::next(&mut t.store, &mut t.host, &admin, cursor, 1, true),
         Err(Error::QueryExpired)
     ));
 
@@ -1601,8 +1605,8 @@ fn query_pages_freeze_membership_value_and_edit_basis_with_current_read_checks()
     }
     create(&mut t, 4);
     t.restart();
-    let second = query::next(&mut t.store, &mut t.host, &reader, cursor, 1).unwrap();
-    let repeated = query::next(&mut t.store, &mut t.host, &reader, cursor, 1).unwrap();
+    let second = query::next(&mut t.store, &mut t.host, &reader, cursor, 1, true).unwrap();
+    let repeated = query::next(&mut t.store, &mut t.host, &reader, cursor, 1, true).unwrap();
     assert_eq!(second.next, repeated.next);
     let item = &second.items[0];
     assert_eq!(item.content.id, ContentId([2; 32]));
@@ -1617,11 +1621,19 @@ fn query_pages_freeze_membership_value_and_edit_basis_with_current_read_checks()
     req.content_id = item.content.id;
     let saved = app::save(&mut t.store, &mut t.host, &reader, &req).unwrap();
     assert!(saved.view.unwrap().conflicts.contains(&Field::Body));
-    let last = query::next(&mut t.store, &mut t.host, &reader, second.next.unwrap(), 1).unwrap();
+    let last = query::next(
+        &mut t.store,
+        &mut t.host,
+        &reader,
+        second.next.unwrap(),
+        1,
+        true,
+    )
+    .unwrap();
     assert!(last.items.is_empty() && last.next.is_none());
     t.host.now = 100 + query::QUERY_TTL_MICROS;
     assert!(matches!(
-        query::next(&mut t.store, &mut t.host, &reader, cursor, 1),
+        query::next(&mut t.store, &mut t.host, &reader, cursor, 1, true),
         Err(Error::QueryExpired)
     ));
 }
@@ -2051,4 +2063,40 @@ fn change_grants_can_extend_expiry_within_bounds() {
         )
         .is_err()
     );
+}
+
+fn edit_token_rows(path: &std::path::Path) -> i64 {
+    let db = rusqlite::Connection::open(path.join("node.db")).unwrap();
+    db.query_row("SELECT COUNT(*) FROM edit_tokens", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn display_reads_do_not_mint_edit_tokens() {
+    let mut t = Test::new();
+    t.create();
+    let (_, reader) = t.issue(Grants {
+        read: Some(wiki()),
+        ..Grants::default()
+    });
+    let before = edit_token_rows(&t.path);
+
+    let view = app::get_with_tokens(&mut t.store, &mut t.host, &reader, content(), false).unwrap();
+    assert_eq!(view.edit_token, EditToken([0; 32]));
+    let page = harmion_node::query::start(
+        &mut t.store,
+        &mut t.host,
+        &reader,
+        &Condition::Kind("wiki".into()),
+        32,
+        false,
+    )
+    .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].edit_token, EditToken([0; 32]));
+    assert_eq!(edit_token_rows(&t.path), before);
+
+    let view = app::get_with_tokens(&mut t.store, &mut t.host, &reader, content(), true).unwrap();
+    assert_ne!(view.edit_token, EditToken([0; 32]));
+    assert_eq!(edit_token_rows(&t.path), before + 1);
 }
