@@ -1,6 +1,6 @@
 # ロードマップ
 
-状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-12-02
+状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-12-07
 正となる実装: 各項目の「根拠」列
 
 この文書は「何を作るか」ではなく「何を先に決め、何を先に使い始めるか」を持つ。順序は確定ではない。
@@ -147,7 +147,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 |---|---|---|---|---|
 | W-0 | 属性の名前空間と定期ノートの契約を決める | S | — | 完了（[core の要件](core/requirements.md#34-属性の名前空間) §3.4・§3.5）。`user` 名前空間と `wiki.template` / `wiki.date` |
 | W-1a | `import` を node バックエンドへ配線 | S | — | node モードで 501 を返さない（[store.rs:825](../apps/wiki-server/src/store.rs#L825) の許可リスト）。部分失敗をレポートし、再実行で重複しない |
-| W-1b | 取込: Obsidian 2 vault（958ページ）と Scrapbox 2 プロジェクト（93ページ） | M | W-0, W-1a | リンク名→タイトル解決、frontmatter→`user.*`、定期ノートは `wiki.period` / `wiki.date` で最後に入れる。`.trash` / `Templates` / `tpl` は除外。`Attachment` の画像は C-9 の後に含める |
+| W-1b | 取込: Obsidian 2 vault（958ページ）と Scrapbox 2 プロジェクト（93ページ） | M | W-0, W-1a | 完了（2026-12-07）。[`apps/notes-import`](../apps/notes-import) の一回限りCLIで、停止した `main` へ1030ページ・106画像を取り込んだ。W-1a は使っていない。リンクは一意なものをID化、frontmatter→`user.*`、定期ノートは `wiki.period` / `wiki.date`、`.trash` / `Templates` / `tpl` を除外し、画像も含めた。重複タイトルと未解決リンクは W-2（[記録](records/2026-12-07-notes-import.md)） |
 | W-2 | 取込後の整理（リンク修復・重複統合・タグ付与） | M | A-1, D-13 | 取込はそのまま入れ、整理は継続的に行う。まず機械的な候補列挙から |
 | W-3 | デイリーノート | M | D-7, D-15, U-1 | テンプレートからの生成と「今日のデイリー」は Android で実装済み。短文ストリーム（Mote）から選別して1本にまとめる部分が残る（M-4）。`wiki.period=daily` と `wiki.date` を書き、テンプレートを使った場合は `wiki.template` に Content ID を入れる |
 | W-4 | 鮮度: 起動時スナップショットをやめ、ノードの Subscribe に繋ぐ | S–M | — | Android は SDK の購読を使う。Desktop は `watch` の long-poll のままで、[store.rs:120](../apps/wiki-server/src/store.rs#L120) の一括ロードを置き換える。ノード側の Subscribe/Resume は実装済み（[app-api.md](core/app-api.md#L113-L120)） |
@@ -218,7 +218,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 |---|---|---|---|
 | S-1 | Android の現行 Pebble アプリで dictation が有効か（`FailureDisabled` にならないか） | 実機30分 | M-5 を保留し、時計は表示専用へ |
 | S-2 | hledger-lib が aarch64-linux-android でビルド・リンクできるか | 半日 | 落ちた場合だけ D-8 を再検討する（Wasm 実行環境か独自実装）。通る前提で L-1 を書いてよい |
-| S-3 | 4ソースのエクスポートを見て変換の対応表を作る | 済（構造・件数・キーは測った。対応表は W-1b で作る） | W-1b の形式決定 |
+| S-3 | 4ソースのエクスポートを見て変換の対応表を作る | 済（構造・件数・キーは測った。対応表は `apps/notes-import` で実装し、未解決リンクの一覧もレポートに残した） | W-1b の形式決定 |
 | S-4 | 認可: SSH assertion で完成させるか、`https://localhost` へ移してパスキーを採るか | 半日 | C-1 の完成形が変わる |
 | S-5 | Haas-ja の量子化モデルがスマホで実用的な速度・精度で動くか | 1–2日 | 保留のまま（D-1 は影響を受けない） |
 

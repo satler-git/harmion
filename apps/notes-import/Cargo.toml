@@ -1,0 +1,30 @@
+[package]
+name = "harmion-notes-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "notes-import"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+harmion-domain = { path = "../../crates/domain" }
+harmion-protocol = { path = "../../crates/protocol" }
+harmion-node = { path = "../../crates/node" }
+harmion-store-sqlite = { path = "../../crates/store-sqlite" }
+harmion-runtime = { path = "../../crates/runtime" }
+harmion-net-native = { path = "../../crates/net-native" }
+harmion-local = { path = "../../crates/local" }
+harmion-wiki-core = { path = "../../crates/wiki-core" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 # Folio の実装状況
 
-状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-01
+状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-07
 正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)、[apps/wiki-lsp](../../../apps/wiki-lsp)、[apps/wiki/nvim](../../../apps/wiki/nvim)
 
 Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は閲覧と外部 Neovim での編集、Android は本文と取り込み先のその場編集（全ページエディタ）まで実装済み。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は Desktop の領域編集（W-9）、原子保存（C-8・W-10）、購読の追従（W-4）、標準検索 API（C-10）。
@@ -49,6 +49,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - OAuth の統合接続、refresh token のローテーション、`<node>/credentials.json`（0600）への保存。`serve --node` はノードのスナップショットを使い、`save` は本文が変わっていないときだけ通す。
 - 検索は読み込み済み Content に対する SQLite FTS5（trigram・NFKC）。ノード側にも本文とタイトルの FTS5 索引が入ったが、App API の `search` は未公開（C-10）。
 - 64 unit + 3 socket integration テストが通る（2026-11-29）。
+- 既存4ソースの一回限りの移行は [`apps/notes-import`](../../../apps/notes-import) で完了した（W-1b）。停止した `main` へ1030ページ・106画像を取り込んだ。`wiki-server import` の node 対応（W-1a）は別に残る。
 - 制約:
   - `import` はノード backend の書き込み許可リスト外で 501（W-1a）。
   - 取り込みの1ページあたり展開量（文字数・件数）の上限は未実装。深さと循環だけを検査する。

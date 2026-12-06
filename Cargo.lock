@@ -1891,6 +1891,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmion-notes-import"
+version = "0.2.2"
+dependencies = [
+ "clap",
+ "harmion-domain",
+ "harmion-local",
+ "harmion-net-native",
+ "harmion-node",
+ "harmion-protocol",
+ "harmion-runtime",
+ "harmion-store-sqlite",
+ "harmion-wiki-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "harmion-protocol"
 version = "0.2.2"
 dependencies = [

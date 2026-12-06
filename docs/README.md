@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-12-02
+最終更新: 2026-12-07
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md#L79) は入口だけを持つ。
 
@@ -79,6 +79,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | 文書 | 内容 |
 |---|---|
 | [implementation-review.md](records/implementation-review.md) | 実装レビューの台帳（`R` 番号の正本） |
+| [2026-12-07-notes-import.md](records/2026-12-07-notes-import.md) | Scrapbox と Obsidian の一回限りの取込（2026-12-07） |
 | [2026-12-06-mote-hud-cursor-and-row-height.md](records/2026-12-06-mote-hud-cursor-and-row-height.md) | Mote HUD のカーソル復帰・8時間の鮮度・行高の修正（2026-12-06） |
 | [2026-12-02-folio-android-ux-follow-up.md](records/2026-12-02-folio-android-ux-follow-up.md) | Folio Android の操作と表示の一貫性、テスト中に見つかった Harmion Android・Mote Android の挙動（2026-12-02） |
 | [2026-12-02-release-0.2.1.md](records/2026-12-02-release-0.2.1.md) | 0.2.1 のリリース（2026-12-02） |

@@ -270,6 +270,12 @@
             '';
           };
 
+          notes-import = mkHarmion {
+            pname = "notes-import";
+            package = "harmion-notes-import";
+            bins = [ "notes-import" ];
+          };
+
           harmion = mkHarmion {
             pname = "harmion";
             package = "harmion";
@@ -359,6 +365,7 @@
             harmiond
             mote
             mote-hud
+            notes-import
             ;
 
           default = pkgs.buildEnv {
