@@ -864,6 +864,9 @@ fn merge_request(
     let content = unhex::<32>(content_hex).map_err(|_| "content id must be 32 hex bytes")?;
     let token =
         unhex_bytes(token_hex, MAX_EDIT_TOKEN_BYTES).map_err(|_| "token must be hexadecimal")?;
+    if token.len() != 32 {
+        return Err("merge token must be 32 hex bytes".to_owned());
+    }
     let left = unhex::<32>(left_hex).map_err(|_| "left version must be 32 hex bytes")?;
     let right = unhex::<32>(right_hex).map_err(|_| "right version must be 32 hex bytes")?;
     let part = if base_hex.trim().is_empty() {

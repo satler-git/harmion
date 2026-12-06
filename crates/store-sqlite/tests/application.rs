@@ -2147,7 +2147,7 @@ fn display_reads_do_not_mint_edit_tokens() {
         TokenFormat::V1,
     )
     .unwrap();
-    assert_eq!(view.edit_token, EditToken::from([0; 32]));
+    assert_eq!(view.edit_token, EditToken::none());
     let page = harmion_node::query::start(
         &mut t.store,
         &mut t.host,
@@ -2159,7 +2159,7 @@ fn display_reads_do_not_mint_edit_tokens() {
     )
     .unwrap();
     assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items[0].edit_token, EditToken::from([0; 32]));
+    assert_eq!(page.items[0].edit_token, EditToken::none());
     assert_eq!(edit_token_rows(&t.path), before);
 
     let view = app::get_with_tokens(
@@ -2171,7 +2171,7 @@ fn display_reads_do_not_mint_edit_tokens() {
         TokenFormat::V1,
     )
     .unwrap();
-    assert_ne!(view.edit_token, EditToken::from([0; 32]));
+    assert_ne!(view.edit_token, EditToken::none());
     assert_eq!(edit_token_rows(&t.path), before + 1);
 }
 
@@ -2261,4 +2261,101 @@ fn self_describing_tokens_survive_reopen_without_rows() {
         },
     );
     assert!(matches!(expired, Err(Error::TokenExpired)), "{expired:?}");
+}
+
+#[test]
+fn v22_receipts_survive_the_fk_rebuild() {
+    let mut t = Test::new();
+    t.create();
+    let db = rusqlite::Connection::open(t.path.join("node.db")).unwrap();
+    let (rows, request): (i64, Vec<u8>) = db
+        .query_row(
+            "SELECT COUNT(*), request FROM request_results LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         CREATE TABLE rr_old (
+             app_id BLOB NOT NULL REFERENCES apps(app_id),
+             request_id BLOB NOT NULL CHECK(length(request_id)=32),
+             request BLOB NOT NULL,
+             update_id BLOB NOT NULL REFERENCES accept_log(update_id),
+             snapshot_token BLOB NOT NULL REFERENCES edit_tokens(token),
+             return_view INTEGER NOT NULL CHECK(return_view IN (0,1)),
+             created_at INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY(app_id, request_id));
+         INSERT INTO rr_old SELECT * FROM request_results;
+         DROP TABLE request_results;
+         ALTER TABLE rr_old RENAME TO request_results;
+         DROP TABLE edit_token_key;
+         PRAGMA user_version=22;",
+    )
+    .unwrap();
+    let fks: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_list('request_results') WHERE \"table\"='edit_tokens'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fks, 1);
+    drop(db);
+
+    t.restart();
+    let db = rusqlite::Connection::open(t.path.join("node.db")).unwrap();
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 23);
+    let key_len: i64 = db
+        .query_row(
+            "SELECT length(key) FROM edit_token_key WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(key_len, 32);
+    let fks: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_list('request_results') WHERE \"table\"='edit_tokens'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fks, 0);
+    let (rows, after): (i64, Vec<u8>) = db
+        .query_row(
+            "SELECT COUNT(*), request FROM request_results LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(after, request);
+}
+
+#[test]
+fn snapshots_omit_the_token_key_and_reopen_regenerates_it() {
+    let mut t = Test::new();
+    t.create();
+    let snapshot = t.path.join("snapshot.db");
+    harmion_store_sqlite::snapshot_database(&t.path.join("node.db"), &snapshot).unwrap();
+    let db = rusqlite::Connection::open(&snapshot).unwrap();
+    let key_tables: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='edit_token_key'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(key_tables, 0);
+    drop(db);
+
+    let mut reopened = SqliteStore::open(&snapshot, identity()).unwrap();
+    let key = reopened.transaction(|tx| tx.edit_token_key()).unwrap();
+    assert_eq!(key.len(), 32);
+    assert!(key.iter().any(|byte| *byte != 0));
 }

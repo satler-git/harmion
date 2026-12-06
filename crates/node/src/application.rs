@@ -263,18 +263,21 @@ pub fn get_with_tokens(
         if !grants.can_read_snapshot(&snapshot) {
             return Err(Error::NotFound);
         }
-        // Reject before minting a durable token or cloning the output. The
-        // snapshot and visibility checks still use the complete stored history.
-        harmion_protocol::snapshot_read_view_size(
-            &snapshot,
-            grants.is_administrator(),
-            harmion_protocol::MAX_APP_RESPONSE_BYTES,
-        )
-        .ok_or(Error::ResponseTooLarge)?;
+        // The protocol preflight uses a 32-byte token placeholder; adjust the
+        // budget so the negotiated token length is accounted before minting.
+        let token_hex = if edit_tokens {
+            2 * crate::edit_token::token_bytes(format, snapshot.basis.len())
+        } else {
+            0
+        };
+        let limit =
+            harmion_protocol::MAX_APP_RESPONSE_BYTES.saturating_sub(token_hex.saturating_sub(64));
+        harmion_protocol::snapshot_read_view_size(&snapshot, grants.is_administrator(), limit)
+            .ok_or(Error::ResponseTooLarge)?;
         let token = if edit_tokens {
             mint_token(tx, host, &snapshot, TokenPurpose::Edit, format)?
         } else {
-            EditToken::from([0; 32])
+            EditToken::none()
         };
         Ok(view(&snapshot, token, &principal.app.grants))
     })
@@ -286,7 +289,17 @@ pub fn get_conflicts(
     credential: &Credential,
     id: ContentId,
 ) -> Result<ConflictView, Error> {
-    read_conflicts(store, host, credential, id, false)
+    get_conflicts_with_format(store, host, credential, id, TokenFormat::V1)
+}
+
+pub fn get_conflicts_with_format(
+    store: &mut impl Store,
+    host: &mut impl Host,
+    credential: &Credential,
+    id: ContentId,
+    format: TokenFormat,
+) -> Result<ConflictView, Error> {
+    read_conflicts(store, host, credential, id, false, format)
 }
 /// Owner management tool can inspect deleted contents and obtain a restore token.
 pub fn inspect(
@@ -295,7 +308,17 @@ pub fn inspect(
     credential: &Credential,
     id: ContentId,
 ) -> Result<ConflictView, Error> {
-    read_conflicts(store, host, credential, id, true)
+    inspect_with_format(store, host, credential, id, TokenFormat::V1)
+}
+
+pub fn inspect_with_format(
+    store: &mut impl Store,
+    host: &mut impl Host,
+    credential: &Credential,
+    id: ContentId,
+    format: TokenFormat,
+) -> Result<ConflictView, Error> {
+    read_conflicts(store, host, credential, id, true, format)
 }
 
 pub fn metrics(
@@ -320,6 +343,7 @@ fn read_conflicts(
     credential: &Credential,
     id: ContentId,
     management: bool,
+    format: TokenFormat,
 ) -> Result<ConflictView, Error> {
     store.transaction(|tx| {
         let principal = authenticate(tx, credential, host.now_micros())?;
@@ -333,18 +357,17 @@ fn read_conflicts(
         if !grants.can_read(&snapshot.content) || (!management && snapshot.life == Life::Deleted) {
             return Err(Error::NotFound);
         }
-        harmion_protocol::snapshot_conflict_view_size(
-            &snapshot,
-            grants.is_administrator(),
-            harmion_protocol::MAX_APP_RESPONSE_BYTES,
-        )
-        .ok_or(Error::ResponseTooLarge)?;
+        let token_hex = 2 * crate::edit_token::token_bytes(format, snapshot.basis.len());
+        let limit =
+            harmion_protocol::MAX_APP_RESPONSE_BYTES.saturating_sub(token_hex.saturating_sub(64));
+        harmion_protocol::snapshot_conflict_view_size(&snapshot, grants.is_administrator(), limit)
+            .ok_or(Error::ResponseTooLarge)?;
         let purpose = if management {
             TokenPurpose::Manage
         } else {
             TokenPurpose::Resolve
         };
-        let token = mint_token(tx, host, &snapshot, purpose, TokenFormat::V1)?;
+        let token = mint_token(tx, host, &snapshot, purpose, format)?;
         Ok(ConflictView {
             view: view(&snapshot, token, grants),
             deleted: snapshot.life == Life::Deleted,
@@ -358,6 +381,20 @@ fn read_conflicts(
     })
 }
 
+pub(crate) fn token_identity(
+    tx: &mut dyn Transaction,
+    token: &EditToken,
+    now: i64,
+) -> Result<(TokenPurpose, ContentId, BTreeSet<UpdateId>), Error> {
+    if token.as_bytes().len() != 32 {
+        let (content, purpose, basis) = crate::edit_token::open(&tx.edit_token_key()?, token, now)?
+            .ok_or(Error::TokenExpired)?;
+        return Ok((purpose, content, basis));
+    }
+    let state = tx.token(token)?.ok_or(Error::TokenExpired)?;
+    Ok((state.purpose, state.content_id, state.basis))
+}
+
 fn token_snapshot(
     tx: &mut dyn Transaction,
     graph: &Graph,
@@ -365,20 +402,11 @@ fn token_snapshot(
     content: ContentId,
     now: i64,
 ) -> Result<(TokenPurpose, ContentSnapshot), Error> {
-    if token.as_bytes().len() != 32 {
-        let (token_content, purpose, basis) =
-            crate::edit_token::open(&tx.edit_token_key()?, token, now)?
-                .ok_or(Error::TokenExpired)?;
-        if token_content != content {
-            return Err(Error::InvalidToken);
-        }
-        return Ok((purpose, graph.snapshot_at(content, &basis)?));
-    }
-    let state = tx.token(token)?.ok_or(Error::TokenExpired)?;
-    if state.content_id != content {
+    let (purpose, token_content, basis) = token_identity(tx, token, now)?;
+    if token_content != content {
         return Err(Error::InvalidToken);
     }
-    Ok((state.purpose, graph.snapshot_at(content, &state.basis)?))
+    Ok((purpose, graph.snapshot_at(content, &basis)?))
 }
 
 fn candidate_value<'a>(

@@ -74,7 +74,7 @@ manifestの生成と投入はhost専用のbootstrap操作であり、通常のAp
 harmiond snapshot ./node-a /backup/node-a-$(date -u +%Y%m%dT%H%M%SZ)
 ```
 
-snapshot はノードの秘密鍵を含む。暗号化して別ホストへ置き、復元は
+snapshot はノードの秘密鍵を含む。編集トークンの封緘鍵は含めず、復元時にノードごとに再生成する。暗号化して別ホストへ置き、復元は
 `harmiond restore SNAPSHOT NEW_DIR` で**新しい Node ID** として行う。
 詳細は[Linuxの日常運用](linux-service.md#暗号化したオフサイトバックアップ)を参照する。
 

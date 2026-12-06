@@ -456,7 +456,32 @@ async fn save_change(
 ) -> Result<(), String> {
     let directory = node_dir(node)?;
     let client = client_for(&directory).await?;
-    let token = edit_token(&client, &capture.id).await?;
+    let content = ContentId(unhex::<32>(&capture.id).map_err(|_| "invalid content ID".to_owned())?);
+    let view = client.get(content).await.map_err(|error| match error {
+        harmion_client::Error::Timeout | harmion_client::Error::Transport => {
+            "接続してから操作してください".to_owned()
+        }
+        _ => "最新の状態を取得できません".to_owned(),
+    })?;
+    // Re-check the guards on the same view that supplies the token; the list
+    // may be older than the node.
+    let fresh = Capture::from_view(&view).map_err(|_| "最新の状態を取得できません".to_owned())?;
+    if fresh.conflicted || fresh.deletion_conflict {
+        return Err("競合があるため変更できません".to_owned());
+    }
+    if fresh.session_open && matches!(change, Change::Archive) {
+        return Err("長文の進行中はアーカイブできません".to_owned());
+    }
+    if fresh.archived && matches!(change, Change::Snooze(_)) {
+        return Err("アーカイブ済みの Capture はスヌーズできません".to_owned());
+    }
+    let token = view
+        .get("edit_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "編集トークンを取得できません".to_owned())?;
+    let token = EditToken(
+        unhex_bytes(token, MAX_EDIT_TOKEN_BYTES).map_err(|_| "invalid edit token".to_owned())?,
+    );
     let fields = match change {
         Change::Archive => {
             mote_core::archive_fields(true, Some(mote::now_micros().map_err(|e| e.to_string())?))
@@ -472,9 +497,7 @@ async fn save_change(
     };
     let request = SaveRequest {
         request_id: RequestId(random_id().map_err(|error| format!("{error:?}"))?),
-        content_id: ContentId(
-            unhex::<32>(&capture.id).map_err(|_| "invalid content ID".to_owned())?,
-        ),
+        content_id: content,
         command: SaveCommand::Edit { token, fields },
     };
     let result = client
@@ -501,10 +524,12 @@ async fn client_for(directory: &Path) -> Result<Client, String> {
 /// tokens, so the list never pins a basis the node must retain.
 async fn edit_token(client: &Client, id: &str) -> Result<EditToken, String> {
     let content = ContentId(unhex::<32>(id).map_err(|_| "invalid content ID".to_owned())?);
-    let view = client
-        .get(content)
-        .await
-        .map_err(|error| format!("{error:?}"))?;
+    let view = client.get(content).await.map_err(|error| match error {
+        harmion_client::Error::Timeout | harmion_client::Error::Transport => {
+            "接続してから操作してください".to_owned()
+        }
+        _ => "最新の状態を取得できません".to_owned(),
+    })?;
     let token = view
         .get("edit_token")
         .and_then(Value::as_str)

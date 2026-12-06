@@ -1083,8 +1083,20 @@ async fn dispatch<S: Store + Send + 'static>(
                 }
                 Ok(json!({"apps": output}))
             }
-            "conflicts" => Ok(conflict_view_json(&application::get_conflicts(s, &mut host, &credential, ContentId(id(&body)?))?)),
-            "inspect" => Ok(conflict_view_json(&application::inspect(s, &mut host, &credential, ContentId(id(&body)?))?)),
+            "conflicts" => Ok(conflict_view_json(&application::get_conflicts_with_format(
+                    s,
+                    &mut host,
+                    &credential,
+                    ContentId(id(&body)?),
+                    mode.format,
+                )?)),
+            "inspect" => Ok(conflict_view_json(&application::inspect_with_format(
+                    s,
+                    &mut host,
+                    &credential,
+                    ContentId(id(&body)?),
+                    mode.format,
+                )?)),
             "merge-input" => {
                 let request = harmion_protocol::resolution::MergeInputRequest::decode(&body)?;
                 let input = application::merge_input(s, &credential, host.now_micros(), request)?;

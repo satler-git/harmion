@@ -327,7 +327,17 @@ impl Session {
             let snapshot = graph.snapshot(change.content).ok_or(Error::CorruptLog)?;
             let visible = query::matches(&snapshot, grants, &self.condition);
             if visible {
-                let mut item = view(&snapshot, EditToken::from([0; 32]), grants);
+                let mut item = view(
+                    &snapshot,
+                    EditToken(vec![
+                        0;
+                        crate::edit_token::token_bytes(
+                            self.format,
+                            snapshot.basis.len()
+                        )
+                    ]),
+                    grants,
+                );
                 let Some(size) = read_view_size(&item, remaining) else {
                     if upserts.is_empty() && removes.is_empty() {
                         return Err(Error::QueryItemTooLarge);

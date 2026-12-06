@@ -141,10 +141,13 @@ pub fn encode_save_request(request: &SaveRequest) -> Result<Vec<u8>, CodecError>
     } else {
         1
     };
-    if let Some(token) = token
-        && token.0.len() > MAX_EDIT_TOKEN_BYTES
-    {
-        return Err(CodecError::TooLarge);
+    if let Some(token) = token {
+        if token.0.is_empty() {
+            return Err(CodecError::InvalidFieldValue);
+        }
+        if token.0.len() > MAX_EDIT_TOKEN_BYTES {
+            return Err(CodecError::TooLarge);
+        }
     }
     let mut e = Encoder::new();
     e.raw(b"HRQ\0")?;
@@ -227,7 +230,10 @@ pub fn decode_save_request(bytes: &[u8]) -> Result<SaveRequest, CodecError> {
     let token = if tag != 0 {
         if version == 2 {
             let len = d.u32()? as usize;
-            if len == 0 || len > MAX_EDIT_TOKEN_BYTES {
+            if len == 0 || len == 32 {
+                return Err(CodecError::NonCanonical);
+            }
+            if len > MAX_EDIT_TOKEN_BYTES {
                 return Err(CodecError::TooLarge);
             }
             Some(EditToken(d.raw(len)?.to_vec()))
@@ -235,6 +241,9 @@ pub fn decode_save_request(bytes: &[u8]) -> Result<SaveRequest, CodecError> {
             Some(EditToken::from(d.fixed()?))
         }
     } else {
+        if version == 2 {
+            return Err(CodecError::NonCanonical);
+        }
         None
     };
     let command = match tag {

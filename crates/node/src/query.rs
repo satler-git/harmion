@@ -132,7 +132,12 @@ pub(crate) fn page(
         if grants.can_read_snapshot(&current) {
             let frozen = graph.snapshot_at(revision.content, &revision.basis)?;
             if grants.can_read_snapshot(&frozen) {
-                let mut item = view(&frozen, EditToken::from([0; 32]), grants);
+                let token_len = if edit_tokens {
+                    crate::edit_token::token_bytes(format, frozen.basis.len())
+                } else {
+                    0
+                };
+                let mut item = view(&frozen, EditToken(vec![0; token_len]), grants);
                 let Some(size) = read_view_size(&item, remaining) else {
                     if items.is_empty() {
                         return Err(Error::QueryItemTooLarge);

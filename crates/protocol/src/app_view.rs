@@ -169,7 +169,8 @@ fn visible_field(field: &Field, include_kinds: bool) -> bool {
 fn snapshot_read_ref(snapshot: &ContentSnapshot, include_kinds: bool) -> impl Serialize + '_ {
     ReadViewRef {
         content: ContentRef::from(&snapshot.content),
-        // The placeholder has exactly the same wire length as any minted token.
+        // A V1 token placeholder; a V2 caller adjusts the preflight budget for the
+        // longer negotiated token.
         edit_token: Some(hex(&[0; 32])),
         created_at: snapshot.created_at.to_string(),
         updated_at: snapshot.updated_at.to_string(),
@@ -292,7 +293,9 @@ pub fn conflict_view_json(view: &ConflictView) -> Json {
 pub fn conflict_view_size(view: &ConflictView, limit: usize) -> Option<usize> {
     encoded_size(&conflict_view_ref(view), limit)
 }
-/// Preflight before cloning output or minting a fixed-length token.
+/// Preflight before cloning output or minting a token. The placeholder is a
+/// 32-byte V1 token; callers that negotiate V2 must reduce `limit` by the
+/// difference in token hex length before calling this.
 /// `include_kinds` controls kind conflict visibility, not ordinary Content kinds.
 pub fn snapshot_read_view_size(
     snapshot: &ContentSnapshot,

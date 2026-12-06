@@ -71,6 +71,9 @@ pub struct MergeInputRequest {
 
 impl MergeInputRequest {
     pub fn encode(self) -> Result<Vec<u8>, CodecError> {
+        if self.token.as_bytes().len() != 32 {
+            return Err(CodecError::NonCanonical);
+        }
         let mut encoder = Encoder::new();
         encoder.raw(&self.content.0)?;
         encoder.raw(&self.token.0)?;

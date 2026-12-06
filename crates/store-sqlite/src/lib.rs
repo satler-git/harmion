@@ -51,11 +51,50 @@ fn wall_micros() -> i64 {
 ///
 /// `VACUUM INTO` reads under SQLite locking and writes a standalone database;
 /// the daemon may keep running. The destination must not exist.
+fn ensure_edit_token_key(tx: &rusqlite::Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS edit_token_key (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            key BLOB NOT NULL CHECK(length(key)=32));",
+    )
+    .map_err(db)?;
+    let key: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT key FROM edit_token_key WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db)?;
+    if key
+        .as_ref()
+        .is_some_and(|key| key.len() == 32 && key.iter().any(|byte| *byte != 0))
+    {
+        return Ok(());
+    }
+    let mut key = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| Error::Storage("edit token key entropy unavailable".into()))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO edit_token_key(singleton,key) VALUES(1,?1)",
+        [&key[..]],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+
 pub fn snapshot_database(source: &Path, destination: &Path) -> Result<(), Error> {
     let connection = Connection::open(source).map_err(db)?;
     let escaped = destination.to_string_lossy().replace('\'', "''");
     connection
         .execute_batch(&format!("VACUUM INTO '{escaped}'"))
+        .map_err(db)?;
+    // A snapshot is not a runnable node, and restore re-keys anyway. Do not
+    // leave the seal key in a backup that may leave the host.
+    let snapshot = Connection::open(destination).map_err(db)?;
+    snapshot
+        .execute_batch("DROP TABLE IF EXISTS edit_token_key;")
         .map_err(db)?;
     #[cfg(unix)]
     {
@@ -661,24 +700,8 @@ impl SqliteStore {
             // a node-local key. Receipts store the token bytes, so the table no
             // longer references minted tokens.
             tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS edit_token_key (
-                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                    key BLOB NOT NULL CHECK(length(key)=32));",
-            )
-            .map_err(db)?;
-            let present: i64 = tx
-                .query_row("SELECT COUNT(*) FROM edit_token_key", [], |row| row.get(0))
-                .map_err(db)?;
-            if present == 0 {
-                let mut key = [0u8; 32];
-                ring::rand::SystemRandom::new()
-                    .fill(&mut key)
-                    .map_err(|_| Error::Storage("edit token key entropy unavailable".into()))?;
-                tx.execute("INSERT INTO edit_token_key VALUES(1, ?1)", [&key[..]])
-                    .map_err(db)?;
-            }
-            tx.execute_batch(
-                "CREATE TABLE request_results_v23 (
+                "DROP TABLE IF EXISTS request_results_v23;
+                 CREATE TABLE request_results_v23 (
                     app_id BLOB NOT NULL REFERENCES apps(app_id),
                     request_id BLOB NOT NULL CHECK(length(request_id)=32),
                     request BLOB NOT NULL,
@@ -697,6 +720,7 @@ impl SqliteStore {
             .map_err(db)?;
             tx.pragma_update(None, "user_version", 23).map_err(db)?;
         }
+        ensure_edit_token_key(&tx)?;
         tx.commit().map_err(db)?;
         Ok(Self {
             connection,

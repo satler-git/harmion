@@ -5,7 +5,10 @@
 //! client still hands back an opaque value. Legacy 32-byte tokens keep using
 //! the `edit_tokens` table during the retention window.
 
-use crate::{Error, application::TokenPurpose};
+use crate::{
+    Error,
+    application::{TokenFormat, TokenPurpose},
+};
 use harmion_domain::{ContentId, UpdateId};
 use harmion_protocol::EditToken;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -16,7 +19,7 @@ pub(crate) const VERSION: u8 = 2;
 const NONCE_BYTES: usize = 12;
 const TAG_BYTES: usize = 16;
 const HEADER_BYTES: usize = 32 + 1 + 1 + 8;
-pub(crate) const MAX_BASIS: usize = 64;
+pub(crate) const MAX_BASIS: usize = 125;
 /// Tokens older than the retention window are rejected like reclaimed rows.
 const MAX_AGE_MICROS: i64 = 30 * 24 * 60 * 60 * 1_000_000;
 /// Reject a clock that is clearly ahead rather than accepting an unexpiring token.
@@ -148,4 +151,14 @@ pub(crate) fn open(
         return Err(Error::TokenExpired);
     }
     Ok(Some((content, purpose, basis)))
+}
+
+/// Wire length in bytes of a token for this format and basis size, mirroring
+/// `mint` (including the V1 fallback for an oversized basis).
+pub(crate) fn token_bytes(format: TokenFormat, basis_len: usize) -> usize {
+    match format {
+        TokenFormat::V1 => 32,
+        TokenFormat::V2 if basis_len <= MAX_BASIS => 71 + 32 * basis_len,
+        TokenFormat::V2 => 32,
+    }
 }

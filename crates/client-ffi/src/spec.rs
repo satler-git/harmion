@@ -122,6 +122,9 @@ fn parse_token(object: &serde_json::Map<String, Json>) -> Result<EditToken, Stri
     let text = string_field(object, "token")?;
     let bytes = unhex_bytes(&text, MAX_EDIT_TOKEN_BYTES)
         .map_err(|_| "token must be hexadecimal".to_owned())?;
+    if bytes.is_empty() {
+        return Err("token is required".to_owned());
+    }
     Ok(EditToken(bytes))
 }
 

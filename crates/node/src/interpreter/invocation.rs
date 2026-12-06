@@ -168,16 +168,15 @@ fn prepare_call_in_tx(
     let mut contents = Vec::with_capacity(request.contents.len());
     let mut content_bytes = 0u64;
     for selection in &request.contents {
-        let state = tx
-            .token(&selection.token)
-            .map_err(PrepareCallError::Call)?
-            .ok_or(PrepareCallError::Call(Error::TokenExpired))?;
-        if state.content_id != selection.content {
+        let (_, content, basis) =
+            crate::application::token_identity(tx, &selection.token, host.now_micros())
+                .map_err(PrepareCallError::Call)?;
+        if content != selection.content {
             return Err(PrepareCallError::Call(Error::InvalidToken));
         }
         let snapshot = read_content_graph(tx, selection.content)
             .map_err(PrepareCallError::Call)?
-            .snapshot_at(selection.content, &state.basis)
+            .snapshot_at(selection.content, &basis)
             .map_err(|_| PrepareCallError::Call(Error::InvalidToken))?;
         let visible = snapshot
             .visible_content()

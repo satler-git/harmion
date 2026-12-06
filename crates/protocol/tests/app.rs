@@ -114,3 +114,37 @@ fn self_describing_tokens_use_hrq_v2_and_fixed_tokens_stay_v1() {
         bytes.as_slice()
     );
 }
+
+#[test]
+fn noncanonical_hrq_v2_is_rejected() {
+    let fields = BTreeMap::new();
+    let mut body = b"HRQ\0".to_vec();
+    body.extend(2u32.to_be_bytes());
+    body.extend([1; 32]);
+    body.extend([2; 32]);
+    body.push(1);
+    body.extend(32u32.to_be_bytes());
+    body.extend([3; 32]);
+    body.extend(0u32.to_be_bytes());
+    assert_eq!(decode_save_request(&body), Err(CodecError::NonCanonical));
+
+    let mut create = b"HRQ\0".to_vec();
+    create.extend(2u32.to_be_bytes());
+    create.extend([1; 32]);
+    create.extend([2; 32]);
+    create.push(0);
+    create.extend(0u32.to_be_bytes());
+    assert_eq!(decode_save_request(&create), Err(CodecError::NonCanonical));
+
+    assert_eq!(
+        encode_save_request(&SaveRequest {
+            request_id: RequestId([1; 32]),
+            content_id: ContentId([2; 32]),
+            command: Command::Edit {
+                token: EditToken::none(),
+                fields,
+            },
+        }),
+        Err(CodecError::InvalidFieldValue)
+    );
+}

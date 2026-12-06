@@ -207,14 +207,7 @@ async fn archive(client: &Client, id: &str, digest: Option<&String>) -> Result<b
         return Ok(false);
     }
     let content = content_id(id)?;
-    let view = client
-        .get(content)
-        .await
-        .map_err(|error| format!("{error:?}"))?;
-    let token = view
-        .get("edit_token")
-        .and_then(|value| value.as_str())
-        .ok_or("最新のメモを取得できません")?;
+    let token = capture.token().ok_or("最新のメモを取得できません")?;
     let request = SaveRequest {
         request_id: RequestId(random_id().map_err(|err| format!("{err:?}"))?),
         content_id: content,
