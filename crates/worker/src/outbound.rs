@@ -308,64 +308,66 @@ pub async fn sync<S: Store, T: Transport>(
     }
     let scan = store.transaction(|tx| tx.original_scan(peer.node))?;
     let mut after = scan.after;
-    while !scan.pushing {
-        let PeerReply::OriginalList(items) = transport
-            .exchange(local, &peer, PeerCommand::OriginalList { after })
-            .await?
-        else {
-            return Err(OutboundError::Invalid("original inventory".into()));
-        };
-        let last = items.len() < harmion_protocol::MAX_PAGE_ENTRIES;
-        for (hash, size) in items {
-            if after.is_some_and(|prev| prev >= hash)
-                || size as usize > harmion_node::attachments::MAX_ORIGINAL_BYTES
-            {
-                return Err(OutboundError::Invalid("original descriptor".into()));
-            }
-            after = Some(hash);
-            if store.transaction(|tx| tx.has_original(&hash))? {
-                continue;
-            }
-            let stream = OriginalStream {
-                peer: peer.node,
-                pulling: true,
+    if !scan.pushing {
+        loop {
+            let PeerReply::OriginalList(items) = transport
+                .exchange(local, &peer, PeerCommand::OriginalList { after })
+                .await?
+            else {
+                return Err(OutboundError::Invalid("original inventory".into()));
             };
-            let next = store.transaction(|tx| tx.original_next_part(stream, &hash))?;
-            let count = (size as usize)
-                .div_ceil(harmion_protocol::ORIGINAL_CHUNK_BYTES)
-                .max(1) as u32;
-            for part in (if next < count { next } else { 0 })..count {
-                let reply = transport
-                    .exchange(local, &peer, PeerCommand::OriginalChunk { hash, part })
-                    .await?;
-                let PeerReply::OriginalChunk(bytes) = reply else {
-                    return Err(OutboundError::Invalid("original chunk".into()));
+            let last = items.len() < harmion_protocol::MAX_PAGE_ENTRIES;
+            for (hash, size) in items {
+                if after.is_some_and(|prev| prev >= hash)
+                    || size as usize > harmion_node::attachments::MAX_ORIGINAL_BYTES
+                {
+                    return Err(OutboundError::Invalid("original descriptor".into()));
+                }
+                after = Some(hash);
+                if store.transaction(|tx| tx.has_original(&hash))? {
+                    continue;
+                }
+                let stream = OriginalStream {
+                    peer: peer.node,
+                    pulling: true,
                 };
-                let accepted = store.transaction(|tx| {
-                    if membership::active_peer(tx, peer.node)? != peer {
-                        return Err(Error::IdentityMismatch);
+                let next = store.transaction(|tx| tx.original_next_part(stream, &hash))?;
+                let count = (size as usize)
+                    .div_ceil(harmion_protocol::ORIGINAL_CHUNK_BYTES)
+                    .max(1) as u32;
+                for part in (if next < count { next } else { 0 })..count {
+                    let reply = transport
+                        .exchange(local, &peer, PeerCommand::OriginalChunk { hash, part })
+                        .await?;
+                    let PeerReply::OriginalChunk(bytes) = reply else {
+                        return Err(OutboundError::Invalid("original chunk".into()));
+                    };
+                    let accepted = store.transaction(|tx| {
+                        if membership::active_peer(tx, peer.node)? != peer {
+                            return Err(Error::IdentityMismatch);
+                        }
+                        harmion_node::attachments::receive_chunk(
+                            tx, stream, hash, size, part, &bytes,
+                        )
+                    })?;
+                    if !accepted {
+                        return Err(OutboundError::Invalid("original hash".into()));
                     }
-                    harmion_node::attachments::receive_chunk(tx, stream, hash, size, part, &bytes)
-                })?;
-                if !accepted {
-                    return Err(OutboundError::Invalid("original hash".into()));
                 }
             }
+            store.transaction(|tx| {
+                tx.set_original_scan(
+                    peer.node,
+                    OriginalScan {
+                        pushing: last,
+                        after: if last { None } else { after },
+                    },
+                )
+            })?;
+            if last {
+                break;
+            }
         }
-        store.transaction(|tx| {
-            tx.set_original_scan(
-                peer.node,
-                OriginalScan {
-                    pushing: last,
-                    after: if last { None } else { after },
-                },
-            )
-        })?;
-        if last {
-            break;
-        }
-    }
-    if !scan.pushing {
         after = None;
     }
     loop {

@@ -29,10 +29,10 @@ pub fn register(
 /// Return verified bytes, or None when the original has not arrived here.
 pub fn read(store: &mut impl Store, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
     let bytes = store.transaction(|tx| tx.original(hash))?;
-    if let Some(bytes) = &bytes {
-        if digest(bytes)? != *hash {
-            return Err(Error::Storage("invalid attachment original".into()));
-        }
+    if let Some(bytes) = &bytes
+        && digest(bytes)? != *hash
+    {
+        return Err(Error::Storage("invalid attachment original".into()));
     }
     Ok(bytes)
 }
