@@ -60,7 +60,7 @@ pub enum MergePart {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeInputRequest {
     pub content: ContentId,
     pub token: EditToken,
@@ -92,7 +92,7 @@ impl MergeInputRequest {
         let mut decoder = Decoder::new(bytes)?;
         let request = Self {
             content: ContentId(decoder.fixed()?),
-            token: EditToken(decoder.fixed()?),
+            token: EditToken::from(decoder.fixed()?),
             left: UpdateId(decoder.fixed()?),
             right: UpdateId(decoder.fixed()?),
             part: match decoder.tag()? {

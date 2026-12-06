@@ -862,7 +862,7 @@ async fn ui_shaped_merge_plan_and_resolve_clear_a_body_conflict() {
         let plan = client
             .merge_plan(MergeInputRequest {
                 content: id,
-                token: EditToken(unhex(&token).unwrap()),
+                token: EditToken::from(unhex(&token).unwrap()),
                 left: UpdateId(unhex(&left).unwrap()),
                 right: UpdateId(unhex(&right).unwrap()),
                 part,

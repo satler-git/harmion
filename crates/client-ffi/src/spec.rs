@@ -7,8 +7,8 @@ use harmion_domain::Change;
 use harmion_domain::{AttributeValue, ContentId, Field, Number, UpdateId, Value};
 use harmion_protocol::FieldSelection;
 use harmion_protocol::query::{AttributePredicate, Condition, OrderOperator, OrderedValue};
-use harmion_protocol::unhex;
 use harmion_protocol::{Command, EditToken, RequestId, SaveRequest};
+use harmion_protocol::{MAX_EDIT_TOKEN_BYTES, unhex, unhex_bytes};
 use serde::Deserialize;
 use serde_json::Value as Json;
 
@@ -120,7 +120,8 @@ fn parse_fields(fields: &Json) -> Result<std::collections::BTreeMap<Field, Value
 
 fn parse_token(object: &serde_json::Map<String, Json>) -> Result<EditToken, String> {
     let text = string_field(object, "token")?;
-    let bytes = unhex::<32>(&text).map_err(|_| "token must be 32 hex bytes".to_owned())?;
+    let bytes = unhex_bytes(&text, MAX_EDIT_TOKEN_BYTES)
+        .map_err(|_| "token must be hexadecimal".to_owned())?;
     Ok(EditToken(bytes))
 }
 

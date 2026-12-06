@@ -11,11 +11,61 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct AppId(pub [u8; 32]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RequestId(pub [u8; 32]);
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct EditToken(pub [u8; 32]);
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EditToken(pub Vec<u8>);
+impl EditToken {
+    pub fn none() -> Self {
+        Self(Vec::new())
+    }
+    pub fn is_none(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl From<[u8; 32]> for EditToken {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes.to_vec())
+    }
+}
 impl std::fmt::Debug for EditToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EditToken([redacted])")
+    }
+}
+
+/// Upper bound for a self-describing token. The longest supported basis is 64
+/// update IDs, so a version, nonce, header, basis and tag stay well below this.
+pub const MAX_EDIT_TOKEN_BYTES: usize = 4096;
+
+/// Edit-token wire format negotiated per request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TokenFormat {
+    #[default]
+    V1,
+    V2,
+}
+
+impl TokenFormat {
+    pub fn from_header(value: &str) -> Option<Self> {
+        match value {
+            "1" | "v1" => Some(Self::V1),
+            "2" | "v2" => Some(Self::V2),
+            _ => None,
+        }
+    }
+    pub fn header_value(self) -> &'static str {
+        match self {
+            Self::V1 => "1",
+            Self::V2 => "2",
+        }
+    }
+    pub fn from_token(token: Option<&EditToken>) -> Self {
+        match token {
+            Some(token) if token.as_bytes().len() != 32 => Self::V2,
+            _ => Self::V1,
+        }
     }
 }
 
@@ -60,7 +110,7 @@ pub struct FieldSelection {
 }
 
 impl Command {
-    pub fn token(&self) -> Option<EditToken> {
+    pub fn token(&self) -> Option<&EditToken> {
         match self {
             Self::Create { .. } => None,
             Self::Edit { token, .. }
@@ -69,7 +119,7 @@ impl Command {
             | Self::Keep { token }
             | Self::Select { token, .. }
             | Self::RestoreFrom { token, .. }
-            | Self::Restore { token, .. } => Some(*token),
+            | Self::Restore { token, .. } => Some(token),
         }
     }
 }
@@ -82,11 +132,23 @@ pub struct SaveRequest {
 }
 
 /// HRQ-v1 identity includes the fixed token and the exact explicit change set.
+/// Requests carrying a self-describing token use HRQ v2 and a bounded length.
 /// Equal-valued numbers normalize as in record v1; generated IDs/time are absent.
 pub fn encode_save_request(request: &SaveRequest) -> Result<Vec<u8>, CodecError> {
+    let token = request.command.token();
+    let version: u32 = if token.is_some_and(|token| token.0.len() != 32) {
+        2
+    } else {
+        1
+    };
+    if let Some(token) = token
+        && token.0.len() > MAX_EDIT_TOKEN_BYTES
+    {
+        return Err(CodecError::TooLarge);
+    }
     let mut e = Encoder::new();
     e.raw(b"HRQ\0")?;
-    e.raw(&1u32.to_be_bytes())?;
+    e.raw(&version.to_be_bytes())?;
     e.raw(&request.request_id.0)?;
     e.raw(&request.content_id.0)?;
     e.tag(match request.command {
@@ -99,7 +161,10 @@ pub fn encode_save_request(request: &SaveRequest) -> Result<Vec<u8>, CodecError>
         Command::Select { .. } => 6,
         Command::RestoreFrom { .. } => 7,
     })?;
-    if let Some(token) = request.command.token() {
+    if let Some(token) = token {
+        if version == 2 {
+            e.raw(&(token.0.len() as u32).to_be_bytes())?;
+        }
         e.raw(&token.0)?;
     }
     match &request.command {
@@ -150,7 +215,7 @@ pub fn decode_save_request(bytes: &[u8]) -> Result<SaveRequest, CodecError> {
         return Err(CodecError::BadMagic);
     }
     let version = d.u32()?;
-    if version != 1 {
+    if version != 1 && version != 2 {
         return Err(CodecError::UnsupportedVersion(version));
     }
     let request_id = RequestId(d.fixed()?);
@@ -160,7 +225,15 @@ pub fn decode_save_request(bytes: &[u8]) -> Result<SaveRequest, CodecError> {
         return Err(CodecError::InvalidTag);
     }
     let token = if tag != 0 {
-        Some(EditToken(d.fixed()?))
+        if version == 2 {
+            let len = d.u32()? as usize;
+            if len == 0 || len > MAX_EDIT_TOKEN_BYTES {
+                return Err(CodecError::TooLarge);
+            }
+            Some(EditToken(d.raw(len)?.to_vec()))
+        } else {
+            Some(EditToken::from(d.fixed()?))
+        }
     } else {
         None
     };

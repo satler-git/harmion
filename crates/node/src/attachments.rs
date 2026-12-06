@@ -275,6 +275,7 @@ pub fn commit(
     host: &mut impl crate::application::Host,
     credential: &crate::access::Credential,
     mut body: &[u8],
+    format: crate::application::TokenFormat,
 ) -> Result<(crate::application::SaveResult, bool), Error> {
     use harmion_protocol::{Command, decode_save_request};
     fn take<'a>(buf: &mut &'a [u8], count: usize) -> Result<&'a [u8], Error> {
@@ -313,11 +314,18 @@ pub fn commit(
     }
     store.transaction(|tx| {
         use crate::application::{SaveMode, save_in_transaction};
-        let (result, inserted) = save_in_transaction(tx, host, credential, &page, SaveMode::AttachmentPage(identity.finalize().into()))?;
+        let (result, inserted) = save_in_transaction(
+            tx,
+            host,
+            credential,
+            &page,
+            SaveMode::AttachmentPage(identity.finalize().into()),
+            format,
+        )?;
         if inserted {
             for (image, _) in images.into_values() {
                 verify_descriptor(tx, &image)?;
-                let (_, created) = save_in_transaction(tx, host, credential, &image, SaveMode::Content)?;
+                let (_, created) = save_in_transaction(tx, host, credential, &image, SaveMode::Content, format)?;
                 if !created {
                     // A new page edit may reuse an already committed image after
                     // an acknowledgement was lost. Its reference must still be live.

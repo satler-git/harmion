@@ -169,7 +169,7 @@ fn prepare_call_in_tx(
     let mut content_bytes = 0u64;
     for selection in &request.contents {
         let state = tx
-            .token(selection.token)
+            .token(&selection.token)
             .map_err(PrepareCallError::Call)?
             .ok_or(PrepareCallError::Call(Error::TokenExpired))?;
         if state.content_id != selection.content {

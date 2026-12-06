@@ -26,6 +26,8 @@ pub enum TokenPurpose {
     Manage,
 }
 
+pub use harmion_protocol::TokenFormat;
+
 /// Refuse to materialize an unbounded Content history for one get/save. The
 /// normal read view is capped at `MAX_APP_RESPONSE_BYTES`, so reading far more
 /// than this only enables resource exhaustion.
@@ -74,10 +76,23 @@ pub(crate) fn mint_token(
     host: &mut impl Host,
     snapshot: &ContentSnapshot,
     purpose: TokenPurpose,
+    format: TokenFormat,
 ) -> Result<EditToken, Error> {
-    let token = EditToken(host.random_bytes()?);
+    if format == TokenFormat::V2 && snapshot.basis.len() <= crate::edit_token::MAX_BASIS {
+        return crate::edit_token::mint(
+            &tx.edit_token_key()?,
+            snapshot.content.id,
+            purpose,
+            &snapshot.basis,
+            host.now_micros(),
+            host.random_bytes()?,
+        );
+    }
+    // A basis too large for a V2 token falls back to the stored form rather
+    // than failing the read.
+    let token = EditToken(host.random_bytes()?.to_vec());
     tx.insert_token(
-        token,
+        token.clone(),
         &TokenState {
             content_id: snapshot.content.id,
             basis: snapshot.basis.clone(),
@@ -218,7 +233,7 @@ pub fn get(
     credential: &Credential,
     id: ContentId,
 ) -> Result<ReadView, Error> {
-    get_with_tokens(store, host, credential, id, true)
+    get_with_tokens(store, host, credential, id, true, TokenFormat::V1)
 }
 
 /// `edit_tokens = false` serves a display-only view without minting a token.
@@ -228,6 +243,7 @@ pub fn get_with_tokens(
     credential: &Credential,
     id: ContentId,
     edit_tokens: bool,
+    format: TokenFormat,
 ) -> Result<ReadView, Error> {
     store.transaction(|tx| {
         let principal = authenticate(tx, credential, host.now_micros())?;
@@ -256,9 +272,9 @@ pub fn get_with_tokens(
         )
         .ok_or(Error::ResponseTooLarge)?;
         let token = if edit_tokens {
-            mint_token(tx, host, &snapshot, TokenPurpose::Edit)?
+            mint_token(tx, host, &snapshot, TokenPurpose::Edit, format)?
         } else {
-            EditToken([0; 32])
+            EditToken::from([0; 32])
         };
         Ok(view(&snapshot, token, &principal.app.grants))
     })
@@ -328,7 +344,7 @@ fn read_conflicts(
         } else {
             TokenPurpose::Resolve
         };
-        let token = mint_token(tx, host, &snapshot, purpose)?;
+        let token = mint_token(tx, host, &snapshot, purpose, TokenFormat::V1)?;
         Ok(ConflictView {
             view: view(&snapshot, token, grants),
             deleted: snapshot.life == Life::Deleted,
@@ -345,9 +361,19 @@ fn read_conflicts(
 fn token_snapshot(
     tx: &mut dyn Transaction,
     graph: &Graph,
-    token: EditToken,
+    token: &EditToken,
     content: ContentId,
+    now: i64,
 ) -> Result<(TokenPurpose, ContentSnapshot), Error> {
+    if token.as_bytes().len() != 32 {
+        let (token_content, purpose, basis) =
+            crate::edit_token::open(&tx.edit_token_key()?, token, now)?
+                .ok_or(Error::TokenExpired)?;
+        if token_content != content {
+            return Err(Error::InvalidToken);
+        }
+        return Ok((purpose, graph.snapshot_at(content, &basis)?));
+    }
     let state = tx.token(token)?.ok_or(Error::TokenExpired)?;
     if state.content_id != content {
         return Err(Error::InvalidToken);
@@ -385,7 +411,7 @@ pub fn merge_input(
             return Err(Error::Forbidden);
         }
         let graph = read_content_graph(tx, request.content)?;
-        let (purpose, snapshot) = token_snapshot(tx, &graph, request.token, request.content)?;
+        let (purpose, snapshot) = token_snapshot(tx, &graph, &request.token, request.content, now)?;
         if purpose != TokenPurpose::Manage {
             return Err(Error::InvalidToken);
         }
@@ -439,18 +465,19 @@ fn save_response(
     result: &RequestResult,
     content: ContentId,
     grants: &Grants,
+    now: i64,
 ) -> Result<SaveResult, Error> {
-    let (_, saved) = token_snapshot(tx, graph, result.snapshot_token, content)?;
+    let (_, saved) = token_snapshot(tx, graph, &result.snapshot_token, content, now)?;
     let current = graph.snapshot(content).ok_or(Error::NotFound)?;
     let readable = result.return_view
         && saved.life != Life::Deleted
         && current.life != Life::Deleted
         && grants.can_read(&saved.content)
         && grants.can_read(&current.content);
-    let view = readable.then(|| self::view(&saved, result.snapshot_token, grants));
+    let view = readable.then(|| self::view(&saved, result.snapshot_token.clone(), grants));
     Ok(SaveResult {
         update_id: result.update_id,
-        edit_token: result.snapshot_token,
+        edit_token: result.snapshot_token.clone(),
         created_at: saved.created_at,
         updated_at: saved.updated_at,
         conflicts: view
@@ -478,7 +505,19 @@ pub fn save_with_outcome(
     credential: &Credential,
     request: &SaveRequest,
 ) -> Result<(SaveResult, bool), Error> {
-    store.transaction(|tx| save_in_transaction(tx, host, credential, request, SaveMode::Content))
+    save_with_outcome_format(store, host, credential, request, TokenFormat::V1)
+}
+
+pub fn save_with_outcome_format(
+    store: &mut impl Store,
+    host: &mut impl Host,
+    credential: &Credential,
+    request: &SaveRequest,
+    format: TokenFormat,
+) -> Result<(SaveResult, bool), Error> {
+    store.transaction(|tx| {
+        save_in_transaction(tx, host, credential, request, SaveMode::Content, format)
+    })
 }
 
 pub(crate) enum SaveMode {
@@ -494,6 +533,7 @@ pub(crate) fn save_in_transaction(
     credential: &Credential,
     request: &SaveRequest,
     mode: SaveMode,
+    format: TokenFormat,
 ) -> Result<(SaveResult, bool), Error> {
     let principal = authenticate(tx, credential, host.now_micros())?;
     let grants = &principal.app.grants;
@@ -508,7 +548,14 @@ pub(crate) fn save_in_transaction(
         // No new write. Reauthorize response content against both saved and current kinds.
         let graph = read_content_graph(tx, request.content_id)?;
         return Ok((
-            save_response(tx, &graph, &result, request.content_id, grants)?,
+            save_response(
+                tx,
+                &graph,
+                &result,
+                request.content_id,
+                grants,
+                host.now_micros(),
+            )?,
             false,
         ));
     }
@@ -530,7 +577,7 @@ pub(crate) fn save_in_transaction(
     let fixed = request
         .command
         .token()
-        .map(|token| token_snapshot(tx, &graph, token, request.content_id))
+        .map(|token| token_snapshot(tx, &graph, token, request.content_id, host.now_micros()))
         .transpose()?;
     let update_id = UpdateId(host.random_bytes()?);
     let mut update = Update {
@@ -705,7 +752,11 @@ pub(crate) fn save_in_transaction(
     }
     tx.append(&record)?;
     tx.put_search_projection(&after)?;
-    let token = mint_token(tx, host, &after, TokenPurpose::Edit)?;
+    let format = match TokenFormat::from_token(request.command.token()) {
+        TokenFormat::V2 => TokenFormat::V2,
+        TokenFormat::V1 => format,
+    };
+    let token = mint_token(tx, host, &after, TokenPurpose::Edit, format)?;
     let result = RequestResult {
         request: bytes,
         update_id,
@@ -715,7 +766,14 @@ pub(crate) fn save_in_transaction(
     };
     tx.insert_request(principal.app.id, request.request_id, &result)?;
     Ok((
-        save_response(tx, &graph, &result, request.content_id, grants)?,
+        save_response(
+            tx,
+            &graph,
+            &result,
+            request.content_id,
+            grants,
+            host.now_micros(),
+        )?,
         true,
     ))
 }

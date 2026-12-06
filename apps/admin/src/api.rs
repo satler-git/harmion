@@ -411,7 +411,7 @@ pub(crate) async fn dispatch(
             let request: Merge = parse(body)?;
             let input = MergeInputRequest {
                 content: ContentId(id(&request.content)?),
-                token: EditToken(id(&request.token)?),
+                token: EditToken::from(id(&request.token)?),
                 left: UpdateId(id(&request.left)?),
                 right: UpdateId(id(&request.right)?),
                 part: MergePart::Base(request.base.as_deref().map(id).transpose()?.map(UpdateId)),
@@ -425,7 +425,7 @@ pub(crate) async fn dispatch(
         }
         "/resolve" => {
             let request: Save = parse(body)?;
-            let token = EditToken(id(&request.token)?);
+            let token = EditToken::from(id(&request.token)?);
             let command = match request.edit {
                 Edit::Select { fields } => Command::Select {
                     token,

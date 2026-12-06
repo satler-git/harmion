@@ -28,6 +28,7 @@ use harmion_protocol::{
     AppId, EditToken, LogEntry, LogEpoch, Record, RequestId,
     query::{Condition, QueryCursor},
 };
+use ring::rand::SecureRandom;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
@@ -315,7 +316,7 @@ impl SqliteStore {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(db)?;
-        if !(0..=22).contains(&version) {
+        if !(0..=23).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
@@ -655,6 +656,47 @@ impl SqliteStore {
             attachments::initialize(&tx)?;
             tx.pragma_update(None, "user_version", 22).map_err(db)?;
         }
+        if version < 23 {
+            // Self-describing edit tokens carry their basis and are sealed with
+            // a node-local key. Receipts store the token bytes, so the table no
+            // longer references minted tokens.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS edit_token_key (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    key BLOB NOT NULL CHECK(length(key)=32));",
+            )
+            .map_err(db)?;
+            let present: i64 = tx
+                .query_row("SELECT COUNT(*) FROM edit_token_key", [], |row| row.get(0))
+                .map_err(db)?;
+            if present == 0 {
+                let mut key = [0u8; 32];
+                ring::rand::SystemRandom::new()
+                    .fill(&mut key)
+                    .map_err(|_| Error::Storage("edit token key entropy unavailable".into()))?;
+                tx.execute("INSERT INTO edit_token_key VALUES(1, ?1)", [&key[..]])
+                    .map_err(db)?;
+            }
+            tx.execute_batch(
+                "CREATE TABLE request_results_v23 (
+                    app_id BLOB NOT NULL REFERENCES apps(app_id),
+                    request_id BLOB NOT NULL CHECK(length(request_id)=32),
+                    request BLOB NOT NULL,
+                    update_id BLOB NOT NULL REFERENCES accept_log(update_id),
+                    snapshot_token BLOB NOT NULL,
+                    return_view INTEGER NOT NULL CHECK(return_view IN (0,1)),
+                    created_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(app_id, request_id));
+                INSERT INTO request_results_v23
+                    (app_id, request_id, request, update_id, snapshot_token, return_view, created_at)
+                    SELECT app_id, request_id, request, update_id, snapshot_token, return_view, created_at
+                    FROM request_results;
+                DROP TABLE request_results;
+                ALTER TABLE request_results_v23 RENAME TO request_results;",
+            )
+            .map_err(db)?;
+            tx.pragma_update(None, "user_version", 23).map_err(db)?;
+        }
         tx.commit().map_err(db)?;
         Ok(Self {
             connection,
@@ -684,7 +726,7 @@ impl SqliteStore {
         let version: i64 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db)?;
-        if !(1..=22).contains(&version) {
+        if !(1..=23).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
@@ -2220,12 +2262,12 @@ impl Transaction for SqlTransaction<'_> {
     fn grant_generation(&mut self, app: AppId) -> Result<u64, Error> {
         changes::grant_generation(self.sql, app)
     }
-    fn token(&mut self, token: EditToken) -> Result<Option<TokenState>, Error> {
+    fn token(&mut self, token: &EditToken) -> Result<Option<TokenState>, Error> {
         let row = self
             .sql
             .query_row(
                 "SELECT content,purpose,created_at FROM edit_tokens WHERE token=?1",
-                [token.0],
+                [token.as_bytes()],
                 |r| {
                     Ok((
                         r.get::<_, Vec<u8>>(0)?,
@@ -2251,7 +2293,7 @@ impl Transaction for SqlTransaction<'_> {
             .map_err(db)?;
         let mut basis = BTreeSet::new();
         for id in statement
-            .query_map([token.0], |r| r.get::<_, Vec<u8>>(0))
+            .query_map([token.as_bytes()], |r| r.get::<_, Vec<u8>>(0))
             .map_err(db)?
         {
             basis.insert(UpdateId(fixed(id.map_err(db)?)?));
@@ -2263,6 +2305,17 @@ impl Transaction for SqlTransaction<'_> {
             created_at,
         }))
     }
+    fn edit_token_key(&mut self) -> Result<[u8; 32], Error> {
+        let key: Vec<u8> = self
+            .sql
+            .query_row(
+                "SELECT key FROM edit_token_key WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db)?;
+        fixed(key)
+    }
     fn insert_token(&mut self, token: EditToken, state: &TokenState) -> Result<(), Error> {
         let purpose = match state.purpose {
             TokenPurpose::Edit => 0,
@@ -2272,14 +2325,19 @@ impl Transaction for SqlTransaction<'_> {
         self.sql
             .execute(
                 "INSERT INTO edit_tokens(token,content,purpose,created_at) VALUES(?1,?2,?3,?4)",
-                params![token.0, state.content_id.0, purpose, state.created_at],
+                params![
+                    token.as_bytes(),
+                    state.content_id.0,
+                    purpose,
+                    state.created_at
+                ],
             )
             .map_err(db)?;
         for id in &state.basis {
             self.sql
                 .execute(
                     "INSERT INTO token_basis VALUES(?1,?2)",
-                    params![token.0, id.0],
+                    params![token.as_bytes(), id.0],
                 )
                 .map_err(db)?;
         }
@@ -2292,7 +2350,7 @@ impl Transaction for SqlTransaction<'_> {
             Ok(RequestResult {
                 request,
                 update_id: UpdateId(fixed(update)?),
-                snapshot_token: EditToken(fixed(token)?),
+                snapshot_token: EditToken(token),
                 return_view,
                 created_at,
             })

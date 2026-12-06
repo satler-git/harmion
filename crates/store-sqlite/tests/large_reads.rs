@@ -73,7 +73,7 @@ impl Test {
             .unwrap()
         })
     }
-    fn token(&mut self, token: EditToken) -> app::TokenState {
+    fn token(&mut self, token: &EditToken) -> app::TokenState {
         self.store
             .transaction(|tx| Ok(tx.token(token)?.unwrap()))
             .unwrap()
@@ -122,20 +122,20 @@ fn oversized_reads_never_mint_tokens_and_saved_receipts_survive() {
     t.save(
         2,
         Command::Edit {
-            token: base,
+            token: base.clone(),
             fields: body("\u{2}".repeat(700_000)),
         },
     );
     t.save(
         3,
         Command::Edit {
-            token: base,
+            token: base.clone(),
             fields: body("\u{3}".repeat(700_000)),
         },
     );
     let read = app::get(&mut t.store, &mut t.host, &t.admin, content()).unwrap();
     assert!(read.conflicts.contains(&Field::Body));
-    assert_eq!(t.token(base).purpose, TokenPurpose::Edit);
+    assert_eq!(t.token(&base).purpose, TokenPurpose::Edit);
     let before = t.counts();
     let entropy = t.host.0;
     for _ in 0..3 {
@@ -267,26 +267,26 @@ fn fitting_reads_keep_purpose_and_reusable_fixed_basis() {
         .unwrap()
         .view
         .edit_token;
-    let fixed = t.token(edit).basis;
-    assert_eq!(t.token(resolve).purpose, TokenPurpose::Resolve);
-    assert_eq!(t.token(manage).purpose, TokenPurpose::Manage);
-    assert_eq!(t.token(resolve).basis, fixed);
-    assert_eq!(t.token(manage).basis, fixed);
+    let fixed = t.token(&edit).basis;
+    assert_eq!(t.token(&resolve).purpose, TokenPurpose::Resolve);
+    assert_eq!(t.token(&manage).purpose, TokenPurpose::Manage);
+    assert_eq!(t.token(&resolve).basis, fixed);
+    assert_eq!(t.token(&manage).basis, fixed);
     t.save(
         2,
         Command::Edit {
-            token: edit,
+            token: edit.clone(),
             fields: body("left".into()),
         },
     );
     t.save(
         3,
         Command::Edit {
-            token: edit,
+            token: edit.clone(),
             fields: body("right".into()),
         },
     );
-    assert_eq!(t.token(edit).basis, fixed);
+    assert_eq!(t.token(&edit).basis, fixed);
     let candidates = t
         .store
         .transaction(|tx| {

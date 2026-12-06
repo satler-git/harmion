@@ -88,7 +88,7 @@ fn output(snapshot: &ContentSnapshot, include_kinds: bool) -> ConflictView {
     ConflictView {
         view: ReadView {
             content: snapshot.content.clone(),
-            edit_token: EditToken([3; 32]),
+            edit_token: EditToken::from([3; 32]),
             created_at: snapshot.created_at,
             updated_at: snapshot.updated_at,
             conflicts: snapshot

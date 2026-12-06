@@ -29,7 +29,7 @@ fn json_view_keeps_arbitrary_object_keys_and_exact_numbers() {
             ]),
             kinds: BTreeSet::new(),
         },
-        edit_token: EditToken([2; 32]),
+        edit_token: EditToken::from([2; 32]),
         created_at: -1,
         updated_at: -1,
         conflicts: BTreeSet::new(),
@@ -135,7 +135,7 @@ fn save_receipt_carries_the_next_token_timestamps_and_conflicts_without_a_view()
     };
     let result = SaveResult {
         update_id: UpdateId([7; 32]),
-        edit_token: EditToken([8; 32]),
+        edit_token: EditToken::from([8; 32]),
         created_at: -5,
         updated_at: 7,
         conflicts: BTreeSet::from([conflict]),
@@ -186,7 +186,7 @@ fn display_read_omits_the_edit_token() {
             attributes: BTreeMap::new(),
             kinds: BTreeSet::new(),
         },
-        edit_token: EditToken([2; 32]),
+        edit_token: EditToken::from([2; 32]),
         created_at: 0,
         updated_at: 0,
         conflicts: BTreeSet::new(),

@@ -3,7 +3,7 @@
 use crate::{
     Error,
     access::{Credential, Grants, authenticate},
-    application::{Host, TokenPurpose, mint_token, view},
+    application::{Host, TokenFormat, TokenPurpose, mint_token, view},
     query::{self, QUERY_TTL_MICROS, QueryPosition},
     storage::{Store, Transaction, read_content_graph},
 };
@@ -27,6 +27,7 @@ pub struct Subscriptions {
 
 struct Session {
     app: AppId,
+    format: TokenFormat,
     grant_generation: u64,
     condition: Condition,
     expiry: i64,
@@ -91,6 +92,7 @@ impl Subscriptions {
         host: &mut impl Host,
         credential: &Credential,
         condition: Condition,
+        format: TokenFormat,
     ) -> Result<Event, Error> {
         let now = host.now_micros();
         self.sessions.retain(|_, session| session.expiry > now);
@@ -114,6 +116,7 @@ impl Subscriptions {
                 id,
                 Session {
                     app: app.id,
+                    format,
                     grant_generation,
                     condition,
                     expiry,
@@ -228,7 +231,15 @@ impl Session {
                     return Ok(Step::Reset);
                 }
                 let position = QueryPosition { ..*position };
-                let page = query::page(tx, host, grants, position, MAX_QUERY_PAGE_ITEMS, true)?;
+                let page = query::page(
+                    tx,
+                    host,
+                    grants,
+                    position,
+                    MAX_QUERY_PAGE_ITEMS,
+                    true,
+                    self.format,
+                )?;
                 if self.visible.len() + page.items.len() > MAX_VISIBLE_CONTENTS {
                     return Ok(Step::Reset);
                 }
@@ -316,7 +327,7 @@ impl Session {
             let snapshot = graph.snapshot(change.content).ok_or(Error::CorruptLog)?;
             let visible = query::matches(&snapshot, grants, &self.condition);
             if visible {
-                let mut item = view(&snapshot, EditToken([0; 32]), grants);
+                let mut item = view(&snapshot, EditToken::from([0; 32]), grants);
                 let Some(size) = read_view_size(&item, remaining) else {
                     if upserts.is_empty() && removes.is_empty() {
                         return Err(Error::QueryItemTooLarge);
@@ -324,7 +335,7 @@ impl Session {
                     break;
                 };
                 remaining -= size;
-                item.edit_token = mint_token(tx, host, &snapshot, TokenPurpose::Edit)?;
+                item.edit_token = mint_token(tx, host, &snapshot, TokenPurpose::Edit, self.format)?;
                 upserts.push(item);
             } else if previous {
                 // A remove is only meaningful for a Content the client could already see.

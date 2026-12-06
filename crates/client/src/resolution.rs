@@ -15,7 +15,7 @@ impl Client {
         if !matches!(request.part, MergePart::Base(_)) {
             return Err(Error::InvalidRequest);
         }
-        let (base_version, base) = match self.merge_input(request).await? {
+        let (base_version, base) = match self.merge_input(request.clone()).await? {
             MergeInput::Body { version, text } => (version, text),
             MergeInput::ChooseBase { versions } => return Ok(MergePlan::ChooseBase { versions }),
             MergeInput::NoBase => return Ok(MergePlan::NoBase),
@@ -23,11 +23,11 @@ impl Client {
         let (left, right) = tokio::try_join!(
             self.merge_input(MergeInputRequest {
                 part: MergePart::Left,
-                ..request
+                ..request.clone()
             }),
             self.merge_input(MergeInputRequest {
                 part: MergePart::Right,
-                ..request
+                ..request.clone()
             }),
         )?;
         let (MergeInput::Body { text: left, .. }, MergeInput::Body { text: right, .. }) =

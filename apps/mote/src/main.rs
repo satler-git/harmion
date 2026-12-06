@@ -5,7 +5,8 @@ use cli::{AuthCommand, Cli, Command, ConnectArgs, ListArgs, QArgs, SearchArgs, S
 use harmion_client::{
     Client, protocol,
     protocol::{
-        Command as SaveCommand, EditToken, RequestId, SaveRequest, domain::ContentId, unhex,
+        Command as SaveCommand, EditToken, MAX_EDIT_TOKEN_BYTES, RequestId, SaveRequest,
+        domain::ContentId, unhex, unhex_bytes,
     },
     random_id,
 };
@@ -635,7 +636,8 @@ async fn revoke_credentials(directory: &Path, credentials: &mut Credentials) -> 
             render_error(&error)
         );
     }
-    let client = Client::from_directory_with_token(directory, credentials.token())?;
+    let client = Client::from_directory_with_token(directory, credentials.token())?
+        .with_token_format(protocol::TokenFormat::V2);
     match client.revoke_self().await {
         Ok(_) => Ok(()),
         // The family may already have been revoked or expired. Local cleanup is
@@ -836,7 +838,7 @@ async fn apply_mutation(client: &Client, id: &str, mutation: Mutation) -> Result
                 request_id: RequestId(random_id()?),
                 content_id: content_id(&capture.id)?,
                 command: SaveCommand::Edit {
-                    token: EditToken(unhex::<32>(token).map_err(|_| {
+                    token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES).map_err(|_| {
                         Error::Message("read view has an invalid edit token".into())
                     })?),
                     fields,
@@ -1065,13 +1067,14 @@ async fn open_client(
         Some(token) => {
             let token = token.trim().to_owned();
             validate_token(&token)?;
-            Ok(Client::from_directory_with_token(&directory, &token)?)
+            Ok(Client::from_directory_with_token(&directory, &token)?
+                .with_token_format(protocol::TokenFormat::V2))
         }
         None if owner => {
             eprintln!(
                 "mote: warning: using the node admin credential (--owner); this is wider than the Mote grants"
             );
-            Ok(Client::from_directory(&directory)?)
+            Ok(Client::from_directory(&directory)?.with_token_format(protocol::TokenFormat::V2))
         }
         None => {
             let mut credentials = Credentials::load(&directory)?.ok_or_else(|| {
@@ -1097,10 +1100,10 @@ async fn open_client(
                     render_error(&error)
                 );
             }
-            Ok(Client::from_directory_with_token(
-                &directory,
-                credentials.token(),
-            )?)
+            Ok(
+                Client::from_directory_with_token(&directory, credentials.token())?
+                    .with_token_format(protocol::TokenFormat::V2),
+            )
         }
     }
 }

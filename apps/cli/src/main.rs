@@ -467,7 +467,7 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
             source,
             request_file,
         } => {
-            let token = EditToken(unhex(token)?);
+            let token = EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?);
             let fields = body(source)?;
             let command = if command == "edit" {
                 Command::Edit { token, fields }
@@ -486,7 +486,7 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
             token,
             request_file,
         } => {
-            let token = EditToken(unhex(token)?);
+            let token = EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?);
             let command = if command == "delete" {
                 Command::Delete { token }
             } else {
@@ -507,7 +507,7 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
                 .map(|v| unhex(v).map(UpdateId))
                 .collect::<std::result::Result<_, _>>()?;
             let command = Command::Resolve {
-                token: EditToken(unhex(token)?),
+                token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
                 changes: [(Field::Body, Change { value, replaces })].into(),
             };
             save(&client, ContentId(unhex(id)?), command, request_file).await
@@ -523,7 +523,7 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
                 MAX_RECORD_BYTES,
             )?)?)?;
             let command = Command::Select {
-                token: EditToken(unhex(token)?),
+                token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
                 selections,
             };
             save(&client, ContentId(unhex(id)?), command, request_file).await
@@ -544,7 +544,7 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
         } => {
             let request = MergeInputRequest {
                 content: ContentId(unhex(id)?),
-                token: EditToken(unhex(token)?),
+                token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
                 left: UpdateId(unhex(left)?),
                 right: UpdateId(unhex(right)?),
                 part: MergePart::Base(

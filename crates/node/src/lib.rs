@@ -4,6 +4,7 @@ pub mod access;
 pub mod application;
 pub mod attachments;
 pub mod connect;
+pub(crate) mod edit_token;
 pub mod export;
 pub mod https_peer;
 pub mod identity;

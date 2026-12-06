@@ -195,7 +195,7 @@ pub struct ProviderDescription {
 
 /// One caller-selected Content basis. The token pins the snapshot; it is
 /// consumed by the node and never forwarded to the Provider.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentSelection {
     pub content: ContentId,
     pub token: EditToken,
@@ -456,7 +456,7 @@ fn decode_content_selections(
     let mut seen = std::collections::BTreeSet::new();
     for item in items {
         let content = ContentId(crate::unhex(&item.id).map_err(|_| CodecError::InvalidHex)?);
-        let token = EditToken(crate::unhex(&item.token).map_err(|_| CodecError::InvalidHex)?);
+        let token = EditToken::from(crate::unhex(&item.token).map_err(|_| CodecError::InvalidHex)?);
         if !seen.insert(content) {
             return Err(CodecError::Duplicate);
         }

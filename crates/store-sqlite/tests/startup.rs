@@ -166,7 +166,7 @@ fn version_20_database_gains_refresh_consumption_time() {
     assert_eq!(
         sql.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        22
+        23
     );
     let columns: i64 = sql
         .query_row(
@@ -201,7 +201,7 @@ fn indexed_legacy_versions_still_migrate_after_stream_verification() {
         assert_eq!(
             sql.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            22
+            23
         );
         assert_eq!(test.counts(), (6, 6));
     }
@@ -322,4 +322,35 @@ fn weakened_log_schema_cannot_reuse_global_update_ids_or_sequences() {
         test.sql().execute(&format!("UPDATE accept_log SET {duplicate_column}=(SELECT {duplicate_column} FROM accept_log WHERE seq=1) WHERE seq=2"), []).unwrap();
         test.rejected_without_repair();
     }
+}
+
+#[test]
+fn version_22_database_gains_self_describing_token_state() {
+    let test = Test::new();
+    let sql = test.sql();
+    sql.execute_batch("DROP TABLE edit_token_key; PRAGMA user_version=22;")
+        .unwrap();
+    test.reopen().unwrap();
+    assert_eq!(
+        sql.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        23
+    );
+    let key_len: i64 = sql
+        .query_row(
+            "SELECT length(key) FROM edit_token_key WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(key_len, 32);
+    let token_fks: i64 = sql
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_list('request_results') WHERE \"table\"='edit_tokens'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(token_fks, 0);
+    assert_eq!(test.counts(), (6, 6));
 }

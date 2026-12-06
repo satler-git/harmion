@@ -4,7 +4,8 @@
 use crate::{notifications, wiki_copy};
 use anti_webui::prelude::{SharedSignal, shared_signal};
 use harmion_client::protocol::{
-    Command as SaveCommand, EditToken, RequestId, SaveRequest, domain::ContentId, unhex,
+    Command as SaveCommand, EditToken, MAX_EDIT_TOKEN_BYTES, RequestId, SaveRequest,
+    domain::ContentId, unhex, unhex_bytes,
 };
 use harmion_client::{Client, random_id};
 use mote::auth::Credentials;
@@ -509,7 +510,7 @@ async fn edit_token(client: &Client, id: &str) -> Result<EditToken, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "編集トークンを取得できません".to_owned())?;
     Ok(EditToken(
-        unhex::<32>(token).map_err(|_| "invalid edit token".to_owned())?,
+        unhex_bytes(token, MAX_EDIT_TOKEN_BYTES).map_err(|_| "invalid edit token".to_owned())?,
     ))
 }
 
@@ -524,7 +525,8 @@ async fn client_and_credentials(directory: &Path) -> Result<(Client, Credentials
         return Err(error.to_string());
     }
     let client = Client::from_directory_with_token(directory, credentials.token())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .with_token_format(harmion_client::protocol::TokenFormat::V2);
     Ok((client, credentials))
 }
 
@@ -562,7 +564,7 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
         return;
     }
     let client = match Client::from_directory_with_token(&directory, credentials.token()) {
-        Ok(client) => client,
+        Ok(client) => client.with_token_format(harmion_client::protocol::TokenFormat::V2),
         Err(error) => {
             publish_error(model, Status::Offline, error.to_string());
             return;

@@ -9,7 +9,7 @@ use harmion_client::{
     SubscriptionCacheState, SubscriptionNotification,
 };
 use harmion_protocol::{
-    ConnectionInfo,
+    ConnectionInfo, MAX_EDIT_TOKEN_BYTES,
     connect::{
         ConnectionApproval, ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest,
     },
@@ -137,7 +137,7 @@ fn connect_inner(info: &str, credential_hex: &str, client_id: Option<&str>) -> S
         None => None,
     };
     let client = match Client::new(info, credential) {
-        Ok(client) => client,
+        Ok(client) => client.with_token_format(harmion_protocol::TokenFormat::V2),
         Err(error) => return failure(&error),
     };
     let tokio = match runtime() {
@@ -862,7 +862,8 @@ fn merge_request(
     base_hex: &str,
 ) -> Result<harmion_protocol::resolution::MergeInputRequest, String> {
     let content = unhex::<32>(content_hex).map_err(|_| "content id must be 32 hex bytes")?;
-    let token = unhex::<32>(token_hex).map_err(|_| "token must be 32 hex bytes")?;
+    let token =
+        unhex_bytes(token_hex, MAX_EDIT_TOKEN_BYTES).map_err(|_| "token must be hexadecimal")?;
     let left = unhex::<32>(left_hex).map_err(|_| "left version must be 32 hex bytes")?;
     let right = unhex::<32>(right_hex).map_err(|_| "right version must be 32 hex bytes")?;
     let part = if base_hex.trim().is_empty() {

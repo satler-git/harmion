@@ -143,7 +143,7 @@ impl NodeAdapter {
                 })?),
                 content_id: ContentId(content),
                 command: Command::Edit {
-                    token: EditToken(token),
+                    token: EditToken::from(token),
                     fields,
                 },
             };
@@ -235,7 +235,7 @@ impl NodeAdapter {
                 })?),
                 content_id: ContentId(content),
                 command: Command::Delete {
-                    token: EditToken(token),
+                    token: EditToken::from(token),
                 },
             };
             match self.save_request(&request) {
@@ -310,7 +310,7 @@ impl NodeAdapter {
             })?),
             content_id: ContentId(content),
             command: Command::Edit {
-                token: EditToken(token),
+                token: EditToken::from(token),
                 fields,
             },
         };

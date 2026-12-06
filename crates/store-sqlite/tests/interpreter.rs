@@ -296,7 +296,7 @@ fn call_materializes_the_caller_selected_snapshot_and_checks_read() {
     .unwrap();
     let content = t.create();
     let view = app::get(&mut t.store, &mut t.host, &caller, content).unwrap();
-    let pinned = view.edit_token;
+    let pinned = view.edit_token.clone();
     // Move the latest value forward after the caller fixed its snapshot.
     let edited = app::save(
         &mut t.store,
@@ -306,7 +306,7 @@ fn call_materializes_the_caller_selected_snapshot_and_checks_read() {
             request_id: RequestId([2; 32]),
             content_id: content,
             command: Command::Edit {
-                token: view.edit_token,
+                token: view.edit_token.clone(),
                 fields: BTreeMap::from([(Field::Body, Value::Body("two".into()))]),
             },
         },
@@ -317,7 +317,7 @@ fn call_materializes_the_caller_selected_snapshot_and_checks_read() {
         input: json!({"currency": "JPY"}),
         contents: vec![ContentSelection {
             content,
-            token: pinned,
+            token: pinned.clone(),
         }],
         timeout_ms: 5_000,
     };

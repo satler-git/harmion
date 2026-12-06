@@ -216,7 +216,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         request_id: RequestId([8; 32]),
         content_id: content,
         command: Command::Edit {
-            token: EditToken(unhex(read["edit_token"].as_str().unwrap()).unwrap()),
+            token: EditToken::from(unhex(read["edit_token"].as_str().unwrap()).unwrap()),
             fields: [(Field::Body, Value::Body("during long poll".into()))].into(),
         },
     };
@@ -303,7 +303,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         request_id: RequestId([12; 32]),
         content_id: oversized,
         command: Command::Edit {
-            token: EditToken(unhex(created["view"]["edit_token"].as_str().unwrap()).unwrap()),
+            token: EditToken::from(unhex(created["view"]["edit_token"].as_str().unwrap()).unwrap()),
             fields: [(
                 Field::Attribute {
                     namespace: "test".into(),
@@ -371,7 +371,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         content_id: content,
         request_id: RequestId([191; 32]),
         command: Command::Edit {
-            token: EditToken(unhex(current["edit_token"].as_str().unwrap()).unwrap()),
+            token: EditToken::from(unhex(current["edit_token"].as_str().unwrap()).unwrap()),
             fields: [(
                 Field::Body,
                 Value::Body(format!("![[id:{}]]", hex(&image.0))),
@@ -507,7 +507,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         content_id: content,
         request_id: RequestId([195; 32]),
         command: Command::Edit {
-            token: EditToken(unhex(current["edit_token"].as_str().unwrap()).unwrap()),
+            token: EditToken::from(unhex(current["edit_token"].as_str().unwrap()).unwrap()),
             fields: [(Field::Body, Value::Body("stale image edit".into()))].into(),
         },
     };
@@ -601,6 +601,118 @@ async fn display_only_reads_omit_the_edit_token() {
             .items
             .iter()
             .all(|item| item.get("edit_token").is_none())
+    );
+
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn negotiated_token_format_flows_through_get_save_and_query() {
+    let identity = Identity {
+        cluster: ClusterId([21; 32]),
+        node: NodeId([22; 32]),
+        epoch: LogEpoch([23; 32]),
+    };
+    let mut db = SqliteStore::open(":memory:", identity).unwrap();
+    let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let store = SharedStore::new(db);
+    let tls = Arc::new(TlsIdentity::generate().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let info = ConnectionInfo {
+        version: 1,
+        cluster_id: hex(&identity.cluster.0),
+        node_id: hex(&identity.node.0),
+        certificate: hex(tls.certificate()),
+        endpoint: endpoint.clone(),
+        oauth_origin: None,
+    };
+    let registration = PeerRegistration {
+        signing_key: None,
+        cluster_root: None,
+        version: 2,
+        cluster_id: info.cluster_id.clone(),
+        node_id: info.node_id.clone(),
+        binding: PeerBinding::Https {
+            certificate: info.certificate.clone(),
+            endpoint,
+        },
+    };
+    let (stop, receiver) = watch::channel(false);
+    let server = tokio::spawn(app::serve(
+        listener,
+        store.clone(),
+        tls,
+        registration,
+        receiver,
+    ));
+    let credential = *admin.expose_bytes();
+    let v1 = Client::new(info.clone(), credential).unwrap();
+    let v2 = Client::new(info, credential)
+        .unwrap()
+        .with_token_format(harmion_protocol::TokenFormat::V2);
+
+    let content = ContentId([24; 32]);
+    let created = v2
+        .save(&SaveRequest {
+            request_id: RequestId([25; 32]),
+            content_id: content,
+            command: Command::Create {
+                fields: [(Field::Body, Value::Body("v2".into()))].into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(created["edit_token"].as_str().unwrap().len() > 64);
+
+    let view = v2.get(content).await.unwrap();
+    let token =
+        EditToken(unhex_bytes(view["edit_token"].as_str().unwrap(), MAX_EDIT_TOKEN_BYTES).unwrap());
+    assert!(token.as_bytes().len() > 32);
+    let legacy = v1.get(content).await.unwrap();
+    assert_eq!(legacy["edit_token"].as_str().unwrap().len(), 64);
+
+    let edited = v2
+        .save(&SaveRequest {
+            request_id: RequestId([26; 32]),
+            content_id: content,
+            command: Command::Edit {
+                token,
+                fields: [(Field::Body, Value::Body("edited".into()))].into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(edited["edit_token"].as_str().unwrap().len() > 64);
+
+    let page = v2.query(query::Condition::And(vec![]), 10).await.unwrap();
+    assert!(
+        page.items
+            .iter()
+            .all(|item| item["edit_token"].as_str().unwrap().len() > 64)
+    );
+    let legacy_page = v1.query(query::Condition::And(vec![]), 10).await.unwrap();
+    assert!(
+        legacy_page
+            .items
+            .iter()
+            .all(|item| item["edit_token"].as_str().unwrap().len() == 64)
+    );
+
+    let mut sub = v2.subscribe(query::Condition::And(vec![])).await.unwrap();
+    loop {
+        match v2.subscription_next(&mut sub).await.unwrap() {
+            Notice::SnapshotChunk => {}
+            Notice::SnapshotEnd => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let contents = sub.contents().unwrap();
+    assert!(
+        contents
+            .values()
+            .all(|view| view["edit_token"].as_str().unwrap().len() > 64)
     );
 
     stop.send(true).unwrap();

@@ -367,7 +367,7 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
             request_id: RequestId([6; 32]),
             content_id: content,
             command: Command::Edit {
-                token: EditToken(
+                token: EditToken::from(
                     protocol::unhex(admin_view["edit_token"].as_str().unwrap()).unwrap(),
                 ),
                 fields: [(Field::Body, Value::Body("two".into()))].into(),

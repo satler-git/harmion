@@ -24,8 +24,8 @@ pub use discovery::{
 pub use harmion_domain as domain;
 mod peer;
 pub use app::{
-    AppId, Command, EditToken, FieldSelection, RequestId, SaveRequest, decode_save_request,
-    encode_save_request,
+    AppId, Command, EditToken, FieldSelection, MAX_EDIT_TOKEN_BYTES, RequestId, SaveRequest,
+    TokenFormat, decode_save_request, encode_save_request,
 };
 pub mod query;
 mod record;
@@ -46,3 +46,7 @@ pub const MAX_ORIGINAL_UPLOAD: usize = MAX_ORIGINAL_BYTES + 36 + 1024 + 128;
 /// App request header that selects display-only reads. Absent or `edit` keeps
 /// the default (mint an edit token); `none` omits it from get/query responses.
 pub const EDIT_TOKENS_HEADER: &str = "x-harmion-edit-tokens";
+
+/// App request header that selects the edit-token format: absent or `1` is
+/// the stored V1 token, `2` requests the self-describing V2 token.
+pub const EDIT_TOKEN_FORMAT_HEADER: &str = "x-harmion-edit-token-format";

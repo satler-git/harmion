@@ -272,7 +272,7 @@ mod tests {
     fn selection(id: u8) -> ContentSelection {
         ContentSelection {
             content: ContentId([id; 32]),
-            token: EditToken([id.wrapping_add(1); 32]),
+            token: EditToken::from([id.wrapping_add(1); 32]),
         }
     }
 

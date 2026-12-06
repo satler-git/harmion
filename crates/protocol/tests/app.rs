@@ -5,17 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 #[test]
 fn save_commands_roundtrip_without_losing_request_identity() {
     let fields = BTreeMap::from([(Field::Body, Value::Body("本文".into()))]);
-    let token = EditToken([7; 32]);
+    let token = EditToken::from([7; 32]);
     let commands = [
         Command::Create {
             fields: fields.clone(),
         },
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: fields.clone(),
         },
         Command::Resolve {
-            token,
+            token: token.clone(),
             changes: BTreeMap::from([(
                 Field::Body,
                 Change {
@@ -24,9 +24,16 @@ fn save_commands_roundtrip_without_losing_request_identity() {
                 },
             )]),
         },
-        Command::Delete { token },
-        Command::Keep { token },
-        Command::Restore { token, fields },
+        Command::Delete {
+            token: token.clone(),
+        },
+        Command::Keep {
+            token: token.clone(),
+        },
+        Command::Restore {
+            token: token.clone(),
+            fields: fields.clone(),
+        },
     ];
     for command in commands {
         let request = SaveRequest {
@@ -68,5 +75,42 @@ fn wire_cannot_smuggle_duplicate_fields_or_unknown_actions() {
     duplicate[76] = 2;
     duplicate.extend_from_slice(&bytes[77..]);
     assert_eq!(decode_save_request(&duplicate), Err(CodecError::Duplicate));
-    assert_eq!(format!("{:?}", EditToken([1; 32])), "EditToken([redacted])");
+    assert_eq!(
+        format!("{:?}", EditToken::from([1; 32])),
+        "EditToken([redacted])"
+    );
+}
+
+#[test]
+fn self_describing_tokens_use_hrq_v2_and_fixed_tokens_stay_v1() {
+    let fields = BTreeMap::from([(Field::Body, Value::Body("body".into()))]);
+    let fixed = SaveRequest {
+        request_id: RequestId([1; 32]),
+        content_id: ContentId([2; 32]),
+        command: Command::Edit {
+            token: EditToken::from([7; 32]),
+            fields: fields.clone(),
+        },
+    };
+    let fixed_bytes = encode_save_request(&fixed).unwrap();
+    assert_eq!(&fixed_bytes[4..8], &1u32.to_be_bytes());
+    assert_eq!(decode_save_request(&fixed_bytes).unwrap(), fixed);
+
+    let mut bytes = vec![2u8];
+    bytes.extend([9u8; 130]);
+    let long = SaveRequest {
+        command: Command::Edit {
+            token: EditToken(bytes.clone()),
+            fields,
+        },
+        ..fixed
+    };
+    let encoded = encode_save_request(&long).unwrap();
+    assert_eq!(&encoded[4..8], &2u32.to_be_bytes());
+    let decoded = decode_save_request(&encoded).unwrap();
+    assert_eq!(decoded, long);
+    assert_eq!(
+        decoded.command.token().unwrap().as_bytes(),
+        bytes.as_slice()
+    );
 }

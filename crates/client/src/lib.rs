@@ -91,6 +91,7 @@ pub struct Client {
     certificate: Vec<u8>,
     credential: [u8; 32],
     tls: Arc<ClientConfig>,
+    token_format: protocol::TokenFormat,
 }
 
 pub struct QueryPage {
@@ -312,7 +313,15 @@ impl Client {
             certificate: pinned.certificate,
             credential,
             tls: pinned.tls,
+            token_format: protocol::TokenFormat::V1,
         })
+    }
+
+    /// Request self-describing edit tokens where the node supports them. Old
+    /// nodes ignore the header and keep returning V1 tokens.
+    pub fn with_token_format(mut self, format: protocol::TokenFormat) -> Self {
+        self.token_format = format;
+        self
     }
 
     pub async fn call(&self, operation: &str, body: &[u8]) -> Result<serde_json::Value, Error> {
@@ -471,6 +480,12 @@ impl Client {
         }
         if read_only {
             builder = builder.header(protocol::EDIT_TOKENS_HEADER, "none");
+        }
+        if self.token_format == protocol::TokenFormat::V2 {
+            builder = builder.header(
+                protocol::EDIT_TOKEN_FORMAT_HEADER,
+                protocol::TokenFormat::V2.header_value(),
+            );
         }
         let request = builder
             .body(Full::new(Bytes::copy_from_slice(body)))

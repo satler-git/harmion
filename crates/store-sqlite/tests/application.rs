@@ -2,7 +2,7 @@ use harmion_domain::*;
 use harmion_node::{
     Error,
     access::{Credential, Filter, Grants},
-    application::{self as app, Host},
+    application::{self as app, Host, TokenFormat},
     storage::{Identity, Store, read_graph},
 };
 use harmion_protocol::{
@@ -425,12 +425,12 @@ fn retry_after_restart_returns_original_result_and_reuse_is_rejected() {
     let mut t = Test::new();
     let admin = t.admin.clone();
     let first = t.create();
-    let token = first.view.as_ref().unwrap().edit_token;
+    let token = first.view.as_ref().unwrap().edit_token.clone();
     t.save(
         &admin,
         2,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: body("later"),
         },
     )
@@ -465,7 +465,7 @@ fn reusable_stale_token_keeps_independent_branches_and_invalid_tokens_never_reba
         &admin,
         2,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: body("admin branch"),
         },
     )
@@ -475,7 +475,7 @@ fn reusable_stale_token_keeps_independent_branches_and_invalid_tokens_never_reba
         &user,
         2,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: body("old user edit"),
         },
     )
@@ -484,7 +484,7 @@ fn reusable_stale_token_keeps_independent_branches_and_invalid_tokens_never_reba
         &user,
         3,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: body("another old edit"),
         },
     )
@@ -495,7 +495,7 @@ fn reusable_stale_token_keeps_independent_branches_and_invalid_tokens_never_reba
             &user,
             4,
             Command::Edit {
-                token: EditToken([99; 32]),
+                token: EditToken::from([99; 32]),
                 fields: body("bad")
             }
         ),
@@ -504,7 +504,7 @@ fn reusable_stale_token_keeps_independent_branches_and_invalid_tokens_never_reba
     let mut wrong_content = request(
         5,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: body("bad"),
         },
     );
@@ -530,7 +530,7 @@ fn write_only_uses_delegated_token_without_read_or_management_access() {
             &writer,
             1,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: body("write only"),
             },
         )
@@ -550,7 +550,7 @@ fn write_only_uses_delegated_token_without_read_or_management_access() {
             &none,
             1,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: body("unauthorized")
             }
         ),
@@ -584,7 +584,7 @@ fn retry_redacts_revoked_read_and_current_out_of_scope_content() {
     let req = request(
         1,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: body("user saved"),
         },
     );
@@ -629,7 +629,7 @@ fn retry_redacts_revoked_read_and_current_out_of_scope_content() {
         &admin,
         2,
         Command::Edit {
-            token: current,
+            token: current.clone(),
             fields: BTreeMap::from([(Field::Kind("wiki".into()), Value::Kind(false))]),
         },
     )
@@ -677,7 +677,7 @@ fn write_filters_check_before_and_after_with_current_kinds() {
             &user,
             1,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: remove.clone()
             }
         ),
@@ -688,7 +688,7 @@ fn write_filters_check_before_and_after_with_current_kinds() {
         &admin,
         2,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: remove,
         },
     )
@@ -698,7 +698,7 @@ fn write_filters_check_before_and_after_with_current_kinds() {
             &user,
             2,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: body("stale but now outside filter")
             }
         ),
@@ -730,7 +730,7 @@ fn kind_conflicts_are_hidden_and_cannot_be_changed_by_general_apps() {
         &admin,
         2,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: BTreeMap::from([(Field::Kind("wiki".into()), Value::Kind(false))]),
         },
     )
@@ -739,7 +739,7 @@ fn kind_conflicts_are_hidden_and_cannot_be_changed_by_general_apps() {
         &admin,
         3,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: BTreeMap::from([(Field::Kind("wiki".into()), Value::Kind(true))]),
         },
     )
@@ -762,7 +762,7 @@ fn kind_conflicts_are_hidden_and_cannot_be_changed_by_general_apps() {
             &user,
             1,
             Command::Edit {
-                token: view.edit_token,
+                token: view.edit_token.clone(),
                 fields: BTreeMap::from([(Field::Kind("wiki".into()), Value::Kind(true))])
             }
         ),
@@ -772,7 +772,7 @@ fn kind_conflicts_are_hidden_and_cannot_be_changed_by_general_apps() {
         &user,
         2,
         Command::Edit {
-            token: view.edit_token,
+            token: view.edit_token.clone(),
             fields: body("body is allowed"),
         },
     )
@@ -800,7 +800,7 @@ fn selects_attribute_and_kind_from_fixed_candidates() {
             &admin,
             2,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: BTreeMap::from([
                     (attribute.clone(), Value::Absent),
                     (kind.clone(), Value::Kind(false)),
@@ -813,7 +813,7 @@ fn selects_attribute_and_kind_from_fixed_candidates() {
             &admin,
             3,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: BTreeMap::from([
                     (attribute.clone(), Value::Attribute(AttributeValue::Null)),
                     (kind.clone(), Value::Kind(true)),
@@ -827,7 +827,7 @@ fn selects_attribute_and_kind_from_fixed_candidates() {
             &admin,
             4,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: BTreeMap::from([(
                     attribute.clone(),
                     Value::Attribute(AttributeValue::String("late".into())),
@@ -836,7 +836,7 @@ fn selects_attribute_and_kind_from_fixed_candidates() {
         )
         .unwrap();
     let command = Command::Select {
-        token: inspect.view.edit_token,
+        token: inspect.view.edit_token.clone(),
         selections: [attribute.clone(), kind.clone()]
             .into_iter()
             .map(|field| {
@@ -894,7 +894,7 @@ fn merge_base_is_scoped_to_the_fixed_owner_snapshot_and_reports_ambiguity() {
             &admin,
             2,
             Command::Edit {
-                token: initial,
+                token: initial.clone(),
                 fields: body("A"),
             },
         )
@@ -904,14 +904,14 @@ fn merge_base_is_scoped_to_the_fixed_owner_snapshot_and_reports_ambiguity() {
             &admin,
             3,
             Command::Edit {
-                token: initial,
+                token: initial.clone(),
                 fields: body("B"),
             },
         )
         .unwrap();
     let first = app::inspect(&mut t.store, &mut t.host, &admin, content()).unwrap();
     let resolve = |value: &str| Command::Resolve {
-        token: first.view.edit_token,
+        token: first.view.edit_token.clone(),
         changes: BTreeMap::from([(
             Field::Body,
             Change {
@@ -925,24 +925,24 @@ fn merge_base_is_scoped_to_the_fixed_owner_snapshot_and_reports_ambiguity() {
     let saved = app::inspect(&mut t.store, &mut t.host, &admin, content()).unwrap();
     let request = MergeInputRequest {
         content: content(),
-        token: saved.view.edit_token,
+        token: saved.view.edit_token.clone(),
         left: x.update_id,
         right: y.update_id,
         part: MergePart::Base(None),
     };
     let (_, user) = t.issue(read_write());
     assert!(matches!(
-        app::merge_input(&mut t.store, &user, t.host.now, request),
+        app::merge_input(&mut t.store, &user, t.host.now, request.clone()),
         Err(Error::Forbidden)
     ));
     assert!(
-        matches!(app::merge_input(&mut t.store, &admin, t.host.now, request).unwrap(),
+        matches!(app::merge_input(&mut t.store, &admin, t.host.now, request.clone()).unwrap(),
         MergeInput::ChooseBase { versions } if versions.iter().cloned().collect::<BTreeSet<_>>() ==
         [a.update_id, b.update_id].into_iter().map(|id| harmion_protocol::hex(&id.0)).collect())
     );
     let choose = |version| MergeInputRequest {
         part: MergePart::Base(Some(version)),
-        ..request
+        ..request.clone()
     };
     assert!(
         matches!(app::merge_input(&mut t.store, &admin, t.host.now, choose(a.update_id)).unwrap(),
@@ -958,8 +958,8 @@ fn merge_base_is_scoped_to_the_fixed_owner_snapshot_and_reports_ambiguity() {
             &admin,
             t.host.now,
             MergeInputRequest {
-                token: first.view.edit_token,
-                ..request
+                token: first.view.edit_token.clone(),
+                ..request.clone()
             }
         ),
         Err(Error::InvalidRequest)
@@ -976,7 +976,7 @@ fn resolution_only_replaces_explicit_candidates_and_leaves_late_edits() {
             &admin,
             2,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: body("A"),
             },
         )
@@ -986,7 +986,7 @@ fn resolution_only_replaces_explicit_candidates_and_leaves_late_edits() {
             &admin,
             3,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: body("B"),
             },
         )
@@ -1015,7 +1015,7 @@ fn resolution_only_replaces_explicit_candidates_and_leaves_late_edits() {
             &admin,
             5,
             Command::Resolve {
-                token: conflicts.view.edit_token,
+                token: conflicts.view.edit_token.clone(),
                 changes,
             },
         )
@@ -1039,7 +1039,7 @@ fn resolution_only_replaces_explicit_candidates_and_leaves_late_edits() {
             &admin,
             6,
             Command::Resolve {
-                token: conflicts.view.edit_token,
+                token: conflicts.view.edit_token.clone(),
                 changes: unknown
             }
         ),
@@ -1050,7 +1050,7 @@ fn resolution_only_replaces_explicit_candidates_and_leaves_late_edits() {
             &admin,
             7,
             Command::Resolve {
-                token,
+                token: token.clone(),
                 changes: BTreeMap::new()
             }
         ),
@@ -1076,7 +1076,7 @@ fn deletion_stale_edit_keep_and_restore_preserve_management_boundaries() {
             &user,
             2,
             Command::Restore {
-                token: inspect.view.edit_token,
+                token: inspect.view.edit_token.clone(),
                 fields: body("not admin")
             }
         ),
@@ -1086,7 +1086,7 @@ fn deletion_stale_edit_keep_and_restore_preserve_management_boundaries() {
         &admin,
         2,
         Command::Restore {
-            token: inspect.view.edit_token,
+            token: inspect.view.edit_token.clone(),
             fields: body("restored"),
         },
     )
@@ -1094,13 +1094,19 @@ fn deletion_stale_edit_keep_and_restore_preserve_management_boundaries() {
     assert!(t.snapshot().content.attributes.is_empty());
     assert!(t.snapshot().content.kinds.is_empty());
     let current = t.get(&admin).edit_token;
-    t.save(&admin, 3, Command::Delete { token: current })
-        .unwrap();
+    t.save(
+        &admin,
+        3,
+        Command::Delete {
+            token: current.clone(),
+        },
+    )
+    .unwrap();
     t.save(
         &user,
         3,
         Command::Edit {
-            token: current,
+            token: current.clone(),
             fields: body("late edit"),
         },
     )
@@ -1112,7 +1118,7 @@ fn deletion_stale_edit_keep_and_restore_preserve_management_boundaries() {
             &user,
             4,
             Command::Delete {
-                token: conflict.view.edit_token
+                token: conflict.view.edit_token.clone()
             }
         ),
         Err(Error::Forbidden)
@@ -1122,7 +1128,7 @@ fn deletion_stale_edit_keep_and_restore_preserve_management_boundaries() {
             &user,
             5,
             Command::Keep {
-                token: conflict.view.edit_token
+                token: conflict.view.edit_token.clone()
             }
         ),
         Err(Error::Forbidden)
@@ -1131,7 +1137,7 @@ fn deletion_stale_edit_keep_and_restore_preserve_management_boundaries() {
         &admin,
         4,
         Command::Keep {
-            token: conflict.view.edit_token,
+            token: conflict.view.edit_token.clone(),
         },
     )
     .unwrap();
@@ -1188,7 +1194,7 @@ fn synchronized_content_does_not_transfer_credentials_tokens_or_request_results(
         app::get(&mut remote, &mut t.host, &admin, content()),
         Err(Error::Unauthenticated)
     ));
-    assert!(remote.transaction(|tx| tx.token(token)).unwrap().is_none());
+    assert!(remote.transaction(|tx| tx.token(&token)).unwrap().is_none());
     assert!(
         remote
             .transaction(|tx| tx.request(remote_app, RequestId([1; 32])))
@@ -1198,7 +1204,7 @@ fn synchronized_content_does_not_transfer_credentials_tokens_or_request_results(
     let req = request(
         1,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: body("cannot migrate token"),
         },
     );
@@ -1231,7 +1237,7 @@ fn synchronized_content_does_not_transfer_credentials_tokens_or_request_results(
         &admin,
         2,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: body("old local edit"),
         },
     )
@@ -1257,7 +1263,13 @@ fn subscription_connects_frozen_snapshot_to_changes_and_rechecks_read() {
         subscription,
         cursor,
     } = subscriptions
-        .start(&mut t.store, &mut t.host, &reader, Condition::And(vec![]))
+        .start(
+            &mut t.store,
+            &mut t.host,
+            &reader,
+            Condition::And(vec![]),
+            TokenFormat::V1,
+        )
         .unwrap()
     else {
         panic!("expected snapshot_begin")
@@ -1417,7 +1429,13 @@ fn subscription_requests_reset_when_retained_window_no_longer_covers_cursor() {
         subscription,
         cursor,
     } = subscriptions
-        .start(&mut t.store, &mut t.host, &admin, Condition::And(vec![]))
+        .start(
+            &mut t.store,
+            &mut t.host,
+            &admin,
+            Condition::And(vec![]),
+            TokenFormat::V1,
+        )
         .unwrap()
     else {
         panic!("expected snapshot_begin")
@@ -1462,6 +1480,7 @@ fn public_query_uses_persisted_read_kinds_for_large_grants() {
         &harmion_protocol::query::Condition::And(vec![]),
         1,
         true,
+        TokenFormat::V1,
     )
     .unwrap();
     assert_eq!(page.items[0].content.id, content());
@@ -1488,7 +1507,7 @@ fn queries_filter_conflicted_contents_and_survive_the_projection_upgrade() {
         let mut request = request(
             n,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: body(text),
             },
         );
@@ -1506,6 +1525,7 @@ fn queries_filter_conflicted_contents_and_survive_the_projection_upgrade() {
         &Condition::Conflicted,
         32,
         true,
+        TokenFormat::V1,
     )
     .unwrap();
     assert_eq!(page.items.len(), 1);
@@ -1529,6 +1549,7 @@ fn queries_filter_conflicted_contents_and_survive_the_projection_upgrade() {
         &Condition::Conflicted,
         32,
         true,
+        TokenFormat::V1,
     )
     .unwrap();
     assert_eq!(page.items.len(), 1);
@@ -1573,12 +1594,21 @@ fn query_pages_freeze_membership_value_and_edit_basis_with_current_read_checks()
         &Condition::Kind("wiki".into()),
         1,
         true,
+        TokenFormat::V1,
     )
     .unwrap();
     assert_eq!(first.items[0].content.id, ContentId([1; 32]));
     let cursor = first.next.unwrap();
     assert!(matches!(
-        query::next(&mut t.store, &mut t.host, &admin, cursor, 1, true),
+        query::next(
+            &mut t.store,
+            &mut t.host,
+            &admin,
+            cursor,
+            1,
+            true,
+            TokenFormat::V1
+        ),
         Err(Error::QueryExpired)
     ));
 
@@ -1605,8 +1635,26 @@ fn query_pages_freeze_membership_value_and_edit_basis_with_current_read_checks()
     }
     create(&mut t, 4);
     t.restart();
-    let second = query::next(&mut t.store, &mut t.host, &reader, cursor, 1, true).unwrap();
-    let repeated = query::next(&mut t.store, &mut t.host, &reader, cursor, 1, true).unwrap();
+    let second = query::next(
+        &mut t.store,
+        &mut t.host,
+        &reader,
+        cursor,
+        1,
+        true,
+        TokenFormat::V1,
+    )
+    .unwrap();
+    let repeated = query::next(
+        &mut t.store,
+        &mut t.host,
+        &reader,
+        cursor,
+        1,
+        true,
+        TokenFormat::V1,
+    )
+    .unwrap();
     assert_eq!(second.next, repeated.next);
     let item = &second.items[0];
     assert_eq!(item.content.id, ContentId([2; 32]));
@@ -1614,7 +1662,7 @@ fn query_pages_freeze_membership_value_and_edit_basis_with_current_read_checks()
     let mut req = request(
         40,
         Command::Edit {
-            token: item.edit_token,
+            token: item.edit_token.clone(),
             fields: body("edit from frozen basis"),
         },
     );
@@ -1628,12 +1676,21 @@ fn query_pages_freeze_membership_value_and_edit_basis_with_current_read_checks()
         second.next.unwrap(),
         1,
         true,
+        TokenFormat::V1,
     )
     .unwrap();
     assert!(last.items.is_empty() && last.next.is_none());
     t.host.now = 100 + query::QUERY_TTL_MICROS;
     assert!(matches!(
-        query::next(&mut t.store, &mut t.host, &reader, cursor, 1, true),
+        query::next(
+            &mut t.store,
+            &mut t.host,
+            &reader,
+            cursor,
+            1,
+            true,
+            TokenFormat::V1
+        ),
         Err(Error::QueryExpired)
     ));
 }
@@ -1770,7 +1827,7 @@ fn migration_preserves_v1_records_and_cursor_generation() {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 22);
+    assert_eq!(version, 23);
 }
 
 #[test]
@@ -1837,7 +1894,7 @@ fn an_existing_database_gains_the_body_index_on_open() {
         &admin,
         2,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: body("edited"),
         },
     )
@@ -1860,7 +1917,7 @@ fn an_existing_database_gains_the_body_index_on_open() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 22);
+    assert_eq!(version, 23);
 }
 
 #[test]
@@ -1876,7 +1933,7 @@ fn retention_reclaims_old_tokens_and_receipts_and_keeps_grandfathered_rows() {
         &admin,
         2,
         Command::Edit {
-            token,
+            token: token.clone(),
             fields: body("edited"),
         },
     )
@@ -1885,7 +1942,7 @@ fn retention_reclaims_old_tokens_and_receipts_and_keeps_grandfathered_rows() {
     t.store
         .transaction(|tx| {
             tx.insert_token(
-                EditToken([7; 32]),
+                EditToken::from([7; 32]),
                 &TokenState {
                     content_id: content(),
                     basis: BTreeSet::new(),
@@ -1900,8 +1957,8 @@ fn retention_reclaims_old_tokens_and_receipts_and_keeps_grandfathered_rows() {
     assert_eq!(deleted, 1);
     t.store
         .transaction(|tx| {
-            assert!(tx.token(token)?.is_none());
-            assert!(tx.token(EditToken([7; 32]))?.is_some());
+            assert!(tx.token(&token)?.is_none());
+            assert!(tx.token(&EditToken::from([7; 32]))?.is_some());
             Ok(())
         })
         .unwrap();
@@ -1912,7 +1969,7 @@ fn retention_reclaims_old_tokens_and_receipts_and_keeps_grandfathered_rows() {
             &admin,
             2,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: body("edited"),
             },
         )
@@ -1924,7 +1981,7 @@ fn retention_reclaims_old_tokens_and_receipts_and_keeps_grandfathered_rows() {
             &admin,
             3,
             Command::Edit {
-                token,
+                token: token.clone(),
                 fields: body("new"),
             },
         ),
@@ -2081,8 +2138,16 @@ fn display_reads_do_not_mint_edit_tokens() {
     });
     let before = edit_token_rows(&t.path);
 
-    let view = app::get_with_tokens(&mut t.store, &mut t.host, &reader, content(), false).unwrap();
-    assert_eq!(view.edit_token, EditToken([0; 32]));
+    let view = app::get_with_tokens(
+        &mut t.store,
+        &mut t.host,
+        &reader,
+        content(),
+        false,
+        TokenFormat::V1,
+    )
+    .unwrap();
+    assert_eq!(view.edit_token, EditToken::from([0; 32]));
     let page = harmion_node::query::start(
         &mut t.store,
         &mut t.host,
@@ -2090,13 +2155,110 @@ fn display_reads_do_not_mint_edit_tokens() {
         &Condition::Kind("wiki".into()),
         32,
         false,
+        TokenFormat::V1,
     )
     .unwrap();
     assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items[0].edit_token, EditToken([0; 32]));
+    assert_eq!(page.items[0].edit_token, EditToken::from([0; 32]));
     assert_eq!(edit_token_rows(&t.path), before);
 
-    let view = app::get_with_tokens(&mut t.store, &mut t.host, &reader, content(), true).unwrap();
-    assert_ne!(view.edit_token, EditToken([0; 32]));
+    let view = app::get_with_tokens(
+        &mut t.store,
+        &mut t.host,
+        &reader,
+        content(),
+        true,
+        TokenFormat::V1,
+    )
+    .unwrap();
+    assert_ne!(view.edit_token, EditToken::from([0; 32]));
     assert_eq!(edit_token_rows(&t.path), before + 1);
+}
+
+#[test]
+fn self_describing_tokens_survive_reopen_without_rows() {
+    let mut t = Test::new();
+    t.create();
+    let (_, reader) = t.issue(read_write());
+    let before = edit_token_rows(&t.path);
+
+    let view = app::get_with_tokens(
+        &mut t.store,
+        &mut t.host,
+        &reader,
+        content(),
+        true,
+        TokenFormat::V2,
+    )
+    .unwrap();
+    assert!(view.edit_token.as_bytes().len() > 32);
+    assert_eq!(edit_token_rows(&t.path), before);
+
+    let token = view.edit_token.clone();
+    let request = SaveRequest {
+        request_id: RequestId([42; 32]),
+        content_id: content(),
+        command: Command::Edit {
+            token: token.clone(),
+            fields: body("v2 edit"),
+        },
+    };
+    let saved = app::save(&mut t.store, &mut t.host, &reader, &request).unwrap();
+    assert!(saved.edit_token.as_bytes().len() > 32);
+    assert_eq!(edit_token_rows(&t.path), before);
+
+    t.restart();
+    let request2 = SaveRequest {
+        request_id: RequestId([43; 32]),
+        content_id: content(),
+        command: Command::Edit {
+            token: token.clone(),
+            fields: body("after restart"),
+        },
+    };
+    let saved2 = app::save(&mut t.store, &mut t.host, &reader, &request2).unwrap();
+    assert!(saved2.edit_token.as_bytes().len() > 32);
+
+    // The same request returns the stored receipt, not a new update.
+    let replayed = app::save(&mut t.store, &mut t.host, &reader, &request2).unwrap();
+    assert_eq!(replayed.update_id, saved2.update_id);
+    assert_eq!(replayed.edit_token, saved2.edit_token);
+
+    let mut tampered = saved.edit_token.clone();
+    let last = tampered.0.len() - 1;
+    tampered.0[last] ^= 0xff;
+    assert!(matches!(
+        app::save(
+            &mut t.store,
+            &mut t.host,
+            &reader,
+            &SaveRequest {
+                request_id: RequestId([44; 32]),
+                content_id: content(),
+                command: Command::Edit {
+                    token: tampered,
+                    fields: body("tampered"),
+                },
+            },
+        ),
+        Err(Error::InvalidToken)
+    ));
+
+    let (_, reader) =
+        app::issue_app(&mut t.store, &mut t.host, &t.admin, read_write(), i64::MAX).unwrap();
+    t.host.now += 31 * 24 * 60 * 60 * 1_000_000;
+    let expired = app::save(
+        &mut t.store,
+        &mut t.host,
+        &reader,
+        &SaveRequest {
+            request_id: RequestId([45; 32]),
+            content_id: content(),
+            command: Command::Edit {
+                token,
+                fields: body("expired"),
+            },
+        },
+    );
+    assert!(matches!(expired, Err(Error::TokenExpired)), "{expired:?}");
 }

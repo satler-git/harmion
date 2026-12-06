@@ -3,6 +3,7 @@
 use crate::{
     Error,
     access::{Credential, Grants, authenticate},
+    application::TokenFormat,
     application::{Host, TokenPurpose, mint_token, view},
     storage::{Store, Transaction, read_content_graph},
 };
@@ -46,6 +47,7 @@ pub fn start(
     condition: &Condition,
     limit: u32,
     edit_tokens: bool,
+    format: TokenFormat,
 ) -> Result<QueryPage, Error> {
     validate_limit(limit)?;
     store.transaction(|tx| {
@@ -67,6 +69,7 @@ pub fn start(
             },
             limit,
             edit_tokens,
+            format,
         )?;
         if result.next.is_none() {
             tx.discard_query(session)?;
@@ -82,6 +85,7 @@ pub fn next(
     cursor: QueryCursor,
     limit: u32,
     edit_tokens: bool,
+    format: TokenFormat,
 ) -> Result<QueryPage, Error> {
     validate_limit(limit)?;
     store.transaction(|tx| {
@@ -94,7 +98,7 @@ pub fn next(
         if app.grants.read.is_none() {
             return Err(Error::Forbidden);
         }
-        page(tx, host, &app.grants, position, limit, edit_tokens)
+        page(tx, host, &app.grants, position, limit, edit_tokens, format)
     })
 }
 
@@ -113,6 +117,7 @@ pub(crate) fn page(
     position: QueryPosition,
     limit: u32,
     edit_tokens: bool,
+    format: TokenFormat,
 ) -> Result<QueryPage, Error> {
     // Bound work per request even when a grant change hides every candidate.
     let revisions = tx.query_revisions(&position, limit + 1)?;
@@ -127,7 +132,7 @@ pub(crate) fn page(
         if grants.can_read_snapshot(&current) {
             let frozen = graph.snapshot_at(revision.content, &revision.basis)?;
             if grants.can_read_snapshot(&frozen) {
-                let mut item = view(&frozen, EditToken([0; 32]), grants);
+                let mut item = view(&frozen, EditToken::from([0; 32]), grants);
                 let Some(size) = read_view_size(&item, remaining) else {
                     if items.is_empty() {
                         return Err(Error::QueryItemTooLarge);
@@ -137,7 +142,7 @@ pub(crate) fn page(
                 };
                 remaining -= size;
                 if edit_tokens {
-                    item.edit_token = mint_token(tx, host, &frozen, TokenPurpose::Edit)?;
+                    item.edit_token = mint_token(tx, host, &frozen, TokenPurpose::Edit, format)?;
                 }
                 items.push(item);
             }

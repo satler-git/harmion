@@ -39,6 +39,7 @@ impl Service {
         credential: Credential,
         method: &str,
         body: &[u8],
+        format: harmion_protocol::TokenFormat,
     ) -> Result<Value, Error> {
         let invalid = || harmion_node::Error::InvalidRequest;
         match method {
@@ -53,7 +54,7 @@ impl Service {
                 let event = store
                     .run(move |db| {
                         self.sessions()?
-                            .start(db, &mut SystemHost, &credential, condition)
+                            .start(db, &mut SystemHost, &credential, condition, format)
                     })
                     .await?;
                 Ok(event_json(&event))

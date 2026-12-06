@@ -1,7 +1,8 @@
 use harmion_client::{
     Client, ProtectedDir,
     protocol::{
-        Command, EditToken, FilterSpec, GrantSpec, RequestId, SaveRequest, decode_save_request,
+        Command, EditToken, FilterSpec, GrantSpec, MAX_EDIT_TOKEN_BYTES, RequestId, SaveRequest,
+        decode_save_request,
         domain::{AttributeValue, ContentId, Field, Value},
         encode_save_request, hex, unhex, unhex_bytes,
     },
@@ -218,7 +219,9 @@ async fn archive(client: &Client, id: &str, digest: Option<&String>) -> Result<b
         request_id: RequestId(random_id().map_err(|err| format!("{err:?}"))?),
         content_id: content,
         command: Command::Edit {
-            token: EditToken(unhex::<32>(token).map_err(|_| "編集トークンが不正です")?),
+            token: EditToken(
+                unhex_bytes(token, MAX_EDIT_TOKEN_BYTES).map_err(|_| "編集トークンが不正です")?,
+            ),
             fields: mote_core::archive_fields(
                 true,
                 Some(mote::now_micros().map_err(|err| err.to_string())?),

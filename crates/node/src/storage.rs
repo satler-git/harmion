@@ -368,7 +368,8 @@ pub trait Transaction: crate::oauth::Storage {
     fn prune_connection_requests(&mut self, _before: i64) -> Result<usize, Error> {
         Err(Error::Unsupported)
     }
-    fn token(&mut self, token: EditToken) -> Result<Option<TokenState>, Error>;
+    fn token(&mut self, token: &EditToken) -> Result<Option<TokenState>, Error>;
+    fn edit_token_key(&mut self) -> Result<[u8; 32], Error>;
     fn insert_token(&mut self, token: EditToken, state: &TokenState) -> Result<(), Error>;
     fn request(&mut self, app: AppId, request: RequestId) -> Result<Option<RequestResult>, Error>;
     fn insert_request(

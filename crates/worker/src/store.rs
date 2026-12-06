@@ -1078,7 +1078,10 @@ impl Transaction for WorkerTransaction<'_> {
     fn grant_generation(&mut self, _app: AppId) -> Result<u64, Error> {
         Err(Error::Storage(UNSUPPORTED.into()))
     }
-    fn token(&mut self, _token: EditToken) -> Result<Option<TokenState>, Error> {
+    fn token(&mut self, _token: &EditToken) -> Result<Option<TokenState>, Error> {
+        Err(Error::Storage(UNSUPPORTED.into()))
+    }
+    fn edit_token_key(&mut self) -> Result<[u8; 32], Error> {
         Err(Error::Storage(UNSUPPORTED.into()))
     }
     fn insert_token(&mut self, _token: EditToken, _state: &TokenState) -> Result<(), Error> {

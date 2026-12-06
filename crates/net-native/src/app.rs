@@ -290,19 +290,43 @@ fn owner_headers(headers: &hyper::HeaderMap) -> Result<OwnerHeaders, harmion_nod
     })
 }
 
-fn read_mode(headers: &hyper::HeaderMap) -> Result<bool, ()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadMode {
+    edit_tokens: bool,
+    format: harmion_protocol::TokenFormat,
+}
+
+fn read_mode(headers: &hyper::HeaderMap) -> Result<ReadMode, ()> {
     let mut values = headers.get_all(harmion_protocol::EDIT_TOKENS_HEADER).iter();
-    let Some(value) = values.next() else {
-        return Ok(true);
+    let edit_tokens = match values.next() {
+        None => true,
+        Some(value) => {
+            if values.next().is_some() {
+                return Err(());
+            }
+            match value.to_str().map_err(|_| ())? {
+                "edit" | "1" => true,
+                "none" | "0" => false,
+                _ => return Err(()),
+            }
+        }
     };
-    if values.next().is_some() {
-        return Err(());
-    }
-    match value.to_str().map_err(|_| ())? {
-        "edit" | "1" => Ok(true),
-        "none" | "0" => Ok(false),
-        _ => Err(()),
-    }
+    let mut values = headers
+        .get_all(harmion_protocol::EDIT_TOKEN_FORMAT_HEADER)
+        .iter();
+    let format = match values.next() {
+        None => harmion_protocol::TokenFormat::V1,
+        Some(value) => {
+            if values.next().is_some() {
+                return Err(());
+            }
+            harmion_protocol::TokenFormat::from_header(value.to_str().map_err(|_| ())?).ok_or(())?
+        }
+    };
+    Ok(ReadMode {
+        edit_tokens,
+        format,
+    })
 }
 
 fn single_header<'a>(
@@ -415,7 +439,7 @@ async fn respond<S: Store + Send + 'static>(
             ));
         }
     };
-    let edit_tokens = match read_mode(request.headers()) {
+    let mode = match read_mode(request.headers()) {
         Ok(mode) => mode,
         Err(()) => {
             return Ok(response(
@@ -542,7 +566,7 @@ async fn respond<S: Store + Send + 'static>(
             },
         );
     }
-    let result = dispatch(&context, credential, operation, body.to_vec(), edit_tokens).await;
+    let result = dispatch(&context, credential, operation, body.to_vec(), mode).await;
     Ok(match result {
         Ok(value) => response(StatusCode::OK, value),
         Err(error) => failure(error),
@@ -733,7 +757,7 @@ async fn dispatch<S: Store + Send + 'static>(
     credential: Credential,
     operation: String,
     body: Vec<u8>,
-    edit_tokens: bool,
+    mode: ReadMode,
 ) -> Result<Json, Error> {
     let store = &context.store;
     let identity = context.identity.as_ref();
@@ -765,7 +789,7 @@ async fn dispatch<S: Store + Send + 'static>(
     }
     if matches!(operation.as_str(), "subscribe" | "resume" | "unsubscribe") {
         return subscriptions
-            .handle(store, credential, &operation, &body)
+            .handle(store, credential, &operation, &body, mode.format)
             .await;
     }
     if operation == "revoke-self" {
@@ -1028,17 +1052,18 @@ async fn dispatch<S: Store + Send + 'static>(
                     &mut host,
                     &credential,
                     ContentId(id(&body)?),
-                    edit_tokens,
+                    mode.edit_tokens,
+                    mode.format,
                 )?;
-                Ok(read_view_json(&view, edit_tokens))
+                Ok(read_view_json(&view, mode.edit_tokens))
             }
             "query" => {
                 use harmion_protocol::query::QueryRequest;
                 let page = match harmion_protocol::query::decode_request(&body)? {
-                    QueryRequest::Start { condition, limit } => harmion_node::query::start(s, &mut host, &credential, &condition, limit, edit_tokens)?,
-                    QueryRequest::Next { cursor, limit } => harmion_node::query::next(s, &mut host, &credential, cursor, limit, edit_tokens)?,
+                    QueryRequest::Start { condition, limit } =>     harmion_node::query::start(s, &mut host, &credential, &condition, limit, mode.edit_tokens, mode.format)?,
+                    QueryRequest::Next { cursor, limit } =>     harmion_node::query::next(s, &mut host, &credential, cursor, limit, mode.edit_tokens, mode.format)?,
                 };
-                let items: Vec<_> = page.items.iter().map(|item| read_view_json(item, edit_tokens)).collect();
+                let items: Vec<_> = page.items.iter().map(|item| read_view_json(item, mode.edit_tokens)).collect();
                 Ok(json!({"items":items,"next":page.next.map(|cursor| hex(&cursor.0))}))
             },
             "apps" => {
@@ -1070,7 +1095,7 @@ async fn dispatch<S: Store + Send + 'static>(
                 Ok(json!({"descriptor": hex(&descriptor)}))
             }
             "original-commit" => {
-                let (result, inserted) = harmion_node::attachments::commit(s, &mut host, &credential, &body)?;
+                let (result, inserted) = harmion_node::attachments::commit(s, &mut host, &credential, &body, mode.format)?;
                 if inserted {
                     local_save.notify_one();
                     changes.send_replace(());
@@ -1079,7 +1104,7 @@ async fn dispatch<S: Store + Send + 'static>(
             }
             "save" => {
                 let request = decode_save_request(&body)?;
-                let (result, inserted) = application::save_with_outcome(s, &mut host, &credential, &request)?;
+                let (result, inserted) = application::save_with_outcome_format(s, &mut host, &credential, &request, mode.format)?;
                 if inserted {
                     // The DB worker can finish a commit after the HTTP task is cancelled.
                     local_save.notify_one();
@@ -1227,17 +1252,51 @@ mod read_mode_tests {
         headers
     }
 
+    fn format(value: Option<&'static str>) -> hyper::HeaderMap {
+        let mut headers = hyper::HeaderMap::new();
+        if let Some(value) = value {
+            headers.insert(
+                harmion_protocol::EDIT_TOKEN_FORMAT_HEADER,
+                value.parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn mode(edit_tokens: bool, format: harmion_protocol::TokenFormat) -> super::ReadMode {
+        super::ReadMode {
+            edit_tokens,
+            format,
+        }
+    }
+
     #[test]
     fn absent_or_explicit_edit_keeps_tokens() {
-        assert_eq!(read_mode(&headers(None)), Ok(true));
-        assert_eq!(read_mode(&headers(Some("edit"))), Ok(true));
-        assert_eq!(read_mode(&headers(Some("1"))), Ok(true));
+        assert_eq!(
+            read_mode(&headers(None)),
+            Ok(mode(true, harmion_protocol::TokenFormat::V1))
+        );
+        assert_eq!(
+            read_mode(&headers(Some("edit"))),
+            Ok(mode(true, harmion_protocol::TokenFormat::V1))
+        );
     }
 
     #[test]
     fn none_disables_tokens_and_invalid_values_are_rejected() {
-        assert_eq!(read_mode(&headers(Some("none"))), Ok(false));
-        assert_eq!(read_mode(&headers(Some("0"))), Ok(false));
+        assert_eq!(
+            read_mode(&headers(Some("none"))),
+            Ok(mode(false, harmion_protocol::TokenFormat::V1))
+        );
+        assert_eq!(
+            read_mode(&format(Some("2"))),
+            Ok(mode(true, harmion_protocol::TokenFormat::V2))
+        );
+        assert_eq!(
+            read_mode(&format(Some("1"))),
+            Ok(mode(true, harmion_protocol::TokenFormat::V1))
+        );
+        assert!(read_mode(&format(Some("3"))).is_err());
         assert!(read_mode(&headers(Some("maybe"))).is_err());
 
         let mut duplicate = headers(Some("none"));
