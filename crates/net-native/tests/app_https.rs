@@ -526,3 +526,83 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     stop.send(true).unwrap();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn display_only_reads_omit_the_edit_token() {
+    let identity = Identity {
+        cluster: ClusterId([11; 32]),
+        node: NodeId([12; 32]),
+        epoch: LogEpoch([13; 32]),
+    };
+    let mut db = SqliteStore::open(":memory:", identity).unwrap();
+    let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let store = SharedStore::new(db);
+    let tls = Arc::new(TlsIdentity::generate().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let info = ConnectionInfo {
+        version: 1,
+        cluster_id: hex(&identity.cluster.0),
+        node_id: hex(&identity.node.0),
+        certificate: hex(tls.certificate()),
+        endpoint: endpoint.clone(),
+        oauth_origin: None,
+    };
+    let registration = PeerRegistration {
+        signing_key: None,
+        cluster_root: None,
+        version: 2,
+        cluster_id: info.cluster_id.clone(),
+        node_id: info.node_id.clone(),
+        binding: PeerBinding::Https {
+            certificate: info.certificate.clone(),
+            endpoint,
+        },
+    };
+    let (stop, receiver) = watch::channel(false);
+    let server = tokio::spawn(app::serve(
+        listener,
+        store.clone(),
+        tls,
+        registration,
+        receiver,
+    ));
+    let client = Client::new(info, *admin.expose_bytes()).unwrap();
+    let content = ContentId([14; 32]);
+    client
+        .save(&SaveRequest {
+            request_id: RequestId([15; 32]),
+            content_id: content,
+            command: Command::Create {
+                fields: [(Field::Body, Value::Body("display".into()))].into(),
+            },
+        })
+        .await
+        .unwrap();
+
+    let full = client.get(content).await.unwrap();
+    assert!(full.get("edit_token").is_some());
+    let display = client.get_read_only(content).await.unwrap();
+    assert!(display.get("edit_token").is_none());
+    assert_eq!(display["content"], full["content"]);
+
+    let condition = query::Condition::And(vec![]);
+    let full_page = client.query(condition.clone(), 10).await.unwrap();
+    assert!(
+        full_page
+            .items
+            .iter()
+            .all(|item| item.get("edit_token").is_some())
+    );
+    let display_page = client.query_read_only(condition, 10).await.unwrap();
+    assert!(!display_page.items.is_empty());
+    assert!(
+        display_page
+            .items
+            .iter()
+            .all(|item| item.get("edit_token").is_none())
+    );
+
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
