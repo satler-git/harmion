@@ -8,15 +8,20 @@ mod wiki_copy;
 mod wiki_picker;
 
 use anti_webui::core::geometry::RectI;
+use anti_webui::core::text::{ShapeStyle, TextLayout, shape_glyphs, with_text};
 use anti_webui::prelude::*;
 use anti_webui::shell::{Shell, prelude::*};
 use anti_webui_symbols_outlined as icons;
 use mote::now_micros;
 use mote::spool::{PendingCapture, Spool};
 use mote_core::Capture;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use session::{Model, Session, Status};
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -57,6 +62,27 @@ const SUCCESS: u32 = 0x5be38a;
 
 const SANS: &str = "IBM Plex Sans JP";
 const MONO: &str = "JetBrains Mono";
+
+/// The list font and line box. These values also drive the row height, so the
+/// wrapping measured here is the wrapping the row draws.
+const BODY_SIZE: f32 = 13.5;
+const BODY_LINE_HEIGHT: f32 = 19.0;
+const ROW_MAX_LINES: usize = 3;
+/// Enough characters to decide a three-line preview even when the text is very
+/// narrow. Longer captures are never shaped whole.
+const PREVIEW_PROBE_CHARS: usize = ROW_MAX_LINES * 512;
+/// A list row is the panel width minus the panel border, the list padding,
+/// the accent bar, the time gutter and the three gaps between the row parts.
+const ROW_TEXT_BASE_WIDTH: f32 = PANEL_W - 2.0 - 2.0 * 16.0 - 2.0 - 44.0 - 3.0 * 10.0;
+const ROW_TRAILER_GAP: f32 = 6.0;
+/// Room the selection check box takes from a row (the box and its gap).
+const ROW_MARK_WIDTH: f32 = 26.0 + 10.0;
+
+const CURSOR_FILE: &str = "hud-cursor.json";
+const CURSOR_VERSION: u8 = 1;
+/// A cursor older than this is not worth restoring: after a night or a day the
+/// user has lost the thread, and opening at the top is less surprising.
+const CURSOR_RESTORE_MICROS: i64 = 8 * 60 * 60 * 1_000_000;
 
 fn icon(symbol: &'static icons::Symbol, size: f32) -> Div {
     use std::collections::HashSet;
@@ -207,14 +233,23 @@ impl ListFilter {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LastCursor {
+    id: String,
+    used_at_micros: i64,
+}
+
 #[derive(Clone, Copy)]
 struct UiState {
     query: Signal<String>,
     selected: Signal<usize>,
     selected_id: Signal<Option<String>>,
-    /// The cursor of the previous summon. It outlives the surface, so the list
-    /// opens on the last capture instead of the top.
-    last_selected: Signal<Option<String>>,
+    /// The cursor of the previous summon. It outlives the surface (and the
+    /// process, through `hud-cursor.json`), so the list opens on the last
+    /// capture instead of the top while the cursor is still fresh.
+    last_cursor: Signal<Option<LastCursor>>,
+    /// Whether this state belongs to the daemon and may write the cursor file.
+    persist_cursor: bool,
     search: NodeRef,
     search_focused: Signal<bool>,
     root: NodeRef,
@@ -255,15 +290,16 @@ enum ActionBarMode {
 
 impl UiState {
     fn new() -> Self {
-        Self::with_last_selected(signal(None))
+        Self::with_last_cursor(signal(None), false)
     }
 
-    fn with_last_selected(last_selected: Signal<Option<String>>) -> Self {
+    fn with_last_cursor(last_cursor: Signal<Option<LastCursor>>, persist_cursor: bool) -> Self {
         Self {
             query: signal(String::new()),
             selected: signal(0usize),
             selected_id: signal(None),
-            last_selected,
+            last_cursor,
+            persist_cursor,
             search: node_ref(),
             search_focused: signal(false),
             root: node_ref(),
@@ -556,7 +592,7 @@ fn daemon() {
     let session = Session::start(None);
     spawn_signal_quit();
     let result = Shell::new().namespace("mote-hud").run(move || {
-        let last_selected: Signal<Option<String>> = signal(None);
+        let last_cursor: Signal<Option<LastCursor>> = signal(load_last_cursor());
         let layer: Rc<RefCell<Option<LayerHandle>>> = Rc::new(RefCell::new(None));
         let layer_for_channel = layer.clone();
         let session = session.clone();
@@ -596,7 +632,7 @@ fn daemon() {
             let view_session = session.clone();
             let view_layer = layer.clone();
             let handle = open_layer(options(mode), move || {
-                let ui = UiState::with_last_selected(last_selected);
+                let ui = UiState::with_last_cursor(last_cursor, true);
                 if let Some(id) = open_id.clone() {
                     if let Some(capture) = view_session
                         .model()
@@ -618,9 +654,10 @@ fn daemon() {
                         });
                     }
                     ui.selected_id.set(Some(id.clone()));
-                    ui.detail.set(Some(id));
+                    ui.detail.set(Some(id.clone()));
+                    remember_cursor(ui, &id);
                 } else {
-                    ui.selected_id.set(last_selected.get_untracked());
+                    restore_cursor(ui);
                 }
                 layer_view(mode, view_session, ui, view_layer)
             });
@@ -655,6 +692,125 @@ fn daemon() {
     if let Err(error) = result {
         eprintln!("mote-hud: {error}");
         std::process::exit(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cursor memory
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct CursorFile {
+    version: u8,
+    id: String,
+    used_at_micros: i64,
+}
+
+fn cursor_state_path() -> Result<PathBuf, String> {
+    let mut directory = mote::state_dir().map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    }
+    directory.push(CURSOR_FILE);
+    Ok(directory)
+}
+
+fn load_last_cursor() -> Option<LastCursor> {
+    let path = cursor_state_path().ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    let cursor = serde_json::from_slice::<CursorFile>(&bytes).ok()?;
+    (cursor.version == CURSOR_VERSION && cursor.used_at_micros > 0 && is_hex_id(&cursor.id))
+        .then_some(LastCursor {
+            id: cursor.id,
+            used_at_micros: cursor.used_at_micros,
+        })
+}
+
+fn save_last_cursor(cursor: Option<&LastCursor>) {
+    let Ok(path) = cursor_state_path() else {
+        return;
+    };
+    let Some(cursor) = cursor.filter(|cursor| is_hex_id(&cursor.id)) else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    let Ok(bytes) = serde_json::to_vec(&CursorFile {
+        version: CURSOR_VERSION,
+        id: cursor.id.clone(),
+        used_at_micros: cursor.used_at_micros,
+    }) else {
+        return;
+    };
+    let temporary = path.with_extension("tmp");
+    {
+        use std::io::Write;
+        #[cfg(unix)]
+        let mut options = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.mode(0o600);
+            options
+        };
+        #[cfg(not(unix))]
+        let mut options = std::fs::OpenOptions::new();
+        let Ok(mut file) = options
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temporary)
+        else {
+            return;
+        };
+        if file.write_all(&bytes).is_err() {
+            return;
+        }
+    }
+    let _ = std::fs::rename(&temporary, &path);
+}
+
+fn cursor_is_fresh(cursor: &LastCursor, now: i64) -> bool {
+    now.saturating_sub(cursor.used_at_micros) <= CURSOR_RESTORE_MICROS
+}
+
+/// Opens the list at the remembered capture while it is fresh. A cursor that
+/// is old is dropped here so the list opens at the newest row instead.
+fn restore_cursor(ui: UiState) {
+    let now = now();
+    match ui.last_cursor.get_untracked() {
+        Some(cursor) if cursor_is_fresh(&cursor, now) => {
+            ui.selected_id.set(Some(cursor.id.clone()));
+            let cursor = LastCursor {
+                id: cursor.id,
+                used_at_micros: now,
+            };
+            ui.last_cursor.set(Some(cursor.clone()));
+            if ui.persist_cursor {
+                save_last_cursor(Some(&cursor));
+            }
+        }
+        Some(_) => {
+            ui.last_cursor.set(None);
+            if ui.persist_cursor {
+                save_last_cursor(None);
+            }
+        }
+        None => {}
+    }
+}
+
+/// Records the row the list is on. Every move through the list refreshes
+/// `used_at_micros`, so the cursor stays restorable while the HUD is in use.
+fn remember_cursor(ui: UiState, id: &str) {
+    let cursor = LastCursor {
+        id: id.to_owned(),
+        used_at_micros: now(),
+    };
+    ui.last_cursor.set(Some(cursor.clone()));
+    if ui.persist_cursor && is_hex_id(id) {
+        save_last_cursor(Some(&cursor));
     }
 }
 
@@ -1632,6 +1788,8 @@ struct Row {
     pending: bool,
     archived: bool,
     reply_parent: Option<String>,
+    wiki_eligible: bool,
+    mark: Option<bool>,
 }
 
 struct Entry<'a> {
@@ -1734,8 +1892,14 @@ fn list(model: &Model, ui: UiState) -> Div {
         if ui.selected_id.get().as_deref() != Some(id.as_str()) {
             ui.selected_id.set(Some(id.clone()));
         }
-        if ui.last_selected.get_untracked().as_deref() != Some(id.as_str()) {
-            ui.last_selected.set(Some(id));
+        if ui
+            .last_cursor
+            .get_untracked()
+            .as_ref()
+            .map(|cursor| cursor.id.as_str())
+            != Some(id.as_str())
+        {
+            remember_cursor(ui, &id);
         }
     }
     ui.selected.set(selected);
@@ -1746,6 +1910,7 @@ fn list(model: &Model, ui: UiState) -> Div {
     }
 
     let mut items: Vec<ListItem> = Vec::new();
+    let mut rows: Vec<Row> = Vec::with_capacity(entries.len());
     let mut current_day: Option<(i32, u8, u8)> = None;
     let mut offset = 0.0_f32;
     let mut selected_offset = 0.0_f32;
@@ -1757,11 +1922,32 @@ fn list(model: &Model, ui: UiState) -> Div {
             offset += 32.0;
             current_day = Some(day);
         }
-        let item = row_of(entry, index == selected, reply_parent_preview(model, entry));
+        let (wiki_eligible, mark) = if wiki_selection.is_empty() {
+            (false, None)
+        } else {
+            let wiki_eligible = match entry.kind {
+                EntryKind::Capture(capture) => wiki_copy::eligible(capture, now),
+                EntryKind::Pending => false,
+            };
+            let marked = match entry.kind {
+                EntryKind::Capture(capture) => wiki_selection.contains(&capture.id),
+                EntryKind::Pending => false,
+            };
+            (wiki_eligible, (wiki_eligible || marked).then_some(marked))
+        };
+        let mut item = row_of(
+            entry,
+            reply_parent_preview(model, entry),
+            if mark.is_some() { ROW_MARK_WIDTH } else { 0.0 },
+        );
+        item.cursor = index == selected;
+        item.wiki_eligible = wiki_eligible;
+        item.mark = mark;
         if index == selected {
             selected_offset = offset;
         }
         let height = item.height;
+        rows.push(item);
         items.push(ListItem::Entry(index, height));
         offset += height;
     }
@@ -1787,44 +1973,35 @@ fn list(model: &Model, ui: UiState) -> Div {
         let (child, height) = match item {
             ListItem::Node(child, height) => (child, height),
             ListItem::Entry(index, height) => {
-                let marked = match entries[index].kind {
-                    EntryKind::Capture(capture) => wiki_selection.contains(&capture.id),
-                    EntryKind::Pending => false,
-                };
-                let item = row_of(
-                    &entries[index],
-                    index == selected,
-                    reply_parent_preview(model, &entries[index]),
-                );
+                let item = &rows[index];
                 let id = match entries[index].kind {
                     EntryKind::Capture(capture) => Some(capture.id.clone()),
                     EntryKind::Pending => None,
                 };
-                let wiki_eligible = match entries[index].kind {
-                    EntryKind::Capture(capture) => wiki_copy::eligible(capture, now),
-                    EntryKind::Pending => false,
-                };
+                let wiki_eligible = item.wiki_eligible;
                 let was_selected = index == selected;
                 let key = entry_key(&entries[index]);
                 let photo_id = match entries[index].kind {
                     EntryKind::Capture(c) => c.photo_id.as_deref(),
                     _ => None,
                 };
-                let mark =
-                    (!wiki_selection.is_empty() && (wiki_eligible || marked)).then_some(marked);
-                let row = row(&item, photo_id.map(|id| photo_view(model, id, 128.0)), mark)
-                    .cursor(CursorIcon::Pointer)
-                    .on_click(move |_| {
-                        ui.selected.set(index);
-                        ui.selected_id.set(Some(key.clone()));
-                        if !ui.wiki_selection.get().is_empty() {
-                            if let Some(id) = id.as_deref() {
-                                wiki_picker::toggle(ui, id, wiki_eligible);
-                            }
-                        } else if was_selected && let Some(id) = id.clone() {
-                            ui.detail.set(Some(id));
+                let row = row(
+                    item,
+                    photo_id.map(|id| photo_view(model, id, 128.0)),
+                    item.mark,
+                )
+                .cursor(CursorIcon::Pointer)
+                .on_click(move |_| {
+                    ui.selected.set(index);
+                    ui.selected_id.set(Some(key.clone()));
+                    if !ui.wiki_selection.get().is_empty() {
+                        if let Some(id) = id.as_deref() {
+                            wiki_picker::toggle(ui, id, wiki_eligible);
                         }
-                    });
+                    } else if was_selected && let Some(id) = id.clone() {
+                        ui.detail.set(Some(id));
+                    }
+                });
                 (row, height)
             }
         };
@@ -1844,20 +2021,36 @@ fn list(model: &Model, ui: UiState) -> Div {
     }
 
     let list_ref = ui.list;
-    let selected_height = entries
-        .get(selected)
-        .map(|entry| row_of(entry, true, reply_parent_preview(model, entry)).height)
-        .unwrap_or(44.0);
+    let selected_height = rows.get(selected).map(|row| row.height).unwrap_or(44.0);
     request_frame(move |_| {
         let at = list_ref.scroll_offset().y;
         let shown = 520.0;
-        if selected_offset < at {
-            list_ref.scroll_to(0.0, selected_offset);
-        } else if selected_offset + selected_height > at + shown {
-            list_ref.scroll_to(0.0, (selected_offset + selected_height - shown).max(0.0));
+        if let Some(target) = scroll_target(selected_offset, selected_height, at, shown) {
+            // The layout of this render is still ahead of the callback. Scrolling
+            // after it keeps the restored row from being clamped by the old
+            // content height, which used to leave the list at the top.
+            let y = window_scale().px(target);
+            list_ref.scroll_to_after_layout(0, y);
         }
     });
     div().w_full().flex().flex_col().children(children)
+}
+
+/// Where the list should scroll so the selected row shows, if it isn't already
+/// in the viewport.
+fn scroll_target(
+    selected_offset: f32,
+    selected_height: f32,
+    view_top: f32,
+    view_height: f32,
+) -> Option<f32> {
+    if selected_offset < view_top {
+        Some(selected_offset.max(0.0))
+    } else if selected_offset + selected_height > view_top + view_height {
+        Some((selected_offset + selected_height - view_height).max(0.0))
+    } else {
+        None
+    }
 }
 
 fn scroll_list(ui: UiState, content: impl IntoView) -> Div {
@@ -1943,9 +2136,237 @@ fn reply_parent_preview(model: &Model, entry: &Entry<'_>) -> Option<String> {
     )
 }
 
-fn row_of(entry: &Entry<'_>, cursor: bool, reply_parent: Option<String>) -> Row {
-    let (body, lines, truncated) = preview(entry.body, 34, 3);
-    let character_count = entry.body.chars().count();
+#[derive(Clone)]
+struct RowText {
+    preview: String,
+    lines: usize,
+    count: Option<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TrailerFlags {
+    pin: bool,
+    archived: bool,
+    pending: bool,
+}
+
+thread_local! {
+    static ROW_TEXT_CACHE: RefCell<HashMap<(u64, usize, u32, u32), RowText>> =
+        RefCell::new(HashMap::new());
+}
+
+const ROW_TEXT_CACHE_LIMIT: usize = 4096;
+
+fn body_text_style() -> Style {
+    Style::default()
+        .font_family(SANS)
+        .text_size(BODY_SIZE)
+        .line_height(LineHeight::Px(BODY_LINE_HEIGHT))
+}
+
+fn mono_text_style(size: f32) -> Style {
+    Style::default().font_family(MONO).text_size(size)
+}
+
+fn text_width(text: &str, style: &Style) -> f32 {
+    shape_glyphs(text, style).width
+}
+
+/// Wrapped line count for `text` at `width` logical pixels, measured with the
+/// same text stack the row draws with. A character count can't stand in for
+/// this: `あ` and `a` take very different widths and mixed text is the norm.
+fn wrapped_lines(text: &str, width: f32) -> usize {
+    if text.is_empty() {
+        return 1;
+    }
+    let scale = window_scale();
+    let physical = scale.px(width.max(1.0));
+    let mut computed = ComputedStyle::default();
+    body_text_style().apply_to(&mut computed);
+    let shape = ShapeStyle::from_computed(&computed, scale);
+    with_text(|ts| {
+        let mut layout = TextLayout::default();
+        layout.shape(ts, text, 1, &shape);
+        layout.break_lines(Some(physical));
+        layout.layout.lines().count().max(1)
+    })
+}
+
+fn flatten_body(body: &str, max_chars: usize) -> (String, bool) {
+    let mut flattened = String::with_capacity(max_chars.min(body.len()));
+    let mut written = 0usize;
+    let mut pending_space = false;
+    let mut clipped = false;
+    for character in body.chars() {
+        if character.is_whitespace() {
+            pending_space = written > 0;
+            continue;
+        }
+        if pending_space {
+            if written >= max_chars {
+                clipped = true;
+                break;
+            }
+            flattened.push(' ');
+            written += 1;
+            pending_space = false;
+        }
+        if written >= max_chars {
+            clipped = true;
+            break;
+        }
+        flattened.push(character);
+        written += 1;
+    }
+    (flattened, clipped)
+}
+
+fn preview_candidate(characters: &[char], take: usize) -> String {
+    let prefix: String = characters[..take.min(characters.len())].iter().collect();
+    format!("{}…", prefix.trim_end())
+}
+
+/// The longest prefix of `text` that still fits in `max_lines` with an ellipsis.
+/// `measure` is injected so the fitting can be tested without fonts, and the
+/// text is probed with a bounded prefix so a very long capture never has to be
+/// shaped whole.
+fn fit_preview_with(
+    text: &str,
+    max_lines: usize,
+    clipped: bool,
+    measure: &dyn Fn(&str) -> usize,
+) -> (String, usize, bool) {
+    let total_chars = text.chars().count();
+    if total_chars == 0 {
+        return (String::new(), 1, false);
+    }
+    let probe_len = PREVIEW_PROBE_CHARS.min(total_chars);
+    let characters: Vec<char> = text.chars().take(probe_len).collect();
+    let probe: String = characters.iter().collect();
+    let probe_lines = measure(&probe).max(1);
+    let truncated = clipped || probe_lines > max_lines || probe_len < total_chars;
+    if !truncated {
+        return (text.to_owned(), probe_lines, false);
+    }
+    let mut low = 0usize;
+    let mut upper = (max_lines * 256).min(probe_len).max(1);
+    if measure(&preview_candidate(&characters, upper)) > max_lines {
+        while low < upper {
+            let mid = low + (upper - low).div_ceil(2);
+            if measure(&preview_candidate(&characters, mid)) <= max_lines {
+                low = mid;
+            } else {
+                upper = mid - 1;
+            }
+        }
+    } else {
+        // Even the bounded probe fits. Keep as much of it as the height allows.
+        low = upper;
+    }
+    let preview = preview_candidate(&characters, low);
+    let lines = measure(&preview).clamp(1, max_lines);
+    (preview, lines, true)
+}
+
+fn fit_preview(text: &str, width: f32, clipped: bool) -> (String, usize, bool) {
+    fit_preview_with(text, ROW_MAX_LINES, clipped, &|candidate| {
+        wrapped_lines(candidate, width)
+    })
+}
+
+fn row_text_key(entry: &Entry<'_>) -> (u64, usize) {
+    let mut hasher = DefaultHasher::new();
+    match entry.kind {
+        EntryKind::Capture(capture) => capture.id.hash(&mut hasher),
+        EntryKind::Pending => {
+            entry.micros.hash(&mut hasher);
+            entry.body.hash(&mut hasher);
+        }
+    }
+    (hasher.finish(), entry.body.len())
+}
+
+fn trailer_flags(entry: &Entry<'_>) -> TrailerFlags {
+    match entry.kind {
+        EntryKind::Capture(capture) => TrailerFlags {
+            pin: capture.pinned,
+            archived: capture.archived,
+            pending: false,
+        },
+        EntryKind::Pending => TrailerFlags {
+            pin: false,
+            archived: false,
+            pending: true,
+        },
+    }
+}
+
+fn trailer_width(flags: TrailerFlags, count: Option<&str>) -> f32 {
+    let mut parts: Vec<f32> = Vec::new();
+    if let Some(count) = count {
+        parts.push(text_width(count, &mono_text_style(10.5)));
+    }
+    if flags.pin {
+        parts.push(14.0);
+    }
+    if flags.archived {
+        parts.push(13.0);
+    }
+    if flags.pending {
+        parts.push(text_width("未送信", &mono_text_style(9.5)));
+    }
+    parts.iter().sum::<f32>() + ROW_TRAILER_GAP * parts.len().saturating_sub(1) as f32
+}
+
+fn row_text_width(trailer_width: f32, extra_width: f32) -> f32 {
+    (ROW_TEXT_BASE_WIDTH - trailer_width - extra_width.max(0.0)).max(1.0)
+}
+
+/// The body preview, its wrapped line count and the character-count label.
+/// Capture bodies never change, so the measurement can be cached by capture ID
+/// and physical width; a pending capture has no ID yet and is keyed by its body.
+fn row_text(entry: &Entry<'_>, extra_width: f32) -> RowText {
+    let flags = trailer_flags(entry);
+    let key = row_text_key(entry);
+    let width = row_text_width(trailer_width(flags, None), extra_width);
+    let scale = window_scale();
+    let cache_key = (key.0, key.1, width.to_bits(), scale.0);
+    if let Some(cached) = ROW_TEXT_CACHE.with(|cache| cache.borrow().get(&cache_key).cloned()) {
+        return cached;
+    }
+    let (text, clipped) = flatten_body(entry.body, PREVIEW_PROBE_CHARS);
+    let (mut preview, mut lines, truncated) = fit_preview(&text, width, clipped);
+    let mut count = truncated.then(|| format!("{}字", grouped(entry.body.chars().count())));
+    if let Some(label) = count.as_deref() {
+        // The character count takes room from the body, which can add a line.
+        let narrow_width = row_text_width(trailer_width(flags, Some(label)), extra_width);
+        let (narrow_preview, narrow_lines, narrow_truncated) =
+            fit_preview(&text, narrow_width, clipped);
+        preview = narrow_preview;
+        lines = narrow_lines;
+        if !narrow_truncated {
+            // Narrower text can't need fewer lines, but keep the fitting
+            // preview if word breaking ever surprises us.
+            count = None;
+        }
+    }
+    let row = RowText {
+        preview,
+        lines,
+        count,
+    };
+    ROW_TEXT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= ROW_TEXT_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(cache_key, row.clone());
+    });
+    row
+}
+
+fn row_of(entry: &Entry<'_>, reply_parent: Option<String>, extra_width: f32) -> Row {
+    let text = row_text(entry, extra_width);
     let capture = match entry.kind {
         EntryKind::Capture(capture) => Some(capture),
         EntryKind::Pending => None,
@@ -1954,7 +2375,7 @@ fn row_of(entry: &Entry<'_>, cursor: bool, reply_parent: Option<String>) -> Row 
     Row {
         time: hhmm(entry.micros),
         height: (21.0_f32
-            + 19.0_f32 * lines as f32
+            + BODY_LINE_HEIGHT * text.lines as f32
             + parent_height
             + if capture.is_some_and(|c| c.photo_id.is_some()) {
                 128.0
@@ -1962,13 +2383,15 @@ fn row_of(entry: &Entry<'_>, cursor: bool, reply_parent: Option<String>) -> Row 
                 0.0
             })
         .max(44.0_f32),
-        cursor,
-        trailer: truncated.then(|| format!("{}字", grouped(character_count))),
+        cursor: false,
+        trailer: text.count,
         pin: capture.is_some_and(|capture| capture.pinned),
         pending: matches!(entry.kind, EntryKind::Pending),
         archived: capture.is_some_and(|capture| capture.archived),
         reply_parent,
-        body,
+        wiki_eligible: false,
+        mark: None,
+        body: text.preview,
     }
 }
 
@@ -4216,40 +4639,96 @@ mod tests {
 
     #[test]
     fn preview_wraps_but_does_not_mark_a_short_overflow_as_truncated() {
+        let measure = |text: &str| text.chars().count().div_ceil(34).max(1);
         let body = "あ".repeat(40);
-        let (_, lines, truncated) = preview(&body, 34, 3);
+        let (_, lines, truncated) = fit_preview_with(&body, 3, false, &measure);
         assert_eq!(lines, 2);
         assert!(!truncated);
     }
 
     #[test]
     fn preview_marks_three_line_clamp_as_truncated() {
+        let measure = |text: &str| text.chars().count().div_ceil(34).max(1);
         let body = "あ".repeat(110);
-        let (preview, lines, truncated) = preview(&body, 34, 3);
+        let (preview, lines, truncated) = fit_preview_with(&body, 3, false, &measure);
         assert_eq!(lines, 3);
         assert!(truncated);
         assert!(preview.ends_with('…'));
+        // The ellipsis itself is part of what has to fit.
+        assert!(measure(&preview) <= 3);
     }
 
     #[test]
-    fn only_truncated_rows_show_a_character_count() {
-        let short = "あ".repeat(40);
-        let long = "あ".repeat(110);
-        let short_entry = Entry {
-            kind: EntryKind::Pending,
-            body: &short,
-            micros: 0,
+    fn fitting_uses_measured_width_not_character_count() {
+        // Wide characters need more lines than the same number of narrow ones.
+        let measure = |text: &str| {
+            let width: usize = text
+                .chars()
+                .map(|character| if character.is_ascii() { 1 } else { 2 })
+                .sum();
+            width.div_ceil(68).max(1)
         };
-        let long_entry = Entry {
-            kind: EntryKind::Pending,
-            body: &long,
-            micros: 0,
-        };
-        assert!(row_of(&short_entry, false, None).trailer.is_none());
+        let narrow = fit_preview_with(&"a".repeat(120), 3, false, &measure);
+        let wide = fit_preview_with(&"あ".repeat(120), 3, false, &measure);
+        assert!(narrow.1 < wide.1);
+        assert!(wide.2);
+    }
+
+    #[test]
+    fn the_text_width_accounts_for_the_trailer_and_mark() {
+        assert_eq!(ROW_TEXT_BASE_WIDTH, 530.0);
+        assert_eq!(row_text_width(0.0, 0.0), 530.0);
+        assert_eq!(row_text_width(30.0, 0.0), 500.0);
+        assert_eq!(row_text_width(30.0, ROW_MARK_WIDTH), 464.0);
+    }
+
+    #[test]
+    fn flattening_a_body_keeps_words_apart() {
         assert_eq!(
-            row_of(&long_entry, false, None).trailer.as_deref(),
-            Some("110字")
+            flatten_body("  a\n b\tc  ", PREVIEW_PROBE_CHARS),
+            ("a b c".to_owned(), false)
         );
+    }
+
+    #[test]
+    fn flattening_clips_a_body_longer_than_the_probe() {
+        let body = "あ".repeat(PREVIEW_PROBE_CHARS + 10);
+        let (flat, clipped) = flatten_body(&body, PREVIEW_PROBE_CHARS);
+        assert!(clipped);
+        assert_eq!(flat.chars().count(), PREVIEW_PROBE_CHARS);
+    }
+
+    #[test]
+    fn a_clipped_body_is_truncated_even_when_the_probe_fits() {
+        let measure = |text: &str| text.chars().count().div_ceil(34).max(1);
+        let body = "あ".repeat(40);
+        let (preview, lines, truncated) = fit_preview_with(&body, 3, true, &measure);
+        assert!(truncated);
+        assert!(preview.ends_with('…'));
+        assert!(lines <= 3);
+    }
+
+    #[test]
+    fn a_cursor_is_restored_only_within_eight_hours() {
+        let now = 10 * CURSOR_RESTORE_MICROS;
+        let fresh = LastCursor {
+            id: "a".into(),
+            used_at_micros: now - CURSOR_RESTORE_MICROS,
+        };
+        let stale = LastCursor {
+            id: "a".into(),
+            used_at_micros: now - CURSOR_RESTORE_MICROS - 1,
+        };
+        assert!(cursor_is_fresh(&fresh, now));
+        assert!(!cursor_is_fresh(&stale, now));
+    }
+
+    #[test]
+    fn scrolling_only_follows_a_row_that_is_out_of_view() {
+        assert_eq!(scroll_target(0.0, 44.0, 0.0, 520.0), None);
+        assert_eq!(scroll_target(100.0, 44.0, 200.0, 520.0), Some(100.0));
+        assert_eq!(scroll_target(500.0, 44.0, 0.0, 520.0), Some(24.0));
+        assert_eq!(scroll_target(600.0, 100.0, 0.0, 520.0), Some(180.0));
     }
 
     #[test]

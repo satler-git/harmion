@@ -79,6 +79,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | 文書 | 内容 |
 |---|---|
 | [implementation-review.md](records/implementation-review.md) | 実装レビューの台帳（`R` 番号の正本） |
+| [2026-12-06-mote-hud-cursor-and-row-height.md](records/2026-12-06-mote-hud-cursor-and-row-height.md) | Mote HUD のカーソル復帰・8時間の鮮度・行高の修正（2026-12-06） |
 | [2026-12-02-folio-android-ux-follow-up.md](records/2026-12-02-folio-android-ux-follow-up.md) | Folio Android の操作と表示の一貫性、テスト中に見つかった Harmion Android・Mote Android の挙動（2026-12-02） |
 | [2026-12-02-release-0.2.1.md](records/2026-12-02-release-0.2.1.md) | 0.2.1 のリリース（2026-12-02） |
 | [2026-12-02-search-bodies-migration-and-mote-startup.md](records/2026-12-02-search-bodies-migration-and-mote-startup.md) | 検索本文インデックスの移行と Mote の起動画面（2026-12-02） |
