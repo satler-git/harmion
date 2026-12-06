@@ -89,22 +89,27 @@ internal fun PhotoMenu(open: Boolean, canLong: Boolean, onLong: () -> Unit, clos
         if (uri != null) mote.setPhoto(uri)
     }
     BackHandler(open, close)
-    if (open) {
-        Surface(shape = MaterialTheme.shapes.large, tonalElevation = 4.dp, shadowElevation = 4.dp) {
-            Column {
-                DropdownMenuItem(text = { Text("写真を撮る") }, onClick = {
-                    close()
-                    target.parentFile?.mkdirs()
-                    target.delete()
-                    try { camera.launch(cameraUri) } catch (_: android.content.ActivityNotFoundException) { mote.cameraUnavailable() }
-                })
-                DropdownMenuItem(text = { Text("ライブラリから選ぶ") }, onClick = {
-                    close()
-                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                })
-                DropdownMenuItem(text = { Text("長文を書く") }, enabled = canLong, onClick = { close(); onLong() })
-            }
-        }
+    // Anchored to the + so the menu floats over the composer instead of
+    // reflowing the dock. The popup width follows the item labels.
+    DropdownMenu(
+        expanded = open,
+        onDismissRequest = close,
+        shape = MaterialTheme.shapes.large,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 4.dp,
+        shadowElevation = 4.dp,
+    ) {
+        DropdownMenuItem(text = { Text("写真を撮る") }, onClick = {
+            close()
+            target.parentFile?.mkdirs()
+            target.delete()
+            try { camera.launch(cameraUri) } catch (_: android.content.ActivityNotFoundException) { mote.cameraUnavailable() }
+        })
+        DropdownMenuItem(text = { Text("ライブラリから選ぶ") }, onClick = {
+            close()
+            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        })
+        DropdownMenuItem(text = { Text("長文を書く") }, enabled = canLong, onClick = { close(); onLong() })
     }
 }
 

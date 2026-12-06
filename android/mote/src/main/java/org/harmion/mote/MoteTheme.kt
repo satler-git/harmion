@@ -2,12 +2,14 @@ package org.harmion.mote
 
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -119,6 +121,9 @@ internal fun MoteTheme(content: @Composable () -> Unit) {
         typography = MoteTypography,
         shapes = MoteShapes,
         motionScheme = MotionScheme.expressive(),
-        content = content,
-    )
+    ) {
+        // Every Mote screen has the same ink background. Without this the
+        // uncoloured Text and Icon defaults fall back to black on it.
+        CompositionLocalProvider(LocalContentColor provides MoteColors.onBackground, content = content)
+    }
 }

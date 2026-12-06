@@ -30,7 +30,6 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -106,7 +105,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxState
 import androidx.compose.material3.SwipeToDismissBoxValue
@@ -850,34 +848,15 @@ internal fun MoteScreen(
                 hostState = snackbar,
                 modifier = Modifier.padding(horizontal = 20.dp),
             ) { data ->
-                val dismissState = rememberSwipeToDismissBoxState(
-                    confirmValueChange = { value ->
-                        if (value != SwipeToDismissBoxValue.Settled) {
-                            data.dismiss()
-                            true
-                        } else false
-                    },
+                Snackbar(
+                    snackbarData = data,
+                    modifier = Modifier.padding(vertical = 5.dp),
+                    shape = MaterialTheme.shapes.medium,
+                    containerColor = colors.surfaceContainerHigh,
+                    contentColor = colors.onSurface,
+                    actionColor = colors.primary,
+                    dismissActionContentColor = colors.onSurfaceVariant,
                 )
-                SwipeToDismissBox(
-                    state = dismissState,
-                    modifier = Modifier.fillMaxWidth(),
-                    enableDismissFromStartToEnd = true,
-                    enableDismissFromEndToStart = true,
-                    gesturesEnabled = true,
-                    backgroundContent = {},
-                ) {
-                    Snackbar(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 0.dp, vertical = 5.dp),
-                        shape = MaterialTheme.shapes.medium,
-                        containerColor = colors.surfaceContainerHigh,
-                        contentColor = colors.onSurface,
-                        actionOnNewLine = true,
-                        action = { TextButton(onClick = data::performAction, enabled = canMutate) { Text("元に戻す") } },
-                        dismissAction = {
-                            IconButton(onClick = data::dismiss) { MoteIcon(MoteGlyph.Close, "閉じる", Modifier.size(18.dp)) }
-                        },
-                    ) { Text(data.visuals.message) }
-                }
             }
         }
     }
@@ -1325,7 +1304,6 @@ private fun HomeDock(
                 val photoModel: MoteViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
                 var photoMenu by remember { mutableStateOf(false) }
                 if (!editing) {
-                    PhotoMenu(photoMenu, canStartLong && long == null && state.photoId == null, onOpenLong, { photoMenu = false })
                     state.photoId?.let { id ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CapturePhoto(id, draft = true, ready = ready)
@@ -1346,7 +1324,17 @@ private fun HomeDock(
                     translucent = false,
                     actionCount = if (editing) 2 else 1,
                     leading = if (editing) null else ({
-                        PhotoToggle(photoMenu, state.draftAvailable && !state.pending && !state.busy) { photoMenu = !photoMenu }
+                        Box {
+                            PhotoToggle(photoMenu, state.draftAvailable && !state.pending && !state.busy) {
+                                photoMenu = !photoMenu
+                            }
+                            PhotoMenu(
+                                open = photoMenu,
+                                canLong = canStartLong && long == null && state.photoId == null,
+                                onLong = onOpenLong,
+                                close = { photoMenu = false },
+                            )
+                        }
                     }),
                 ) {
                     if (editing) {
@@ -2218,11 +2206,10 @@ private fun SelectionDock(
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    Box(
-        modifier.fillMaxWidth().background(
-            Brush.verticalGradient(listOf(Color.Transparent, colors.background)),
-        ),
-        contentAlignment = Alignment.BottomCenter,
+    Surface(
+        modifier = modifier,
+        color = colors.surfaceContainer,
+        contentColor = colors.onSurface,
     ) {
         Row(
             Modifier.fillMaxWidth()
@@ -2235,7 +2222,11 @@ private fun SelectionDock(
         ) {
             IconButton(onClick = onCancel) { MoteIcon(MoteGlyph.Close, "選択をやめる") }
             Text("${count}件", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            TextButton(onClick = onPush, enabled = canPush) {
+            FilledTonalButton(
+                onClick = onPush,
+                enabled = canPush,
+                contentPadding = PaddingValues(horizontal = 12.dp),
+            ) {
                 MoteIcon(MoteGlyph.Expand, null, Modifier.size(17.dp))
                 Spacer(Modifier.width(5.dp))
                 Text("long capture へ")

@@ -276,7 +276,7 @@ fun HomeScreen(
 
         item { PendingJoinCard(controller) }
 
-        item { ConflictsSection(controller, onOpenConflicts) }
+        item { ConflictsSection(controller, running, onOpenConflicts) }
 
         if (!autoSyncOff && blocked != null) {
             item {

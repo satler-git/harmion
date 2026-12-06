@@ -23,7 +23,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.harmion.android.core.NodeRuntimeController
 
@@ -34,6 +36,7 @@ import org.harmion.android.core.NodeRuntimeController
 @Composable
 fun ConflictsSection(
     controller: NodeRuntimeController,
+    running: Boolean,
     onOpen: () -> Unit,
 ) {
     var count by remember { mutableStateOf<Int?>(null) }
@@ -41,33 +44,48 @@ fun ConflictsSection(
     var error by remember { mutableStateOf<String?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(Unit) { refresh++ }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refresh++ }
-    LaunchedEffect(refresh) {
-        runCatching {
-            withContext(Dispatchers.IO) {
-                val admin = controller.adminClient()
-                try {
-                    val page = admin.query("""{"type":"conflicted"}""", 32)
-                    val items = page.optJSONArray("items")?.length() ?: 0
-                    val next = (page.opt("next") as? String)?.takeIf { it.isNotEmpty() } != null
-                    items to next
-                } finally {
-                    admin.close()
-                }
+    LaunchedEffect(running, refresh) {
+        if (!running) return@LaunchedEffect
+        // The admin socket can lag the runtime snapshot by a moment while the
+        // node starts. Retry before surfacing an error, and keep the last known
+        // count when one exists, so this card does not flash in and out.
+        var lastFailure: Throwable? = null
+        repeat(3) { attempt ->
+            try {
+                val (items, hasNext) =
+                    withContext(Dispatchers.IO) {
+                        val admin = controller.adminClient()
+                        try {
+                            val page = admin.query("""{"type":"conflicted"}""", 32)
+                            val itemCount = page.optJSONArray("items")?.length() ?: 0
+                            val next = (page.opt("next") as? String)?.takeIf { it.isNotEmpty() } != null
+                            itemCount to next
+                        } finally {
+                            admin.close()
+                        }
+                    }
+                count = items
+                more = hasNext
+                error = null
+                return@LaunchedEffect
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                lastFailure = failure
+                if (attempt < 2) delay(600L)
             }
-        }.onSuccess { (items, hasNext) ->
-            count = items
-            more = hasNext
-            error = null
-        }.onFailure {
-            error = it.conflictMessage()
         }
+        if (count == null) error = lastFailure?.conflictMessage()
     }
 
+    if (!running) return
     if (error == null && (count == null || count == 0)) return
 
-    HarmionCard(containerColor = MaterialTheme.colorScheme.errorContainer) {
+    HarmionCard(
+        containerColor = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+    ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
