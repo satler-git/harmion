@@ -1,6 +1,6 @@
 # App APIの契約
 
-更新日: 2026-12-02
+更新日: 2026-12-07
 
 現在のnative実装では、証明書を固定したloopback HTTPSの`POST /app/v1/{operation}`を使う。保存要求はHRQ-v1（32バイトトークン）またはHRQ-v2（可変長トークン）で、返却値は明示的なJSON view。App APIはHostを検査しOrigin付き要求を拒否する。ブラウザで行うOAuth認可には専用のHTTPS入口を使う。有効にしたノードのcapabilitiesは `oauth: true` と `oauth_origin` を返す。
 
@@ -10,7 +10,7 @@
 
 | 分類 | 操作 |
 |---|---|
-| Content | get、create、edit、get_conflicts、resolve、delete、keep、restore |
+| Content | get、create、edit、get_conflicts、resolve、delete、keep、restore、save-batch |
 | 読み出し・購読 | query、subscribe、resume、unsubscribe |
 | Interpreter | list、describe、call、cancel、提供元の登録・接続 |
 | 接続状態 | capabilities、permissions、sync_status |
@@ -257,15 +257,28 @@ scopeは空白区切りで `read:all`、`write:all`、`read:kind:BASE64URL`、`w
 
 [RFC 6749](https://www.rfc-editor.org/rfc/rfc6749.html)、[RFC 7636](https://www.rfc-editor.org/rfc/rfc7636.html)、[RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html)、[RFC 9700](https://www.rfc-editor.org/rfc/rfc9700.html)。
 
-## 一括保存案
+## 一括保存
 
-未実装。論理 API は `save_batch(request_id, operations)`。同じ認可主体・受付ノードに対し、固定 ID の create と、元の編集トークンを持つ edit / delete を組み合わせる。同じ Content の本文・属性・kind の変更は一つの操作にまとめる。初版案では空の要求、重複対象、未対応操作、要求全体の 1 MiB 超過を拒否する。
+C-8 の受付ノード側は共通の native HTTPS App API に実装済み。Rust SDK・Android SDK、Mote HUD・Android、Folio Android が利用する。同じアプリが一つの受付ノードに `POST /app/v1/save-batch` を送る。`capabilities.save_batch_v1` が true の場合に利用する。欠落時は未対応を返し、単件への分割送信はしない。
 
-全件の権限と編集元を同じ DB トランザクション内で単件保存と同じ規則で検査する。有効な古い編集元は通常の競合規則に従う。一件でも拒否したら更新は 0 件とし、失敗した操作位置と開示可能な理由を返す。成功時は全レコード・投影・ログ・一括要求の receipt を一緒にコミットし、入力順の update_id を返す。受付ノードの一回のスナップショット読み取りでは全件が反映されるか、全件が反映前となる。他ノードへの同期と購読通知の配送単位は従来どおりとする。
+### 要求と結果
 
-主体と要求 ID で重複を検査する。receipt 保持中は並行送信を含む同一要求に同じ結果を返し、内容の異なる ID 再利用は拒否する。応答喪失後は SDK が一括要求を結果不明として保持する。receipt が回収され得るので自動再送しない。非対応ノードには単件保存へ分解せず未対応を返す。
+本文は magic `48 42 53 00`、u32 version=1、32バイトの request_id、u32 件数、入力順の操作列。整数はビッグエンディアン。各操作は u32 バイト長と、その長さのペイロード。ペイロードは u32 HRQ version と [HRQ](../../contracts/app-save-v1.md) の content_id 以降を連結する。内側の request_id は持たない。固定 ID の Create、元の編集トークンによる Edit・Delete を許す。1〜128件、本文全体で1 MiB以下。重複 Content ID、不正な長さ、非 canonical な操作、未対応コマンド、余分な末尾を拒否する。同じ Content の変更項目は送信前に一つにまとめる。
 
-受け入れ試験では、2 件目の権限不足とコミット直前の異常終了で更新が 0 件、コミット直後の異常終了で全件と receipt が残ることを確認する。応答喪失後に receipt 保持中の同一要求から同じ更新 ID 列が返ることも確認する。
+成功は HTTP 200 と `{"saved":true,"results":[{"update_id":"…","edit_token":"…"}]}`。結果の順序・件数は入力に一致する。ID と結果トークンの表現・basis は単件保存と同じ。失敗は `{"error":"…","index":1}` の形で最初に拒否した操作の0始まり位置を返す。認証・要求全体・ストレージの失敗では index を省く。形式違反は400、サイズ超過は413、競合は409。生成された更新レコードが1 MiBを超えた場合は413 `record_too_large` と操作位置を返す。一括保存で読み込む既存履歴は合計64 MiBまでとし、超過した操作で413を返して全却下する。その他は単件のステータスと開示規則に従う。
+
+### 確定・競合・再送
+
+- 全件を一つの書込みトランザクションで評価する。現在の資格情報と Write を Create は作成後、Edit は変更前後、Delete は削除前について検査する（C-7）。
+- D-18 に従い、有効な古い編集元は通常の因果規則で仮適用する。対象 Content の結果に項目競合または削除競合が残れば `409 batch_conflict` で全却下。別項目への並行編集を競合なく合成できれば受理する。非公開の競合候補や値は返さない。
+- レコード、投影、受理ログ、結果トークン、一括 receipt を一緒にコミットする。一件でも失敗すれば全て取り消し、通知を出さない。受付ノードの一回のスナップショットでは全件の前か後が見える。他ノードへの同期と購読イベントの配送は Content 単位でよい。
+- receipt は単件と共通の (app_id, request_id) で引き、要求種別と本文全体で同一性を判定する。保持中の並行送信・再送は再認証の上で元の結果列を返す。異なる本文・順序・種別での ID 再利用は拒否する。保持・回収は単件と同じ。応答喪失時は SDK が要求全体と下書きを「結果不明」として保持し、自動再送しない。
+
+### 受け入れ条件
+
+1. W-10 では入力本文から全 snippet の ID と変換済み本文を先に組み立てる。フェンス2個なら snippet 作成2件＋親編集1件を一回の保存要求で送る。親本文の先行保存はしない。拒否時は元の下書きが残り、新規 snippet は0件。
+2. 2件目の権限不足、期限切れトークン、競合の各ケースで更新・通知は0件。変更前だけが Write の範囲外となる編集も全却下する。
+3. コミット直前の異常終了では再起動後に全件未反映、直後では全件と receipt が残る。同一要求の同時送信と応答喪失後の明示的再送で、receipt 保持中は同じ結果列を返し、ログが増えない。
 
 ## 画像原本の登録・保存・取得
 

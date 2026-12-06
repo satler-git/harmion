@@ -656,7 +656,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     if (_state.value.editing || _state.value.status != Status.Ready) break
                     // The map is replaced on every keystroke. If this snapshot is
                     // no longer the current draft, leave the newer one alone.
-                    if (pendingDrafts[draft.pageId] != draft) continue
+                    if (draft.batch != null || pendingDrafts[draft.pageId] != draft) continue
                     if (draft.images.any { it.scope != cachedIdentity?.let(::imageScope) }) continue
                     val page = _state.value.index.page(draft.pageId)
                     if (page == null) {
@@ -1045,7 +1045,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             editSession = state.editSession + 1,
             saving = false,
             finishing = false,
-            saveFailed = false,
+            saveFailed = pending?.batch != null,
             createFailed = false,
             externalChange = pendingBody != null && pending?.base != page.body,
             deletedRemotely = false,
@@ -1231,6 +1231,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun done() {
         val state = _state.value
+        val pending = state.open?.let(pendingDrafts::get)
+        if (pending?.batch != null) {
+            viewModelScope.launch { writeMutex.withLock { submitDocumentBatch(pending) } }
+            return
+        }
         if (!state.editing || state.finishing) return
         debounceJob?.cancel()
         if (state.externalChange) return
@@ -1453,7 +1458,111 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    fun embeddedEditorChanged(open: Boolean) {
+        val draft = _state.value.open?.let(pendingDrafts::get) ?: return
+        // Image registration has its own verified, atomic commit path.
+        if (draft.images.isNotEmpty()) return
+        if (open) debounceJob?.cancel()
+        else if (!_state.value.externalChange && !_state.value.saveFailed && _state.value.draft == draft.body) updateBody(draft.body)
+    }
+
     private suspend fun saveEmbedded(
+        page: Page,
+        body: String? = null,
+        attributes: Map<String, Any?> = emptyMap(),
+        namespace: String = WIKI,
+        clear: Pair<String, String>? = null,
+    ): Page? = writeMutex.withLock {
+        val state = _state.value
+        val host = state.current
+        val draft = host?.id?.let(pendingDrafts::get)
+        if (draft?.batch != null) {
+            if (draft.batch.target != page.id) return@withLock null
+            val saved = submitDocumentBatch(draft) ?: return@withLock null
+            // A subsequent edit may have different values from the journaled one.
+            return@withLock saved.takeIf {
+                (body == null || it.body == FolioDocuments.normalizeBody(body)) &&
+                    attributes.all { (key, value) ->
+                        if (namespace == WIKI && key == "title") it.title == value
+                        else it.attributes.contains(PageAttribute(namespace, key, value.toString()))
+                    } && (clear == null || it.attributes.none { attr -> attr.namespace == clear.first && attr.key == clear.second })
+            }
+        }
+        if (host == null || draft == null || !state.editing || bodyEqualsPage(draft.body, state.savedBody ?: host.body)) {
+            return@withLock saveEmbeddedOnly(page, body, attributes, namespace, clear)
+        }
+        if (host.id == page.id || state.externalChange || draft.images.isNotEmpty() || page.token.isEmpty()) return@withLock null
+        val live = session ?: return@withLock null
+        val principal = cachedIdentity ?: return@withLock null
+        val fields = buildList {
+            body?.let { add(Requests.body(FolioDocuments.normalizeBody(it))) }
+            attributes.forEach { (key, value) -> add(Requests.attribute(namespace, key, value)) }
+            clear?.let { add(Requests.unsetAttribute(it.first, it.second)) }
+        }
+        val hostToken = state.editToken?.takeIf { it.isNotEmpty() } ?: draft.token
+        val hostRequest = Requests.edit(host.id, hostToken, listOf(Requests.body(FolioDocuments.normalizeBody(draft.body))))
+        val childRequest = Requests.edit(page.id, page.token, fields)
+        try {
+            if (!live.supportsSaveBatch(principal)) throw HarmionException("batch_unsupported", "unsupported node")
+            if (pendingDrafts[host.id] != draft || cachedIdentity != principal) return@withLock null
+            val encoded = live.prepareBatch(listOf(hostRequest, childRequest))
+            val journal = draft.copy(seq = ++draftSeq, batch = PendingDocumentBatch(encoded, page.id, imageScope(principal)))
+            pendingDrafts[host.id] = journal
+            if (!withContext(NonCancellable + Dispatchers.IO) { drafts.save(journal) }) {
+                pendingDrafts[host.id] = draft
+                return@withLock null
+            }
+            submitDocumentBatch(journal)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (_state.value.open == host.id) _state.value = _state.value.copy(saveFailed = true, saving = false)
+            null
+        }
+    }
+
+    private fun batchRejected(failure: Exception): Boolean =
+        failure is HarmionException && failure.code in setOf("http_400", "http_403", "http_404", "http_409", "http_410", "http_413")
+
+    private suspend fun releaseDocumentBatch(frozen: Draft) {
+        if (pendingDrafts[frozen.pageId] != frozen) return
+        val editable = frozen.copy(batch = null, seq = ++draftSeq)
+        if (withContext(Dispatchers.IO) { drafts.save(editable) }) pendingDrafts[editable.pageId] = editable
+    }
+
+    /** Both the first submission and explicit recovery use the frozen request and principal. */
+    private suspend fun submitDocumentBatch(draft: Draft): Page? {
+        val batch = draft.batch ?: return null
+        val identity = cachedIdentity ?: return null
+        val live = session ?: return null
+        if (imageScope(identity) != batch.principal || pendingDrafts[draft.pageId] != draft) return null
+        var confirmed = false
+        return try {
+            live.saveBatch(batch.encoded, 2, identity)
+            confirmed = true
+            val pages = listOf(draft.pageId, batch.target).map { id ->
+                pageFrom(live.get(id, identity)) ?: return null
+            }
+            if (cachedIdentity != identity || pendingDrafts[draft.pageId] != draft) return null
+            pendingDrafts.remove(draft.pageId)
+            withContext(Dispatchers.IO) { drafts.clear(draft.pageId, draft.seq) }
+            if (_state.value.open == draft.pageId) {
+                val host = pages.first()
+                _state.value = _state.value.copy(savedBody = host.body, draft = host.body,
+                    editToken = host.token, saving = false, saveFailed = false, externalChange = false)
+            }
+            publish(_state.value.pages.filterNot { it.id == draft.pageId || it.id == batch.target } + pages)
+            pages.last()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (!confirmed && batchRejected(failure)) releaseDocumentBatch(draft)
+            _state.value = _state.value.copy(saveFailed = true, saving = false)
+            null
+        }
+    }
+
+    private suspend fun saveEmbeddedOnly(
         page: Page,
         body: String? = null,
         attributes: Map<String, Any?> = emptyMap(),
@@ -1547,6 +1656,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun updateBody(text: String) {
         val state = _state.value
+        if (state.open?.let(pendingDrafts::get)?.batch != null) return
         if (!state.editing || (state.finishing && !state.titleSaving)) return
         _state.value = state.copy(draft = text)
         val page = state.current ?: return
@@ -1633,6 +1743,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = _state.value.copy(saving = false, saveFailed = true)
             return false
         }
+        if (pendingDrafts[pageId]?.batch != null) return false
         val ticket = ++saveTicket
         fun current(): Boolean = ticket == saveTicket && (forceOverwrite || startedEpoch == editEpoch)
         fun clearSaving() {

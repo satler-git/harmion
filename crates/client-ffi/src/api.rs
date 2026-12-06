@@ -211,6 +211,39 @@ pub fn call_raw(handle: u64, operation: &str, body_hex: &str) -> String {
     }
 }
 
+/// Freeze the canonical HBS bytes before the app journals or sends the operation.
+pub fn encode_batch(requests_json: &str) -> String {
+    use harmion_protocol::batch::{
+        BatchOperation, MAX_BATCH_OPERATIONS, SaveBatch, encode_save_batch,
+    };
+    let encode = || -> Result<_, String> {
+        let requests: Vec<String> =
+            serde_json::from_str(requests_json).map_err(|e| e.to_string())?;
+        if !(1..=MAX_BATCH_OPERATIONS).contains(&requests.len()) {
+            return Err("invalid batch count".into());
+        }
+        let mut operations = Vec::with_capacity(requests.len());
+        let mut id = None;
+        for json in requests {
+            let request = spec::save_request(&json)?;
+            id.get_or_insert(request.request_id);
+            operations.push(BatchOperation {
+                content_id: request.content_id,
+                command: request.command,
+            });
+        }
+        encode_save_batch(&SaveBatch {
+            request_id: id.ok_or("empty batch")?,
+            operations,
+        })
+        .map_err(|e| e.to_string())
+    };
+    match encode() {
+        Ok(bytes) => ok(json!({"hex":harmion_protocol::hex(&bytes)})),
+        Err(e) => error_reply("invalid_request", e),
+    }
+}
+
 pub fn save(handle: u64, request_json: &str) -> String {
     let request = match spec::save_request(request_json) {
         Ok(request) => request,

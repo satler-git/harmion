@@ -13,6 +13,14 @@ class DraftStoreTest {
     @get:Rule
     val temp = TemporaryFolder()
 
+    @Test
+    fun pendingCompositeRetainsOriginalBatchAcrossRestart() {
+        val original = draft("host", "changed").copy(batch = PendingDocumentBatch("aabb", "child", "principal"), seq = 2)
+        assertTrue(store().save(original))
+        store().save(original.copy(batch = null, seq = 1))
+        assertEquals(original, store().loadAll()["host"])
+    }
+
     private fun store() = DraftStore(File(temp.root, "drafts"), File(temp.root, "draft.json"))
 
     private fun draft(

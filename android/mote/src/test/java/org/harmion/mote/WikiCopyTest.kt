@@ -91,6 +91,17 @@ class WikiCopyTest {
         assertEquals(setOf(text.id), node.archived)
     }
 
+    @Test
+    fun frozenBatchResumesInOneWrite() = runBlocking {
+        val pending = freezeWikiCopy(identity, listOf(text,photo),date,zone).copy(batch="encoded")
+        val node = FakeNode()
+        var journal = writeAndRead(pending)
+        finishWikiCopy(checkNotNull(journal),node) { journal = writeAndRead(it) }
+        assertEquals(listOf("encoded" to 3),node.batchCalls)
+        assertTrue(node.creates.isEmpty() && node.archiveCalls.isEmpty())
+        assertNull(journal)
+    }
+
     private fun capture(id: Char, body: String, at: String) = Capture(
         id = id.toString().repeat(64),
         body = body,
@@ -116,6 +127,9 @@ class WikiCopyTest {
         val created = mutableSetOf<String>()
         val archiveCalls = mutableListOf<String>()
         val archived = mutableSetOf<String>()
+
+        override suspend fun saveWikiBatch(encoded: String, count: Int) { batchCalls += encoded to count }
+        val batchCalls = mutableListOf<Pair<String,Int>>()
 
         override suspend fun createWikiCopy(requestJson: String) {
             creates.add(requestJson)

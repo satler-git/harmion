@@ -565,9 +565,9 @@ pub(crate) fn save_in_transaction(
 ) -> Result<(SaveResult, bool), Error> {
     let principal = authenticate(tx, credential, host.now_micros())?;
     let grants = &principal.app.grants;
-    let bytes = match mode {
-        SaveMode::Content => encode_save_request(request)?,
-        SaveMode::AttachmentPage(hash) => hash.to_vec(),
+    let (bytes, policy) = match mode {
+        SaveMode::Content => (encode_save_request(request)?, ConflictPolicy::Allow),
+        SaveMode::AttachmentPage(hash) => (hash.to_vec(), ConflictPolicy::LivePage),
     };
     if let Some(result) = tx.request(principal.app.id, request.request_id)? {
         if result.request != bytes {
@@ -587,12 +587,48 @@ pub(crate) fn save_in_transaction(
             false,
         ));
     }
+    let (graph, result) = write_new(tx, host, grants, request, policy, format, bytes)?;
+    tx.insert_request(principal.app.id, request.request_id, &result)?;
+    Ok((
+        save_response(
+            tx,
+            &graph,
+            &result,
+            request.content_id,
+            grants,
+            host.now_micros(),
+        )?,
+        true,
+    ))
+}
+
+enum ConflictPolicy<'a> {
+    Allow,
+    LivePage,
+    Batch(&'a mut u64),
+}
+
+fn write_new(
+    tx: &mut dyn Transaction,
+    host: &mut impl Host,
+    grants: &Grants,
+    request: &SaveRequest,
+    mut policy: ConflictPolicy<'_>,
+    format: TokenFormat,
+    bytes: Vec<u8>,
+) -> Result<(Graph, RequestResult), Error> {
     // Only a write-capable app may create a new update. Check before the
     // history is materialized and reject an oversized history up front.
     if grants.write.is_none() {
         return Err(Error::Forbidden);
     }
-    if tx.content_history_bytes(request.content_id)? > MAX_CONTENT_HISTORY_BYTES {
+    let history_bytes = tx.content_history_bytes(request.content_id)?;
+    if let ConflictPolicy::Batch(ref mut remaining) = policy {
+        **remaining = remaining
+            .checked_sub(history_bytes)
+            .ok_or(Error::ResponseTooLarge)?;
+    }
+    if history_bytes > MAX_CONTENT_HISTORY_BYTES {
         return Err(Error::ResponseTooLarge);
     }
     let mut graph = read_content_graph(tx, request.content_id)?;
@@ -773,7 +809,12 @@ pub(crate) fn save_in_transaction(
     if !grants.can_write(&after.content) {
         return Err(Error::Forbidden);
     }
-    if matches!(mode, SaveMode::AttachmentPage(_))
+    if matches!(policy, ConflictPolicy::Batch(_))
+        && (after.life == Life::Conflict || after.fields.values().any(FieldState::is_conflicted))
+    {
+        return Err(Error::BatchConflict);
+    }
+    if matches!(policy, ConflictPolicy::LivePage)
         && (after.life != Life::Live || after.fields.values().any(FieldState::is_conflicted))
     {
         return Err(Error::InvalidRequest);
@@ -792,18 +833,7 @@ pub(crate) fn save_in_transaction(
         return_view: after.life != Life::Deleted && grants.can_read(&after.content),
         created_at: host.now_micros(),
     };
-    tx.insert_request(principal.app.id, request.request_id, &result)?;
-    Ok((
-        save_response(
-            tx,
-            &graph,
-            &result,
-            request.content_id,
-            grants,
-            host.now_micros(),
-        )?,
-        true,
-    ))
+    Ok((graph, result))
 }
 
 /// Lists app credentials for the management surface. Reading the list requires
@@ -819,5 +849,93 @@ pub fn list_apps(
             return Err(Error::Forbidden);
         }
         tx.apps()
+    })
+}
+
+/// Compact public result. Its stored representation contains no readable Content.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct BatchItemResult {
+    pub update_id: String,
+    pub edit_token: String,
+}
+
+impl std::fmt::Debug for BatchItemResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchItemResult")
+            .field("update_id", &self.update_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Commit the operations and their single replay receipt in the same transaction.
+pub fn save_batch(
+    store: &mut impl Store,
+    host: &mut impl Host,
+    credential: &Credential,
+    body: &[u8],
+    format: TokenFormat,
+) -> Result<(Vec<BatchItemResult>, bool), Error> {
+    use sha2::{Digest, Sha256};
+    let batch = harmion_protocol::batch::decode_save_batch_indexed(body).map_err(|err| {
+        let source = Error::Codec(err.source);
+        match err.index {
+            Some(index) => Error::BatchOperation {
+                index,
+                source: Box::new(source),
+            },
+            None => source,
+        }
+    })?;
+    // HRQ identities begin with HRQ; attachment identities are exactly 32 bytes.
+    // Keeping the compact result in this blob charges it to the receipt GC budget.
+    let mut identity = b"HBS\0".to_vec();
+    identity.extend(Sha256::digest(body));
+    store.transaction(|tx| {
+        let principal = authenticate(tx, credential, host.now_micros())?;
+        if let Some(receipt) = tx.request(principal.app.id, batch.request_id)? {
+            let payload = receipt
+                .request
+                .strip_prefix(identity.as_slice())
+                .ok_or(Error::RequestIdReuse)?;
+            let items = serde_json::from_slice(payload).map_err(|_| Error::CorruptLog)?;
+            return Ok((items, false));
+        }
+        let mut items = Vec::with_capacity(batch.operations.len());
+        let mut first = None;
+        let mut history_remaining = MAX_CONTENT_HISTORY_BYTES;
+        for (index, op) in batch.operations.into_iter().enumerate() {
+            let request = SaveRequest {
+                request_id: batch.request_id,
+                content_id: op.content_id,
+                command: op.command,
+            };
+            let (_, result) = write_new(
+                tx,
+                host,
+                &principal.app.grants,
+                &request,
+                ConflictPolicy::Batch(&mut history_remaining),
+                format,
+                Vec::new(),
+            )
+            .map_err(|source| match source {
+                Error::Storage(_) | Error::Entropy(_) | Error::CorruptLog => source,
+                _ => Error::BatchOperation {
+                    index,
+                    source: Box::new(source),
+                },
+            })?;
+            items.push(BatchItemResult {
+                update_id: hex(&result.update_id.0),
+                edit_token: hex(&result.snapshot_token.0),
+            });
+            first.get_or_insert(result);
+        }
+        let mut receipt = first.ok_or(Error::InvalidRequest)?;
+        serde_json::to_writer(&mut identity, &items).map_err(|_| Error::CorruptLog)?;
+        receipt.request = identity;
+        receipt.return_view = false;
+        tx.insert_request(principal.app.id, batch.request_id, &receipt)?;
+        Ok((items, true))
     })
 }

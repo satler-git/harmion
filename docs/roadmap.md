@@ -91,7 +91,7 @@ OS キーボードの音声入力は Activity のフォーカスが要る。画�
 
 ### 2.3 複数 Content の原子性（takusu の懸念は仕様上の制約）
 
-[core の要件](core/requirements.md#32-保存の契約) が「初期版では複数 Content をまたぐ原子的な更新を保証しない」と明記している。
+[core の要件](core/requirements.md#32-保存の契約) の C-8 は同じ受付ノードに送った一括要求を原子的に確定する。別ノードでの同時可視化や別リクエストをまたぐ補償は C-4 で扱う。
 D-10 の判断は正しい。影響範囲は限られる。
 
 - 影響する: 1操作で複数 Content を整合させたいもの（takusu のエンティティ群、レシート1枚から journal＋予算＋勘定科目を作る処理）。
@@ -189,7 +189,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 | C-5 | パスキー（WebAuthn） | M | S-4 | `https://localhost` 移行が前提（RP ID に IP を使えない） |
 | C-6 | ノードの表示名 | S | — | Node ID の代わりに出す名前をノードごとに持つ。管理 UI・同期状態・membership 一覧で使う。まずローカル保存で始め、他ノードへ同期するかは決めない。無くても動くが、ノードが3台を超えると識別が効く |
 | C-7 | Write の前状態検査 | S | — | 実装は更新後の kind だけを検査する（[application.rs:629](../crates/node/src/application.rs#L629)）。仕様の「変更は変更前後」に合わせ、前状態が Filter 外の Content を後状態で当てにいく経路を塞ぐ |
-| C-8 | 複数 Content のバッチ受理（原子性） | L | D-18 | **全却下**（1件でも競合・権限違反なら何も書かない）。保証はローカル原子性のみ。protocol / node / store / SDK / 仕様 §3.2 と §5.3 の改訂を含む。W-10 の前提。Android の文書エディタは先に実装され、原子保存は未着手 |
+| C-8 | 複数 Content のバッチ受理（原子性） | L | D-18 | [実装契約と受け入れ条件](core/app-api.md#一括保存)。**全却下**（1件でも競合・権限違反なら何も書かない）。保証はローカル原子性のみ。protocol / node / store / SDK / 仕様 §3.2 と §5.3 の改訂を含む。W-10 の前提。受付ノードの HTTPS API・SQLite での原子保存は実装済み。Rust・Android SDK、Mote の Wiki 転送（HUD・Android）、Folio Android の親本文と埋め込み先の保存に接続済み。Desktop の snippet 変換は W-10 |
 | C-9 | 添付（画像の CAS） | L | — | 既存画像 127件・約45 MB を取り込み、Folio Android の本文中で表示する。各 Content の原本は任意で 1 個。Content は参照、バイト列は SQLite の BLOB。PDF は対象外（[attachments.md](core/attachments.md)） |
 | C-10 | 標準検索 API | L | — | ノードに `search` を1つ足す（D-25）。本文とタイトルの FTS5 索引は実装済みで、API が無い。全文検索を v1、意味検索は試作の後。Folio のローカル検索と Mote の部分一致を置き換える（[search.md](core/search.md)） |
 | C-11 | ノードアプリの競合解決画面を強化 | M | — | フィールドごとの候補選択・差分表示・解決後の再取得。Folio から開ける exported の入口（Intent）を付ける（D-42） |

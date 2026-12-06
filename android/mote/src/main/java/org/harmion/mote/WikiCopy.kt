@@ -67,12 +67,14 @@ internal data class PendingWikiCopy(
     val skipped: Int = 0,
     val created: Boolean = false,
     val archivedCount: Int = 0,
+    val batch: String? = null,
 ) {
     override fun toString(): String = "PendingWikiCopy(redacted)"
 }
 
 internal interface WikiCopyNode {
     val identity: AuthorizationIdentity
+    suspend fun saveWikiBatch(encoded: String, count: Int)
     suspend fun createWikiCopy(requestJson: String)
     suspend fun archiveWikiSource(id: String, digest: String?): Boolean
 }
@@ -85,6 +87,16 @@ internal suspend fun finishWikiCopy(
 ): Int {
     if (pending.identity != node.identity) {
         throw HarmionException("pending_authorization_changed", "pending Wiki copy belongs to another approval")
+    }
+    pending.batch?.let { encoded ->
+        try {
+            node.saveWikiBatch(encoded, 1 + pending.sourceIds.size)
+        } catch (failure: HarmionException) {
+            if (failure.code in setOf("http_400","http_403","http_404","http_409","http_410","http_413")) persist(null)
+            throw failure
+        }
+        persist(null)
+        return 0
     }
     var progress = pending
     if (!progress.created) {

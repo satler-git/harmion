@@ -25,6 +25,8 @@ internal object HarmionNative {
 
     external fun callRaw(handle: Long, operation: String, bodyHex: String): String
 
+    external fun encodeBatch(requests: String): String
+
     external fun save(handle: Long, request: String): String
 
     external fun get(handle: Long, content: String): String

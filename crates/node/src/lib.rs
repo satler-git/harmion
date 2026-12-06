@@ -45,6 +45,11 @@ pub enum Error {
     /// again; retrying the same basis cannot succeed.
     TokenExpired,
     RequestIdReuse,
+    BatchConflict,
+    BatchOperation {
+        index: usize,
+        source: Box<Error>,
+    },
     AlreadyBootstrapped,
     InvalidRequest,
     OAuthInvalidGrant,

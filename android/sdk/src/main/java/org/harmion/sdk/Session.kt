@@ -380,6 +380,28 @@ class HarmionSession internal constructor(
         val reply: JSONObject,
     )
 
+    suspend fun supportsSaveBatch(expected: AuthorizationIdentity): Boolean = authed(expected) { handle ->
+        nativeReply(HarmionNative.callRaw(handle, "capabilities", "")) { it.getJSONObject("response").optBoolean("save_batch_v1") }
+    }
+
+    /** The first request supplies the batch ID. Persist the returned bytes for explicit replay. */
+    fun prepareBatch(requests: List<String>): String =
+        nativeReply(HarmionNative.encodeBatch(JSONArray(requests).toString())) { it.getString("hex") }
+
+    suspend fun saveBatch(encoded: String, count: Int, expected: AuthorizationIdentity): List<SaveResult> =
+        authed(expected) { handle ->
+            nativeReply(HarmionNative.callRaw(handle, "save-batch", encoded)) {
+                val reply = it.getJSONObject("response")
+                val items = reply.getJSONArray("results")
+                if (!reply.optBoolean("saved") || items.length() != count) throw HarmionException("invalid_response", "invalid batch receipt")
+                List(count) { index ->
+                    saveResultFrom(items.getJSONObject(index)).also { item ->
+                        if (item.editToken.isEmpty()) throw HarmionException("invalid_response", "missing batch edit token")
+                    }
+                }
+            }
+        }
+
     suspend fun save(requestJson: String): SaveResult = saveAuthed(requestJson, null)
 
     /** Saves only under [expected], including any retry after refreshing the access token. */

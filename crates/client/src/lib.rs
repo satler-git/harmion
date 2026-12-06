@@ -506,6 +506,35 @@ impl Client {
             .map_err(|_| Error::InvalidResponse)
     }
 
+    pub async fn supports_save_batch(&self) -> Result<bool, Error> {
+        Ok(self.call("capabilities", &[]).await?["save_batch_v1"].as_bool() == Some(true))
+    }
+
+    pub async fn save_batch(
+        &self,
+        batch: &protocol::batch::SaveBatch,
+    ) -> Result<serde_json::Value, Error> {
+        let bytes = protocol::batch::encode_save_batch(batch).map_err(|_| Error::InvalidRequest)?;
+        let receipt = self.call("save-batch", &bytes).await?;
+        let results = receipt["results"]
+            .as_array()
+            .ok_or(Error::InvalidResponse)?;
+        if receipt["saved"] != true || results.len() != batch.operations.len() {
+            return Err(Error::InvalidResponse);
+        }
+        for item in results {
+            let id = item["update_id"].as_str().ok_or(Error::InvalidResponse)?;
+            let token = item["edit_token"].as_str().ok_or(Error::InvalidResponse)?;
+            if protocol::unhex::<32>(id).is_err()
+                || token.is_empty()
+                || protocol::unhex_bytes(token, protocol::MAX_EDIT_TOKEN_BYTES).is_err()
+            {
+                return Err(Error::InvalidResponse);
+            }
+        }
+        Ok(receipt)
+    }
+
     pub async fn save(&self, request: &protocol::SaveRequest) -> Result<serde_json::Value, Error> {
         let bytes = protocol::encode_save_request(request).map_err(|_| Error::InvalidRequest)?;
         self.call("save", &bytes).await

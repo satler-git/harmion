@@ -2,9 +2,10 @@ use harmion_client::{
     Client, ProtectedDir,
     protocol::{
         Command, EditToken, FilterSpec, GrantSpec, MAX_EDIT_TOKEN_BYTES, RequestId, SaveRequest,
+        batch::{BatchOperation, SaveBatch, decode_save_batch, encode_save_batch},
         decode_save_request,
         domain::{AttributeValue, ContentId, Field, Value},
-        encode_save_request, hex, unhex, unhex_bytes,
+        hex, unhex, unhex_bytes,
     },
     random_id,
 };
@@ -38,6 +39,8 @@ struct Pending {
     digests: BTreeMap<String, String>,
     #[serde(default)]
     skipped: usize,
+    #[serde(default)]
+    batch: bool,
     created: bool,
     archived: usize,
 }
@@ -112,7 +115,7 @@ fn source_digest(capture: &Capture) -> String {
     hex(&hash.chain_update(capture.body.as_bytes()).finalize())
 }
 
-fn freeze(client_id: &str, captures: &[Capture], date: Date) -> Result<Pending, String> {
+fn freeze(client_id: &str, captures: &[Capture], date: Date, now: i64) -> Result<Pending, String> {
     let mut sources: Vec<_> = captures.iter().collect();
     sources.sort_by_key(|capture| (capture.created_at_micros, &capture.id));
     let mut parts = Vec::new();
@@ -141,8 +144,7 @@ fn freeze(client_id: &str, captures: &[Capture], date: Date) -> Result<Pending, 
     let date = date
         .format(format_description!("[year]-[month]-[day]"))
         .map_err(|err| err.to_string())?;
-    let request = SaveRequest {
-        request_id: RequestId(random_id().map_err(|err| format!("{err:?}"))?),
+    let create = BatchOperation {
         content_id: ContentId(random_id().map_err(|err| format!("{err:?}"))?),
         command: Command::Create {
             fields: BTreeMap::from([
@@ -159,7 +161,24 @@ fn freeze(client_id: &str, captures: &[Capture], date: Date) -> Result<Pending, 
             ]),
         },
     };
-    let encoded = encode_save_request(&request).map_err(|err| err.to_string())?;
+    let mut operations = vec![create];
+    for capture in &sources {
+        let token = capture.token().ok_or("最新のメモを取得できません")?;
+        operations.push(BatchOperation {
+            content_id: content_id(&capture.id)?,
+            command: Command::Edit {
+                token: EditToken(
+                    unhex_bytes(token, MAX_EDIT_TOKEN_BYTES).map_err(|e| e.to_string())?,
+                ),
+                fields: mote_core::archive_fields(true, Some(now)).map_err(|e| e.to_string())?,
+            },
+        });
+    }
+    let batch = SaveBatch {
+        request_id: RequestId(random_id().map_err(|e| e.to_string())?),
+        operations,
+    };
+    let encoded = encode_save_batch(&batch).map_err(|e| e.to_string())?;
     Ok(Pending {
         client_id: client_id.to_owned(),
         request: hex(&encoded),
@@ -169,6 +188,7 @@ fn freeze(client_id: &str, captures: &[Capture], date: Date) -> Result<Pending, 
             .map(|c| (c.id.clone(), source_digest(c)))
             .collect(),
         skipped: 0,
+        batch: true,
         created: false,
         archived: 0,
     })
@@ -237,6 +257,7 @@ pub async fn send(
     client: &Client,
     client_id: &str,
     selected: Option<(&[Capture], Date)>,
+    automatic: bool,
 ) -> Result<Option<usize>, String> {
     let (journal, _lock) = lock_journal(directory)?;
     let grants = client
@@ -254,6 +275,17 @@ pub async fn send(
             if !can_copy(&grants) {
                 return Err("Wiki へ送るには mote connect で再承認してください".into());
             }
+            if captures.len() >= harmion_client::protocol::batch::MAX_BATCH_OPERATIONS {
+                return Err("一度に送れるメモは127件までです".into());
+            }
+            if !client
+                .supports_save_batch()
+                .await
+                .map_err(|err| err.to_string())?
+            {
+                return Err("Wiki へ送るにはノードを更新してください".into());
+            }
+            let mut verified = Vec::with_capacity(captures.len());
             let now = mote::now_micros().map_err(|err| err.to_string())?;
             for capture in captures {
                 let latest = current(client, &capture.id).await?;
@@ -263,8 +295,9 @@ pub async fn send(
                 {
                     return Err("選んだメモの最新状態を確認してください".into());
                 }
+                verified.push(latest);
             }
-            let pending = freeze(client_id, captures, date)?;
+            let pending = freeze(client_id, &verified, date, now)?;
             record(&journal, Some(&pending))?;
             pending
         }
@@ -277,6 +310,29 @@ pub async fn send(
             && !can_write(&grants, mote_core::CAPTURE_KIND))
     {
         return Err("Wiki 送信に必要な権限がありません".into());
+    }
+    if pending.batch {
+        if automatic {
+            return Ok(None);
+        }
+        let bytes =
+            unhex_bytes(&pending.request, MAX_JOURNAL_BYTES / 2).map_err(|e| e.to_string())?;
+        let batch = decode_save_batch(&bytes).map_err(|e| e.to_string())?;
+        match client.save_batch(&batch).await {
+            Ok(_) => {
+                record(&journal, None)?;
+                return Ok(Some(0));
+            }
+            Err(harmion_client::Error::Http(400 | 403 | 404 | 409 | 410 | 413)) => {
+                record(&journal, None)?;
+                return Err("Wiki へ保存できませんでした。選択内容と権限を確認してください".into());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "送信結果を確認できません。送信を再開してください（{e}）"
+                ));
+            }
+        }
     }
     if !pending.created {
         let bytes =
@@ -305,15 +361,9 @@ mod tests {
 
     #[test]
     fn freezes_one_request_in_creation_order_and_reuses_the_photo_id() {
-        let mut text = Capture::from_view(&crate::fixture_view(
-            1,
-            "本文",
-            "2026-12-04 14:32",
-            false,
-            None,
-            false,
-        ))
-        .unwrap();
+        let mut view = crate::fixture_view(1, "本文", "2026-12-04 14:32", false, None, false);
+        view["edit_token"] = serde_json::json!("01".repeat(32));
+        let mut text = Capture::from_view(&view).unwrap();
         text.created_at_micros = None;
         let mut photo = text.clone();
         photo.id = "b".repeat(64);
@@ -323,6 +373,7 @@ mod tests {
             "client",
             &[photo.clone(), text.clone()],
             date!(2026 - 12 - 03),
+            123,
         )
         .unwrap();
         assert_eq!(pending.sources, [text.id.clone(), photo.id.clone()]);
@@ -336,10 +387,18 @@ mod tests {
         edited = text.clone();
         edited.body.push_str("編集");
         assert_ne!(restored.digests[&text.id], source_digest(&edited));
-        let request =
-            decode_save_request(&unhex_bytes(&restored.request, MAX_JOURNAL_BYTES).unwrap())
-                .unwrap();
-        let Command::Create { fields } = request.command else {
+        let batch =
+            decode_save_batch(&unhex_bytes(&restored.request, MAX_JOURNAL_BYTES).unwrap()).unwrap();
+        assert!(restored.batch);
+        assert_eq!(batch.operations.len(), 3);
+        for (op, id) in batch.operations[1..].iter().zip(&restored.sources) {
+            assert_eq!(op.content_id, content_id(id).unwrap());
+            let Command::Edit { fields, .. } = &op.command else {
+                panic!("expected source edit")
+            };
+            assert_eq!(fields, &mote_core::archive_fields(true, Some(123)).unwrap());
+        }
+        let Command::Create { fields } = &batch.operations[0].command else {
             panic!("expected create")
         };
         assert_eq!(fields[&Field::Kind(KIND.into())], Value::Kind(true));

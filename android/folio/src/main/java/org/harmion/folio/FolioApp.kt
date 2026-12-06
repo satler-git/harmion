@@ -316,6 +316,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
                         deleteFailed = state.deleteFailed,
                         deleting = state.deleting,
                         onChange = viewModel::updateBody,
+                        onEmbeddedEditor = viewModel::embeddedEditorChanged,
                         onSaveEmbedded = viewModel::saveEmbeddedBody,
                         onSaveEmbeddedTitle = viewModel::saveEmbeddedTitle,
                         onSaveEmbeddedAttribute = viewModel::saveEmbeddedAttribute,
@@ -1613,6 +1614,7 @@ internal fun EditorScreen(
     deleting: Boolean,
     deleteEnabled: Boolean = true,
     onChange: (String) -> Unit,
+    onEmbeddedEditor: (Boolean) -> Unit = {},
     onSaveEmbedded: suspend (Page, String) -> Page?,
     onSaveEmbeddedTitle: suspend (Page, String) -> Page?,
     onSaveEmbeddedAttribute: suspend (Page, String, String, String?) -> Page?,
@@ -2412,6 +2414,7 @@ internal fun EditorScreen(
                                         } else {
                                             { target, language ->
                                                 if (target.id != host.id) {
+                                                    onEmbeddedEditor(true)
                                                     editingEmbed = EmbeddedEdit(target, language)
                                                 }
                                             }
@@ -2540,7 +2543,7 @@ internal fun EditorScreen(
                 onOpen = onOpen,
                 onCreate = onCreate,
                 onOpenDay = onOpenDay,
-                onDismiss = { editingEmbed = null },
+                onDismiss = { editingEmbed = null; onEmbeddedEditor(false) },
                 cached = cached,
             )
         }

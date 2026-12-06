@@ -9,6 +9,20 @@ import org.junit.Test
 
 /** The save receipt is the one place a write returns its next basis. */
 class SaveResultTest {
+    @Test
+    fun batchEncoderUsesTheCanonicalBytesOverJni() {
+        val requests = listOf(1 to "A", 2 to "B").map { (n, text) ->
+            Requests.create("0$n".repeat(32), listOf(Requests.body(text)), "09".repeat(32))
+        }
+        val raw = org.harmion.sdk.core.HarmionNative.encodeBatch(org.json.JSONArray(requests).toString())
+        val encoded = org.harmion.sdk.core.nativeReply(raw) { it.getString("hex") }
+        val header = "4842530000000001" + "09".repeat(32) + "00000002"
+        val payload = listOf(1 to "41", 2 to "42").joinToString("") { (n, value) ->
+            "0000003000000001" + "0$n".repeat(32) + "0000000001000000000001" + value
+        }
+        assertEquals(header + payload, encoded)
+    }
+
     private val token = "ab".repeat(32)
 
     private fun receipt(view: JSONObject?): JSONObject =

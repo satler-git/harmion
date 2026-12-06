@@ -218,7 +218,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             }
             try {
                 wikiCopy = withContext(Dispatchers.IO) { wikiCopyJournal.load() }
-                resumeWikiCopyOnSnapshot = wikiCopy != null
+                resumeWikiCopyOnSnapshot = wikiCopy?.let { it.batch == null } == true
                 change { copy(wikiCopyAvailable = true, wikiCopyPending = wikiCopy != null) }
             } catch (error: CancellationException) {
                 throw error
@@ -986,7 +986,9 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             onFailure = { error ->
                 val message = when ((error as? HarmionException)?.code) {
                     "pending_authorization_changed" -> "送信時と承認先が異なるため、Wiki への送信を再開できません。"
-                    "capture_too_large" -> "選んだメモが長すぎます。件数を減らしてください。"
+                    "batch_unsupported" -> "Wiki へ送るにはノードを更新してください。"
+                    "http_409" -> "選んだメモが競合しています。最新状態を確認してください。"
+                    "capture_too_large", "http_413", "invalid_request" -> "選んだメモが長すぎます。件数を減らしてください。"
                     "capture_changed", "http_404", "http_410" -> "選んだメモの最新状態を確認してください。"
                     "http_403" -> "Wiki への送信に必要な Harmion の権限がありません。"
                     else -> "Wiki への送信を完了できませんでした。"

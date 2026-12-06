@@ -10,6 +10,10 @@ import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
+data class PendingDocumentBatch(val encoded: String, val target: String, val principal: String) {
+    override fun toString() = "PendingDocumentBatch(redacted)"
+}
+
 /** One unpublished edit, kept on disk so a process death cannot lose it. */
 data class Draft(
     val pageId: String,
@@ -22,6 +26,7 @@ data class Draft(
     /** Larger wins; an older write that lands late must not replace a newer body. */
     val seq: Long = 0L,
     val images: List<StagedImage> = emptyList(),
+    val batch: PendingDocumentBatch? = null,
 )
 
 /**
@@ -62,12 +67,12 @@ class DraftStore internal constructor(
     }
 
     @Synchronized
-    fun save(draft: Draft) {
+    fun save(draft: Draft): Boolean {
         var temp: File? = null
         try {
             directory.mkdirs()
             val target = fileFor(draft.pageId)
-            if (draftOf(target)?.let { it.seq > draft.seq } == true) return
+            if (draftOf(target)?.let { it.seq > draft.seq } == true) return false
             val file = File(directory, "${target.name}.${System.nanoTime()}.tmp")
             temp = file
             val bytes = draftJson(draft).toByteArray(Charsets.UTF_8)
@@ -79,9 +84,11 @@ class DraftStore internal constructor(
             // Only retire the legacy slot when it belongs to the page just saved;
             // another page's draft may still be living there.
             if (legacy != null && draftOf(legacy)?.pageId == draft.pageId) legacy.delete()
+            return true
         } catch (failure: Exception) {
             temp?.delete()
             Log.w("Folio", "cannot save draft for ${draft.pageId}", failure)
+            return false
         }
     }
 
@@ -124,6 +131,7 @@ class DraftStore internal constructor(
             .put("base", draft.base)
             .put("requestId", draft.requestId)
             .put("seq", draft.seq)
+            .apply { draft.batch?.let { put("batch", JSONObject().put("encoded", it.encoded).put("target", it.target).put("principal", it.principal)) } }
             .put("images", JSONArray().apply {
                 draft.images.forEach { put(JSONObject().put("scope", it.scope).put("page", it.page).put("id", it.id)) }
             })
@@ -140,6 +148,7 @@ class DraftStore internal constructor(
                 base = json.optString("base", json.optString("body", "")),
                 requestId = json.optString("requestId").ifEmpty { Requests.randomIdHex() },
                 seq = json.optLong("seq", 0L),
+                batch = json.optJSONObject("batch")?.let { PendingDocumentBatch(it.getString("encoded"), it.getString("target"), it.getString("principal")) },
                 images = json.optJSONArray("images")?.let { refs ->
                     List(refs.length()) { index ->
                         val ref = refs.getJSONObject(index)

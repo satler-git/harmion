@@ -93,6 +93,15 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_callRaw<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_encodeBatch<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    requests: JString<'local>,
+) -> JString<'local> {
+    call(&mut env, |env| Ok(api::encode_batch(&read(env, &requests))))
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_save<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,

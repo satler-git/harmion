@@ -362,6 +362,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         )
         .await
         .unwrap();
+    verify_batch_body_limit(&info, admin.expose_bytes()).await;
     let writer = Client::new(info, unhex(issued["credential"].as_str().unwrap()).unwrap()).unwrap();
     let descriptor = writer.call("original-prepare", &upload).await.unwrap();
     let descriptor = unhex_bytes(descriptor["descriptor"].as_str().unwrap(), 8192).unwrap();
@@ -523,6 +524,8 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         client.get(content).await.unwrap()["content"],
         receipt["view"]["content"]
     );
+    assert_eq!(capabilities["save_batch_v1"], true);
+    exercise_save_batch(&writer, &client).await;
     stop.send(true).unwrap();
     server.await.unwrap().unwrap();
 }
@@ -717,4 +720,174 @@ async fn negotiated_token_format_flows_through_get_save_and_query() {
 
     stop.send(true).unwrap();
     server.await.unwrap().unwrap();
+}
+
+async fn exercise_save_batch(client: &Client, admin: &Client) {
+    use batch::{BatchOperation, SaveBatch, encode_save_batch};
+    let source = ContentId([220; 32]);
+    let copy = ContentId([221; 32]);
+    let body = |s: &str| [(Field::Body, Value::Body(s.into()))].into();
+    let create = SaveRequest {
+        request_id: RequestId([219; 32]),
+        content_id: source,
+        command: Command::Create {
+            fields: body("selected"),
+        },
+    };
+    let saved = client.save(&create).await.unwrap();
+    let basis = EditToken::from(unhex(saved["edit_token"].as_str().unwrap()).unwrap());
+    client
+        .save(&SaveRequest {
+            request_id: RequestId([218; 32]),
+            content_id: source,
+            command: Command::Edit {
+                token: basis.clone(),
+                fields: body("changed"),
+            },
+        })
+        .await
+        .unwrap();
+    let mut request = SaveBatch {
+        request_id: RequestId([217; 32]),
+        operations: vec![
+            BatchOperation {
+                content_id: copy,
+                command: Command::Create {
+                    fields: body("selected"),
+                },
+            },
+            BatchOperation {
+                content_id: source,
+                command: Command::Edit {
+                    token: basis.clone(),
+                    fields: body("conflicting"),
+                },
+            },
+        ],
+    };
+    assert!(client.supports_save_batch().await.unwrap());
+    let oversized_record = SaveBatch {
+        request_id: RequestId([224; 32]),
+        operations: vec![BatchOperation {
+            content_id: copy,
+            command: Command::Create {
+                fields: body(&"x".repeat(MAX_RECORD_BYTES - 128)),
+            },
+        }],
+    };
+    assert!(encode_save_batch(&oversized_record).unwrap().len() <= MAX_RECORD_BYTES);
+    assert!(matches!(
+        client.save_batch(&oversized_record).await,
+        Err(harmion_client::Error::Http(413))
+    ));
+    let high = admin.sync_status(None).await.unwrap().local_high;
+    assert!(matches!(
+        client
+            .call("save-batch", &encode_save_batch(&request).unwrap())
+            .await,
+        Err(harmion_client::Error::Http(409))
+    ));
+    assert!(admin.get(copy).await.is_err());
+    assert_eq!(admin.sync_status(None).await.unwrap().local_high, high);
+    request.operations[1].command = Command::Edit {
+        token: basis,
+        fields: [(
+            Field::Attribute {
+                namespace: "capture".into(),
+                key: "archived".into(),
+            },
+            Value::Attribute(AttributeValue::Bool(true)),
+        )]
+        .into(),
+    };
+    let (a, b) = tokio::join!(client.save_batch(&request), client.save_batch(&request));
+    let receipt = a.unwrap();
+    assert_eq!(receipt, b.unwrap());
+    assert_eq!(receipt["saved"], true);
+    let results = receipt["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_ne!(results[0]["update_id"], results[1]["update_id"]);
+    assert_eq!(
+        admin.get(copy).await.unwrap()["content"]["body"],
+        "selected"
+    );
+    let source_view = admin.get(source).await.unwrap();
+    assert_eq!(source_view["content"]["body"], "changed");
+    assert!(
+        source_view["content"]["attributes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!({"namespace":"capture","key":"archived","value":true}))
+    );
+    assert_eq!(
+        admin
+            .sync_status(None)
+            .await
+            .unwrap()
+            .local_high
+            .parse::<u64>()
+            .unwrap(),
+        high.parse::<u64>().unwrap() + 2
+    );
+    request.operations.swap(0, 1);
+    assert!(matches!(
+        client
+            .call("save-batch", &encode_save_batch(&request).unwrap())
+            .await,
+        Err(harmion_client::Error::Http(409))
+    ));
+    let delete = SaveBatch {
+        request_id: RequestId([216; 32]),
+        operations: vec![BatchOperation {
+            content_id: copy,
+            command: Command::Delete {
+                token: EditToken::from(unhex(results[0]["edit_token"].as_str().unwrap()).unwrap()),
+            },
+        }],
+    };
+    client
+        .call("save-batch", &encode_save_batch(&delete).unwrap())
+        .await
+        .unwrap();
+    assert!(admin.get(copy).await.is_err());
+}
+
+// Send HTTP directly because the SDK enforces its own size limit before sending.
+async fn verify_batch_body_limit(info: &ConnectionInfo, credential: &[u8; 32]) {
+    use http_body_util::Full;
+    use hyper::{Request, body::Bytes};
+    use hyper_util::rt::TokioIo;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            unhex_bytes(&info.certificate, 65536).unwrap(),
+        ))
+        .unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(&info.endpoint)
+        .await
+        .unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(TLS_NAME.try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    let task = tokio::spawn(connection);
+    let request = Request::post("/app/v1/save-batch")
+        .header("host", TLS_NAME)
+        .header("authorization", format!("Bearer {}", hex(credential)))
+        .body(Full::new(Bytes::from(vec![0; MAX_RECORD_BYTES + 1])))
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), hyper::StatusCode::PAYLOAD_TOO_LARGE);
+    drop(sender);
+    task.abort();
 }

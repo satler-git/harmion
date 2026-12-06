@@ -185,12 +185,20 @@ fn response(status: StatusCode, value: Json) -> Response<Body> {
 }
 fn failure(error: Error) -> Response<Body> {
     use harmion_node::Error as N;
+    let (error, index) = match error {
+        Error::Node(N::BatchOperation { index, source }) => (Error::Node(*source), Some(index)),
+        other => (other, None),
+    };
     let (status, code) = match error {
         Error::Node(N::Unauthenticated) => (StatusCode::UNAUTHORIZED, "unauthenticated"),
         Error::Node(N::Forbidden) => (StatusCode::FORBIDDEN, "forbidden"),
         Error::Node(N::PeerRetired) => (StatusCode::FORBIDDEN, "peer_retired"),
         Error::Node(N::MembershipConflict) => (StatusCode::CONFLICT, "membership_conflict"),
         Error::Node(N::NotFound) => (StatusCode::NOT_FOUND, "not_found"),
+        Error::Node(N::Codec(harmion_protocol::CodecError::TooLarge)) if index.is_some() => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "record_too_large")
+        }
+        Error::Node(N::BatchConflict) => (StatusCode::CONFLICT, "batch_conflict"),
         Error::Node(N::RequestIdReuse) => (StatusCode::CONFLICT, "request_id_reuse"),
         Error::Node(N::TokenExpired) => (StatusCode::GONE, "token_expired"),
         Error::Node(N::QueryExpired) => (StatusCode::GONE, "query_expired"),
@@ -257,7 +265,11 @@ fn failure(error: Error) -> Response<Body> {
         }
         _ => (StatusCode::BAD_REQUEST, "invalid_request"),
     };
-    response(status, json!({"error":code}))
+    let mut body = json!({"error":code});
+    if let Some(index) = index {
+        body["index"] = json!(index);
+    }
+    response(status, body)
 }
 struct OwnerHeaders {
     challenge: Option<[u8; 32]>,
@@ -1106,6 +1118,14 @@ async fn dispatch<S: Store + Send + 'static>(
                 let descriptor = harmion_node::attachments::prepare_image(s, &mut host, &credential, &body)?;
                 Ok(json!({"descriptor": hex(&descriptor)}))
             }
+            "save-batch" => {
+                let (results, inserted) = application::save_batch(s, &mut host, &credential, &body, mode.format)?;
+                if inserted {
+                    local_save.notify_one();
+                    changes.send_replace(());
+                }
+                Ok(json!({"saved":true,"results":results}))
+            }
             "original-commit" => {
                 let (result, inserted) = harmion_node::attachments::commit(s, &mut host, &credential, &body, mode.format)?;
                 if inserted {
@@ -1170,10 +1190,10 @@ async fn dispatch<S: Store + Send + 'static>(
                     },
                     "permissions" => json!(GrantSpec::from(permissions)),
                     _ => {
-                        let mut methods = vec!["original-open","original-prepare","original-commit","get","query","apps","subscribe","resume","unsubscribe","export","conflicts","inspect","merge-input","save","identity","permissions","capabilities","members","approve","provision-manifest","join","join-recovery","retire","confirm-retirement","dismiss-retirement","trust-recovery-peer","sync","issue-app","change-grants","revoke-self","interpreter-list","interpreter-describe","interpreter-register","interpreter-approve","interpreter-call","interpreter-call-stream","interpreter-cancel"];
+                        let mut methods = vec!["save-batch","original-open","original-prepare","original-commit","get","query","apps","subscribe","resume","unsubscribe","export","conflicts","inspect","merge-input","save","identity","permissions","capabilities","members","approve","provision-manifest","join","join-recovery","retire","confirm-retirement","dismiss-retirement","trust-recovery-peer","sync","issue-app","change-grants","revoke-self","interpreter-list","interpreter-describe","interpreter-register","interpreter-approve","interpreter-call","interpreter-call-stream","interpreter-cancel"];
                         methods.extend(["metrics", "sync-status", "owner-status", "owner-challenge", "owner-enroll", "owner-revoke", "owner-recover", "owner-rotate-recovery", "owner-enforce"]);
                         if oauth.is_some() { methods.extend(["oauth-register","oauth-consent","oauth-preview"]); }
-                        json!({"version":1,"oauth":oauth.is_some(),"query":true,"subscriptions":true,
+                        json!({"version":1,"save_batch_v1":true,"oauth":oauth.is_some(),"query":true,"subscriptions":true,
                         "interpreter":true,
                         "interpreter_contract_version":harmion_protocol::interpreter::CONTRACT_VERSION,
                         "interpreter_stream_input_version":harmion_protocol::interpreter::STREAM_INPUT_VERSION,
@@ -1218,6 +1238,19 @@ mod response_tests {
 
     #[tokio::test]
     async fn preflight_error_preserves_the_existing_http_error_contract() {
+        let indexed = failure(
+            harmion_node::Error::BatchOperation {
+                index: 1,
+                source: Box::new(harmion_node::Error::BatchConflict),
+            }
+            .into(),
+        );
+        assert_eq!(indexed.status(), StatusCode::CONFLICT);
+        let body = indexed.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Json>(&body).unwrap(),
+            json!({"error":"batch_conflict","index":1})
+        );
         let rejected = failure(harmion_node::Error::ResponseTooLarge.into());
         assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let bytes = rejected.into_body().collect().await.unwrap().to_bytes();

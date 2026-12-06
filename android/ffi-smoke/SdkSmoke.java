@@ -76,6 +76,14 @@ public final class SdkSmoke {
         require(connected.contains("\"ok\":true"), connected);
         long handle = handle(connected);
         try {
+            String caps = sdk.callRaw(handle, "capabilities", "");
+            require(caps.contains("\"save_batch_v1\":true"), "batch capability missing");
+            String vector = Files.readString(new File("contracts/fixtures/save-batch-v1.hex").toPath()).trim();
+            String batch = sdk.callRaw(handle, "save-batch", vector);
+            require(batch.contains("\"saved\":true"), "batch was not accepted");
+            require(batch.equals(sdk.callRaw(handle, "save-batch", vector)), "batch replay changed");
+            require(sdk.get(handle, "01".repeat(32)).contains("\"body\":\"A\""), "first item missing");
+            require(sdk.get(handle, "02".repeat(32)).contains("\"body\":\"B\""), "second item missing");
             String save =
                     sdk.save(
                             handle,

@@ -42,6 +42,7 @@ internal object WikiCopyJournalCodec {
             requestJson = record.getString("request"),
             sourceIds = sourceIds,
             sourceDigests = record.optJSONObject("digests")?.let { obj -> sourceIds.associateWith { obj.getString(it) } }.orEmpty(),
+            batch = if (record.has("batch")) record.getString("batch") else null,
             skipped = record.optInt("skipped"),
             created = record.getBoolean("created"),
             archivedCount = record.getInt("archived"),
@@ -61,6 +62,7 @@ internal object WikiCopyJournalCodec {
                 .put("cluster", it.identity.clusterId).put("node", it.identity.nodeId).put("client", it.identity.clientId)
                 .put("id", it.contentId).put("request", it.requestJson).put("sources", JSONArray(it.sourceIds))
                 .apply { if (it.sourceDigests.isNotEmpty()) put("digests", JSONObject(it.sourceDigests)) }
+                .apply { it.batch?.let { encoded -> put("batch", encoded) } }
                 .put("skipped", it.skipped).put("created", it.created).put("archived", it.archivedCount)
                 .toString().toByteArray(Charsets.UTF_8)
         } ?: ByteArray(0)

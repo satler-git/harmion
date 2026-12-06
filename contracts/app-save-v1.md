@@ -52,3 +52,7 @@ Editの省略項目は未変更。Restoreの省略した既知属性は不存在
 v1の正本・ログ・Peerカーソルに、apps、app_kinds、edit_tokens、token_basis、request_resultsを追加。既存のnode/log epochは変えない。これらのローカル表はPeer転送の対象外。保存adapterは認可ルールを持たず、nodeのトランザクション内ユースケースが判断する。
 
 ネットワーク境界の認証・OS側credential保護・OAuth・購読失効は未実装。この契約だけでネットワーク公開可能とは扱わない。
+
+## 一括保存 HBS v1
+
+`POST /app/v1/save-batch` の要求・応答・競合・再送の契約は [App API の一括保存](../docs/core/app-api.md#一括保存)に従う。[相互運用テスト用の要求](fixtures/save-batch-v1.hex)は request_id が 0x09 の32バイト反復で、0x01 と 0x02 をそれぞれ32回反復した Content ID に本文「A」と「B」を順に作成する。ファイルの16進表記をバイト列に戻したものが HTTP 本文になる。結果の各 update_id と edit_token は16進文字列で返る。

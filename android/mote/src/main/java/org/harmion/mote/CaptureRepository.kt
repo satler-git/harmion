@@ -101,12 +101,20 @@ internal class CaptureRepository(
     ))
 
     suspend fun prepareWikiCopy(captures: List<Capture>, date: LocalDate): PendingWikiCopy {
+        if (captures.size !in 1..127) throw HarmionException("capture_too_large", "too many selected captures")
+        if (!session.supportsSaveBatch(identity)) throw HarmionException("batch_unsupported", "unsupported node")
+        val pending = freezeWikiCopy(identity, captures, date, ZoneId.systemDefault())
+        val requests = mutableListOf(pending.requestJson)
+        val now = nowMicros()
         for (capture in captures) {
             val current = currentView(capture.id).capture()
             if (!current.canCopyToWiki(nowMicros()) || current.body != capture.body || current.photoId != capture.photoId) changed()
+            requests += Requests.edit(current.id, current.token, archiveEditFields(true, now))
         }
-        return freezeWikiCopy(identity, captures, date, ZoneId.systemDefault())
+        return pending.copy(batch = session.prepareBatch(requests))
     }
+
+    override suspend fun saveWikiBatch(encoded: String, count: Int) { session.saveBatch(encoded, count, identity) }
 
     override suspend fun createWikiCopy(requestJson: String) {
         val receipt = session.save(requestJson, identity)

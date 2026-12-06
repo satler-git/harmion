@@ -1,6 +1,7 @@
 //! Versioned, canonical update records. Does not authenticate or accept updates.
 mod app;
 mod app_view;
+pub mod batch;
 pub mod connect;
 pub mod https_peer;
 pub mod interpreter;

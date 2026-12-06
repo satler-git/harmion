@@ -2359,3 +2359,196 @@ fn snapshots_omit_the_token_key_and_reopen_regenerates_it() {
     assert_eq!(key.len(), 32);
     assert!(key.iter().any(|byte| *byte != 0));
 }
+
+#[test]
+fn batch_permission_token_and_receipt_survive_restart() {
+    use harmion_protocol::batch::{BatchOperation, SaveBatch, encode_save_batch};
+    let mut t = Test::new();
+    let (app_id, writer) = t.issue(Grants {
+        write: Some(wiki()),
+        ..Grants::default()
+    });
+    let mut batch = SaveBatch {
+        request_id: RequestId([99; 32]),
+        operations: vec![
+            BatchOperation {
+                content_id: ContentId([41; 32]),
+                command: create_request(1).command,
+            },
+            BatchOperation {
+                content_id: ContentId([42; 32]),
+                command: Command::Create {
+                    fields: body("outside filter"),
+                },
+            },
+        ],
+    };
+    let send = |t: &mut Test, batch: &SaveBatch| {
+        app::save_batch(
+            &mut t.store,
+            &mut t.host,
+            &writer,
+            &encode_save_batch(batch).unwrap(),
+            TokenFormat::V2,
+        )
+    };
+    assert!(
+        matches!(send(&mut t,&batch), Err(Error::BatchOperation {index:1,source}) if matches!(*source,Error::Forbidden))
+    );
+    t.restart();
+    assert_eq!(t.count(), 0);
+    assert!(
+        t.store
+            .transaction(|tx| tx.request(app_id, batch.request_id))
+            .unwrap()
+            .is_none()
+    );
+    batch.operations[1].command = create_request(1).command;
+    let (created, inserted) = send(&mut t, &batch).unwrap();
+    assert!(inserted);
+    assert!(created.iter().all(|item| item.edit_token.len() > 64));
+    let single = SaveRequest {
+        request_id: batch.request_id,
+        content_id: ContentId([43; 32]),
+        command: create_request(1).command,
+    };
+    assert!(matches!(
+        app::save(&mut t.store, &mut t.host, &writer, &single),
+        Err(Error::RequestIdReuse)
+    ));
+    t.restart();
+    let (replayed, inserted) = send(&mut t, &batch).unwrap();
+    assert!(!inserted);
+    assert_eq!(
+        serde_json::to_value(created).unwrap(),
+        serde_json::to_value(replayed).unwrap()
+    );
+    assert_eq!(t.count(), 2);
+    batch.request_id = RequestId([100; 32]);
+    batch.operations[0].content_id = ContentId([44; 32]);
+    batch.operations[1].command = Command::Delete {
+        token: [0; 32].into(),
+    };
+    assert!(
+        matches!(send(&mut t,&batch),Err(Error::BatchOperation {index:1,source}) if matches!(*source,Error::TokenExpired))
+    );
+    assert_eq!(t.count(), 2);
+}
+
+#[test]
+fn batch_process_exit_at_commit_boundary() {
+    use harmion_node::storage::Transaction;
+    use harmion_protocol::batch::{BatchOperation, SaveBatch, encode_save_batch};
+    const DB: &str = "HARMION_BATCH_CRASH_TEST_DB";
+    const BEFORE: &str = "HARMION_BATCH_CRASH_TEST_BEFORE_COMMIT";
+    struct ExitAtCommit(SqliteStore, bool);
+    impl Store for ExitAtCommit {
+        fn transaction<T>(
+            &mut self,
+            f: impl FnOnce(&mut dyn Transaction) -> Result<T, Error>,
+        ) -> Result<T, Error> {
+            self.0.transaction(|tx| {
+                let value = f(tx)?;
+                if self.1 {
+                    std::process::exit(71);
+                }
+                Ok(value)
+            })?;
+            std::process::exit(72);
+        }
+    }
+    let bytes = encode_save_batch(&SaveBatch {
+        request_id: RequestId([101; 32]),
+        operations: (1..=2)
+            .map(|i| BatchOperation {
+                content_id: ContentId([i; 32]),
+                command: create_request(i).command,
+            })
+            .collect(),
+    })
+    .unwrap();
+    if let Some(path) = std::env::var_os(DB) {
+        let db = SqliteStore::open(path, identity()).unwrap();
+        let secret = std::env::var("HARMION_BATCH_TEST_CREDENTIAL").unwrap();
+        let mut store = ExitAtCommit(db, std::env::var_os(BEFORE).is_some());
+        let mut host = TestHost {
+            next: 1_000_000_000,
+            now: 101,
+        };
+        app::save_batch(
+            &mut store,
+            &mut host,
+            &Credential::from_bytes(harmion_protocol::unhex(&secret).unwrap()),
+            &bytes,
+            TokenFormat::V1,
+        )
+        .unwrap();
+        unreachable!();
+    }
+    let mut t = Test::new();
+    for before in [true, false] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "batch_process_exit_at_commit_boundary"])
+            .env(DB, t.path.join("node.db"))
+            .env(
+                "HARMION_BATCH_TEST_CREDENTIAL",
+                harmion_protocol::hex(t.admin.expose_bytes()),
+            );
+        if before {
+            child.env(BEFORE, "1");
+        }
+        assert_eq!(
+            child.status().unwrap().code(),
+            Some(if before { 71 } else { 72 })
+        );
+        t.restart();
+        assert_eq!(t.count(), if before { 0 } else { 2 });
+    }
+    let (items, inserted) =
+        app::save_batch(&mut t.store, &mut t.host, &t.admin, &bytes, TokenFormat::V1).unwrap();
+    assert!(!inserted);
+    assert_eq!(items.len(), 2);
+    assert_eq!(t.count(), 2);
+}
+
+#[test]
+fn batch_history_limit_is_shared_between_items() {
+    use harmion_protocol::batch::{BatchOperation, SaveBatch, encode_save_batch};
+    let mut t = Test::new();
+    let first = create_request(1);
+    let second = SaveRequest {
+        content_id: ContentId([37; 32]),
+        ..create_request(2)
+    };
+    let mut operations = Vec::new();
+    for request in [first, second] {
+        let result = app::save(&mut t.store, &mut t.host, &t.admin, &request).unwrap();
+        operations.push(BatchOperation {
+            content_id: request.content_id,
+            command: Command::Edit {
+                token: result.edit_token,
+                fields: body("edited"),
+            },
+        });
+    }
+    // The last Content alone fits exactly. Its opaque bytes must never reach the
+    // decoder once the first Content has consumed some of the history budget.
+    let db = rusqlite::Connection::open(t.path.join("node.db")).unwrap();
+    db.execute(
+        "UPDATE accept_log SET bytes=zeroblob(?1) WHERE seq=2",
+        [i64::try_from(app::MAX_CONTENT_HISTORY_BYTES).unwrap()],
+    )
+    .unwrap();
+    let bytes = encode_save_batch(&SaveBatch {
+        request_id: RequestId([91; 32]),
+        operations,
+    })
+    .unwrap();
+    assert!(
+        matches!(app::save_batch(&mut t.store,&mut t.host,&t.admin,&bytes,TokenFormat::V1),
+        Err(Error::BatchOperation { index:1, source }) if matches!(*source,Error::ResponseTooLarge))
+    );
+    let high = t.store.transaction(|tx| tx.accepted_high()).unwrap();
+    assert_eq!(high, 2);
+}

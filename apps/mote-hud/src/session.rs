@@ -158,10 +158,10 @@ impl Session {
                             retry_pending(&worker, &node).await;
                         }
                         Ok(Command::WikiCopy(captures, date)) => {
-                            send_wiki(&worker, &node, Some((&captures, date))).await;
+                            send_wiki(&worker, &node, Some((&captures, date)), false).await;
                         }
                         Ok(Command::ResumeWikiCopy) => {
-                            send_wiki(&worker, &node, None).await;
+                            send_wiki(&worker, &node, None, false).await;
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
@@ -218,7 +218,7 @@ async fn resume_wiki_on_connect(model: &SharedSignal<Arc<Model>>, node: &Option<
         return false;
     }
     if current.wiki_pending {
-        send_wiki(model, node, None).await;
+        send_wiki(model, node, None, true).await;
     }
     true
 }
@@ -227,11 +227,19 @@ async fn send_wiki(
     model: &SharedSignal<Arc<Model>>,
     node: &Option<String>,
     selected: Option<(&[Capture], time::Date)>,
+    automatic: bool,
 ) {
     let result = async {
         let directory = node_dir(node)?;
         let (client, credentials) = client_and_credentials(&directory).await?;
-        wiki_copy::send(&directory, &client, &credentials.client_id, selected).await
+        wiki_copy::send(
+            &directory,
+            &client,
+            &credentials.client_id,
+            selected,
+            automatic,
+        )
+        .await
     }
     .await;
     refresh(model, node).await;

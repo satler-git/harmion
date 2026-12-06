@@ -59,6 +59,7 @@ pub fn risk(operation: &str) -> Risk {
         | "owner-rotate-recovery"
         | "owner-enforce" => Risk::Owner,
         "save"
+        | "save-batch"
         | "create"
         | "edit"
         | "restore"
