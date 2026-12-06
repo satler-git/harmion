@@ -1288,6 +1288,11 @@ pub fn svg_preview(bytes: Vec<u8>) -> Option<Vec<u8>> {
 mod svg_text_tests {
     #[test]
     fn renders_text_only_diagram_labels() {
+        // CI runners may have no system fonts; the renderer then draws no text.
+        if super::svg_fonts().faces().count() == 0 {
+            eprintln!("skipping text render test: no system fonts");
+            return;
+        }
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><text x="2" y="28" font-family="sans-serif" font-size="24">Folio</text></svg>"#;
         let png = super::svg_preview(svg.as_bytes().to_vec()).unwrap();
         let image = tiny_skia::Pixmap::decode_png(&png).unwrap();
