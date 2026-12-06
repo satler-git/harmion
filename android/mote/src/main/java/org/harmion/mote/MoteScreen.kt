@@ -596,7 +596,7 @@ internal fun MoteScreen(
                 message = if (notice.archived) "アーカイブしました" else "Inbox に戻しました",
                 actionLabel = "元に戻す",
                 withDismissAction = true,
-                duration = SnackbarDuration.Short,
+                duration = SnackbarDuration.Long,
             )
             if (result == SnackbarResult.ActionPerformed) undo(notice) else dismiss(notice)
         }
@@ -871,6 +871,7 @@ internal fun MoteScreen(
                         shape = MaterialTheme.shapes.medium,
                         containerColor = colors.surfaceContainerHigh,
                         contentColor = colors.onSurface,
+                        actionOnNewLine = true,
                         action = { TextButton(onClick = data::performAction, enabled = canMutate) { Text("元に戻す") } },
                         dismissAction = {
                             IconButton(onClick = data::dismiss) { MoteIcon(MoteGlyph.Close, "閉じる", Modifier.size(18.dp)) }
@@ -2357,16 +2358,14 @@ internal fun snoozePresets(
     nowMicros: Long,
     zone: ZoneId = ZoneId.systemDefault(),
 ): List<SnoozePreset> {
-    val now = Instant.ofEpochMilli(nowMicros / 1_000L).atZone(zone)
-    fun at(date: LocalDate, hour: Int): Long =
-        date.atTime(hour, 0).atZone(zone).toInstant().toEpochMilli() * 1_000L
-    val tomorrow = now.toLocalDate().plusDays(1)
-    val toMonday = ((8 - now.dayOfWeek.value) % 7).let { if (it == 0) 7 else it }
+    val today = Instant.ofEpochMilli(nowMicros / 1_000L).atZone(zone).toLocalDate()
+    fun morning(days: Long): Long =
+        today.plusDays(days).atTime(9, 0).atZone(zone).toInstant().toEpochMilli() * 1_000L
     return listOf(
-        SnoozePreset("1時間後", nowMicros + 3_600_000_000L),
-        SnoozePreset("3時間後", nowMicros + 3 * 3_600_000_000L),
-        SnoozePreset("明日の朝", at(tomorrow, 9)),
-        SnoozePreset("来週月曜", at(now.toLocalDate().plusDays(toMonday.toLong()), 9)),
+        SnoozePreset("明日の朝", morning(1)),
+        SnoozePreset("3日後の朝", morning(3)),
+        SnoozePreset("1週間後の朝", morning(7)),
+        SnoozePreset("2週間後の朝", morning(14)),
     )
 }
 

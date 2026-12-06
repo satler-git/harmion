@@ -2533,33 +2533,32 @@ struct SnoozePreset {
 }
 
 fn snooze_presets(now: i64) -> Vec<SnoozePreset> {
-    let at = local_at(now);
-    let today = at.date();
-    let at_nine = |date: time::Date| {
-        local_naive(date.with_hms(9, 0, 0).expect("09:00 is a valid time")).unix_timestamp()
+    let today = local_at(now).date();
+    let morning = |days: i64| {
+        local_naive(
+            (today + time::Duration::days(days))
+                .with_hms(9, 0, 0)
+                .expect("09:00 is a valid time"),
+        )
+        .unix_timestamp()
             * 1_000_000
-    };
-    let tomorrow = today + time::Duration::days(1);
-    let monday = match at.weekday().number_days_from_monday() {
-        0 => 7,
-        day => 7 - day,
     };
     vec![
         SnoozePreset {
-            label: "1時間後",
-            at: now + 3_600_000_000,
-        },
-        SnoozePreset {
-            label: "3時間後",
-            at: now + 3 * 3_600_000_000,
-        },
-        SnoozePreset {
             label: "明日の朝",
-            at: at_nine(tomorrow),
+            at: morning(1),
         },
         SnoozePreset {
-            label: "来週月曜",
-            at: at_nine(today + time::Duration::days(i64::from(monday))),
+            label: "3日後の朝",
+            at: morning(3),
+        },
+        SnoozePreset {
+            label: "1週間後の朝",
+            at: morning(7),
+        },
+        SnoozePreset {
+            label: "2週間後の朝",
+            at: morning(14),
         },
     ]
 }
@@ -4427,5 +4426,12 @@ mod tests {
         let presets = snooze_presets(now());
         assert_eq!(presets.len(), 4);
         assert!(presets.iter().all(|preset| preset.at > now()));
+        let today = local_at(now()).date();
+        let offset = |preset: &SnoozePreset| (local_at(preset.at).date() - today).whole_days();
+        assert_eq!(
+            presets.iter().map(offset).collect::<Vec<_>>(),
+            vec![1, 3, 7, 14]
+        );
+        assert!(presets.iter().all(|preset| hhmm(preset.at) == "09:00"));
     }
 }

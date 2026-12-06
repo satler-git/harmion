@@ -3,6 +3,7 @@ package org.harmion.mote
 import java.time.LocalDateTime
 import java.time.ZoneId
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MoteSnoozeTimesTest {
@@ -12,21 +13,22 @@ class MoteSnoozeTimesTest {
         LocalDateTime.parse(text).atZone(zone).toInstant().toEpochMilli() * 1_000L
 
     @Test
-    fun presetsUseTheLocalClockForTheNextMondayAndMorning() {
-        val now = micros("2026-12-01T10:00:00")
+    fun presetsPickMorningsOnTheLocalDate() {
+        val now = micros("2026-12-01T10:30:00")
         val presets = snoozePresets(now, zone).associate { it.label to it.atMicros }
 
-        assertEquals(now + 3_600_000_000L, presets["1時間後"])
-        assertEquals(now + 3 * 3_600_000_000L, presets["3時間後"])
         assertEquals(micros("2026-12-02T09:00:00"), presets["明日の朝"])
-        assertEquals(micros("2026-12-07T09:00:00"), presets["来週月曜"])
+        assertEquals(micros("2026-12-04T09:00:00"), presets["3日後の朝"])
+        assertEquals(micros("2026-12-08T09:00:00"), presets["1週間後の朝"])
+        assertEquals(micros("2026-12-15T09:00:00"), presets["2週間後の朝"])
     }
 
     @Test
-    fun aMondaySnoozeGoesToTheFollowingMonday() {
-        val monday = micros("2026-12-07T10:00:00")
-        val presets = snoozePresets(monday, zone).associate { it.label to it.atMicros }
-        assertEquals(micros("2026-12-14T09:00:00"), presets["来週月曜"])
+    fun everyPresetIsInTheFutureEvenJustAfterMorning() {
+        val now = micros("2026-12-01T09:30:00")
+        val presets = snoozePresets(now, zone)
+        assertEquals(4, presets.size)
+        assertTrue(presets.all { it.atMicros > now })
     }
 
     @Test
