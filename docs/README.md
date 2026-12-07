@@ -54,6 +54,8 @@
 | [folio/composition.md](apps/folio/composition.md) | 参照表示と合成編集の現状整理 | 記録 |
 | [folio/daily-note.md](apps/folio/daily-note.md) | デイリーノートの要件 | 要件 |
 | [folio/android-design.md](apps/folio/android-design.md) | Folio Android の画面設計 | 設計 |
+| [folio/android-navigation-and-editor.md](apps/folio/android-navigation-and-editor.md) | Folio Android のタブ・下部操作・検索・本文表示の実装要件と受け入れ条件 | 設計 |
+| [関連ページのモック](assets/source/folio-related-pages.html) | 本文との境界と2段階のリンク経路を確認する HTML | 検討用 |
 | [folio/status.md](apps/folio/status.md) | Folio の実装状況（唯一の実装状況） | 実装済み |
 | [folio/core-boundary.md](apps/folio/core-boundary.md) | 文書セマンティクスを core と Kotlin のどちらに置くか | 設計 |
 

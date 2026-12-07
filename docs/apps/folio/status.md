@@ -112,7 +112,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | 接続・承認・購読・索引・競合の解析 | `FolioViewModel.kt`、`Page.kt` |
 | ホーム（デイリーのカード・最近・すべて）・すべてのページ（更新順/大きい順/孤立のセグメント、月見出し、リンク数）・ドロワー（アイコン付き、ホーム）・最後に開いたページの復帰 | `FolioApp.kt`、`FolioViewModel.kt`、`RecentStore.kt` |
 | 検索（購読済みページの即時検索、ページ/本文のグループ、Markdown 記号を除いた抜粋、空ページ、『X』を作る） | `Search.kt`、`FolioApp.kt` |
-| ページ面（大きなタイトル、日付・関連・リンク元のメタ行、関連/リンク元/リンク先、全件シート、未作成リンクの作成） | `PageChrome.kt`、`FolioApp.kt` |
+| ページ面（大きなタイトル、関連/リンク元/リンク先、全件シート、未作成リンクの作成） | `PageChrome.kt`、`FolioApp.kt` |
 | ページ内ドロワー（ホーム・検索・一覧・デイリー・テンプレート・同期・設定・新規）と、検索/一覧から開いたページの戻り先の保持 | `FolioApp.kt`、`FolioViewModel.kt` |
 | 本文タイトルのタップで変更（デイリーは除く）。上バーの重複タイトルを廃止 | `PageChrome.kt`、`FolioApp.kt` |
 | デイリー（今日のデイリー、設定のテンプレート、ISO 日付タイトル、`wiki.period=daily` / `wiki.date` / `wiki.template` = テンプレートの Content ID、前日/翌日。無い日はテンプレートから生成） | `SettingsStore.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
