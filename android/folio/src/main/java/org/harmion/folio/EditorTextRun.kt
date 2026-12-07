@@ -12,6 +12,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -31,6 +34,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** Read the first displayed line inside the scroll viewport, including a partially clipped line. */
+internal fun Modifier.reportVisibleLine(layout: TextLayoutResult?, report: (String?) -> Unit): Modifier =
+    onGloballyPositioned { coordinates ->
+        val bounds = coordinates.boundsInWindow()
+        val excerpt = if (layout != null && bounds.height > 0f) {
+            val line = layout.getLineForVerticalPosition(bounds.top - coordinates.positionInWindow().y)
+            val text = layout.layoutInput.text.text
+            val start = layout.getLineStart(line)
+            val end = layout.getLineEnd(layout.getLineForVerticalPosition(bounds.bottom - coordinates.positionInWindow().y))
+            text.substring(start, end).lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+        } else null
+        report(excerpt)
+    }
+
 /**
  * One editable text run of the document. Renders the live preview, turns taps
  * on a bullet into fold toggles and taps on `[[links]]` into navigation, and
@@ -40,10 +57,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal fun EditorTextRun(
     value: TextFieldValue,
     segmentIndex: Int,
+    index: LinkIndex,
     textSize: BodyTextSize,
     readOnly: Boolean,
     foldedStarts: Set<Int>,
     onValueChange: (TextFieldValue) -> Unit,
+    onVisibleLine: (String?) -> Unit = {},
     onToggleFold: (Int) -> Unit,
     onOpenLink: (String) -> Unit,
     onKeyEvent: (KeyEvent) -> Boolean,
@@ -55,8 +74,13 @@ internal fun EditorTextRun(
         remember(value.text) {
             runCatching { FolioDocuments.inlineSpans(value.text) }.getOrElse { emptyList() }
         }
-    val preview = livePreview(value, focused, foldedStarts, inlineSpans = inlineSpans, textSize = textSize)
-    val transformed = remember(value, focused, foldedStarts, inlineSpans, textSize) {
+    val missingLinks = remember(inlineSpans, index) {
+        inlineSpans.asSequence().filter { it.kind == InlineKind.LINK }.mapNotNull { it.target }
+            .distinct().filter { target -> index.resolve(target) == null }.toSet()
+    }
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+    val preview = livePreview(value, focused, foldedStarts, inlineSpans = inlineSpans, textSize = textSize, missingLinks = missingLinks)
+    val transformed = remember(value, focused, foldedStarts, inlineSpans, textSize, missingLinks) {
         preview.filter(AnnotatedString(value.text))
     }
     var layout by remember(segmentIndex) { mutableStateOf<TextLayoutResult?>(null) }
@@ -82,6 +106,7 @@ internal fun EditorTextRun(
             modifier
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 24.dp)
+                .reportVisibleLine(layout, onVisibleLine)
                 .drawBehind {
                     val textLayout = layout ?: return@drawBehind
                     if (textLayout.layoutInput.text.text != transformed.text.text) return@drawBehind
@@ -90,22 +115,15 @@ internal fun EditorTextRun(
                     for ((start, end, indent) in indentedItems) {
                         val firstLine = textLayout.getLineForOffset(mapping.originalToTransformed(start))
                         val lastLine = textLayout.getLineForOffset(mapping.originalToTransformed(end))
-                        var column = 0
-                        for ((index, character) in indent.withIndex()) {
-                            if (column % 2 == 0 && (character == '\t' || index + 1 < indent.length)) {
-                                val offset = mapping.originalToTransformed(start + index)
-                                val left = textLayout.getHorizontalPosition(offset, usePrimaryDirection = true)
-                                val right = textLayout.getHorizontalPosition(offset + 1, usePrimaryDirection = true)
-                                val x = (left + right) / 2
-                                drawLine(
-                                    color = FolioColors.OutlineVariant,
-                                    start = Offset(x, textLayout.getLineTop(firstLine)),
-                                    end = Offset(x, textLayout.getLineBottom(lastLine)),
-                                    strokeWidth = 1.dp.toPx(),
-                                )
-                            }
-                            column += if (character == '\t') 2 else 1
-                        }
+                        // The innermost indent marks this item's own level.
+                        val offset = mapping.originalToTransformed(start + indent.lastIndex)
+                        val x = textLayout.getHorizontalPosition(offset, usePrimaryDirection = true)
+                        drawLine(
+                            color = FolioColors.Outline,
+                            start = Offset(x, textLayout.getLineTop(firstLine)),
+                            end = Offset(x, textLayout.getLineBottom(lastLine)),
+                            strokeWidth = 2.dp.toPx(),
+                        )
                     }
                     val barWidth = QUOTE_BAR_WIDTH.toPx()
                     val corner = QUOTE_BAR_RADIUS.toPx()
@@ -164,6 +182,13 @@ internal fun EditorTextRun(
                         val marker = tapOnOutlineMarker(value.text, sourceOffset)
                         if (marker != null) {
                             onToggleFold(marker.start)
+                            return@awaitEachGesture
+                        }
+                        val url = inlineSpans.firstOrNull {
+                            it.kind == InlineKind.WEB_LINK && sourceOffset in it.start until it.end
+                        }?.target
+                        if (url != null) {
+                            try { uriHandler.openUri(url) } catch (_: IllegalArgumentException) { /* No browser installed. */ }
                             return@awaitEachGesture
                         }
                         val link = linkAt(value.text, sourceOffset) ?: return@awaitEachGesture

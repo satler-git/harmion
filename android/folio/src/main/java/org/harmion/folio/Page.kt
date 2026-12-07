@@ -1,7 +1,9 @@
 package org.harmion.folio
 
+import java.text.BreakIterator
 import java.text.Normalizer
 import org.harmion.folio.core.PageRef as CorePageRef
+import org.harmion.folio.core.plainExcerpt
 import org.harmion.folio.core.isVisibleProperty as coreIsVisibleProperty
 import org.harmion.folio.core.linkGraphBacklinks as coreLinkGraphBacklinks
 import org.harmion.folio.core.linkGraphFree as coreLinkGraphFree
@@ -173,4 +175,14 @@ private fun JSONArray.toFieldNames(): Set<String> {
         if (name.isNotEmpty()) out += name
     }
     return out
+}
+
+internal fun Page.bodyExcerpt(): String? = plainExcerpt(body).takeIf { it.isNotBlank() }?.takeExcerptPrefix()
+
+/** Limit a preview without splitting a displayed character at the boundary. */
+internal fun String.takeExcerptPrefix(): String {
+    if (length <= 160) return this
+    val boundaries = BreakIterator.getCharacterInstance(Locale.ROOT).apply { setText(this@takeExcerptPrefix) }
+    val end = boundaries.next(160)
+    return if (end == BreakIterator.DONE) this else substring(0, end)
 }

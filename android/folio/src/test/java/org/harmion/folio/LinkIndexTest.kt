@@ -124,6 +124,38 @@ class LinkIndexTest {
     }
 
     @Test
+    fun `related groups retain the route and ranked targets without duplicating shared destinations`() {
+        val root = page("root", "観察", "[[A]] [[B]]")
+        val viaA = page("a", "A", "[[共有]] [[葉A]]")
+        val viaB = page("b", "B", "[[共有]] [[葉B]]")
+        val shared = page("s", "共有", "")
+        val leafA = page("x", "葉A", "", updated = 1)
+        val leafB = page("y", "葉B", "", updated = 2)
+        val index = LinkIndex(listOf(root, viaA, viaB, shared, leafA, leafB))
+        val ranked = index.related(root.id)
+
+        assertEquals(listOf(RelatedGroup(viaA, listOf(shared, leafA)), RelatedGroup(viaB, listOf(leafB))),
+            relatedGroups(ranked, index))
+        assertEquals(listOf(RelatedGroup(viaA, listOf(shared)), RelatedGroup(viaB, listOf(leafB))),
+            relatedGroups(ranked.take(2), index))
+        assertTrue(relatedGroups(emptyList(), index).isEmpty())
+    }
+
+    @Test
+    fun `related excerpts show plain labels and omit an empty body`() {
+        assertEquals("次の植物 と 紅葉", a.copy(body = "[[次の植物]] と [[id:b|紅葉]]").bodyExcerpt())
+        assertNull(a.copy(body = " \n\t").bodyExcerpt())
+    }
+
+    @Test
+    fun `preview boundary preserves emoji and combining characters`() {
+        val prefix = "あ".repeat(159)
+        for (character in listOf("🌱", "e\u0301")) {
+            assertEquals(prefix + character, a.copy(body = prefix + character + "後").bodyExcerpt())
+        }
+    }
+
+    @Test
     fun `a malformed view is dropped instead of failing the batch`() {
         val broken = org.json.JSONObject().put("content", org.json.JSONObject().put("id", "x"))
         assertEquals("x", pageFrom(broken)?.id)

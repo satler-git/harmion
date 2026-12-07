@@ -150,4 +150,7 @@
     <string name="original_retry">画像を再読み込み</string>
     <string name="original_failed">画像を追加できませんでした</string>
     <string name="original_large">画像は10 MiBまでです</string>
+    <string name="action_new_tab">新しいタブ</string>
+    <string name="close_tab">%1$s のタブを閉じる</string>
+    <string name="tab_count">タブ一覧、%1$d 個のタブ</string>
 </resources>

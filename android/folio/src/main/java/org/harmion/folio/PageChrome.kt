@@ -20,6 +20,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.BasicTextField
@@ -139,14 +143,11 @@ private fun zoned(micros: Long) = Instant.ofEpochMilli(micros / 1000).atZone(Zon
 @Composable
 internal fun PageHeader(
     page: Page,
-    relatedCount: Int,
-    backlinkCount: Int,
     onTitleClick: (() -> Unit)? = null,
     titleEditor: (@Composable () -> Unit)? = null,
 ) {
     if (titleEditor != null) {
         titleEditor()
-        PageMetaLine(page, relatedCount, backlinkCount)
         return
     }
     Text(
@@ -170,34 +171,6 @@ internal fun PageHeader(
                     },
                 )
                 .padding(top = 2.dp),
-    )
-    PageMetaLine(page, relatedCount, backlinkCount)
-}
-
-@Composable
-private fun PageMetaLine(
-    page: Page,
-    relatedCount: Int,
-    backlinkCount: Int,
-) {
-    val date = dailyDate(page)
-    val parts =
-        buildList {
-            if (date != null) {
-                add(stringResource(R.string.label_daily))
-            } else if (page.updatedAt > 0) {
-                add(dayLabel(page.updatedAt))
-            }
-            if (page.isTemplate) add(stringResource(R.string.label_template))
-            if (relatedCount > 0) add(stringResource(R.string.count_related, relatedCount))
-            if (backlinkCount > 0) add(stringResource(R.string.count_backlinks, backlinkCount))
-        }
-    if (parts.isEmpty()) return
-    Text(
-        text = parts.joinToString(" · "),
-        color = FolioColors.Outline,
-        fontSize = 12.sp,
-        modifier = Modifier.padding(top = 3.dp, bottom = 2.dp),
     )
 }
 
@@ -266,8 +239,8 @@ internal fun PageLinkRow(
                 Text(
                     text = detail,
                     color = FolioColors.OnSurfaceVariant,
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
+                    fontSize = 12.sp,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -349,6 +322,47 @@ internal enum class LinksTab(@StringRes val label: Int) {
     Outgoing(R.string.label_links_outgoing),
 }
 
+internal data class RelatedGroup(val via: Page, val pages: List<Page>)
+
+internal fun relatedGroups(entries: List<Related>, index: LinkIndex): List<RelatedGroup> =
+    entries.groupBy { it.via }.mapNotNull { (id, links) ->
+        val via = index.page(id) ?: return@mapNotNull null
+        val pages = links.mapNotNull { index.page(it.page) }
+        if (pages.isEmpty()) null else RelatedGroup(via, pages)
+    }
+
+@Composable
+internal fun RelatedGroupTitle(via: Page, onOpen: (String) -> Unit, onAll: (() -> Unit)? = null) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            via.title.ifBlank { stringResource(R.string.untitled) },
+            modifier = Modifier.weight(1f).clickable(role = Role.Button) { onOpen(via.id) }
+                .semantics { heading() }.padding(vertical = 10.dp),
+            color = FolioColors.Primary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
+            textDecoration = TextDecoration.Underline,
+        )
+        if (onAll != null) TextButton(onClick = onAll) { Text(stringResource(R.string.label_all)) }
+    }
+}
+
+@Composable
+internal fun RelatedPageRow(page: Page, divider: Boolean, onOpen: (String) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(start = 8.dp).drawBehind {
+        val x = 0.5.dp.toPx()
+        drawLine(FolioColors.OutlineVariant, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+    }.clickable(role = Role.Button) { onOpen(page.id) }.padding(start = 14.dp)) {
+        if (divider) HorizontalDivider(color = FolioColors.Hairline)
+        Column(Modifier.padding(horizontal = 4.dp, vertical = 14.dp)) {
+            Text(page.title.ifBlank { stringResource(R.string.untitled) }, color = FolioColors.OnSurface,
+                fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
+            remember(page.body) { page.bodyExcerpt() }?.let { excerpt ->
+                Text(excerpt, Modifier.padding(top = 4.dp), color = FolioColors.OnSurfaceVariant,
+                    fontSize = 14.sp, lineHeight = 22.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LinksSheet(
@@ -362,6 +376,8 @@ internal fun LinksSheet(
     onOpen: (String) -> Unit,
     onCreate: (String) -> Unit,
 ) {
+    val groups = remember(related, index) { relatedGroups(related, index) }
+    val openPage: (String) -> Unit = { id -> onDismiss(); onOpen(id) }
     var tab by remember(initialTab) { mutableStateOf(initialTab) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -437,24 +453,10 @@ internal fun LinksSheet(
             ) {
                 when (tab) {
                     LinksTab.Related -> {
-                        items(related, key = { "r-" + it.page }) { entry ->
-                            val target = index.page(entry.page)
-                            if (target != null) {
-                                val via = index.page(entry.via)
-                                PageLinkRow(
-                                    title = target.title.ifEmpty { stringResource(R.string.untitled) },
-                                    detail =
-                                        via?.let {
-                                            stringResource(
-                                                R.string.related_via,
-                                                it.title.ifEmpty { stringResource(R.string.untitled) },
-                                            )
-                                        },
-                                    onClick = {
-                                        onDismiss()
-                                        onOpen(target.id)
-                                    },
-                                )
+                        for (group in groups) {
+                            item(key = "via-" + group.via.id) { RelatedGroupTitle(group.via, openPage) }
+                            itemsIndexed(group.pages, key = { _, page -> "r-" + page.id }) { row, page ->
+                                RelatedPageRow(page, row > 0, openPage)
                             }
                         }
                         if (related.isEmpty()) {

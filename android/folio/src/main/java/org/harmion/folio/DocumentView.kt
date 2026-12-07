@@ -1,6 +1,8 @@
 package org.harmion.folio
 
 import android.util.LruCache
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -241,6 +243,7 @@ internal fun TableWidget(
     block: Block.Table,
     index: LinkIndex,
     onOpen: (String) -> Unit,
+    onVisibleRow: ((Int, String?) -> Unit)? = null,
     onEdit: (() -> Unit)? = null,
 ) {
     val resolve: (String) -> Page? = { target -> index.resolve(target)?.let(index::page) }
@@ -278,6 +281,12 @@ internal fun TableWidget(
                     modifier =
                         Modifier
                             .fillMaxWidth()
+                            .then(if (onVisibleRow == null) Modifier else Modifier.onGloballyPositioned { coordinates ->
+                                val excerpt = if (coordinates.boundsInWindow().height > 0f) {
+                                    row.cells.joinToString("  ") { unescapeTableCell(it.text) }.trim()
+                                } else null
+                                onVisibleRow(rowIndex, excerpt)
+                            })
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                 ) {
                     for (cellIndex in 0 until columns) {
