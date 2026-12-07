@@ -81,14 +81,22 @@ version_name="$(read_prop versionName "$APP_VERSION_FILE")"
     echo "missing versionName in $APP_VERSION_FILE" >&2
     exit 1
 }
-[[ "$version_name" == "$version" ]] || {
-    echo "tag version $version does not match $APP_VERSION_FILE ($version_name)" >&2
+[[ "$(git rev-parse --is-shallow-repository)" == false ]] || {
+    echo "release builds require full git history for versionCode" >&2
     exit 1
 }
+height=$(git rev-list --count HEAD)
+nightly_args=()
+if [[ "$version" == "$version_name-nightly.$height" ]]; then
+    nightly_args=("-PharmionNightlyName=$version")
+elif [[ "$version_name" != "$version" ]]; then
+    echo "tag version $version does not match $APP_VERSION_FILE ($version_name)" >&2
+    exit 1
+fi
 
 # versionCode must increase across releases of the same app.
-prev_tag="$(git tag --list "${APP_PREFIX}*" --sort=-v:refname | grep -vx "$tag" | head -n 1 || true)"
-if [[ -n "$prev_tag" ]]; then
+prev_tag="$(git tag --list "${APP_PREFIX}*" --sort=-v:refname | grep -vF -- '-nightly.' | grep -vxF "$tag" | head -n 1 || true)"
+if [[ -n "$prev_tag" && ${#nightly_args[@]} == 0 ]]; then
     prev_props="$(git show "$prev_tag:$APP_VERSION_FILE" 2>/dev/null || true)"
     prev_code="$(sed -n 's/^versionCode=//p' <<<"$prev_props" | tail -n 1)"
     if [[ -n "$prev_code" && "$version_code" -le "$prev_code" ]]; then
@@ -96,6 +104,7 @@ if [[ -n "$prev_tag" ]]; then
         exit 1
     fi
 fi
+version_code=$((version_code + 2 * height + 1 - ${#nightly_args[@]}))
 
 work="$(mktemp -d)"
 cleanup() { rm -rf "$work"; }
@@ -232,6 +241,7 @@ done
     HARMION_KEY_ALIAS="$alias_name" \
     HARMION_KEY_PASSWORD="$HARMION_KEY_PASSWORD" \
         gradle --no-daemon ":$APP_MODULE:assembleRelease" \
+            "${nightly_args[@]}" \
             -PharmionNodeCertSha256="$node_cert_sha256" \
             -PharmionRustAbis="$release_abis"
 )

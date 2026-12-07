@@ -51,8 +51,10 @@ android {
         applicationId = "dev.satler.mote"
         minSdk = 29
         targetSdk = 36
-        versionCode = versionProps.getProperty("versionCode").toInt()
-        versionName = versionProps.getProperty("versionName")
+        versionCode = versionProps.getProperty("versionCode").toInt() +
+            2 * (git("rev-list", "--count", "HEAD").toIntOrNull() ?: 0) +
+            if (providers.gradleProperty("harmionNightlyName").isPresent) 0 else 1
+        versionName = providers.gradleProperty("harmionNightlyName").orElse(versionProps.getProperty("versionName")).get()
         buildConfigField("String", "GIT_REVISION", "\"" + gitRevision + "\"")
         buildConfigField("String", "GIT_BRANCH", "\"" + gitBranch + "\"")
         buildConfigField("boolean", "GIT_DIRTY", gitDirty.toString())

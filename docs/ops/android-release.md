@@ -147,3 +147,11 @@ adb install -r target/release/harmion-release.apk
 - `OP_SERVICE_ACCOUNT_TOKEN` を使う場合は、対象Vaultへのread-only権限を付与する。
 - keystore Documentと署名アイテムを読めるサービスアカウントを作り、CIのsecretに保存する。
 - 署名済みAPKと証明書SHA-256をアーティファクトに残す。パスワードやkeystoreはログに出さない。
+
+## Nightly（Android 3アプリ）
+
+main の push に対する CI 成功後、前回そのアプリで公開した nightly からの差分を調べる。初回は3アプリが対象。アプリ固有の Android ディレクトリだけの変更はそのアプリ、SDK・Rust クレート・ロックファイル・署名ビルド設定などの共通入力の変更は3アプリをビルドする。文書だけの変更はスキップする。
+
+タグと Release 名は例として `folio-v0.0.1-nightly.284`。末尾は完全な Git 履歴のコミット数。ビルドごとに固有のタグを使い、同一 applicationId・同一 release 鍵で署名した APK を GitHub Pre-release として配布する。Obtainium のアプリ別設定リンクは [README](../../README.md#androidobtainium) にある。
+
+APK の versionCode は各アプリの version.properties の基準値にコミット数の2倍を足し、正式版・RC・開発版ではさらに1を足す。同じコミットの nightly から正式版へ、また次の main の nightly へ更新できる。過去の正式版へ戻る場合は、その APK の versionCode が低いため上書きできない。正式版のタグ付け時は従来どおり基準値を増やす。

@@ -53,8 +53,10 @@ android {
         applicationId = "dev.satler.harmion"
         minSdk = 29
         targetSdk = 36
-        versionCode = versionProps.getProperty("versionCode").toInt()
-        versionName = versionProps.getProperty("versionName")
+        versionCode = versionProps.getProperty("versionCode").toInt() +
+            2 * (git("rev-list", "--count", "HEAD").toIntOrNull() ?: 0) +
+            if (providers.gradleProperty("harmionNightlyName").isPresent) 0 else 1
+        versionName = providers.gradleProperty("harmionNightlyName").orElse(versionProps.getProperty("versionName")).get()
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

@@ -146,3 +146,33 @@ jobs:
             node --check deploy/cloudflare/src/worker.js
             node --check deploy/cloudflare/src/host-api.js
           '
+
+  nightly-plan:
+    needs: [rust, nix, android, worker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: plan
+        run: |
+          matrix=$(android/scripts/nightly-plan.sh)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  nightly:
+    needs: nightly-plan
+    if: fromJSON(needs.nightly-plan.outputs.matrix).include[0] != null
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.nightly-plan.outputs.matrix) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-android.yml
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+    with:
+      nightly_tag: ${{ matrix.tag }}
