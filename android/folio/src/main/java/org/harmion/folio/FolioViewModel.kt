@@ -16,6 +16,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
@@ -62,7 +63,19 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     /** The screen a page was opened from, used to restore it on Back. */
     enum class Origin { Home, AllPages, Search }
 
+    data class Tab(val key: Long, val page: String?, val history: List<String>)
+    data class ReadingPosition(val scroll: Int, val segment: Int, val start: Int, val end: Int, val excerpt: String)
+
+    private var nextTab = 0L
+    private val positions = mutableMapOf<Pair<Long, String>, ReadingPosition>()
+    fun position(tab: Long?, page: String?) = if (tab != null && page != null) positions[tab to page] else null
+    fun rememberPosition(tab: Long, page: String, position: ReadingPosition) {
+        if (_state.value.tabs.any { it.key == tab }) positions[tab to page] = position
+    }
+
     data class State(
+        val tabs: List<Tab> = emptyList(),
+        val activeTab: Long? = null,
         val status: Status = Status.Connecting,
         val pages: List<Page> = emptyList(),
         val index: LinkIndex = LinkIndex(emptyList()),
@@ -365,8 +378,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val state = _state.value
         cachedIdentity = null
         if (!state.cached) return
+        positions.clear()
         _state.value =
             state.copy(
+                tabs = emptyList(),
+                activeTab = null,
                 pages = emptyList(),
                 index = LinkIndex(emptyList()),
                 cached = false,
@@ -453,6 +469,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun retry() = start(forceAuthorize = _state.value.status == Status.Denied)
 
+
     private suspend fun observeCached(initial: HarmionSession) {
         val identity = withTimeout(STATUS_TIMEOUT_MS) { initial.authorizationIdentity() }
         var connected = initial
@@ -468,10 +485,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             .retryWhen { error, _ ->
                 // A short interruption should neither move the page nor flash the offline banner.
                 val code = (error as? HarmionException)?.code
-                if (code !in SUBSCRIPTION_RETRY_CODES || retries >= 2) return@retryWhen false
-                retries++
+                if (code !in SUBSCRIPTION_RETRY_CODES) return@retryWhen false
+                if (retries >= 2) {
+                    if (code == "reauthorize" || cachedIdentity != identity) return@retryWhen false
+                    publishFailure(code)
+                }
+                retries = (retries + 1).coerceAtMost(6)
                 if (code == "node_unavailable") needsBinding = true
-                delay(500L * retries)
+                delay(500L shl (retries - 1))
                 true
             }
             .collect { event ->
@@ -558,78 +579,19 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 withContext(Dispatchers.Default) { LinkIndex(sorted) }
             }
-        // Read after the graph is built, so a write that landed meanwhile is kept.
-        val state = _state.value
-        val snapshot = sorted to snapshotIndex
-        val openIncoming = state.open?.let { id -> pages.firstOrNull { it.id == id } }
-        val changed =
-            state.editing && state.open != null && state.savedBody != null &&
-                openIncoming != null && openIncoming.body != state.savedBody
-        if (watchedRemote(state) && !state.externalChange) editEpoch++
-        val localOpen = state.open?.let(state.index::page)
-        val mergedPages =
-            if (!changed && localOpen != null) {
-                val openId = state.open
-                // Keep a locally edited body, but take the incoming edit token and
-                // conflict flags: a body restored from the offline cache carries a
-                // token the node may already have retired.
-                snapshot.first.map { incoming ->
-                    if (incoming.id == openId) {
-                        localOpen.copy(
-                            token = incoming.token.ifEmpty { localOpen.token },
-                            conflicts = incoming.conflicts,
-                            deletedConflict = incoming.deletedConflict,
-                        )
-                    } else {
-                        incoming
-                    }
-                }
-            } else {
-                snapshot.first
-            }
-        val mergedIndex =
-            when {
-                mergedPages === snapshot.first -> snapshot.second
-                mergedPages == state.pages -> state.index
-                else -> withContext(Dispatchers.Default) { LinkIndex(mergedPages) }
-            }
-        val openPage = state.open?.let(mergedIndex::page)
-        val openDeleted = state.open != null && state.editing && pages.none { it.id == state.open }
-        if (openDeleted) editEpoch++
-        val stillOpen = !openDeleted && state.open != null && (openPage != null || state.editing)
-        val deleted = openDeleted || (state.open != null && openPage == null && state.editing)
-        val refreshedToken =
-            if (!changed && !openDeleted && state.open != null) {
-                openPage?.token?.ifEmpty { state.editToken }
-            } else {
-                state.editToken
-            }
-        _state.value = state.copy(
-            status = if (live) Status.Ready else state.status,
-            pages = mergedPages,
-            index = mergedIndex,
-            open = if (stillOpen) state.open else null,
-            history =
-                if (stillOpen) {
-                    state.history.filter { mergedIndex.page(it) != null }
-                } else {
-                    emptyList()
-                },
-            editing = if (openDeleted) false else state.editing,
-            draft = if (openDeleted) null else state.draft,
-            savedBody = if (openDeleted) null else state.savedBody,
-            editToken = if (openDeleted) null else refreshedToken,
-            externalChange = state.externalChange || changed,
-            deletedRemotely = state.deletedRemotely || deleted,
-            cached = if (live) false else state.cached || !state.live,
-            live = state.live || live,
-        )
+        val previous = _state.mergePageSnapshot(sorted, snapshotIndex, live) { merged ->
+            withContext(Dispatchers.Default) { LinkIndex(merged) }
+        }
+        if (!live && previous.live) return
+        if ((watchedRemote(previous) && !previous.externalChange) ||
+            (previous.editing && previous.open != null && snapshotIndex.page(previous.open) == null)
+        ) editEpoch++
         // Reopen the last page only once a live snapshot has arrived. Restoring it
         // from disk would show a stale body with a remote-change banner.
         if (live && !startupOpen) {
             startupOpen = true
             val current = _state.value
-            if (current.open == null) {
+            if (current.open == null && current.tabs.isEmpty() && !current.search) {
                 current.recentIds.firstOrNull()?.let { id ->
                     if (current.index.page(id) != null) open(id)
                 }
@@ -704,11 +666,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         }
         val state = _state.value
         if (status == Status.Denied) {
+            positions.clear()
             // A denial or expired approval ends this principal's reads; do not keep
             // showing what the previous grant allowed.
             _state.value =
                 state.copy(
                     status = status,
+                    tabs = emptyList(),
+                    activeTab = null,
                     pages = emptyList(),
                     index = LinkIndex(emptyList()),
                     cached = false,
@@ -771,6 +736,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeAllPages() {
+        val current = _state.value
+        if (current.open == null && current.activeTab != null) {
+            closeTab(current.activeTab)
+            return
+        }
         _state.value =
             _state.value.copy(
                 allPages = false,
@@ -786,11 +756,80 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(sync = false)
     }
 
+    private fun leaveForTab(action: () -> Unit) {
+        val state = _state.value
+        if (state.finishing || state.creating || state.deleting || state.externalChange) return
+        val page = state.current
+        val draft = state.draft
+        val token = state.editToken
+        if (page == null || draft == null || token == null || bodyEqualsPage(draft, page.body)) {
+            action()
+            return
+        }
+        debounceJob?.cancel()
+        _state.value = state.copy(finishing = true)
+        viewModelScope.launch {
+            val pending = pendingDrafts[page.id]
+            val saved = if (!state.live && pending?.body == draft) {
+                withContext(Dispatchers.IO) { drafts.save(pending) }
+            } else {
+                save(page.id, token, draft, retryToken = true)
+            }
+            if (_state.value.activeTab != state.activeTab || _state.value.open != page.id) return@launch
+            _state.value = _state.value.copy(finishing = false, saveFailed = !saved)
+            if (saved) action()
+        }
+    }
+
+    fun newTab() = leaveForTab {
+        startupOpen = true
+        finishToHome()
+        val tab = Tab(++nextTab, null, emptyList())
+        val state = _state.value
+        _state.value = state.copy(tabs = state.tabs + tab, activeTab = tab.key, search = true)
+    }
+
+    private fun showTab(tab: Tab?) {
+        finishToHome()
+        if (tab == null) return
+        val state = _state.value
+        _state.value = state.copy(activeTab = tab.key, search = tab.page == null)
+        if (tab.page != null && state.index.page(tab.page) != null) {
+            openInternal(tab.page, Origin.Home)
+            _state.value = _state.value.copy(history = tab.history, tabs = state.tabs)
+        } else {
+            openSearch()
+        }
+    }
+
+    fun selectTab(key: Long) {
+        if (key == _state.value.activeTab) return
+        leaveForTab { showTab(_state.value.tabs.find { it.key == key }) }
+    }
+
+    fun closeTab(key: Long) {
+        fun remove() {
+            val state = _state.value
+            val index = state.tabs.indexOfFirst { it.key == key }
+            if (index < 0) return
+            val tabs = state.tabs.filterNot { it.key == key }
+            _state.value = state.copy(tabs = tabs)
+            positions.keys.removeAll { it.first == key }
+            if (state.activeTab == key) showTab(tabs.getOrNull(index) ?: tabs.lastOrNull())
+        }
+        if (_state.value.activeTab == key) leaveForTab(::remove) else remove()
+    }
+
     fun openSearch() {
         _state.value = _state.value.copy(search = true, searchQuery = "")
     }
 
     fun closeSearch() {
+        val current = _state.value
+        if (current.open == null && current.activeTab != null) {
+            closeTab(current.activeTab)
+            return
+        }
         _state.value =
             _state.value.copy(
                 search = false,
@@ -1034,9 +1073,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 null
             }
+        val tab = state.activeTab ?: ++nextTab
+        val history = pushHistory(state.open, id, state.history)
+        val current = Tab(tab, id, history)
         _state.value = state.copy(
+            activeTab = tab,
+            tabs = if (state.activeTab == null) state.tabs + current else state.tabs.map { if (it.key == tab) current else it },
             open = id,
-            history = pushHistory(state.open, id, state.history),
+            history = history,
             origin = origin ?: state.origin,
             editing = true,
             draft = pendingBody ?: page.body,
@@ -1310,6 +1354,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         editEpoch++
         _state.value =
             _state.value.copy(
+                activeTab = null,
                 open = null,
                 history = emptyList(),
                 origin = Origin.Home,
@@ -2001,23 +2046,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 null
             }
         if (page == null) {
-            _state.value = state.copy(
-                open = null,
-                history = emptyList(),
-                editing = false,
-                draft = null,
-                savedBody = null,
-                editToken = null,
-                saving = false,
-                finishing = false,
-                saveFailed = false,
-                externalChange = false,
-                deletedRemotely = false,
-                search = state.origin == Origin.Search,
-                allPages = state.origin == Origin.AllPages,
-            )
+            _state.value = returnToTabOrigin(state)
         } else {
             _state.value = state.copy(
+                tabs = state.tabs.map { if (it.key == state.activeTab) it.copy(page = page.id, history = state.history.dropLast(1)) else it },
                 open = page.id,
                 history = state.history.dropLast(1),
                 editing = true,
@@ -2081,6 +2113,8 @@ internal fun afterDeletion(
     val pages = state.pages.filterNot { it.id == id }
     val keepOpen = state.open != null && state.open != id
     return state.copy(
+        tabs = state.tabs.filterNot { it.page == id }.map { it.copy(history = it.history.filterNot { entry -> entry == id }) },
+        activeTab = if (state.open == id) null else state.activeTab,
         pages = pages,
         index = index,
         open = if (keepOpen) state.open else null,
@@ -2099,3 +2133,79 @@ internal fun afterDeletion(
         deleteFailed = false,
     )
 }
+
+
+/** Retry a merge when the editor or tab changes while its index is being built. */
+internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
+    pages: List<Page>,
+    snapshotIndex: LinkIndex,
+    live: Boolean,
+    buildIndex: suspend (List<Page>) -> LinkIndex,
+): FolioViewModel.State =
+    getAndUpdate { state ->
+        if (!live && state.live) return@getAndUpdate state
+        val openIncoming = state.open?.let { id -> snapshotIndex.page(id) }
+        val changed =
+            state.editing && state.open != null && state.savedBody != null &&
+                openIncoming != null && openIncoming.body != state.savedBody
+        val localOpen = state.open?.let(state.index::page)
+        val mergedPages =
+            if (!changed && localOpen != null) {
+                val openId = state.open
+                // Keep a locally edited body, but take the incoming edit token and
+                // conflict flags: a body restored from the offline cache carries a
+                // token the node may already have retired.
+                pages.map { incoming ->
+                    if (incoming.id == openId) {
+                        localOpen.copy(
+                            token = incoming.token.ifEmpty { localOpen.token },
+                            conflicts = incoming.conflicts,
+                            deletedConflict = incoming.deletedConflict,
+                        )
+                    } else {
+                        incoming
+                    }
+                }
+            } else {
+                pages
+            }
+        val mergedIndex =
+            when {
+                mergedPages == pages -> snapshotIndex
+                mergedPages == state.pages -> state.index
+                else -> buildIndex(mergedPages)
+            }
+        val openPage = state.open?.let(mergedIndex::page)
+        val openDeleted = state.open != null && state.editing && openPage == null
+        val stillOpen = !openDeleted && state.open != null && (openPage != null || state.editing)
+
+        val refreshedToken =
+            if (!changed && !openDeleted && state.open != null) {
+                openPage?.token?.ifEmpty { state.editToken }
+            } else {
+                state.editToken
+            }
+        state.copy(
+            status = if (live) FolioViewModel.Status.Ready else state.status,
+            pages = mergedPages,
+            index = mergedIndex,
+            tabs = state.tabs.filter { it.page == null || mergedIndex.page(it.page) != null }
+                .map { tab -> tab.copy(history = tab.history.filter { mergedIndex.page(it) != null }) },
+            activeTab = if (openDeleted) null else state.activeTab,
+            open = if (stillOpen) state.open else null,
+            history =
+                if (stillOpen) {
+                    state.history.filter { mergedIndex.page(it) != null }
+                } else {
+                    emptyList()
+                },
+            editing = if (openDeleted) false else state.editing,
+            draft = if (openDeleted) null else state.draft,
+            savedBody = if (openDeleted) null else state.savedBody,
+            editToken = if (openDeleted) null else refreshedToken,
+            externalChange = state.externalChange || changed,
+            deletedRemotely = state.deletedRemotely || openDeleted,
+            cached = if (live) false else state.cached || !state.live,
+            live = state.live || live,
+        )
+    }
