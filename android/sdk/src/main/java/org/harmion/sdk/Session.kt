@@ -363,8 +363,23 @@ class HarmionSession internal constructor(
                 "the node did not register this app as an approved caller",
             )
         }
-        installCredentials(stored)
-        store.clearPendingApproval()
+        withContext(NonCancellable) {
+            // Refresh reads the saved credentials. Retire the old client before replacing them.
+            val previous = store.load()?.identity()
+            if (previous != null && previous.matches(connection) && previous.clientId != stored.clientId) {
+                try {
+                    callAuthorized(previous) { handle ->
+                        nativeReply(HarmionNative.callRaw(handle, "revoke-self", "")) { Unit }
+                    }
+                } catch (error: HarmionException) {
+                    if (error.code != "http_401") {
+                        android.util.Log.w("HarmionSession", "Previous grant revocation failed: ${error.code}")
+                    }
+                }
+            }
+            installCredentials(stored)
+            store.clearPendingApproval()
+        }
         return Authorization(
             clientId = stored.clientId,
             accessToken = stored.accessToken,
@@ -955,19 +970,22 @@ class HarmionSession internal constructor(
     }
 
     private suspend fun <T> authed(expected: AuthorizationIdentity? = null, block: (Long) -> T): T =
-        serialized {
-            ensureRunning()
-            val first = readyAuthorization(expected)
+        serialized { callAuthorized(expected, block) }
+
+    // Caller holds sessionMutex (including authorize's credential replacement).
+    private suspend fun <T> callAuthorized(expected: AuthorizationIdentity?, block: (Long) -> T): T {
+        ensureRunning()
+        val first = readyAuthorization(expected)
+        currentCoroutineContext().ensureActive()
+        return try {
+            block(ensureHandle(first))
+        } catch (error: HarmionException) {
+            if (error.code != "http_401") throw error
+            val second = refreshAfterFailure(first.stored.identity(), first.stored.accessToken)
             currentCoroutineContext().ensureActive()
-            try {
-                block(ensureHandle(first))
-            } catch (error: HarmionException) {
-                if (error.code != "http_401") throw error
-                val second = refreshAfterFailure(first.stored.identity(), first.stored.accessToken)
-                currentCoroutineContext().ensureActive()
-                block(ensureHandle(second))
-            }
+            block(ensureHandle(second))
         }
+    }
 
     private fun connect(auth: CheckedAuthorization): Long =
         nativeReply(
