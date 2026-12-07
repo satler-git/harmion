@@ -75,7 +75,7 @@ class LivePreviewTest {
     @Test
     fun `list and quote markers render on inactive lines`() {
         assertEquals(
-            "・ item\n1. first\nquote\nx",
+            "● item\n1. first\nquote\nx",
             transformed("- item\n1. first\n> quote\nx").text.text,
         )
     }
@@ -96,7 +96,7 @@ class LivePreviewTest {
 
     @Test
     fun `an indented list keeps its indent`() {
-        assertEquals("  ・ nested\nx", transformed("  - nested\nx").text.text)
+        assertEquals("  ● nested\nx", transformed("  - nested\nx").text.text)
     }
 
     @Test
@@ -135,7 +135,7 @@ class LivePreviewTest {
         val folded =
             livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("・ a …\n- d", folded.text.text)
+        assertEquals("● a …\n- d", folded.text.text)
     }
 
     @Test
@@ -144,7 +144,7 @@ class LivePreviewTest {
         val folded =
             livePreview(TextFieldValue(source, TextRange(2)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("- a …\n・ c", folded.text.text)
+        assertEquals("- a …\n● c", folded.text.text)
     }
 
     @Test
@@ -153,7 +153,7 @@ class LivePreviewTest {
         val folded =
             livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("・ a\n- b", folded.text.text)
+        assertEquals("● a\n- b", folded.text.text)
     }
 
     @Test
@@ -165,7 +165,7 @@ class LivePreviewTest {
                 TextFieldValue(source, TextRange(cursor)),
                 foldedStarts = setOf(source.indexOf("1. beta")),
             ).filter(AnnotatedString(source))
-        assertEquals("・ alpha\n1. beta …\n・ epsilon\nlink", folded.text.text)
+        assertEquals("● alpha\n1. beta …\n● epsilon\nlink", folded.text.text)
     }
 
     @Test

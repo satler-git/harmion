@@ -359,6 +359,7 @@ pub enum InlineKind {
     Link,
     Marker,
     Hidden,
+    WebLink,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -385,6 +386,7 @@ pub fn inline_spans(text: String) -> Vec<InlineSpan> {
                 core::InlineKind::Text => InlineKind::Text,
                 core::InlineKind::Code => InlineKind::Code,
                 core::InlineKind::Link => InlineKind::Link,
+                core::InlineKind::WebLink => InlineKind::WebLink,
                 core::InlineKind::Marker => InlineKind::Marker,
                 core::InlineKind::Hidden => InlineKind::Hidden,
             },
@@ -1035,6 +1037,11 @@ pub fn daily_date(
 #[uniffi::export]
 pub fn is_fence_line(line: String) -> bool {
     core::is_fence_line(&line)
+}
+
+#[uniffi::export]
+pub fn closes_code_fence(opening: String, closing: String) -> bool {
+    core::closes_code_fence(&opening, &closing)
 }
 
 #[uniffi::export]

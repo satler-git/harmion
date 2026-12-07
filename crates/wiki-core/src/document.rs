@@ -335,6 +335,11 @@ fn fence_open(content: &str) -> Option<FenceOpen<'_>> {
     })
 }
 
+/// Whether a closing line matches the marker and width of this opening line.
+pub fn closes_code_fence(opening: &str, closing: &str) -> bool {
+    fence_open(opening).is_some_and(|open| is_closing_fence(closing, open.ch, open.len))
+}
+
 fn is_closing_fence(content: &str, ch: char, len: usize) -> bool {
     let trimmed = content.trim_start_matches([' ', '\t']).trim_end();
     let count = trimmed.chars().take_while(|c| *c == ch).count();

@@ -90,6 +90,40 @@ class CodeHighlightTest {
     }
 
     @Test
+    fun `inactive code hides fence rows and keeps authored blank lines`() {
+        val text = "```js\nconst n = 1;\n\n```\n"
+        val visual = CodeStyle("js", hideFences = true).filter(AnnotatedString(text))
+        assertEquals("const n = 1;\n", visual.text.text)
+        for (offset in 0..visual.text.length) {
+            val source = visual.offsetMapping.transformedToOriginal(offset)
+            assertEquals(offset, visual.offsetMapping.originalToTransformed(source))
+        }
+    }
+
+    @Test
+    fun `editing shows the closing fence without the document separator`() {
+        val style = CodeStyle("js", hideFences = false)
+        val complete = "```js\n  x\n\n```"
+        val result = style.filter(AnnotatedString("$complete\n"))
+        assertEquals(complete, result.text.text)
+        assertEquals(complete.length, result.offsetMapping.originalToTransformed(complete.length + 1))
+        val unfinished = "```js\n  x\n\n"
+        assertEquals(unfinished, style.filter(AnnotatedString(unfinished)).text.text)
+    }
+
+    @Test
+    fun `unterminated blocks display literal fence-like lines`() {
+        for (last in listOf("```", "~~~~", "```` literal")) {
+            val body = "x\n$last\n"
+            val source = "````rust\n$body"
+            assertEquals(body, source.substring(codeDisplayRange(source, hideFences = true)))
+            assertEquals(source, source.substring(codeDisplayRange(source, hideFences = false)))
+        }
+        val closed = "````rust\r\nx\r\n\r\n`````\r\n"
+        assertEquals("x\r\n", closed.substring(codeDisplayRange(closed, hideFences = true)))
+    }
+
+    @Test
     fun `the transformation keeps the text and offsets`() {
         val text = "let x = 1\n"
         val transformed = CodeStyle("rust").filter(AnnotatedString(text))

@@ -106,7 +106,7 @@ data class TableCell(val text: String, val start: Int, val end: Int)
 typealias TableAlignment = Alignment
 
 /** One inline span of a text run. Markers are syntax; Hidden is link syntax. */
-enum class InlineKind { TEXT, CODE, LINK, MARKER, HIDDEN }
+enum class InlineKind { TEXT, CODE, LINK, MARKER, HIDDEN, WEB_LINK }
 
 data class InlineSpan(
     val start: Int,

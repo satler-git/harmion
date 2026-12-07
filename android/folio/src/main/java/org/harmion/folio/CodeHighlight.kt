@@ -12,6 +12,8 @@ import dev.snipme.highlights.model.ColorHighlight
 import dev.snipme.highlights.model.SyntaxLanguage
 import dev.snipme.highlights.model.SyntaxTheme
 
+private const val MAX_HIGHLIGHT_CHARS = 64 * 1024
+
 /**
  * Highlights fenced code with the Apache-2.0 `dev.snipme:highlights` engine.
  * It is a small Kotlin lexer with grammars for the languages below, so Folio
@@ -22,6 +24,7 @@ import dev.snipme.highlights.model.SyntaxTheme
  * itself is not coloured as code.
  */
 fun highlightCode(text: String, language: String): AnnotatedString {
+    if (text.length > MAX_HIGHLIGHT_CHARS) return AnnotatedString(text)
     if (isLedgerLanguage(language)) return highlightLedger(text)
     val syntax = syntaxLanguage(language) ?: return AnnotatedString(text)
     val highlights =
@@ -114,21 +117,35 @@ private val FOLIO_THEME =
 /** Highlights a code field without changing its text or cursor offsets. */
 class CodeStyle(
     private val language: String,
-    private val hideFences: Boolean = false,
+    private val hideFences: Boolean? = null,
 ) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {
         val highlighted = highlightCode(text.text, language)
-        if (!hideFences) return TransformedText(highlighted, OffsetMapping.Identity)
-        val builder = AnnotatedString.Builder(highlighted)
-        val openingEnd = text.indexOf('\n').let { if (it < 0) text.length else it }
-        val closingStart = text.lastIndexOf('\n', text.trimEnd('\n', '\r').lastIndex) + 1
-        val fence = SpanStyle(color = Color.Transparent)
-        if (isFenceLine(text.substring(0, openingEnd))) builder.addStyle(fence, 0, openingEnd)
-        if (closingStart > openingEnd && isFenceLine(text.substring(closingStart).trimEnd('\n', '\r'))) {
-            builder.addStyle(fence, closingStart, text.length)
-        }
-        return TransformedText(builder.toAnnotatedString(), OffsetMapping.Identity)
+        if (hideFences == null) return TransformedText(highlighted, OffsetMapping.Identity)
+        val range = codeDisplayRange(text.text, hideFences)
+        val body = highlighted.subSequence(range.first, range.last + 1)
+        return TransformedText(body, object : OffsetMapping {
+            override fun originalToTransformed(offset: Int) = (offset - range.first).coerceIn(0, body.length)
+            override fun transformedToOriginal(offset: Int) = range.first + offset
+        })
     }
+}
+
+internal fun codeDisplayRange(source: String, hideFences: Boolean): IntRange {
+    val opening = source.indexOf('\n')
+    if (opening < 0 || !isFenceLine(source.substring(0, opening))) return source.indices
+    val last = source.indexOfLast { it != '\r' && it != '\n' } + 1
+    val closing = source.lastIndexOf('\n', last - 1) + 1
+    val hasClosingFence = closing > opening && org.harmion.folio.core.closesCodeFence(
+        source.substring(0, opening), source.substring(closing, last),
+    )
+    // The separator after a completed block belongs to the document layout.
+    if (!hideFences) return 0 until (if (hasClosingFence) last else source.length)
+    val end = if (hasClosingFence) {
+        val separator = if (closing >= 2 && source[closing - 2] == '\r') 2 else 1
+        (closing - separator).coerceAtLeast(opening + 1)
+    } else source.length
+    return opening + 1 until end
 }
 
 private fun isLedgerLanguage(language: String): Boolean =

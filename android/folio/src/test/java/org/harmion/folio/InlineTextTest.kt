@@ -40,6 +40,16 @@ class InlineTextTest {
     }
 
     @Test
+    fun `web links keep their authored labels and browser destinations`() {
+        val rendered = inlineText("🔗 [仕様](https://example.net/a) https://example.org/。", ::resolve) {}
+        assertEquals("🔗 仕様 https://example.org/。", rendered.text)
+        val urls = rendered.getLinkAnnotations(0, rendered.length).map {
+            (it.item as androidx.compose.ui.text.LinkAnnotation.Url).url
+        }
+        assertEquals(listOf("https://example.net/a", "https://example.org/"), urls)
+    }
+
+    @Test
     fun `syntax markers are not rendered`() {
         assertEquals("a bold code", inlineText("a **bold** `code`", ::resolve) {}.text)
     }

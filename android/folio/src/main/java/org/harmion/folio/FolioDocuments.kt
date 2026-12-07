@@ -86,6 +86,7 @@ object FolioDocuments {
                 kind = when (span.kind) {
                     CoreInlineKind.TEXT -> InlineKind.TEXT
                     CoreInlineKind.CODE -> InlineKind.CODE
+                    CoreInlineKind.WEB_LINK -> InlineKind.WEB_LINK
                     CoreInlineKind.LINK -> InlineKind.LINK
                     CoreInlineKind.MARKER -> InlineKind.MARKER
                     CoreInlineKind.HIDDEN -> InlineKind.HIDDEN

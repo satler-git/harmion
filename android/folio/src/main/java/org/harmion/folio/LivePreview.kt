@@ -32,9 +32,11 @@ fun livePreview(
     foldedStarts: Set<Int> = emptySet(),
     inlineSpans: List<InlineSpan> = emptyList(),
     textSize: BodyTextSize = BodyTextSize.Medium,
+    missingLinks: Set<String> = emptySet(),
 ): VisualTransformation =
     LivePreview(
         activeLines = if (focused) activeLines(value) else emptySet(),
+        missingLinks = missingLinks,
         composing = value.composition != null,
         foldedStarts = foldedStarts,
         textSize = textSize,
@@ -81,7 +83,7 @@ private fun blockMarker(
         return BlockMarker(
             lineStart + marker.range.first,
             lineStart + match.range.last + 1,
-            "・ ",
+            "● ",
         )
     }
     LIST_ORDERED.find(line)?.let { match ->
@@ -150,6 +152,7 @@ internal val editorLineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.C
 private class LivePreview(
     private val activeLines: Set<Int>,
     private val composing: Boolean,
+    private val missingLinks: Set<String>,
     private val foldedStarts: Set<Int>,
     private val textSize: BodyTextSize,
     private val inlineSpans: List<InlineSpan>,
@@ -284,7 +287,7 @@ private class LivePreview(
                 }
                 contentStart = block.end
             }
-            val pieces = spanPieces(source, inlineSpans, contentStart, lineEnd, active)
+            val pieces = spanPieces(source, inlineSpans, contentStart, lineEnd, active, missingLinks)
             var contentVisibleStart = -1
             var contentVisibleEnd = -1
             for (piece in pieces) {
@@ -341,6 +344,14 @@ private class LivePreview(
                     lineVisibleStart,
                     visible,
                 )
+            }
+            if (block?.visible != null && visible > lineVisibleStart) {
+                val level = line.takeWhile { it == ' ' || it == '\t' }.sumOf { if (it == '\t') 2L else 1L }
+                val leading = level * textSize.bodySp / 3f
+                val marker = (block.visible.length * textSize.bodySp * 0.6f)
+                builder.addStyle(ParagraphStyle(lineHeight = (textSize.bodySp + 4).sp, lineHeightStyle = editorLineHeightStyle, textIndent = TextIndent(
+                    firstLine = leading.sp, restLine = (leading * 2 + marker).sp,
+                )), lineVisibleStart, visible)
             }
             // A quote line starts right of the group's bar, whether the raw `>`
             // is shown (cursor line) or hidden. restLine keeps wrapped lines
@@ -412,6 +423,7 @@ private fun spanPieces(
     start: Int,
     end: Int,
     active: Boolean,
+    missingLinks: Set<String>,
 ): List<Piece> {
     val pieces = mutableListOf<Piece>()
     var cursor = start
@@ -433,7 +445,8 @@ private fun spanPieces(
                         else -> null
                     }
                 InlineKind.CODE -> CODE
-                InlineKind.LINK -> if (span.bold) LINK_BOLD else LINK
+                InlineKind.WEB_LINK -> if (span.bold) LINK_BOLD else LINK
+                InlineKind.LINK -> if (span.target in missingLinks) MARKER else if (span.bold) LINK_BOLD else LINK
                 InlineKind.MARKER -> MARKER
                 InlineKind.HIDDEN -> null
             }

@@ -144,16 +144,27 @@ pub fn is_fence_line(line: &str) -> bool {
 
 /// The body of a fenced block, without its opening and closing fence lines.
 pub fn code_fence_body(text: &str) -> String {
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if lines.first().is_some_and(|line| is_fence_line(line)) {
-        lines.remove(0);
+    let Some((opening, body)) = text.split_once('\n') else {
+        return if is_fence_line(text) {
+            String::new()
+        } else {
+            text.to_owned()
+        };
+    };
+    if !is_fence_line(opening) {
+        return text.to_owned();
     }
-    if let Some(last) = lines.iter().rposition(|line| !line.trim().is_empty())
-        && is_fence_line(lines[last])
-    {
-        lines.truncate(last);
+    let last = body.trim_end_matches(['\r', '\n']);
+    let closing = last.rsplit_once('\n').map_or(last, |(_, line)| line);
+    if !crate::closes_code_fence(opening, closing) {
+        return body.to_owned();
     }
-    lines.join("\n").trim_end_matches('\n').to_owned()
+    let before = &last[..last.len() - closing.len()];
+    before
+        .strip_suffix("\r\n")
+        .or_else(|| before.strip_suffix('\n'))
+        .unwrap_or(before)
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -163,6 +174,8 @@ mod fence_tests {
     #[test]
     fn extracts_the_body_without_fences() {
         assert_eq!(code_fence_body("```rust\nx\n```"), "x");
+        assert_eq!(code_fence_body("````rust\nx\n```\n"), "x\n```\n");
+        assert_eq!(code_fence_body("~~~\r\nx\r\n\r\n~~~~\r\n"), "x\r\n");
         assert!(is_fence_line("  ~~~"));
         assert!(!is_fence_line("x"));
     }

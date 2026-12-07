@@ -12,6 +12,7 @@ pub enum InlineKind {
     Link,
     Marker,
     Hidden,
+    WebLink,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,9 +187,13 @@ fn parse_range(
                 continue;
             }
         }
-        if chars[i].ch == '`'
-            && let Some(close) = find_char(chars, i + 1, end, '`')
-        {
+        if chars[i].ch == '`' {
+            let inner = backticks_end(chars, i, end);
+            let width = inner - i;
+            let Some(close) = matching_backticks(chars, inner, end, width) else {
+                i = inner;
+                continue;
+            };
             flush(out, line, base, chars, plain, i, bold, italic);
             push(
                 out,
@@ -196,7 +201,7 @@ fn parse_range(
                 base,
                 chars,
                 i,
-                i + 1,
+                inner,
                 InlineKind::Marker,
                 false,
                 false,
@@ -206,7 +211,7 @@ fn parse_range(
                 line,
                 base,
                 chars,
-                i + 1,
+                inner,
                 close,
                 InlineKind::Code,
                 false,
@@ -218,12 +223,12 @@ fn parse_range(
                 base,
                 chars,
                 close,
-                close + 1,
+                close + width,
                 InlineKind::Marker,
                 false,
                 false,
             );
-            i = close + 1;
+            i = close + width;
             plain = i;
             continue;
         }
@@ -328,6 +333,46 @@ fn parse_range(
             plain = i;
             continue;
         }
+        if let Some((label_start, label_end, next, target)) = web_link(line, chars, i, end) {
+            flush(out, line, base, chars, plain, i, bold, italic);
+            push(
+                out,
+                line,
+                base,
+                chars,
+                i,
+                label_start,
+                InlineKind::Marker,
+                false,
+                false,
+            );
+            push(
+                out,
+                line,
+                base,
+                chars,
+                label_start,
+                label_end,
+                InlineKind::WebLink,
+                bold,
+                italic,
+            );
+            out.last_mut().unwrap().target = Some(target);
+            push(
+                out,
+                line,
+                base,
+                chars,
+                label_end,
+                next,
+                InlineKind::Hidden,
+                false,
+                false,
+            );
+            i = next;
+            plain = i;
+            continue;
+        }
         if (chars[i].ch == '*' || chars[i].ch == '_')
             && !(chars[i].ch == '*' && i + 1 < end && chars[i + 1].ch == '*')
         {
@@ -377,6 +422,72 @@ fn parse_range(
     flush(out, line, base, chars, plain, end, bold, italic);
 }
 
+// Return the visible label, consumed source range and validated browser destination.
+fn web_link(
+    line: &str,
+    chars: &[Ch],
+    i: usize,
+    end: usize,
+) -> Option<(usize, usize, usize, String)> {
+    let markdown = chars[i].ch == '[';
+    let (label_end, start) = if markdown {
+        let close = find_char(chars, i + 1, end, ']')?;
+        if close == i + 1 || close + 2 >= end || chars[close + 1].ch != '(' {
+            return None;
+        }
+        (close, close + 2)
+    } else {
+        if !matches!(chars[i].ch, 'h' | 'H') {
+            return None;
+        }
+        (i, i)
+    };
+    let tail = &line.as_bytes()[chars[start].byte..];
+    if ![b"https://".as_slice(), b"http://"].iter().any(|scheme| {
+        tail.get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+    }) {
+        return None;
+    }
+    let mut pos = start;
+    let mut depth = 0;
+    while pos < end {
+        let c = chars[pos].ch;
+        if c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '<' | '>' | '"' | '`' | '。' | '、' | '」' | '）')
+        {
+            break;
+        }
+        if c == '(' {
+            depth += 1;
+        }
+        if c == ')' {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+        }
+        pos += 1;
+    }
+    if markdown {
+        if pos >= end || chars[pos].ch != ')' {
+            return None;
+        }
+    } else {
+        while pos > start && matches!(chars[pos - 1].ch, '.' | ',' | '!' | '?' | ':' | ';') {
+            pos -= 1;
+        }
+    }
+    let target = slice(line, chars, start, pos);
+    url::Url::parse(&target).ok()?.host_str()?;
+    Some(if markdown {
+        (i + 1, label_end, pos + 1, target)
+    } else {
+        (i, pos, pos, target)
+    })
+}
+
 fn link_open_at(chars: &[Ch], i: usize, end: usize) -> Option<(usize, usize)> {
     if chars[i].ch == '[' && i + 1 < end && chars[i + 1].ch == '[' {
         Some((i, i + 2))
@@ -392,6 +503,20 @@ fn slice(line: &str, chars: &[Ch], start: usize, end: usize) -> String {
     let from = chars.get(start).map_or(line.len(), |c| c.byte);
     let to = chars.get(end).map_or(line.len(), |c| c.byte);
     line[from..to].to_owned()
+}
+
+fn backticks_end(chars: &[Ch], start: usize, end: usize) -> usize {
+    (start..end).find(|&i| chars[i].ch != '`').unwrap_or(end)
+}
+
+fn matching_backticks(chars: &[Ch], mut pos: usize, end: usize, width: usize) -> Option<usize> {
+    while let Some(start) = find_char(chars, pos, end, '`') {
+        pos = backticks_end(chars, start, end);
+        if pos - start == width {
+            return Some(start);
+        }
+    }
+    None
 }
 
 fn find_char(chars: &[Ch], from: usize, end: usize, needle: char) -> Option<usize> {
@@ -490,6 +615,18 @@ mod tests {
     }
 
     #[test]
+    fn code_runs_match_their_opening_width() {
+        assert_eq!(
+            kinds("``a ` https://example.org ``"),
+            vec![
+                (InlineKind::Marker, "``"),
+                (InlineKind::Code, "a ` https://example.org "),
+                (InlineKind::Marker, "``"),
+            ]
+        );
+    }
+
+    #[test]
     fn links_keep_the_target_and_label() {
         let spans = inline_spans("[[A|B]]");
         assert_eq!(spans[0].kind, InlineKind::Marker);
@@ -573,5 +710,30 @@ mod embed_link_tests {
             .find(|span| span.kind == InlineKind::Link)
             .unwrap();
         assert_eq!(link.target.as_deref(), Some("A"));
+    }
+}
+
+#[cfg(test)]
+mod web_link_tests {
+    use super::*;
+
+    #[test]
+    fn links_preserve_labels_unicode_offsets_and_code() {
+        let text = "資料 [仕様](https://example.org/a_(b)) と https://example.org/道。 `https://example.org/code`";
+        let links: Vec<_> = inline_spans(text)
+            .into_iter()
+            .filter(|span| span.kind == InlineKind::WebLink)
+            .map(|span| (&text[span.start..span.end], span.target.unwrap()))
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                ("仕様", "https://example.org/a_(b)".to_owned()),
+                (
+                    "https://example.org/道",
+                    "https://example.org/道".to_owned()
+                )
+            ]
+        );
     }
 }

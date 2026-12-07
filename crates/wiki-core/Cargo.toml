@@ -9,4 +9,5 @@ publish = false
 workspace = true
 
 [dependencies]
+url = "2.5.8"
 unicode-normalization = "0.1"

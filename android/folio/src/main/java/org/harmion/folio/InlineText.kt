@@ -34,6 +34,9 @@ fun inlineText(
                             background = FolioColors.Surface2,
                         ),
                     ) { append(chunk) }
+                InlineKind.WEB_LINK -> withLink(LinkAnnotation.Url(requireNotNull(span.target))) {
+                    withStyle(SpanStyle(color = FolioColors.Primary, textDecoration = TextDecoration.Underline)) { append(chunk) }
+                }
                 InlineKind.LINK -> appendLink(span, chunk, resolve, onOpen)
                 InlineKind.TEXT -> {
                     val style =
