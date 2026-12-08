@@ -1,15 +1,20 @@
 package org.harmion.mote
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.ImageDecoder
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,6 +28,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.harmion.sdk.Requests
 import java.io.File
@@ -75,6 +81,55 @@ internal class MotePhotos(private val context: Context) {
     }
 
     fun remove(id: String) { file(id).delete() }
+
+    /**
+     * Put the original image on the clipboard as a content URI. Apps that paste read the
+     * original bytes through the camera FileProvider instead of a re-encoded preview.
+     */
+    fun copyImage(bytes: ByteArray, media: String?): Boolean {
+        val type = (media?.substringBefore(';') ?: sniffImageMedia(bytes))
+            ?.lowercase() ?: return false
+        val dir = File(context.cacheDir, "mote-clipboard").apply { mkdirs() }
+        val file = File(dir, "image-" + Requests.randomIdHex() + "." + extensionOf(type))
+        file.writeBytes(bytes)
+        val uri = FileProvider.getUriForFile(context, context.packageName + ".camera", file)
+        val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return false
+        clipboard.setPrimaryClip(ClipData.newUri(context.contentResolver, "Mote", uri))
+        dir.listFiles()?.filter { it != file }?.forEach { it.delete() }
+        return true
+    }
+}
+
+private fun extensionOf(media: String): String = when (media) {
+    "image/png" -> "png"
+    "image/jpeg" -> "jpg"
+    "image/gif" -> "gif"
+    "image/webp" -> "webp"
+    "image/heic", "image/heif" -> "heic"
+    "image/avif" -> "avif"
+    "image/bmp" -> "bmp"
+    else -> "img"
+}
+
+private fun sniffImageMedia(bytes: ByteArray): String? {
+    fun startsWith(vararg values: Int): Boolean =
+        bytes.size >= values.size && values.indices.all { (bytes[it].toInt() and 0xff) == values[it] }
+
+    fun ascii(offset: Int, length: Int): String =
+        if (bytes.size >= offset + length) String(bytes, offset, length, Charsets.US_ASCII) else ""
+
+    return when {
+        startsWith(0x89, 0x50, 0x4e, 0x47) -> "image/png"
+        startsWith(0xff, 0xd8, 0xff) -> "image/jpeg"
+        startsWith(0x47, 0x49, 0x46, 0x38) -> "image/gif"
+        ascii(0, 4) == "RIFF" && ascii(8, 4) == "WEBP" -> "image/webp"
+        ascii(4, 4) == "ftyp" -> when (ascii(8, 4)) {
+            "avif", "avis" -> "image/avif"
+            "heic", "heix", "hevc", "hevx", "mif1", "msf1" -> "image/heic"
+            else -> null
+        }
+        else -> null
+    }
 }
 
 @Composable
@@ -123,7 +178,13 @@ internal fun PhotoToggle(open: Boolean, enabled: Boolean, toggle: () -> Unit) {
 }
 
 @Composable
-internal fun CapturePhoto(id: String, draft: Boolean, ready: Boolean, mote: MoteViewModel = viewModel()) {
+internal fun CapturePhoto(
+    id: String,
+    draft: Boolean,
+    ready: Boolean,
+    onClick: (() -> Unit)? = null,
+    mote: MoteViewModel = viewModel(),
+) {
     val bitmap by produceState<android.graphics.Bitmap?>(null, id, draft, ready) {
         value = withContext(Dispatchers.IO) {
             try {
@@ -138,7 +199,39 @@ internal fun CapturePhoto(id: String, draft: Boolean, ready: Boolean, mote: Mote
             } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
         }
     }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var copying by remember(id) { mutableStateOf(false) }
+    val copyImage = {
+        if (!copying) {
+            copying = true
+            scope.launch {
+                val copied = withContext(Dispatchers.IO) {
+                    try {
+                        val staged = if (draft) mote.photos.load(id) else null
+                        val bytes = staged?.bytes ?: mote.readPhoto(id) ?: return@withContext false
+                        mote.photos.copyImage(bytes, staged?.media)
+                    } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+                }
+                copying = false
+                if (!copied) {
+                    Toast.makeText(context, "画像をコピーできません", Toast.LENGTH_SHORT).show()
+                } else if (Build.VERSION.SDK_INT < 33) {
+                    Toast.makeText(context, "画像をコピーしました", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
     val image = bitmap
-    if (image != null) Image(image.asImageBitmap(), "添付写真", Modifier.size(if (draft) 64.dp else 128.dp), contentScale = ContentScale.Fit)
-    else Text("写真", style = MaterialTheme.typography.labelMedium)
+    if (image != null) Image(
+        image.asImageBitmap(),
+        "添付写真",
+        Modifier.size(if (draft) 64.dp else 128.dp).combinedClickable(
+            enabled = (draft || ready) && !copying,
+            onClick = { onClick?.invoke() },
+            onLongClickLabel = "画像をコピー",
+            onLongClick = copyImage,
+        ),
+        contentScale = ContentScale.Fit,
+    ) else Text("写真", style = MaterialTheme.typography.labelMedium)
 }

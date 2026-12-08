@@ -773,3 +773,11 @@ Wayland 上で HUD の「処理」から対象の Capture を選択済みにし�
 ## 2026-12-07 — C-8 一括保存の受付ノード
 
 native HTTPS App API から、選択時の本文のコピー作成と、同時編集済みの元投稿のアーカイブ属性変更を一緒に受理した。同じ本文への並行編集は409で全却下し、同じ要求の同時送信では更新が一組だけ増える。SQLite のテストではコミット直前・直後に子プロセスを終了し、再オープン後に0件か全件と receipt が残ることを確認した。[API 契約](../core/app-api.md#一括保存)・[HTTPS テスト](../../crates/net-native/tests/app_https.rs)・[永続化テスト](../../crates/store-sqlite/tests/application.rs)
+
+## 2026-12-09 — Mote の画像コピーと HUD 長文行
+
+HUD の一覧で、本文を測った幅と描画幅が数 px ずれて4行目が行の下端で切れる問題を直した。本文ノードを行数の計算に使った幅で描き、アーカイブ済み・字数付きの232字の Capture を scale 1.3 の snapshot で描画し、3行＋`…`に収まることを確認した。詳細の写真も `Gallery` の読み込み完了で再描画されるようにした。
+
+HUD は詳細フッター・処理シート・コマンドメニューに「画像をコピー」を追加し、一覧の選択中は `y` で原本を `wl-copy` に渡す。写真付き Capture で `wl-paste --list-types` が `image/jpeg` を返し、1080×2340 の原本が取れることを確認した。Android は写真の長押しで原本を FileProvider の content URI としてクリップボードに置く。エミュレータで下書き写真の長押しから cache の原本と Android 13 のクリップボードプレビューを確認した。
+
+検証: `cargo test -p mote-hud`（25件）、`cargo clippy -p mote-hud --all-targets -- -D warnings`、`gradle :mote:testDebugUnitTest :mote:assembleDebug`（Rust の JNI は既存を使用）。

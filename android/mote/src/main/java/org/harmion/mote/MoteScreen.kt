@@ -1859,6 +1859,17 @@ private fun CaptureRow(
                 },
             ) {
                 Box(Modifier.widthIn(min = MinSwipeSurface), contentAlignment = Alignment.CenterEnd) {
+                    // The photo copies on a long press; a plain tap still does what the
+                    // bubble does, so the row keeps its tap target.
+                    val openCapture = {
+                        when {
+                            selecting -> if (!capture.isLong) onToggleSelection(capture)
+                            capture.isLong -> onSelect(capture)
+                            expanded -> onSelect(capture)
+                            foldable -> onToggleExpand(capture)
+                            else -> onSelect(capture)
+                        }
+                    }
                     Surface(
                         modifier = Modifier
                             .then(if (capture.isLong) Modifier.fillMaxWidth() else Modifier.widthIn(max = bubbleMaxWidth))
@@ -1874,15 +1885,7 @@ private fun CaptureRow(
                                     foldable -> "全文を表示"
                                     else -> "short capture を開く"
                                 },
-                                onClick = {
-                                    when {
-                                        selecting -> if (!capture.isLong) onToggleSelection(capture)
-                                        capture.isLong -> onSelect(capture)
-                                        expanded -> onSelect(capture)
-                                        foldable -> onToggleExpand(capture)
-                                        else -> onSelect(capture)
-                                    }
-                                },
+                                onClick = openCapture,
                                 onLongClickLabel = if (selecting) "選択を切り替える" else "capture の操作",
                                 onLongClick = {
                                     if (selecting) {
@@ -1921,7 +1924,7 @@ private fun CaptureRow(
                                     onOpen = if (selecting) null else replyTarget?.let { target -> { onOpenReplyTarget(target) } },
                                 )
                             }
-                            capture.photoId?.let { CapturePhoto(it, draft = false, ready = enabled) }
+                            capture.photoId?.let { CapturePhoto(it, draft = false, ready = enabled, onClick = openCapture) }
                             if (capture.isLong) {
                                 Text(
                                     preview,

@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-12-08
+最終更新: 2026-12-09
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md#L79) は入口だけを持つ。
 
@@ -81,6 +81,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | 文書 | 内容 |
 |---|---|
 | [implementation-review.md](records/implementation-review.md) | 実装レビューの台帳（`R` 番号の正本） |
+| [2026-12-09-mote-image-copy-and-hud-row-overflow.md](records/2026-12-09-mote-image-copy-and-hud-row-overflow.md) | Mote の画像コピーと HUD 長文行の描画（2026-12-09） |
 | [2026-12-08-folio-sync-echo-and-resume.md](records/2026-12-08-folio-sync-echo-and-resume.md) | Folio Android の同期エコー・競合・復帰の調査（2026-12-08） |
 | [2026-12-07-notes-import.md](records/2026-12-07-notes-import.md) | Scrapbox と Obsidian の一回限りの取込（2026-12-07） |
 | [2026-12-06-mote-hud-cursor-and-row-height.md](records/2026-12-06-mote-hud-cursor-and-row-height.md) | Mote HUD のカーソル復帰・8時間の鮮度・行高の修正（2026-12-06） |

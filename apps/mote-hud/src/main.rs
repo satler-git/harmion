@@ -1272,6 +1272,13 @@ fn layer_view(
                     copy_text(copy_body(capture));
                 }
             }
+            Key::Character(text) if text == "y" => {
+                if let Some(capture) = current_capture(&session, ui)
+                    && let Some(photo_id) = capture.photo_id
+                {
+                    session.copy_photo(&photo_id);
+                }
+            }
             Key::Character(text) if text == "f" && ui.detail.get().is_none() => {
                 step_view(ui, true);
             }
@@ -1781,6 +1788,7 @@ fn mark() -> Div {
 struct Row {
     time: String,
     body: String,
+    body_width: f32,
     height: f32,
     cursor: bool,
     trailer: Option<String>,
@@ -2141,6 +2149,9 @@ struct RowText {
     preview: String,
     lines: usize,
     count: Option<String>,
+    /// The width the preview was wrapped at. The row draws the text at this
+    /// exact width so the painted wrapping matches the one used for the height.
+    width: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2336,6 +2347,7 @@ fn row_text(entry: &Entry<'_>, extra_width: f32) -> RowText {
     }
     let (text, clipped) = flatten_body(entry.body, PREVIEW_PROBE_CHARS);
     let (mut preview, mut lines, truncated) = fit_preview(&text, width, clipped);
+    let mut text_width = width;
     let mut count = truncated.then(|| format!("{}字", grouped(entry.body.chars().count())));
     if let Some(label) = count.as_deref() {
         // The character count takes room from the body, which can add a line.
@@ -2344,6 +2356,7 @@ fn row_text(entry: &Entry<'_>, extra_width: f32) -> RowText {
             fit_preview(&text, narrow_width, clipped);
         preview = narrow_preview;
         lines = narrow_lines;
+        text_width = narrow_width;
         if !narrow_truncated {
             // Narrower text can't need fewer lines, but keep the fitting
             // preview if word breaking ever surprises us.
@@ -2354,6 +2367,7 @@ fn row_text(entry: &Entry<'_>, extra_width: f32) -> RowText {
         preview,
         lines,
         count,
+        width: text_width,
     };
     ROW_TEXT_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -2392,6 +2406,7 @@ fn row_of(entry: &Entry<'_>, reply_parent: Option<String>, extra_width: f32) -> 
         wiki_eligible: false,
         mark: None,
         body: text.preview,
+        body_width: text.width,
     }
 }
 
@@ -2477,14 +2492,15 @@ fn row(item: &Row, photo: Option<Div>, mark: Option<bool>) -> Div {
                 ),
         );
     }
-    if let Some(photo) = photo {
-        content = content.child(photo);
-    }
+    // Draw at the measured width so the painted wrap matches `row_text`.
     content = content.child(
         ui_text(item.body.clone(), 13.5, TEXT)
             .line_height(LineHeight::Px(19.0_f32))
-            .w_full(),
+            .w(item.body_width),
     );
+    if let Some(photo) = photo {
+        content = content.child(photo);
+    }
 
     let mut trailer = div()
         .flex_none()
@@ -2869,6 +2885,7 @@ enum MenuAction {
     Pin,
     Snooze,
     Copy,
+    CopyImage,
     Delete,
     Close,
 }
@@ -2889,6 +2906,7 @@ impl MenuAction {
             }
             MenuAction::Snooze => "スヌーズ",
             MenuAction::Copy => "コピー",
+            MenuAction::CopyImage => "画像をコピー",
             MenuAction::Delete => "削除",
             MenuAction::Close => "閉じる",
         }
@@ -3204,7 +3222,11 @@ fn command_actions(session: &Session, ui: UiState) -> Vec<MenuAction> {
         if !archived {
             actions.push(MenuAction::Snooze);
         }
-        actions.extend([MenuAction::Copy, MenuAction::Delete]);
+        actions.push(MenuAction::Copy);
+        if current_capture(session, ui).is_some_and(|capture| capture.photo_id.is_some()) {
+            actions.push(MenuAction::CopyImage);
+        }
+        actions.push(MenuAction::Delete);
     }
     actions.push(MenuAction::Close);
     actions
@@ -3283,6 +3305,13 @@ fn run_command(
                 copy_text(copy_body(&capture));
             }
         }
+        MenuAction::CopyImage => {
+            if let Some(photo_id) =
+                current_capture(session, ui).and_then(|capture| capture.photo_id)
+            {
+                session.copy_photo(&photo_id);
+            }
+        }
         MenuAction::Delete => {
             if let Some(id) = current_capture_id(session, ui) {
                 ui.confirm_delete.set(false);
@@ -3301,6 +3330,7 @@ enum ProcessAction {
     Archive,
     Snooze,
     Copy,
+    CopyImage,
     Reply,
     Select,
 }
@@ -3312,6 +3342,7 @@ impl ProcessAction {
             Self::Archive => "アーカイブ",
             Self::Snooze => "スヌーズ",
             Self::Copy => "コピー",
+            Self::CopyImage => "画像をコピー",
             Self::Reply => "返信",
             Self::Select => "選択",
         }
@@ -3322,6 +3353,7 @@ impl ProcessAction {
             Self::Archive => "a",
             Self::Snooze => "s",
             Self::Copy => "c",
+            Self::CopyImage => "y",
             Self::Reply => "r",
             Self::Select => "x",
         }
@@ -3352,6 +3384,9 @@ fn process_actions(
         && capture.is_some_and(|capture| wiki_copy::eligible(capture, now()))
     {
         actions.push(ProcessAction::Select);
+    }
+    if capture.is_some_and(|capture| capture.photo_id.is_some()) {
+        actions.push(ProcessAction::CopyImage);
     }
     actions
 }
@@ -3387,6 +3422,11 @@ fn activate_process(
         }
         ProcessAction::Snooze => open_snooze_for(ui, capture.id),
         ProcessAction::Copy => copy_text(copy_body(&capture)),
+        ProcessAction::CopyImage => {
+            if let Some(photo_id) = capture.photo_id {
+                session.copy_photo(&photo_id);
+            }
+        }
         ProcessAction::Reply => ui.reply.set(Some(capture.id)),
         ProcessAction::Select => {
             let model = session.model().get();
@@ -3634,6 +3674,7 @@ fn help_sheet(ui: UiState) -> Div {
         ("p / P", "ピン / 絞り込み"),
         ("s", "スヌーズ"),
         ("c", "コピー"),
+        ("y", "画像をコピー"),
         ("Shift+C", "コピーに追記"),
         ("d", "削除"),
         ("m", "処理"),
@@ -3936,9 +3977,6 @@ fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHa
                 .child(ui_text("進行中", 10.5, TEXT_SECONDARY)),
         );
     }
-    if let Some(id) = &capture.photo_id {
-        body = body.child(photo_view(&model, id, 384.0));
-    }
     for paragraph in capture.body.split("\n\n") {
         let paragraph = paragraph.trim().replace('\n', " ");
         if paragraph.is_empty() {
@@ -3949,6 +3987,12 @@ fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHa
                 .line_height(LineHeight::Px(26.0_f32))
                 .w_full(),
         );
+    }
+    if let Some(id) = capture.photo_id.clone() {
+        body = body.child(dyn_view({
+            let session = session.clone();
+            move || photo_view(&session.model().get(), &id, 384.0)
+        }));
     }
     let meta = format!(
         "capture · {} · 作成 {}",
@@ -4050,6 +4094,7 @@ fn detail_footer(session: &Session, ui: UiState, id: &str) -> Div {
             let id = capture.id.clone();
             div()
                 .h(30.0_f32)
+                .flex_none()
                 .px(11.0_f32)
                 .rounded(7.0_f32)
                 .flex()
@@ -4065,6 +4110,7 @@ fn detail_footer(session: &Session, ui: UiState, id: &str) -> Div {
             let id = capture.id.clone();
             div()
                 .h(30.0_f32)
+                .flex_none()
                 .px(11.0_f32)
                 .rounded(7.0_f32)
                 .flex()
@@ -4096,6 +4142,7 @@ fn detail_footer(session: &Session, ui: UiState, id: &str) -> Div {
             let pinned = capture.pinned;
             div()
                 .h(30.0_f32)
+                .flex_none()
                 .px(11.0_f32)
                 .rounded(7.0_f32)
                 .flex()
@@ -4115,6 +4162,7 @@ fn detail_footer(session: &Session, ui: UiState, id: &str) -> Div {
         footer = footer.child(
             div()
                 .h(30.0_f32)
+                .flex_none()
                 .px(11.0_f32)
                 .rounded(7.0_f32)
                 .flex()
@@ -4127,23 +4175,40 @@ fn detail_footer(session: &Session, ui: UiState, id: &str) -> Div {
         );
     }
     let body_copy = copy_body(capture);
-    footer = footer
-        .child(
+    footer = footer.child(
+        div()
+            .h(30.0_f32)
+            .flex_none()
+            .px(11.0_f32)
+            .rounded(7.0_f32)
+            .flex()
+            .items_center()
+            .cursor(CursorIcon::Pointer)
+            .on_click(move |_| copy_text(body_copy.clone()))
+            .gap(6.0_f32)
+            .child(ui_text("コピー", 11.5, TEXT_SECONDARY))
+            .child(keycap("c")),
+    );
+    if let Some(photo_id) = capture.photo_id.clone() {
+        let session = session.clone();
+        footer = footer.child(
             div()
                 .h(30.0_f32)
+                .flex_none()
                 .px(11.0_f32)
                 .rounded(7.0_f32)
                 .flex()
                 .items_center()
                 .cursor(CursorIcon::Pointer)
-                .on_click(move |_| copy_text(body_copy.clone()))
+                .on_click(move |_| session.copy_photo(&photo_id))
                 .gap(6.0_f32)
-                .child(ui_text("コピー", 11.5, TEXT_SECONDARY))
-                .child(keycap("c")),
-        )
-        .child(div().flex_1())
-        .child(ui_text("h / Esc 戻る", 10.5, TEXT_MUTED));
+                .child(ui_text("画像をコピー", 11.5, TEXT_SECONDARY))
+                .child(keycap("y")),
+        );
+    }
     footer
+        .child(div().flex_1())
+        .child(ui_text("h / Esc", 10.5, TEXT_MUTED).flex_none())
 }
 
 /// Copy through `wl-copy` so the selection outlives the HUD layer. The

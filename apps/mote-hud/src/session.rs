@@ -72,6 +72,7 @@ impl Model {
 
 pub enum Command {
     Photo(String),
+    CopyPhoto(String),
     Refresh,
     Archive(String),
     Unarchive(String),
@@ -139,6 +140,12 @@ impl Session {
                                 worker.set(current);
                             }
                         }
+                        Ok(Command::CopyPhoto(id)) => {
+                            let current = worker.get();
+                            if let Some(gallery) = &current.gallery {
+                                gallery.copy_original(&id).await;
+                            }
+                        }
                         Ok(Command::Archive(id)) => {
                             mutate(&worker, &node, &id, Change::Archive).await;
                         }
@@ -173,6 +180,10 @@ impl Session {
 
     pub fn model(&self) -> SharedSignal<Arc<Model>> {
         self.model.clone()
+    }
+
+    pub fn copy_photo(&self, id: &str) {
+        let _ = self.commands.send(Command::CopyPhoto(id.to_owned()));
     }
 
     pub fn refresh(&self) {
