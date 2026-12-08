@@ -1,0 +1,65 @@
+name: nightly-android
+
+on:
+  schedule:
+    # 04:00 JST. GitHub Actions cron is UTC and may start a few minutes late.
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-android
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  NIX_CONFIG: |
+    experimental-features = nix-command flakes
+    accept-flake-config = true
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Plan the nightlies
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          conclusion=$(gh run list --workflow ci.yml --commit "$sha" --branch main \
+            --event push --limit 1 --json conclusion --jq '.[0].conclusion // ""')
+          if [[ "$conclusion" != "success" ]]; then
+            echo "ci for ${sha} is '${conclusion:-none}'; nothing to publish"
+            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          matrix=$(android/scripts/nightly-plan.sh)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  nightly:
+    needs: plan
+    if: fromJSON(needs.plan.outputs.matrix).include[0] != null
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-android.yml
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+    with:
+      nightly_tag: ${{ matrix.tag }}

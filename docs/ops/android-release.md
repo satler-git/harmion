@@ -150,7 +150,9 @@ adb install -r target/release/harmion-release.apk
 
 ## Nightly（Android 3アプリ）
 
-main の push に対する CI 成功後、前回そのアプリで公開した nightly からの差分を調べる。初回は3アプリが対象。アプリ固有の Android ディレクトリだけの変更はそのアプリ、SDK・Rust クレート・ロックファイル・署名ビルド設定などの共通入力の変更は3アプリをビルドする。文書だけの変更はスキップする。
+毎日 04:00 JST（19:00 UTC）のスケジュール実行（`nightly-android`）で、その時点の `main` の先頭コミットを対象にする。`main` の push ごとにはビルドしない。GitHub のスケジュールは数分〜数十分遅れることがあり、04:00 ちょうどには始まらない。先頭コミットに `ci` の成功実行が無い（失敗・実行中・未実行）日は何も公開しない。手動で流す場合は Actions から `nightly-android` を実行する。
+
+前回そのアプリで公開した nightly からの差分を調べる。初回は3アプリが対象。アプリ固有の Android ディレクトリだけの変更はそのアプリ、SDK・Rust クレート・ロックファイル・署名ビルド設定などの共通入力の変更は3アプリをビルドする。文書だけの変更はスキップする。1日分の変更はまとめて1回ビルドされる。
 
 タグと Release 名は例として `folio-v0.0.1-nightly.284`。末尾は完全な Git 履歴のコミット数。ビルドごとに固有のタグを使い、同一 applicationId・同一 release 鍵で署名した APK を GitHub Pre-release として配布する。Obtainium のアプリ別設定リンクは [README](../../README.md#androidobtainium) にある。
 
