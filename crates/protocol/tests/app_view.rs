@@ -32,6 +32,7 @@ fn json_view_keeps_arbitrary_object_keys_and_exact_numbers() {
         edit_token: EditToken::from([2; 32]),
         created_at: -1,
         updated_at: -1,
+        body_update_id: Some(UpdateId([3; 32])),
         conflicts: BTreeSet::new(),
         deletion_conflict: false,
     };
@@ -40,6 +41,7 @@ fn json_view_keeps_arbitrary_object_keys_and_exact_numbers() {
     assert_eq!(read_view_size(&view, encoded.len()), Some(encoded.len()));
     assert_eq!(read_view_size(&view, encoded.len() - 1), None);
     let decoded = decode_app_json(&encoded).unwrap();
+    assert_eq!(decoded["body_update_id"], hex(&[3; 32]));
     let values = decoded["content"]["attributes"].as_array().unwrap();
     let object = &values.iter().find(|v| v["key"] == "object").unwrap()["value"];
     assert!(object.is_object(), "attribute object became {object}");
@@ -166,6 +168,7 @@ fn save_receipt_carries_the_next_token_timestamps_and_conflicts_without_a_view()
         edit_token: result.edit_token,
         created_at: result.created_at,
         updated_at: result.updated_at,
+        body_update_id: Some(UpdateId([10; 32])),
         conflicts: BTreeSet::new(),
         deletion_conflict: false,
     });
@@ -175,6 +178,7 @@ fn save_receipt_carries_the_next_token_timestamps_and_conflicts_without_a_view()
     assert_eq!(receipt["edit_token"], receipt["view"]["edit_token"]);
     assert_eq!(receipt["view"]["created_at"], "-5");
     assert_eq!(receipt["view"]["updated_at"], "7");
+    assert_eq!(receipt["view"]["body_update_id"], hex(&[10; 32]));
 }
 
 #[test]
@@ -189,6 +193,7 @@ fn display_read_omits_the_edit_token() {
         edit_token: EditToken::from([2; 32]),
         created_at: 0,
         updated_at: 0,
+        body_update_id: Some(UpdateId([3; 32])),
         conflicts: BTreeSet::new(),
         deletion_conflict: false,
     };
@@ -199,5 +204,11 @@ fn display_read_omits_the_edit_token() {
     assert_eq!(
         read_view_json(&view, true)["edit_token"].as_str().unwrap(),
         "02".repeat(32)
+    );
+    assert_eq!(
+        read_view_json(&view, true)["body_update_id"]
+            .as_str()
+            .unwrap(),
+        hex(&[3; 32])
     );
 }

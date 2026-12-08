@@ -1,6 +1,6 @@
 # App APIの契約
 
-更新日: 2026-12-07
+更新日: 2026-12-08
 
 現在のnative実装では、証明書を固定したloopback HTTPSの`POST /app/v1/{operation}`を使う。保存要求はHRQ-v1（32バイトトークン）またはHRQ-v2（可変長トークン）で、返却値は明示的なJSON view。App APIはHostを検査しOrigin付き要求を拒否する。ブラウザで行うOAuth認可には専用のHTTPS入口を使う。有効にしたノードのcapabilitiesは `oauth: true` と `oauth_origin` を返す。
 
@@ -20,7 +20,9 @@
 
 ## 2. 取得と編集
 
-get/queryのContentは、ID、通常本文、属性、kinds、不透明な編集トークン、`created_at`・`updated_at`、公開可能な競合情報を返す。`created_at` は作成更新を受け入れた時刻、`updated_at` は通常表示に選ばれた項目版の編集時刻の最大値で、どちらも符号付きUnix epoch UTCマイクロ秒の10進文字列。どちらも表示用で、因果関係や版の同一性の判定には使わない。削除とkeepは項目版を更新しないため `updated_at` を動かさない。競合候補の詳細は別取得とする。部分取得を導入する場合、取得していない項目を暗黙に編集元へ加えない。
+get/queryのContentは、ID、通常本文、属性、kinds、不透明な編集トークン、`created_at`・`updated_at`、本文の選択版ID `body_update_id`、公開可能な競合情報を返す。`created_at` は作成更新を受け入れた時刻、`updated_at` は通常表示に選ばれた項目版の編集時刻の最大値で、どちらも符号付きUnix epoch UTCマイクロ秒の10進文字列。どちらも表示用で、因果関係や版の同一性の判定には使わない。削除とkeepは項目版を更新しないため `updated_at` を動かさない。競合候補の詳細は別取得とする。部分取得を導入する場合、取得していない項目を暗黙に編集元へ加えない。
+
+`body_update_id` は通常表示に選ばれた本文更新の `update_id`（32バイトの16進）で、本文の版を識別する。購読通知・取得結果を自分の保存結果の `update_id` と照合し、自分の保存の通知と別の書き手の更新を区別するために使う。同じ本文でも版が異なれば ID は異なる。Content をまたぐ因果順序や編集時刻の比較には使わない。旧ノードはこのフィールドを返さないため、クライアントは欠落時に `updated_at` と本文の一致でフォールバックする。
 
 get/queryは既定で編集トークンを返す。要求ヘッダー `x-harmion-edit-tokens: none` を付けると表示専用の読み取りになり、応答に `edit_token` を含めない。閲覧のみのアプリはこれを使い、編集の直前にgetでトークンを取り直す。値は `none` または `edit`（既定）で、重複・不正値は400。このヘッダーはget/queryだけに適用し、購読と競合取得は常にトークンを返す。
 
@@ -35,7 +37,7 @@ editはContent ID、編集トークン、request_id、変更項目を受け取�
 - トークンは権限を付与しない。保存時に現在のWriteを検査する。
 - 編集トークンとrequest receiptは、作成から30日を下限に保持し、その後回収する。ただしDB保護のためreceipt本文の合計が64 MiBを超える場合は、古いreceiptを前倒しで回収する（処理中のrequest自身は除く）。回収済みまたは不明なトークンでの保存は HTTP 410 と `{"error":"token_expired"}` を返すので、アプリはgetで取り直す。receiptが回収された後の同じrequest_idの再送は、元の結果を返せず新しい更新になり得る。方針導入前の既存行は削除しない。
 
-保存成功はローカル永続化の成功であり、その値が通常表示に選ばれることを保証しない。HTTP 200 の保存結果は、`update_id` と `saved: true` に加えて、この保存が作ったbasisの `edit_token`、`created_at`、`updated_at`、公開可能な `conflicts`、`deletion_conflict` を返す。`edit_token` は `view` の有無によらず返すため、受理された保存がアプリを古いbasisに残さない。Readがない場合 `conflicts` は空にする。Readがあり、応答の上限内に収まるときは、`view` に保存直後の通常値・`edit_token`・`created_at`・`updated_at`・競合情報を返す。どの read view も同じ形で、`view` の `edit_token` は receipt の `edit_token` と同じ値。閲覧できる `view` が上限を超える場合は `view: null` と `view_error: "response_too_large"` を返す。receiptのうち `conflicts` だけがContentの大きさに比例するため、それ単体で応答上限を超える場合は空にして `conflicts_omitted: true` を返す。同じ要求を再送しても、元の更新ID・編集トークン・保存完了を取得できる。SDKは編集バッファを保持する。
+保存成功はローカル永続化の成功であり、その値が通常表示に選ばれることを保証しない。HTTP 200 の保存結果は、`update_id` と `saved: true` に加えて、この保存が作ったbasisの `edit_token`、`created_at`、`updated_at`、公開可能な `conflicts`、`deletion_conflict` を返す。`edit_token` は `view` の有無によらず返すため、受理された保存がアプリを古いbasisに残さない。Readがない場合 `conflicts` は空にする。Readがあり、応答の上限内に収まるときは、`view` に保存直後の通常値・`edit_token`・`created_at`・`updated_at`・`body_update_id`・競合情報を返す。どの read view も同じ形で、`view` の `edit_token` は receipt の `edit_token` と同じ値。receipt の `update_id` はこの保存が作った更新であり、本文を変更しない属性・kind の保存では `view.body_update_id` と一致しない。閲覧できる `view` が上限を超える場合は `view: null` と `view_error: "response_too_large"` を返す。receiptのうち `conflicts` だけがContentの大きさに比例するため、それ単体で応答上限を超える場合は空にして `conflicts_omitted: true` を返す。同じ要求を再送しても、元の更新ID・編集トークン・保存完了を取得できる。SDKは編集バッファを保持する。
 
 nativeのget・conflicts・inspectは、認可・可視性を検査した後、返す内容全体のJSONサイズを編集トークン発行前に計測する。8 MiBを超える場合は HTTP 413 と `{"error":"response_too_large"}` を返し、新しい編集トークンやそのbasisを保存しない。本文・属性・競合候補を一部落として成功にはしない。最終JSONの符号化も書き込みごとに上限を検査する。これは応答生成と失敗した取得によるDB増加の制限であり、Contentの全履歴読込みやprojection全体のメモリ上限を保証するものではない。保存要求は上記のとおりreceiptを返し、大きなviewを理由に保存済み結果を失敗扱いしない。
 

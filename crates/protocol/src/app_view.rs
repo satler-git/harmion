@@ -16,6 +16,9 @@ pub struct ReadView {
     /// UTC Unix microseconds of the latest selected field version. Display
     /// metadata only; delete and keep do not move it.
     pub updated_at: i64,
+    /// The selected body version. Clients use it to tell their own save echo
+    /// from a remote body edit; it is not a causal order across Contents.
+    pub body_update_id: Option<UpdateId>,
     pub conflicts: BTreeSet<Field>,
     pub deletion_conflict: bool,
 }
@@ -150,6 +153,8 @@ struct ReadViewRef<'a, C> {
     edit_token: Option<String>,
     created_at: String,
     updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_update_id: Option<String>,
     conflicts: C,
     deletion_conflict: bool,
 }
@@ -159,6 +164,7 @@ fn read_view_ref(view: &ReadView, include_token: bool) -> impl Serialize + '_ {
         edit_token: include_token.then(|| hex(&view.edit_token.0)),
         created_at: view.created_at.to_string(),
         updated_at: view.updated_at.to_string(),
+        body_update_id: view.body_update_id.as_ref().map(|id| hex(&id.0)),
         conflicts: Sequence(view.conflicts.iter().map(FieldRef::from)),
         deletion_conflict: view.deletion_conflict,
     }
@@ -174,6 +180,10 @@ fn snapshot_read_ref(snapshot: &ContentSnapshot, include_kinds: bool) -> impl Se
         edit_token: Some(hex(&[0; 32])),
         created_at: snapshot.created_at.to_string(),
         updated_at: snapshot.updated_at.to_string(),
+        body_update_id: snapshot
+            .fields
+            .get(&Field::Body)
+            .map(|state| hex(&state.selected.0)),
         conflicts: Sequence(
             snapshot
                 .fields

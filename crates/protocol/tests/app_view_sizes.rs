@@ -91,6 +91,10 @@ fn output(snapshot: &ContentSnapshot, include_kinds: bool) -> ConflictView {
             edit_token: EditToken::from([3; 32]),
             created_at: snapshot.created_at,
             updated_at: snapshot.updated_at,
+            body_update_id: snapshot
+                .fields
+                .get(&Field::Body)
+                .map(|state| state.selected),
             conflicts: snapshot
                 .fields
                 .iter()
