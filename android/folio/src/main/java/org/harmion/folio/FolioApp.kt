@@ -45,6 +45,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
@@ -219,7 +220,17 @@ private fun FolioContent(viewModel: FolioViewModel) {
     }
     var tabsOpen by remember { mutableStateOf(false) }
     val navigation: @Composable () -> Unit = {
-        FloatingNavigation(state.tabs.size, viewModel::openSearch, viewModel::newTab) { tabsOpen = true }
+        FloatingNavigation(
+            count = state.tabs.size,
+            showHistory = state.current != null,
+            canGoBack = state.history.isNotEmpty(),
+            canGoForward = state.forward.isNotEmpty(),
+            onBack = viewModel::historyBack,
+            onForward = viewModel::historyForward,
+            onSearch = viewModel::openSearch,
+            onNew = viewModel::newTab,
+            onTabs = { tabsOpen = true },
+        )
     }
     if (tabsOpen) {
         androidx.compose.material3.ModalBottomSheet(
@@ -354,6 +365,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
                         onSaveEmbeddedAttribute = viewModel::saveEmbeddedAttribute,
                         onOpen = openLink,
                         onCreate = viewModel::createSaving,
+                        onCreateLinked = { title -> viewModel.createSaving(title, openInNewTab = true) },
                         onRename = viewModel::rename,
                         onSetTemplate = viewModel::setTemplate,
                         onOpenDay = viewModel::openDay,
@@ -937,6 +949,7 @@ private fun IconAction(
     tint: Color = FolioColors.OnSurface,
     buttonSize: Dp = 48.dp,
     iconSize: Dp = 22.dp,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Box(
@@ -944,7 +957,7 @@ private fun IconAction(
             Modifier
                 .size(buttonSize)
                 .clip(CircleShape)
-                .clickable(role = Role.Button, onClick = onClick)
+                .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
                 .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
@@ -953,10 +966,36 @@ private fun IconAction(
 }
 
 @Composable
-private fun FloatingNavigation(count: Int, onSearch: () -> Unit, onNew: () -> Unit, onTabs: () -> Unit) {
+private fun FloatingNavigation(
+    count: Int,
+    showHistory: Boolean,
+    canGoBack: Boolean,
+    canGoForward: Boolean,
+    onBack: () -> Unit,
+    onForward: () -> Unit,
+    onSearch: () -> Unit,
+    onNew: () -> Unit,
+    onTabs: () -> Unit,
+) {
     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
         Surface(shape = CircleShape, color = FolioColors.Surface2, shadowElevation = 4.dp) {
             Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (showHistory) {
+                    IconAction(
+                        icon = Icons.AutoMirrored.Outlined.ArrowBack,
+                        label = stringResource(R.string.action_back),
+                        tint = if (canGoBack) FolioColors.OnSurface else FolioColors.Outline,
+                        enabled = canGoBack,
+                        onClick = onBack,
+                    )
+                    IconAction(
+                        icon = Icons.AutoMirrored.Outlined.ArrowForward,
+                        label = stringResource(R.string.action_forward),
+                        tint = if (canGoForward) FolioColors.OnSurface else FolioColors.Outline,
+                        enabled = canGoForward,
+                        onClick = onForward,
+                    )
+                }
                 SearchButton(onSearch)
                 IconAction(Icons.Outlined.Add, stringResource(R.string.action_new_tab), onClick = onNew)
                 TabCountButton(count, onTabs)
@@ -965,22 +1004,36 @@ private fun FloatingNavigation(count: Int, onSearch: () -> Unit, onNew: () -> Un
     }
 }
 
+/**
+ * One tab outline with the count inside, on the same transparent background as
+ * the other navigation icons (the clarity of Firefox's tab counter). The shape
+ * is drawn from Compose primitives; no external drawable is copied.
+ */
 @Composable
 private fun TabCountButton(count: Int, onTabs: () -> Unit) {
     val label = stringResource(R.string.tab_count, count)
     Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onTabs)
         .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
-        Box(contentAlignment = Alignment.Center) {
-            val outline = RoundedCornerShape(4.dp)
-            Spacer(Modifier.offset(x = 2.dp, y = (-2).dp).size(20.dp).border(1.5.dp, FolioColors.OnSurface, outline))
-            Box(
-                Modifier.offset(x = (-2).dp, y = 2.dp).size(20.dp)
-                    .background(FolioColors.Surface2, outline).border(1.5.dp, FolioColors.OnSurface, outline),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(count.toString(), style = MaterialTheme.typography.labelSmall, fontSize = if (count < 100) 10.sp else 8.sp,
-                    maxLines = 1)
-            }
+        Box(
+            Modifier
+                .size(width = 24.dp, height = 20.dp)
+                .border(1.5.dp, FolioColors.OnSurface, RoundedCornerShape(5.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = count.toString(),
+                color = FolioColors.OnSurface,
+                fontSize =
+                    when {
+                        count < 10 -> 11.sp
+                        count < 100 -> 9.5.sp
+                        else -> 8.sp
+                    },
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().offset(y = (-3.5).dp),
+            )
         }
     }
 }
@@ -1689,6 +1742,7 @@ internal fun EditorScreen(
     onSaveEmbeddedAttribute: suspend (Page, String, String, String?) -> Page?,
     onOpen: (String) -> Unit,
     onCreate: (String) -> Unit,
+    onCreateLinked: (String) -> Unit = onCreate,
     onRename: (String) -> Unit,
     onSetTemplate: (Boolean) -> Unit,
     onOpenDay: (Long) -> Unit,
@@ -2582,6 +2636,7 @@ internal fun EditorScreen(
             canMoveUp = canMoveUp,
             canMoveDown = canMoveDown,
             onCreate = onCreate,
+            onCreateLinked = onCreateLinked,
             onUndo = { undoEdit() },
             onRedo = { redoEdit() },
             onFold = { toggleFocusedFold() },
@@ -2766,6 +2821,7 @@ private fun EditorToolbar(
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     onCreate: (String) -> Unit,
+    onCreateLinked: (String) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onFold: () -> Unit,
@@ -2821,7 +2877,10 @@ private fun EditorToolbar(
                     }
                 }
                 if (create) {
-                    CreateNamedRow(completion.query.trim(), onCreate)
+                    CreateNamedRow(completion.query.trim()) { title ->
+                        onApply(applyLinkCompletion(value, completion, title))
+                        onCreateLinked(title)
+                    }
                 }
             }
             FlowRow(
@@ -2893,14 +2952,10 @@ private fun EditorToolbar(
                 ToolbarDivider()
                 ToolbarTextAction(
                     label = "[[",
-                    description = stringResource(R.string.action_insert_link_start),
+                    description = stringResource(R.string.action_insert_link),
                     enabled = value != null,
                 ) {
-                    if (value != null) {
-                        val start = value.selection.min
-                        val text = value.text.replaceRange(start, value.selection.max, "[[")
-                        onApply(value.copy(text = text, selection = TextRange(start + 2), composition = null))
-                    }
+                    if (value != null) onApply(wrapSelection(value, "[[", "]]"))
                 }
                 ToolbarTextAction(
                     label = "•",

@@ -92,7 +92,7 @@ internal fun EditorTextRun(
             value.text.splitToSequence('\n').forEachIndexed { index, line ->
                 val indent = INDENTED_LIST_ITEM.find(line)?.groupValues?.get(1).orEmpty()
                 if (indent.isNotEmpty() && index !in hidden) {
-                    add(Triple(start, start + line.length, indent))
+                    add(IndentGuideItem(start, start + line.length, indent, index))
                 }
                 start += line.length + 1
             }
@@ -112,16 +112,31 @@ internal fun EditorTextRun(
                     if (textLayout.layoutInput.text.text != transformed.text.text) return@drawBehind
                     val mapping = transformed.offsetMapping
                     val lastOffset = transformed.text.length
-                    for ((start, end, indent) in indentedItems) {
-                        val firstLine = textLayout.getLineForOffset(mapping.originalToTransformed(start))
-                        val lastLine = textLayout.getLineForOffset(mapping.originalToTransformed(end))
+                    for ((index, item) in indentedItems.withIndex()) {
+                        val firstLine = textLayout.getLineForOffset(mapping.originalToTransformed(item.start))
+                        val lastLine = textLayout.getLineForOffset(mapping.originalToTransformed(item.end))
                         // The innermost indent marks this item's own level.
-                        val offset = mapping.originalToTransformed(start + indent.lastIndex)
+                        val offset = mapping.originalToTransformed(item.start + item.indent.lastIndex)
                         val x = textLayout.getHorizontalPosition(offset, usePrimaryDirection = true)
+                        // Keep the guide unbroken through the gap before the next
+                        // item at the same depth; a shallower or deeper line ends it.
+                        val next = indentedItems.getOrNull(index + 1)
+                        val nextLine =
+                            if (next != null && next.line == item.line + 1 && next.depth == item.depth) {
+                                textLayout.getLineForOffset(mapping.originalToTransformed(next.start))
+                            } else {
+                                -1
+                            }
+                        val bottom =
+                            if (nextLine > lastLine) {
+                                textLayout.getLineTop(nextLine)
+                            } else {
+                                textLayout.getLineBottom(lastLine)
+                            }
                         drawLine(
                             color = FolioColors.Outline,
                             start = Offset(x, textLayout.getLineTop(firstLine)),
-                            end = Offset(x, textLayout.getLineBottom(lastLine)),
+                            end = Offset(x, bottom),
                             strokeWidth = 2.dp.toPx(),
                         )
                     }
@@ -213,6 +228,16 @@ internal fun EditorTextRun(
 private val QUOTE_BAR_WIDTH = 3.dp
 private val QUOTE_BAR_RADIUS = 2.dp
 private val INDENTED_LIST_ITEM = Regex("""^([ \t]+)(?:[-*+]|\d{1,9}[.)])[ \t]+""")
+
+/** A list line's source range, leading indent and source line. */
+private data class IndentGuideItem(
+    val start: Int,
+    val end: Int,
+    val indent: String,
+    val line: Int,
+) {
+    val depth: Int get() = indent.sumOf { if (it == '\t') 2 else 1 }
+}
 
 /** A run of consecutive quote lines, in source (original text) offsets. */
 private data class QuoteBar(val start: Int, val end: Int)

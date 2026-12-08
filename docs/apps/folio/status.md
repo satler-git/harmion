@@ -122,6 +122,8 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | アバウト（バージョン、AboutLibraries とネイティブのライセンス） | `build.gradle.kts`、`FolioApp.kt` |
 | エディタ（文書1本、テキスト連続＋表/コード/埋め込みのウィジェット、下書きの即時保存・デバウンス・失敗表示・遠隔更新の検知） | `EditorDocument.kt`、`EditorTextRun.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | 競合中・保存中は、新規作成・デイリー・他ページへの移動を開かない（本文は下書きに残る） | `FolioViewModel.kt` |
+| タブ（新規・一覧・切替・個別に閉じる）と下部ナビの戻る・進む（タブごとのページ履歴。移動前に下書きを保存する） | `FolioApp.kt`、`FolioViewModel.kt`、`Navigation.kt` |
+| 箇条書きのインデントガイド（同じ深さの項目が続く間は途切れさせない） | `EditorTextRun.kt` |
 | エディタの常設ツールバー（選択時は書式、カーソル時は折りたたみ・上下移動、undo/redo、コードブロック挿入） | `EditorTextRun.kt`、`EditorHistory.kt`、`FolioApp.kt` |
 | アウトライナー（点のタップで折りたたみ、ツールバーと Alt+↑/↓ で兄弟内を上下移動） | `OutlineEdit.kt`、`LivePreview.kt`、`FolioApp.kt` |
 | 本文リンクのタップ（解決済みは開く、未作成は作る。コード内のリンクは除外） | `EditorTextRun.kt`、`OutlineEdit.kt` |
@@ -133,7 +135,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | リストの Enter 継続・空項目のアウトデント、Tab/Shift+Tab、行頭 Backspace（設定で Enter 継続を無効化） | `ListContinuation.kt`、`Outliner.kt`、`FolioApp.kt` |
 | 表エディタ（セル範囲の書き戻し、行・列・整列。画面回転時は編集中の表を開き直し、未保存のセル・行列・整列を復元する） | `TableEdit.kt`、`TableEditor.kt`、`FolioApp.kt` |
 | 埋め込みのキャップ（折りたたみ／開く、ページで開く、取り込み先のその場編集、取り込みを解除、冒頭プレビュー、深さ3・循環の表示）。その場編集は保存に失敗したまま閉じず、再試行・破棄を確認する | `DocumentView.kt`、`EmbeddedEditor.kt`、`FolioApp.kt` |
-| `[[` の補完（ページタイトル・『X』を作る）とツールバーの書式（太字・リンク・見出し・箇条書き・インデント/アウトデント） | `Completion.kt`、`Outliner.kt`、`EditorTextRun.kt`、`FolioApp.kt` |
+| `[[` の補完（ページタイトル・『X』を作る。作成できたらリンクを完成させ、作成先を新しいタブで開いて元のタブを残す）とツールバーの書式（太字・リンク・見出し・箇条書き・インデント/アウトデント。リンクは `[[ ]]` を同時に入れて内側にカーソルを置く） | `Completion.kt`、`Outliner.kt`、`EditorTextRun.kt`、`FolioApp.kt` |
 | 設定（デイリーのテンプレート、本文の文字の大きさ、箇条書きの自動継続、ノードの状態、アバウト） | `SettingsStore.kt`、`BodyTextSize.kt`、`FolioApp.kt` |
 | 日時はノードの `created_at` / `updated_at` を読み、アプリは `wiki.updated_at` を書かない。`view` が `null` の保存は削除と扱わず、receipt の `edit_token` と `updated_at` を使う | `FolioViewModel.kt`、`Page.kt`、SDK `Session.kt` |
 | 本文末尾の改行の正規化（`wiki_core::normalize_body`。Android は `folio-ffi`、Desktop/Neovim は wiki-server から同じ関数） | `crates/wiki-core`、`crates/folio-ffi`、`apps/wiki-server` |

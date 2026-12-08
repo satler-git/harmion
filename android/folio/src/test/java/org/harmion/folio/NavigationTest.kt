@@ -1,6 +1,7 @@
 package org.harmion.folio
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -21,6 +22,28 @@ class NavigationTest {
     @Test
     fun `opening the current page does not grow the history`() {
         assertEquals(listOf("a"), pushHistory("b", "b", listOf("a")))
+    }
+
+    @Test
+    fun `back moves the current page to the forward stack`() {
+        val step = stepHistory("c", listOf("a", "b"), emptyList(), back = true)!!
+        assertEquals("b", step.target)
+        assertEquals(listOf("a"), step.history)
+        assertEquals(listOf("c"), step.forward)
+    }
+
+    @Test
+    fun `forward returns to the page back left behind`() {
+        val step = stepHistory("b", listOf("a"), listOf("c"), back = false)!!
+        assertEquals("c", step.target)
+        assertEquals(listOf("a", "b"), step.history)
+        assertEquals(emptyList<String>(), step.forward)
+    }
+
+    @Test
+    fun `a direction without a page does nothing`() {
+        assertNull(stepHistory("a", emptyList(), emptyList(), back = true))
+        assertNull(stepHistory("a", emptyList(), emptyList(), back = false))
     }
 
     private fun page(id: String) =

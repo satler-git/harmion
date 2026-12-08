@@ -9,6 +9,7 @@
     <string name="action_reload">読み直す</string>
     <string name="action_overwrite">上書き</string>
     <string name="action_back">戻る</string>
+    <string name="action_forward">進む</string>
     <string name="action_prev_day">前日</string>
     <string name="action_next_day">翌日</string>
     <string name="state_save_failed">保存できません</string>
@@ -130,7 +131,7 @@
     <string name="action_unfold">開く</string>
     <string name="action_move_up">リスト項目を上へ</string>
     <string name="action_move_down">リスト項目を下へ</string>
-    <string name="action_insert_link_start">リンクの開始記号を入力</string>
+    <string name="action_insert_link">リンクを挿入</string>
     <string name="action_edit_body_end">本文の末尾を編集</string>
     <string name="search_group_pages">ページ</string>
     <string name="search_group_body">本文</string>

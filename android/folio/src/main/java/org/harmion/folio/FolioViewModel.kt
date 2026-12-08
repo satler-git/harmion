@@ -91,7 +91,12 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     /** The screen a page was opened from, used to restore it on Back. */
     enum class Origin { Home, AllPages, Search }
 
-    data class Tab(val key: Long, val page: String?, val history: List<String>)
+    data class Tab(
+        val key: Long,
+        val page: String?,
+        val history: List<String>,
+        val forward: List<String> = emptyList(),
+    )
     data class ReadingPosition(val scroll: Int, val segment: Int, val start: Int, val end: Int, val excerpt: String)
 
     private var nextTab = 0L
@@ -109,6 +114,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val index: LinkIndex = LinkIndex(emptyList()),
         val open: String? = null,
         val history: List<String> = emptyList(),
+        /** Pages Back left behind, oldest first, so Forward can return to them. */
+        val forward: List<String> = emptyList(),
         val origin: Origin = Origin.Home,
         val editing: Boolean = false,
         val draft: String? = null,
@@ -426,6 +433,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 live = false,
                 open = null,
                 history = emptyList(),
+                forward = emptyList(),
                 editing = false,
                 draft = null,
                 savedBody = null,
@@ -810,6 +818,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     live = false,
                     open = null,
                     history = emptyList(),
+                    forward = emptyList(),
                     editing = false,
                     draft = null,
                     savedBody = null,
@@ -926,7 +935,12 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = state.copy(activeTab = tab.key, search = tab.page == null)
         if (tab.page != null && state.index.page(tab.page) != null) {
             openInternal(tab.page, Origin.Home)
-            _state.value = _state.value.copy(history = tab.history, tabs = state.tabs)
+            _state.value =
+                _state.value.copy(
+                    history = tab.history,
+                    forward = tab.forward,
+                    tabs = state.tabs,
+                )
         } else {
             openSearch()
         }
@@ -1155,6 +1169,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         body: String = "",
         attributes: Map<String, Any?> = emptyMap(),
         userAttributes: Map<String, String> = emptyMap(),
+        openInNewTab: Boolean = false,
     ) {
         val state = _state.value
         val page = state.current
@@ -1166,7 +1181,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         if (!state.editing || page == null || text == null || token == null ||
             bodyEqualsPage(text, page.body)
         ) {
-            create(title, body, attributes, userAttributes)
+            create(title, body, attributes, userAttributes, openInNewTab = openInNewTab)
             return
         }
         debounceJob?.cancel()
@@ -1174,7 +1189,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             if (save(page.id, token, text, retryToken = true)) {
                 _state.value = _state.value.copy(finishing = false, saving = false)
-                create(title, body, attributes, userAttributes)
+                create(title, body, attributes, userAttributes, openInNewTab = openInNewTab)
             } else {
                 _state.value = _state.value.copy(finishing = false, saving = false)
             }
@@ -1201,7 +1216,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         openSaving(id, Origin.AllPages)
     }
 
-    private fun openInternal(id: String, origin: Origin?) {
+    private fun openInternal(id: String, origin: Origin?, newTab: Boolean = false) {
         debounceJob?.cancel()
         editEpoch++
         val state = _state.value
@@ -1213,14 +1228,38 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 null
             }
-        val tab = state.activeTab ?: ++nextTab
-        val history = pushHistory(state.open, id, state.history)
-        val current = Tab(tab, id, history)
+        val history = if (newTab) emptyList() else pushHistory(state.open, id, state.history)
+        val forward =
+            if (newTab || state.open != id) emptyList() else state.forward
+        val tab =
+            if (newTab) {
+                Tab(++nextTab, id, emptyList(), emptyList())
+            } else {
+                Tab(state.activeTab ?: ++nextTab, id, history, forward)
+            }
+        val tabs =
+            when {
+                newTab ->
+                    state.tabs.map {
+                        if (it.key == state.activeTab) {
+                            it.copy(
+                                page = state.open,
+                                history = state.history,
+                                forward = state.forward,
+                            )
+                        } else {
+                            it
+                        }
+                    } + tab
+                state.activeTab == null -> state.tabs + tab
+                else -> state.tabs.map { if (it.key == tab.key) tab else it }
+            }
         _state.value = state.copy(
-            activeTab = tab,
-            tabs = if (state.activeTab == null) state.tabs + current else state.tabs.map { if (it.key == tab) current else it },
+            activeTab = tab.key,
+            tabs = tabs,
             open = id,
             history = history,
+            forward = forward,
             origin = origin ?: state.origin,
             editing = true,
             draft = pendingBody ?: page.body,
@@ -1335,6 +1374,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         body: String = "",
         attributes: Map<String, Any?> = emptyMap(),
         userAttributes: Map<String, String> = emptyMap(),
+        openInNewTab: Boolean = false,
     ) {
         val state = _state.value
         // Also guards direct callers of create(): never replace an editor that
@@ -1350,7 +1390,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             }
         _state.value.pages.firstOrNull { titlesMatch(it.title, trimmed) }?.let {
             _state.value = _state.value.copy(createFailed = false)
-            openInternal(it.id, origin)
+            openInternal(it.id, origin, newTab = openInNewTab)
             return
         }
         val live = session
@@ -1393,7 +1433,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                                 ?: (result.updatedAt ?: nowMicros()),
                     )
                 publish(_state.value.pages.filterNot { it.id == created.id } + created)
-                openInternal(created.id, origin)
+                openInternal(created.id, origin, newTab = openInNewTab)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -1499,6 +1539,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 activeTab = null,
                 open = null,
                 history = emptyList(),
+                forward = emptyList(),
                 origin = Origin.Home,
                 editing = false,
                 draft = null,
@@ -2362,10 +2403,24 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         if (page == null) {
             _state.value = returnToTabOrigin(state)
         } else {
+            val history = state.history.dropLast(1)
+            val forward =
+                if (state.open != null && state.open != page.id) {
+                    listOf(state.open) + state.forward
+                } else {
+                    state.forward
+                }
             _state.value = state.copy(
-                tabs = state.tabs.map { if (it.key == state.activeTab) it.copy(page = page.id, history = state.history.dropLast(1)) else it },
+                tabs = state.tabs.map {
+                    if (it.key == state.activeTab) {
+                        it.copy(page = page.id, history = history, forward = forward)
+                    } else {
+                        it
+                    }
+                },
                 open = page.id,
-                history = state.history.dropLast(1),
+                history = history,
+                forward = forward,
                 editing = true,
                 draft = pendingForPage?.body ?: page.body,
                 savedBody = page.body,
@@ -2379,6 +2434,52 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             )
             recordRecent(page.id)
         }
+    }
+
+    /** Moves to the previous page in this tab without closing the editor. */
+    fun historyBack() = leaveForTab { stepHistory(back = true) }
+
+    /** Moves to the page Back left behind, without closing the editor. */
+    fun historyForward() = leaveForTab { stepHistory(back = false) }
+
+    private fun stepHistory(back: Boolean) {
+        val state = _state.value
+        if (!state.editing) return
+        val step = stepHistory(state.open, state.history, state.forward, back) ?: return
+        val page = state.index.page(step.target) ?: return
+        val history = step.history
+        val forward = step.forward
+        val pending = pendingDrafts[page.id]
+        val pendingForPage =
+            if (pending != null && pending.body != page.body) {
+                pending
+            } else {
+                null
+            }
+        _state.value =
+            state.copy(
+                tabs = state.tabs.map {
+                    if (it.key == state.activeTab) {
+                        it.copy(page = page.id, history = history, forward = forward)
+                    } else {
+                        it
+                    }
+                },
+                open = page.id,
+                history = history,
+                forward = forward,
+                editing = true,
+                draft = pendingForPage?.body ?: page.body,
+                savedBody = page.body,
+                editToken = page.token,
+                editSession = state.editSession + 1,
+                saving = false,
+                finishing = false,
+                saveFailed = false,
+                externalChange = pendingForPage != null && pendingForPage.base != page.body,
+                deletedRemotely = false,
+            )
+        recordRecent(page.id)
     }
 
     override fun onCleared() {
@@ -2429,12 +2530,18 @@ internal fun afterDeletion(
     val pages = state.pages.filterNot { it.id == id }
     val keepOpen = state.open != null && state.open != id
     return state.copy(
-        tabs = state.tabs.filterNot { it.page == id }.map { it.copy(history = it.history.filterNot { entry -> entry == id }) },
+        tabs = state.tabs.filterNot { it.page == id }.map {
+            it.copy(
+                history = it.history.filterNot { entry -> entry == id },
+                forward = it.forward.filterNot { entry -> entry == id },
+            )
+        },
         activeTab = if (state.open == id) null else state.activeTab,
         pages = pages,
         index = index,
         open = if (keepOpen) state.open else null,
         history = state.history.filterNot { it == id },
+        forward = state.forward.filterNot { it == id },
         editing = keepOpen && state.editing,
         draft = if (keepOpen) state.draft else null,
         savedBody = if (keepOpen) state.savedBody else null,
@@ -2554,12 +2661,23 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
             pages = mergedPages,
             index = mergedIndex,
             tabs = state.tabs.filter { it.page == null || mergedIndex.page(it.page) != null }
-                .map { tab -> tab.copy(history = tab.history.filter { mergedIndex.page(it) != null }) },
+                .map { tab ->
+                    tab.copy(
+                        history = tab.history.filter { mergedIndex.page(it) != null },
+                        forward = tab.forward.filter { mergedIndex.page(it) != null },
+                    )
+                },
             activeTab = if (openDeleted) null else state.activeTab,
             open = if (stillOpen) state.open else null,
             history =
                 if (stillOpen) {
                     state.history.filter { mergedIndex.page(it) != null }
+                } else {
+                    emptyList()
+                },
+            forward =
+                if (stillOpen) {
+                    state.forward.filter { mergedIndex.page(it) != null }
                 } else {
                     emptyList()
                 },

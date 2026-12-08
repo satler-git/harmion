@@ -61,6 +61,15 @@ class CompletionTest {
     }
 
     @Test
+    fun `an empty link inserts both brackets with the caret inside`() {
+        val value = TextFieldValue("see ", TextRange(4))
+        val result = wrapSelection(value, "[[", "]]")
+        assertEquals("see [[]]", result.text)
+        assertEquals(TextRange(6), result.selection)
+        assertEquals("", linkCompletion(result.text, result.selection.start)?.query)
+    }
+
+    @Test
     fun `heading toggles the line marker`() {
         val added = toggleHeadingLine(TextFieldValue("title", TextRange(2)))
         assertEquals("# title", added.text)
