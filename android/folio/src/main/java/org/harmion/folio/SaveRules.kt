@@ -1,7 +1,9 @@
 package org.harmion.folio
 
+import java.security.MessageDigest
+
 /**
- * Rules the save and leave paths share.
+ * Rules the save, leave, and snapshot-reconciliation paths share.
  *
  * Saves send `normalizeBody(text)` but the editor keeps the raw text, so a page
  * with text that only differs by the trailing newline would be written again on
@@ -21,8 +23,177 @@ internal fun leaveBlocked(editing: Boolean, finishing: Boolean, externalChange: 
     finishing || (editing && externalChange)
 
 /**
+ * Whether returning to the app should reopen the subscription. A pending or
+ * denied approval owns the connection state; reopening there would duplicate
+ * the approval flow or bypass the denial.
+ */
+internal fun reconnectOnReturn(status: FolioViewModel.Status): Boolean =
+    status != FolioViewModel.Status.AwaitingApproval && status != FolioViewModel.Status.Denied
+
+/**
  * The draft to keep after a body write: the normalized body the node saved, but
  * only while the user has not typed past [written] in the meantime.
  */
 internal fun draftAfterSave(written: String?, current: String?, savedBody: String): String? =
     if (written != null && current == written) savedBody else current
+
+/**
+ * What one subscription snapshot means for the open editor's body.
+ *
+ * [acknowledged] means the node already has the text in the editor,
+ * [ownAdvance] means it is an echo of an earlier local save that moves the
+ * basis under newer text, and [changed] is a body edit from another writer.
+ */
+internal data class BodySnapshotDecision(
+    val changed: Boolean,
+    val acknowledged: Boolean,
+    val ownAdvance: Boolean,
+    val adoptBasis: Boolean,
+    val recordVersion: Boolean,
+)
+
+/**
+ * Classify a body snapshot.
+ *
+ * A node that returns `body_update_id` identifies the selected body version,
+ * so this client's own echoes and older versions are known exactly. The
+ * `notOlder`/body-fingerprint path remains for nodes that predate the field.
+ */
+internal fun decideBodySnapshot(
+    editing: Boolean,
+    open: Boolean,
+    savedBody: String?,
+    draftBody: String?,
+    incomingBody: String?,
+    localVersion: String?,
+    incomingVersion: String?,
+    ownVersion: Boolean,
+    latestOwnVersion: Boolean,
+    ownBody: Boolean,
+    latestOwnBody: Boolean,
+    notOlder: Boolean,
+): BodySnapshotDecision {
+    val none = BodySnapshotDecision(false, false, false, false, false)
+    if (!editing || !open || incomingBody == null) return none
+    val bodyDiffers = savedBody != null && incomingBody != savedBody
+    val draftMatch = draftBody != null && incomingBody == draftBody
+
+    if (incomingVersion != null) {
+        // The same version must carry the same body. A different body under the
+        // same ID is inconsistent, so surface it rather than silently prefer one.
+        if (localVersion != null && incomingVersion == localVersion) {
+            return if (bodyDiffers) {
+                BodySnapshotDecision(true, false, false, false, false)
+            } else {
+                BodySnapshotDecision(false, draftMatch, false, true, false)
+            }
+        }
+        // A version we already saved but that is no longer the newest one is a
+        // delayed echo. A lost receipt leaves the version unknown, so the body
+        // fingerprint identifies it; it counts only while it is the newest body
+        // this process sent.
+        val staleOwn =
+            (ownVersion && !latestOwnVersion) ||
+                (!ownVersion && ownBody && !latestOwnBody)
+        if (staleOwn) return none
+        // An unknown version that is older than the page we already hold is a
+        // delayed snapshot, not a remote edit. This keeps the fallback for nodes
+        // that mix versioned and older views.
+        if (!ownVersion && !ownBody && !notOlder) return none
+        val acknowledged = draftMatch
+        val ownAdvance = bodyDiffers && (latestOwnVersion || (!ownVersion && latestOwnBody))
+        val changed = bodyDiffers && !acknowledged && !ownAdvance
+        val adopt = acknowledged || ownAdvance || incomingBody == savedBody
+        return BodySnapshotDecision(
+            changed = changed,
+            acknowledged = acknowledged,
+            ownAdvance = ownAdvance,
+            adoptBasis = adopt,
+            // Learn the version of a save whose receipt was lost.
+            recordVersion = adopt && !ownVersion,
+        )
+    }
+
+    // Older node: the selected body version is absent, so use the version time
+    // and this process's own bodies as the fallback.
+    val localEcho = draftMatch || ownBody
+    val acknowledged = draftMatch && notOlder
+    val ownAdvance = bodyDiffers && notOlder && ownBody
+    val changed = bodyDiffers && notOlder && !localEcho
+    val adopt = acknowledged || ownAdvance || (incomingBody == savedBody && notOlder)
+    return BodySnapshotDecision(
+        changed = changed,
+        acknowledged = acknowledged,
+        ownAdvance = ownAdvance,
+        adoptBasis = adopt,
+        recordVersion = false,
+    )
+}
+
+/**
+ * Body versions and bodies this process has sent to the node, per page.
+ *
+ * A subscription echoes a local save back through the same flow as a remote
+ * edit. Saving advances the node's basis before the write's receipt reaches
+ * the app, so the echo can arrive first, or an earlier echo can arrive after a
+ * newer save. Neither is a remote update, and neither may replace the current
+ * edit token with the older basis it carries.
+ *
+ * The node's selected body update ID identifies a version exactly. Bodies are
+ * also kept as fingerprints because a lost receipt never gives the app its
+ * update ID; the body echo is then the only evidence that the write landed.
+ * Both windows are bounded per page: a body can be large and only a handful of
+ * recent writes can still echo.
+ */
+internal class WriteLog(private val perPage: Int = 8) {
+    private val bodies = mutableMapOf<String, ArrayDeque<String>>()
+    private val versions = mutableMapOf<String, ArrayDeque<String>>()
+
+    @Synchronized
+    fun recordBody(pageId: String, body: String) {
+        record(bodies, pageId, fingerprint(body))
+    }
+
+    @Synchronized
+    fun containsBody(pageId: String, body: String): Boolean =
+        bodies[pageId]?.contains(fingerprint(body)) == true
+
+    @Synchronized
+    fun isLatestBody(pageId: String, body: String): Boolean =
+        bodies[pageId]?.lastOrNull() == fingerprint(body)
+
+    @Synchronized
+    fun recordVersion(pageId: String, version: String) {
+        if (version.isEmpty()) return
+        record(versions, pageId, version)
+    }
+
+    @Synchronized
+    fun containsVersion(pageId: String, version: String): Boolean =
+        versions[pageId]?.contains(version) == true
+
+    @Synchronized
+    fun isLatestVersion(pageId: String, version: String): Boolean =
+        versions[pageId]?.lastOrNull() == version
+
+    @Synchronized
+    fun clear(pageId: String) {
+        bodies.remove(pageId)
+        versions.remove(pageId)
+    }
+
+    private fun record(
+        window: MutableMap<String, ArrayDeque<String>>,
+        pageId: String,
+        value: String,
+    ) {
+        val queue = window.getOrPut(pageId) { ArrayDeque() }
+        queue.remove(value)
+        queue.addLast(value)
+        while (queue.size > perPage) queue.removeFirst()
+    }
+
+    private fun fingerprint(body: String): String =
+        MessageDigest.getInstance("SHA-256").digest(body.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+}

@@ -50,4 +50,58 @@ class SaveRulesTest {
         assertFalse(leaveBlocked(editing = false, finishing = false, externalChange = true))
         assertFalse(leaveBlocked(editing = true, finishing = false, externalChange = false))
     }
+
+    @Test
+    fun `local write bodies are recognized per page and bounded`() {
+        val writes = WriteLog(perPage = 2)
+        writes.recordBody("a", "one\n")
+        writes.recordBody("a", "two\n")
+        assertTrue(writes.containsBody("a", "one\n"))
+        assertTrue(writes.containsBody("a", "two\n"))
+        assertFalse(writes.containsBody("b", "one\n"))
+        writes.recordBody("a", "three\n")
+        assertFalse(writes.containsBody("a", "one\n"))
+        assertTrue(writes.containsBody("a", "three\n"))
+        writes.clear("a")
+        assertFalse(writes.containsBody("a", "three\n"))
+    }
+
+    @Test
+    fun `local body versions are recognized per page and latest wins`() {
+        val writes = WriteLog(perPage = 2)
+        writes.recordVersion("a", "v1")
+        writes.recordVersion("a", "v2")
+        assertTrue(writes.containsVersion("a", "v1"))
+        assertTrue(writes.containsVersion("a", "v2"))
+        assertTrue(writes.isLatestVersion("a", "v2"))
+        assertFalse(writes.isLatestVersion("a", "v1"))
+        assertFalse(writes.containsVersion("b", "v2"))
+        writes.recordVersion("a", "v3")
+        assertFalse(writes.containsVersion("a", "v1"))
+        assertTrue(writes.isLatestVersion("a", "v3"))
+        writes.clear("a")
+        assertFalse(writes.containsVersion("a", "v3"))
+    }
+
+    @Test
+    fun `returning reopens the subscription unless approval is pending or denied`() {
+        assertTrue(reconnectOnReturn(FolioViewModel.Status.Ready))
+        assertTrue(reconnectOnReturn(FolioViewModel.Status.Failed))
+        assertTrue(reconnectOnReturn(FolioViewModel.Status.Connecting))
+        // Reopening while an approval is in flight would start a second request;
+        // a denial must remain until the user retries explicitly.
+        assertFalse(reconnectOnReturn(FolioViewModel.Status.AwaitingApproval))
+        assertFalse(reconnectOnReturn(FolioViewModel.Status.Denied))
+    }
+
+    @Test
+    fun `an unresolved body write is retried for unknown outcomes only`() {
+        assertEquals(BodyWriteRecovery.NotCommitted, recoveryAfterWriteFailure("http_410"))
+        assertEquals(BodyWriteRecovery.NotCommitted, recoveryAfterWriteFailure("token_expired"))
+        assertEquals(BodyWriteRecovery.Blocked, recoveryAfterWriteFailure("http_409"))
+        assertEquals(BodyWriteRecovery.Blocked, recoveryAfterWriteFailure("http_403"))
+        assertEquals(BodyWriteRecovery.Unknown, recoveryAfterWriteFailure("transport"))
+        assertEquals(BodyWriteRecovery.Unknown, recoveryAfterWriteFailure("timeout"))
+        assertEquals(BodyWriteRecovery.Unknown, recoveryAfterWriteFailure(null))
+    }
 }

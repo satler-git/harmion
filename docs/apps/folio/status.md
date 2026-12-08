@@ -1,6 +1,6 @@
 # Folio の実装状況
 
-状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-07
+状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-08
 正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)、[apps/wiki-lsp](../../../apps/wiki-lsp)、[apps/wiki/nvim](../../../apps/wiki/nvim)
 
 Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は閲覧と外部 Neovim での編集、Android は本文と取り込み先のその場編集（全ページエディタ）まで実装済み。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は Desktop の領域編集（W-9）、原子保存（C-8・W-10）、購読の追従（W-4）、標準検索 API（C-10）。
@@ -143,16 +143,20 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | M-4 / W-3 の collection と任意 Kind への ID リンク | `wiki-core` が条件を解析し、Folio が Query／Subscribe の結果を ID 順で展開する。画像埋め込みを既存描画で表示し、索引外の ID を読み取り専用で開く。[表示契約](daily-note.md#4-合成の指定d-36) |
 | ページ削除（確認、ノード受理後に一覧・最近・下書きから除去） | `FolioViewModel.delete`、`DeletePageDialog` |
 | 競合（項目別の表示と、「解決」からノードアプリの競合画面を content_id 付きで開く） | `FolioApp.kt`、SDK `NodeConflicts.kt` |
+| 復帰時の再接続と同期の再開（購読の開き直し、未送信本文の再送） | `MainActivity.kt`、`FolioViewModel.kt` |
+| 購読の自分の保存エコーと遠隔更新の区別（本文の版 ID、送信済み本文、下書き） | `FolioViewModel.kt`、`SaveRules.kt` |
+| 結果不明の本文保存の回収（同じ request_id の再送を次の本文より先に行う） | `FolioViewModel.kt` |
 
-- 209 unit テストが通る（2026-12-01）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。ページ別の下書き（`DraftStore`）と離脱ガードはテストする。`FolioViewModel` の保存・競合・削除の経路とダイアログの UI テストは無い。
+- 239 unit テストが通る（2026-12-08）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。ページ別の下書き（`DraftStore`）、離脱ガード、購読エコーと版 ID の判定、結果不明保存の回収条件、復帰判定はテストする。`FolioViewModel` の保存・競合・削除の経路とダイアログの UI テストは無い。
 
 ### できないこと・未確認
 
 - collection の一般の比較条件と並び順指定、週次・月次は未実装。
 - 解釈（`![provider(...)]`）はマーカー表示だけで、結果を描画しない。
 - 競合は項目ごとに表示し、「解決」からノードアプリの競合画面を content_id 付きで開く（C-11）。解決はノードアプリで行い、Folio は解決操作を持たない。解決後の本文は購読で反映され、編集中なら「別の端末で更新されました」から読み直すか上書きを選ぶ。
-- 購読ビューに更新 ID が無いため、古い保存の遅延エコーを遠隔更新と誤認し得る。下書きはページごとに保持するが、ノードが遠隔更新後に受理した保存はアプリから取り消せない。
-- 他端末で削除された、または読み取り権限を失ったページは購読から消える。未保存の本文と下書きは破棄する（想定。ノードが受理していない編集は復元できず、競合画面にも出ない。[android-design §11](android-design.md#11-競合オフライン)）。
+- 本文の版 ID `body_update_id` を保存結果の `update_id` と照合する。旧ノードはこのフィールドを返さないため、`updated_at` と送信済み本文でフォールバックする。`updated_at` は表示用で因果順序ではない（要件 3.1）。
+- 結果不明の本文保存は、プロセス内で同じ request_id の再送を行い、receipt を回収してから次の本文を送る。回収できない間は下書きを保持し、保存失敗として表示する。プロセス終了をまたぐ回収、画像付き保存、一括保存は対象外。
+- 他端末で削除された、または読み取り権限を失ったページは購読から消える。編集画面は閉じるが、端末の下書きは消さない（ノードが受理していない編集は復元できず、競合画面にも出ない。[android-design §11](android-design.md#11-競合オフライン)）。ページが再び読めるようになったときだけ再送する。
 - 検索は購読範囲のローカル検索。ノードの `search` は未接続（C-10）。Query 相当のフィルター（§24）は無い。
 - ノードが落ちている間は、最後に購読したスナップショットを表示する。編集は下書きに残るが、保存・作成・削除はノードに届くまで失敗する（D-43 の SDK キャッシュを接続した）。
 - 編集メニューから端末の画像を選んで本文に挿入できる。原本が未到着の場合はファイル名を表示し、再読み込みできる。

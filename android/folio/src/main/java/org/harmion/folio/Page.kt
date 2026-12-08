@@ -27,6 +27,8 @@ data class Page(
     val conflicts: Set<String> = emptySet(),
     val deletedConflict: Boolean = false,
     val attributes: List<PageAttribute> = emptyList(),
+    /** The node's selected body version; absent on nodes that predate it. */
+    val bodyUpdateId: String? = null,
 ) {
     val isTemplate: Boolean get() = "template" in kinds
 }
@@ -148,6 +150,7 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
         conflicts = view.optJSONArray("conflicts")?.toFieldNames().orEmpty(),
         deletedConflict = view.optBoolean("deletion_conflict"),
         attributes = attributes,
+        bodyUpdateId = view.optString("body_update_id").takeIf { it.isNotEmpty() },
     )
 }.getOrNull()
 
