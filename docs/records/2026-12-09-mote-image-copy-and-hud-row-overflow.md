@@ -42,3 +42,16 @@
 - HEIC / AVIF の原本は、貼り付け先がその MIME type を読めないと画像として貼れない。必要ならコピー時だけ PNG に変換する。
 - HUD のコピー失敗を利用者に伝える経路はまだない。
 - Android の詳細画面は画像の長押しでコピーできるが、下部アクションに画像コピーは置いていない。
+
+## 追記: Firefox に貼り付けられない（2026-12-09）
+
+HUD が原本を元の MIME type（写真では `image/jpeg`）のまま `wl-copy` に渡していたため、Firefox では貼り付けイベントに画像が現れず、Discord などに貼れなかった。`wl-paste` では取得できていたので、HUD 内では成功しているように見えていた。
+
+クリップボードへは PNG に変換して渡すようにした。PNG の原本はそのまま、JPEG / GIF / WebP はデコードして PNG に再エンコードし、HEIC / AVIF は ImageMagick で PNG にする。長辺は 4096 px に収める。ハッシュ検証は元の原本に対して続ける。
+
+確認:
+
+- `cargo test -p mote-hud` は27件通過、`cargo clippy -p mote-hud --all-targets -- -D warnings` は警告なし。
+- niri 上で写真付き Capture の詳細から `y` を押し、`wl-paste --list-types` が `image/png`、1080×2340 の PNG（447,540 bytes）が取れることを確認した。
+- そのクリップボードを Firefox の貼り付けテストページで Ctrl+V し、`types: ["Files"]` / `file:image/png` として画像が貼れることを確認した。
+- HEIC / AVIF の PNG 変換は、既存のプレビュー用 ImageMagick 経路を使うが、この修正では実画像で確認していない。

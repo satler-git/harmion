@@ -4,7 +4,10 @@ use harmion_client::{
     Client,
     protocol::{domain::ContentId, unhex},
 };
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+use image::{
+    DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, Limits,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use std::{
     collections::{HashSet, VecDeque},
     io::Cursor,
@@ -119,19 +122,27 @@ fn mime_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Firefox does not expose `image/jpeg` from the Wayland clipboard to web
+/// content (a paste event arrives with no items), so the clipboard gets PNG.
+/// PNG originals pass through; the rest are re-encoded, and the long edge is
+/// capped so a phone photo stays practical to paste.
+const MAX_COPY_EDGE: u32 = 4096;
+const MAX_COPY_PIXELS: u64 = 48_000_000;
+
 /// Copy the original image through `wl-copy`, like text copies: the HUD's
-/// in-process data source would die with the surface. The image keeps its
-/// original media type, so a 10 MiB photo is not re-encoded to a preview.
+/// in-process data source would die with the surface. The pixels come from the
+/// original, not the 512 px preview, but the clipboard media type is always
+/// PNG for browser compatibility.
 fn copy_image(bytes: &[u8]) -> bool {
     use std::{
         io::Write,
         process::{Command, Stdio},
     };
-    let Some(mime) = mime_type(bytes) else {
+    let Some(png) = png_for_clipboard(bytes) else {
         return false;
     };
     match Command::new("wl-copy")
-        .args(["--type", mime])
+        .args(["--type", "image/png"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -139,12 +150,97 @@ fn copy_image(bytes: &[u8]) -> bool {
     {
         Ok(mut child) => {
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(bytes);
+                let _ = stdin.write_all(&png);
             }
             child.wait().map(|status| status.success()).unwrap_or(false)
         }
         Err(_) => false,
     }
+}
+
+fn png_for_clipboard(bytes: &[u8]) -> Option<Vec<u8>> {
+    match mime_type(bytes)? {
+        "image/png" => Some(bytes.to_vec()),
+        "image/heic" | "image/avif" => heic_to_png(bytes),
+        _ => raster_to_png(bytes),
+    }
+}
+
+/// ImageMagick decodes the HEIF-family originals the `image` crate cannot read.
+fn heic_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut child = Command::new("magick")
+        .args([
+            "-limit",
+            "time",
+            "30",
+            "-limit",
+            "thread",
+            "1",
+            "-limit",
+            "memory",
+            "192MiB",
+            "-limit",
+            "map",
+            "0",
+            "-limit",
+            "disk",
+            "0",
+            "HEIC:-[0]",
+            "-auto-orient",
+            "-strip",
+            "-thumbnail",
+            "4096x4096>",
+            "PNG32:-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut input = child.stdin.take()?;
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = input.write_all(bytes);
+        });
+        child.wait_with_output()
+    })
+    .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn raster_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if u64::from(w) * u64::from(h) > MAX_COPY_PIXELS {
+        return None;
+    }
+    let orientation = decoder.orientation().ok()?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    if image.width() > MAX_COPY_EDGE || image.height() > MAX_COPY_EDGE {
+        image = image.thumbnail(MAX_COPY_EDGE, MAX_COPY_EDGE);
+    }
+    let rgba = image.to_rgba8();
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    Some(png)
 }
 
 #[derive(Clone)]
@@ -208,7 +304,8 @@ impl Gallery {
         shown.push_back((id.clone(), result));
         self.requested.lock().unwrap().remove(&id);
     }
-    /// Copy the attachment's original bytes, not the 512 px preview.
+    /// Copy the attachment's original pixels (as PNG on the clipboard), not
+    /// the 512 px preview.
     pub async fn copy_original(&self, id: &str) -> bool {
         let Some(bytes) = self.fetch_original(id).await else {
             return false;
@@ -275,7 +372,11 @@ impl Gallery {
 
 #[cfg(test)]
 mod tests {
-    use super::mime_type;
+    use super::{mime_type, png_for_clipboard};
+    use image::{
+        ExtendedColorType, ImageEncoder,
+        codecs::{jpeg::JpegEncoder, png::PngEncoder},
+    };
 
     #[test]
     fn original_media_types_are_sniffed_from_their_signatures() {
@@ -286,5 +387,26 @@ mod tests {
         assert_eq!(mime_type(b"\0\0\0\x18ftypheicrest"), Some("image/heic"));
         assert_eq!(mime_type(b"\0\0\0\x18ftypavifrest"), Some("image/avif"));
         assert_eq!(mime_type(b"not an image"), None);
+    }
+
+    #[test]
+    fn a_png_original_reaches_the_clipboard_unchanged() {
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&[255, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+        assert_eq!(png_for_clipboard(&png), Some(png));
+    }
+
+    #[test]
+    fn a_jpeg_original_is_converted_to_png() {
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .write_image(&[255, 0, 0], 1, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        let png = png_for_clipboard(&jpeg).expect("a PNG for the clipboard");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+        let image = image::load_from_memory(&png).expect("the converted PNG");
+        assert_eq!((image.width(), image.height()), (1, 1));
     }
 }

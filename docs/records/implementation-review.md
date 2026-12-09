@@ -781,3 +781,9 @@ HUD の一覧で、本文を測った幅と描画幅が数 px ずれて4行目�
 HUD は詳細フッター・処理シート・コマンドメニューに「画像をコピー」を追加し、一覧の選択中は `y` で原本を `wl-copy` に渡す。写真付き Capture で `wl-paste --list-types` が `image/jpeg` を返し、1080×2340 の原本が取れることを確認した。Android は写真の長押しで原本を FileProvider の content URI としてクリップボードに置く。エミュレータで下書き写真の長押しから cache の原本と Android 13 のクリップボードプレビューを確認した。
 
 検証: `cargo test -p mote-hud`（25件）、`cargo clippy -p mote-hud --all-targets -- -D warnings`、`gradle :mote:testDebugUnitTest :mote:assembleDebug`（Rust の JNI は既存を使用）。
+
+## 2026-12-09 — HUD の画像コピーを Firefox で貼れる形に
+
+HUD の画像コピーが `image/jpeg` のまま `wl-copy` に渡していたため、Firefox の貼り付けでは画像が Web コンテンツに現れなかった。クリップボードへは PNG に変換して渡すようにした。PNG 以外は再エンコードし、HEIC / AVIF は ImageMagick、長辺は 4096 px に収める。ハッシュ検証は元の原本に対して続ける。[photos.rs](../../apps/mote-hud/src/photos.rs)・[hud.md](../apps/mote/hud.md#42-詳細720800)
+
+検証: `cargo test -p mote-hud`（27件）、`cargo clippy -p mote-hud --all-targets -- -D warnings`。写真付き Capture の詳細から `y` で `image/png` の 1080×2340（447,540 bytes）が取れ、Firefox の貼り付けテストページで `types: ["Files"]` / `file:image/png` として貼れることを確認した。
