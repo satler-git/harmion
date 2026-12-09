@@ -27,6 +27,7 @@
     <string name="conflict_field_deletion">削除と編集</string>
     <string name="state_resolve_failed">ノードアプリを開けません</string>
     <string name="action_search">検索</string>
+    <string name="action_links">リンク</string>
     <string name="search_hint">ページ名、本文</string>
     <string name="action_create_named">『%1$s』を作る</string>
     <string name="label_empty_page">空</string>
@@ -93,9 +94,6 @@
     <string name="align_right">右</string>
     <string name="untitled">無題</string>
     <string name="label_template">テンプレート</string>
-    <string name="section_related">関連</string>
-    <string name="section_backlinks">リンク元</string>
-    <string name="related_via">経由: %1$s</string>
     <string name="embed_uncreated">未作成</string>
     <string name="embed_unresolved">参照不可</string>
     <string name="embed_ambiguous">同名のページが複数</string>
@@ -109,11 +107,7 @@
     <string name="label_home">ホーム</string>
     <string name="label_all">すべて</string>
     <string name="label_daily">デイリー</string>
-    <string name="label_links_outgoing">リンク先</string>
-    <string name="label_no_links">なし</string>
     <string name="label_no_orphans">孤立したページはありません</string>
-    <string name="count_related">関連 %1$d</string>
-    <string name="count_backlinks">リンク元 %1$d</string>
     <string name="count_links">%1$d リンク</string>
     <string name="action_rename_title">タイトルを変更</string>
     <string name="error_title_taken">同じタイトルのページがあります</string>

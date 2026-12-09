@@ -10,6 +10,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.selection.selectable
@@ -124,6 +126,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -163,6 +167,9 @@ import java.util.Locale
 import org.harmion.sdk.NodeConflicts
 import org.harmion.folio.core.canonicalContentId
 
+/** Overscroll pull-up thresholds. Tune these on a device. */
+private val LINK_PULL_DISTANCE = 48.dp
+private val LINK_PULL_VELOCITY = 600.dp // per second
 
 @Composable
 private fun SectionTitle(text: String, modifier: Modifier = Modifier) {
@@ -219,14 +226,27 @@ private fun FolioContent(viewModel: FolioViewModel) {
         LinkedContentDialog(id, state.index, openLink, onDismiss = { linkedId = null })
     }
     var tabsOpen by remember { mutableStateOf(false) }
+    val open = state.current
+    var linksOpen by remember(open?.id) { mutableStateOf(false) }
+    val links =
+        remember(open?.id, state.index) {
+            open?.let { buildLinkList(it, state.index) }
+        }
+    val hasLinks = links?.isEmpty == false
+    LaunchedEffect(hasLinks) {
+        if (!hasLinks) linksOpen = false
+    }
     val navigation: @Composable () -> Unit = {
         FloatingNavigation(
             count = state.tabs.size,
-            showHistory = state.current != null,
+            showHistory = open != null,
+            showLinks = open != null,
             canGoBack = state.history.isNotEmpty(),
             canGoForward = state.forward.isNotEmpty(),
+            canOpenLinks = hasLinks,
             onBack = viewModel::historyBack,
             onForward = viewModel::historyForward,
+            onLinks = { if (hasLinks) linksOpen = true },
             onSearch = viewModel::openSearch,
             onNew = viewModel::newTab,
             onTabs = { tabsOpen = true },
@@ -280,7 +300,6 @@ private fun FolioContent(viewModel: FolioViewModel) {
             }
         }
     }
-    val open = state.current
     when {
         state.licenses ->
             LicenseScreen(onBack = viewModel::closeLicenses)
@@ -341,6 +360,10 @@ private fun FolioContent(viewModel: FolioViewModel) {
                 ) {
                     EditorScreen(
                         navigation = navigation,
+                        linksOpen = linksOpen,
+                        links = links,
+                        onLinksOpen = { if (hasLinks) linksOpen = true },
+                        onLinksClose = { linksOpen = false },
                         initialPosition = viewModel.position(state.activeTab, open.id),
                         onPosition = { position -> tabKey?.let { viewModel.rememberPosition(it, open.id, position) } },
                         page = open,
@@ -969,10 +992,13 @@ private fun IconAction(
 private fun FloatingNavigation(
     count: Int,
     showHistory: Boolean,
+    showLinks: Boolean,
     canGoBack: Boolean,
     canGoForward: Boolean,
+    canOpenLinks: Boolean,
     onBack: () -> Unit,
     onForward: () -> Unit,
+    onLinks: () -> Unit,
     onSearch: () -> Unit,
     onNew: () -> Unit,
     onTabs: () -> Unit,
@@ -994,6 +1020,15 @@ private fun FloatingNavigation(
                         tint = if (canGoForward) FolioColors.OnSurface else FolioColors.Outline,
                         enabled = canGoForward,
                         onClick = onForward,
+                    )
+                }
+                if (showLinks) {
+                    IconAction(
+                        icon = Icons.Outlined.Link,
+                        label = stringResource(R.string.action_links),
+                        tint = if (canOpenLinks) FolioColors.OnSurface else FolioColors.Outline,
+                        enabled = canOpenLinks,
+                        onClick = onLinks,
                     )
                 }
                 SearchButton(onSearch)
@@ -1756,6 +1791,10 @@ internal fun EditorScreen(
     cached: Boolean = false,
     bodyReadOnly: Boolean = finishing,
     navigation: (@Composable () -> Unit)? = null,
+    linksOpen: Boolean = false,
+    links: LinkList? = null,
+    onLinksOpen: () -> Unit = {},
+    onLinksClose: () -> Unit = {},
     initialPosition: FolioViewModel.ReadingPosition? = null,
     onPosition: (FolioViewModel.ReadingPosition) -> Unit = {},
 ) {
@@ -1794,11 +1833,7 @@ internal fun EditorScreen(
     var editingEmbed by remember(editSession) { mutableStateOf<EmbeddedEdit?>(null) }
     var tableError by remember { mutableStateOf(false) }
     val host = remember(page, baseBody) { page.copy(body = baseBody) }
-    val relatedAll = remember(page.id, index) { index.related(page.id, limit = Int.MAX_VALUE) }
-    val related = relatedAll.take(INLINE_RELATED)
-    val backlinks = remember(page.id, index) { index.backlinks(page.id) }
-    val outgoing = remember(page.id, index) { outgoingLinks(index, page) }
-    var linksTab by remember(page.id) { mutableStateOf<LinksTab?>(null) }
+    val linkList = links ?: remember(page.id, index) { buildLinkList(page, index) }
     var renameOpen by remember(page.id) { mutableStateOf(false) }
     var deleteOpen by remember(page.id) { mutableStateOf(false) }
     var resolveFailed by remember(page.id) { mutableStateOf(false) }
@@ -1838,8 +1873,10 @@ internal fun EditorScreen(
     val bottomFocus = remember { FocusRequester() }
     val lastText = segments.indexOfLast { it is TextSegment }
     var bodyHasFocus by remember(editSession) { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val imeOpen = WindowInsets.ime.getBottom(density) > 0
     val canRenameTitle = dailyDate(page) == null && !finishing && !externalChange
-    val titleHeightPx = with(LocalDensity.current) { (2.dp + 33.sp.toDp()).toPx() }
+    val titleHeightPx = with(density) { (2.dp + 33.sp.toDp()).toPx() }
     val titleScrolledOff by
         remember(titleHeightPx) {
             derivedStateOf { bodyScroll.value >= titleHeightPx }
@@ -2354,7 +2391,58 @@ internal fun EditorScreen(
                 )
             }
         }
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+        BoxWithConstraints(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .pointerInput(linkList.isEmpty, imeOpen) {
+                    val distanceThreshold = LINK_PULL_DISTANCE.toPx()
+                    val velocityThreshold = LINK_PULL_VELOCITY.toPx()
+                    awaitEachGesture {
+                        val down =
+                            awaitFirstDown(
+                                requireUnconsumed = false,
+                                pass = PointerEventPass.Initial,
+                            )
+                        if (linkList.isEmpty || imeOpen || bodyScroll.value < bodyScroll.maxValue) {
+                            return@awaitEachGesture
+                        }
+                        val samples = ArrayDeque<Pair<Long, Float>>()
+                        samples.addLast(down.uptimeMillis to down.position.y)
+                        var distance = 0f
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            distance = maxOf(distance, down.position.y - change.position.y)
+                            val now = change.uptimeMillis
+                            samples.addLast(now to change.position.y)
+                            while (samples.size > 2 && now - samples.first().first > 120L) {
+                                samples.removeFirst()
+                            }
+                            if (!change.pressed) {
+                                val first = samples.first()
+                                val last = samples.last()
+                                val elapsed = (last.first - first.first).coerceAtLeast(1L)
+                                val velocity = (first.second - last.second) / (elapsed / 1000f)
+                                if (
+                                    shouldOpenLinks(
+                                        atBottom = bodyScroll.value >= bodyScroll.maxValue,
+                                        keyboardOpen = imeOpen,
+                                        hasLinks = !linkList.isEmpty,
+                                        distance = distance,
+                                        velocity = velocity,
+                                        distanceThreshold = distanceThreshold,
+                                        velocityThreshold = velocityThreshold,
+                                    )
+                                ) {
+                                    onLinksOpen()
+                                }
+                                break
+                            }
+                        }
+                    }
+                },
+        ) {
         Column(
             modifier =
                 Modifier
@@ -2571,47 +2659,6 @@ internal fun EditorScreen(
             }
             }
             }
-            if (related.isNotEmpty()) {
-                HorizontalDivider(color = FolioColors.OutlineVariant)
-                Column(Modifier.fillMaxWidth().background(FolioColors.Surface1).padding(horizontal = 20.dp, vertical = 12.dp)) {
-                    val groups = remember(related, index) { relatedGroups(related, index) }
-                    groups.forEachIndexed { i, group ->
-                        RelatedGroupTitle(group.via, onOpen,
-                            onAll = if (i == 0 && relatedAll.size > related.size) ({ linksTab = LinksTab.Related }) else null)
-                        group.pages.forEachIndexed { row, target -> RelatedPageRow(target, row > 0, onOpen) }
-                    }
-                }
-            }
-            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
-            if (backlinks.isNotEmpty()) {
-                LinkSectionHeader(
-                    title = stringResource(R.string.section_backlinks),
-                    count = backlinks.size,
-                    showAll = backlinks.size > INLINE_BACKLINKS,
-                    onAll = { linksTab = LinksTab.Backlinks },
-                )
-                for (source in backlinks.take(INLINE_BACKLINKS)) {
-                    PageLinkRow(
-                        title = source.title.ifEmpty { stringResource(R.string.untitled) },
-                        detail = shortDateLabel(source.updatedAt).ifEmpty { null },
-                        onClick = { onOpen(source.id) },
-                    )
-                }
-            }
-            if (outgoing.isNotEmpty()) {
-                LinkSectionHeader(
-                    title = stringResource(R.string.label_links_outgoing),
-                    count = outgoing.size,
-                    showAll = outgoing.size > INLINE_OUTGOING,
-                    onAll = { linksTab = LinksTab.Outgoing },
-                )
-                OutgoingChips(
-                    links = outgoing.take(INLINE_OUTGOING),
-                    onOpen = onOpen,
-                    onCreate = onCreate,
-                )
-            }
-            }
             val editSpace = Modifier.fillMaxWidth().clickable(
                 enabled = !bodyReadOnly,
                 onClickLabel = stringResource(R.string.action_edit_body_end),
@@ -2620,11 +2667,11 @@ internal fun EditorScreen(
             Spacer(editSpace.height(if (navigation == null) 40.dp else 72.dp))
             Spacer(editSpace.weight(1f))
         }
-        if (WindowInsets.ime.getBottom(LocalDensity.current) == 0 && navigation != null) {
+        if (!imeOpen && navigation != null) {
             Box(Modifier.align(Alignment.BottomCenter)) { navigation() }
         }
         }
-        if (codeLanguage == null && bodyHasFocus && WindowInsets.ime.getBottom(LocalDensity.current) > 0) {
+        if (codeLanguage == null && bodyHasFocus && imeOpen) {
             EditorToolbar(
                 value = focusedValue,
             pages = pages,
@@ -2720,15 +2767,11 @@ internal fun EditorScreen(
                     },
             )
         }
-        linksTab?.let { initial ->
+        if (linksOpen && !linkList.isEmpty) {
             LinksSheet(
                 pageTitle = page.title,
-                related = relatedAll,
-                backlinks = backlinks,
-                outgoing = outgoing,
-                index = index,
-                initialTab = initial,
-                onDismiss = { linksTab = null },
+                links = linkList,
+                onDismiss = onLinksClose,
                 onOpen = onOpen,
                 onCreate = onCreate,
             )

@@ -1,6 +1,6 @@
 # Folio の実装状況
 
-状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-08
+状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-09
 正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)、[apps/wiki-lsp](../../../apps/wiki-lsp)、[apps/wiki/nvim](../../../apps/wiki/nvim)
 
 Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は閲覧と外部 Neovim での編集、Android は本文と取り込み先のその場編集（全ページエディタ）まで実装済み。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は Desktop の領域編集（W-9）、原子保存（C-8・W-10）、購読の追従（W-4）、標準検索 API（C-10）。
@@ -14,7 +14,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | `crates/wiki-core` | 実装済み | リンク・`!` フェンス・取り込み・見出し・正規形・文書ブロックの解析 | UI を持たない |
 | `apps/wiki-server` | 実装済み | ローカル JSON-RPC、保存、スニペット変換、取り込み、解釈、検索、エクスポート | `import` を除くノード書き込みは動く。原子保存なし |
 | Desktop GUI | 実装済み（閲覧） | シェル、検索、タブ、目次、ページ情報、2-hop、Markdown、Neovim 連携、オフラインキャッシュ | **本文のインライン編集は無い**（W-9） |
-| Android | 実装済み（編集） | ホーム、一覧、検索、ページ面（関連・リンク元・リンク先）、デイリー生成と前日/翌日、タイトル変更、プロパティ、本文編集、本文リンクのタップ、折りたたみ・上下移動、undo/redo、表、埋め込み、collection、下書き | ドラッグ並べ替え・競合解決の入口などが未 |
+| Android | 実装済み（編集） | ホーム、一覧、検索、ページ面（本文、リンクパネル）、デイリー生成と前日/翌日、タイトル変更、プロパティ、本文編集、本文リンクのタップ、折りたたみ・上下移動、undo/redo、表、埋め込み、collection、下書き | ドラッグ並べ替え・競合解決の入口などが未 |
 | `apps/wiki-lsp` | 実装済み | 診断・定義・参照・補完・hover | 書き込みをしない |
 | `apps/wiki/nvim` | 実装済み | `wiki://` バッファ、保存、自動保存、LSP 起動 | 位置同期は GUI → Neovim の一方向 |
 
@@ -112,7 +112,8 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | 接続・承認・購読・索引・競合の解析 | `FolioViewModel.kt`、`Page.kt` |
 | ホーム（デイリーのカード・最近・すべて）・すべてのページ（更新順/大きい順/孤立のセグメント、月見出し、リンク数）・ドロワー（アイコン付き、ホーム）・最後に開いたページの復帰 | `FolioApp.kt`、`FolioViewModel.kt`、`RecentStore.kt` |
 | 検索（購読済みページの即時検索、ページ/本文のグループ、Markdown 記号を除いた抜粋、空ページ、『X』を作る） | `Search.kt`、`FolioApp.kt` |
-| ページ面（大きなタイトル、関連/リンク元/リンク先、全件シート、未作成リンクの作成） | `PageChrome.kt`、`FolioApp.kt` |
+| ページ面（大きなタイトル、リンクパネル、未作成リンクの作成） | `PageChrome.kt`、`LinkPanel.kt`、`Links.kt`、`FolioApp.kt` |
+| リンクパネル（直リンクと 2 hop の1本のリスト、オーバースクロール／下部ナビ、0件は無効） | `Links.kt`、`LinkPanel.kt`、`FolioApp.kt` |
 | ページ内ドロワー（ホーム・検索・一覧・デイリー・テンプレート・同期・設定・新規）と、検索/一覧から開いたページの戻り先の保持 | `FolioApp.kt`、`FolioViewModel.kt` |
 | 本文タイトルのタップで変更（デイリーは除く）。上バーの重複タイトルを廃止 | `PageChrome.kt`、`FolioApp.kt` |
 | デイリー（今日のデイリー、設定のテンプレート、ISO 日付タイトル、`wiki.period=daily` / `wiki.date` / `wiki.template` = テンプレートの Content ID、前日/翌日。無い日はテンプレートから生成） | `SettingsStore.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
@@ -149,7 +150,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | 購読の自分の保存エコーと遠隔更新の区別（本文の版 ID、送信済み本文、下書き） | `FolioViewModel.kt`、`SaveRules.kt` |
 | 結果不明の本文保存の回収（同じ request_id の再送を次の本文より先に行う） | `FolioViewModel.kt` |
 
-- 239 unit テストが通る（2026-12-08）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。ページ別の下書き（`DraftStore`）、離脱ガード、購読エコーと版 ID の判定、結果不明保存の回収条件、復帰判定はテストする。`FolioViewModel` の保存・競合・削除の経路とダイアログの UI テストは無い。
+- 249 unit テストが通る（2026-12-09）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。ページ別の下書き（`DraftStore`）、離脱ガード、購読エコーと版 ID の判定、結果不明保存の回収条件、復帰判定、リンク一覧の統合（相互リンク・直リンク優先・2 hop の経由）はテストする。`FolioViewModel` の保存・競合・削除の経路とダイアログの UI テストは無い。
 
 ### できないこと・未確認
 
@@ -170,6 +171,9 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - コードの着色は `dev.snipme:highlights`（Apache-2.0）に委譲している。Rust/Kotlin/Java/Python/JavaScript/TypeScript/C/C++/C#/Go/Swift/Ruby/PHP/Bash/Dart/Perl/CoffeeScript と、JavaScript 文法を使う JSON に対応する。HTML/CSS/SQL/YAML/TOML はライブラリ非対応のためプレーンテキスト。`ledger`/`hledger` はライブラリに文法がないため、日付・状態・勘定科目・金額・`;` コメントだけの小さな専用ハイライタで補っている。コードブロックはフォーカス外ではフェンスを隠した CodeView、フォーカス中は生のフェンス付き CodeEditor を出す。高さが変わらないよう、CodeView はフェンス分の余白を確保する。
 - 日時はノードが返す `created_at` / `updated_at` を使う。それ以前のノードでは `wiki.updated_at` 属性へフォールバックし、どちらも無いページは日付が空で一覧の月見出しが平坦になる。
 - 実機の IME 挙動と、ダイアログ・Home の UI テストは未整備。
+- リンクパネルの上スワイプは、本文末尾で始まり、48dp 以上・600dp/s 以上のときに開く（暫定値）。通常のスクロールや慣性で末尾に着いただけでは開かない。しきい値は実機で調整する。
+- 2026-12-09 のエミュレータ確認: ページ下部のリンク一覧が消え、下部ナビの「リンク」と末尾の上スワイプで同じパネルが開いた。バックリンクは「リンク元」の見出しなしで直リンクと同じ行に出た。テスト用ページを購読キャッシュに追加し、直リンク→経由行→ガイド付きの子、子の15sp/500・13spの2行、色を落とさないことを確認した。ノードアプリは起動したが Folio はオフラインのままで、ノードDBではなく購読キャッシュでの確認。
+- モックとの比較で、ガイドが左端・子のインデント14dpだったのを、モックのガイド12dp・子27dpに修正した。シートの上角22dp、経由行の下余白10dp、ヘッダとリストの余白も合わせた。件数表示は削除した。修正後のパネルはエミュレータで確認した（上記のキャッシュ）。
 
 ## 5. 残作業（roadmap の ID）
 

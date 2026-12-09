@@ -1,60 +1,37 @@
 package org.harmion.folio
 import org.harmion.folio.core.dailyDate as coreDailyDate
 
-import androidx.annotation.StringRes
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -68,10 +45,6 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-
-internal const val INLINE_RELATED = 40
-internal const val INLINE_BACKLINKS = 20
-internal const val INLINE_OUTGOING = 20
 
 /** A link written in the body, resolved to a page when the title or id is known. */
 internal data class OutgoingLink(
@@ -171,355 +144,6 @@ internal fun PageHeader(
                     },
                 )
                 .padding(top = 2.dp),
-    )
-}
-
-@Composable
-internal fun LinkSectionHeader(
-    title: String,
-    count: Int,
-    showAll: Boolean,
-    onAll: () -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(top = 26.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = title,
-            color = FolioColors.OnSurfaceVariant,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.4.sp,
-            modifier = Modifier.semantics { heading() },
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(text = count.toString(), color = FolioColors.Outline, fontSize = 11.sp)
-        Spacer(Modifier.weight(1f))
-        if (showAll) {
-            Text(
-                text = stringResource(R.string.label_all),
-                color = FolioColors.Primary,
-                fontSize = 12.sp,
-                modifier =
-                    Modifier
-                        .clickable(role = Role.Button, onClick = onAll)
-                        .padding(horizontal = 8.dp, vertical = 10.dp),
-            )
-        }
-    }
-}
-
-@Composable
-internal fun PageLinkRow(
-    title: String,
-    detail: String? = null,
-    tag: String? = null,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-                .padding(vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                color = if (enabled) FolioColors.OnSurface else FolioColors.Outline,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (!detail.isNullOrBlank()) {
-                Text(
-                    text = detail,
-                    color = FolioColors.OnSurfaceVariant,
-                    fontSize = 12.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        if (tag != null) {
-            Text(
-                text = tag,
-                color = FolioColors.Outline,
-                fontSize = 10.sp,
-                modifier =
-                    Modifier
-                        .padding(start = 8.dp)
-                        .background(FolioColors.Surface2, RoundedCornerShape(4.dp))
-                        .padding(horizontal = 5.dp, vertical = 2.dp),
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun OutgoingChips(
-    links: List<OutgoingLink>,
-    onOpen: (String) -> Unit,
-    onCreate: (String) -> Unit,
-) {
-    FlowRow(
-        modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        for (link in links) {
-            val page = link.page
-            val label =
-                when {
-                    page != null && page.title.isNotBlank() -> page.title
-                    link.target.trim().startsWith("id:") -> stringResource(R.string.embed_unresolved)
-                    else -> link.label
-                }
-            val shape = RoundedCornerShape(999.dp)
-            Row(
-                modifier =
-                    Modifier
-                        .background(
-                            if (page != null) FolioColors.Surface2 else Color.Transparent,
-                            shape,
-                        )
-                        .then(
-                            if (page == null) {
-                                Modifier.border(1.dp, FolioColors.OutlineVariant, shape)
-                            } else {
-                                Modifier
-                            },
-                        )
-                        .clickable(
-                            enabled = page != null || link.creatable,
-                            role = Role.Button,
-                        ) {
-                            if (page != null) onOpen(page.id) else onCreate(link.label)
-                        }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = label,
-                    color = if (page != null) FolioColors.OnSurface else FolioColors.Outline,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
-
-internal enum class LinksTab(@StringRes val label: Int) {
-    Related(R.string.section_related),
-    Backlinks(R.string.section_backlinks),
-    Outgoing(R.string.label_links_outgoing),
-}
-
-internal data class RelatedGroup(val via: Page, val pages: List<Page>)
-
-internal fun relatedGroups(entries: List<Related>, index: LinkIndex): List<RelatedGroup> =
-    entries.groupBy { it.via }.mapNotNull { (id, links) ->
-        val via = index.page(id) ?: return@mapNotNull null
-        val pages = links.mapNotNull { index.page(it.page) }
-        if (pages.isEmpty()) null else RelatedGroup(via, pages)
-    }
-
-@Composable
-internal fun RelatedGroupTitle(via: Page, onOpen: (String) -> Unit, onAll: (() -> Unit)? = null) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            via.title.ifBlank { stringResource(R.string.untitled) },
-            modifier = Modifier.weight(1f).clickable(role = Role.Button) { onOpen(via.id) }
-                .semantics { heading() }.padding(vertical = 10.dp),
-            color = FolioColors.Primary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
-            textDecoration = TextDecoration.Underline,
-        )
-        if (onAll != null) TextButton(onClick = onAll) { Text(stringResource(R.string.label_all)) }
-    }
-}
-
-@Composable
-internal fun RelatedPageRow(page: Page, divider: Boolean, onOpen: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(start = 8.dp).drawBehind {
-        val x = 0.5.dp.toPx()
-        drawLine(FolioColors.OutlineVariant, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
-    }.clickable(role = Role.Button) { onOpen(page.id) }.padding(start = 14.dp)) {
-        if (divider) HorizontalDivider(color = FolioColors.Hairline)
-        Column(Modifier.padding(horizontal = 4.dp, vertical = 14.dp)) {
-            Text(page.title.ifBlank { stringResource(R.string.untitled) }, color = FolioColors.OnSurface,
-                fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
-            remember(page.body) { page.bodyExcerpt() }?.let { excerpt ->
-                Text(excerpt, Modifier.padding(top = 4.dp), color = FolioColors.OnSurfaceVariant,
-                    fontSize = 14.sp, lineHeight = 22.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun LinksSheet(
-    pageTitle: String,
-    related: List<Related>,
-    backlinks: List<Page>,
-    outgoing: List<OutgoingLink>,
-    index: LinkIndex,
-    initialTab: LinksTab,
-    onDismiss: () -> Unit,
-    onOpen: (String) -> Unit,
-    onCreate: (String) -> Unit,
-) {
-    val groups = remember(related, index) { relatedGroups(related, index) }
-    val openPage: (String) -> Unit = { id -> onDismiss(); onOpen(id) }
-    var tab by remember(initialTab) { mutableStateOf(initialTab) }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = FolioColors.Surface1,
-        contentColor = FolioColors.OnSurface,
-        dragHandle = { androidx.compose.material3.BottomSheetDefaults.DragHandle() },
-    ) {
-        Column(modifier = Modifier.fillMaxWidth().fillMaxHeight(0.88f)) {
-            Text(
-                text = pageTitle.ifEmpty { stringResource(R.string.untitled) },
-                color = FolioColors.OnSurface,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-            )
-            Row(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                        .background(FolioColors.Surface2, RoundedCornerShape(999.dp))
-                        .padding(4.dp),
-            ) {
-                for (candidate in LinksTab.entries) {
-                    val selected = candidate == tab
-                    Row(
-                        modifier =
-                            Modifier
-                                .weight(1f)
-                                .background(
-                                    if (selected) FolioColors.Surface1 else Color.Transparent,
-                                    RoundedCornerShape(999.dp),
-                                )
-                                .selectable(
-                                    selected = selected,
-                                    role = Role.Tab,
-                                ) { tab = candidate }
-                                .padding(vertical = 8.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = stringResource(candidate.label),
-                            color = if (selected) FolioColors.OnSurface else FolioColors.OnSurfaceVariant,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        )
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text =
-                                when (candidate) {
-                                    LinksTab.Related -> related.size
-                                    LinksTab.Backlinks -> backlinks.size
-                                    LinksTab.Outgoing -> outgoing.size
-                                }.toString(),
-                            color = FolioColors.Outline,
-                            fontSize = 10.5.sp,
-                        )
-                    }
-                }
-            }
-            HorizontalDivider(
-                color = FolioColors.Hairline,
-                modifier = Modifier.padding(top = 10.dp),
-            )
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
-            ) {
-                when (tab) {
-                    LinksTab.Related -> {
-                        for (group in groups) {
-                            item(key = "via-" + group.via.id) { RelatedGroupTitle(group.via, openPage) }
-                            itemsIndexed(group.pages, key = { _, page -> "r-" + page.id }) { row, page ->
-                                RelatedPageRow(page, row > 0, openPage)
-                            }
-                        }
-                        if (related.isEmpty()) {
-                            item { EmptyLinks() }
-                        }
-                    }
-                    LinksTab.Backlinks -> {
-                        items(backlinks, key = { "b-" + it.id }) { source ->
-                            PageLinkRow(
-                                title = source.title.ifEmpty { stringResource(R.string.untitled) },
-                                detail = shortDateLabel(source.updatedAt).ifEmpty { null },
-                                onClick = {
-                                    onDismiss()
-                                    onOpen(source.id)
-                                },
-                            )
-                        }
-                        if (backlinks.isEmpty()) {
-                            item { EmptyLinks() }
-                        }
-                    }
-                    LinksTab.Outgoing -> {
-                        items(outgoing, key = { "o-" + it.label + it.target }) { link ->
-                            val target = link.page
-                            PageLinkRow(
-                                title =
-                                    when {
-                                        target != null && target.title.isNotBlank() -> target.title
-                                        link.target.trim().startsWith("id:") ->
-                                            stringResource(R.string.embed_unresolved)
-                                        else -> link.label
-                                    },
-                                detail = target?.let { shortDateLabel(it.updatedAt).ifEmpty { null } },
-                                tag =
-                                    if (target == null && link.creatable) {
-                                        stringResource(R.string.embed_uncreated)
-                                    } else {
-                                        null
-                                    },
-                                enabled = target != null || link.creatable,
-                                onClick = {
-                                    onDismiss()
-                                    if (target != null) onOpen(target.id) else onCreate(link.label)
-                                },
-                            )
-                        }
-                        if (outgoing.isEmpty()) {
-                            item { EmptyLinks() }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun EmptyLinks() {
-    Text(
-        text = stringResource(R.string.label_no_links),
-        color = FolioColors.Outline,
-        fontSize = 13.sp,
-        modifier = Modifier.padding(vertical = 18.dp),
     )
 }
 
