@@ -1,5 +1,8 @@
 //! Exchange signed control records before attempting data synchronization.
-use crate::{Error, SharedStore, sync::PeerTransport};
+use crate::{
+    Error, SharedStore,
+    sync::{PeerTransport, exchange_within},
+};
 use harmion_node::{
     membership::Peer,
     membership_log,
@@ -12,27 +15,34 @@ pub async fn exchange<S: Store + Send + 'static>(
     transport: &(impl PeerTransport + ?Sized),
     local: Identity,
     peer: &Peer,
+    deadline: std::time::Duration,
 ) -> Result<(), Error> {
     let local_high = store.run(|s| s.transaction(membership_log::high)).await?;
     let PeerReply::Status {
         epoch,
         high: remote_high,
-    } = transport
-        .exchange(local, peer, PeerCommand::MembershipStatus)
-        .await?
+    } = exchange_within(
+        transport,
+        deadline,
+        local,
+        peer,
+        PeerCommand::MembershipStatus,
+    )
+    .await?
     else {
         return Err(Error::InvalidResponse);
     };
     let PeerReply::Cursor {
         epoch: echoed,
         through: mut upload,
-    } = transport
-        .exchange(
-            local,
-            peer,
-            PeerCommand::MembershipCursor { epoch: local.epoch },
-        )
-        .await?
+    } = exchange_within(
+        transport,
+        deadline,
+        local,
+        peer,
+        PeerCommand::MembershipCursor { epoch: local.epoch },
+    )
+    .await?
     else {
         return Err(Error::InvalidResponse);
     };
@@ -44,9 +54,14 @@ pub async fn exchange<S: Store + Send + 'static>(
         .run(move |s| s.transaction(|tx| tx.membership_cursor(node, epoch)))
         .await?;
     if download > remote_high {
-        match transport
-            .exchange(local, peer, PeerCommand::MembershipStatus)
-            .await?
+        match exchange_within(
+            transport,
+            deadline,
+            local,
+            peer,
+            PeerCommand::MembershipStatus,
+        )
+        .await?
         {
             PeerReply::Status {
                 epoch: current,
@@ -63,9 +78,14 @@ pub async fn exchange<S: Store + Send + 'static>(
                 })
                 .await?;
             let through = page.through;
-            match transport
-                .exchange(local, peer, PeerCommand::MembershipAccept(page))
-                .await?
+            match exchange_within(
+                transport,
+                deadline,
+                local,
+                peer,
+                PeerCommand::MembershipAccept(page),
+            )
+            .await?
             {
                 PeerReply::Ack {
                     epoch,
@@ -83,17 +103,18 @@ pub async fn exchange<S: Store + Send + 'static>(
             }
         }
         if download < remote_high {
-            let PeerReply::MembershipPage(page) = transport
-                .exchange(
-                    local,
-                    peer,
-                    PeerCommand::MembershipPage {
-                        epoch,
-                        after: download,
-                        high: remote_high,
-                    },
-                )
-                .await?
+            let PeerReply::MembershipPage(page) = exchange_within(
+                transport,
+                deadline,
+                local,
+                peer,
+                PeerCommand::MembershipPage {
+                    epoch,
+                    after: download,
+                    high: remote_high,
+                },
+            )
+            .await?
             else {
                 return Err(Error::InvalidResponse);
             };
@@ -122,9 +143,14 @@ pub async fn exchange<S: Store + Send + 'static>(
                 Err(Error::Node(harmion_node::Error::CursorMismatch { current }))
                     if current > download =>
                 {
-                    match transport
-                        .exchange(local, peer, PeerCommand::MembershipStatus)
-                        .await?
+                    match exchange_within(
+                        transport,
+                        deadline,
+                        local,
+                        peer,
+                        PeerCommand::MembershipStatus,
+                    )
+                    .await?
                     {
                         PeerReply::Status {
                             epoch: current_epoch,

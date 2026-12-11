@@ -144,12 +144,18 @@ pub async fn serve<S: Store + Send + 'static>(
                 if let PeerCommand::MembershipAccept(page) = &request.command {
                     crate::peer::validate_membership_page(page)?;
                 }
-                let reply = store
+                let node = request.node;
+                let synced = crate::peer::is_sync_command(&request.command);
+                let handled = store
                     .run_notifying(
                         matches!(&request.command, PeerCommand::Accept(_)),
                         move |s| membership::handle(s, &key, &request),
                     )
-                    .await?;
+                    .await;
+                if handled.is_ok() && synced {
+                    store.note_peer_seen(node);
+                }
+                let reply = handled?;
                 send.write_all(&encode_peer_response(&reply)?)
                     .await
                     .map_err(transport)?;

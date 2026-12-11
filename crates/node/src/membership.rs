@@ -224,6 +224,19 @@ fn is_membership_command(command: &PeerCommand) -> bool {
     )
 }
 
+/// Data-plane commands that show the peer is actively synchronizing. Membership
+/// and attachment commands are evidence of reachability too, but they are not
+/// part of the replication round this backoff protects.
+fn is_sync_command(command: &PeerCommand) -> bool {
+    matches!(
+        command,
+        PeerCommand::Status
+            | PeerCommand::Cursor { .. }
+            | PeerCommand::Page { .. }
+            | PeerCommand::Accept(_)
+    )
+}
+
 /// Only call with the identity proven by the transport handshake (TLS leaf or
 /// iroh remote Endpoint ID), never an identity claimed in a header/body.
 /// The ACK is returned after commit.
@@ -332,6 +345,14 @@ pub fn handle(
                 Err(error) => return Err(error),
             },
         };
+        if is_sync_command(&request.command) {
+            // An authenticated data command from the peer proves it is reachable.
+            // Clear an earlier outgoing failure so a cold start does not keep
+            // backing off from a peer that has just synchronized with us. This is
+            // secondary bookkeeping: never reject an otherwise valid command when
+            // it cannot be written.
+            let _ = crate::sync_status::record_inbound(tx, principal.node);
+        }
         Ok(PeerResponse {
             cluster: identity.cluster,
             node: identity.node,

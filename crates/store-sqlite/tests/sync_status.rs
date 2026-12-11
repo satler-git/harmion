@@ -343,3 +343,24 @@ fn invalid_completion_and_failure_codes_never_create_evidence() {
     }
     assert!(t.get(None).peers[0].last_failure.is_none());
 }
+
+#[test]
+fn inbound_contact_clears_failure_and_keeps_success_evidence() {
+    let mut t = Test::new();
+    t.save(1);
+    t.success(1);
+    t.store
+        .transaction(|tx| sync_status::record_failure(tx, identity(2).node, 20, "timeout"))
+        .unwrap();
+    assert!(t.get(None).peers[0].last_failure.is_some());
+
+    t.store
+        .transaction(|tx| sync_status::record_inbound(tx, identity(2).node))
+        .unwrap();
+    let status = t.get(None);
+    assert!(status.peers[0].last_failure.is_none());
+    assert_eq!(
+        status.peers[0].last_success_at.as_deref(),
+        Some("9007199254740993")
+    );
+}

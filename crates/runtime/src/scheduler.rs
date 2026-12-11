@@ -8,7 +8,10 @@
 use crate::status::SyncStatusView;
 use harmion_domain::NodeId;
 use harmion_net_native::{SharedStore, SystemHost, sync};
-use harmion_node::{application::Host, storage::Store};
+use harmion_node::{
+    application::Host,
+    storage::{Store, Transaction},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -21,6 +24,19 @@ use tokio::time::Instant;
 /// A single timeout is ordinary; only a peer that stays away for several rounds
 /// is worth telling the user about.
 const UNREACHABLE_AFTER_FAILURES: u32 = 3;
+
+/// Automatic rounds must not spend the manual budget on a peer that is known to
+/// be offline. A manual round keeps the historical 30-second exchange budget.
+pub(crate) const AUTO_SYNC_DEADLINE: Duration = Duration::from_secs(15);
+pub(crate) const MANUAL_SYNC_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The scheduler never waits longer than this between attempts to one peer.
+const MAX_BACKOFF_MICROS: i64 = 60 * 60 * 1_000_000;
+
+/// WorkManager's periodic work may run up to its flex window before the exact
+/// due time. Treating that small early window as due keeps a 30-minute setting
+/// from silently becoming 60 minutes.
+const AUTO_DUE_GRACE_MICROS: i64 = 5 * 60 * 1_000_000;
 
 /// Why sync was requested. The trigger is diagnostic only; it never bypasses
 /// the gate and never expands what is synchronized.
@@ -225,6 +241,44 @@ struct Retry {
     next: Instant,
 }
 
+/// Earliest time this peer is worth attempting again, in Unix microseconds.
+///
+/// A reachability failure is retried after twice the configured interval (capped
+/// at one hour, matching the in-process backoff after one failure). A completed
+/// round is retried after one interval. A peer with neither record is due.
+pub(crate) fn retry_due_micros(
+    failure: Option<&harmion_node::sync_status::Failure>,
+    observation: Option<&harmion_node::sync_status::Observation>,
+    interval_micros: i64,
+    now_micros: i64,
+) -> Option<i64> {
+    let cooldown = interval_micros.saturating_mul(2).min(MAX_BACKOFF_MICROS);
+    let due = if let Some(failure) = failure.filter(|failure| is_reachability(&failure.code)) {
+        failure.attempted_at.saturating_add(cooldown)
+    } else {
+        observation?.succeeded_at.saturating_add(interval_micros)
+    };
+    // A clock that moved backwards can leave a timestamp in the future. Never
+    // skip a peer for longer than the backoff cap, and never build an `Instant`
+    // far enough ahead to overflow.
+    Some(due.min(now_micros.saturating_add(MAX_BACKOFF_MICROS)))
+}
+
+/// Whether an automatic round may attempt this peer now.
+pub(crate) fn peer_is_due(
+    tx: &mut dyn Transaction,
+    node: NodeId,
+    now: i64,
+    interval_micros: i64,
+) -> Result<bool, harmion_node::Error> {
+    let failure = tx.sync_failure(node)?;
+    let observation = tx.sync_observation(node)?;
+    Ok(
+        retry_due_micros(failure.as_ref(), observation.as_ref(), interval_micros, now)
+            .is_none_or(|due| due <= now.saturating_add(AUTO_DUE_GRACE_MICROS)),
+    )
+}
+
 #[derive(Default)]
 struct SyncSchedule {
     retries: BTreeMap<NodeId, Retry>,
@@ -247,6 +301,50 @@ impl SyncSchedule {
                 (last + Duration::from_secs(30)).max(now + Duration::from_secs(2))
             });
         self.recovery_due.get_or_insert(due);
+    }
+
+    /// Restores persisted retry state after a cold start. Without this a new
+    /// runtime immediately retries every peer, including one that just failed.
+    fn seed(
+        &mut self,
+        entries: impl IntoIterator<Item = (NodeId, Option<i64>, bool)>,
+        now_micros: i64,
+        now: Instant,
+    ) {
+        for (node, due_at, failed) in entries {
+            let next = match due_at {
+                Some(due_at) if due_at > now_micros => {
+                    now + Duration::from_micros((due_at - now_micros) as u64)
+                }
+                _ => now,
+            };
+            self.retries.insert(
+                node,
+                Retry {
+                    failures: u32::from(failed),
+                    reachability_streak: u32::from(failed),
+                    next,
+                },
+            );
+        }
+    }
+
+    /// The peer synchronized with this node inbound. Clear its failure streak so
+    /// a pending local save can sync it at the next opportunity instead of
+    /// inheriting a backoff that was earned while it was away.
+    fn peer_seen(&mut self, node: NodeId, now: Instant, interval: Duration) {
+        if self.inflight.contains(&node) {
+            return;
+        }
+        self.retries.insert(
+            node,
+            Retry {
+                failures: 0,
+                reachability_streak: 0,
+                next: now + interval,
+            },
+        );
+        self.pending_recovery.remove(&node);
     }
 
     fn start_ready(&mut self, peers: BTreeSet<NodeId>, saved: bool, now: Instant) -> Vec<NodeId> {
@@ -352,13 +450,49 @@ impl Scheduler {
         let control = control.clone();
         let state = state.clone();
         let base = Duration::from_secs(seconds);
+        let interval_micros = (seconds as i64).saturating_mul(1_000_000);
+        let seed_now = SystemHost.now_micros();
+        // A cold start must not retry a peer that just failed. The runtime is
+        // stopped between background wakes, so the in-memory schedule alone is
+        // reset every thirty minutes.
+        let seed = store
+            .run(move |s| {
+                s.transaction(|tx| {
+                    let mut entries = Vec::new();
+                    for peer in tx.peers()? {
+                        let failure = tx.sync_failure(peer.node)?;
+                        let observation = tx.sync_observation(peer.node)?;
+                        let failed = failure
+                            .as_ref()
+                            .is_some_and(|failure| is_reachability(&failure.code));
+                        let due = retry_due_micros(
+                            failure.as_ref(),
+                            observation.as_ref(),
+                            interval_micros,
+                            seed_now,
+                        );
+                        entries.push((peer.node, due, failed));
+                    }
+                    Ok(entries)
+                })
+            })
+            .await;
         let mut schedule = SyncSchedule::default();
+        match seed {
+            Ok(entries) => schedule.seed(entries, seed_now, Instant::now()),
+            Err(error) => {
+                tracing::warn!(%error, "could not restore sync retry state; peers are due")
+            }
+        }
         let mut local_save = false;
         let mut failures = 0u32;
         let mut rounds = tokio::task::JoinSet::new();
         {
             let mut state = state.lock().expect("scheduler state");
             state.enabled = true;
+            // Make restored retries visible before the first round completes.
+            state.retrying = retrying_of(&schedule);
+            state.unreachable = schedule.unreachable();
         }
         loop {
             if *stop.borrow() {
@@ -405,6 +539,13 @@ impl Scheduler {
                 }
             }
 
+            // A peer that contacted us inbound is not offline. Reset its retry
+            // state before this iteration decides what is due.
+            let seen = store.take_peers_seen();
+            let seen_now = Instant::now();
+            for node in seen {
+                schedule.peer_seen(node, seen_now, base);
+            }
             let peers = match store
                 .run(|s| {
                     s.transaction(|tx| Ok(tx.peers()?.into_iter().map(|peer| peer.node).collect()))
@@ -451,7 +592,13 @@ impl Scheduler {
                 let store = store.clone();
                 let transport = transport.clone();
                 rounds.spawn(async move {
-                    let result = sync::sync_once(&store, transport.as_ref(), node).await;
+                    let result = sync::sync_once_within(
+                        &store,
+                        transport.as_ref(),
+                        node,
+                        AUTO_SYNC_DEADLINE,
+                    )
+                    .await;
                     (node, result)
                 });
             }
@@ -809,6 +956,102 @@ mod tests {
             schedule.start_ready(peers, false, now + Duration::from_secs(4)),
             [a]
         );
+    }
+
+    #[test]
+    fn cold_start_restores_success_and_failure_windows() {
+        let now = Instant::now();
+        let now_micros = 10_000_000i64;
+        let interval = 30 * 60 * 1_000_000i64;
+        let failed = NodeId([1; 32]);
+        let succeeded = NodeId([2; 32]);
+        let failure = harmion_node::sync_status::Failure {
+            attempted_at: now_micros - 5 * 60 * 1_000_000,
+            code: "timeout".into(),
+        };
+        let observation = harmion_node::sync_status::Observation {
+            local_epoch: harmion_protocol::LogEpoch([1; 32]),
+            acknowledged_through: 0,
+            remote_epoch: harmion_protocol::LogEpoch([2; 32]),
+            remote_high: 0,
+            received_through: 0,
+            succeeded_at: now_micros - 5 * 60 * 1_000_000,
+        };
+        let mut schedule = SyncSchedule::default();
+        schedule.seed(
+            [
+                (
+                    failed,
+                    retry_due_micros(Some(&failure), None, interval, now_micros),
+                    true,
+                ),
+                (
+                    succeeded,
+                    retry_due_micros(None, Some(&observation), interval, now_micros),
+                    false,
+                ),
+            ],
+            now_micros,
+            now,
+        );
+        let peers = BTreeSet::from([failed, succeeded]);
+        // The offline peer waits out its one-hour cooldown; the online peer waits
+        // out the configured interval. Neither is attempted on a cold start.
+        assert!(schedule.start_ready(peers.clone(), false, now).is_empty());
+        assert!(
+            schedule
+                .start_ready(peers.clone(), false, now + Duration::from_secs(24 * 60))
+                .is_empty()
+        );
+        assert_eq!(
+            schedule.start_ready(peers, false, now + Duration::from_secs(25 * 60)),
+            [succeeded]
+        );
+    }
+
+    #[test]
+    fn a_future_timestamp_cannot_skip_a_peer_for_years() {
+        let now_micros = 10_000_000i64;
+        let observation = harmion_node::sync_status::Observation {
+            local_epoch: harmion_protocol::LogEpoch([1; 32]),
+            acknowledged_through: 0,
+            remote_epoch: harmion_protocol::LogEpoch([2; 32]),
+            remote_high: 0,
+            received_through: 0,
+            succeeded_at: now_micros + 10 * 365 * 24 * 60 * 60 * 1_000_000,
+        };
+        assert_eq!(
+            retry_due_micros(None, Some(&observation), 30 * 60 * 1_000_000, now_micros),
+            Some(now_micros + MAX_BACKOFF_MICROS)
+        );
+    }
+
+    #[test]
+    fn inbound_contact_clears_backoff_for_a_pending_save() {
+        let now = Instant::now();
+        let now_micros = 10_000_000i64;
+        let interval = 30 * 60 * 1_000_000i64;
+        let node = NodeId([1; 32]);
+        let peers = BTreeSet::from([node]);
+        let failure = harmion_node::sync_status::Failure {
+            attempted_at: now_micros,
+            code: "timeout".into(),
+        };
+        let mut schedule = SyncSchedule::default();
+        schedule.seed(
+            [(
+                node,
+                retry_due_micros(Some(&failure), None, interval, now_micros),
+                true,
+            )],
+            now_micros,
+            now,
+        );
+        assert!(schedule.start_ready(peers.clone(), true, now).is_empty());
+
+        schedule.peer_seen(node, now, Duration::from_secs(1800));
+        // A save after the peer contacted us must not wait for the old backoff.
+        assert_eq!(schedule.start_ready(peers, true, now), [node]);
     }
 
     #[test]

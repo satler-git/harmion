@@ -45,6 +45,17 @@ pub fn record_success(
     tx.put_sync_failure(node, None)
 }
 
+/// A peer contacted this node and completed an authenticated sync command.
+/// That is evidence the peer is reachable, so an earlier outgoing failure is no
+/// longer a reason to delay the next round. This only clears the failure; the
+/// observation (and therefore the successful-round cursor) is untouched.
+pub fn record_inbound(tx: &mut dyn Transaction, node: NodeId) -> Result<(), Error> {
+    if tx.sync_failure(node)?.is_some() {
+        tx.put_sync_failure(node, None)?;
+    }
+    Ok(())
+}
+
 /// `code` must be a stable non-sensitive classification, never formatted error
 /// text, credentials, keys, or endpoints. Retired known peers may fail a round.
 pub fn record_failure(

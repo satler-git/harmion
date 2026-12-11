@@ -144,6 +144,18 @@ pub async fn serve<S: Store + Send + 'static>(
     }
 }
 
+/// Data-plane commands that prove the peer is reachable. The runtime resets its
+/// retry backoff for a peer after one of these completes.
+pub(crate) fn is_sync_command(command: &PeerCommand) -> bool {
+    matches!(
+        command,
+        PeerCommand::Status
+            | PeerCommand::Cursor { .. }
+            | PeerCommand::Page { .. }
+            | PeerCommand::Accept(_)
+    )
+}
+
 fn response(status: StatusCode, bytes: impl Into<Bytes>) -> Response<Body> {
     Response::builder()
         .status(status)
@@ -185,7 +197,9 @@ async fn respond<S: Store + Send + 'static>(
     {
         return Ok(response(StatusCode::BAD_REQUEST, "invalid member binding"));
     }
-    match store
+    let node = request.node;
+    let synced = is_sync_command(&request.command);
+    let handled = store
         .run_notifying(
             matches!(&request.command, PeerCommand::Accept(_)),
             move |s| {
@@ -196,8 +210,11 @@ async fn respond<S: Store + Send + 'static>(
                 )
             },
         )
-        .await
-    {
+        .await;
+    if handled.is_ok() && synced {
+        store.note_peer_seen(node);
+    }
+    match handled {
         Ok(reply) => match encode_peer_response(&reply) {
             Ok(bytes) => Ok(response(StatusCode::OK, bytes)),
             Err(_) => Ok(response(

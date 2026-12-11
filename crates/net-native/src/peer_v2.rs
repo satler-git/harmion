@@ -288,6 +288,8 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
         };
         let key = PeerKey::SignedHttps(pin.signing_key);
         let request = consumed.request.clone();
+        let node = request.node;
+        let synced = crate::peer::is_sync_command(&request.command);
         let handled = store
             .run_notifying(true, move |s| {
                 membership::handle(s, &key, &request)
@@ -298,6 +300,9 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
                 Error::Node(error) => error,
                 other => harmion_node::Error::Storage(other.to_string()),
             });
+        if handled.is_ok() && synced {
+            store.note_peer_seen(node);
+        }
         match https_peer::complete_exchange(&session, &consumed, handled) {
             Ok(outcome) => outcome,
             Err(_) => return Ok(generic(StatusCode::INTERNAL_SERVER_ERROR)),

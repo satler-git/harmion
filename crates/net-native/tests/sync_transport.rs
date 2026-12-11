@@ -412,3 +412,35 @@ async fn retirement_while_response_is_in_flight_rejects_page_and_cursor() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn automatic_deadline_bounds_a_stalled_peer() {
+    struct Stalled;
+    impl PeerTransport for Stalled {
+        async fn exchange(
+            &self,
+            _: Identity,
+            _: &Peer,
+            _: PeerCommand,
+        ) -> Result<PeerReply, Error> {
+            std::future::pending().await
+        }
+    }
+
+    let a = Node::new(2);
+    let b = Node::new(3);
+    a.approve(&b).await;
+    b.approve(&a).await;
+
+    let started = std::time::Instant::now();
+    let error = sync::sync_once_within(
+        &a.store,
+        &Stalled,
+        b.identity.node,
+        std::time::Duration::from_millis(100),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::Timeout));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}

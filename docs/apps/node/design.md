@@ -1,9 +1,11 @@
 # Harmion for Android — 設計・実装状態
 本ドキュメントは [android-node.md](requirements.md) の要求に対するAndroid固有の設計判断と、
 現時点の実装範囲・既存仕様との差分をまとめる。要求文書を置き換えるものではない。
-最終更新: 2026-12-01。ノード本体・SDK・所有者承認・M3 Expressive UI・
+最終更新: 2026-12-12。ノード本体・SDK・所有者承認・M3 Expressive UI・
 アプリ認可管理・競合解決・ウィジェット・通知・回復コード再登録/再発行・
 起動失敗の自動再試行と状態監視による再起動まで実装。
+バックグラウンド同期はピアごとの永続バックオフと短い自動タイムアウトを使い、
+競合通知は `SyncWorker` に統合した。
 x86_64 API 36 エミュレータで動作確認済み（物理端末は未検証、第14節）。
 ## 1. スコープと方針
 - 既存Rust Core（`crates/node`、`crates/protocol`、`crates/store-sqlite`、
@@ -72,12 +74,12 @@ Android固有設定（同期ポリシー等）はSharedPreferences側に置き�
 - `NodeRuntimeController.ensureStarted()` が `harmion_runtime::NodeRuntime::start`
   を呼ぶ。同一プロセス内の開始・停止はMutexで直列化する。
 - 稼働理由: 管理画面の表示中、Bound Serviceへの接続中、WorkManager実行中。
-  すべて `acquire()` / `release()` の参照カウントで表現し、最後の利用者が消えて
-  30秒経過したら停止する（`IDLE_STOP_MILLIS`）。
+  すべて `acquire()` / `release()` の参照カウントで表現する。最後の利用者が消えた後、
+  UIは30秒（`IDLE_STOP_MILLIS`）、Workerは5秒（`releaseAfterWork()`）で停止する。
 - プロセスは予告なく終了しうる。正常終了処理に整合性を依存させない。
   停止はSQLiteのWALとトランザクションに依存し、再起動時は保存済みカーソルから再開する。
 - 常駐は既定でしない。bound service / Activity / WorkManagerの参照が消えると
-  30秒で停止する。ユーザーが設定で「常時稼働」を有効にした場合のみ
+  UIは30秒、Workerは5秒で停止する。ユーザーが設定で「常時稼働」を有効にした場合のみ
   `KeepAliveService`（foregroundServiceType=dataSync）が参照を持ち続け、
   低優先度の継続通知に状態とピア数を表示する。通知権限が無くても常駐自体は動く。
 - ロック画面（Direct Boot）中はCEデータを持つアプリのActivityが解決されないため、
@@ -106,7 +108,8 @@ Android固有設定（同期ポリシー等）はSharedPreferences側に置き�
   `Result.retry()` にする。未初期化・ポリシーによる停止は成功として扱う。
   再試行は指数バックオフで最大4回。上限に達したら、その周期では `Result.success()` にして
   次の周期で再挑戦する（periodic work の `failure` は再投入されないため）。
-- `IssueCheckWorker` も起動失敗と一時的な失敗を3回まで再試行する。
+- 競合・ストレージの通知は独立した Worker を廃止し、`SyncWorker` が同じランタイムで
+  `IssueNotifier` を呼ぶ。通知チェックのためだけにノードを起動しない。
 - 起動時は App API を毎回 `127.0.0.1:0` に bind する。前回の解決済みポートを
   使い回すと、衝突で全ての再起動が失敗するため。
 - ホーム画面の状態カードは `FAILED` のときだけ「起動できません」と「再試行」を出す。
@@ -157,6 +160,11 @@ Android固有設定（同期ポリシー等）はSharedPreferences側に置き�
 - WorkManager（`SyncWorker`）は起動契機の供給のみを担う。実行時にもポリシーを再評価し、
   ポリシーを無視するのは「ユーザーが確認した手動同期」だけ（`sync_now`）。
   バックグラウンドは `sync_gated` を使い、ゲートを迂回できない。
+- 自動ラウンドは起動時に `sync_failures` / `sync_observations` からピアごとの次回時刻を
+  復元する。間隔内に成功したピア、到達不能のバックオフ中のピアは試さない。到達不能の
+  バックオフは最大1時間で、認証済みの受信同期（`Status` / `Cursor` / `Page` / `Accept`）で
+  解除する。これにより、停止したピアへの待ち時間を30分ごとの起床ごとに払わない。
+- 交換のタイムアウトは自動15秒、手動30秒。手動同期はバックオフと間隔を無視して全ピアを試す。
 - トリガ: 定期、ローカル保存（`SharedStore`の通知）、アプリ接続、ネットワーク復帰、
   手動、Peerの着信（着信はサーバー側で処理され、次のラウンドで結果が反映される）。
 - 連続更新は既存のrecoveryヒント（2秒待ち・30秒に1回）とバックオフ（指数+ジッタ、
@@ -290,7 +298,7 @@ AIDL `IHarmionNodeService`:
   `content_id`（64桁hex）を付けると詳細を開く。
   管理トークンや編集トークンは渡さず、解決はノードアプリ内で行う。
 - 通知: 同期・承認・競合/ストレージ（`issues`）。競合とストレージ異常は
-  `IssueCheckWorker`（30分間隔、WorkManager）が検出して通知し、解消時に取り消す。
+  `SyncWorker` の同期後に `IssueNotifier` が検出して通知し、解消時に取り消す。
   常時稼働中は `KeepAliveService` の継続通知に「稼働中 / 同期待機 / 同期中」とピア数を表示。
 - ウィジェット: Glance 1.2（3x2）。状態・ピア数・「開く」「同期」。
   状態はSharedPreferencesに保存した非機密のスナップショットから描画する。

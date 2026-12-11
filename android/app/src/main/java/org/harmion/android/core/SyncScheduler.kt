@@ -15,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.harmion.android.HarmionApplication
+import org.harmion.android.service.IssueNotifier
 
 /**
  * WorkManager glue. It only decides *when* to wake the node; the runtime's policy
@@ -102,6 +103,17 @@ class SyncWorker(
                         failure
                     }
                 }
+            if (started) {
+                try {
+                    // Read conflicts while the runtime this worker already owns
+                    // is alive; a second worker only for this cost a node start.
+                    IssueNotifier.check(application, controller)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    // Notifications must not change the sync outcome.
+                }
+            }
             val code =
                 when {
                     !started -> "start_failed"
@@ -129,7 +141,7 @@ class SyncWorker(
                 }
             }
         } finally {
-            controller.release()
+            controller.releaseAfterWork()
         }
     }
 }

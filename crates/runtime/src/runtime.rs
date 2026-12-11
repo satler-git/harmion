@@ -448,25 +448,41 @@ impl NodeRuntime {
         if self.is_stopped() {
             return Err(Error::Stopped);
         }
+        // An automatic round must not sweep every peer. A peer with a recent
+        // failure or a recent completed round is not due yet; retrying it here
+        // is what made an offline peer cost a timeout on every background wake.
+        let manual = trigger == SyncTrigger::Manual;
+        let interval_micros = (self.config.sync_seconds as i64).saturating_mul(1_000_000);
+        let now = SystemHost.now_micros();
         let peers = self
             .store
-            .run(|s| {
+            .run(move |s| {
                 s.transaction(|tx| {
-                    Ok(tx
-                        .peers()?
-                        .into_iter()
-                        .map(|peer| peer.node)
-                        .collect::<Vec<_>>())
+                    let mut due = Vec::new();
+                    for peer in tx.peers()? {
+                        if !manual && !scheduler::peer_is_due(tx, peer.node, now, interval_micros)?
+                        {
+                            continue;
+                        }
+                        due.push(peer.node);
+                    }
+                    Ok(due)
                 })
             })
             .await?;
         self.control.request(trigger);
+        let deadline = if manual {
+            scheduler::MANUAL_SYNC_DEADLINE
+        } else {
+            scheduler::AUTO_SYNC_DEADLINE
+        };
         let mut summary = SyncReportSummary::default();
         for node in peers {
             if let Err(reason) = self.gate.permit() {
                 return Err(Error::SyncBlocked(reason.code));
             }
-            let result = sync::sync_once(&self.store, self.transport.as_ref(), node).await;
+            let result =
+                sync::sync_once_within(&self.store, self.transport.as_ref(), node, deadline).await;
             match result {
                 Ok(report) => {
                     summary.uploaded = summary.uploaded.saturating_add(report.uploaded);

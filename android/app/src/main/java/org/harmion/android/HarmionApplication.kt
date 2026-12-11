@@ -52,7 +52,7 @@ class HarmionApplication : Application() {
         ownerKeys = OwnerKeyStore(this)
         ownerAdmin = OwnerAdmin(runtime, ownerKeys)
         createNotificationChannels()
-        scheduleIssueChecks()
+        cancelLegacyIssueChecks()
         if (RuntimeSettings.keepAlive(this)) {
             RuntimeSettings.startKeepAlive(this)
         }
@@ -93,14 +93,10 @@ class HarmionApplication : Application() {
         )
     }
 
-    private fun scheduleIssueChecks() {
-        androidx.work.WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-            "harmion-issues",
-            androidx.work.ExistingPeriodicWorkPolicy.KEEP,
-            androidx.work.PeriodicWorkRequestBuilder<
-                org.harmion.android.service.IssueCheckWorker
-            >(30, java.util.concurrent.TimeUnit.MINUTES).build(),
-        )
+    /** Conflict checks now run inside the sync worker; drop the old schedule. */
+    private fun cancelLegacyIssueChecks() {
+        androidx.work.WorkManager.getInstance(this)
+            .cancelUniqueWork(org.harmion.android.service.IssueNotifier.LEGACY_WORK)
     }
 
     /**

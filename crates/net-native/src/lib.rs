@@ -137,6 +137,10 @@ pub struct SharedStore<S> {
     local_save: Arc<tokio::sync::Notify>,
     changes: tokio::sync::watch::Sender<()>,
     oauth: Arc<std::sync::OnceLock<Arc<oauth_browser::Service>>>,
+    /// Peers that sent an authenticated sync command since the scheduler last
+    /// looked. The scheduler uses this to clear a failure backoff without
+    /// another database read on every inbound request.
+    seen: Arc<Mutex<std::collections::BTreeSet<harmion_domain::NodeId>>>,
 }
 impl<S> Clone for SharedStore<S> {
     fn clone(&self) -> Self {
@@ -147,6 +151,7 @@ impl<S> Clone for SharedStore<S> {
             local_save: self.local_save.clone(),
             changes: self.changes.clone(),
             oauth: self.oauth.clone(),
+            seen: self.seen.clone(),
         }
     }
 }
@@ -159,8 +164,26 @@ impl<S: Store + Send + 'static> SharedStore<S> {
             local_save: Arc::new(tokio::sync::Notify::new()),
             changes: tokio::sync::watch::Sender::new(()),
             oauth: Arc::new(std::sync::OnceLock::new()),
+            seen: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
         }
     }
+
+    /// Records a peer that just completed an authenticated sync command. The
+    /// scheduler drains this set and resets that peer's retry state.
+    pub fn note_peer_seen(&self, node: harmion_domain::NodeId) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.insert(node);
+        }
+    }
+
+    /// Drains the peers seen since the previous call.
+    pub fn take_peers_seen(&self) -> std::collections::BTreeSet<harmion_domain::NodeId> {
+        self.seen
+            .lock()
+            .map(|mut seen| std::mem::take(&mut *seen))
+            .unwrap_or_default()
+    }
+
     /// Wait for a committed App update. The single sync driver can coalesce saves.
     pub async fn local_save_notified(&self) {
         self.local_save.notified().await;

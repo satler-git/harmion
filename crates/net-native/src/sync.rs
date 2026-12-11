@@ -8,7 +8,25 @@ use harmion_node::{
     storage::{Identity, Store},
 };
 use harmion_protocol::*;
-use std::future::Future;
+use std::{future::Future, time::Duration};
+
+/// A manual or owner-visible round keeps the historical 30-second budget.
+pub const DEFAULT_SYNC_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Bounds one exchange. Background rounds use a shorter budget than a manual
+/// round so an offline peer cannot hold a scheduled sync for the full 30s.
+pub(crate) async fn exchange_within<T: PeerTransport + ?Sized>(
+    transport: &T,
+    deadline: Duration,
+    local: Identity,
+    peer: &Peer,
+    command: PeerCommand,
+) -> Result<PeerReply, Error> {
+    match tokio::time::timeout(deadline, transport.exchange(local, peer, command)).await {
+        Ok(reply) => reply,
+        Err(_) => Err(Error::Timeout),
+    }
+}
 
 /// Host transport authenticates the remote against the approved binding before
 /// sending data, and verifies the response cluster/node. A response from an
@@ -33,6 +51,7 @@ pub struct SyncReport {
 
 async fn check_remote_cursor(
     transport: &(impl PeerTransport + ?Sized),
+    deadline: Duration,
     local: Identity,
     peer: &Peer,
     epoch: LogEpoch,
@@ -44,7 +63,7 @@ async fn check_remote_cursor(
     }
     // Another inbound transfer can finish beyond this round's frozen high.
     // Distinguish that from a sender rolling its log back without changing epoch.
-    match transport.exchange(local, peer, PeerCommand::Status).await? {
+    match exchange_within(transport, deadline, local, peer, PeerCommand::Status).await? {
         PeerReply::Status {
             epoch: current_epoch,
             high,
@@ -59,6 +78,18 @@ pub async fn sync_once<S: Store + Send + 'static>(
     transport: &(impl PeerTransport + ?Sized),
     node: NodeId,
 ) -> Result<SyncReport, Error> {
+    sync_once_within(store, transport, node, DEFAULT_SYNC_DEADLINE).await
+}
+
+/// One outgoing round with an explicit per-exchange deadline. The default
+/// [`sync_once`] keeps the 30-second manual budget; the runtime passes a
+/// shorter deadline for automatic rounds.
+pub async fn sync_once_within<S: Store + Send + 'static>(
+    store: &SharedStore<S>,
+    transport: &(impl PeerTransport + ?Sized),
+    node: NodeId,
+    deadline: Duration,
+) -> Result<SyncReport, Error> {
     // A stalled remote must not hold up unrelated peers. Keep same-peer outgoing
     // rounds serialized; inbound receipt still uses durable transactional cursors.
     let lock = store.round_lock(node)?;
@@ -66,7 +97,7 @@ pub async fn sync_once<S: Store + Send + 'static>(
     // Keep serialization until those writes actually finish, not just until await
     // is dropped, so an older outcome cannot overwrite a newer same-peer round.
     let round = std::sync::Arc::new(lock.lock_owned().await);
-    let result = sync_round(store, transport, node, round.clone()).await;
+    let result = sync_round(store, transport, node, round.clone(), deadline).await;
     if let Err(error) = &result {
         let code = failure_code(error);
         // Diagnostics must not replace the original synchronization failure.
@@ -109,6 +140,7 @@ async fn sync_round<S: Store + Send + 'static>(
     transport: &(impl PeerTransport + ?Sized),
     node: NodeId,
     round: std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>,
+    deadline: Duration,
 ) -> Result<SyncReport, Error> {
     let control = store
         .run(move |s| {
@@ -124,7 +156,7 @@ async fn sync_round<S: Store + Send + 'static>(
         })
         .await?;
     if let Some((identity, peer)) = control {
-        crate::membership_sync::exchange(store, transport, identity, &peer).await?;
+        crate::membership_sync::exchange(store, transport, identity, &peer, deadline).await?;
     }
     let (local, peer, local_high) = store
         .run(move |s| {
@@ -140,18 +172,21 @@ async fn sync_round<S: Store + Send + 'static>(
     let PeerReply::Status {
         epoch,
         high: remote_high,
-    } = transport
-        .exchange(local, &peer, PeerCommand::Status)
-        .await?
+    } = exchange_within(transport, deadline, local, &peer, PeerCommand::Status).await?
     else {
         return Err(Error::InvalidResponse);
     };
     let PeerReply::Cursor {
         epoch: echoed,
         through: mut upload,
-    } = transport
-        .exchange(local, &peer, PeerCommand::Cursor { epoch: local.epoch })
-        .await?
+    } = exchange_within(
+        transport,
+        deadline,
+        local,
+        &peer,
+        PeerCommand::Cursor { epoch: local.epoch },
+    )
+    .await?
     else {
         return Err(Error::InvalidResponse);
     };
@@ -169,7 +204,16 @@ async fn sync_round<S: Store + Send + 'static>(
             })
         })
         .await?;
-    check_remote_cursor(transport, local, &peer, epoch, download, remote_high).await?;
+    check_remote_cursor(
+        transport,
+        deadline,
+        local,
+        &peer,
+        epoch,
+        download,
+        remote_high,
+    )
+    .await?;
     let mut report = SyncReport {
         local_high,
         remote_high,
@@ -187,8 +231,7 @@ async fn sync_round<S: Store + Send + 'static>(
                 .await?;
             let through = page.through;
             let count = page.entries.len() as u64;
-            match transport
-                .exchange(local, &peer, PeerCommand::Accept(page))
+            match exchange_within(transport, deadline, local, &peer, PeerCommand::Accept(page))
                 .await?
             {
                 PeerReply::Ack {
@@ -216,17 +259,18 @@ async fn sync_round<S: Store + Send + 'static>(
             store
                 .run(move |s| s.transaction(|tx| membership::active_peer(tx, node).map(|_| ())))
                 .await?;
-            let PeerReply::Page(page) = transport
-                .exchange(
-                    local,
-                    &peer,
-                    PeerCommand::Page {
-                        epoch,
-                        after: download,
-                        high: remote_high,
-                    },
-                )
-                .await?
+            let PeerReply::Page(page) = exchange_within(
+                transport,
+                deadline,
+                local,
+                &peer,
+                PeerCommand::Page {
+                    epoch,
+                    after: download,
+                    high: remote_high,
+                },
+            )
+            .await?
             else {
                 return Err(Error::InvalidResponse);
             };
@@ -252,8 +296,16 @@ async fn sync_round<S: Store + Send + 'static>(
                 Err(Error::Node(harmion_node::Error::CursorMismatch { current }))
                     if current > download =>
                 {
-                    check_remote_cursor(transport, local, &peer, epoch, current, remote_high)
-                        .await?;
+                    check_remote_cursor(
+                        transport,
+                        deadline,
+                        local,
+                        &peer,
+                        epoch,
+                        current,
+                        remote_high,
+                    )
+                    .await?;
                     download = current;
                 }
                 Err(error) => return Err(error),

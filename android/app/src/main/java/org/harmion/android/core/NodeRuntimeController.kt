@@ -108,7 +108,16 @@ class NodeRuntimeController(
         }
     }
 
-    fun release() {
+    fun release() = release(IDLE_STOP_MILLIS)
+
+    /**
+     * Releases a background worker. The UI keeps the runtime for a transition
+     * grace period, but a worker that already finished its round should not keep
+     * the node (and its relay connection) alive for another 30 seconds.
+     */
+    fun releaseAfterWork() = release(WORKER_IDLE_STOP_MILLIS)
+
+    private fun release(lingerMillis: Long) {
         synchronized(usersLock) {
             users = (users - 1).coerceAtLeast(0)
             if (users == 0) {
@@ -119,7 +128,7 @@ class NodeRuntimeController(
                         it.copy(phase = NodePhase.STOPPED, nextRetryAtMillis = null)
                     }
                 }
-                armIdleStopLocked()
+                armIdleStopLocked(lingerMillis)
             }
         }
     }
@@ -131,12 +140,12 @@ class NodeRuntimeController(
      * re-checks the user count and the handle under [startMutex] so a user that
      * arrives while the native stop is in flight gets a fresh runtime.
      */
-    private fun armIdleStopLocked() {
+    private fun armIdleStopLocked(lingerMillis: Long = IDLE_STOP_MILLIS) {
         idleJob?.cancel()
         val expected = handle
         idleJob =
             scope.launch {
-                delay(IDLE_STOP_MILLIS)
+                delay(lingerMillis)
                 startMutex.withLock {
                     if (hasUsers() || handle != expected) return@withLock
                     stopLocked()
@@ -747,6 +756,7 @@ class NodeRuntimeController(
 
     private companion object {
         const val IDLE_STOP_MILLIS = 30_000L
+        const val WORKER_IDLE_STOP_MILLIS = 5_000L
         const val POLL_INTERVAL_MILLIS = 2_000L
     }
 }
