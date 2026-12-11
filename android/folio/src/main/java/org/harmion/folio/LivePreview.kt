@@ -73,6 +73,13 @@ private data class BlockMarker(
     val quote: Boolean = false,
 )
 
+/**
+ * A visible list marker and its separating space. The space is non-breaking so a
+ * long first word (a bare URL, say) cannot wrap away from the marker and leave
+ * it alone on the item's first line.
+ */
+private fun markerText(label: String): String = "$label\u00A0"
+
 /** The list/quote marker at the line's start, if the line is a block marker line. */
 private fun blockMarker(
     line: String,
@@ -83,7 +90,7 @@ private fun blockMarker(
         return BlockMarker(
             lineStart + marker.range.first,
             lineStart + match.range.last + 1,
-            "● ",
+            markerText("●"),
         )
     }
     LIST_ORDERED.find(line)?.let { match ->
@@ -92,7 +99,7 @@ private fun blockMarker(
         return BlockMarker(
             lineStart + number.range.first,
             lineStart + match.range.last + 1,
-            "${number.value}${delimiter.value} ",
+            markerText("${number.value}${delimiter.value}"),
         )
     }
     QUOTE.find(line)?.let { match ->
@@ -149,6 +156,13 @@ private fun headingLineHeight(level: Int) =
 private val quoteIndent = TextIndent(firstLine = 8.sp, restLine = 8.sp)
 internal val editorLineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None)
 
+/**
+ * Zero-width anchor at the end of every visual line. The live preview drops the
+ * newlines and makes each line its own paragraph (a ParagraphStyle range), so
+ * an anchor keeps the line-end caret on its line instead of the next one.
+ */
+internal const val LINE_ANCHOR = '\u2060'
+
 private class LivePreview(
     private val activeLines: Set<Int>,
     private val composing: Boolean,
@@ -180,7 +194,8 @@ private class LivePreview(
                     lineStarts.indexOf(start)
                 }
                 .toSet()
-        val transformedToOriginal = IntArray(source.length + foldedLines.size * 2 + 2)
+        val transformedToOriginal =
+            IntArray(source.length + source.count { it == '\n' } + foldedLines.size * 2 + 4)
         var visible = 0
         var lineStart = 0
         var lineIndex = 0
@@ -329,51 +344,69 @@ private class LivePreview(
             for (span in spans) {
                 builder.addStyle(span.style, span.start, span.end)
             }
-            if (lineEnd < source.length) {
-                if (lineIndex !in foldedLines) originalToTransformed[lineEnd] = visible
+            // A line break is represented by a paragraph boundary instead of a
+            // newline: a ParagraphStyle range that ends with "\n" makes Android
+            // append a phantom line, which showed up as a blank line between
+            // list items. The anchor keeps the line-end caret on this line.
+            val hasNewline = lineEnd < source.length
+            val finalEmptyLine = !hasNewline && lineStart == lineEnd
+            if (hasNewline && lineIndex !in foldedLines) {
+                originalToTransformed[lineEnd] = visible
+            }
+            if (hasNewline) {
                 transformedToOriginal[visible] = lineEnd
-                builder.append('\n')
+                builder.append(LINE_ANCHOR)
                 visible++
+            } else if (finalEmptyLine && source.isNotEmpty()) {
+                // The body ends with a newline: a zero-length paragraph keeps the
+                // empty last line without adding a character to the text.
+                originalToTransformed[source.length] = visible
+                endMapped = true
+                builder.addStyle(ParagraphStyle(), visible, visible)
             }
-            if (heading != null && visible > lineVisibleStart) {
-                builder.addStyle(
-                    ParagraphStyle(
-                        lineHeight = maxOf(textSize.lineSp, headingLineHeight(heading.groupValues[1].length)).sp,
-                        lineHeightStyle = editorLineHeightStyle,
-                    ),
-                    lineVisibleStart,
-                    visible,
-                )
-            }
-            if (block?.visible != null && visible > lineVisibleStart) {
-                val level = line.takeWhile { it == ' ' || it == '\t' }.sumOf { if (it == '\t') 2L else 1L }
-                val leading = level * textSize.bodySp / 3f
-                val marker = (block.visible.length * textSize.bodySp * 0.6f)
-                builder.addStyle(ParagraphStyle(lineHeight = (textSize.bodySp + 4).sp, lineHeightStyle = editorLineHeightStyle, textIndent = TextIndent(
-                    firstLine = leading.sp, restLine = (leading * 2 + marker).sp,
-                )), lineVisibleStart, visible)
-            }
-            // A quote line starts right of the group's bar, whether the raw `>`
-            // is shown (cursor line) or hidden. restLine keeps wrapped lines
-            // clear of the bar too.
-            if (block != null && block.quote && visible > lineVisibleStart) {
-                builder.addStyle(
-                    ParagraphStyle(
-                        lineHeight = (textSize.lineSp - 4).sp,
-                        lineHeightStyle = editorLineHeightStyle,
-                        textIndent = quoteIndent,
-                    ),
-                    lineVisibleStart,
-                    visible,
-                )
+            if (visible > lineVisibleStart) {
+                when {
+                    heading != null ->
+                        builder.addStyle(
+                            ParagraphStyle(
+                                lineHeight = maxOf(textSize.lineSp, headingLineHeight(heading.groupValues[1].length)).sp,
+                                lineHeightStyle = editorLineHeightStyle,
+                            ),
+                            lineVisibleStart,
+                            visible,
+                        )
+                    block?.visible != null -> {
+                        val level = line.takeWhile { it == ' ' || it == '\t' }.sumOf { if (it == '\t') 2L else 1L }
+                        val leading = level * textSize.bodySp / 3f
+                        val marker = (block.visible.length * textSize.bodySp * 0.6f)
+                        builder.addStyle(ParagraphStyle(lineHeight = (textSize.bodySp + 4).sp, lineHeightStyle = editorLineHeightStyle, textIndent = TextIndent(
+                            firstLine = leading.sp, restLine = (leading * 2 + marker).sp,
+                        )), lineVisibleStart, visible)
+                    }
+                    // A quote line starts right of the group's bar, whether the raw
+                    // `>` is shown (cursor line) or hidden. restLine keeps wrapped
+                    // lines clear of the bar too.
+                    block != null && block.quote ->
+                        builder.addStyle(
+                            ParagraphStyle(
+                                lineHeight = (textSize.lineSp - 4).sp,
+                                lineHeightStyle = editorLineHeightStyle,
+                                textIndent = quoteIndent,
+                            ),
+                            lineVisibleStart,
+                            visible,
+                        )
+                    // Plain lines need a paragraph style too: without a newline,
+                    // consecutive plain lines would otherwise share one paragraph.
+                    else ->
+                        builder.addStyle(ParagraphStyle(), lineVisibleStart, visible)
+                }
             }
             lineStart = lineEnd + 1
             lineIndex++
         }
-        if (!endMapped) {
-            originalToTransformed[source.length] = visible
-            transformedToOriginal[visible] = source.length
-        }
+        if (!endMapped) originalToTransformed[source.length] = visible
+        transformedToOriginal[visible] = source.length
         return TransformedText(
             builder.toAnnotatedString(),
             object : OffsetMapping {

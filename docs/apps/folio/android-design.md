@@ -1,7 +1,7 @@
 # Folio Android — 画面設計
 
 状態: 設計 / 対象: Folio Android
-最終更新: 2026-12-09
+最終更新: 2026-12-12
 正となる実装: [android/folio](../../../android/folio)、[crates/wiki-core](../../../crates/wiki-core)
 関連: [composition.md](composition.md)、[daily-note.md](daily-note.md)、[requirements.md](requirements.md)、[status.md](status.md)
 
@@ -106,6 +106,7 @@ Android のタブ・下部操作・検索・本文表示には、[ナビゲー�
 解析は [wiki-core の document](../../../crates/wiki-core/src/document.rs) が持つ（`Document` / `Block`。行範囲・バイト範囲・表セル・埋め込み）。Desktop は crate を直接、Android は `crates/folio-ffi`（UniFFI、`libfolio_core`）で使う。SDK（`crates/client-ffi`）は文書解析を持たない。インライン span とリンク抽出も core が返し、Android は `SpanStyle` とページ解決だけを行う（[inline.rs](../../../crates/wiki-core/src/inline.rs)）。
 
 - ライブプレビュー。カーソルは描画された文字の上に置く。
+- 変換後のテキストから改行を除き、1 行を 1 段落（`ParagraphStyle` の範囲）として描く。行末のカーソルはゼロ幅のアンカーでその行に残す。段落の範囲が改行で終わると Android が空行を 1 行足し、箇条書きや引用の行間が広がるため（2026-12-12）。
 - **保存は意識させない**（D-33）。失敗だけスナックバーで知らせる。
 - 入力補完: `[[` でリンク候補、`![[` で Content、`!{{` で条件。候補の最後に「作る」を置く。
 - ページは閲覧から始める。本文をタップして入力すると IME の上にツールバーを出し、IME を閉じると一緒に隠す。選択時は太字・リンク・見出し、カーソル時は折りたたみ・上下移動を出し、箇条書き・引用・コードブロック・インデントと undo/redo は常に置く（2026-12-01 にコードブロックを追加）。

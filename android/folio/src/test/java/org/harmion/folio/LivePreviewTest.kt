@@ -3,6 +3,7 @@ package org.harmion.folio
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.unit.sp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -20,15 +21,33 @@ class LivePreviewTest {
             focused,
         ).filter(AnnotatedString(source))
 
+    /** The transformed text without newlines; anchors mark the line ends. */
+    private fun rendered(result: TransformedText): String =
+        result.text.text.replace(LINE_ANCHOR.toString(), "\n")
+
+    @Test
+    fun `an empty body stays empty`() {
+        assertEquals("", transformed("").text.text)
+    }
+
+    @Test
+    fun `list lines are paragraphs without phantom lines`() {
+        val result = transformed("- a\n- b\n")
+        // Every source newline becomes an anchor; the final empty line is a
+        // zero-length paragraph, so no line ends with a newline.
+        assertEquals("●\u00A0a\u2060●\u00A0b\u2060", result.text.text)
+        assertEquals(3, result.text.paragraphStyles.size)
+    }
+
     @Test
     fun `markers are hidden on an inactive line`() {
-        assertEquals("Title\nbody", transformed("# Title\nbody").text.text)
+        assertEquals("Title\nbody", rendered(transformed("# Title\nbody")))
     }
 
     @Test
     fun `the cursor line keeps its markers`() {
         val result = transformed("# Title\nbody", cursor = 2)
-        assertEquals("# Title\nbody", result.text.text)
+        assertEquals("# Title\nbody", rendered(result))
         assertTrue(result.text.spanStyles.any { it.item.fontSize == 24.sp })
     }
 
@@ -36,7 +55,7 @@ class LivePreviewTest {
     fun `emphasis code and links render their content`() {
         assertEquals(
             "a bold code label\nx",
-            transformed("a **bold** `code` [[Title|label]]\nx").text.text,
+            rendered(transformed("a **bold** `code` [[Title|label]]\nx")),
         )
     }
 
@@ -52,62 +71,87 @@ class LivePreviewTest {
 
     @Test
     fun `an empty heading and a second-line heading render`() {
-        assertEquals("x\n\nz", transformed("x\n# \nz", cursor = 0).text.text)
-        assertEquals("x\nH\nz", transformed("x\n# H\nz", cursor = 0).text.text)
+        assertEquals("x\n\nz", rendered(transformed("x\n# \nz", cursor = 0)))
+        assertEquals("x\nH\nz", rendered(transformed("x\n# H\nz", cursor = 0)))
     }
 
     @Test
     fun `a later italic close is used`() {
-        assertEquals("a * b\nx", transformed("*a * b*\nx").text.text)
+        assertEquals("a * b\nx", rendered(transformed("*a * b*\nx")))
     }
 
     @Test
     fun `bold surrounded by spaces stays literal`() {
-        assertEquals("** spaced **\nx", transformed("** spaced **\nx").text.text)
+        assertEquals("** spaced **\nx", rendered(transformed("** spaced **\nx")))
     }
 
     @Test
     fun `intraword underscores and spaced asterisks stay literal`() {
-        assertEquals("snake_case_name\nx", transformed("snake_case_name\nx").text.text)
-        assertEquals("2 * 3 * 4\nx", transformed("2 * 3 * 4\nx").text.text)
+        assertEquals("snake_case_name\nx", rendered(transformed("snake_case_name\nx")))
+        assertEquals("2 * 3 * 4\nx", rendered(transformed("2 * 3 * 4\nx")))
     }
 
     @Test
     fun `list and quote markers render on inactive lines`() {
         assertEquals(
-            "● item\n1. first\nquote\nx",
-            transformed("- item\n1. first\n> quote\nx").text.text,
+            "●\u00A0item\n1.\u00A0first\nquote\nx",
+            rendered(transformed("- item\n1. first\n> quote\nx")),
         )
+    }
+
+    @Test
+    fun `newlines become paragraph boundaries and caret anchors`() {
+        val result = transformed("# H\nx")
+        assertEquals("H\u2060x", result.text.text)
+        assertEquals(2, result.text.paragraphStyles.size)
+        // The newline offset maps to the anchor at the end of its own line.
+        assertEquals(1, result.offsetMapping.originalToTransformed(3))
+    }
+
+    @Test
+    fun `a trailing newline keeps a final empty line`() {
+        val result = transformed("a\n")
+        assertEquals("a\u2060", result.text.text)
+        assertEquals("a\n", rendered(result))
+        assertTrue(result.text.paragraphStyles.any { it.start == 2 && it.end == 2 })
+    }
+
+    @Test
+    fun `a list marker stays with the first word`() {
+        // The separating space cannot break, so a long bare URL wraps inside the
+        // URL instead of leaving the marker alone on the item's first line.
+        val text = rendered(transformed("- https://wiki.resonite.com/Component:VirtualKeyboard\nx"))
+        assertEquals("●\u00A0https://wiki.resonite.com/Component:VirtualKeyboard\nx", text)
     }
 
     @Test
     fun `consecutive quote lines share one block marker`() {
         assertEquals(
             "first\nsecond\nx",
-            transformed("> first\n> second\nx").text.text,
+            rendered(transformed("> first\n> second\nx")),
         )
     }
 
     @Test
     fun `the cursor line keeps its list marker`() {
-        assertEquals("- item\nx", transformed("- item\nx", cursor = 3).text.text)
-        assertEquals("1. item\nx", transformed("1. item\nx", cursor = 3).text.text)
+        assertEquals("- item\nx", rendered(transformed("- item\nx", cursor = 3)))
+        assertEquals("1. item\nx", rendered(transformed("1. item\nx", cursor = 3)))
     }
 
     @Test
     fun `an indented list keeps its indent`() {
-        assertEquals("  ● nested\nx", transformed("  - nested\nx").text.text)
+        assertEquals("  ●\u00A0nested\nx", rendered(transformed("  - nested\nx")))
     }
 
     @Test
     fun `an italic pair still renders`() {
-        assertEquals("italic\nx", transformed("_italic_\nx").text.text)
+        assertEquals("italic\nx", rendered(transformed("_italic_\nx")))
     }
 
     @Test
     fun `an unfocused field renders every line`() {
         val result = transformed("# H\nbody", focused = false)
-        assertEquals("H\nbody", result.text.text)
+        assertEquals("H\nbody", rendered(result))
         assertTrue(result.text.spanStyles.any { it.item.fontSize == 24.sp })
     }
 
@@ -120,13 +164,13 @@ class LivePreviewTest {
                 composition = TextRange(2, 9),
             )
         val result = livePreview(value).filter(AnnotatedString("# Heading"))
-        assertEquals("# Heading", result.text.text)
+        assertEquals("# Heading", rendered(result))
         assertFalse(result.text.spanStyles.any { it.item.fontSize == 24.sp })
     }
 
     @Test
     fun `an empty link label shows the target`() {
-        assertEquals("Title\nx", transformed("[[Title|]]\nx").text.text)
+        assertEquals("Title\nx", rendered(transformed("[[Title|]]\nx")))
     }
 
     @Test
@@ -135,7 +179,7 @@ class LivePreviewTest {
         val folded =
             livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("● a …\n- d", folded.text.text)
+        assertEquals("●\u00A0a …\n- d", rendered(folded))
     }
 
     @Test
@@ -144,7 +188,7 @@ class LivePreviewTest {
         val folded =
             livePreview(TextFieldValue(source, TextRange(2)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("- a …\n● c", folded.text.text)
+        assertEquals("- a …\n●\u00A0c", rendered(folded))
     }
 
     @Test
@@ -153,7 +197,7 @@ class LivePreviewTest {
         val folded =
             livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("● a\n- b", folded.text.text)
+        assertEquals("●\u00A0a\n- b", rendered(folded))
     }
 
     @Test
@@ -165,7 +209,7 @@ class LivePreviewTest {
                 TextFieldValue(source, TextRange(cursor)),
                 foldedStarts = setOf(source.indexOf("1. beta")),
             ).filter(AnnotatedString(source))
-        assertEquals("● alpha\n1. beta …\n● epsilon\nlink", folded.text.text)
+        assertEquals("●\u00A0alpha\n1.\u00A0beta …\n●\u00A0epsilon\nlink", rendered(folded))
     }
 
     @Test

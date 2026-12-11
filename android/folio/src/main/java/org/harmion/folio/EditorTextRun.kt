@@ -39,11 +39,15 @@ internal fun Modifier.reportVisibleLine(layout: TextLayoutResult?, report: (Stri
     onGloballyPositioned { coordinates ->
         val bounds = coordinates.boundsInWindow()
         val excerpt = if (layout != null && bounds.height > 0f) {
-            val line = layout.getLineForVerticalPosition(bounds.top - coordinates.positionInWindow().y)
+            val top = layout.getLineForVerticalPosition(bounds.top - coordinates.positionInWindow().y)
+            val bottom = layout.getLineForVerticalPosition(bounds.bottom - coordinates.positionInWindow().y)
             val text = layout.layoutInput.text.text
-            val start = layout.getLineStart(line)
-            val end = layout.getLineEnd(layout.getLineForVerticalPosition(bounds.bottom - coordinates.positionInWindow().y))
-            text.substring(start, end).lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+            (minOf(top, bottom)..maxOf(top, bottom)).firstNotNullOfOrNull { line ->
+                text.substring(layout.getLineStart(line), layout.getLineEnd(line))
+                    .replace(LINE_ANCHOR.toString(), "")
+                    .takeIf { it.isNotBlank() }
+                    ?.trim()
+            }
         } else null
         report(excerpt)
     }
