@@ -2,7 +2,7 @@
 
 導入手順とキー一覧は [mote-hud-install.md](hud-install.md)。
 
-2026-12-09 / 状態: 計画（主要な決定済み）/ 対象: Linux (niri + Wayland)
+2026-12-13 / 状態: 計画（主要な決定済み）/ 対象: Linux (niri + Wayland)
 
 [UX 草案](desktop.md) の v2 Quick Panel を、既存の CLI と `mote-core` の上に実装する。画面の正は OpenPencil の `mote-desktop`（Page 2 `v2 — Quick Panel`）とし、v1 HUD の広い2ペインは今回の対象から外す。
 
@@ -88,11 +88,16 @@ $XDG_STATE_HOME/mote/
   hud-snapshot.json  captures（edit token 抜き）、last_sync、saved_at
   hud-notified.json  通知済みの (Content ID, 期限)
   hud-cursor.json    前回のカーソル（Capture ID、最終使用時刻）
+  hud-draft.json     送っていない Capture と返信の本文（Capture ID 付き）
   outbox/            既存の PendingCapture
   *.lock             outbox と credential の排他
 ```
 
-`MOTE_STATE_DIR` を尊重する。snapshot と cursor は 0600、ディレクトリは 0700。書き込みは temp + rename。
+`MOTE_STATE_DIR` を尊重する。snapshot・cursor・draft は 0600、ディレクトリは 0700。書き込みは temp + rename。
+
+draft は入力のたびに書く。シートを閉じても文面は残り、次の Capture と返信はその続きから始まる。送信するか入力を空にすると消える。返信の draft は返信先の Capture ID ごとに1件だけ持ち、別の Capture への返信には使わない。
+
+HUD を入力シートごと閉じたときは、次の `toggle` でそのシートを下書き入りで開く。シートだけを閉じたときは開かず、`i` または `r` で続きを出す。`open <id>` は詳細を優先し、シートを開かない。
 
 ## 4. 画面
 
@@ -131,7 +136,7 @@ Status 40       ● 接続済み 12:31  未送信 1      j/k 移動  Ctrl+K ア�
 
 | シート | サイズ | 内容 |
 | --- | --- | --- |
-| Capture | 600×420 | 複数行入力、`Ctrl+Enter` 保存、`Esc` 閉じる、任意で長文トグル |
+| Capture | 600×420 | 複数行入力、`Ctrl+Enter` 保存、`Esc` 閉じる、任意で長文トグル。閉じても文面は draft として残る |
 | 処理 | 600×248 / 292 | アーカイブ・スヌーズ・コピー・返信。写真がある時は「画像をコピー」を追加する。対象が Inbox で選択可能なときは「選択」を追加する。閉じるは `Esc` / × |
 | スヌーズ | 480×自動 | プリセット4つ、日時入力（`2026-12-02 09:00`）、設定、現在スヌーズ中なら解除 |
 | コマンド | 560×520 | 検索、この項目、移動。行は意味のあるものだけ出す |

@@ -84,6 +84,9 @@ const CURSOR_VERSION: u8 = 1;
 /// user has lost the thread, and opening at the top is less surprising.
 const CURSOR_RESTORE_MICROS: i64 = 8 * 60 * 60 * 1_000_000;
 
+const DRAFT_FILE: &str = "hud-draft.json";
+const DRAFT_VERSION: u8 = 1;
+
 fn icon(symbol: &'static icons::Symbol, size: f32) -> Div {
     use std::collections::HashSet;
     thread_local! {
@@ -239,6 +242,207 @@ struct LastCursor {
     used_at_micros: i64,
 }
 
+/// One unfinished reply, kept with the capture it answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ReplyDraft {
+    reply_to: String,
+    body: String,
+}
+
+/// The sheet that was open when the HUD was last closed. It is only resumed
+/// for a plain summon, so opening a specific capture keeps its detail.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DraftResume {
+    Capture,
+    Reply { reply_to: String },
+}
+
+/// The text of the sheets that were closed before they were saved. It is
+/// written after every change, so closing the HUD (or the daemon) does not lose
+/// what was typed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Drafts {
+    #[serde(default)]
+    capture: String,
+    /// One unfinished reply for each capture. A reply is only restored on the
+    /// capture it answers.
+    #[serde(default)]
+    replies: Vec<ReplyDraft>,
+    /// Set while a compose sheet holds unsent text, so the next summon can
+    /// show the same sheet instead of only restoring its text.
+    #[serde(default)]
+    resume: Option<DraftResume>,
+}
+
+impl Drafts {
+    fn capture_body(&self) -> String {
+        self.capture.clone()
+    }
+
+    fn reply_body(&self, reply_to: &str) -> String {
+        self.replies
+            .iter()
+            .find(|draft| draft.reply_to == reply_to)
+            .map(|draft| draft.body.clone())
+            .unwrap_or_default()
+    }
+
+    fn resume(&self) -> Option<DraftResume> {
+        self.resume.clone()
+    }
+
+    fn set_resume(&mut self, resume: Option<DraftResume>) {
+        self.resume = resume;
+        self.drop_stale_resume();
+    }
+
+    /// Stores the text of a sheet. Whitespace alone is not a draft; clearing
+    /// the input is how the user discards one.
+    fn record(&mut self, reply_to: Option<&str>, body: &str) {
+        if body.trim().is_empty() {
+            self.clear(reply_to);
+            return;
+        }
+        match reply_to {
+            Some(id) if is_hex_id(id) => {
+                if let Some(draft) = self.replies.iter_mut().find(|draft| draft.reply_to == id) {
+                    draft.body = body.to_owned();
+                } else {
+                    self.replies.push(ReplyDraft {
+                        reply_to: id.to_owned(),
+                        body: body.to_owned(),
+                    });
+                }
+            }
+            Some(_) => {}
+            None => self.capture = body.to_owned(),
+        }
+        self.resume = match reply_to {
+            Some(id) if is_hex_id(id) => Some(DraftResume::Reply {
+                reply_to: id.to_owned(),
+            }),
+            None => Some(DraftResume::Capture),
+            Some(_) => None,
+        };
+    }
+
+    /// Drops a saved draft after it was sent, or after its text was erased.
+    fn clear(&mut self, reply_to: Option<&str>) {
+        match reply_to {
+            Some(id) => {
+                self.clear_reply(id);
+                if matches!(&self.resume, Some(DraftResume::Reply { reply_to }) if reply_to == id) {
+                    self.resume = None;
+                }
+            }
+            None => {
+                self.capture.clear();
+                if matches!(self.resume, Some(DraftResume::Capture)) {
+                    self.resume = None;
+                }
+            }
+        }
+    }
+
+    fn clear_reply(&mut self, id: &str) {
+        self.replies.retain(|draft| draft.reply_to != id);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.capture.is_empty() && self.replies.is_empty() && self.resume.is_none()
+    }
+
+    /// A resume marker that points at text which is no longer there would open
+    /// an empty sheet.
+    fn drop_stale_resume(&mut self) {
+        let valid = match &self.resume {
+            Some(DraftResume::Capture) => !self.capture.is_empty(),
+            Some(DraftResume::Reply { reply_to }) => {
+                self.replies.iter().any(|draft| draft.reply_to == *reply_to)
+            }
+            None => return,
+        };
+        if !valid {
+            self.resume = None;
+        }
+    }
+
+    fn normalize(&mut self) {
+        if self.capture.trim().is_empty() {
+            self.capture.clear();
+        }
+        self.replies
+            .retain(|draft| !draft.body.trim().is_empty() && is_hex_id(&draft.reply_to));
+        // A file written by an older build may hold two drafts for one capture.
+        let mut seen = std::collections::HashSet::new();
+        let mut deduped = Vec::with_capacity(self.replies.len());
+        for draft in self.replies.drain(..).rev() {
+            if seen.insert(draft.reply_to.clone()) {
+                deduped.push(draft);
+            }
+        }
+        deduped.reverse();
+        self.replies = deduped;
+        self.drop_stale_resume();
+    }
+}
+
+/// The daemon's draft state, shared by every surface it opens.
+#[derive(Clone, Copy)]
+struct DraftStore {
+    drafts: Signal<Drafts>,
+    persist: bool,
+}
+
+impl DraftStore {
+    fn empty(persist: bool) -> Self {
+        Self {
+            drafts: signal(Drafts::default()),
+            persist,
+        }
+    }
+
+    fn capture_body(self) -> String {
+        self.drafts.get_untracked().capture_body()
+    }
+
+    fn reply_body(self, reply_to: &str) -> String {
+        self.drafts.get_untracked().reply_body(reply_to)
+    }
+
+    fn resume(self) -> Option<DraftResume> {
+        self.drafts.get_untracked().resume()
+    }
+
+    fn set_resume(self, resume: Option<DraftResume>) {
+        let mut drafts = self.drafts.get_untracked();
+        drafts.set_resume(resume);
+        self.drafts.set(drafts);
+        self.save();
+    }
+
+    fn record(self, reply_to: Option<&str>, body: &str) {
+        let mut drafts = self.drafts.get_untracked();
+        drafts.record(reply_to, body);
+        self.drafts.set(drafts);
+        self.save();
+    }
+
+    fn clear(self, reply_to: Option<&str>) {
+        let mut drafts = self.drafts.get_untracked();
+        drafts.clear(reply_to);
+        self.drafts.set(drafts);
+        self.save();
+    }
+
+    fn save(self) {
+        if self.persist {
+            save_drafts(&self.drafts.get_untracked());
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct UiState {
     query: Signal<String>,
@@ -250,6 +454,9 @@ struct UiState {
     last_cursor: Signal<Option<LastCursor>>,
     /// Whether this state belongs to the daemon and may write the cursor file.
     persist_cursor: bool,
+    /// The text of closed, unsaved sheets. It outlives the surface so the next
+    /// summon can continue where the last one stopped.
+    drafts: DraftStore,
     search: NodeRef,
     search_focused: Signal<bool>,
     root: NodeRef,
@@ -290,16 +497,21 @@ enum ActionBarMode {
 
 impl UiState {
     fn new() -> Self {
-        Self::with_last_cursor(signal(None), false)
+        Self::with_last_cursor(signal(None), DraftStore::empty(false), false)
     }
 
-    fn with_last_cursor(last_cursor: Signal<Option<LastCursor>>, persist_cursor: bool) -> Self {
+    fn with_last_cursor(
+        last_cursor: Signal<Option<LastCursor>>,
+        drafts: DraftStore,
+        persist_cursor: bool,
+    ) -> Self {
         Self {
             query: signal(String::new()),
             selected: signal(0usize),
             selected_id: signal(None),
             last_cursor,
             persist_cursor,
+            drafts,
             search: node_ref(),
             search_focused: signal(false),
             root: node_ref(),
@@ -388,6 +600,37 @@ fn reset_selection(ui: UiState) {
     ui.selected_id.set(None);
     ui.wiki_selection.set(Vec::new());
     reset_scroll(ui);
+}
+
+/// Opens the capture sheet and remembers it for the next summon. A sheet with
+/// no text yet is not resumed, so leaving an empty input does not reopen it.
+fn open_capture(ui: UiState) {
+    let drafts = ui.drafts;
+    let has_text = !drafts.capture_body().trim().is_empty();
+    drafts.set_resume(has_text.then_some(DraftResume::Capture));
+    ui.capture_open.set(true);
+}
+
+fn close_capture(ui: UiState) {
+    ui.capture_open.set(false);
+    ui.drafts.set_resume(None);
+    ui.root.focus();
+}
+
+/// Opens the reply sheet for one capture with its own draft.
+fn open_reply(ui: UiState, id: String) {
+    let drafts = ui.drafts;
+    let has_text = !drafts.reply_body(&id).trim().is_empty();
+    drafts.set_resume(has_text.then(|| DraftResume::Reply {
+        reply_to: id.clone(),
+    }));
+    ui.reply.set(Some(id));
+}
+
+fn close_reply(ui: UiState) {
+    ui.reply.set(None);
+    ui.drafts.set_resume(None);
+    ui.root.focus();
 }
 
 // ---------------------------------------------------------------------------
@@ -593,6 +836,7 @@ fn daemon() {
     spawn_signal_quit();
     let result = Shell::new().namespace("mote-hud").run(move || {
         let last_cursor: Signal<Option<LastCursor>> = signal(load_last_cursor());
+        let drafts = DraftStore::load(true);
         let layer: Rc<RefCell<Option<LayerHandle>>> = Rc::new(RefCell::new(None));
         let layer_for_channel = layer.clone();
         let session = session.clone();
@@ -624,6 +868,7 @@ fn daemon() {
                 | Message::Close
                 | Message::Quit => Mode::List,
             };
+            let resume_sheet = matches!(&message, Message::Toggle | Message::Open);
             let open_id = match message {
                 Message::OpenCapture(id) => Some(id),
                 _ => None,
@@ -632,7 +877,17 @@ fn daemon() {
             let view_session = session.clone();
             let view_layer = layer.clone();
             let handle = open_layer(options(mode), move || {
-                let ui = UiState::with_last_cursor(last_cursor, true);
+                let ui = UiState::with_last_cursor(last_cursor, drafts, true);
+                if matches!(mode, Mode::Capture) {
+                    let has_text = !drafts.capture_body().trim().is_empty();
+                    drafts.set_resume(has_text.then_some(DraftResume::Capture));
+                } else if resume_sheet {
+                    match drafts.resume() {
+                        Some(DraftResume::Capture) => ui.capture_open.set(true),
+                        Some(DraftResume::Reply { reply_to }) => ui.reply.set(Some(reply_to)),
+                        None => {}
+                    }
+                }
                 if let Some(id) = open_id.clone() {
                     if let Some(capture) = view_session
                         .model()
@@ -706,7 +961,7 @@ struct CursorFile {
     used_at_micros: i64,
 }
 
-fn cursor_state_path() -> Result<PathBuf, String> {
+fn state_path(file: &str) -> Result<PathBuf, String> {
     let mut directory = mote::state_dir().map_err(|error| error.to_string())?;
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     #[cfg(unix)]
@@ -714,8 +969,41 @@ fn cursor_state_path() -> Result<PathBuf, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
     }
-    directory.push(CURSOR_FILE);
+    directory.push(file);
     Ok(directory)
+}
+
+fn cursor_state_path() -> Result<PathBuf, String> {
+    state_path(CURSOR_FILE)
+}
+
+/// Writes through a temporary file so a crash never leaves half a document.
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) {
+    let temporary = path.with_extension("tmp");
+    {
+        use std::io::Write;
+        #[cfg(unix)]
+        let mut options = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.mode(0o600);
+            options
+        };
+        #[cfg(not(unix))]
+        let mut options = std::fs::OpenOptions::new();
+        let Ok(mut file) = options
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temporary)
+        else {
+            return;
+        };
+        if file.write_all(bytes).is_err() {
+            return;
+        }
+    }
+    let _ = std::fs::rename(&temporary, path);
 }
 
 fn load_last_cursor() -> Option<LastCursor> {
@@ -744,31 +1032,7 @@ fn save_last_cursor(cursor: Option<&LastCursor>) {
     }) else {
         return;
     };
-    let temporary = path.with_extension("tmp");
-    {
-        use std::io::Write;
-        #[cfg(unix)]
-        let mut options = {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut options = std::fs::OpenOptions::new();
-            options.mode(0o600);
-            options
-        };
-        #[cfg(not(unix))]
-        let mut options = std::fs::OpenOptions::new();
-        let Ok(mut file) = options
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temporary)
-        else {
-            return;
-        };
-        if file.write_all(&bytes).is_err() {
-            return;
-        }
-    }
-    let _ = std::fs::rename(&temporary, &path);
+    write_private_file(&path, &bytes);
 }
 
 fn cursor_is_fresh(cursor: &LastCursor, now: i64) -> bool {
@@ -812,6 +1076,74 @@ fn remember_cursor(ui: UiState, id: &str) {
     if ui.persist_cursor && is_hex_id(id) {
         save_last_cursor(Some(&cursor));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Draft memory
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct DraftFile {
+    version: u8,
+    #[serde(default)]
+    capture: String,
+    #[serde(default)]
+    replies: Vec<ReplyDraft>,
+    #[serde(default)]
+    resume: Option<DraftResume>,
+}
+
+impl DraftStore {
+    /// Reads the unfinished text once per daemon. The file belongs to this
+    /// user and holds no credential, so a corrupt or older file is simply
+    /// ignored.
+    fn load(persist: bool) -> Self {
+        Self {
+            drafts: signal(load_drafts()),
+            persist,
+        }
+    }
+}
+
+fn load_drafts() -> Drafts {
+    let Ok(path) = state_path(DRAFT_FILE) else {
+        return Drafts::default();
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Drafts::default();
+    };
+    let Ok(file) = serde_json::from_slice::<DraftFile>(&bytes) else {
+        return Drafts::default();
+    };
+    if file.version != DRAFT_VERSION {
+        return Drafts::default();
+    }
+    let mut drafts = Drafts {
+        capture: file.capture,
+        replies: file.replies,
+        resume: file.resume,
+    };
+    drafts.normalize();
+    drafts
+}
+
+fn save_drafts(drafts: &Drafts) {
+    let Ok(path) = state_path(DRAFT_FILE) else {
+        return;
+    };
+    if drafts.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(&DraftFile {
+        version: DRAFT_VERSION,
+        capture: drafts.capture.clone(),
+        replies: drafts.replies.clone(),
+        resume: drafts.resume.clone(),
+    }) else {
+        return;
+    };
+    write_private_file(&path, &bytes);
 }
 
 /// Close the HUD the same way the `quit` command does when a session manager
@@ -883,7 +1215,7 @@ fn layer_view(
     request_frame(move |_| root.focus());
     surface(match mode {
         Mode::List => live_surface(&session, ui, layer.clone()),
-        Mode::Capture => capture_panel(&session),
+        Mode::Capture => capture_panel(&session, ui),
     })
     .node_ref(root)
     .focusable()
@@ -959,15 +1291,13 @@ fn layer_view(
         }
         if ui.capture_open.get() {
             if event.key == Key::Named(NamedKey::Escape) {
-                ui.capture_open.set(false);
-                root.focus();
+                close_capture(ui);
             }
             return;
         }
         if ui.reply.get().is_some() {
             if event.key == Key::Named(NamedKey::Escape) {
-                ui.reply.set(None);
-                root.focus();
+                close_reply(ui);
             }
             return;
         }
@@ -1241,7 +1571,7 @@ fn layer_view(
             }
             Key::Character(text) if text == "r" => {
                 if let Some(id) = current_capture_id(&session, ui) {
-                    ui.reply.set(Some(id));
+                    open_reply(ui, id);
                 }
             }
             Key::Character(text) if text == "s" => {
@@ -1292,7 +1622,7 @@ fn layer_view(
                 set_view(ui, ArchiveView::Archived);
             }
             Key::Character(text) if text == "i" => {
-                ui.capture_open.set(true);
+                open_capture(ui);
             }
             Key::Character(text) if text == "?" => {
                 ui.help.set(true);
@@ -1436,6 +1766,8 @@ fn hud_overlays(
                 .child(show(move || ui.capture_open.get(), {
                     let session = session.clone();
                     move || {
+                        let drafts = ui.drafts;
+                        let initial = drafts.capture_body();
                         div()
                             .absolute()
                             .inset(0.0_f32)
@@ -1443,13 +1775,18 @@ fn hud_overlays(
                             .items_center()
                             .justify_center()
                             .bg(Color::from_rgba(0x00000080))
-                            .child(compose_sheet("新しいCapture", None, None, &session, {
-                                let ui = ui;
-                                move || {
-                                    ui.capture_open.set(false);
-                                    ui.root.focus();
-                                }
-                            }))
+                            .child(compose_sheet(
+                                "新しいCapture",
+                                None,
+                                None,
+                                &session,
+                                drafts,
+                                initial,
+                                {
+                                    let ui = ui;
+                                    move || close_capture(ui)
+                                },
+                            ))
                     }
                 }))
                 .child(show(move || ui.reply.get().is_some(), {
@@ -1465,6 +1802,11 @@ fn hud_overlays(
                                 .find(|capture| capture.id == *id)
                                 .map(|capture| preview(&capture.body, 46, 1).0)
                         });
+                        let drafts = ui.drafts;
+                        let initial = id
+                            .as_deref()
+                            .map(|id| drafts.reply_body(id))
+                            .unwrap_or_default();
                         let reply_to = id.clone();
                         div()
                             .absolute()
@@ -1473,13 +1815,18 @@ fn hud_overlays(
                             .items_center()
                             .justify_center()
                             .bg(Color::from_rgba(0x00000080))
-                            .child(compose_sheet("返信", quote, reply_to, &session, {
-                                let ui = ui;
-                                move || {
-                                    ui.reply.set(None);
-                                    ui.root.focus();
-                                }
-                            }))
+                            .child(compose_sheet(
+                                "返信",
+                                quote,
+                                reply_to,
+                                &session,
+                                drafts,
+                                initial,
+                                {
+                                    let ui = ui;
+                                    move || close_reply(ui)
+                                },
+                            ))
                     }
                 }))
                 .child(show(move || ui.snooze.get().is_some(), {
@@ -1665,7 +2012,7 @@ fn header(ui: UiState) -> Div {
                 .items_center()
                 .justify_center()
                 .cursor(CursorIcon::Pointer)
-                .on_click(move |_| ui.capture_open.set(true))
+                .on_click(move |_| open_capture(ui))
                 .child(icon(icons::ADD, 16.0_f32).text_color(rgb(ACCENT))),
         )
 }
@@ -3278,7 +3625,7 @@ fn run_command(
         }
         MenuAction::Reply => {
             if let Some(id) = current_capture_id(session, ui) {
-                ui.reply.set(Some(id));
+                open_reply(ui, id);
             }
         }
         MenuAction::Archive => {
@@ -3427,7 +3774,7 @@ fn activate_process(
                 session.copy_photo(&photo_id);
             }
         }
-        ProcessAction::Reply => ui.reply.set(Some(capture.id)),
+        ProcessAction::Reply => open_reply(ui, capture.id),
         ProcessAction::Select => {
             let model = session.model().get();
             let filter = ui.filter.get();
@@ -4101,7 +4448,7 @@ fn detail_footer(session: &Session, ui: UiState, id: &str) -> Div {
                 .items_center()
                 .gap(6.0_f32)
                 .cursor(CursorIcon::Pointer)
-                .on_click(move |_| ui.reply.set(Some(id.clone())))
+                .on_click(move |_| open_reply(ui, id.clone()))
                 .child(ui_text("返信", 11.5, TEXT_SECONDARY))
                 .child(keycap("r"))
         })
@@ -4523,8 +4870,21 @@ fn date_label(at: OffsetDateTime) -> String {
 // Capture
 // ---------------------------------------------------------------------------
 
-fn capture_panel(session: &Session) -> Div {
-    compose_sheet("新しいCapture", None, None, session, close_window)
+fn capture_panel(session: &Session, ui: UiState) -> Div {
+    let drafts = ui.drafts;
+    let initial = drafts.capture_body();
+    compose_sheet(
+        "新しいCapture",
+        None,
+        None,
+        session,
+        drafts,
+        initial,
+        move || {
+            drafts.set_resume(None);
+            close_window();
+        },
+    )
 }
 
 fn compose_sheet(
@@ -4532,10 +4892,12 @@ fn compose_sheet(
     quote: Option<String>,
     reply_to: Option<String>,
     session: &Session,
+    drafts: DraftStore,
+    initial: String,
     on_close: impl Fn() + 'static,
 ) -> Div {
     let area = node_ref();
-    let text = signal(String::new());
+    let text = signal(initial);
     let error = signal(Option::<String>::None);
     request_frame(move |_| area.focus());
     let on_close: Rc<dyn Fn()> = Rc::new(on_close);
@@ -4548,6 +4910,7 @@ fn compose_sheet(
             let body = text.get();
             match spool_capture(&body, reply_to.as_deref()) {
                 Ok(()) => {
+                    drafts.clear(reply_to.as_deref());
                     session.retry();
                     on_close();
                 }
@@ -4558,6 +4921,7 @@ fn compose_sheet(
     let submit = save.clone();
     let click = save.clone();
     let close = on_close.clone();
+    let input_reply_to = reply_to.clone();
 
     let mut panel = div()
         .w(CAPTURE_W)
@@ -4623,6 +4987,7 @@ fn compose_sheet(
                         .node_ref(area)
                         .value(text)
                         .rows(8)
+                        .on_input(move |body| drafts.record(input_reply_to.as_deref(), body))
                         .on_submit(move |_| submit())
                         .font_family(SANS)
                         .text_size(15.0_f32)
@@ -4977,5 +5342,130 @@ mod tests {
             vec![1, 3, 7, 14]
         );
         assert!(presets.iter().all(|preset| hhmm(preset.at) == "09:00"));
+    }
+
+    #[test]
+    fn a_draft_lives_until_it_is_sent_or_erased() {
+        let mut drafts = Drafts::default();
+        drafts.record(None, "書きかけ");
+        assert_eq!(drafts.capture_body(), "書きかけ");
+        assert_eq!(drafts.resume(), Some(DraftResume::Capture));
+        drafts.clear(None);
+        assert!(drafts.is_empty());
+        assert_eq!(drafts.resume(), None);
+        drafts.record(None, "  \n ");
+        assert!(drafts.is_empty());
+    }
+
+    #[test]
+    fn a_resume_marker_needs_the_text_it_points_at() {
+        let mut drafts = Drafts::default();
+        drafts.set_resume(Some(DraftResume::Capture));
+        assert_eq!(drafts.resume(), None);
+        drafts.record(None, "続き");
+        assert_eq!(drafts.resume(), Some(DraftResume::Capture));
+        let reply_to = "ef".repeat(32);
+        drafts.set_resume(Some(DraftResume::Reply {
+            reply_to: reply_to.clone(),
+        }));
+        assert_eq!(drafts.resume(), None);
+        drafts.record(Some(&reply_to), "返信の続き");
+        assert_eq!(
+            drafts.resume(),
+            Some(DraftResume::Reply {
+                reply_to: reply_to.clone()
+            })
+        );
+    }
+
+    #[test]
+    fn capture_and_reply_drafts_do_not_overwrite_each_other() {
+        let mut drafts = Drafts::default();
+        let reply_to = "ab".repeat(32);
+        drafts.record(None, "本体");
+        assert_eq!(drafts.resume(), Some(DraftResume::Capture));
+        drafts.record(Some(&reply_to), "返信");
+        assert_eq!(
+            drafts.resume(),
+            Some(DraftResume::Reply {
+                reply_to: reply_to.clone()
+            })
+        );
+        assert_eq!(drafts.capture_body(), "本体");
+        assert_eq!(drafts.reply_body(&reply_to), "返信");
+        drafts.clear(Some(&reply_to));
+        assert_eq!(drafts.capture_body(), "本体");
+        assert!(drafts.reply_body(&reply_to).is_empty());
+        assert_eq!(drafts.resume(), None);
+    }
+
+    #[test]
+    fn a_reply_draft_belongs_to_the_capture_it_answers() {
+        let mut drafts = Drafts::default();
+        let first = "aa".repeat(32);
+        let second = "bb".repeat(32);
+        drafts.record(Some(&first), "一つ目への返信");
+        drafts.record(Some(&second), "二つ目への返信");
+        assert_eq!(drafts.reply_body(&first), "一つ目への返信");
+        assert_eq!(drafts.reply_body(&second), "二つ目への返信");
+        drafts.clear(Some(&second));
+        assert_eq!(drafts.reply_body(&first), "一つ目への返信");
+        assert_eq!(drafts.reply_body(&second), "");
+        assert_eq!(drafts.resume(), None);
+    }
+
+    #[test]
+    fn a_draft_file_round_trips_and_drops_stale_entries() {
+        let reply_to = "cd".repeat(32);
+        let file = DraftFile {
+            version: DRAFT_VERSION,
+            capture: "続き".into(),
+            replies: vec![
+                ReplyDraft {
+                    reply_to: reply_to.clone(),
+                    body: "返信の続き".into(),
+                },
+                ReplyDraft {
+                    reply_to: "not an id".into(),
+                    body: "残骸".into(),
+                },
+                ReplyDraft {
+                    reply_to: reply_to.clone(),
+                    body: "新しい返信の続き".into(),
+                },
+            ],
+            resume: Some(DraftResume::Reply {
+                reply_to: reply_to.clone(),
+            }),
+        };
+        let bytes = serde_json::to_vec(&file).expect("the draft file");
+        let decoded = serde_json::from_slice::<DraftFile>(&bytes).expect("the draft file");
+        let mut drafts = Drafts {
+            capture: decoded.capture,
+            replies: decoded.replies,
+            resume: decoded.resume,
+        };
+        drafts.normalize();
+        assert_eq!(drafts.capture_body(), "続き");
+        assert_eq!(drafts.reply_body(&reply_to), "新しい返信の続き");
+        assert_eq!(drafts.replies.len(), 1);
+        assert_eq!(
+            drafts.resume(),
+            Some(DraftResume::Reply {
+                reply_to: reply_to.clone()
+            })
+        );
+
+        let mut stale = Drafts {
+            capture: "  ".into(),
+            replies: vec![ReplyDraft {
+                reply_to: "not an id".into(),
+                body: "残骸".into(),
+            }],
+            resume: Some(DraftResume::Capture),
+        };
+        stale.normalize();
+        assert!(stale.is_empty());
+        assert_eq!(stale.resume(), None);
     }
 }
