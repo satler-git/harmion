@@ -18,4 +18,18 @@ class RecentStoreTest {
         )
         assertEquals(listOf("x", "1", "2"), updatedRecents(listOf("1", "2"), "x", 3))
     }
+    @Test
+    fun `frecency puts frequent recent pages first and keeps more than eight`() {
+        val now = 1_000_000_000_000L
+        val hour = 3_600_000_000L
+        val pages = (1..10).map { Page("p$it", "Page $it", "", setOf("wiki"), 0) }
+        val visits =
+            pages.associate { page ->
+                page.id to Visit(if (page.id == "p9") 20 else 1, now - hour)
+            }
+        val order = frecencyOrder(pages, visits, now, limit = 20)
+        assertEquals("p9", order.first().id)
+        assertEquals(10, order.size)
+    }
+
 }

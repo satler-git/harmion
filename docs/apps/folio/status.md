@@ -14,7 +14,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | `crates/wiki-core` | 実装済み | リンク・`!` フェンス・取り込み・見出し・正規形・文書ブロックの解析 | UI を持たない |
 | `apps/wiki-server` | 実装済み | ローカル JSON-RPC、保存、スニペット変換、取り込み、解釈、検索、エクスポート | `import` を除くノード書き込みは動く。原子保存なし |
 | Desktop GUI | 実装済み（閲覧） | シェル、検索、タブ、目次、ページ情報、2-hop、Markdown、Neovim 連携、オフラインキャッシュ | **本文のインライン編集は無い**（W-9） |
-| Android | 実装済み（編集） | ホーム、一覧、検索、ページ面（本文、リンクパネル）、デイリー生成と前日/翌日、タイトル変更、プロパティ、本文編集、本文リンクのタップ、折りたたみ・上下移動、undo/redo、表、埋め込み、collection、下書き | ドラッグ並べ替え・競合解決の入口などが未 |
+| Android | 実装済み（編集） | ホーム、一覧、検索、ページ面（本文、リンクパネル）、デイリー生成と前日/翌日、タイトル変更、プロパティ、本文編集、本文リンクのタップ、折りたたみ・上下移動、undo/redo、表、埋め込み、collection、下書き、下部ナビのメニュー（ページ操作・移動）、IME 中の戻る・メニュー、タスクリスト・取り消し線、行末タップ、検索欄の安定したカーソル、frecency 候補と今日のデイリー、読み取り面の取り消し線・タスク、クラスタ同期のデイリーテンプレート、collection 条件編集、全画面の表エディタ（Dialog ウィンドウは残る） | ドラッグ並べ替え・競合解決の入口などが未 |
 | `apps/wiki-lsp` | 実装済み | 診断・定義・参照・補完・hover | 書き込みをしない |
 | `apps/wiki/nvim` | 実装済み | `wiki://` バッファ、保存、自動保存、LSP 起動 | 位置同期は GUI → Neovim の一方向 |
 
@@ -110,17 +110,17 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | 機能 | 実装 |
 |---|---|
 | 接続・承認・購読・索引・競合の解析 | `FolioViewModel.kt`、`Page.kt` |
-| ホーム（デイリーのカード・最近・すべて）・すべてのページ（更新順/大きい順/孤立のセグメント、月見出し、リンク数）・ドロワー（アイコン付き、ホーム）・最後に開いたページの復帰 | `FolioApp.kt`、`FolioViewModel.kt`、`RecentStore.kt` |
+| ホーム（デイリーのカード・最近・すべて）・すべてのページ（更新順/大きい順/孤立のセグメント、月見出し、リンク数）・下部ナビのメニュー（ホーム）・最後に開いたページの復帰 | `FolioApp.kt`、`FolioViewModel.kt`、`RecentStore.kt` |
 | 検索（購読済みページの即時検索、ページ/本文のグループ、Markdown 記号を除いた抜粋、空ページ、『X』を作る） | `Search.kt`、`FolioApp.kt` |
 | ページ面（大きなタイトル、リンクパネル、未作成リンクの作成） | `PageChrome.kt`、`LinkPanel.kt`、`Links.kt`、`FolioApp.kt` |
 | リンクパネル（直リンクと 2 hop の1本のリスト、オーバースクロール／下部ナビ、0件は無効） | `Links.kt`、`LinkPanel.kt`、`FolioApp.kt` |
-| ページ内ドロワー（ホーム・検索・一覧・デイリー・テンプレート・同期・設定・新規）と、検索/一覧から開いたページの戻り先の保持 | `FolioApp.kt`、`FolioViewModel.kt` |
+| 下部ナビのメニュー（ページ操作、ホーム・デイリー・一覧・テンプレート・同期・設定）と、検索/一覧から開いたページの戻り先の保持 | `FolioApp.kt`、`FolioViewModel.kt` |
 | 本文タイトルのタップで変更（デイリーは除く）。上バーの重複タイトルを廃止 | `PageChrome.kt`、`FolioApp.kt` |
 | デイリー（今日のデイリー、設定のテンプレート、ISO 日付タイトル、`wiki.period=daily` / `wiki.date` / `wiki.template` = テンプレートの Content ID、前日/翌日。無い日はテンプレートから生成） | `SettingsStore.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | タイトル変更（`wiki.title`。デイリーの期間タイトルは変更しない） | `FolioViewModel.kt`、`PageChrome.kt` |
 | テンプレートから作る（一覧・プレビュー、`{title}` / `{today}` / `{yesterday}` と strftime 風の書式） | `Template.kt`、`FolioApp.kt` |
 | プロパティ（折りたたみ、`user.*` だけを表で表示・追加・編集・削除。`wiki.*` と他アプリは出さない） | `Page.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
-| アバウト（バージョン、AboutLibraries とネイティブのライセンス） | `build.gradle.kts`、`FolioApp.kt` |
+| アバウト（バージョン、ビルド種別・時刻・パッケージ・コミット・ブランチ、AboutLibraries とネイティブのライセンス） | `build.gradle.kts`、`FolioApp.kt` |
 | エディタ（文書1本、テキスト連続＋表/コード/埋め込みのウィジェット、下書きの即時保存・デバウンス・失敗表示・遠隔更新の検知） | `EditorDocument.kt`、`EditorTextRun.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | 競合中・保存中は、新規作成・デイリー・他ページへの移動を開かない（本文は下書きに残る） | `FolioViewModel.kt` |
 | タブ（新規・一覧・切替・個別に閉じる）と下部ナビの戻る・進む（タブごとのページ履歴。移動前に下書きを保存する） | `FolioApp.kt`、`FolioViewModel.kt`、`Navigation.kt` |
@@ -240,5 +240,5 @@ nix develop .#android --command bash -lc \
 
 - `cargo test -p harmion-wiki-core`: 81 tests。各モジュール（inline、edits、editor、outline、completion、link graph、search、table、daily、properties）に直接テストがある。
 - `cargo test -p harmion-folio-ffi`: 12 tests。UTF-16 変換、編集操作、アウトライン、リンクグラフのハンドル、テンプレート、表のセル置換を FFI 境界で検証する。
-- `:folio:testDebugUnitTest`: 209 tests。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JNA 経由で実際の UniFFI を呼ぶ。Kotlin のラッパーだけをテストしているわけではない。
+- `:folio:testDebugUnitTest`: 270 tests。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JNA 経由で実際の UniFFI を呼ぶ。Kotlin のラッパーだけをテストしているわけではない。
 - `:sdk` / `:mote` の unit test と APK build も通る。UI の見た目・IME・ジェスチャは引き続き instrumented test が必要。

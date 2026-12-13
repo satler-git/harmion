@@ -1,6 +1,7 @@
 package org.harmion.folio
 
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -53,4 +54,20 @@ class InlineTextTest {
     fun `syntax markers are not rendered`() {
         assertEquals("a bold code", inlineText("a **bold** `code`", ::resolve) {}.text)
     }
+    @Test
+    fun `strikethrough hides its delimiters and keeps the line`() {
+        val rendered = inlineText("a ~~done~~ b", ::resolve) {}
+        assertEquals("a done b", rendered.text)
+        org.junit.Assert.assertTrue(
+            rendered.spanStyles.any { it.item.textDecoration == TextDecoration.LineThrough },
+        )
+    }
+
+    @Test
+    fun `task marker is parsed from the list text`() {
+        assertEquals(TaskText(false, "buy milk"), taskText("[ ] buy milk"))
+        assertEquals(TaskText(true, "done"), taskText("[x] done"))
+        assertEquals(null, taskText("plain"))
+    }
+
 }

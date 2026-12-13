@@ -2,6 +2,7 @@ package org.harmion.folio
 import org.harmion.folio.core.dailyDate as coreDailyDate
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -22,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -123,28 +125,42 @@ internal fun PageHeader(
         titleEditor()
         return
     }
-    Text(
-        text = page.title.ifEmpty { stringResource(R.string.untitled) },
-        color = FolioColors.OnSurface,
-        fontSize = 26.sp,
-        lineHeight = 33.sp,
-        fontWeight = FontWeight.Bold,
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .then(
-                    if (onTitleClick != null) {
-                        Modifier.clickable(
-                            role = Role.Button,
-                            onClickLabel = stringResource(R.string.action_rename_title),
-                            onClick = onTitleClick,
-                        )
-                    } else {
-                        Modifier
-                    },
-                )
-                .padding(top = 2.dp),
-    )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = page.title.ifEmpty { stringResource(R.string.untitled) },
+            color = FolioColors.OnSurface,
+            fontSize = 26.sp,
+            lineHeight = 33.sp,
+            fontWeight = FontWeight.Bold,
+            modifier =
+                Modifier
+                    .weight(1f)
+                    .then(
+                        if (onTitleClick != null) {
+                            Modifier.clickable(
+                                role = Role.Button,
+                                onClickLabel = stringResource(R.string.action_rename_title),
+                                onClick = onTitleClick,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(top = 2.dp),
+        )
+        if (page.isTemplate) {
+            Text(
+                text = stringResource(R.string.label_template),
+                color = FolioColors.OnSurfaceVariant,
+                fontSize = 10.sp,
+                modifier =
+                    Modifier
+                        .padding(start = 8.dp)
+                        .background(FolioColors.Surface2, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+            )
+        }
+    }
 }
 
 @Composable

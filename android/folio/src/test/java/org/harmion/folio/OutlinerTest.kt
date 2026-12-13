@@ -116,4 +116,19 @@ class OutlinerTest {
         assertEquals("- ", listed.text)
         assertEquals(TextRange(2), listed.selection)
     }
+    @Test
+    fun `task checkbox toggles on the marker`() {
+        val open = toggleTaskAt("- [ ] buy milk", 2)
+        assertEquals("- [x] buy milk", open?.text)
+        assertEquals(TextRange(6), open?.selection)
+        assertEquals("- [ ] buy milk", toggleTaskAt(open!!.text, 2)?.text)
+    }
+
+    @Test
+    fun `a nested task toggles from its indented bullet`() {
+        val toggled = toggleTaskAt("  - [ ] nested", 2)
+        assertEquals("  - [x] nested", toggled?.text)
+        assertEquals(TextRange(8), toggled?.selection)
+    }
+
 }

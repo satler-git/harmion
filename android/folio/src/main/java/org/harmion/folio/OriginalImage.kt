@@ -140,10 +140,3 @@ internal fun rememberImagePicker(pageId: String, cursor: () -> Int, insert: (Str
         launcher.launch(arrayOf("image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml"))
     }
 }
-
-@Composable
-internal fun ImageMenuItem(enabled: Boolean, pick: () -> Unit) {
-    androidx.compose.material3.DropdownMenuItem(
-        text = { Text(stringResource(R.string.original_insert)) }, enabled = enabled, onClick = pick,
-    )
-}

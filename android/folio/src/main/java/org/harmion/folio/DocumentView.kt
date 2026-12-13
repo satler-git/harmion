@@ -193,14 +193,17 @@ private fun DocBlockView(
                         }
                         .padding(start = (block.depth * 18).dp, top = 2.dp, bottom = 2.dp),
             ) {
+                val task = taskText(block.text)
                 Text(
-                    text = listMarker(block.marker),
+                    text =
+                        task?.let { if (it.checked) "☑" else "☐" }
+                            ?: listMarker(block.marker),
                     color = FolioColors.Outline,
                     fontSize = 14.sp,
                     modifier = Modifier.padding(end = 6.dp),
                 )
                 Text(
-                    text = inlineText(block.text, resolve, onOpen),
+                    text = inlineText(task?.body ?: block.text, resolve, onOpen),
                     color = FolioColors.BodyText,
                     fontSize = 15.sp,
                     lineHeight = 26.sp,
@@ -348,6 +351,7 @@ internal fun EmbedWidget(
     path: Set<String>,
     interactive: Boolean = true,
     onRemove: (() -> Unit)? = null,
+    onEditQuery: ((String) -> Unit)? = null,
     onEditTarget: ((Page, String?) -> Unit)? = null,
 ) {
     when (embed) {
@@ -355,7 +359,7 @@ internal fun EmbedWidget(
             PageEmbed(embed, host, index, onOpen, depth, path, interactive, onRemove, onEditTarget)
         is Block.Embed.Fence -> FenceEmbed(embed, index, onOpen, interactive, onRemove, onEditTarget)
         is Block.Embed.Query ->
-            CollectionEmbed(embed, index, onOpen, depth, path, onRemove)
+            CollectionEmbed(embed, index, onOpen, depth, path, onRemove, onEditQuery)
         is Block.Embed.Interpreter ->
             MarkerEmbed(
                 title = embed.provider,

@@ -1,7 +1,9 @@
 package org.harmion.folio
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -11,10 +13,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 
@@ -26,12 +33,34 @@ internal fun CollectionEmbed(
     depth: Int,
     path: Set<String>,
     onRemove: (() -> Unit)?,
+    onEditQuery: ((String) -> Unit)? = null,
 ) {
+    var editing by remember { mutableStateOf(false) }
+    var query by remember(embed.text) { mutableStateOf(embed.text) }
     val model = LocalOriginals.current
     val terms = embed.terms
     if (terms == null || model == null || depth >= 3) {
-        CapFrame(stringResource(R.string.embed_kind_query), kind = "", onRemove = onRemove) {
-            Text(stringResource(R.string.embed_unresolved))
+        CapFrame(
+            title = stringResource(R.string.embed_kind_query),
+            kind = "",
+            onEdit = onEditQuery?.let { { editing = true } },
+            onRemove = onRemove,
+        ) {
+            Text(stringResource(R.string.embed_unresolved), color = FolioColors.OnSurfaceVariant)
+        }
+        if (editing && onEditQuery != null) {
+            CollectionQueryEditor(
+                query = query,
+                onQueryChange = { query = it },
+                onDismiss = {
+                    editing = false
+                    query = embed.text
+                },
+                onSave = {
+                    editing = false
+                    onEditQuery(query.trim())
+                },
+            )
         }
         return
     }
@@ -48,9 +77,14 @@ internal fun CollectionEmbed(
     }
     val pages = result?.getOrNull().orEmpty()
     if (pages.isEmpty() && onRemove == null && result?.isSuccess == true) return
-    CapFrame(stringResource(R.string.embed_kind_query), kind = "", onRemove = onRemove) {
+    CapFrame(
+        title = stringResource(R.string.embed_kind_query),
+        kind = "",
+        onEdit = onEditQuery?.let { { editing = true } },
+        onRemove = onRemove,
+    ) {
         if ((!state.live && pages.isEmpty()) || result?.isFailure == true) {
-            Text(stringResource(R.string.embed_unresolved))
+            Text(stringResource(R.string.embed_unresolved), color = FolioColors.OnSurfaceVariant)
         }
         for (page in pages) {
             key(page.id) {
@@ -61,6 +95,52 @@ internal fun CollectionEmbed(
             }
         }
     }
+    if (editing && onEditQuery != null) {
+        CollectionQueryEditor(
+            query = query,
+            onQueryChange = { query = it },
+            onDismiss = {
+                editing = false
+                query = embed.text
+            },
+            onSave = {
+                editing = false
+                onEditQuery(query.trim())
+            },
+        )
+    }
+}
+
+@Composable
+private fun CollectionQueryEditor(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onSave: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.action_edit_embed)) },
+        text = {
+            BasicTextField(
+                value = query,
+                onValueChange = { value -> onQueryChange(value.replace("\n", "")) },
+                singleLine = true,
+                textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 15.sp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onSave, enabled = query.isNotBlank()) {
+                Text(stringResource(R.string.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
 }
 
 @Composable
@@ -85,7 +165,7 @@ internal fun LinkedContentDialog(id: String, index: LinkIndex, onOpen: (String) 
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                 when {
-                    !state.live || (page != null && target == null) -> Text(stringResource(R.string.embed_unresolved))
+                    !state.live || (page != null && target == null) -> Text(stringResource(R.string.embed_unresolved), color = FolioColors.OnSurfaceVariant)
                     target == null -> CircularProgressIndicator()
                     "attachment" in target.kinds -> OriginalImage(target, onRemove = null)
                     else -> DocumentBody(target, index, onOpen)

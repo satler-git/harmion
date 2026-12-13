@@ -28,7 +28,9 @@ import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -102,6 +104,9 @@ internal fun EditorTextRun(
             }
         }
     }
+    val guideLines = remember(indentedItems) {
+        guideLines(indentedItems.map { it.depth to it.line })
+    }
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
@@ -117,6 +122,7 @@ internal fun EditorTextRun(
                     val mapping = transformed.offsetMapping
                     val lastOffset = transformed.text.length
                     for ((index, item) in indentedItems.withIndex()) {
+                        if (item.line !in guideLines) continue
                         val firstLine = textLayout.getLineForOffset(mapping.originalToTransformed(item.start))
                         val lastLine = textLayout.getLineForOffset(mapping.originalToTransformed(item.end))
                         // The innermost indent marks this item's own level.
@@ -198,9 +204,51 @@ internal fun EditorTextRun(
                             transformed.offsetMapping
                                 .transformedToOriginal(transformedOffset)
                                 .coerceIn(0, value.text.length)
+                        // A tap past the line's right edge must be resolved
+                        // before marker/link checks: getOffsetForPosition then
+                        // points at the next line's first character.
+                        val tappedLayoutLine = layoutResult.getLineForVerticalPosition(up.position.y)
+                        if (up.position.x > layoutResult.getLineRight(tappedLayoutLine)) {
+                            val visualStart = layoutResult.getLineStart(tappedLayoutLine)
+                            val sourceEnd =
+                                sourceLineEndForVisualStart(
+                                    value.text,
+                                    visualStart,
+                                    transformed.offsetMapping,
+                                )
+                            onValueChange(
+                                value.copy(
+                                    selection = TextRange(sourceEnd),
+                                    composition = null,
+                                ),
+                            )
+                            return@awaitEachGesture
+                        }
                         val marker = tapOnOutlineMarker(value.text, sourceOffset)
                         if (marker != null) {
+                            // Task items show a fold arrow followed by the checkbox;
+                            // tapping the arrow folds, tapping the box toggles.
+                            if (outlineHasChildren(value.text, marker)) {
+                                val visual = transformed.offsetMapping.originalToTransformed(marker.start)
+                                val arrowEnd = layoutResult.getHorizontalPosition(visual + 1, true)
+                                if (up.position.x < arrowEnd) {
+                                    onToggleFold(marker.start)
+                                    return@awaitEachGesture
+                                }
+                            }
+                            val toggled = toggleTaskAt(value.text, marker.start)
+                            if (toggled != null) {
+                                onValueChange(toggled)
+                                return@awaitEachGesture
+                            }
                             onToggleFold(marker.start)
+                            return@awaitEachGesture
+                        }
+                        // The trailing ellipsis is the only visible control on a
+                        // folded line; tapping it should unfold the item.
+                        val sourceLine = lineStartOf(value.text, sourceOffset)
+                        if (sourceLine in foldedStarts && sourceOffset >= lineEndOf(value.text, sourceLine)) {
+                            onToggleFold(sourceLine)
                             return@awaitEachGesture
                         }
                         val url = inlineSpans.firstOrNull {
@@ -210,8 +258,11 @@ internal fun EditorTextRun(
                             try { uriHandler.openUri(url) } catch (_: IllegalArgumentException) { /* No browser installed. */ }
                             return@awaitEachGesture
                         }
-                        val link = linkAt(value.text, sourceOffset) ?: return@awaitEachGesture
-                        onOpenLink(link.target)
+                        val link = linkAt(value.text, sourceOffset)
+                        if (link != null) {
+                            onOpenLink(link.target)
+                            return@awaitEachGesture
+                        }
                     }
                 },
         textStyle =
@@ -226,6 +277,30 @@ internal fun EditorTextRun(
         visualTransformation = preview,
         onTextLayout = { layout = it },
     )
+}
+
+/**
+ * A guide is drawn only for items that have at least one sibling under the same
+ * parent. A lone child gets no vertical line. Input is (depth, line) in order.
+ */
+internal fun guideLines(items: List<Pair<Int, Int>>): Set<Int> {
+    val out = HashSet<Int>()
+    for (index in items.indices) {
+        val (depth, line) = items[index]
+        if (depth == 0) continue
+        var parent = index - 1
+        while (parent >= 0 && items[parent].first >= depth) parent--
+        if (parent < 0) continue
+        val parentDepth = items[parent].first
+        var siblings = 0
+        var cursor = parent + 1
+        while (cursor < items.size && items[cursor].first > parentDepth) {
+            if (items[cursor].first == depth) siblings++
+            cursor++
+        }
+        if (siblings >= 2) out += line
+    }
+    return out
 }
 
 /** Matches the reading view's quote bar: 3dp wide with 2dp rounded ends. */
@@ -283,4 +358,15 @@ private fun isQuoteLine(
     var i = start
     while (i < end && (text[i] == ' ' || text[i] == '\t')) i++
     return i < end && text[i] == '>'
+}
+
+
+/** Maps a visual line start back to the end of the source line it belongs to. */
+internal fun sourceLineEndForVisualStart(
+    text: String,
+    visualStart: Int,
+    mapping: OffsetMapping,
+): Int {
+    val sourceStart = mapping.transformedToOriginal(visualStart).coerceIn(0, text.length)
+    return lineEndOf(text, lineStartOf(text, sourceStart))
 }

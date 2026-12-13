@@ -18,8 +18,8 @@ fun inlineText(
     text: String,
     resolve: (String) -> Page?,
     onOpen: (String) -> Unit,
-): AnnotatedString =
-    buildAnnotatedString {
+): AnnotatedString {
+    val base = buildAnnotatedString {
         for (span in FolioDocuments.inlineSpans(text)) {
             val from = span.start.coerceIn(0, text.length)
             val to = span.end.coerceIn(from, text.length)
@@ -55,6 +55,36 @@ fun inlineText(
             }
         }
     }
+    return applyStrikethrough(base)
+}
+
+private val STRIKE = Regex("""~~(.+?)~~""")
+
+/** Removes `~~` delimiters and draws a line through the enclosed span. */
+private fun applyStrikethrough(text: AnnotatedString): AnnotatedString {
+    val matches = STRIKE.findAll(text.text).toList()
+    if (matches.isEmpty()) return text
+    return buildAnnotatedString {
+        var cursor = 0
+        for (match in matches) {
+            if (match.range.first > cursor) append(text.subSequence(cursor, match.range.first))
+            val content = match.groups[1] ?: continue
+            withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
+                append(text.subSequence(content.range.first, content.range.last + 1))
+            }
+            cursor = match.range.last + 1
+        }
+        if (cursor < text.length) append(text.subSequence(cursor, text.length))
+    }
+}
+
+/** Reads a GFM task marker at the start of a list item text. */
+internal data class TaskText(val checked: Boolean, val body: String)
+
+internal fun taskText(text: String): TaskText? {
+    val match = Regex("""^\[([ xX])\](?:[ \t]+(.*))?$""").find(text) ?: return null
+    return TaskText(match.groupValues[1].equals("x", ignoreCase = true), match.groupValues[2])
+}
 
 private fun AnnotatedString.Builder.appendLink(
     span: InlineSpan,

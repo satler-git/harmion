@@ -31,6 +31,9 @@ data class Page(
     val bodyUpdateId: String? = null,
 ) {
     val isTemplate: Boolean get() = "template" in kinds
+
+    /** App-internal content (cluster settings) is not a user page. */
+    val isSettings: Boolean get() = "folio-settings" in kinds
 }
 
 /** One content attribute. Only user.* is writable from the app (android-design §16). */

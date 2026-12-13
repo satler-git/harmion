@@ -28,8 +28,6 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -49,7 +47,6 @@ private val GROUP_GAP = 18.dp
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LinksSheet(
-    pageTitle: String,
     links: LinkList,
     onDismiss: () -> Unit,
     onOpen: (String) -> Unit,
@@ -73,15 +70,6 @@ internal fun LinksSheet(
         dragHandle = { BottomSheetDefaults.DragHandle() },
     ) {
         Column(modifier = Modifier.fillMaxWidth().fillMaxHeight()) {
-            Text(
-                text = pageTitle.ifEmpty { stringResource(R.string.untitled) },
-                color = FolioColors.OnSurface,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 6.dp).semantics { heading() },
-            )
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().weight(1f),
                 contentPadding = PaddingValues(start = 20.dp, top = 2.dp, end = 20.dp, bottom = 44.dp),

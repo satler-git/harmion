@@ -264,7 +264,7 @@ internal fun EmbeddedEditor(
                 onOverwrite = {},
                 onDelete = {},
                 onRetry = {},
-                onDone = ::close,
+                onClose = ::close,
                 cached = cached,
             )
         }

@@ -86,6 +86,14 @@ private fun blockMarker(
     lineStart: Int,
 ): BlockMarker? {
     LIST_BULLET.find(line)?.let { match ->
+        TASK_ITEM.find(line)?.let { task ->
+            val checked = task.groupValues[3].equals("x", ignoreCase = true)
+            return BlockMarker(
+                lineStart + task.groups[2]!!.range.first,
+                lineStart + task.range.last + 1,
+                markerText(if (checked) "☑" else "☐"),
+            )
+        }
         val marker = match.groups[2] ?: return@let
         return BlockMarker(
             lineStart + marker.range.first,
@@ -116,6 +124,8 @@ private fun blockMarker(
 
 private val HEADING = Regex("""^(#{1,6})[ \t]+""")
 private val LIST_BULLET = Regex("""^([ \t]*)([-*+])[ \t]+""")
+private val TASK_ITEM = Regex("""^([ \t]*)([-*+])[ \t]+\[([ xX])\][ \t]*""")
+private val STRIKE = Regex("""~~(.+?)~~""")
 private val LIST_ORDERED = Regex("""^([ \t]*)(\d{1,9})([.)])[ \t]+""")
 private val QUOTE = Regex("""^([ \t]*)>[ \t]?""")
 private val MARKER = SpanStyle(color = FolioColors.Outline)
@@ -215,7 +225,7 @@ private class LivePreview(
             val line = source.substring(lineStart, lineEnd)
             val lineVisibleStart = visible
             val heading = HEADING.find(line)
-            val block =
+            var block =
                 if (heading == null) {
                     blockMarker(
                         line,
@@ -224,6 +234,21 @@ private class LivePreview(
                 } else {
                     null
                 }
+            val currentBlock = block
+            if (currentBlock?.visible != null) {
+                val item = outlineItemAt(source, lineStart)
+                if (item != null && outlineHasChildren(source, item)) {
+                    val arrow = if (lineStart in foldedStarts) "▸" else "▾"
+                    val marker =
+                        when {
+                            TASK_ITEM.find(line) != null ->
+                                "$arrow ${currentBlock.visible.trimEnd('\u00A0')}"
+                            LIST_BULLET.find(line) != null -> arrow
+                            else -> "$arrow ${currentBlock.visible.trimEnd('\u00A0')}"
+                        }
+                    block = currentBlock.copy(visible = markerText(marker))
+                }
+            }
             var contentStart = lineStart
             val spans = mutableListOf<StyledRange>()
             if (heading != null) {
@@ -302,7 +327,13 @@ private class LivePreview(
                 }
                 contentStart = block.end
             }
-            val pieces = spanPieces(source, inlineSpans, contentStart, lineEnd, active, missingLinks)
+            val pieces =
+                hideStrikeDelimiters(
+                    spanPieces(source, inlineSpans, contentStart, lineEnd, active, missingLinks),
+                    lineStart,
+                    line,
+                    active,
+                )
             var contentVisibleStart = -1
             var contentVisibleEnd = -1
             for (piece in pieces) {
@@ -344,6 +375,21 @@ private class LivePreview(
             for (span in spans) {
                 builder.addStyle(span.style, span.start, span.end)
             }
+            for (match in STRIKE.findAll(line)) {
+                val from = originalToTransformed[(lineStart + match.range.first).coerceIn(0, source.length)]
+                val endIndex = lineStart + match.range.last + 1
+                // The newline offset is mapped after this loop; for a match that
+                // ends at the line end, use the visible end of the content.
+                val to =
+                    when {
+                        endIndex < lineStart + line.length -> originalToTransformed[endIndex]
+                        lineIndex in foldedLines -> originalToTransformed[lineEnd]
+                        else -> visible
+                    }
+                if (to > from) {
+                    builder.addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), from, to)
+                }
+            }
             // A line break is represented by a paragraph boundary instead of a
             // newline: a ParagraphStyle range that ends with "\n" makes Android
             // append a phantom line, which showed up as a blank line between
@@ -379,7 +425,7 @@ private class LivePreview(
                         val level = line.takeWhile { it == ' ' || it == '\t' }.sumOf { if (it == '\t') 2L else 1L }
                         val leading = level * textSize.bodySp / 3f
                         val marker = (block.visible.length * textSize.bodySp * 0.6f)
-                        builder.addStyle(ParagraphStyle(lineHeight = (textSize.bodySp + 4).sp, lineHeightStyle = editorLineHeightStyle, textIndent = TextIndent(
+                        builder.addStyle(ParagraphStyle(lineHeight = textSize.lineSp.sp, lineHeightStyle = editorLineHeightStyle, textIndent = TextIndent(
                             firstLine = leading.sp, restLine = (leading * 2 + marker).sp,
                         )), lineVisibleStart, visible)
                     }
@@ -448,6 +494,38 @@ private fun append(
         spans += StyledRange(visibleStart, position, style)
     }
     return position
+}
+
+/** Hides the `~~` delimiters on inactive lines, as core does for bold/italic. */
+private fun hideStrikeDelimiters(
+    pieces: List<Piece>,
+    lineStart: Int,
+    line: String,
+    active: Boolean,
+): List<Piece> {
+    if (active) return pieces
+    val hidden =
+        STRIKE.findAll(line).flatMap { match ->
+            listOf(
+                IntRange(lineStart + match.range.first, lineStart + match.range.first + 1),
+                IntRange(lineStart + match.range.last - 1, lineStart + match.range.last),
+            )
+        }
+    if (hidden.none()) return pieces
+    val out = mutableListOf<Piece>()
+    for (piece in pieces) {
+        var cursor = piece.start
+        for (range in hidden) {
+            if (range.last < cursor || range.first >= piece.end) continue
+            val from = maxOf(cursor, range.first)
+            val to = minOf(piece.end, range.last + 1)
+            if (from > cursor) out += piece.copy(start = cursor, end = from)
+            if (to > from) out += piece.copy(start = from, end = to, hidden = true)
+            cursor = to
+        }
+        if (cursor < piece.end) out += piece.copy(start = cursor)
+    }
+    return out
 }
 
 private fun spanPieces(

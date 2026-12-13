@@ -4,6 +4,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.sp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -179,7 +180,7 @@ class LivePreviewTest {
         val folded =
             livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("●\u00A0a …\n- d", rendered(folded))
+        assertEquals("▸\u00A0a …\n- d", rendered(folded))
     }
 
     @Test
@@ -209,7 +210,7 @@ class LivePreviewTest {
                 TextFieldValue(source, TextRange(cursor)),
                 foldedStarts = setOf(source.indexOf("1. beta")),
             ).filter(AnnotatedString(source))
-        assertEquals("●\u00A0alpha\n1.\u00A0beta …\n●\u00A0epsilon\nlink", rendered(folded))
+        assertEquals("●\u00A0alpha\n▸ 1.\u00A0beta …\n●\u00A0epsilon\nlink", rendered(folded))
     }
 
     @Test
@@ -218,4 +219,38 @@ class LivePreviewTest {
         assertTrue(result.text.spanStyles.any { it.item.fontSize == 24.sp })
         assertTrue(result.text.spanStyles.any { it.item.fontSize == 13.sp })
     }
+    @Test
+    fun `strikethrough at the end of a line is styled`() {
+        val source = "~~done~~\nplain"
+        val result =
+            livePreview(TextFieldValue(source, TextRange(source.length)))
+                .filter(AnnotatedString(source))
+        assertEquals("done\nplain", rendered(result))
+        assertTrue(result.text.spanStyles.any { it.item.textDecoration == TextDecoration.LineThrough })
+    }
+
+    @Test
+    fun `task items render a checkbox and keep the indentation`() {
+        val source = "  - [ ] nested\n- [x] done\nplain"
+        val result =
+            livePreview(TextFieldValue(source, TextRange(source.length)))
+                .filter(AnnotatedString(source))
+        val text = rendered(result)
+        assertTrue(text.contains("☐"))
+        assertTrue(text.contains("☑"))
+        assertTrue(text.startsWith("  "))
+        assertFalse(text.contains("[ ]"))
+        assertFalse(text.contains("[x]"))
+    }
+
+    @Test
+    fun `a visual line start maps to its own source line end`() {
+        val source = "# H\nx\nplain"
+        val text =
+            livePreview(TextFieldValue(source, TextRange(source.length)))
+                .filter(AnnotatedString(source))
+        assertEquals(3, sourceLineEndForVisualStart(source, 0, text.offsetMapping))
+        assertEquals(5, sourceLineEndForVisualStart(source, text.text.indexOf('x'), text.offsetMapping))
+    }
+
 }

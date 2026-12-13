@@ -41,6 +41,16 @@
     <string name="action_close">閉じる</string>
     <string name="settings_about">Folio について</string>
     <string name="label_version">バージョン</string>
+    <string name="label_app">アプリ</string>
+    <string name="label_build">ビルド</string>
+    <string name="label_build_type">種別</string>
+    <string name="label_build_time">ビルド日時</string>
+    <string name="label_package">パッケージ</string>
+    <string name="label_revision">リビジョン</string>
+    <string name="label_commit">コミット</string>
+    <string name="label_branch">ブランチ</string>
+    <string name="build_official">公式リリース</string>
+    <string name="build_dev">開発ビルド</string>
     <string name="label_licenses">ライセンス</string>
     <string name="settings_text_size">文字の大きさ</string>
     <string name="text_size_small">小</string>
@@ -76,7 +86,7 @@
     <string name="action_sort_links">大きい順</string>
     <string name="action_sort_orphans">孤立</string>
     <string name="action_menu">メニュー</string>
-    <string name="action_page_menu">ページメニュー</string>
+    <string name="action_more">その他</string>
     <string name="action_create">作成</string>
     <string name="label_title">タイトル</string>
     <string name="state_create_failed">作成できません</string>
@@ -105,6 +115,7 @@
     <string name="state_parse_failed">本文を解析できません</string>
     <string name="state_table_stale">表を読み直せません</string>
     <string name="label_home">ホーム</string>
+    <string name="label_folio_settings">Folio 設定</string>
     <string name="label_all">すべて</string>
     <string name="label_daily">デイリー</string>
     <string name="label_no_orphans">孤立したページはありません</string>
@@ -126,7 +137,6 @@
     <string name="action_move_up">リスト項目を上へ</string>
     <string name="action_move_down">リスト項目を下へ</string>
     <string name="action_insert_link">リンクを挿入</string>
-    <string name="action_edit_body_end">本文の末尾を編集</string>
     <string name="search_group_pages">ページ</string>
     <string name="search_group_body">本文</string>
     <string name="settings_section_display">表示</string>

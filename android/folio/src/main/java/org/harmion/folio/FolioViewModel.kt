@@ -81,6 +81,37 @@ private data class UnresolvedBodyWrite(
     val requestJson: String,
 )
 
+/** A page this device created that no subscription snapshot has confirmed yet. */
+internal data class PendingCreate(val page: Page, val at: Long)
+
+internal const val PENDING_CREATE_TTL_MICROS = 300_000_000L
+
+/**
+ * Keeps a locally created page in the page set until a snapshot contains it.
+ * A snapshot captured before the create can arrive after it; without this the
+ * page disappears from the list and links to it stay unresolved.
+ */
+internal fun retainPendingCreates(
+    incoming: List<Page>,
+    current: List<Page>,
+    pending: Map<String, PendingCreate>,
+    now: Long,
+    confirm: Boolean = false,
+    ttlMicros: Long = PENDING_CREATE_TTL_MICROS,
+): Pair<List<Page>, Map<String, PendingCreate>> {
+    val incomingIds = incoming.mapTo(HashSet()) { it.id }
+    val kept =
+        pending.filterValues { entry ->
+            now - entry.at <= ttlMicros &&
+                (!confirm || entry.page.id !in incomingIds)
+        }
+    val protected =
+        kept.values
+            .mapNotNull { entry -> current.firstOrNull { it.id == entry.page.id } ?: entry.page }
+            .filter { it.id !in incomingIds }
+    return if (protected.isEmpty()) incoming to kept else (incoming + protected) to kept
+}
+
 /** Microseconds since the epoch, as the node reports them. */
 private fun nowMicros(): Long = System.currentTimeMillis() * 1000
 
@@ -137,6 +168,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val creating: Boolean = false,
         val createFailed: Boolean = false,
         val recentIds: List<String> = emptyList(),
+        val frecency: Map<String, Visit> = emptyMap(),
         val allPages: Boolean = false,
         val sync: Boolean = false,
         val search: Boolean = false,
@@ -156,6 +188,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         MutableStateFlow(
             State(
                 recentIds = recents.load(),
+                frecency = recents.loadVisits(),
                 dailyTemplateId = settingsStore.dailyTemplate(),
                 listContinuation = settingsStore.listContinuation(),
                 textSize = settingsStore.textSize(),
@@ -193,6 +226,16 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     private var retryJob: Job? = null
     /** Bodies this process wrote, so the subscription echo is not a remote edit. */
     private val localWrites = WriteLog()
+    /** Serializes page-set changes with subscription snapshots. */
+    private val pageSetMutex = Mutex()
+    /** Pages created here that the next subscription snapshot must confirm. */
+    private val pendingCreates = mutableMapOf<String, PendingCreate>()
+    /** Pages deleted here; a snapshot captured before the delete must not revive them. */
+    private val recentlyDeleted = mutableMapOf<String, Long>()
+    /** A local daily-template choice that the cluster has not confirmed yet. */
+    private var dailyTemplateDirty = false
+    private var pendingDailyTemplate: String? = null
+    private var dailyTemplateSyncJob: Job? = null
     /** A body write whose receipt was lost; the next save must resolve it first. */
     private val unresolvedBodyWrites = mutableMapOf<String, UnresolvedBodyWrite>()
     private var backgrounded = false
@@ -421,6 +464,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val state = _state.value
         cachedIdentity = null
         unresolvedBodyWrites.clear()
+        pendingCreates.clear()
         if (!state.cached) return
         positions.clear()
         _state.value =
@@ -579,7 +623,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                         if (event.live || !_state.value.live) {
                             paged(event.items).let { pages ->
                                 cachedIdentity = identity
-                                publish(pages, live = event.live)
+                                publish(pages, live = event.live, confirmCreates = event.live)
                             }
                         }
                     }
@@ -614,19 +658,66 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
      * SDK's disk cache, which must not mark the session ready or hide the
      * connection state.
      */
-    private suspend fun publish(pages: List<Page>, live: Boolean = true) {
+    private suspend fun publish(
+        pages: List<Page>,
+        live: Boolean = true,
+        confirmCreates: Boolean = false,
+    ) = pageSetMutex.withLock {
+        publishLocked(pages, live, confirmCreates)
+    }
+
+    private suspend fun publishLocked(
+        pages: List<Page>,
+        live: Boolean,
+        confirmCreates: Boolean,
+    ) {
         if (!live && _state.value.live) return
+        // A snapshot captured before a create can arrive after it. Keep the page
+        // the app just made until the node's snapshot includes it. Only a live
+        // subscription snapshot confirms it; local saves must not.
+        val now = nowMicros()
+        val (retainedPages, retainedCreates) =
+            retainPendingCreates(
+                incoming = pages,
+                current = _state.value.pages,
+                pending = pendingCreates,
+                now = now,
+                confirm = confirmCreates,
+            )
+        recentlyDeleted.entries.removeAll { now - it.value > PENDING_CREATE_TTL_MICROS }
+        val effectivePages = retainedPages.filterNot { it.id in recentlyDeleted }
+        val settingsPage = effectivePages.firstOrNull { "folio-settings" in it.kinds }
+        val clusterTemplate =
+            settingsPage
+                ?.attributes
+                ?.firstOrNull { it.namespace == "user" && it.key == "daily-template" }
+                ?.value
+                ?.takeIf { it.isNotBlank() }
+        if (dailyTemplateDirty) {
+            if (clusterTemplate == pendingDailyTemplate) {
+                dailyTemplateDirty = false
+                pendingDailyTemplate = null
+            }
+        } else if (settingsPage != null && clusterTemplate != _state.value.dailyTemplateId) {
+            settingsStore.setDailyTemplate(clusterTemplate)
+            _state.value = _state.value.copy(dailyTemplateId = clusterTemplate)
+        }
+        if (dailyTemplateDirty && _state.value.status == Status.Ready) {
+            syncDailyTemplateToCluster(pendingDailyTemplate)
+        }
+        pendingCreates.clear()
+        pendingCreates.putAll(retainedCreates)
         fun watchedRemote(st: FolioViewModel.State): Boolean {
             val id = st.open
             if (id != null) {
                 val base = st.savedBody ?: return false
-                val incoming = pages.firstOrNull { it.id == id } ?: return false
+                val incoming = effectivePages.firstOrNull { it.id == id } ?: return false
                 return incoming.body != base && !localWrites.containsBody(id, incoming.body)
             }
             // No editor is open, but a stored draft may be about to be retried.
             // A remote change to its page must stop the retry, not be overwritten.
             return pendingDrafts.values.any { draft ->
-                val page = pages.firstOrNull { it.id == draft.pageId }
+                val page = effectivePages.firstOrNull { it.id == draft.pageId }
                 page != null && page.body != draft.base &&
                     !localWrites.containsBody(draft.pageId, page.body)
             }
@@ -634,7 +725,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val start = _state.value
         if (watchedRemote(start) && !start.externalChange) editEpoch++
         val sorted = withContext(Dispatchers.Default) {
-            pages.sortedWith(compareByDescending<Page> { it.updatedAt }.thenBy { it.id })
+            effectivePages.sortedWith(compareByDescending<Page> { it.updatedAt }.thenBy { it.id })
         }
         // An unchanged page set keeps the existing graph: a new one would copy
         // every body into native memory again. The index is also the page store,
@@ -805,6 +896,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         if (status == Status.Denied) {
             positions.clear()
             unresolvedBodyWrites.clear()
+            pendingCreates.clear()
             // A denial or expired approval ends this principal's reads; do not keep
             // showing what the previous grant allowed.
             _state.value =
@@ -990,6 +1082,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     fun setDailyTemplate(id: String?) {
         settingsStore.setDailyTemplate(id)
         _state.value = _state.value.copy(dailyTemplateId = id)
+        dailyTemplateDirty = true
+        pendingDailyTemplate = id
+        syncDailyTemplateToCluster(id)
     }
 
     fun setListContinuation(enabled: Boolean) {
@@ -1014,8 +1109,6 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val token = state.editToken ?: return
         _state.value = state.copy(finishing = true, saving = true, saveFailed = false)
         viewModelScope.launch {
-            // A property is its own field; the pending body write keeps its own
-            // basis and runs through the same write lock.
             save(
                 page.id,
                 token,
@@ -1026,6 +1119,79 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             )
             _state.value = _state.value.copy(finishing = false, saving = false)
         }
+    }
+
+    /** Stores the daily template on the cluster so every device sees it. */
+    private fun syncDailyTemplateToCluster(id: String?) {
+        if (_state.value.status != Status.Ready || session == null) return
+        if (dailyTemplateSyncJob?.isActive == true) return
+        dailyTemplateSyncJob =
+            viewModelScope.launch {
+                val live = session ?: return@launch
+                val requested = id
+                try {
+                    val settings = _state.value.pages.firstOrNull { "folio-settings" in it.kinds }
+                    val newId = if (settings == null) Requests.randomIdHex() else null
+                    val result =
+                        withContext(Dispatchers.IO) {
+                            if (settings == null) {
+                                live.createContent(
+                                    body = "",
+                                    attributes =
+                                        mapOf(
+                                            "title" to getApplication<android.app.Application>().getString(R.string.label_folio_settings),
+                                            "type" to "page",
+                                            "schema" to 1,
+                                        ),
+                                    userAttributes = mapOf("daily-template" to id.orEmpty()),
+                                    kinds = listOf(WIKI, "folio-settings"),
+                                    contentId = newId!!,
+                                    namespace = WIKI,
+                                )
+                            } else if (id == null) {
+                                live.clearAttribute(
+                                    settings.id,
+                                    settings.token,
+                                    "user",
+                                    "daily-template",
+                                )
+                            } else {
+                                live.editContent(
+                                    settings.id,
+                                    settings.token,
+                                    attributes = mapOf("daily-template" to id),
+                                    namespace = "user",
+                                )
+                            }
+                        }
+                    if (result.conflicted) {
+                        Log.w("Folio", "daily template sync conflicted")
+                        return@launch
+                    }
+                    if (settings == null) {
+                        val raw = result.view ?: withContext(Dispatchers.IO) { live.get(newId!!) }
+                        val page = pageFrom(raw.optJSONObject("view") ?: raw)
+                        if (page != null) {
+                            pageSetMutex.withLock {
+                                pendingCreates[page.id] = PendingCreate(page, nowMicros())
+                                publishLocked(
+                                    _state.value.pages.filterNot { it.id == page.id } + page,
+                                    live = true,
+                                    confirmCreates = false,
+                                )
+                            }
+                        }
+                    }
+                    if (pendingDailyTemplate == requested) {
+                        dailyTemplateDirty = false
+                        pendingDailyTemplate = null
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Log.w("Folio", "daily template sync failed", failure)
+                }
+            }
     }
 
     /** Opens today's daily page, creating it from the configured template if needed. */
@@ -1116,9 +1282,18 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                                 live.setKind(page.id, writeToken, "template", template)
                             }
                         result.view?.let(::pageFrom)
+                            ?: withContext(Dispatchers.IO) {
+                                runCatching { live.get(page.id) }.getOrNull()?.let { raw ->
+                                    pageFrom(raw.optJSONObject("view") ?: raw)
+                                }
+                            }
                     }
                 if (saved != null) {
                     publish(_state.value.pages.filterNot { it.id == saved.id } + saved)
+                } else {
+                    // The kind write may have landed; do not leave the menu
+                    // offering the same action as if nothing happened.
+                    _state.value = _state.value.copy(saveFailed = true)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1197,9 +1372,15 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun recordRecent(id: String) {
-        val ids = updatedRecents(_state.value.recentIds, id)
-        _state.value = _state.value.copy(recentIds = ids)
+        val state = _state.value
+        val ids = updatedRecents(state.recentIds, id)
+        val visits =
+            state.frecency.toMutableMap().apply {
+                this[id] = Visit((this[id]?.count ?: 0) + 1, nowMicros())
+            }
+        _state.value = state.copy(recentIds = ids, frecency = visits)
         recents.save(ids)
+        recents.saveVisits(visits)
     }
 
     fun open(id: String) {
@@ -1432,7 +1613,16 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                             page.updatedAt.takeIf { it > 0 }
                                 ?: (result.updatedAt ?: nowMicros()),
                     )
-                publish(_state.value.pages.filterNot { it.id == created.id } + created)
+                pageSetMutex.withLock {
+                    // Register before the page set is swapped so a snapshot that
+                    // was already in flight cannot drop the new page.
+                    pendingCreates[created.id] = PendingCreate(created, nowMicros())
+                    publishLocked(
+                        _state.value.pages.filterNot { it.id == created.id } + created,
+                        live = true,
+                        confirmCreates = false,
+                    )
+                }
                 openInternal(created.id, origin, newTab = openInNewTab)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1641,10 +1831,12 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         return false
     }
 
-    private suspend fun applyDeletion(id: String) {
+    private suspend fun applyDeletion(id: String) = pageSetMutex.withLock {
         debounceJob?.cancel()
         editEpoch++
         unresolvedBodyWrites.remove(id)
+        pendingCreates.remove(id)
+        recentlyDeleted[id] = nowMicros()
         pendingDrafts.remove(id)
         localWrites.clear(id)
         pruneImages(_state.value.open?.takeUnless { it == id })
@@ -1666,6 +1858,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             }
         _state.value = next
         recents.save(next.recentIds)
+        recents.saveVisits(next.frecency)
     }
 
     /**
@@ -2253,7 +2446,12 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             }
             // The node accepted the write, but a remote event or a newer save may
             // have arrived while it was in flight; never apply over that state.
-            if (!current()) return false
+            var appliedHere = true
+            pageSetMutex.withLock {
+            if (!current()) {
+                appliedHere = false
+                return@withLock
+            }
             if (forOpen()) {
                 val state = _state.value
                 val merged = state.pages.filterNot { it.id == saved.id } + saved
@@ -2287,6 +2485,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 val newIndex = withContext(Dispatchers.Default) { LinkIndex(ordered) }
                 _state.value = state.copy(pages = ordered, index = newIndex)
             }
+            }
+            if (!appliedHere) return false
             val resultApplied = applied()
             if (resultApplied && text != null) {
                 val pending = pendingDrafts[pageId]
@@ -2436,6 +2636,18 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Bottom-navigation Back: page history first, then the page's origin. */
+    fun navBack() {
+        val state = _state.value
+        if (state.finishing) return
+        if (state.history.isNotEmpty()) {
+            historyBack()
+            return
+        }
+        if (state.open == null) return
+        if (state.editing) done() else back()
+    }
+
     /** Moves to the previous page in this tab without closing the editor. */
     fun historyBack() = leaveForTab { stepHistory(back = true) }
 
@@ -2547,6 +2759,7 @@ internal fun afterDeletion(
         savedBody = if (keepOpen) state.savedBody else null,
         editToken = if (keepOpen) state.editToken else null,
         recentIds = state.recentIds.filterNot { it == id },
+        frecency = state.frecency - id,
         saving = false,
         finishing = false,
         deleting = false,
