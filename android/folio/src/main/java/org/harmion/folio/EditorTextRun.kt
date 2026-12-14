@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +55,19 @@ internal fun Modifier.reportVisibleLine(layout: TextLayoutResult?, report: (Stri
         report(excerpt)
     }
 
+/** Targets whose link spans do not resolve in [index]. */
+internal fun missingLinkTargets(
+    inlineSpans: List<InlineSpan>,
+    index: LinkIndex,
+): Set<String> =
+    inlineSpans
+        .asSequence()
+        .filter { it.kind == InlineKind.LINK }
+        .mapNotNull { it.target }
+        .distinct()
+        .filter { target -> index.resolve(target) == null }
+        .toSet()
+
 /**
  * One editable text run of the document. Renders the live preview, turns taps
  * on a bullet into fold toggles and taps on `[[links]]` into navigation, and
@@ -73,6 +87,7 @@ internal fun EditorTextRun(
     onOpenLink: (String) -> Unit,
     onKeyEvent: (KeyEvent) -> Boolean,
     modifier: Modifier = Modifier,
+    onMissingLink: (String, LinkIndex) -> Unit = { _, _ -> },
 ) {
     val interaction = remember(segmentIndex) { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -80,9 +95,12 @@ internal fun EditorTextRun(
         remember(value.text) {
             runCatching { FolioDocuments.inlineSpans(value.text) }.getOrElse { emptyList() }
         }
-    val missingLinks = remember(inlineSpans, index) {
-        inlineSpans.asSequence().filter { it.kind == InlineKind.LINK }.mapNotNull { it.target }
-            .distinct().filter { target -> index.resolve(target) == null }.toSet()
+    val missingLinks = remember(inlineSpans, index) { missingLinkTargets(inlineSpans, index) }
+    val reportedMissing = remember(index) { mutableSetOf<String>() }
+    LaunchedEffect(missingLinks, index) {
+        for (target in missingLinks) {
+            if (reportedMissing.add(target)) onMissingLink(target, index)
+        }
     }
     val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     val preview = livePreview(value, focused, foldedStarts, inlineSpans = inlineSpans, textSize = textSize, missingLinks = missingLinks)

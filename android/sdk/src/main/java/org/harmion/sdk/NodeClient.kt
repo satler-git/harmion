@@ -36,6 +36,11 @@ class NodeClient private constructor(
 
     fun ensureRunning(): Boolean = call { service.ensureRunning() }
 
+    /** Drops this app's node lease; the node applies its background grace. */
+    fun releaseNode() {
+        call { service.releaseNode() }
+    }
+
     fun requestSync() {
         call { service.requestSync() }
     }

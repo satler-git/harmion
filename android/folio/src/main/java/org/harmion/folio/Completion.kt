@@ -3,22 +3,49 @@ package org.harmion.folio
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import org.harmion.folio.core.EditorEdit
-import org.harmion.folio.core.LinkCompletion as CoreLinkCompletion
-import org.harmion.folio.core.applyLinkCompletion as coreApplyLinkCompletion
-import org.harmion.folio.core.linkCompletion as coreLinkCompletion
 import org.harmion.folio.core.toggleHeadingLine as coreToggleHeadingLine
 import org.harmion.folio.core.wrapCodeBlock as coreWrapCodeBlock
 import org.harmion.folio.core.wrapSelection as coreWrapSelection
 
-/** An open `[[` before the cursor: where the run starts and what was typed. */
-data class LinkCompletion(val start: Int, val query: String)
+/**
+ * The link being edited: where `[[` starts, the text between it and the closing
+ * brackets (or the cursor), and the exclusive end of the complete link.
+ */
+data class LinkCompletion(val start: Int, val query: String, val end: Int)
 
 /**
- * The link completion context at the cursor (android-design §10): the last `[[`
- * with no `]]` or newline between it and the cursor.
+ * The link completion context at the cursor. A complete `[[...]]` keeps the
+ * whole inner text as the query, even while the cursor is between the closing
+ * brackets; the cursor after `]]` has no completion.
  */
-fun linkCompletion(text: String, cursor: Int): LinkCompletion? =
-    coreLinkCompletion(text, cursor)?.let { LinkCompletion(it.start, it.query) }
+fun linkCompletion(text: String, cursor: Int): LinkCompletion? {
+    if (cursor < 0 || cursor > text.length) return null
+    val open = text.lastIndexOf("[[", cursor.coerceAtMost(text.length) - 1)
+    if (open < 0) return null
+    if (text.lastIndexOf('\n', cursor.coerceAtMost(text.length) - 1) > open) return null
+    if (text.indexOf('\n', open + 2).let { it in 0 until cursor }) return null
+
+    val close = text.indexOf("]]", open + 2)
+    if (close >= 0) {
+        if (cursor >= close + 2) return null
+        return LinkCompletion(open, text.substring(open + 2, close), close + 2)
+    }
+    val query = text.substring(open + 2, cursor)
+    if ('\n' in query) return null
+    return LinkCompletion(open, query, cursor)
+}
+
+/** Replaces the whole link (or the typed query) with `[[title]]`. */
+fun applyLinkCompletion(
+    value: TextFieldValue,
+    completion: LinkCompletion,
+    title: String,
+): TextFieldValue {
+    val end = completion.end.coerceIn(completion.start, value.text.length)
+    val replacement = "[[${title.trim()}]]"
+    val text = value.text.replaceRange(completion.start, end, replacement)
+    return TextFieldValue(text, TextRange(completion.start + replacement.length))
+}
 
 /** Pages whose titles match the query, prefix matches first; templates last. */
 fun linkCandidates(pages: List<Page>, query: String, limit: Int = 6): List<Page> {
@@ -38,14 +65,6 @@ fun linkCandidates(pages: List<Page>, query: String, limit: Int = 6): List<Page>
         .take(limit)
         .toList()
 }
-
-/** Replaces `[[query` with `[[title]]` and puts the cursor after the brackets. */
-fun applyLinkCompletion(
-    value: TextFieldValue,
-    completion: LinkCompletion,
-    title: String,
-): TextFieldValue =
-    coreApplyLinkCompletion(value.text, completion.start, completion.query, title).toValue()
 
 /** Wraps the selection (or inserts the pair at the cursor) and keeps it selected. */
 fun wrapSelection(value: TextFieldValue, prefix: String, suffix: String = prefix): TextFieldValue =

@@ -2,7 +2,7 @@ package org.harmion.folio
 
 import android.content.Context
 
-/** App settings that are not content: currently the daily template's id. */
+/** App settings that are not content. */
 class SettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
@@ -32,5 +32,12 @@ class SettingsStore(context: Context) {
 
     fun setTextSize(size: BodyTextSize) {
         prefs.edit().putString("text_size", size.storageKey).apply()
+    }
+
+    /** Debug-only: log link-resolution failures for the next occurrence. */
+    fun linkTrace(): Boolean = prefs.getBoolean("link_trace", false)
+
+    fun setLinkTrace(enabled: Boolean) {
+        prefs.edit().putBoolean("link_trace", enabled).apply()
     }
 }

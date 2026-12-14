@@ -9,6 +9,7 @@ import org.harmion.android.service.KeepAliveService
 object RuntimeSettings {
     private const val PREFS = "org.harmion.android.runtime"
     private const val KEY_KEEP_ALIVE = "keep_alive"
+    private const val KEY_BACKGROUND_GRACE_MINUTES = "background_grace_minutes"
     private const val KEY_WIDGET_STATUS = "widget_status"
     private const val KEY_WIDGET_PEERS = "widget_peers"
 
@@ -22,6 +23,27 @@ object RuntimeSettings {
             .apply()
     }
 
+    /**
+     * How long an approved SDK client's lease keeps the node warm after its
+     * last foreground heartbeat. Zero means stop as soon as the lease is released.
+     */
+    fun backgroundGraceMinutes(context: Context): Int {
+        val stored =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getInt(KEY_BACKGROUND_GRACE_MINUTES, DEFAULT_BACKGROUND_GRACE_MINUTES)
+        return if (stored in BACKGROUND_GRACE_OPTIONS) stored else DEFAULT_BACKGROUND_GRACE_MINUTES
+    }
+
+    fun setBackgroundGraceMinutes(context: Context, minutes: Int) {
+        val value = minutes.takeIf { it in BACKGROUND_GRACE_OPTIONS } ?: DEFAULT_BACKGROUND_GRACE_MINUTES
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_BACKGROUND_GRACE_MINUTES, value)
+            .apply()
+    }
+
+    fun backgroundGraceMillis(context: Context): Long = backgroundGraceMinutes(context) * 60_000L
+
     fun startKeepAlive(context: Context) {
         ContextCompat.startForegroundService(
             context,
@@ -32,6 +54,9 @@ object RuntimeSettings {
     fun stopKeepAlive(context: Context) {
         context.stopService(Intent(context, KeepAliveService::class.java))
     }
+
+    val BACKGROUND_GRACE_OPTIONS = listOf(0, 5, 15)
+    const val DEFAULT_BACKGROUND_GRACE_MINUTES = 5
 
     /** Compact state for the home-screen widget; no identifiers or secrets. */
     data class WidgetState(val status: String, val peers: Int)

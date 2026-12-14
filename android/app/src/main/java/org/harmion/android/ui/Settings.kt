@@ -105,6 +105,7 @@ fun SettingsScreen(controller: NodeRuntimeController, policy: PolicyEvaluator) {
     }
 
     var keepAlive by remember { mutableStateOf(RuntimeSettings.keepAlive(context)) }
+    var backgroundGrace by remember { mutableStateOf(RuntimeSettings.backgroundGraceMinutes(context)) }
     // Battery and connectivity can change while this screen stays open. Re-sample
     // the authoritative policy instead of freezing the result at first composition.
     var evaluation by remember { mutableStateOf(policy.evaluate()) }
@@ -227,6 +228,23 @@ fun SettingsScreen(controller: NodeRuntimeController, policy: PolicyEvaluator) {
                         } else {
                             RuntimeSettings.stopKeepAlive(context)
                         }
+                    },
+                )
+                Divider()
+                Text(
+                    "アプリを離れた後",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                SegmentedRow(
+                    options =
+                        RuntimeSettings.BACKGROUND_GRACE_OPTIONS.map {
+                            it to if (it == 0) "すぐ" else "${it}分"
+                        },
+                    selected = backgroundGrace,
+                    onSelect = {
+                        backgroundGrace = it
+                        RuntimeSettings.setBackgroundGraceMinutes(context, it)
                     },
                 )
             }

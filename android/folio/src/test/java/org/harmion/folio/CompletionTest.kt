@@ -25,6 +25,24 @@ class CompletionTest {
     }
 
     @Test
+    fun `a cursor inside a closed link keeps the whole inner query`() {
+        for (cursor in listOf(2, 5, 6)) {
+            val completion = linkCompletion("[[foo]]", cursor)!!
+            assertEquals(0, completion.start)
+            assertEquals("foo", completion.query)
+            assertEquals(7, completion.end)
+        }
+    }
+
+    @Test
+    fun `applying from inside a closed link does not leave an extra bracket`() {
+        val value = TextFieldValue("[[foo]]", TextRange(6))
+        val result = applyLinkCompletion(value, linkCompletion(value.text, 6)!!, "Alpha")
+        assertEquals("[[Alpha]]", result.text)
+        assertEquals(result.text.length, result.selection.start)
+    }
+
+    @Test
     fun `candidates match case-insensitively with prefixes first`() {
         val pages = listOf(page("Beta"), page("alphabet"), page("Alpha"))
         assertEquals(listOf("Alpha", "alphabet"), linkCandidates(pages, "ALP").map { it.title })

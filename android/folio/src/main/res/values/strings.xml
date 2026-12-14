@@ -74,6 +74,7 @@
     <string name="state_offline">オフライン</string>
     <string name="label_daily_template">デイリーのテンプレート</string>
     <string name="action_none">なし</string>
+    <string name="settings_link_trace">リンク診断ログ</string>
     <string name="settings_list_continuation">箇条書きの自動継続</string>
     <string name="action_settings">設定</string>
     <string name="action_new_page">新しいページ</string>

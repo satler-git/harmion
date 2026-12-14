@@ -16,6 +16,7 @@ import kotlinx.coroutines.runBlocking
 import org.harmion.android.HarmionApplication
 import org.harmion.android.approval.ApprovalRegistry
 import org.harmion.android.core.NodeRuntimeController
+import org.harmion.android.core.RuntimeSettings
 import org.harmion.sdk.Hex
 import org.json.JSONObject
 
@@ -117,10 +118,29 @@ class HarmionNodeService : Service() {
         }
 
         override fun ensureRunning(): Boolean {
+            val uid = Binder.getCallingUid()
+            val identity = callerIdentity(uid)
+            val approved =
+                identity != null &&
+                    CallerAccess.isAllowed(
+                        this@HarmionNodeService,
+                        identity.packageName,
+                        identity.certificateSha256,
+                    )
+            // Refresh the lease before the running check: a client that arrives
+            // during the idle window must cancel the pending stop.
+            if (identity != null && approved && controller.isInitialized) {
+                controller.holdClient(
+                    key = identity.packageName,
+                    millis =
+                        maxOf(
+                            RuntimeSettings.backgroundGraceMillis(this@HarmionNodeService),
+                            FOREGROUND_LEASE_MILLIS,
+                        ),
+                )
+            }
             if (controller.running) return true
             if (!controller.isInitialized) return false
-            val uid = Binder.getCallingUid()
-            val approved = isApprovedCaller(uid)
             // Re-evaluate Wi-Fi/battery policy before the runtime starts, so the
             // scheduler never opens with a stale "permitted" gate.
             controller.refreshPolicy()
@@ -145,6 +165,11 @@ class HarmionNodeService : Service() {
                 }
             }
             return started
+        }
+
+        override fun releaseNode() {
+            val identity = requireApproved()
+            controller.releaseClient(identity.packageName)
         }
 
         override fun requestSync() {
@@ -286,11 +311,6 @@ class HarmionNodeService : Service() {
         val certificateSha256: String,
     )
 
-    private fun isApprovedCaller(uid: Int): Boolean {
-        val identity = callerIdentity(uid) ?: return false
-        return CallerAccess.isAllowed(this, identity.packageName, identity.certificateSha256)
-    }
-
     private fun requireApproved(): CallerIdentity {
         val identity = callerIdentity(Binder.getCallingUid())
         if (identity == null ||
@@ -353,6 +373,7 @@ class HarmionNodeService : Service() {
         const val APPROVAL_THROTTLE_MILLIS = 1_000L
         const val SYNC_THROTTLE_MILLIS = 60_000L
         const val BOOTSTRAP_HOLD_MILLIS = 15_000L
+        const val FOREGROUND_LEASE_MILLIS = 90_000L
         const val DISCOVERY_THROTTLE_MILLIS = 500L
         const val STATUS_THROTTLE_MILLIS = 1_000L
         const val CALLER_REGISTRATION_THROTTLE_MILLIS = 1_000L

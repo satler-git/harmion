@@ -10,7 +10,8 @@ interface IHarmionNodeService {
     // Current node and sync status as JSON.
     String status();
 
-    // Starts the node on demand; returns false if it could not start.
+    // Starts the node on demand; returns false if it could not start. Approved
+    // callers also refresh a timed background-grace lease.
     boolean ensureRunning();
 
     // Requests a manual sync. The node still applies its own policy unless the
@@ -28,4 +29,7 @@ interface IHarmionNodeService {
     // Records this package as an approved caller after connect-complete. Both
     // values come from connect-start; the node verifies the secret.
     boolean registerCaller(String connectionId, String requestSecret);
+
+    // Drops the calling app's lease and starts the configured background grace.
+    void releaseNode();
 }

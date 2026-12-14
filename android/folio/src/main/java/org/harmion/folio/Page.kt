@@ -13,6 +13,7 @@ import org.harmion.folio.core.linkGraphRelated as coreLinkGraphRelated
 import org.harmion.folio.core.linkGraphResolve as coreLinkGraphResolve
 import org.harmion.folio.core.linkGraphTitleCount as coreLinkGraphTitleCount
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -74,6 +75,12 @@ data class Related(val page: String, val via: String, val weight: Int)
  * `id:` form is always resolvable.
  */
 class LinkIndex(pages: List<Page>) {
+    /** Changes whenever a new index is built; diagnostic correlation id. */
+    val generation: Long = NEXT_GENERATION.getAndIncrement()
+
+    /** Number of pages this index was built from. */
+    val pageCount: Int = pages.size
+
     private val byId = pages.associateBy { it.id }
     private val handle =
         coreLinkGraphNew(
@@ -104,6 +111,10 @@ class LinkIndex(pages: List<Page>) {
     @Suppress("deprecation")
     protected fun finalize() {
         runCatching { coreLinkGraphFree(handle) }
+    }
+
+    private companion object {
+        val NEXT_GENERATION = AtomicLong(0)
     }
 }
 

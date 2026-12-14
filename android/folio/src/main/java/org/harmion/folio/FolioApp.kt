@@ -3,6 +3,7 @@ package org.harmion.folio
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,6 +12,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -54,6 +56,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.FormatIndentDecrease
 import androidx.compose.material.icons.outlined.FormatIndentIncrease
+import androidx.compose.material.icons.automirrored.outlined.FormatListBulleted
 import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
@@ -77,12 +80,11 @@ import androidx.compose.material.icons.outlined.Today
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -152,6 +154,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mikepenz.aboutlibraries.ui.compose.android.produceLibraries
 import com.mikepenz.aboutlibraries.ui.compose.m3.LibrariesContainer
@@ -183,7 +187,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
     BackHandler(
         enabled =
             state.search || state.settings || state.sync || state.allPages ||
-                state.about || state.licenses || state.current != null,
+                state.about || state.licenses || state.finishing || state.canNavigateBack,
     ) {
         when {
             state.licenses -> viewModel.closeLicenses()
@@ -242,7 +246,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
             showHistory = open != null,
             showLinks = open != null,
             showNew = open == null || state.tabs.isEmpty(),
-            canGoBack = state.history.isNotEmpty() || open != null,
+            canGoBack = state.canNavigateBack,
             canGoForward = state.forward.isNotEmpty(),
             canOpenLinks = hasLinks,
             onBack = viewModel::navBack,
@@ -255,38 +259,73 @@ private fun FolioContent(viewModel: FolioViewModel) {
         )
     }
     if (tabsOpen) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { tabsOpen = false },
+            sheetState = sheetState,
             containerColor = FolioColors.Surface,
         ) {
-            Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                for (tab in state.tabs) {
-                    val page = tab.page?.let(state.index::page)
-                    val title = page?.title?.ifBlank { stringResource(R.string.untitled) }
-                        ?: stringResource(R.string.action_new_tab)
-                    Row(
-                        modifier = Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                if (tab.key == state.activeTab) FolioColors.PrimaryContainer
-                                else FolioColors.Surface1,
-                            )
-                            .clickable { tabsOpen = false; viewModel.selectTab(tab.key) }
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        IconAction(Icons.Outlined.Close, stringResource(R.string.close_tab, title)) {
-                            if (state.tabs.size == 1) tabsOpen = false
-                            viewModel.closeTab(tab.key)
-                        }
-                    }
-                }
-                Box(Modifier.fillMaxWidth().padding(6.dp), contentAlignment = Alignment.Center) {
+            TransparentSheetBars()
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Box(Modifier.fillMaxWidth().padding(bottom = 8.dp), contentAlignment = Alignment.Center) {
                     Surface(shape = CircleShape, color = FolioColors.Surface2) {
                         IconAction(Icons.Outlined.Add, stringResource(R.string.action_new_tab), tint = FolioColors.Primary) {
                             tabsOpen = false
                             viewModel.newTab()
+                        }
+                    }
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 8.dp),
+                ) {
+                    items(state.tabs, key = { it.key }) { tab ->
+                        val page = tab.page?.let(state.index::page)
+                        val title =
+                            page?.title?.ifBlank { stringResource(R.string.untitled) }
+                                ?: if (tab.home) {
+                                    stringResource(R.string.label_home)
+                                } else {
+                                    stringResource(R.string.action_new_tab)
+                                }
+                        val excerpt = page?.body?.lineSequence()?.firstOrNull { it.isNotBlank() }
+                        val selected = tab.key == state.activeTab
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (selected) FolioColors.PrimaryContainer else FolioColors.Surface1)
+                                .clickable { tabsOpen = false; viewModel.selectTab(tab.key) }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    title,
+                                    color = if (selected) FolioColors.OnPrimaryContainer else FolioColors.OnSurface,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (!excerpt.isNullOrBlank()) {
+                                    Text(
+                                        excerpt,
+                                        color = if (selected) FolioColors.OnPrimaryContainer else FolioColors.OnSurfaceVariant,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 2.dp),
+                                    )
+                                }
+                            }
+                            IconAction(
+                                Icons.Outlined.Close,
+                                stringResource(R.string.close_tab, title),
+                                tint = if (selected) FolioColors.OnPrimaryContainer else FolioColors.OnSurfaceVariant,
+                            ) {
+                                if (state.tabs.size == 1) tabsOpen = false
+                                viewModel.closeTab(tab.key)
+                            }
                         }
                     }
                 }
@@ -333,6 +372,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
                 onSelectDaily = viewModel::setDailyTemplate,
                 onListContinuation = viewModel::setListContinuation,
                 onSelectTextSize = viewModel::setTextSize,
+                onLinkTrace = viewModel::setLinkTrace,
                 onAbout = viewModel::openAbout,
                 onSync = viewModel::openSync,
             )
@@ -376,8 +416,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
                     onOverwrite = viewModel::overwriteLocal,
                     onDelete = viewModel::delete,
                     onRetry = viewModel::retry,
-                    onNavBack = viewModel::navBack,
-                    onNavMenu = { pageMenuOpen = true },
+                    onMissingLink = { target, index -> traceMissingLink(state, open, target, index) },
                     bodyReadOnly = state.finishing && !state.titleSaving,
                     cached = state.cached,
                     pageMenuOpen = pageMenuOpen,
@@ -407,7 +446,6 @@ private fun FolioContent(viewModel: FolioViewModel) {
                 onDaily = viewModel::openDaily,
                 onAllPages = viewModel::openAllPages,
                 onCreate = { createOpen = true },
-                onMenu = { globalMenuOpen = true },
             )
         }
     }
@@ -452,7 +490,6 @@ private fun HomeScreen(
     onDaily: () -> Unit,
     onAllPages: () -> Unit,
     onCreate: () -> Unit,
-    onMenu: () -> Unit,
 ) {
     val visiblePages = state.pages.filterNot { it.isSettings }
     val recent =
@@ -466,7 +503,7 @@ private fun HomeScreen(
             TopBar(
                 title = stringResource(R.string.label_home),
                 status = state.status,
-                onMenu = onMenu,
+                onRetry = onRetry,
             )
             ConnectionLines(state, onRetry)
             DailyCard(onClick = onDaily)
@@ -684,10 +721,10 @@ private fun SyncScreen(
 private fun TopBar(
     title: String,
     status: FolioViewModel.Status,
-    onMenu: () -> Unit,
+    onRetry: () -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 20.dp, bottom = 10.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, top = 16.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -695,10 +732,8 @@ private fun TopBar(
             style = MaterialTheme.typography.headlineLarge,
             color = FolioColors.OnSurface,
         )
-        Spacer(Modifier.width(8.dp))
-        StatusDot(status)
         Spacer(Modifier.weight(1f))
-        MenuButton(onClick = onMenu)
+        StatusDot(status, onRetry = onRetry)
     }
 }
 
@@ -707,14 +742,6 @@ private fun ConnectionLines(state: FolioViewModel.State, onRetry: () -> Unit) {
     when (state.status) {
         FolioViewModel.Status.Denied ->
             StatusLine(stringResource(R.string.state_denied), stringResource(R.string.action_retry), onRetry)
-        FolioViewModel.Status.Failed ->
-            StatusLine(
-                stringResource(
-                    if (state.cached) R.string.state_offline else R.string.state_unavailable,
-                ),
-                stringResource(R.string.action_retry),
-                onRetry,
-            )
         else -> Unit
     }
     if (state.externalChange) {
@@ -757,7 +784,9 @@ private fun GlobalMenuSheet(
     onSync: () -> Unit,
     onSettings: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = FolioColors.Surface1) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = FolioColors.Surface1) {
+        TransparentSheetBars()
         Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
             MenuSheetRow(stringResource(R.string.label_home), Icons.Outlined.Home) { onDismiss(); onHome() }
             MenuSheetRow(stringResource(R.string.daily_today), Icons.Outlined.Today) { onDismiss(); onDaily() }
@@ -949,7 +978,12 @@ private fun FloatingNavigation(
     onMenu: () -> Unit,
 ) {
     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-        Surface(shape = CircleShape, color = FolioColors.Surface2, shadowElevation = 4.dp) {
+        Surface(
+            shape = CircleShape,
+            color = FolioColors.Surface2,
+            shadowElevation = 4.dp,
+            modifier = Modifier.animateContentSize(animationSpec = tween(180)),
+        ) {
             Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (showHistory) {
                     IconAction(
@@ -1271,34 +1305,38 @@ private fun highlighted(text: String, query: String): AnnotatedString =
     }
 
 @Composable
-private fun StatusDot(status: FolioViewModel.Status) {
+private fun StatusDot(
+    status: FolioViewModel.Status,
+    onRetry: (() -> Unit)? = null,
+) {
     val description = statusText(status)
-    val semantics = Modifier.semantics { contentDescription = description }
-    when (status) {
-        FolioViewModel.Status.Connecting, FolioViewModel.Status.AwaitingApproval -> {
-            CircularProgressIndicator(
-                modifier = semantics.size(13.dp),
-                color = FolioColors.OnSurfaceVariant,
-                strokeWidth = 1.5.dp,
-            )
+    val retry = onRetry
+    val retryable = retry != null &&
+        (status == FolioViewModel.Status.Failed || status == FolioViewModel.Status.Denied)
+    val action =
+        if (retryable) {
+            Modifier.clickable(role = Role.Button, onClick = { retry() })
+        } else {
+            Modifier
         }
-        FolioViewModel.Status.Ready -> {
-            Box(
-                Modifier
-                    .then(semantics)
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(FolioColors.Primary),
-            )
-        }
-        FolioViewModel.Status.Denied, FolioViewModel.Status.Failed -> {
-            Box(
-                Modifier
-                    .then(semantics)
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.error),
-            )
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .then(action)
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
+    ) {
+        when (status) {
+            FolioViewModel.Status.Connecting, FolioViewModel.Status.AwaitingApproval ->
+                CircularProgressIndicator(
+                    modifier = Modifier.size(13.dp),
+                    color = FolioColors.OnSurfaceVariant,
+                    strokeWidth = 1.5.dp,
+                )
+            FolioViewModel.Status.Ready ->
+                Box(Modifier.size(8.dp).clip(CircleShape).background(FolioColors.Primary))
+            FolioViewModel.Status.Denied, FolioViewModel.Status.Failed ->
+                Box(Modifier.size(8.dp).clip(CircleShape).background(MaterialTheme.colorScheme.error))
         }
     }
 }
@@ -1667,9 +1705,8 @@ internal fun EditorScreen(
     onOverwrite: () -> Unit,
     onDelete: () -> Unit,
     onRetry: () -> Unit,
+    onMissingLink: (String, LinkIndex) -> Unit = { _, _ -> },
     onClose: (() -> Unit)? = null,
-    onNavBack: (() -> Unit)? = null,
-    onNavMenu: (() -> Unit)? = null,
     pageMenuOpen: Boolean = false,
     onPageMenuClose: () -> Unit = {},
     onHome: () -> Unit = {},
@@ -2152,7 +2189,7 @@ internal fun EditorScreen(
                 .imePadding(),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (onClose != null) {
@@ -2184,7 +2221,6 @@ internal fun EditorScreen(
             } else {
                 Spacer(Modifier.weight(1f))
             }
-            StatusDot(status)
             if (dailyDate(page) != null) {
                 IconAction(
                     icon = Icons.Outlined.ChevronLeft,
@@ -2203,6 +2239,7 @@ internal fun EditorScreen(
                     onClick = { onOpenDay(1) },
                 )
             }
+            StatusDot(status, onRetry = onRetry)
         }
         if (notice != null) {
             Text(
@@ -2298,6 +2335,12 @@ internal fun EditorScreen(
             Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .pointerInput(Unit) {
+                    detectTapGestures {
+                        focusManager.clearFocus()
+                        keyboard?.hide()
+                    }
+                }
                 .pointerInput(linkList.isEmpty, imeOpen) {
                     val distanceThreshold = LINK_PULL_DISTANCE.toPx()
                     val velocityThreshold = LINK_PULL_VELOCITY.toPx()
@@ -2451,6 +2494,7 @@ internal fun EditorScreen(
                                         lineStart,
                                     )
                             },
+                            onMissingLink = onMissingLink,
                             onOpenLink = { target ->
                                 val id = index.resolve(target) ?: canonicalContentId(target)
                                 if (id != null) {
@@ -2588,8 +2632,6 @@ internal fun EditorScreen(
                 onCreate = onCreate,
                 onCreateLinked = onCreateLinked,
                 onInsertImage = { pickImage?.invoke() },
-                onBack = onNavBack,
-                onMenu = onNavMenu,
                 onUndo = { undoEdit() },
                 onRedo = { redoEdit() },
                 onFold = { toggleFocusedFold() },
@@ -2693,64 +2735,20 @@ internal fun EditorScreen(
         }
     }
     if (pageMenuOpen) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
         ModalBottomSheet(
             onDismissRequest = onPageMenuClose,
+            sheetState = sheetState,
             containerColor = FolioColors.Surface1,
         ) {
+            TransparentSheetBars()
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 560.dp)
+                    .heightIn(max = 340.dp)
                     .verticalScroll(rememberScrollState())
-                    .padding(vertical = 12.dp),
+                    .padding(vertical = 8.dp),
             ) {
-                if (canRenameTitle) {
-                    MenuSheetRow(stringResource(R.string.action_rename_title), Icons.Outlined.Description) {
-                        onPageMenuClose()
-                        startRenaming()
-                    }
-                }
-                if (pickImage != null && focusedValue != null) {
-                    MenuSheetRow(
-                        stringResource(R.string.original_insert),
-                        Icons.Outlined.Image,
-                        enabled = !finishing && !externalChange,
-                    ) {
-                        onPageMenuClose()
-                        pickImage.invoke()
-                    }
-                }
-                MenuSheetRow(
-                    stringResource(R.string.action_add_property),
-                    Icons.Outlined.List,
-                    enabled = !finishing,
-                ) {
-                    onPageMenuClose()
-                    propertyEdit = null
-                    propertyAdd = true
-                }
-                MenuSheetRow(
-                    stringResource(
-                        if (page.isTemplate) R.string.action_remove_template else R.string.action_make_template,
-                    ),
-                    Icons.Outlined.Description,
-                    enabled = !finishing && !externalChange,
-                ) {
-                    onPageMenuClose()
-                    onSetTemplate(!page.isTemplate)
-                }
-                if (deleteEnabled) {
-                    HorizontalDivider()
-                    MenuSheetRow(
-                        stringResource(R.string.action_delete_page),
-                        Icons.Outlined.Close,
-                        enabled = !finishing && !externalChange,
-                    ) {
-                        onPageMenuClose()
-                        deleteOpen = true
-                    }
-                }
-                HorizontalDivider()
                 MenuSheetRow(stringResource(R.string.label_home), Icons.Outlined.Home) {
                     onPageMenuClose()
                     onHome()
@@ -2774,6 +2772,42 @@ internal fun EditorScreen(
                 MenuSheetRow(stringResource(R.string.action_settings), Icons.Outlined.Settings) {
                     onPageMenuClose()
                     onSettings()
+                }
+                HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                if (canRenameTitle) {
+                    MenuSheetRow(stringResource(R.string.action_rename_title), Icons.Outlined.Description) {
+                        onPageMenuClose()
+                        startRenaming()
+                    }
+                }
+                MenuSheetRow(
+                    stringResource(R.string.action_add_property),
+                    Icons.Outlined.List,
+                    enabled = !finishing,
+                ) {
+                    onPageMenuClose()
+                    propertyEdit = null
+                    propertyAdd = true
+                }
+                MenuSheetRow(
+                    stringResource(
+                        if (page.isTemplate) R.string.action_remove_template else R.string.action_make_template,
+                    ),
+                    Icons.Outlined.Description,
+                    enabled = !finishing && !externalChange,
+                ) {
+                    onPageMenuClose()
+                    onSetTemplate(!page.isTemplate)
+                }
+                if (deleteEnabled) {
+                    MenuSheetRow(
+                        stringResource(R.string.action_delete_page),
+                        Icons.Outlined.Close,
+                        enabled = !finishing && !externalChange,
+                    ) {
+                        onPageMenuClose()
+                        deleteOpen = true
+                    }
                 }
             }
         }
@@ -2856,8 +2890,6 @@ private fun EditorToolbar(
     onCreate: (String) -> Unit,
     onCreateLinked: (String) -> Unit,
     onInsertImage: (() -> Unit)?,
-    onBack: (() -> Unit)?,
-    onMenu: (() -> Unit)?,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onFold: () -> Unit,
@@ -2923,82 +2955,42 @@ private fun EditorToolbar(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-            Row(
-                modifier =
-                    Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(1.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (onBack != null) {
-                    ToolbarIconAction(
-                        icon = Icons.AutoMirrored.Outlined.ArrowBack,
-                        description = stringResource(R.string.action_back),
-                        enabled = true,
-                        onClick = onBack,
-                    )
-                }
-                if (onMenu != null) {
-                    ToolbarIconAction(
-                        icon = Icons.Outlined.MoreVert,
-                        description = stringResource(R.string.action_menu),
-                        enabled = true,
-                        onClick = onMenu,
-                    )
-                }
-                if (onInsertImage != null) {
-                    ToolbarIconAction(
-                        icon = Icons.Outlined.Image,
-                        description = stringResource(R.string.original_insert),
-                        enabled = value != null,
-                    ) {
-                        onInsertImage()
+                Row(
+                    modifier =
+                        Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(1.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onInsertImage != null) {
+                        ToolbarIconAction(
+                            icon = Icons.Outlined.Image,
+                            description = stringResource(R.string.original_insert),
+                            enabled = value != null,
+                            onClick = onInsertImage,
+                        )
                     }
-                }
-                ToolbarIconAction(
-                    icon = Icons.Outlined.Undo,
-                    description = stringResource(R.string.action_undo),
-                    enabled = canUndo,
-                    onClick = onUndo,
-                )
-                ToolbarIconAction(
-                    icon = Icons.Outlined.Redo,
-                    description = stringResource(R.string.action_redo),
-                    enabled = canRedo,
-                    onClick = onRedo,
-                )
-                ToolbarDivider()
-                if (value != null && value.selection.collapsed) {
                     ToolbarIconAction(
-                        icon = if (folded) Icons.Outlined.UnfoldMore else Icons.Outlined.UnfoldLess,
-                        description =
-                            stringResource(
-                                if (folded) R.string.action_unfold else R.string.action_fold,
-                            ),
-                        enabled = canFold,
-                        onClick = onFold,
+                        icon = Icons.Outlined.Undo,
+                        description = stringResource(R.string.action_undo),
+                        enabled = canUndo,
+                        onClick = onUndo,
                     )
                     ToolbarIconAction(
-                        icon = Icons.Outlined.KeyboardArrowUp,
-                        description = stringResource(R.string.action_move_up),
-                        enabled = canMoveUp,
-                        onClick = onMoveUp,
+                        icon = Icons.Outlined.Redo,
+                        description = stringResource(R.string.action_redo),
+                        enabled = canRedo,
+                        onClick = onRedo,
                     )
-                    ToolbarIconAction(
-                        icon = Icons.Outlined.KeyboardArrowDown,
-                        description = stringResource(R.string.action_move_down),
-                        enabled = canMoveDown,
-                        onClick = onMoveDown,
-                    )
-                } else {
+                    ToolbarDivider()
                     ToolbarTextAction(
-                        label = "B",
-                        description = stringResource(R.string.label_bold),
+                        label = "H",
+                        description = stringResource(R.string.label_heading),
                         enabled = value != null,
                     ) {
-                        if (value != null) onApply(wrapSelection(value, "**"))
+                        if (value != null) onApply(toggleHeadingLine(value))
                     }
                     ToolbarIconAction(
                         icon = Icons.Outlined.Link,
@@ -3007,69 +2999,51 @@ private fun EditorToolbar(
                     ) {
                         if (value != null) onApply(wrapSelection(value, "[[", "]]"))
                     }
-                }
-                ToolbarTextAction(
-                    label = "H",
-                    description = stringResource(R.string.label_heading),
-                    enabled = value != null,
-                ) {
-                    if (value != null) onApply(toggleHeadingLine(value))
-                }
-                ToolbarDivider()
-                ToolbarTextAction(
-                    label = "[[",
-                    description = stringResource(R.string.action_insert_link),
-                    enabled = value != null,
-                ) {
-                    if (value != null) onApply(wrapSelection(value, "[[", "]]"))
-                }
-                ToolbarTextAction(
-                    label = "•",
-                    description = stringResource(R.string.action_bullet),
-                    enabled = value != null,
-                ) {
-                    if (value != null) onApply(toggleBulletLines(value))
-                }
-                ToolbarIconAction(
-                    icon = Icons.Outlined.FormatQuote,
-                    description = stringResource(R.string.action_quote),
-                    enabled = value != null,
-                ) {
-                    if (value != null) onApply(toggleQuoteLines(value))
-                }
-                ToolbarIconAction(
-                    icon = Icons.Outlined.Code,
-                    description = stringResource(R.string.action_code_block),
-                    enabled = value != null,
-                ) {
-                    if (value != null) onApply(wrapCodeBlock(value))
-                }
-                ToolbarIconAction(
-                    icon = Icons.Outlined.FormatIndentDecrease,
-                    description = stringResource(R.string.action_outdent),
-                    enabled = value != null,
-                ) {
-                    if (value != null) {
-                        onApply(indentSelection(value.text, value.selection, indent = false))
+                    ToolbarIconAction(
+                        icon = Icons.AutoMirrored.Outlined.FormatListBulleted,
+                        description = stringResource(R.string.action_bullet),
+                        enabled = value != null,
+                    ) {
+                        if (value != null) onApply(toggleBulletLines(value))
+                    }
+                    ToolbarIconAction(
+                        icon = Icons.Outlined.FormatIndentDecrease,
+                        description = stringResource(R.string.action_outdent),
+                        enabled = value != null,
+                    ) {
+                        if (value != null) {
+                            onApply(indentSelection(value.text, value.selection, indent = false))
+                        }
+                    }
+                    ToolbarIconAction(
+                        icon = Icons.Outlined.FormatIndentIncrease,
+                        description = stringResource(R.string.action_indent),
+                        enabled = value != null,
+                    ) {
+                        if (value != null) {
+                            onApply(indentSelection(value.text, value.selection, indent = true))
+                        }
+                    }
+                    ToolbarIconAction(
+                        icon = Icons.Outlined.FormatQuote,
+                        description = stringResource(R.string.action_quote),
+                        enabled = value != null,
+                    ) {
+                        if (value != null) onApply(toggleQuoteLines(value))
+                    }
+                    ToolbarIconAction(
+                        icon = Icons.Outlined.Code,
+                        description = stringResource(R.string.action_code_block),
+                        enabled = value != null,
+                    ) {
+                        if (value != null) onApply(wrapCodeBlock(value))
                     }
                 }
-                ToolbarIconAction(
-                    icon = Icons.Outlined.FormatIndentIncrease,
-                    description = stringResource(R.string.action_indent),
-                    enabled = value != null,
-                ) {
-                    if (value != null) {
-                        onApply(indentSelection(value.text, value.selection, indent = true))
-                    }
-                }
-            }
                 ToolbarOverflow(
-                    value = value,
                     canFold = canFold,
                     folded = folded,
                     canMoveUp = canMoveUp,
                     canMoveDown = canMoveDown,
-                    onApply = onApply,
                     onFold = onFold,
                     onMoveUp = onMoveUp,
                     onMoveDown = onMoveDown,
@@ -3081,12 +3055,10 @@ private fun EditorToolbar(
 
 @Composable
 private fun ToolbarOverflow(
-    value: TextFieldValue?,
     canFold: Boolean,
     folded: Boolean,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
-    onApply: (TextFieldValue) -> Unit,
     onFold: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
@@ -3099,71 +3071,53 @@ private fun ToolbarOverflow(
             enabled = true,
             onClick = { open = true },
         )
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            fun close(action: () -> Unit) {
-                open = false
-                action()
+        if (open) {
+            BackHandler { open = false }
+            Popup(
+                alignment = Alignment.BottomEnd,
+                offset = IntOffset(-8, -8),
+                onDismissRequest = { open = false },
+                properties = PopupProperties(
+                    focusable = false,
+                    dismissOnBackPress = true,
+                    dismissOnClickOutside = true,
+                ),
+            ) {
+                Surface(
+                    color = FolioColors.Surface1,
+                    shape = RoundedCornerShape(14.dp),
+                    shadowElevation = 10.dp,
+                    modifier = Modifier.width(240.dp),
+                ) {
+                    Column(Modifier.padding(vertical = 6.dp)) {
+                        fun close(action: () -> Unit) {
+                            open = false
+                            action()
+                        }
+                        OverflowRow(
+                            stringResource(if (folded) R.string.action_unfold else R.string.action_fold),
+                            canFold,
+                        ) { close(onFold) }
+                        OverflowRow(stringResource(R.string.action_move_up), canMoveUp) { close(onMoveUp) }
+                        OverflowRow(stringResource(R.string.action_move_down), canMoveDown) { close(onMoveDown) }
+                    }
+                }
             }
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.label_heading)) },
-                enabled = value != null,
-                onClick = { close { value?.let { onApply(toggleHeadingLine(it)) } } },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.label_link)) },
-                enabled = value != null,
-                onClick = { close { value?.let { onApply(wrapSelection(it, "[[", "]]")) } } },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.action_bullet)) },
-                enabled = value != null,
-                onClick = { close { value?.let { onApply(toggleBulletLines(it)) } } },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.action_quote)) },
-                enabled = value != null,
-                onClick = { close { value?.let { onApply(toggleQuoteLines(it)) } } },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.action_code_block)) },
-                enabled = value != null,
-                onClick = { close { value?.let { onApply(wrapCodeBlock(it)) } } },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(if (folded) R.string.action_unfold else R.string.action_fold)) },
-                enabled = canFold,
-                onClick = { close(onFold) },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.action_move_up)) },
-                enabled = canMoveUp,
-                onClick = { close(onMoveUp) },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.action_move_down)) },
-                enabled = canMoveDown,
-                onClick = { close(onMoveDown) },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.action_outdent)) },
-                enabled = value != null,
-                onClick = {
-                    close {
-                        value?.let { onApply(indentSelection(it.text, it.selection, indent = false)) }
-                    }
-                },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.action_indent)) },
-                enabled = value != null,
-                onClick = {
-                    close {
-                        value?.let { onApply(indentSelection(it.text, it.selection, indent = true)) }
-                    }
-                },
-            )
         }
     }
+}
+
+@Composable
+private fun OverflowRow(label: String, enabled: Boolean, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = if (enabled) FolioColors.OnSurface else FolioColors.Outline,
+        fontSize = 14.sp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 11.dp),
+    )
 }
 
 @Composable
@@ -3617,6 +3571,7 @@ private fun SettingsScreen(
     onSelectDaily: (String?) -> Unit,
     onListContinuation: (Boolean) -> Unit,
     onSelectTextSize: (BodyTextSize) -> Unit,
+    onLinkTrace: (Boolean) -> Unit,
     onAbout: () -> Unit,
     onSync: () -> Unit,
 ) {
@@ -3661,6 +3616,13 @@ private fun SettingsScreen(
                 checked = state.listContinuation,
                 onCheckedChange = onListContinuation,
             )
+            if (BuildConfig.DEBUG) {
+                SettingsToggle(
+                    title = stringResource(R.string.settings_link_trace),
+                    checked = state.linkTrace,
+                    onCheckedChange = onLinkTrace,
+                )
+            }
             SettingsSectionLabel(R.string.settings_section_sync)
             SettingsRow(
                 title = stringResource(R.string.settings_node_status),

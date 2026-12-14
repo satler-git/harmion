@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -127,6 +128,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val page: String?,
         val history: List<String>,
         val forward: List<String> = emptyList(),
+        /** A Home tab has no page; opening a page from it creates a new tab. */
+        val home: Boolean = false,
     )
     data class ReadingPosition(val scroll: Int, val segment: Int, val start: Int, val end: Int, val excerpt: String)
 
@@ -176,10 +179,19 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val dailyTemplateId: String? = null,
         val listContinuation: Boolean = true,
         val textSize: BodyTextSize = BodyTextSize.Medium,
+        val linkTrace: Boolean = false,
         val about: Boolean = false,
         val licenses: Boolean = false,
     ) {
         val current: Page? get() = open?.let { index.page(it) }
+
+        /**
+         * Whether Back has a destination. False at the root page of a tab that
+         * was opened from Home; the UI must let the system Back exit instead of
+         * calling back().
+         */
+        val canNavigateBack: Boolean
+            get() = open != null && (history.isNotEmpty() || origin != Origin.Home)
     }
 
     private val recents = RecentStore(app)
@@ -192,6 +204,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 dailyTemplateId = settingsStore.dailyTemplate(),
                 listContinuation = settingsStore.listContinuation(),
                 textSize = settingsStore.textSize(),
+                linkTrace = settingsStore.linkTrace(),
             ),
         )
     val state: StateFlow<State> = _state.asStateFlow()
@@ -435,11 +448,18 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         if (forceAuthorize) clearCachedPages()
         val previous = job
         previous?.cancel()
+        // Drop the stale red state immediately; the old long-poll may take a
+        // moment to unwind behind startMutex.
+        _state.value = _state.value.copy(status = Status.Connecting)
         job = viewModelScope.launch {
+            // Keep the lock only around session teardown. The subscription
+            // collection below can outlive a long-poll; holding startMutex for
+            // it would make foreground reconnect wait for the old poll.
             startMutex.withLock {
                 writeMutex.withLock { closeSession() }
-                runSession(forceAuthorize)
             }
+            ensureActive()
+            runSession(forceAuthorize)
         }
     }
 
@@ -497,6 +517,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = _state.value.copy(status = Status.Connecting)
             val opened = withTimeout(CONNECT_TIMEOUT_MS) { Harmion.connect(getApplication()) }
             session = opened
+            opened.setForeground(!backgrounded)
             // The preloaded file may belong to a node this app no longer targets.
             cachedIdentity?.let { saved ->
                 val status = nodeStatus(opened)
@@ -566,6 +587,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     /** The activity left the foreground. Its socket may be frozen or closed. */
     fun onBackground() {
         backgrounded = true
+        // Stop the subscription/retry loop. Otherwise its ensureRunning calls
+        // keep refreshing the node lease and defeat the background grace.
+        job?.cancel()
+        session?.setForeground(false)
     }
 
     /**
@@ -576,6 +601,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     fun onForeground() {
         if (!backgrounded) return
         backgrounded = false
+        session?.setForeground(true)
         if (approvalInFlight || !reconnectOnReturn(_state.value.status)) return
         resyncWhenLive = true
         start()
@@ -684,6 +710,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 now = now,
                 confirm = confirmCreates,
             )
+        tracePendingSnapshot(_state.value, live, confirmCreates, pages, pendingCreates, retainedCreates)
         recentlyDeleted.entries.removeAll { now - it.value > PENDING_CREATE_TTL_MICROS }
         val effectivePages = retainedPages.filterNot { it.id in recentlyDeleted }
         val settingsPage = effectivePages.firstOrNull { "folio-settings" in it.kinds }
@@ -968,8 +995,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun closeAllPages() {
         val current = _state.value
-        if (current.open == null && current.activeTab != null) {
-            closeTab(current.activeTab)
+        val active = current.activeTab?.let { key -> current.tabs.find { it.key == key } }
+        if (current.open == null && active != null && !active.home) {
+            closeTab(active.key)
             return
         }
         _state.value =
@@ -1023,6 +1051,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     private fun showTab(tab: Tab?) {
         finishToHome()
         if (tab == null) return
+        if (tab.home) {
+            _state.value = _state.value.copy(activeTab = tab.key)
+            return
+        }
         val state = _state.value
         _state.value = state.copy(activeTab = tab.key, search = tab.page == null)
         if (tab.page != null && state.index.page(tab.page) != null) {
@@ -1062,8 +1094,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun closeSearch() {
         val current = _state.value
-        if (current.open == null && current.activeTab != null) {
-            closeTab(current.activeTab)
+        val active = current.activeTab?.let { key -> current.tabs.find { it.key == key } }
+        if (current.open == null && active != null && !active.home) {
+            closeTab(active.key)
             return
         }
         _state.value =
@@ -1095,6 +1128,12 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     fun setTextSize(size: BodyTextSize) {
         settingsStore.setTextSize(size)
         _state.value = _state.value.copy(textSize = size)
+    }
+
+    /** Debug-only link-resolution tracing; the setting persists across launches. */
+    fun setLinkTrace(enabled: Boolean) {
+        settingsStore.setLinkTrace(enabled)
+        _state.value = _state.value.copy(linkTrace = enabled)
     }
 
     /**
@@ -1412,8 +1451,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val history = if (newTab) emptyList() else pushHistory(state.open, id, state.history)
         val forward =
             if (newTab || state.open != id) emptyList() else state.forward
+        val active = state.tabs.firstOrNull { it.key == state.activeTab }
+        val fromHome = !newTab && active?.home == true
         val tab =
-            if (newTab) {
+            if (newTab || fromHome) {
                 Tab(++nextTab, id, emptyList(), emptyList())
             } else {
                 Tab(state.activeTab ?: ++nextTab, id, history, forward)
@@ -1432,6 +1473,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                             it
                         }
                     } + tab
+                fromHome -> state.tabs + tab
                 state.activeTab == null -> state.tabs + tab
                 else -> state.tabs.map { if (it.key == tab.key) tab else it }
             }
@@ -1613,6 +1655,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                             page.updatedAt.takeIf { it > 0 }
                                 ?: (result.updatedAt ?: nowMicros()),
                     )
+                traceCreated(_state.value, created, result.updateId)
                 pageSetMutex.withLock {
                     // Register before the page set is swapped so a snapshot that
                     // was already in flight cannot drop the new page.
@@ -1647,6 +1690,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun done() {
         val state = _state.value
+        if (isAtHomeRoot(state)) return
         val pending = state.open?.let(pendingDrafts::get)
         if (pending?.batch != null) {
             viewModelScope.launch { writeMutex.withLock { submitDocumentBatch(pending) } }
@@ -1682,15 +1726,19 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val state = _state.value
         if (state.finishing) return
         if (state.open == null) {
-            _state.value =
-                state.copy(
-                    search = false,
-                    allPages = false,
-                    settings = false,
-                    sync = false,
-                    searchQuery = "",
-                    origin = Origin.Home,
-                )
+            if (state.tabs.isNotEmpty()) {
+                finishToHomeTab()
+            } else {
+                _state.value =
+                    state.copy(
+                        search = false,
+                        allPages = false,
+                        settings = false,
+                        sync = false,
+                        searchQuery = "",
+                        origin = Origin.Home,
+                    )
+            }
             return
         }
         debounceJob?.cancel()
@@ -1701,7 +1749,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val text = state.draft
         val token = state.editToken
         if (page == null || token == null || text == null || bodyEqualsPage(text, page.body)) {
-            finishToHome()
+            finishToHomeTab()
             return
         }
         _state.value =
@@ -1714,11 +1762,28 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             )
         viewModelScope.launch {
             if (save(page.id, token, text, retryToken = true)) {
-                finishToHome()
+                finishToHomeTab()
             } else {
                 _state.value = _state.value.copy(finishing = false, saving = false)
             }
         }
+    }
+
+    /**
+     * Explicit Home (not Back): keep a Home tab active so Home is a real place,
+     * and opening a page from it creates a new tab instead of reusing it.
+     */
+    private fun finishToHomeTab() {
+        if (_state.value.tabs.isEmpty()) {
+            finishToHome()
+            return
+        }
+        val before = _state.value
+        finishToHome()
+        val existing = before.tabs.firstOrNull { it.home }
+        val tab = existing ?: Tab(++nextTab, null, emptyList(), home = true)
+        val tabs = if (existing != null) before.tabs else before.tabs + tab
+        _state.value = _state.value.copy(tabs = tabs, activeTab = tab.key)
     }
 
     private fun finishToHome() {
@@ -2584,7 +2649,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun back() {
-        if (_state.value.editing) {
+        val initial = _state.value
+        if (isAtHomeRoot(initial)) return
+        if (initial.editing) {
             done()
             return
         }
@@ -2640,6 +2707,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     fun navBack() {
         val state = _state.value
         if (state.finishing) return
+        if (isAtHomeRoot(state)) return
         if (state.history.isNotEmpty()) {
             historyBack()
             return
@@ -2748,7 +2816,12 @@ internal fun afterDeletion(
                 forward = it.forward.filterNot { entry -> entry == id },
             )
         },
-        activeTab = if (state.open == id) null else state.activeTab,
+        activeTab =
+            if (state.open == id) {
+                state.tabs.firstOrNull { it.home }?.key
+            } else {
+                state.activeTab
+            },
         pages = pages,
         index = index,
         open = if (keepOpen) state.open else null,
@@ -2880,7 +2953,12 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
                         forward = tab.forward.filter { mergedIndex.page(it) != null },
                     )
                 },
-            activeTab = if (openDeleted) null else state.activeTab,
+            activeTab =
+                if (openDeleted) {
+                    state.tabs.firstOrNull { it.home }?.key
+                } else {
+                    state.activeTab
+                },
             open = if (stillOpen) state.open else null,
             history =
                 if (stillOpen) {

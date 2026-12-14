@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Folio — 編集メニューの3案</title>
+<style>
+  :root{--bg:#101014;--surface:#1a1a20;--surface2:#232330;--surface3:#2c2c3a;--text:#e8e6ec;--muted:#b9b5c6;--outline:#3a3746;--primary:#d3bbff;--primary-container:#4c3b78;--on-primary-container:#e9ddff;--danger:#ffb4ab}
+  *{box-sizing:border-box}
+  body{margin:0;background:#0b0b0e;color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans JP","Hiragino Sans",sans-serif}
+  .wrap{max-width:1280px;margin:0 auto;padding:40px 24px 64px}
+  h1{font-size:22px;margin:0 0 8px}
+  .lead{color:var(--muted);font-size:13px;line-height:1.7;max-width:820px;margin:0 0 28px}
+  .grid{display:grid;grid-template-columns:repeat(3,minmax(280px,1fr));gap:24px}
+  @media(max-width:980px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--surface);border:1px solid var(--outline);border-radius:22px;padding:18px}
+  .tag{font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--primary)}
+  h2{font-size:14px;margin:6px 0 4px}
+  .card p{font-size:12px;color:var(--muted);line-height:1.6;margin:0 0 14px}
+  .phone{background:var(--bg);border:1px solid #2f2c3a;border-radius:26px;padding:10px;box-shadow:0 20px 50px #0008}
+  .screen{background:var(--bg);border-radius:18px;overflow:hidden;height:520px;display:flex;flex-direction:column}
+  .doc{flex:1;padding:18px 18px 10px;font-size:14px;line-height:1.8;color:#dad7e2;overflow:hidden}
+  .doc .h{font-size:20px;font-weight:650;color:var(--text);margin-bottom:10px}
+  .doc .link{color:var(--primary);text-decoration:underline}
+  .doc .muted{color:#8f8a9e}
+  .keyboard{background:#17171d;border-top:1px solid var(--outline);padding:8px 6px 6px}
+  .toolbar{display:flex;align-items:center;gap:2px;padding:4px 6px 6px;background:var(--surface);border-top:1px solid var(--outline)}
+  .btn{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;color:var(--text);font-size:17px;flex:0 0 auto}
+  .btn.muted{color:#777283}
+  .btn.accent{color:var(--primary)}
+  .btn.text{font-size:13px;font-weight:650}
+  .sep{width:1px;height:22px;background:var(--outline);margin:0 3px;flex:0 0 auto}
+  .grow{flex:1}
+  .keys{display:grid;grid-template-columns:repeat(10,1fr);gap:4px;padding:2px 2px 0}
+  .key{height:28px;border-radius:5px;background:#262630;color:#9a95a8;font-size:10px;display:grid;place-items:center}
+  .note{font-size:10px;color:#8f8a9e;margin-top:10px;line-height:1.5}
+  .bad{color:var(--danger)}
+  .chip{font-size:10px;color:#8f8a9e;border:1px solid var(--outline);border-radius:999px;padding:3px 7px;margin:0 4px 4px 0;display:inline-block}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Folio — 編集メニューの3案</h1>
+  <p class="lead">編集メニューから「戻る・メニュー・タイトル変更」を外し、ナビゲーションは下部ナビに任せます。画像挿入は編集メニューに残し、下部ナビからは外します。3案とも、右端の「⋯」は横スクロールの外に固定します。</p>
+  <div class="grid">
+    <section class="card">
+      <span class="tag">Option A</span>
+      <h2>書式を1段に並べる</h2>
+      <p>画像・undo/redo・見出し・リンク・箇条書き・引用・コードを1段に。右端の⋯は固定。ナビゲーションとタイトル変更はなし。</p>
+      <div class="phone"><div class="screen">
+        <div class="doc"><div class="h">Harmion の設計メモ</div><div>同期の境界を<span class="link">[[ToDo]]</span> にまとめる。</div><div class="muted">本文をタップして編集。</div></div>
+        <div class="toolbar">
+          <div class="btn accent">▧</div><div class="btn">↶</div><div class="btn muted">↷</div><div class="sep"></div>
+          <div class="btn text">H</div><div class="btn">⌁</div><div class="btn">•</div><div class="btn">❝</div><div class="btn">‹›</div>
+          <div class="grow"></div><div class="btn">⋯</div>
+        </div>
+        <div class="keyboard"><div class="keys"><div class="key">q</div><div class="key">w</div><div class="key">e</div><div class="key">r</div><div class="key">t</div><div class="key">y</div><div class="key">u</div><div class="key">i</div><div class="key">o</div><div class="key">p</div><div class="key">a</div><div class="key">s</div><div class="key">d</div><div class="key">f</div><div class="key">g</div><div class="key">h</div><div class="key">j</div><div class="key">k</div><div class="key">l</div><div class="key">⏎</div></div></div>
+      </div></div>
+      <div class="note">長所: 1タップで書式。短所: 項目が多く、狭い画面では⋯送りが増える。</div>
+    </section>
+    <section class="card">
+      <span class="tag">Option B</span>
+      <h2>最小＋シート</h2>
+      <p>常設は画像・undo/redo・⋯だけ。⋯から書式シートを開く。編集面を狭くしない。</p>
+      <div class="phone"><div class="screen">
+        <div class="doc"><div class="h">Harmion の設計メモ</div><div>同期の境界を<span class="link">[[ToDo]]</span> にまとめる。</div><div class="muted">本文をタップして編集。</div></div>
+        <div class="toolbar">
+          <div class="btn accent">▧</div><div class="btn">↶</div><div class="btn muted">↷</div><div class="grow"></div><div class="btn">⋯</div>
+        </div>
+        <div class="keyboard"><div class="keys"><div class="key">q</div><div class="key">w</div><div class="key">e</div><div class="key">r</div><div class="key">t</div><div class="key">y</div><div class="key">u</div><div class="key">i</div><div class="key">o</div><div class="key">p</div><div class="key">a</div><div class="key">s</div><div class="key">d</div><div class="key">f</div><div class="key">g</div><div class="key">h</div><div class="key">j</div><div class="key">k</div><div class="key">l</div><div class="key">⏎</div></div></div>
+      </div></div>
+      <div class="note">長所: ちらつきにくく、IME と干渉しにくい。短所: 書式は2タップ。</div>
+    </section>
+    <section class="card">
+      <span class="tag">Option C</span>
+      <h2>左右に分ける</h2>
+      <p>左に画像・undo/redo、中央に見出し・リンク・リスト、右に⋯。ナビゲーション系は一切置かない。</p>
+      <div class="phone"><div class="screen">
+        <div class="doc"><div class="h">Harmion の設計メモ</div><div>同期の境界を<span class="link">[[ToDo]]</span> にまとめる。</div><div class="muted">本文をタップして編集。</div></div>
+        <div class="toolbar">
+          <div class="btn accent">▧</div><div class="btn">↶</div><div class="btn muted">↷</div><div class="grow"></div>
+          <div class="btn text">H</div><div class="btn">⌁</div><div class="btn">•</div><div class="grow"></div><div class="btn">⋯</div>
+        </div>
+        <div class="keyboard"><div class="keys"><div class="key">q</div><div class="key">w</div><div class="key">e</div><div class="key">r</div><div class="key">t</div><div class="key">y</div><div class="key">u</div><div class="key">i</div><div class="key">o</div><div class="key">p</div><div class="key">a</div><div class="key">s</div><div class="key">d</div><div class="key">f</div><div class="key">g</div><div class="key">h</div><div class="key">j</div><div class="key">k</div><div class="key">l</div><div class="key">⏎</div></div></div>
+      </div></div>
+      <div class="note">長所: 視線の往復が少ない。短所: 中央の幅が狭い端末では窮屈。</div>
+    </section>
+  </div>
+  <div style="margin-top:26px;max-width:860px">
+    <span class="chip">編集メニューから削除</span><span class="chip">戻る</span><span class="chip">ページメニュー</span><span class="chip">タイトル変更</span><span class="chip">ナビゲーション</span>
+    <p class="lead" style="margin-top:12px">残すもの: 画像挿入、undo/redo、書式（見出し・リンク・箇条書き・引用・コード）、⋯。タイトル変更はページメニューへ。画像挿入は下部ナビから外す。</p>
+  </div>
+</div>
+</body>
+</html>

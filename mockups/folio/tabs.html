@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Folio — タブ一覧の3案</title>
+<style>
+  :root{
+    --bg:#101014; --surface:#1a1a20; --surface2:#232330; --surface3:#2c2c3a;
+    --text:#e8e6ec; --muted:#b9b5c6; --outline:#3a3746; --primary:#d3bbff;
+    --primary-container:#4c3b78; --on-primary-container:#e9ddff; --danger:#ffb4ab;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:#0b0b0e;color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans JP","Hiragino Sans",sans-serif}
+  .wrap{max-width:1280px;margin:0 auto;padding:40px 24px 64px}
+  h1{font-size:22px;font-weight:650;margin:0 0 8px}
+  .lead{color:var(--muted);font-size:13px;line-height:1.7;margin:0 0 28px;max-width:760px}
+  .grid{display:grid;grid-template-columns:repeat(3,minmax(280px,1fr));gap:24px}
+  @media(max-width:980px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--surface);border:1px solid var(--outline);border-radius:22px;padding:18px}
+  .card h2{font-size:14px;margin:0 0 4px}
+  .card .tag{display:inline-block;font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--primary);margin-bottom:10px}
+  .card p{font-size:12px;color:var(--muted);line-height:1.6;margin:0 0 14px}
+  .phone{background:var(--bg);border:1px solid #2f2c3a;border-radius:26px;padding:10px;box-shadow:0 20px 50px #0008}
+  .screen{background:var(--bg);border-radius:18px;overflow:hidden;height:520px;display:flex;flex-direction:column}
+  .handle{width:42px;height:4px;border-radius:2px;background:#4a4657;margin:8px auto 4px}
+  .sheet-title{display:flex;align-items:center;justify-content:space-between;padding:10px 16px 8px;color:var(--muted);font-size:11px}
+  .add{width:44px;height:44px;border-radius:50%;background:var(--surface2);display:grid;place-items:center;color:var(--primary);font-size:24px;border:0}
+  .addbar{display:flex;justify-content:center;padding:2px 0 10px}
+  .list{overflow:auto;padding:0 12px 12px;display:flex;flex-direction:column;gap:8px}
+  .row{display:flex;align-items:center;gap:10px;padding:12px 12px;border-radius:14px;background:var(--surface)}
+  .row.selected{background:var(--primary-container);color:var(--on-primary-container)}
+  .row .body{min-width:0;flex:1}
+  .row .title{font-size:13px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row .excerpt{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+  .row.selected .excerpt{color:#d9ccff}
+  .close{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;color:var(--muted);font-size:16px}
+  .row.selected .close{color:#e9ddff}
+  .scrollhint{margin:10px 12px 0;border:1px dashed #4a4657;border-radius:10px;padding:6px 8px;color:#8f8a9e;font-size:10px;text-align:center}
+  .minimal .row{background:transparent;border-radius:0;border-bottom:1px solid var(--outline);padding:14px 4px}
+  .minimal .row.selected{background:transparent;color:var(--text);box-shadow:inset 3px 0 0 var(--primary);padding-left:12px}
+  .minimal .row .excerpt{color:#8f8a9e}
+  .cards .row{background:var(--surface);border:1px solid var(--outline);border-radius:18px;padding:14px}
+  .cards .row.selected{border-color:var(--primary);background:#211b31;color:var(--text)}
+  .cards .row.selected .title{color:var(--primary)}
+  .note{font-size:10px;color:#8f8a9e;margin-top:10px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Folio — タブ一覧の3案</h1>
+  <p class="lead">Material 3 を基準にした構造案です。3案とも「新しいタブ」は一覧のスクロール外に固定し、タブ名・抜粋・選択状態・閉じる操作を持ちます。見た目はたたき台で、最終的な色・字・余白は選んだ案から詰めます。</p>
+  <div class="grid">
+    <section class="card">
+      <span class="tag">Option A</span>
+      <h2>面的な行</h2>
+      <p>選択中を面で塗る。タブのまとまりが分かりやすく、一覧性が高い。標準的な Material 3 のリストに近い。</p>
+      <div class="phone"><div class="screen">
+        <div class="handle"></div>
+        <div class="sheet-title"><span>タブ</span><span>3</span></div>
+        <div class="addbar"><button class="add">＋</button></div>
+        <div class="scrollhint">ここから下がスクロール領域（＋は固定）</div>
+        <div class="list">
+          <div class="row selected"><div class="body"><div class="title">Harmion の設計メモ</div><div class="excerpt">同期の境界とローカル優先の扱い</div></div><div class="close">×</div></div>
+          <div class="row"><div class="body"><div class="title">今日のデイリー</div><div class="excerpt">2026-12-14 / やったこと</div></div><div class="close">×</div></div>
+          <div class="row"><div class="body"><div class="title">ToDo</div><div class="excerpt">未踏Jr の提案書をアップロード</div></div><div class="close">×</div></div>
+          <div class="row"><div class="body"><div class="title">Rust</div><div class="excerpt">所有権とライフタイムのメモ</div></div><div class="close">×</div></div>
+        </div>
+      </div></div>
+      <div class="note">余白: 行間 8dp / 行内 12dp。選択中は PrimaryContainer。</div>
+    </section>
+    <section class="card">
+      <span class="tag">Option B</span>
+      <h2>最小リスト</h2>
+      <p>区切り線と余白で見せる。情報量を抑え、タブ名を読みやすくする。選択中は左のアクセント線。</p>
+      <div class="phone"><div class="screen minimal">
+        <div class="handle"></div>
+        <div class="sheet-title"><span>タブ</span><span>3</span></div>
+        <div class="addbar"><button class="add">＋</button></div>
+        <div class="scrollhint">ここから下がスクロール領域（＋は固定）</div>
+        <div class="list">
+          <div class="row selected"><div class="body"><div class="title">Harmion の設計メモ</div><div class="excerpt">同期の境界とローカル優先の扱い</div></div><div class="close">×</div></div>
+          <div class="row"><div class="body"><div class="title">今日のデイリー</div><div class="excerpt">2026-12-14 / やったこと</div></div><div class="close">×</div></div>
+          <div class="row"><div class="body"><div class="title">ToDo</div><div class="excerpt">未踏Jr の提案書をアップロード</div></div><div class="close">×</div></div>
+          <div class="row"><div class="body"><div class="title">Rust</div><div class="excerpt">所有権とライフタイムのメモ</div></div><div class="close">×</div></div>
+        </div>
+      </div></div>
+      <div class="note">余白: 行間 0 / 行内 14dp、下線。選択中は左 3dp の線。</div>
+    </section>
+    <section class="card">
+      <span class="tag">Option C</span>
+      <h2>カード</h2>
+      <p>タブごとに独立したカード。選択中は枠とタイトル色で示す。タブを「作業単位」として見せたい場合に向く。</p>
+      <div class="phone"><div class="screen cards">
+        <div class="handle"></div>
+        <div class="sheet-title"><span>タブ</span><span>3</span></div>
+        <div class="addbar"><button class="add">＋</button></div>
+        <div class="scrollhint">ここから下がスクロール領域（＋は固定）</div>
+        <div class="list">
+          <div class="row selected"><div class="body"><div class="title">Harmion の設計メモ</div><div class="excerpt">同期の境界とローカル優先の扱い</div></div><div class="close">×</div></div>
+          <div class="row"><div class="body"><div class="title">今日のデイリー</div><div class="excerpt">2026-12-14 / やったこと</div></div><div class="close">×</div></div>
+          <div class="row"><div class="body"><div class="title">ToDo</div><div class="excerpt">未踏Jr の提案書をアップロード</div></div><div class="close">×</div></div>
+          <div class="row"><div class="body"><div class="title">Rust</div><div class="excerpt">所有権とライフタイムのメモ</div></div><div class="close">×</div></div>
+        </div>
+      </div></div>
+      <div class="note">余白: カード間 8dp / カード内 14dp。選択中は Primary の枠。</div>
+    </section>
+  </div>
+</div>
+</body>
+</html>

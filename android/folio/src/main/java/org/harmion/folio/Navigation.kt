@@ -11,6 +11,10 @@ fun pushHistory(current: String?, target: String, history: List<String>): List<S
         else -> history + current
     }
 
+/** True when Back has no destination: a tab root opened from Home. */
+internal fun isAtHomeRoot(state: FolioViewModel.State): Boolean =
+    state.open != null && state.history.isEmpty() && state.origin == FolioViewModel.Origin.Home
+
 /** A picker replaces the root page in its tab. Its next result must reuse that tab. */
 internal fun returnToTabOrigin(state: FolioViewModel.State): FolioViewModel.State {
     val picker = state.origin != FolioViewModel.Origin.Home

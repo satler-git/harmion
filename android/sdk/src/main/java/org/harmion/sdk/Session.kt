@@ -3,13 +3,19 @@ package org.harmion.sdk
 import android.content.Context
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -101,6 +107,12 @@ class HarmionSession internal constructor(
     private val handle = AtomicLong()
     private var handleConnection: NodeConnection? = null
     private var credentials: StoredCredentials? = null
+    // Foreground heartbeats refresh the node-side client lease. The lease is a
+    // deadline, so a killed process expires without leaving a permanent hold.
+    private val foregroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val foregroundLock = Any()
+    private var foregroundJob: Job? = null
+    private val foregroundGeneration = AtomicLong()
 
     fun status(): NodeStatus = node.status()
 
@@ -110,6 +122,38 @@ class HarmionSession internal constructor(
      */
     suspend fun requestSync() =
         withContext(Dispatchers.IO) { node.requestSync() }
+
+    /**
+     * Keeps the node warm while this client is visible. The node grants a
+     * background grace lease on each heartbeat; stopping the heartbeat lets the
+     * lease expire instead of stopping the node immediately.
+     */
+    fun setForeground(active: Boolean) {
+        val generation = foregroundGeneration.incrementAndGet()
+        synchronized(foregroundLock) {
+            if (!active) {
+                foregroundJob?.cancel()
+                foregroundJob = null
+                // Binder calls are synchronous; onStop must not block the main thread.
+                foregroundScope.launch {
+                    // A quick onStop/onStart must not drop the new foreground lease.
+                    if (foregroundGeneration.get() == generation) {
+                        runCatching { node.releaseNode() }
+                    }
+                }
+                return
+            }
+            if (handle.get() == CLOSED_HANDLE) return
+            if (foregroundJob?.isActive == true) return
+            foregroundJob =
+                foregroundScope.launch {
+                    while (isActive) {
+                        runCatching { node.ensureRunning() }
+                        delay(FOREGROUND_HEARTBEAT_MILLIS)
+                    }
+                }
+        }
+    }
 
     fun nodeSummary(): JSONObject = node.nodeSummary()
 
@@ -1063,6 +1107,11 @@ class HarmionSession internal constructor(
     }
 
     override fun close() {
+        synchronized(foregroundLock) {
+            foregroundJob?.cancel()
+            foregroundJob = null
+        }
+        foregroundScope.cancel()
         val previous = handle.getAndSet(CLOSED_HANDLE)
         if (previous > 0L) HarmionNative.close(previous)
         node.close()
@@ -1074,6 +1123,7 @@ class HarmionSession internal constructor(
         const val PENDING_APPROVAL_TTL_MILLIS = 15 * 60 * 1000L
         const val APPROVAL_POLL_MILLIS = 1000L
         const val EXPIRY_SKEW_MILLIS = 60 * 1000L
+        const val FOREGROUND_HEARTBEAT_MILLIS = 60 * 1000L
         const val RESET_DELAY_MILLIS = 1000L
     }
 }

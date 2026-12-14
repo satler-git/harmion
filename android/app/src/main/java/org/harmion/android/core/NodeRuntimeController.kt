@@ -3,6 +3,7 @@ package org.harmion.android.core
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.os.SystemClock
 import java.io.File
 import java.net.Inet4Address
 import kotlinx.coroutines.CancellationException
@@ -45,6 +46,8 @@ class NodeRuntimeController(
     private val syncMutex = Mutex()
     private val usersLock = Any()
     private var users = 0
+    /** Approved SDK clients, keyed by package/UID, with a monotonic lease deadline. */
+    private val clientLeases = mutableMapOf<String, Long>()
     private var idleJob: Job? = null
     private var pollJob: Job? = null
     private var retryJob: Job? = null
@@ -121,19 +124,88 @@ class NodeRuntimeController(
         synchronized(usersLock) {
             users = (users - 1).coerceAtLeast(0)
             if (users == 0) {
-                retryJob?.cancel()
-                retryJob = null
-                if (_health.value.phase == NodePhase.DEGRADED) {
-                    _health.update {
-                        it.copy(phase = NodePhase.STOPPED, nextRetryAtMillis = null)
+                pruneLeasesLocked()
+                if (clientLeases.isEmpty()) {
+                    retryJob?.cancel()
+                    retryJob = null
+                    if (_health.value.phase == NodePhase.DEGRADED) {
+                        _health.update {
+                            it.copy(phase = NodePhase.STOPPED, nextRetryAtMillis = null)
+                        }
                     }
+                    armIdleStopLocked(lingerMillis)
+                } else {
+                    armIdleStopLocked(nextLeaseRemainingLocked() ?: lingerMillis)
                 }
-                armIdleStopLocked(lingerMillis)
             }
         }
     }
 
-    private fun hasUsers(): Boolean = synchronized(usersLock) { users > 0 }
+    /**
+     * Holds the runtime for an approved SDK client. The lease is a deadline, not
+     * a refcount: a dead client expires without leaking a permanent holder.
+     */
+    fun holdClient(key: String, millis: Long) {
+        val ttl = millis.coerceAtLeast(0L)
+        synchronized(usersLock) {
+            pruneLeasesLocked()
+            val firstHolder = users == 0 && clientLeases.isEmpty()
+            if (firstHolder &&
+                (_health.value.phase == NodePhase.FAILED || _health.value.phase == NodePhase.DEGRADED)
+            ) {
+                startFailures = 0
+                statusFailures = 0
+                _health.update { it.copy(nextRetryAtMillis = null) }
+            }
+            clientLeases[key] = SystemClock.elapsedRealtime() + ttl
+            idleJob?.cancel()
+            idleJob = null
+            if (users == 0) armIdleStopLocked(ttl)
+        }
+        // A lease can arrive just as the idle timer stops the runtime. Start
+        // immediately instead of waiting for the next heartbeat.
+        if (handle == 0L) {
+            scope.launch {
+                startMutex.withLock {
+                    if (handle == 0L && hasHolders()) startLocked()
+                }
+            }
+        }
+    }
+
+    /** Releases an explicit client hold and starts the configured background grace. */
+    fun releaseClient(key: String) {
+        synchronized(usersLock) {
+            if (clientLeases.remove(key) == null) return
+            if (users == 0) {
+                val next = nextLeaseRemainingLocked()
+                if (next == null) {
+                    retryJob?.cancel()
+                    retryJob = null
+                    armIdleStopLocked(RuntimeSettings.backgroundGraceMillis(application))
+                } else {
+                    armIdleStopLocked(next)
+                }
+            }
+        }
+    }
+
+    private fun hasHolders(): Boolean =
+        synchronized(usersLock) {
+            pruneLeasesLocked()
+            users > 0 || clientLeases.isNotEmpty()
+        }
+
+    private fun pruneLeasesLocked() {
+        val now = SystemClock.elapsedRealtime()
+        clientLeases.entries.removeAll { it.value <= now }
+    }
+
+    private fun nextLeaseRemainingLocked(): Long? {
+        pruneLeasesLocked()
+        val now = SystemClock.elapsedRealtime()
+        return clientLeases.values.minOrNull()?.minus(now)?.coerceAtLeast(1L)
+    }
 
     /**
      * Arms the single idle-stop timer. The caller holds [usersLock]. The timer
@@ -147,9 +219,23 @@ class NodeRuntimeController(
             scope.launch {
                 delay(lingerMillis)
                 startMutex.withLock {
-                    if (hasUsers() || handle != expected) return@withLock
+                    if (handle != expected) return@withLock
+                    val next =
+                        synchronized(usersLock) {
+                            pruneLeasesLocked()
+                            when {
+                                users > 0 -> null
+                                clientLeases.isEmpty() -> 0L
+                                else -> nextLeaseRemainingLocked() ?: 0L
+                            }
+                        }
+                    if (next == null) return@withLock
+                    if (next > 0L) {
+                        armIdleStopLocked(next)
+                        return@withLock
+                    }
                     stopLocked()
-                    if (hasUsers()) startLocked()
+                    if (hasHolders()) startLocked()
                 }
             }
     }
@@ -224,7 +310,9 @@ class NodeRuntimeController(
         applyPolicy(decision)
         startPolling()
         synchronized(usersLock) {
-            if (users == 0) armIdleStopLocked()
+            if (users == 0) {
+                armIdleStopLocked(nextLeaseRemainingLocked() ?: IDLE_STOP_MILLIS)
+            }
         }
         return true
     }
@@ -306,7 +394,7 @@ class NodeRuntimeController(
         retryJob =
             scope.launch {
                 delay(delayMillis)
-                if (!hasUsers()) return@launch
+                if (!hasHolders()) return@launch
                 startMutex.withLock {
                     if (handle == 0L) startLocked()
                 }

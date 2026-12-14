@@ -69,6 +69,7 @@ internal fun LinksSheet(
         contentColor = FolioColors.OnSurface,
         dragHandle = { BottomSheetDefaults.DragHandle() },
     ) {
+        TransparentSheetBars()
         Column(modifier = Modifier.fillMaxWidth().fillMaxHeight()) {
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().weight(1f),

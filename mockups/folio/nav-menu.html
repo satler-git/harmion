@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Folio — 下部ナビとメニュー</title>
+<style>
+  :root{--bg:#101014;--surface:#1a1a20;--surface2:#232330;--surface3:#2c2c3a;--text:#e8e6ec;--muted:#b9b5c6;--outline:#3a3746;--primary:#d3bbff;--primary-container:#4c3b78;--on-primary-container:#e9ddff;--danger:#ffb4ab}
+  *{box-sizing:border-box}
+  body{margin:0;background:#0b0b0e;color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans JP","Hiragino Sans",sans-serif}
+  .wrap{max-width:1100px;margin:0 auto;padding:40px 24px 64px}
+  h1{font-size:22px;margin:0 0 8px}
+  .lead{color:var(--muted);font-size:13px;line-height:1.7;max-width:820px;margin:0 0 28px}
+  .stage{display:grid;grid-template-columns:1fr 1fr;gap:24px}
+  @media(max-width:900px){.stage{grid-template-columns:1fr}}
+  .phone{background:var(--bg);border:1px solid #2f2c3a;border-radius:26px;padding:10px;box-shadow:0 20px 50px #0008}
+  .screen{position:relative;background:var(--bg);border-radius:18px;overflow:hidden;height:560px;display:flex;flex-direction:column}
+  .top{display:flex;align-items:center;padding:18px 14px 8px}
+  .title{font-size:26px;font-weight:700;flex:1}
+  .status{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;position:relative}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--primary)}
+  .dot.off{background:var(--danger)}
+  .status:after{content:"";position:absolute;inset:0;border-radius:50%;border:1px solid #ffffff10}
+  .content{flex:1;padding:8px 16px;color:#dad7e2;font-size:13px;line-height:1.8}
+  .content .muted{color:#8f8a9e}
+  .navwrap{position:absolute;left:0;right:0;bottom:12px;display:flex;justify-content:center}
+  .nav{display:flex;align-items:center;gap:2px;background:var(--surface2);border-radius:999px;padding:4px 6px;box-shadow:0 8px 24px #0008;transition:width .25s ease}
+  .navitem{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;color:var(--muted);font-size:17px}
+  .navitem.on{color:var(--primary);background:var(--surface3)}
+  .menu{position:absolute;inset:0;background:#0008;display:flex;align-items:flex-end}
+  .sheet{width:100%;background:var(--surface);border-radius:22px 22px 0 0;padding:10px 0 18px;box-shadow:0 -20px 50px #0008}
+  .handle{width:42px;height:4px;border-radius:2px;background:#4a4657;margin:2px auto 8px}
+  .section{font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:#8f8a9e;padding:8px 22px 2px}
+  .mrow{display:flex;align-items:center;gap:14px;padding:12px 22px;font-size:14px}
+  .mrow .ic{width:20px;text-align:center;color:var(--muted)}
+  .mrow .badge{margin-left:auto;font-size:10px;color:#8f8a9e;border:1px solid var(--outline);border-radius:999px;padding:2px 7px}
+  .divider{height:1px;background:var(--outline);margin:6px 22px}
+  .note{font-size:10px;color:#8f8a9e;margin-top:10px;line-height:1.5}
+  .caption{font-size:12px;color:var(--muted);margin:0 0 10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Folio — 下部ナビとメニュー</h1>
+  <p class="lead">下部ナビのメニューは「移動」を上、「ページ操作」を下にします。ステータスは右上に置き、右余白と 48dp のタップ領域を確保します。オフラインは帯を出さず、赤い点のタップでリトライします。</p>
+  <div class="stage">
+    <section>
+      <p class="caption">ページ表示中（通常）</p>
+      <div class="phone"><div class="screen">
+        <div class="top"><div class="title">Harmion の設計メモ</div><div class="status"><div class="dot"></div></div></div>
+        <div class="content">同期の境界を <span style="color:var(--primary)">[[ToDo]]</span> にまとめる。<div class="muted" style="margin-top:10px">本文をタップして編集。右上の点は接続状態。タップで再試行。</div></div>
+        <div class="navwrap"><div class="nav" style="width:286px"><div class="navitem">←</div><div class="navitem">→</div><div class="navitem">⌕</div><div class="navitem">＋</div><div class="navitem">3</div><div class="navitem on">⋯</div></div></div>
+      </div></div>
+      <div class="note">ページでは「＋（新規タブ）」を出さず、タブ一覧から追加。ナビ幅はホームより広い。</div>
+    </section>
+    <section>
+      <p class="caption">メニューを開いた状態</p>
+      <div class="phone"><div class="screen">
+        <div class="top"><div class="title">Harmion の設計メモ</div><div class="status"><div class="dot off"></div></div></div>
+        <div class="content">同期の境界を <span style="color:var(--primary)">[[ToDo]]</span> にまとめる。</div>
+        <div class="navwrap"><div class="nav" style="width:286px"><div class="navitem">←</div><div class="navitem">→</div><div class="navitem">⌕</div><div class="navitem">＋</div><div class="navitem">3</div><div class="navitem on">⋯</div></div></div>
+        <div class="menu"><div class="sheet">
+          <div class="handle"></div>
+          <div class="section">移動</div>
+          <div class="mrow"><span class="ic">⌂</span>ホーム</div>
+          <div class="mrow"><span class="ic">☀</span>今日のデイリー</div>
+          <div class="mrow"><span class="ic">☷</span>すべてのページ</div>
+          <div class="mrow"><span class="ic">▤</span>テンプレート</div>
+          <div class="mrow"><span class="ic">⟳</span>同期<span class="badge">オフライン</span></div>
+          <div class="mrow"><span class="ic">⚙</span>設定</div>
+          <div class="divider"></div>
+          <div class="section">このページ</div>
+          <div class="mrow"><span class="ic">＋</span>プロパティを追加</div>
+          <div class="mrow"><span class="ic">▤</span>テンプレートにする</div>
+          <div class="mrow"><span class="ic">×</span>削除</div>
+        </div></div>
+      </div></div>
+      <div class="note">「移動」を先に置く。ページ操作は下部。タイトル変更はページ見出しのタップへ。</div>
+    </section>
+  </div>
+  <div style="margin-top:28px;max-width:900px">
+    <p class="lead">ホーム↔ページでナビの項目数が変わるときは、幅を <code>animateContentSize</code> 相当で 150–200ms 補間します。項目を一瞬で差し替えず、幅と不透明度を同時に変えるとちらつきません。</p>
+  </div>
+</div>
+</body>
+</html>

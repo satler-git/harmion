@@ -1,7 +1,9 @@
 package org.harmion.folio
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -46,6 +48,27 @@ class NavigationTest {
         assertNull(stepHistory("a", emptyList(), emptyList(), back = false))
     }
 
+    @Test
+    fun `a home tab root is not back navigable`() {
+        val state = FolioViewModel.State(
+            open = "a", origin = FolioViewModel.Origin.Home, editing = true,
+        )
+        assertTrue(isAtHomeRoot(state))
+        assertFalse(state.canNavigateBack)
+    }
+
+    @Test
+    fun `a picker root and a history entry are back navigable`() {
+        assertTrue(
+            FolioViewModel.State(open = "a", origin = FolioViewModel.Origin.Search)
+                .canNavigateBack,
+        )
+        assertTrue(
+            FolioViewModel.State(open = "a", origin = FolioViewModel.Origin.Home, history = listOf("b"))
+                .canNavigateBack,
+        )
+    }
+
     private fun page(id: String) =
         Page(id = id, title = id, body = "$id\n", kinds = setOf("wiki"), updatedAt = 1L)
 
@@ -62,6 +85,43 @@ class NavigationTest {
             assertEquals(origin == FolioViewModel.Origin.Search, picker.search)
             assertEquals(origin == FolioViewModel.Origin.AllPages, picker.allPages)
         }
+    }
+
+    @Test
+    fun `deleting the open page activates an existing home tab`() {
+        val state = FolioViewModel.State(
+            pages = listOf(page("a")),
+            open = "a",
+            activeTab = 1L,
+            tabs = listOf(
+                FolioViewModel.Tab(1, "a", emptyList()),
+                FolioViewModel.Tab(2, null, emptyList(), home = true),
+            ),
+        )
+        val next = afterDeletion(state, "a")
+        assertEquals(2L, next.activeTab)
+        assertNull(next.open)
+    }
+
+    @Test
+    fun `a snapshot that deletes the open page activates an existing home tab`() = runBlocking {
+        val local = listOf(page("a"))
+        val flow = MutableStateFlow(
+            FolioViewModel.State(
+                pages = local,
+                index = LinkIndex(local),
+                open = "a",
+                activeTab = 1L,
+                editing = true,
+                tabs = listOf(
+                    FolioViewModel.Tab(1, "a", emptyList()),
+                    FolioViewModel.Tab(2, null, emptyList(), home = true),
+                ),
+            ),
+        )
+        flow.mergePageSnapshot(emptyList(), LinkIndex(emptyList()), live = true) { LinkIndex(it) }
+        assertEquals(2L, flow.value.activeTab)
+        assertNull(flow.value.open)
     }
 
     @Test
