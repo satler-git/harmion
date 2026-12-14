@@ -338,12 +338,15 @@ pub fn issue_challenge<C: ChallengeStore + ?Sized>(
         let clock = tx.clock(session.now, random)?;
         tx.reclaim(clock.now, RECLAIM_BATCH)?;
         if let Some(existing) = tx.challenge(requester, client_nonce)? {
+            // A spent or expired row is not a live binding; requiring a fresh
+            // client nonce is ChallengeUnavailable, not BindingMismatch. Some
+            // stores keep spent rows as reusable slots instead of deleting them.
+            if existing.used || existing.expires_at <= clock.now {
+                return Ok(Err((ErrorCode::ChallengeUnavailable, 0)));
+            }
             if existing.challenge_request_hash != request_hash || existing.commitment != commitment
             {
                 return Ok(Err((ErrorCode::BindingMismatch, 0)));
-            }
-            if existing.used || existing.expires_at <= clock.now {
-                return Ok(Err((ErrorCode::ChallengeUnavailable, 0)));
             }
             // Ed25519 is deterministic, so re-signing the same stored fields
             // reproduces the exact challenge bytes and stored hash.

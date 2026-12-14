@@ -50,6 +50,11 @@ impl MemoryKv {
     pub fn syncs(&self) -> usize {
         self.syncs
     }
+    /// Number of committed put/delete operations, used by the challenge-store
+    /// tests to assert that an idle exchange no longer rewrites unchanged rows.
+    pub fn committed_writes(&self) -> usize {
+        self.committed_writes
+    }
     pub fn len(&self) -> usize {
         self.data.len()
     }

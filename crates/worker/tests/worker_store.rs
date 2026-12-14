@@ -201,6 +201,10 @@ struct Test {
     challenges: WorkerChallenges<MemoryKv>,
     server: MembershipSigner,
     client: MembershipSigner,
+    /// Fresh per attempt, as the peer-v2 freshness rule requires. Spent
+    /// challenge rows are reusable slots in the Worker store, so reusing a
+    /// nonce for a different command is correctly rejected.
+    nonce: [u8; 32],
 }
 impl Test {
     fn new() -> Self {
@@ -235,6 +239,7 @@ impl Test {
             challenges: WorkerChallenges::new(MemoryKv::new()),
             server,
             client,
+            nonce: [4; 32],
         }
     }
     fn reopen(&mut self) {
@@ -276,11 +281,13 @@ impl Test {
     /// Runs the challenge and exchange for exact inner HPQ bytes and returns the
     /// final HTTP status plus the signed frame body.
     fn exchange_raw(&mut self, inner: Vec<u8>, class: PayloadClass, now: i64) -> (u16, Vec<u8>) {
+        self.nonce[0] = self.nonce[0].wrapping_add(1);
+        let nonce = self.nonce;
         let request = self
             .client
             .sign_challenge_request(
                 common(3, 2),
-                [4; 32],
+                nonce,
                 Commitment::from_request(&inner).unwrap(),
             )
             .unwrap();

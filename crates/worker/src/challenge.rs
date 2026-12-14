@@ -3,6 +3,12 @@
 //! Same semantics as the native SQLite adapter: fail-closed wall-clock reversal,
 //! deterministic replay of an identical live challenge, bounded reclaim, atomic
 //! unused -> used consumption, generation fencing and integer token buckets.
+//!
+//! The Worker keeps a bounded ring of eight slots per requester. A slot is an
+//! UPSERT target: a spent or expired slot is overwritten, but a live unused slot
+//! is never evicted. This preserves the v2 draft's per-requester bound and
+//! duplicate-request replay while avoiding the insert+delete pair (and its
+//! index updates) on every idle control exchange.
 use crate::kv::{HostError, KvHost, KvTransaction};
 use harmion_domain::NodeId;
 use harmion_node::Error;
@@ -12,9 +18,19 @@ use harmion_node::https_peer::{
 use harmion_protocol::https_peer::{Commitment, PayloadClass};
 
 const STATE_KEY: &[u8] = b"https/state";
-const CHALLENGE_PREFIX: &[u8] = b"https/challenge/";
+/// Slot-ring prefix. Rows written by the previous nonce-keyed store remain
+/// under `https/challenge/`; the new store ignores them and reclaims them in
+/// bounded batches. Keeping the prefixes distinct also makes a rollback safe:
+/// the old code never sees a slot-ring row and therefore never misparses one.
+const CHALLENGE_PREFIX: &[u8] = b"https/challenge2/";
+const LEGACY_CHALLENGE_PREFIX: &[u8] = b"https/challenge/";
 const RATE_PREFIX: &[u8] = b"https/rate/";
 const ID: usize = 32;
+const SLOTS: usize = 8;
+const SLOT_BYTES: usize = 1;
+/// client_nonce | challenge_nonce | request_hash | challenge_hash |
+/// inner_digest | class | inner_length | ttl_ms | expires_at | used.
+const RECORD_BYTES: usize = ID * 5 + 1 + 4 + 4 + 8 + 1;
 
 pub struct WorkerChallenges<H: KvHost> {
     host: H,
@@ -53,6 +69,7 @@ impl<H: KvHost> ChallengeStore for WorkerChallenges<H> {
             let mut state = WorkerState {
                 kv,
                 last_now: *last_now,
+                previous_high_water: 0,
             };
             let value = f(&mut state).map_err(|error| HostError(format!("{error:?}")))?;
             *last_now = state.last_now;
@@ -65,6 +82,10 @@ impl<H: KvHost> ChallengeStore for WorkerChallenges<H> {
 struct WorkerState<'a> {
     kv: &'a mut dyn KvTransaction,
     last_now: Option<i64>,
+    /// Durable high-water before the current clock observation. Task buckets
+    /// use it as their refill clock, so a bucket that is already full does not
+    /// need to be rewritten on every request.
+    previous_high_water: i64,
 }
 
 fn host(error: HostError) -> Error {
@@ -73,13 +94,20 @@ fn host(error: HostError) -> Error {
 fn id(bytes: &[u8]) -> Result<[u8; ID], Error> {
     bytes.try_into().map_err(|_| Error::CorruptLog)
 }
-fn challenge_key(generation: &[u8; ID], requester: NodeId, nonce: &[u8; ID]) -> Vec<u8> {
-    let mut key = Vec::with_capacity(CHALLENGE_PREFIX.len() + ID * 3);
+fn challenge_prefix(generation: &[u8; ID], requester: NodeId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(CHALLENGE_PREFIX.len() + ID * 2);
     key.extend_from_slice(CHALLENGE_PREFIX);
     key.extend_from_slice(generation);
     key.extend_from_slice(&requester.0);
-    key.extend_from_slice(nonce);
     key
+}
+fn challenge_key(generation: &[u8; ID], requester: NodeId, slot: u8) -> Vec<u8> {
+    let mut key = challenge_prefix(generation, requester);
+    key.push(slot);
+    key
+}
+fn slot_of(nonce: &[u8; ID]) -> u8 {
+    nonce[0] % SLOTS as u8
 }
 fn rate_key(scope: NodeId) -> Vec<u8> {
     let mut key = Vec::with_capacity(RATE_PREFIX.len() + ID);
@@ -88,51 +116,65 @@ fn rate_key(scope: NodeId) -> Vec<u8> {
     key
 }
 fn encode_challenge(record: &ChallengeRecord) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(178);
+    let mut bytes = Vec::with_capacity(RECORD_BYTES);
+    bytes.extend_from_slice(&record.client_nonce);
     bytes.extend_from_slice(&record.challenge_nonce);
     bytes.extend_from_slice(&record.challenge_request_hash);
     bytes.extend_from_slice(&record.challenge_hash);
+    bytes.extend_from_slice(&record.commitment.inner_digest);
     bytes.push(record.commitment.class as u8);
     bytes.extend_from_slice(&record.commitment.inner_length.to_be_bytes());
-    bytes.extend_from_slice(&record.commitment.inner_digest);
     bytes.extend_from_slice(&record.ttl_ms.to_be_bytes());
     bytes.extend_from_slice(&record.expires_at.to_be_bytes());
     bytes.push(u8::from(record.used));
+    debug_assert_eq!(bytes.len(), RECORD_BYTES);
     bytes
 }
 fn decode_challenge(
     requester: NodeId,
-    client_nonce: [u8; ID],
     generation: [u8; ID],
     bytes: &[u8],
 ) -> Result<ChallengeRecord, Error> {
-    if bytes.len() != 146 {
+    if bytes.len() != RECORD_BYTES {
         return Err(Error::CorruptLog);
     }
     Ok(ChallengeRecord {
         requester,
-        client_nonce,
+        client_nonce: id(&bytes[0..ID])?,
         generation,
-        challenge_nonce: id(&bytes[0..32])?,
-        challenge_request_hash: id(&bytes[32..64])?,
-        challenge_hash: id(&bytes[64..96])?,
+        challenge_nonce: id(&bytes[ID..ID * 2])?,
+        challenge_request_hash: id(&bytes[ID * 2..ID * 3])?,
+        challenge_hash: id(&bytes[ID * 3..ID * 4])?,
         commitment: Commitment {
-            class: match bytes[96] {
+            class: match bytes[ID * 4 + 32] {
                 0 => PayloadClass::Data,
                 1 => PayloadClass::Evidence,
                 _ => return Err(Error::CorruptLog),
             },
-            inner_length: u32::from_be_bytes(bytes[97..101].try_into().unwrap()),
-            inner_digest: id(&bytes[101..133])?,
+            inner_length: u32::from_be_bytes(bytes[ID * 4 + 33..ID * 4 + 37].try_into().unwrap()),
+            inner_digest: id(&bytes[ID * 4..ID * 4 + 32])?,
         },
-        ttl_ms: u32::from_be_bytes(bytes[133..137].try_into().unwrap()),
-        expires_at: i64::from_be_bytes(bytes[137..145].try_into().unwrap()),
-        used: match bytes[145] {
+        ttl_ms: u32::from_be_bytes(bytes[ID * 4 + 37..ID * 4 + 41].try_into().unwrap()),
+        expires_at: i64::from_be_bytes(bytes[ID * 4 + 41..ID * 4 + 49].try_into().unwrap()),
+        used: match bytes[ID * 4 + 49] {
             0 => false,
             1 => true,
             _ => return Err(Error::CorruptLog),
         },
     })
+}
+fn decode_slot_row(key: &[u8], value: &[u8]) -> Result<ChallengeRecord, Error> {
+    let base = CHALLENGE_PREFIX.len();
+    if key.len() != base + ID * 2 + SLOT_BYTES || !key.starts_with(CHALLENGE_PREFIX) {
+        return Err(Error::CorruptLog);
+    }
+    let generation = id(&key[base..base + ID])?;
+    let requester = NodeId(id(&key[base + ID..base + ID * 2])?);
+    let slot = key[base + ID * 2];
+    if usize::from(slot) >= SLOTS {
+        return Err(Error::CorruptLog);
+    }
+    decode_challenge(requester, generation, value)
 }
 
 impl WorkerState<'_> {
@@ -154,6 +196,47 @@ impl WorkerState<'_> {
         bytes.extend_from_slice(&high_water.to_be_bytes());
         self.kv.put(STATE_KEY, bytes).map_err(host)
     }
+    fn read_slots(
+        &mut self,
+        generation: [u8; ID],
+        requester: NodeId,
+    ) -> Result<[Option<ChallengeRecord>; SLOTS], Error> {
+        let prefix = challenge_prefix(&generation, requester);
+        let rows = self.kv.range(&prefix, SLOTS).map_err(host)?;
+        let mut slots: [Option<ChallengeRecord>; SLOTS] = std::array::from_fn(|_| None);
+        for (key, value) in rows {
+            if key.len() != prefix.len() + SLOT_BYTES {
+                return Err(Error::CorruptLog);
+            }
+            let index = usize::from(key[prefix.len()]);
+            if index >= SLOTS || slots[index].is_some() {
+                return Err(Error::CorruptLog);
+            }
+            slots[index] = Some(decode_challenge(requester, generation, &value)?);
+        }
+        Ok(slots)
+    }
+    fn slot_for(&mut self, record: &ChallengeRecord, now: i64) -> Result<u8, Error> {
+        let slots = self.read_slots(record.generation, record.requester)?;
+        if let Some(index) = slots.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|existing| existing.client_nonce == record.client_nonce)
+        }) {
+            return Ok(index as u8);
+        }
+        let preferred = usize::from(slot_of(&record.client_nonce));
+        for offset in 0..SLOTS {
+            let index = (preferred + offset) % SLOTS;
+            match &slots[index] {
+                None => return Ok(index as u8),
+                Some(existing) if existing.used || existing.expires_at <= now => {
+                    return Ok(index as u8);
+                }
+                Some(_) => {}
+            }
+        }
+        Err(Error::Storage("challenge slots full".into()))
+    }
 }
 
 impl ChallengeTransaction for WorkerState<'_> {
@@ -170,6 +253,7 @@ impl ChallengeTransaction for WorkerState<'_> {
                 (generation, 0)
             }
         };
+        self.previous_high_water = high_water;
         if observed_wall_micros < high_water {
             return Err(Error::ClockReversal);
         }
@@ -187,25 +271,33 @@ impl ChallengeTransaction for WorkerState<'_> {
         let Some((generation, _)) = self.read_state()? else {
             return Ok(0);
         };
+        let mut removed = 0;
+        // The nonce-keyed layout is no longer read by this store. Reclaim it in
+        // bounded batches so a deployment does not leave stale rows forever.
+        let legacy = self
+            .kv
+            .range(LEGACY_CHALLENGE_PREFIX, limit as usize)
+            .map_err(host)?;
+        for (key, _) in legacy {
+            self.kv.delete(&key).map_err(host)?;
+            removed += 1;
+        }
+        if removed >= limit {
+            return Ok(removed);
+        }
+        // Slot rows are kept while they are reusable: a spent row is overwritten
+        // by the next challenge for that requester. Only expired rows and rows
+        // from an old generation are removed here.
         let rows = self
             .kv
             .range(CHALLENGE_PREFIX, limit as usize)
             .map_err(host)?;
-        let mut removed = 0;
         for (key, value) in rows {
-            if key.len() != CHALLENGE_PREFIX.len() + ID * 3 {
-                return Err(Error::CorruptLog);
+            if removed >= limit {
+                break;
             }
-            let row_generation = id(&key[CHALLENGE_PREFIX.len()..CHALLENGE_PREFIX.len() + ID])?;
-            let record = decode_challenge(
-                NodeId(id(
-                    &key[CHALLENGE_PREFIX.len() + ID..CHALLENGE_PREFIX.len() + ID * 2]
-                )?),
-                id(&key[CHALLENGE_PREFIX.len() + ID * 2..])?,
-                row_generation,
-                &value,
-            )?;
-            if row_generation != generation || record.used || record.expires_at <= now {
+            let record = decode_slot_row(&key, &value)?;
+            if record.generation != generation || record.expires_at <= now {
                 self.kv.delete(&key).map_err(host)?;
                 removed += 1;
             }
@@ -221,25 +313,24 @@ impl ChallengeTransaction for WorkerState<'_> {
         let Some((generation, _)) = self.read_state()? else {
             return Ok(None);
         };
-        let Some(value) = self
-            .kv
-            .get(&challenge_key(&generation, requester, &client_nonce))
-            .map_err(host)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(decode_challenge(
-            requester,
-            client_nonce,
-            generation,
-            &value,
-        )?))
+        for record in self
+            .read_slots(generation, requester)?
+            .into_iter()
+            .flatten()
+        {
+            if record.client_nonce == client_nonce {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
     }
 
     fn insert_challenge(&mut self, record: &ChallengeRecord) -> Result<(), Error> {
+        let now = self.last_now.unwrap_or(0);
+        let slot = self.slot_for(record, now)?;
         self.kv
             .put(
-                &challenge_key(&record.generation, record.requester, &record.client_nonce),
+                &challenge_key(&record.generation, record.requester, slot),
                 encode_challenge(record),
             )
             .map_err(host)
@@ -266,14 +357,23 @@ impl ChallengeTransaction for WorkerState<'_> {
         let Some((generation, _)) = self.read_state()? else {
             return Ok(0);
         };
+        let now = self.last_now.unwrap_or(0);
         let mut prefix = CHALLENGE_PREFIX.to_vec();
         prefix.extend_from_slice(&generation);
         if let Some(requester) = requester {
             prefix.extend_from_slice(&requester.0);
         }
-        // Caps are at most 256 rows; the bound keeps counting predictable.
+        // Caps are at most 256 live rows. Spent rows do not count: they are
+        // reusable slots, not new allocations.
         let rows = self.kv.range(&prefix, 512).map_err(host)?;
-        Ok(rows.len() as u64)
+        let mut live = 0;
+        for (key, value) in rows {
+            let record = decode_slot_row(&key, &value)?;
+            if !record.used && record.expires_at > now {
+                live += 1;
+            }
+        }
+        Ok(live)
     }
 
     fn take_rate(
@@ -288,22 +388,27 @@ impl ChallengeTransaction for WorkerState<'_> {
         }
         let key = rate_key(scope);
         let capacity = burst.saturating_mul(1_000_000);
-        let tokens = match self.kv.get(&key).map_err(host)? {
+        let stored = match self.kv.get(&key).map_err(host)? {
             Some(bytes) if bytes.len() == 16 => {
-                let stored = i64::from_be_bytes(bytes[..8].try_into().unwrap());
-                let updated = i64::from_be_bytes(bytes[8..].try_into().unwrap());
-                stored
-                    .saturating_add(
-                        refill_per_second.saturating_mul(now.saturating_sub(updated).max(0)),
-                    )
-                    .min(capacity)
+                Some(i64::from_be_bytes(bytes[..8].try_into().unwrap()))
             }
             Some(_) => return Err(Error::CorruptLog),
-            None => capacity,
+            None => None,
         };
+        let elapsed = now.saturating_sub(self.previous_high_water).max(0);
+        let tokens = stored
+            .unwrap_or(capacity)
+            .saturating_add(refill_per_second.saturating_mul(elapsed))
+            .min(capacity);
         let cost = 1_000_000;
         let allowed = tokens >= cost;
         let remaining = tokens.saturating_sub(cost);
+        if stored == Some(remaining) {
+            // The durable high-water is already the refill clock, so this row
+            // would be identical in effect. At a steady 30-second cadence the
+            // bucket refills to the same post-consumption value every time.
+            return Ok(allowed);
+        }
         let mut bytes = Vec::with_capacity(16);
         bytes.extend_from_slice(&remaining.to_be_bytes());
         bytes.extend_from_slice(&now.to_be_bytes());
@@ -315,13 +420,15 @@ impl ChallengeTransaction for WorkerState<'_> {
         &mut self,
         random: &mut dyn FnMut() -> Result<[u8; 32], Error>,
     ) -> Result<[u8; 32], Error> {
-        loop {
-            let rows = self.kv.range(CHALLENGE_PREFIX, 128).map_err(host)?;
-            if rows.is_empty() {
-                break;
-            }
-            for (key, _) in rows {
-                self.kv.delete(&key).map_err(host)?;
+        for prefix in [CHALLENGE_PREFIX, LEGACY_CHALLENGE_PREFIX] {
+            loop {
+                let rows = self.kv.range(prefix, 128).map_err(host)?;
+                if rows.is_empty() {
+                    break;
+                }
+                for (key, _) in rows {
+                    self.kv.delete(&key).map_err(host)?;
+                }
             }
         }
         let generation = random()?;
