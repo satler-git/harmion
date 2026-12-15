@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Folio — Dialog をやめた後の編集 UI</title>
+<style>
+  :root{
+    --page:#101014; --surface1:#1a1a20; --surface2:#232330; --surface3:#2c2c3a;
+    --on:#e8e6ec; --onvar:#b9b5c6; --body:#dad7e2; --outline:#8e8a9b; --outlinevar:#3a3746;
+    --primary:#d3bbff; --primary-container:#4c3b78; --on-primary-container:#e9ddff; --error:#ffb4ab;
+    --hairline:rgba(255,255,255,.08);
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:#0b0b0e;color:var(--on);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans JP","Hiragino Sans",sans-serif;-webkit-font-smoothing:antialiased}
+  .page{max-width:1360px;margin:0 auto;padding:40px 24px 80px}
+  .kicker{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--outline);font-weight:600;margin-bottom:10px}
+  h1{font-size:28px;line-height:1.25;letter-spacing:-.02em;margin:0 0 10px}
+  .lead{color:var(--onvar);font-size:13px;line-height:1.8;max-width:840px;margin:0}
+  .lead a{color:var(--primary);text-decoration:none;border-bottom:1px solid rgba(211,187,255,.4)}
+  .summary{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+  .stat{display:flex;align-items:baseline;gap:7px;padding:8px 12px;border:1px solid #2a2834;border-radius:999px;background:#121217;color:var(--onvar);font-size:11.5px}
+  .stat b{font-size:14px;color:var(--on);font-weight:650}
+  .section{margin-top:54px}
+  .section-head{display:flex;align-items:baseline;gap:12px;border-bottom:1px solid #24222d;padding-bottom:10px;margin-bottom:22px}
+  .section-num{font-family:var(--mono);font-size:11px;color:var(--outline)}
+  .section-head h2{font-size:17px;letter-spacing:-.01em;margin:0;font-weight:650}
+  .section-head .count{margin-left:auto;font-size:11px;color:var(--outline);text-align:right}
+  .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;align-items:start}
+  @media(max-width:1320px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media(max-width:860px){.grid{grid-template-columns:1fr}}
+  .card{min-width:0;background:#121217;border:1px solid #24222d;border-radius:22px;padding:14px 14px 16px}
+  .card-head{display:flex;align-items:center;gap:8px;margin:1px 2px 12px;min-height:22px}
+  .card-head .idx{font-family:var(--mono);font-size:10px;color:var(--outline);flex:none}
+  .card-head h3{font-size:12.5px;font-weight:650;line-height:1.35;margin:0;flex:1;min-width:0}
+  .kind{flex:none;font-size:9px;letter-spacing:.03em;color:var(--onvar);border:1px solid #363342;border-radius:999px;padding:2px 7px;white-space:nowrap}
+  .kind.k-flow{border-color:#5a3f67;background:#261d2c;color:#e2ceff}
+  .kind.k-inline{border-color:#2f4b49;background:#162221;color:#a8d8d1}
+  .kind.k-screen{border-color:#4d4831;background:#211f15;color:#d9ce9e}
+  .phone{width:380px;max-width:100%;margin:0 auto;padding:9px;background:#050507;border:1px solid #2b2936;border-radius:30px;box-shadow:0 22px 48px rgba(0,0,0,.45),inset 0 0 0 1px rgba(255,255,255,.02)}
+  .screen{position:relative;width:360px;height:640px;border-radius:21px;overflow:hidden;background:var(--page);color:var(--on)}
+  .meta{margin:12px 2px 0;font-size:10.5px;line-height:1.65;color:var(--onvar)}
+  .meta p{margin:5px 0 0}
+  .meta .src{display:block;margin-top:7px;font-family:var(--mono);font-size:9.5px;color:var(--outline);word-break:break-word}
+  .meta b{color:var(--on);font-weight:550}
+
+  /* shared screen chrome */
+  .topbar{height:52px;display:flex;align-items:center;padding:4px 8px;flex:none;color:var(--on)}
+  .iconbtn{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;color:currentColor;flex:none}
+  .iconbtn svg{width:22px;height:22px}
+  .topbar .spacer{flex:1}
+  .topbar .bar-title{font-size:15px;line-height:20px;font-weight:600;padding-left:4px;color:var(--on);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--primary);flex:none;margin-right:16px}
+  .body{padding:4px 20px}
+  .title{font-size:26px;line-height:33px;font-weight:700;letter-spacing:-.01em;color:var(--on);margin:2px 0 4px}
+  .date{font-size:11px;line-height:18px;color:var(--onvar);margin-bottom:8px}
+  .text{font-size:15px;line-height:28px;color:var(--body);margin:10px 0}
+  .inline-title{font-size:26px;line-height:33px;font-weight:700;letter-spacing:-.01em;color:var(--on);padding-top:2px;white-space:nowrap}
+  .cursor{display:inline-block;width:2px;height:1.05em;background:var(--primary);vertical-align:-3px;margin-left:1px}
+
+  .flnav{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);display:flex;align-items:center;gap:0;padding:4px 6px;border-radius:999px;background:var(--surface2);box-shadow:0 8px 24px rgba(0,0,0,.5)}
+  .flnav > span{width:42px;height:42px;border-radius:50%;display:grid;place-items:center;color:var(--onvar);font-size:15px;flex:none}
+  .flnav > span svg{width:20px;height:20px}
+  .flnav .off{color:var(--outline)}
+  .flnav .tabs{font-size:11px;font-weight:600;color:var(--on)}
+  .flnav .tabs i{display:grid;place-items:center;width:22px;height:18px;border:1.5px solid currentColor;border-radius:5px;font-style:normal;padding-bottom:2px}
+  .flnav .menu{color:var(--onvar)}
+
+  /* keyboard */
+  .kb{position:absolute;left:0;right:0;bottom:0;height:208px;z-index:4;background:#e9e6ed;color:#333;padding:6px 6px 0}
+  .kb-strip{height:30px;display:flex;align-items:center;justify-content:space-between;padding:0 8px;font-size:11px;color:#4a4750}
+  .kb-strip .kbic{display:flex;gap:15px;font-size:15px}
+  .kb-keys{display:flex;flex-direction:column;gap:5px;margin-top:2px}
+  .kb-row{display:flex;gap:4px}
+  .key{flex:1;height:33px;border-radius:7px;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.2);display:grid;place-items:center;font-size:14px;color:#222}
+  .kb-row.bottom .key.small{flex:1.35;font-size:11px}
+  .kb-row.bottom .key.wide{flex:4.5}
+  .kb-row.bottom .key.done{flex:1.5;background:var(--primary);color:#2e1a57;font-size:11px;font-weight:600}
+  .kb-nav{height:16px;display:grid;place-items:center;color:#5a5660;font-size:13px;margin-top:1px}
+
+  /* template chooser */
+  .tsearch{margin:4px 16px 6px;height:48px;border-radius:26px;background:var(--surface2);display:flex;align-items:center;gap:10px;padding:0 14px;color:var(--outline)}
+  .tsearch svg{width:18px;height:18px;flex:none}
+  .tsearch .hint{font-size:15px;line-height:20px;color:var(--outline)}
+  .tlist{overflow:hidden}
+  .tplrow{padding:11px 20px;border-bottom:1px solid var(--hairline)}
+  .tname{font-size:15px;line-height:21px;font-weight:550;color:var(--on);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tprev{font-size:12.5px;line-height:18px;color:var(--onvar);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+  /* template-generated page body */
+  .doc-h2{font-size:18px;line-height:26px;font-weight:700;color:var(--on);margin:12px 0 0}
+  .doc-p{font-size:15px;line-height:28px;color:var(--body);margin:4px 0}
+
+  /* properties */
+  .props{margin-top:6px}
+  .props-head{display:flex;align-items:center;height:30px;color:var(--onvar);font-size:11px;line-height:16px;font-weight:600;letter-spacing:.07em}
+  .props-head .chev{margin-left:auto;width:18px;height:18px;color:var(--outline)}
+  .props-panel{margin-top:2px;border:1px solid var(--outlinevar);border-radius:10px;background:var(--surface1);overflow:hidden}
+  .prow{display:flex;align-items:center;min-height:44px;padding:10px 8px 10px 12px}
+  .prow + .prow,.padd{border-top:1px solid var(--hairline)}
+  .pkey{flex:.38;min-width:0;padding-right:10px;font-size:12px;line-height:18px;color:var(--onvar);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .pval{flex:.62;min-width:0;font-size:13px;line-height:19px;color:var(--on);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .prow .chev{width:18px;height:18px;flex:none;color:var(--outline);margin-left:6px}
+  .prow.editing{gap:10px;padding:6px 8px 6px 12px}
+  .ifield{display:flex;align-items:center;min-width:0;min-height:30px;padding-bottom:1px;border-bottom:1px solid var(--outlinevar)}
+  .ifield.ik{flex:0 0 32%}
+  .ifield.value{flex:1}
+  .ifield.focused{border-bottom:1.5px solid var(--primary)}
+  .ifield .ig{min-width:0;font-size:13px;line-height:19px;color:var(--on);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ifield.ik .ig{font-size:12px;color:var(--onvar)}
+  .pedit-del{flex:none;padding:6px 2px;font-size:12px;line-height:18px;color:var(--error);white-space:nowrap}
+  .padd{display:flex;align-items:center;gap:8px;padding:11px 12px;font-size:12px;line-height:16px;color:var(--primary)}
+  .padd svg{width:16px;height:16px;flex:none}
+
+  /* table in place */
+  .tablewrap{margin-top:8px;border:1px solid var(--outlinevar);border-radius:10px;overflow:hidden}
+  .trow{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+  .trow + .trow{border-top:1px solid rgba(255,255,255,.11)}
+  .trow.head + .trow{border-top:1px solid #5c586e}
+  .tcell{min-width:0;padding:7px 10px;font-size:13px;line-height:20px;color:var(--body);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tcell + .tcell{border-left:1px solid rgba(255,255,255,.11)}
+  .tcell:first-child + .tcell{border-left:1px solid #5c586e}
+  .trow.head .tcell{color:var(--on);font-weight:600}
+  .tcell.active{border-radius:4px;background:var(--surface1);box-shadow:inset 0 0 0 1.5px var(--primary);color:var(--on)}
+  .tbar{position:absolute;left:0;right:0;bottom:208px;height:48px;z-index:5;display:flex;align-items:center;gap:2px;padding:0 8px;background:var(--surface1);box-shadow:0 8px 18px rgba(0,0,0,.4)}
+  .tact{padding:8px 8px;font-size:13px;line-height:18px;color:var(--primary);white-space:nowrap}
+  .tbar .more{margin-left:auto;padding:0 10px;font-size:18px;line-height:24px;color:var(--onvar)}
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div class="kicker">Folio Android · 2026-12-15</div>
+    <h1>Dialog をやめた後の編集 UI</h1>
+    <p class="lead">新規作成、テンプレート選択、プロパティ、表の編集を Dialog なしにした案。色・寸法・文字は既存の Folio に合わせ、操作の置き場所だけを変えている。現行の Dialog 一覧は <a href="dialogs.html">dialogs.html</a>。</p>
+    <div class="summary">
+      <span class="stat"><b>7</b> 画面</span>
+      <span class="stat"><b>4</b> 作成</span>
+      <span class="stat"><b>3</b> 編集</span>
+      <span class="stat"><b>0</b> Dialog</span>
+    </div>
+  </header>
+
+  <section class="section">
+    <div class="section-head">
+      <span class="section-num">01</span>
+      <h2>作成</h2>
+      <span class="count">タイトルを先に聞かない・作ってからタイトルを直す</span>
+    </div>
+    <div class="grid">
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">01</span>
+          <h3>新しいページ</h3>
+          <span class="kind k-flow">即作成</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="topbar">
+            <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+            <span class="spacer"></span><span class="dot"></span>
+          </div>
+          <div class="body">
+            <div class="title">新しいページ</div>
+            <div class="date">12月15日</div>
+          </div>
+          <div class="flnav">
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+            <span class="off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span>
+            <span class="off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.07 0l2.3-2.3a5 5 0 0 0-7.07-7.07L11 4.94M14 11a5 5 0 0 0-7.07 0l-2.3 2.3a5 5 0 0 0 7.07 7.07L13 19.06"/></svg></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg></span>
+            <span class="tabs"><i>1</i></span>
+            <span class="menu">⋮</span>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>操作</b> 新規ページを押した瞬間に、タイトル入力を挟まずこのページを作って開く。タイトルは「新しいページ」のまま。タップするとその場で編集できる。同名のページは ID で区別するので許す。</p>
+          <span class="src">CreatePageDialog を廃止</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">02</span>
+          <h3>タイトルをタップ</h3>
+          <span class="kind k-inline">インライン</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="topbar">
+            <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+            <span class="spacer"></span><span class="dot"></span>
+          </div>
+          <div class="body">
+            <div class="inline-title">新しいページ<span class="cursor"></span></div>
+            <div class="date">12月15日</div>
+          </div>
+          <div class="kb">
+            <div class="kb-strip"><span>⌨</span><span class="kbic"><span>⌕</span><span>☺</span><span>GIF</span><span>☰</span><span>⚙</span><span>◐</span><span>●</span></span></div>
+            <div class="kb-keys">
+              <div class="kb-row"><span class="key">q</span><span class="key">w</span><span class="key">e</span><span class="key">r</span><span class="key">t</span><span class="key">y</span><span class="key">u</span><span class="key">i</span><span class="key">o</span><span class="key">p</span></div>
+              <div class="kb-row"><span class="key">a</span><span class="key">s</span><span class="key">d</span><span class="key">f</span><span class="key">g</span><span class="key">h</span><span class="key">j</span><span class="key">k</span><span class="key">l</span></div>
+              <div class="kb-row"><span class="key">⇧</span><span class="key">z</span><span class="key">x</span><span class="key">c</span><span class="key">v</span><span class="key">b</span><span class="key">n</span><span class="key">m</span><span class="key">⌫</span></div>
+              <div class="kb-row bottom"><span class="key small">?123</span><span class="key small">,</span><span class="key wide">　</span><span class="key small">.</span><span class="key done">完了</span></div>
+            </div>
+            <div class="kb-nav">⌄</div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>操作</b> ページの見出しそのものが入力欄になる。保存ボタンは置かず、IME の完了 / フォーカスを外す / 戻るで確定する。空なら元のタイトルに戻る。</p>
+          <span class="src">InlineTitleEditor（ページ内）</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">03</span>
+          <h3>テンプレートから作る</h3>
+          <span class="kind k-screen">全画面</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="topbar">
+            <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+            <span class="bar-title">テンプレートから作る</span>
+          </div>
+          <div class="tsearch">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+            <span class="hint">テンプレートを検索</span>
+          </div>
+          <div class="tlist">
+            <div class="tplrow"><div class="tname">会議メモ</div><div class="tprev">決定事項と次回までの宿題</div></div>
+            <div class="tplrow"><div class="tname">買い物リスト</div><div class="tprev">品物、数量、担当</div></div>
+            <div class="tplrow"><div class="tname">読書メモ</div><div class="tprev">書名、引用、感想</div></div>
+            <div class="tplrow"><div class="tname">週次レビュー</div><div class="tprev">今週やったことと来週やること</div></div>
+            <div class="tplrow"><div class="tname">デイリー</div><div class="tprev">今日やったことと明日やること</div></div>
+            <div class="tplrow"><div class="tname">レシピ</div><div class="tprev">材料と手順</div></div>
+            <div class="tplrow"><div class="tname">旅行の計画</div><div class="tprev">日程、持ち物、行き先</div></div>
+            <div class="tplrow"><div class="tname">プロジェクト</div><div class="tprev">目的、タスク、期限</div></div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>操作</b> 下部メニューの「テンプレートから作る」から開く。Dialog ではなく全画面の一覧にして、検索とスクロールで数が増えても選べるようにする。行をタップすると、その場で新しいページを作って開く。</p>
+          <span class="src">TemplatePickerDialog を廃止</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">04</span>
+          <h3>テンプレートから作成直後</h3>
+          <span class="kind k-flow">即作成</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="topbar">
+            <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+            <span class="spacer"></span><span class="dot"></span>
+          </div>
+          <div class="body">
+            <div class="title">会議メモ</div>
+            <div class="date">12月15日</div>
+            <div class="doc-h2">決定事項</div>
+            <div class="doc-h2" style="margin-top:18px">次回までの宿題</div>
+          </div>
+          <div class="flnav">
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+            <span class="off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span>
+            <span class="off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.07 0l2.3-2.3a5 5 0 0 0-7.07-7.07L11 4.94M14 11a5 5 0 0 0-7.07 0l-2.3 2.3a5 5 0 0 0 7.07 7.07L13 19.06"/></svg></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg></span>
+            <span class="tabs"><i>1</i></span>
+            <span class="menu">⋮</span>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>操作</b> 仮タイトルはテンプレート名。本文はテンプレートから生成される。タイトルはタップしてその場で編集する。テンプレートの <b>{title}</b> は作成時の仮タイトルで展開される。</p>
+          <span class="src">TemplatePickerDialog の置き換え後の流れ</span>
+        </div>
+      </article>
+
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <span class="section-num">02</span>
+      <h2>編集</h2>
+      <span class="count">ページを離れず、その場で直す</span>
+    </div>
+    <div class="grid">
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">05</span>
+          <h3>プロパティ（一覧）</h3>
+          <span class="kind k-inline">インライン</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="topbar">
+            <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+            <span class="spacer"></span><span class="dot"></span>
+          </div>
+          <div class="body">
+            <div class="title">Harmion の設計メモ</div>
+            <div class="date">12月14日</div>
+            <div class="props">
+              <div class="props-head"><span>プロパティ 2</span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 15l6-6 6 6"/></svg></div>
+              <div class="props-panel">
+                <div class="prow">
+                  <div class="pkey">status</div><div class="pval">読書中</div>
+                  <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg>
+                </div>
+                <div class="prow">
+                  <div class="pkey">rating</div><div class="pval">5</div>
+                  <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg>
+                </div>
+                <div class="padd"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>プロパティを追加</div>
+              </div>
+            </div>
+            <div class="text" style="margin-top:14px">同期の境界を <span style="color:var(--primary);text-decoration:underline;text-underline-offset:3px">[[ToDo]]</span> にまとめる。</div>
+          </div>
+          <div class="flnav">
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+            <span class="off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span>
+            <span class="off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.07 0l2.3-2.3a5 5 0 0 0-7.07-7.07L11 4.94M14 11a5 5 0 0 0-7.07 0l-2.3 2.3a5 5 0 0 0 7.07 7.07L13 19.06"/></svg></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg></span>
+            <span class="tabs"><i>1</i></span>
+            <span class="menu">⋮</span>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>操作</b> プロパティはページの一部のまま。行をタップするとその場で編集に入る。追加は一覧の末尾の「プロパティを追加」から。ページメニューの「プロパティを追加」もここを開く。</p>
+          <span class="src">AttributeDialog を廃止</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">06</span>
+          <h3>プロパティ（編集中）</h3>
+          <span class="kind k-inline">インライン</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="topbar">
+            <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+            <span class="spacer"></span><span class="dot"></span>
+          </div>
+          <div class="body">
+            <div class="title">Harmion の設計メモ</div>
+            <div class="date">12月14日</div>
+            <div class="props">
+              <div class="props-head"><span>プロパティ 2</span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 15l6-6 6 6"/></svg></div>
+              <div class="props-panel">
+                <div class="prow editing">
+                  <div class="ifield ik"><span class="ig">status</span></div>
+                  <div class="ifield value focused"><span class="ig">読書中<span class="cursor"></span></span></div>
+                  <span class="pedit-del">削除</span>
+                </div>
+                <div class="prow">
+                  <div class="pkey">rating</div><div class="pval">5</div>
+                  <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg>
+                </div>
+                <div class="padd"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>プロパティを追加</div>
+              </div>
+            </div>
+          </div>
+          <div class="kb">
+            <div class="kb-strip"><span>⌨</span><span class="kbic"><span>⌕</span><span>☺</span><span>GIF</span><span>☰</span><span>⚙</span><span>◐</span><span>●</span></span></div>
+            <div class="kb-keys">
+              <div class="kb-row"><span class="key">q</span><span class="key">w</span><span class="key">e</span><span class="key">r</span><span class="key">t</span><span class="key">y</span><span class="key">u</span><span class="key">i</span><span class="key">o</span><span class="key">p</span></div>
+              <div class="kb-row"><span class="key">a</span><span class="key">s</span><span class="key">d</span><span class="key">f</span><span class="key">g</span><span class="key">h</span><span class="key">j</span><span class="key">k</span><span class="key">l</span></div>
+              <div class="kb-row"><span class="key">⇧</span><span class="key">z</span><span class="key">x</span><span class="key">c</span><span class="key">v</span><span class="key">b</span><span class="key">n</span><span class="key">m</span><span class="key">⌫</span></div>
+              <div class="kb-row bottom"><span class="key small">?123</span><span class="key small">,</span><span class="key wide">　</span><span class="key small">.</span><span class="key done">完了</span></div>
+            </div>
+            <div class="kb-nav">⌄</div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>操作</b> 一覧の行はそのまま。キーと値の文字が入力欄になり、フォーカス中の欄だけ下線が付く。保存ボタンは置かず、フォーカスを外す / IME の完了で確定する。キーが空なら破棄。削除は編集中の行だけに出す。追加も同じ行に2つの入力欄を出す。</p>
+          <span class="src">AttributeDialog を廃止</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">07</span>
+          <h3>表（セルを直接編集）</h3>
+          <span class="kind k-inline">インライン</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="topbar">
+            <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+            <span class="spacer"></span><span class="dot"></span>
+          </div>
+          <div class="body">
+            <div class="title">買い物</div>
+            <div class="date">12月15日</div>
+            <div class="text" style="margin-top:4px">週末に買うもの。</div>
+            <div class="tablewrap">
+              <div class="trow head"><div class="tcell">品物</div><div class="tcell">数量</div><div class="tcell">担当</div></div>
+              <div class="trow"><div class="tcell">牛乳</div><div class="tcell active">2<span class="cursor"></span></div><div class="tcell">二郎</div></div>
+              <div class="trow"><div class="tcell">卵</div><div class="tcell">1</div><div class="tcell">花子</div></div>
+              <div class="trow"><div class="tcell">パン</div><div class="tcell">1</div><div class="tcell">二郎</div></div>
+            </div>
+          </div>
+          <div class="tbar">
+            <span class="tact">＋行</span>
+            <span class="tact">−行</span>
+            <span class="tact">＋列</span>
+            <span class="tact">−列</span>
+            <span class="more">⋯</span>
+          </div>
+          <div class="kb">
+            <div class="kb-strip"><span>⌨</span><span class="kbic"><span>⌕</span><span>☺</span><span>GIF</span><span>☰</span><span>⚙</span><span>◐</span><span>●</span></span></div>
+            <div class="kb-keys">
+              <div class="kb-row"><span class="key">q</span><span class="key">w</span><span class="key">e</span><span class="key">r</span><span class="key">t</span><span class="key">y</span><span class="key">u</span><span class="key">i</span><span class="key">o</span><span class="key">p</span></div>
+              <div class="kb-row"><span class="key">a</span><span class="key">s</span><span class="key">d</span><span class="key">f</span><span class="key">g</span><span class="key">h</span><span class="key">j</span><span class="key">k</span><span class="key">l</span></div>
+              <div class="kb-row"><span class="key">⇧</span><span class="key">z</span><span class="key">x</span><span class="key">c</span><span class="key">v</span><span class="key">b</span><span class="key">n</span><span class="key">m</span><span class="key">⌫</span></div>
+              <div class="kb-row bottom"><span class="key small">?123</span><span class="key small">,</span><span class="key wide">　</span><span class="key small">.</span><span class="key done">完了</span></div>
+            </div>
+            <div class="kb-nav">⌄</div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>操作</b> 閲覧時は今の表のまま。セルをタップするとその場で編集を始め、IME 上のバーが表操作（＋行 / −行 / ＋列 / −列 / ⋯）に変わる。列の配置は ⋯ にまとめる。表を編集する Dialog は開かない。表の中の、ヘッダー下の横線と最初の列の右の縦線を強く、他の罫線は薄くする。</p>
+          <span class="src">TableEditorDialog を廃止</span>
+        </div>
+      </article>
+
+    </div>
+  </section>
+</div>
+</body>
+</html>

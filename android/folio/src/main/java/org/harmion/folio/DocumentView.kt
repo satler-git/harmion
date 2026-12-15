@@ -247,92 +247,71 @@ internal fun TableWidget(
     index: LinkIndex,
     onOpen: (String) -> Unit,
     onVisibleRow: ((Int, String?) -> Unit)? = null,
-    onEdit: (() -> Unit)? = null,
 ) {
     val resolve: (String) -> Page? = { target -> index.resolve(target)?.let(index::page) }
     val columns = block.rows.maxOfOrNull { it.cells.size } ?: 0
-    Column(modifier = Modifier.fillMaxWidth()) {
-        val edit = onEdit
-        if (edit != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                horizontalArrangement = Arrangement.End,
-            ) {
-                Text(
-                    text = stringResource(R.string.action_edit_table),
-                    color = FolioColors.Primary,
-                    fontSize = 12.sp,
-                    modifier =
-                        Modifier
-                            .clickable(role = Role.Button, onClick = edit)
-                            .padding(horizontal = 4.dp, vertical = 6.dp),
-                )
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp)
+                .border(1.dp, FolioColors.OutlineVariant, RoundedCornerShape(10.dp)),
+    ) {
+        block.rows.forEachIndexed { rowIndex, row ->
+            if (rowIndex > 0) {
+                HorizontalDivider(color = if (rowIndex == 1) TableStrongLine else TableSoftLine)
             }
-        }
-        Column(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .padding(top = if (edit == null) 8.dp else 0.dp, bottom = 8.dp)
-                    .border(1.dp, FolioColors.OutlineVariant, RoundedCornerShape(10.dp)),
-        ) {
-            block.rows.forEachIndexed { rowIndex, row ->
-                if (rowIndex > 0) {
-                    HorizontalDivider(color = FolioColors.OutlineVariant)
-                }
-                Row(
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .then(if (onVisibleRow == null) Modifier else Modifier.onGloballyPositioned { coordinates ->
-                                val excerpt = if (coordinates.boundsInWindow().height > 0f) {
-                                    row.cells.joinToString("  ") { unescapeTableCell(it.text) }.trim()
-                                } else null
-                                onVisibleRow(rowIndex, excerpt)
-                            })
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                ) {
-                    for (cellIndex in 0 until columns) {
-                        if (cellIndex > 0) {
-                            Spacer(Modifier.width(8.dp))
-                        }
-                        val text =
-                            row.cells
-                                .getOrNull(cellIndex)
-                                ?.text
-                                ?.let(::unescapeTableCell)
-                                .orEmpty()
-                        Text(
-                            text =
-                                if (text.isEmpty()) {
-                                    AnnotatedString(" ")
-                                } else {
-                                    inlineText(text, resolve, onOpen)
-                                },
-                            color =
-                                if (rowIndex == 0) {
-                                    FolioColors.OnSurface
-                                } else {
-                                    FolioColors.BodyText
-                                },
-                            fontWeight =
-                                if (rowIndex == 0) {
-                                    FontWeight.SemiBold
-                                } else {
-                                    FontWeight.Normal
-                                },
-                            fontSize = 13.sp,
-                            lineHeight = 20.sp,
-                            textAlign = tableAlign(block.align.getOrNull(cellIndex)),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .then(if (onVisibleRow == null) Modifier else Modifier.onGloballyPositioned { coordinates ->
+                            val excerpt = if (coordinates.boundsInWindow().height > 0f) {
+                                row.cells.joinToString("  ") { unescapeTableCell(it.text) }.trim()
+                            } else null
+                            onVisibleRow(rowIndex, excerpt)
+                        }),
+            ) {
+                for (cellIndex in 0 until columns) {
+                    val text =
+                        row.cells
+                            .getOrNull(cellIndex)
+                            ?.text
+                            ?.let(::unescapeTableCell)
+                            .orEmpty()
+                    Text(
+                        text =
+                            if (text.isEmpty()) {
+                                AnnotatedString(" ")
+                            } else {
+                                inlineText(text, resolve, onOpen)
+                            },
+                        color =
+                            if (rowIndex == 0) {
+                                FolioColors.OnSurface
+                            } else {
+                                FolioColors.BodyText
+                            },
+                        fontWeight =
+                            if (rowIndex == 0) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Normal
+                            },
+                        fontSize = 13.sp,
+                        lineHeight = 20.sp,
+                        textAlign = tableAlign(block.align.getOrNull(cellIndex)),
+                        modifier =
+                            Modifier
+                                .weight(1f)
+                                .tableColumnDivider(cellIndex)
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                    )
                 }
             }
         }
     }
 }
-
 private fun tableAlign(alignment: TableAlignment?): TextAlign =
     when (alignment) {
         TableAlignment.LEFT -> TextAlign.Start

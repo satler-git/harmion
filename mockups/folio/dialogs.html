@@ -1,0 +1,1022 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Folio — Dialog 一覧</title>
+<style>
+  :root{
+    --page:#101014; --surface1:#1a1a20; --surface2:#232330; --surface3:#2c2c3a;
+    --on:#e8e6ec; --onvar:#b9b5c6; --body:#dad7e2; --outline:#8e8a9b; --outlinevar:#3a3746;
+    --primary:#d3bbff; --primary-container:#4c3b78; --on-primary-container:#e9ddff; --error:#ffb4ab;
+    --hairline:rgba(255,255,255,.08); --alert:#2b2930;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:#0b0b0e;color:var(--on);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans JP","Hiragino Sans",sans-serif;-webkit-font-smoothing:antialiased}
+  .page{max-width:1360px;margin:0 auto;padding:40px 24px 80px}
+  .kicker{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--outline);font-weight:600;margin-bottom:10px}
+  h1{font-size:28px;line-height:1.25;letter-spacing:-.02em;margin:0 0 10px}
+  .lead{color:var(--onvar);font-size:13px;line-height:1.8;max-width:840px;margin:0}
+  .lead code{font-family:var(--mono);font-size:11.5px;color:var(--on)}
+  .lead a{color:var(--primary);text-decoration:none;border-bottom:1px solid rgba(211,187,255,.4)}
+  .summary{display:flex;flex-wrap:wrap;gap:10px;margin:22px 0 0}
+  .stat{display:flex;align-items:baseline;gap:7px;padding:8px 12px;border:1px solid #2a2834;border-radius:999px;background:#121217;color:var(--onvar);font-size:11.5px}
+  .stat b{font-size:14px;color:var(--on);font-weight:650}
+  .topnav{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
+  .topnav a{color:var(--onvar);text-decoration:none;font-size:11.5px;padding:6px 10px;border-radius:8px;background:#14141a;border:1px solid #24222d}
+  .topnav a:hover{color:var(--on);border-color:#3d394d}
+  .section{margin-top:54px;scroll-margin-top:24px}
+  .section-head{display:flex;align-items:baseline;gap:12px;border-bottom:1px solid #24222d;padding-bottom:10px;margin-bottom:22px}
+  .section-num{font-family:var(--mono);font-size:11px;color:var(--outline)}
+  .section-head h2{font-size:17px;letter-spacing:-.01em;margin:0;font-weight:650}
+  .section-head .count{margin-left:auto;font-size:11px;color:var(--outline)}
+  .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;align-items:start}
+  @media(max-width:1320px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media(max-width:860px){.grid{grid-template-columns:1fr}}
+  .card{min-width:0;background:#121217;border:1px solid #24222d;border-radius:22px;padding:14px 14px 16px}
+  .card-head{display:flex;align-items:center;gap:8px;margin:1px 2px 12px;min-height:22px}
+  .card-head .idx{font-family:var(--mono);font-size:10px;color:var(--outline);flex:none}
+  .card-head h3{font-size:12.5px;font-weight:650;line-height:1.35;margin:0;flex:1;min-width:0}
+  .kind{flex:none;font-size:9px;letter-spacing:.03em;color:var(--onvar);border:1px solid #363342;border-radius:999px;padding:2px 7px;white-space:nowrap}
+  .kind.k-alert{border-color:#3b3745;background:#23222b}
+  .kind.k-full{border-color:#5a3f67;background:#261d2c;color:#e2ceff}
+  .kind.k-sheet{border-color:#2f4b49;background:#162221;color:#a8d8d1}
+  .kind.k-menu{border-color:#4d4831;background:#211f15;color:#d9ce9e}
+  .flag{display:inline-block;font-size:9.5px;line-height:1.4;border-radius:5px;padding:2px 6px;margin-right:5px;color:#ffb4ab;background:#351c1e;border:1px solid #5d2e2e;vertical-align:1px}
+  .phone{width:380px;max-width:100%;margin:0 auto;padding:9px;background:#050507;border:1px solid #2b2936;border-radius:30px;box-shadow:0 22px 48px rgba(0,0,0,.45),inset 0 0 0 1px rgba(255,255,255,.02)}
+  .screen{position:relative;width:360px;height:640px;border-radius:21px;overflow:hidden;background:var(--page);color:var(--on)}
+  .scrim{position:absolute;inset:0;background:rgba(0,0,0,.56);z-index:4}
+  .meta{margin:12px 2px 0;font-size:10.5px;line-height:1.65;color:var(--onvar)}
+  .meta p{margin:5px 0 0}
+  .meta .src{display:block;margin-top:7px;font-family:var(--mono);font-size:9.5px;color:var(--outline);word-break:break-word}
+  .meta b{color:var(--on);font-weight:550}
+
+  /* shared screen chrome */
+  .pb{position:absolute;inset:0;display:flex;flex-direction:column}
+  .topbar{height:52px;display:flex;align-items:center;padding:4px 8px;flex:none;color:var(--on)}
+  .iconbtn{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;color:currentColor;flex:none}
+  .iconbtn svg{width:22px;height:22px}
+  .topbar .spacer{flex:1}
+  .topbar .smalltitle{font-size:15px;font-weight:600;padding-left:8px;color:var(--on)}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--primary);flex:none;margin-right:14px}
+  .pb-body{padding:4px 20px;flex:1;overflow:hidden}
+  .pb-title{font-size:26px;font-weight:700;line-height:33px;color:var(--on);margin:2px 0 6px}
+  .pb-date{font-size:11px;line-height:18px;color:var(--onvar);margin-bottom:8px}
+  .pb-text{font-size:14px;line-height:28px;color:var(--body);margin:10px 0}
+  .pb-link{color:var(--primary);text-decoration:underline;text-underline-offset:3px}
+  .pb-h2{font-size:20px;line-height:28px;font-weight:700;color:var(--on);margin:14px 0 4px}
+  .pb-props{font-size:11px;color:var(--onvar);letter-spacing:.06em;font-weight:600;margin-top:10px}
+  .pb-nav{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);display:flex;gap:2px;padding:4px 6px;border-radius:999px;background:var(--surface2);box-shadow:0 8px 24px rgba(0,0,0,.5)}
+  .pb-nav span{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;color:var(--onvar);font-size:14px}
+  .pb-nav span.on{background:var(--surface3);color:var(--primary)}
+
+  .home-top{display:flex;align-items:center;justify-content:space-between;padding:20px 18px 10px}
+  .home-title{font-size:28px;font-weight:700;letter-spacing:-.02em}
+  .daily-card{margin:8px 16px 18px;background:var(--primary-container);color:var(--on-primary-container);border-radius:20px;padding:16px 18px}
+  .daily-date{font-size:15px;font-weight:600}
+  .daily-label{font-size:12px;opacity:.72;margin-top:2px}
+  .home-sec{font-size:11px;font-weight:600;letter-spacing:.07em;color:var(--outline);padding:0 18px 6px}
+  .home-row{margin:0 16px 8px;padding:12px 14px;border-radius:14px;background:var(--surface1)}
+  .home-row .ht{font-size:14px;font-weight:550}
+  .home-row .he{font-size:11px;color:var(--onvar);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+
+  .settings-body{padding:2px 20px}
+  .sec-label{font-size:11px;font-weight:600;letter-spacing:.07em;color:var(--outline);margin-top:20px;margin-bottom:4px}
+  .srow{display:flex;align-items:center;padding:13px 0;border-bottom:1px solid var(--hairline);font-size:15px;color:var(--on)}
+  .srow .val{margin-left:auto;color:var(--onvar);font-size:13px;max-width:170px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .srow .chev{margin-left:6px;color:var(--outline);width:18px;height:18px;flex:none}
+
+  /* dialogs */
+  .dialog{position:absolute;z-index:6;left:24px;right:24px;top:50%;transform:translateY(-50%);background:var(--surface1);border-radius:14px;padding:20px;box-shadow:0 20px 44px rgba(0,0,0,.55),0 2px 8px rgba(0,0,0,.4)}
+  .dialog h4{font-size:16px;line-height:1.4;font-weight:600;color:var(--on);margin:0}
+  .field{position:relative;display:flex;align-items:center;height:56px;padding:0 14px;border:1px solid var(--outlinevar);border-radius:4px;background:var(--surface1);margin-top:14px}
+  .field.soft{border-color:var(--hairline)}
+  .field.focused{border:1.5px solid var(--primary)}
+  .field .flabel{position:absolute;left:9px;top:-8px;padding:0 4px;background:var(--surface1);font-size:12px;line-height:16px;color:var(--onvar)}
+  .field.focused .flabel,.field .flabel.primary{color:var(--primary)}
+  .field .ftext{font-size:15px;line-height:22px;color:var(--on)}
+  .field .ftext.placeholder{color:var(--outline)}
+  .cursor{display:inline-block;width:2px;height:1.05em;background:var(--primary);vertical-align:-2px;margin-left:1px}
+  .field .cursor{margin-left:0}
+  .actions{display:flex;justify-content:flex-end;align-items:center;gap:2px;margin-top:16px}
+  .actions.tight{margin-top:10px}
+  .actions .push{margin-left:auto}
+  .actions .start{margin-right:auto}
+  .tbtn{display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:9px 12px;border-radius:20px;font-size:14px;line-height:1.2;color:var(--primary);white-space:nowrap}
+  .tbtn.small{font-size:13px}
+  .tbtn.muted{color:var(--onvar)}
+  .tbtn.disabled{color:var(--outline)}
+  .tbtn.danger{color:var(--error)}
+  .tbtn.alertbtn{padding:10px}
+
+  .choice{display:flex;flex-direction:column;align-items:stretch;gap:1px;padding:8px 10px;border-radius:8px;margin-top:2px}
+  .choice.current{background:var(--surface2)}
+  .choice .ct{font-size:15px;line-height:21px;color:var(--on);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .choice.current .ct{color:var(--primary)}
+  .choice .cp{font-size:11px;line-height:15px;color:var(--outline);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .choice-list{margin-top:8px}
+  .dialog .list{max-height:260px;overflow:hidden}
+
+  /* Material AlertDialog */
+  .alert{position:absolute;z-index:6;left:24px;right:24px;top:50%;transform:translateY(-50%);background:var(--alert);border-radius:28px;padding:24px;box-shadow:0 20px 44px rgba(0,0,0,.55),0 2px 8px rgba(0,0,0,.4)}
+  .alert h4{font-size:24px;line-height:32px;font-weight:400;color:var(--on);margin:0 0 16px}
+  .alert .abody{font-size:14px;line-height:20px;color:var(--onvar)}
+  .alert .actions{margin-top:22px;gap:0}
+  .alert .tbtn{padding:10px;font-size:14px}
+  .alert .plainfield{display:flex;align-items:center;min-height:48px;font-size:15px;line-height:22px;color:var(--on)}
+  .docbody{font-size:15px;line-height:28px;color:var(--body);max-height:420px;overflow:hidden}
+  .docbody .taskline{display:flex;align-items:flex-start;gap:6px;line-height:26px}
+  .docbody .cb{color:var(--outline);flex:none;font-size:14px;line-height:26px}
+  .docbody p{margin:8px 0}
+
+  /* full-screen dialogs */
+  .fullscreen{position:absolute;inset:0;z-index:6;background:var(--page);display:flex;flex-direction:column}
+  .te{padding:12px;flex:1;display:flex;flex-direction:column}
+  .te-top{display:flex;align-items:center;margin-left:-8px}
+  .te-top .spacer{flex:1}
+  .taction{display:inline-flex;padding:6px;font-size:12px;line-height:16px;color:var(--primary);white-space:nowrap}
+  .te-align{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:4px}
+  .te-align span{text-align:center;font-size:11px;line-height:16px;color:var(--onvar);padding:4px 0}
+  .te-rows{display:flex;flex-direction:column;gap:6px;margin-top:3px;max-height:420px;overflow:hidden}
+  .te-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+  .te-cell{border:1px solid var(--outlinevar);border-radius:4px;padding:5px 6px;font-size:13px;line-height:16px;color:var(--body);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .te-row.header .te-cell{color:var(--on);font-weight:600}
+  .te .actions{margin-top:12px}
+  .editor-content{padding:2px 20px}
+  .editor-title{font-size:26px;line-height:33px;font-weight:700;color:var(--on);margin:0 0 4px}
+  .editor-props{font-size:11px;font-weight:600;letter-spacing:.06em;color:var(--onvar);margin:8px 0 10px}
+  .editor-body{font-size:15px;line-height:28px;color:var(--body)}
+  .task-edit{display:flex;align-items:flex-start;gap:8px;min-height:28px}
+  .task-edit .cbx{width:18px;height:18px;margin-top:5px;flex:none;color:var(--onvar)}
+  .task-edit .cbx.done{color:var(--primary)}
+  .task-edit .cbx svg{width:18px;height:18px;display:block}
+
+  /* bottom sheets */
+  .sheet{position:absolute;z-index:5;left:0;right:0;bottom:0;overflow:hidden;background:var(--surface1);border-radius:28px 28px 0 0;box-shadow:0 -20px 50px rgba(0,0,0,.55)}
+  .sheet.tabs{background:var(--page);height:388px;padding:0 12px 8px;display:flex;flex-direction:column}
+  .sheet.global{height:360px}
+  .sheet.pagemenu{top:8px;height:auto}
+  .sheet.links{top:64px;border-radius:22px 22px 0 0;padding-bottom:20px}
+  .handle{width:32px;height:4px;border-radius:2px;background:#4a4657;margin:16px auto 10px}
+  .sheet.tabs .handle{margin-top:18px}
+  .tablist{display:flex;flex-direction:column;gap:8px;padding:8px 0 96px;position:relative;flex:1;min-height:0}
+  .tabrow{display:flex;align-items:center;gap:8px;flex:none;min-height:68px;padding:10px 10px 10px 14px;border-radius:14px;background:var(--surface1)}
+  .tabrow.selected{background:var(--primary-container);color:var(--on-primary-container)}
+  .tabrow .body{flex:1;min-width:0}
+  .tabrow .tt{font-size:15px;line-height:21px;font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tabrow.selected .tt{font-weight:600}
+  .tabrow .te{font-size:12px;line-height:17px;color:var(--onvar);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+  .tabrow.selected .te{color:#d9ccff}
+  .tabrow .close{width:48px;height:48px;border-radius:50%;display:grid;place-items:center;color:var(--onvar);flex:none}
+  .tabrow.selected .close{color:var(--on-primary-container)}
+  .tabrow .close svg{width:20px;height:20px}
+  .fab{position:absolute;right:4px;bottom:4px;width:56px;height:56px;border-radius:16px;background:var(--primary-container);color:var(--on-primary-container);display:grid;place-items:center;box-shadow:0 6px 16px rgba(0,0,0,.5)}
+  .fab svg{width:24px;height:24px}
+  .msheet{padding:8px 0 16px}
+  .mrow{display:flex;align-items:center;gap:16px;min-height:48px;padding:14px 24px;font-size:15px;line-height:20px;color:var(--on)}
+  .mrow svg{width:20px;height:20px;flex:none;color:var(--onvar)}
+  .mdiv{height:1px;background:var(--outlinevar);margin:6px 0}
+  .linksheet{padding:2px 20px 44px;max-height:540px;overflow:hidden}
+  .linkrow{padding:13px 0}
+  .linkrow + .linkrow{border-top:1px solid var(--hairline)}
+  .linkrow .lt{display:flex;align-items:center;gap:8px;font-size:16px;line-height:24px;font-weight:600;color:var(--on)}
+  .linkrow .le{font-size:13.5px;line-height:20px;color:var(--onvar);margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .linkrow.via{padding-bottom:10px}
+  .linkrow.child{padding:11px 0;position:relative;padding-left:27px}
+  .linkrow.child + .linkrow.child{border-top:1px solid var(--hairline)}
+  .linkrow.child:before{content:"";position:absolute;left:12px;top:0;bottom:0;width:2px;background:rgba(211,187,255,.26)}
+  .linkrow.child .lt{font-size:15px;line-height:22px;font-weight:500}
+  .linkrow.child .le{font-size:13px;line-height:19px}
+  .linktag{font-size:10px;line-height:14px;font-weight:400;color:var(--outline);background:var(--surface2);border-radius:4px;padding:2px 5px}
+  .groupgap{height:18px}
+
+  /* popups and menus */
+  .popup{position:absolute;z-index:6;width:240px;background:var(--surface1);border-radius:14px;box-shadow:0 10px 30px rgba(0,0,0,.55);padding:6px 0}
+  .popup .prow{padding:11px 18px;font-size:14px;line-height:20px;color:var(--on)}
+  .popup .prow.disabled{color:var(--outline)}
+  .dropdown{position:absolute;z-index:6;background:var(--alert);border-radius:4px;box-shadow:0 8px 24px rgba(0,0,0,.5);min-width:184px;padding:8px 0}
+  .dropdown .drow{display:flex;align-items:center;min-height:48px;padding:0 16px;font-size:13px;line-height:20px;color:var(--on);white-space:nowrap}
+
+  .embed-demo{position:absolute;left:20px;right:20px;top:214px;border:1px solid var(--outlinevar);border-radius:12px;overflow:hidden}
+  .embed-cap{display:flex;align-items:center;gap:8px;padding:8px 6px 8px 12px}
+  .embed-cap .et{font-size:12px;line-height:18px;font-weight:600;color:var(--on);flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .embed-cap .ek{font-size:10px;color:var(--outline)}
+  .embed-cap .em{width:34px;height:34px;display:grid;place-items:center;color:var(--onvar)}
+  .embed-cap .em svg{width:18px;height:18px}
+  .embed-div{height:1px;background:var(--outlinevar)}
+  .embed-body{padding:12px;font-size:13px;line-height:24px;color:var(--body)}
+  .embed-body .tline{display:flex;gap:6px;align-items:flex-start}
+  .embed-body .cb{color:var(--outline);flex:none}
+
+  /* editor + IME context for toolbar overflow */
+  .editor-back{position:absolute;inset:0;display:flex;flex-direction:column}
+  .editor-body-context{padding:4px 20px;flex:1;overflow:hidden}
+  .toolbar{position:absolute;left:0;right:0;bottom:210px;height:48px;z-index:5;display:flex;align-items:center;background:var(--surface1);box-shadow:0 8px 18px rgba(0,0,0,.4)}
+  .toolbar .tscroll{flex:1;display:flex;align-items:center;gap:2px;padding:4px;overflow:hidden}
+  .ti{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;color:var(--onvar);font-size:13px;flex:none}
+  .ti.divider{width:1px;height:24px;border-radius:0;background:var(--outlinevar);margin:0 4px}
+  .ti.more{color:var(--on);margin-right:6px}
+  .ti svg{width:20px;height:20px}
+  .popup.toolbar-overflow{right:8px;bottom:250px}
+  .ime{position:absolute;left:0;right:0;bottom:0;height:210px;z-index:4;background:#e9e6ed;color:#333;padding:8px 6px}
+  .ime-strip{height:34px;display:flex;align-items:center;justify-content:space-between;padding:0 8px;font-size:11px;color:#4a4750}
+  .ime-strip .imic{display:flex;gap:16px;font-size:16px}
+  .ime-keys{display:flex;flex-direction:column;gap:7px;margin-top:2px}
+  .ime-row{display:flex;gap:4px}
+  .ime-key{flex:1;height:36px;border-radius:7px;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.2);display:grid;place-items:center;font-size:14px;color:#222}
+  .ime-row.bottom .ime-key{flex:2}
+  .ime-row.bottom .ime-key.wide{flex:5}
+  .ime-row.bottom .ime-key.small{flex:1}
+  .ime-nav{height:22px;display:grid;place-items:center;color:#5a5660;font-size:14px}
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div class="kicker">Folio Android · 2026-12-15</div>
+    <h1>Dialog 一覧</h1>
+    <p class="lead">いまの実装で開く Dialog / AlertDialog / ModalBottomSheet / Popup を、開く元の画面と一緒に並べた監査用モック。文言・色・寸法は <code>android/folio</code> の現在のコードに合わせ、デザインは変えていない。Dialog 内で Editor を開く 10・11 には印を付けている。Dialog をやめた後の編集 UI は <a href="editing-ui.html">editing-ui.html</a>。</p>
+    <div class="summary">
+      <span class="stat"><b>6</b> Dialog</span>
+      <span class="stat"><b>3</b> AlertDialog</span>
+      <span class="stat"><b>2</b> 全画面 Dialog</span>
+      <span class="stat"><b>4</b> ModalBottomSheet</span>
+      <span class="stat"><b>2</b> Popup / DropdownMenu</span>
+    </div>
+    <nav class="topnav">
+      <a href="#dialogs">Dialog</a>
+      <a href="#alerts">AlertDialog</a>
+      <a href="#fullscreen">全画面 Dialog</a>
+      <a href="#sheets">ModalBottomSheet</a>
+      <a href="#menus">Popup / DropdownMenu</a>
+    </nav>
+  </header>
+
+  <section class="section" id="dialogs">
+    <div class="section-head">
+      <span class="section-num">01</span>
+      <h2>Dialog</h2>
+      <span class="count">6 種類 · 横 24dp の内側に幅 312dp · 角丸 14dp · Surface1</span>
+    </div>
+    <div class="grid">
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">01</span>
+          <h3>新しいページ</h3>
+          <span class="kind">Dialog</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="spacer"></span>
+              <span class="dot" style="margin-right:18px"></span>
+            </div>
+            <div class="home-top" style="padding-top:2px"><div class="home-title">ホーム</div></div>
+            <div class="daily-card">
+              <div class="daily-date">12月15日 火曜日</div>
+              <div class="daily-label">今日のデイリー</div>
+            </div>
+            <div class="home-sec">最近</div>
+            <div class="home-row"><div class="ht">Harmion の設計メモ</div><div class="he">同期の境界とローカル優先の扱い</div></div>
+            <div class="home-row"><div class="ht">ToDo</div><div class="he">未踏Jr の提案書をアップロード</div></div>
+            <div class="pb-nav"><span>←</span><span>→</span><span>⌕</span><span>＋</span><span>3</span><span class="on">⋯</span></div>
+          </div>
+          <div class="scrim"></div>
+          <div class="dialog">
+            <h4>新しいページ</h4>
+            <div class="field focused">
+              <span class="flabel primary">タイトル</span>
+              <span class="ftext"></span><span class="cursor"></span>
+            </div>
+            <div class="actions">
+              <span class="tbtn small muted">キャンセル</span>
+              <span class="tbtn small disabled">作成</span>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> ホーム / すべてのページの「新しいページ」。タイトル欄に自動フォーカス。空なら作成は押せない。</p>
+          <span class="src">FolioApp.kt · CreatePageDialog</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">02</span>
+          <h3>テンプレートから作る</h3>
+          <span class="kind">Dialog</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="pb-body">
+              <div class="pb-title">Harmion の設計メモ</div>
+              <div class="pb-date">12月14日</div>
+              <div class="pb-text">同期の境界を <span class="pb-link">[[ToDo]]</span> にまとめる。</div>
+              <div class="pb-text">ローカルに書き、復帰後に自動で再送する。競合はノードアプリで解決する。</div>
+            </div>
+            <div class="pb-nav"><span>←</span><span>→</span><span>⌕</span><span>＋</span><span>3</span><span class="on">⋯</span></div>
+          </div>
+          <div class="scrim"></div>
+          <div class="dialog">
+            <h4>テンプレートから作る</h4>
+            <div class="list" style="margin-top:8px">
+              <div class="choice current"><span class="ct">デイリー</span><span class="cp">今日やったこと 明日やること</span></div>
+              <div class="choice"><span class="ct">会議メモ</span><span class="cp">決定事項 次回までの宿題</span></div>
+              <div class="choice"><span class="ct">買い物リスト</span><span class="cp">牛乳 卵 パン</span></div>
+            </div>
+            <div class="field soft" style="margin-top:12px">
+              <span class="flabel">タイトル</span>
+              <span class="ftext"></span>
+            </div>
+            <div class="actions tight">
+              <span class="tbtn">キャンセル</span>
+              <span class="tbtn disabled">作成</span>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> メニューの「テンプレートから作る」。テンプレートが 0 件なら一覧とタイトル欄を出さず「テンプレートがありません」。</p>
+          <span class="src">FolioApp.kt · TemplatePickerDialog</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">03</span>
+          <h3>プロパティ</h3>
+          <span class="kind">Dialog</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="pb-body">
+              <div class="pb-title">Harmion の設計メモ</div>
+              <div class="pb-date">12月14日</div>
+              <div class="pb-text">同期の境界を <span class="pb-link">[[ToDo]]</span> にまとめる。</div>
+              <div class="pb-props">プロパティ 1</div>
+            </div>
+            <div class="pb-nav"><span>←</span><span>→</span><span>⌕</span><span>＋</span><span>3</span><span class="on">⋯</span></div>
+          </div>
+          <div class="scrim"></div>
+          <div class="dialog">
+            <h4>user.status</h4>
+            <div class="field soft" style="margin-top:12px">
+              <span class="flabel">キー</span>
+              <span class="ftext">status</span>
+            </div>
+            <div class="field soft" style="margin-top:8px">
+              <span class="flabel">値</span>
+              <span class="ftext">読書中</span>
+            </div>
+            <div class="actions tight">
+              <span class="tbtn start">削除</span>
+              <span class="tbtn">キャンセル</span>
+              <span class="tbtn">保存</span>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> プロパティ行 / メニューの「プロパティを追加」。既存の編集では見出しが <b>user.&lt;key&gt;</b> になり、左に削除が出る。新規追加では見出しが「プロパティを追加」。</p>
+          <span class="src">FolioApp.kt · AttributeDialog</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">04</span>
+          <h3>ページを削除</h3>
+          <span class="kind">Dialog</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="pb-body">
+              <div class="pb-title">買い物</div>
+              <div class="pb-date">12月15日</div>
+              <div class="pb-text">牛乳を買う</div>
+              <div class="pb-text">卵を買う</div>
+              <div class="pb-text">パンを買う</div>
+            </div>
+            <div class="pb-nav"><span>←</span><span>→</span><span>⌕</span><span>＋</span><span>3</span><span class="on">⋯</span></div>
+          </div>
+          <div class="scrim"></div>
+          <div class="dialog">
+            <h4>ページを削除</h4>
+            <div class="actions" style="margin-top:16px">
+              <span class="tbtn">キャンセル</span>
+              <span class="tbtn danger">削除</span>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> ページメニューの「ページを削除」。ページ名と「元に戻せません」は出さず、削除の確認だけを出す。2回タップはしない。</p>
+          <span class="src">PageChrome.kt · DeletePageDialog</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">05</span>
+          <h3>文字の大きさ</h3>
+          <span class="kind">Dialog</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="smalltitle">設定</span>
+            </div>
+            <div class="settings-body">
+              <div class="sec-label">デイリー</div>
+              <div class="srow">使うテンプレート<span class="val">デイリー</span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg></div>
+              <div class="sec-label">表示</div>
+              <div class="srow">文字の大きさ<span class="val">中</span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg></div>
+              <div class="sec-label">編集</div>
+              <div class="srow">箇条書きの自動継続</div>
+            </div>
+          </div>
+          <div class="scrim"></div>
+          <div class="dialog">
+            <h4>文字の大きさ</h4>
+            <div class="choice-list">
+              <div class="choice"><span class="ct">小</span></div>
+              <div class="choice current"><span class="ct">中</span></div>
+              <div class="choice"><span class="ct">大</span></div>
+            </div>
+            <div class="actions" style="margin-top:6px">
+              <span class="tbtn">キャンセル</span>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> 設定の「文字の大きさ」。選ぶと即時反映して閉じる。選択肢は 小 / 中 / 大。</p>
+          <span class="src">FolioApp.kt · TextSizeDialog</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">06</span>
+          <h3>デイリーのテンプレート</h3>
+          <span class="kind">Dialog</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="smalltitle">設定</span>
+            </div>
+            <div class="settings-body">
+              <div class="sec-label">デイリー</div>
+              <div class="srow">使うテンプレート<span class="val">デイリー</span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg></div>
+              <div class="sec-label">表示</div>
+              <div class="srow">文字の大きさ<span class="val">中</span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg></div>
+              <div class="sec-label">編集</div>
+              <div class="srow">箇条書きの自動継続</div>
+            </div>
+          </div>
+          <div class="scrim"></div>
+          <div class="dialog">
+            <h4>デイリーのテンプレート</h4>
+            <div class="choice-list">
+              <div class="choice"><span class="ct">なし</span></div>
+              <div class="choice current"><span class="ct">デイリー</span><span class="cp">今日やったこと 明日やること</span></div>
+              <div class="choice"><span class="ct">会議メモ</span><span class="cp">決定事項 次回までの宿題</span></div>
+              <div class="choice"><span class="ct">買い物リスト</span><span class="cp">牛乳 卵 パン</span></div>
+            </div>
+            <div class="actions" style="margin-top:8px">
+              <span class="tbtn">キャンセル</span>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> 設定の「使うテンプレート」。「なし」とテンプレートを同じ選択行に並べ、選ぶと閉じる。</p>
+          <span class="src">FolioApp.kt · DailyTemplateDialog</span>
+        </div>
+      </article>
+
+    </div>
+  </section>
+
+  <section class="section" id="alerts">
+    <div class="section-head">
+      <span class="section-num">02</span>
+      <h2>AlertDialog</h2>
+      <span class="count">3 種類 · Material 3 標準の容器 · 見出し 24sp · 角丸 28dp</span>
+    </div>
+    <div class="grid">
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">07</span>
+          <h3>条件を編集</h3>
+          <span class="kind k-alert">AlertDialog</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="pb-body">
+              <div class="pb-title">今日のデイリー</div>
+              <div class="pb-date">2026-12-15</div>
+              <div class="embed-demo" style="top:170px">
+                <div class="embed-cap"><span class="et">条件</span><span class="ek"></span><span class="em">⋯</span></div>
+                <div class="embed-div"></div>
+                <div class="embed-body"><div class="tline"><span class="cb">☐</span><span>Mote のつぶやき</span></div></div>
+              </div>
+            </div>
+            <div class="pb-nav"><span>←</span><span>→</span><span>⌕</span><span>＋</span><span>3</span><span class="on">⋯</span></div>
+          </div>
+          <div class="scrim"></div>
+          <div class="alert">
+            <h4>編集</h4>
+            <div class="plainfield"><span>kind=capture</span><span class="cursor"></span></div>
+            <div class="actions">
+              <span class="tbtn alertbtn">キャンセル</span>
+              <span class="tbtn alertbtn">保存</span>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> 条件の埋め込みの「編集」。枠のない 1 行入力で、空なら保存は押せない。</p>
+          <span class="src">CollectionEmbed.kt · CollectionQueryEditor</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">08</span>
+          <h3>購読外の Content</h3>
+          <span class="kind k-alert">AlertDialog</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="pb-body">
+              <div class="pb-title">ToDo</div>
+              <div class="pb-date">12月15日</div>
+              <div class="pb-text">買い物リストを <span class="pb-link">[[id:…]]</span> で参照する。</div>
+            </div>
+            <div class="pb-nav"><span>←</span><span>→</span><span>⌕</span><span>＋</span><span>3</span><span class="on">⋯</span></div>
+          </div>
+          <div class="scrim"></div>
+          <div class="alert">
+            <h4>買い物リスト</h4>
+            <div class="docbody">
+              <div class="taskline"><span class="cb">☐</span><span>牛乳を買う</span></div>
+              <div class="taskline"><span class="cb">☐</span><span>卵を買う</span></div>
+              <div class="taskline"><span class="cb">☐</span><span>パンを買う</span></div>
+              <p>週末にまとめて買う。</p>
+            </div>
+            <div class="actions">
+              <span class="tbtn alertbtn">閉じる</span>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> ページ一覧に無い Content ID（別アプリの Content など）へのリンクを開いたとき。本文は <b>DocumentBody</b> を最大 420dp のスクロール面に置く。</p>
+          <span class="src">CollectionEmbed.kt · LinkedContentDialog</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">09</span>
+          <h3>埋め込みの破棄確認</h3>
+          <span class="kind k-alert">AlertDialog</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="pb-body">
+              <div class="pb-title">買い物リスト</div>
+              <div class="editor-props">プロパティ 1</div>
+              <div class="editor-body">
+                <div class="task-edit"><span class="cbx"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="4"/></svg></span><span>牛乳を買う</span></div>
+                <div class="task-edit"><span class="cbx"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="4"/></svg></span><span>卵を買う</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="scrim"></div>
+          <div class="alert">
+            <h4>保存できません</h4>
+            <div class="abody">保存できていません。閉じると編集内容は失われます。</div>
+            <div class="actions">
+              <span class="tbtn alertbtn">編集を続ける</span>
+              <span class="tbtn alertbtn">破棄</span>
+              <span class="tbtn alertbtn">再試行</span>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> 埋め込みの編集を閉じるときに保存失敗。再試行 / 編集を続ける / 破棄の 3 つ。</p>
+          <span class="src">EmbeddedEditor.kt · discardOpen</span>
+        </div>
+      </article>
+
+    </div>
+  </section>
+
+  <section class="section" id="fullscreen">
+    <div class="section-head">
+      <span class="section-num">03</span>
+      <h2>全画面 Dialog</h2>
+      <span class="count">2 種類 · Dialog(usePlatformDefaultWidth = false)</span>
+    </div>
+    <div class="grid">
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">10</span>
+          <h3>表を編集</h3>
+          <span class="kind k-full">Dialog · 全画面</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="fullscreen">
+            <div class="te">
+              <div class="te-top">
+                <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+                <span class="spacer"></span>
+                <span class="taction">＋行</span>
+                <span class="taction">−行</span>
+                <span class="taction">＋列</span>
+                <span class="taction">−列</span>
+              </div>
+              <div class="te-align"><span>—</span><span>—</span><span>—</span></div>
+              <div class="te-rows">
+                <div class="te-row header"><div class="te-cell">品物</div><div class="te-cell">数量</div><div class="te-cell">担当</div></div>
+                <div class="te-row"><div class="te-cell">牛乳</div><div class="te-cell">2</div><div class="te-cell">二郎</div></div>
+                <div class="te-row"><div class="te-cell">卵</div><div class="te-cell">1</div><div class="te-cell">花子</div></div>
+                <div class="te-row"><div class="te-cell">パン</div><div class="te-cell">1</div><div class="te-cell">二郎</div></div>
+              </div>
+              <div class="actions">
+                <span class="tbtn small muted">キャンセル</span>
+                <span class="tbtn small">保存</span>
+              </div>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><span class="flag">Dialog 内の Editor</span><b>開く元</b> 表の「表を編集」。Dialog ウィンドウのまま全画面にし、セルごとに BasicTextField を置く。上部に行・列の操作、下部にキャンセル・保存。</p>
+          <span class="src">TableEditor.kt · TableEditorDialog</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">11</span>
+          <h3>埋め込みを編集</h3>
+          <span class="kind k-full">Dialog · 全画面</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="fullscreen">
+            <div class="topbar" style="padding-left:8px;padding-right:16px">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="editor-content">
+              <div class="editor-title">買い物リスト</div>
+              <div class="editor-props">プロパティ 1</div>
+              <div class="editor-body">
+                <div class="task-edit"><span class="cbx"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="4"/></svg></span><span>牛乳を買う</span></div>
+                <div class="task-edit"><span class="cbx"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="4"/></svg></span><span>卵を買う</span></div>
+                <div class="task-edit"><span class="cbx done"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4" fill="currentColor"/><path d="M7 12l3.2 3.2L17 8.5" fill="none" stroke="#2e1a57" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>パンを買う</span></div>
+              </div>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><span class="flag">Dialog 内の Editor</span><b>開く元</b> 埋め込みのキャップから「編集」。Dialog ウィンドウのまま <b>EditorScreen</b> をそのまま全画面表示し、本文・タイトル・プロパティ・表・入れ子の埋め込みを扱う。</p>
+          <span class="src">EmbeddedEditor.kt · EmbeddedEditor</span>
+        </div>
+      </article>
+
+    </div>
+  </section>
+
+  <section class="section" id="sheets">
+    <div class="section-head">
+      <span class="section-num">04</span>
+      <h2>ModalBottomSheet</h2>
+      <span class="count">4 種類 · 下から出る面 · handle は 32×4dp</span>
+    </div>
+    <div class="grid">
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">12</span>
+          <h3>タブ一覧</h3>
+          <span class="kind k-sheet">ModalBottomSheet</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="pb-body">
+              <div class="pb-title">Harmion の設計メモ</div>
+              <div class="pb-date">12月14日</div>
+            </div>
+            <div class="pb-nav"><span>←</span><span>→</span><span>⌕</span><span>＋</span><span>3</span><span class="on">⋯</span></div>
+          </div>
+          <div class="scrim"></div>
+          <div class="sheet tabs">
+            <div class="handle"></div>
+            <div class="tablist">
+              <div class="tabrow selected">
+                <div class="body"><div class="tt">Harmion の設計メモ</div><div class="te">同期の境界とローカル優先の扱い</div></div>
+                <span class="close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></span>
+              </div>
+              <div class="tabrow">
+                <div class="body"><div class="tt">今日のデイリー</div><div class="te">2026-12-15 / やったこと</div></div>
+                <span class="close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></span>
+              </div>
+              <div class="tabrow">
+                <div class="body"><div class="tt">ToDo</div><div class="te">未踏Jr の提案書をアップロード</div></div>
+                <span class="close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></span>
+              </div>
+              <div class="fab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></div>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> 下部ナビのタブ数ボタン。一覧の右下に新規タブの FAB を置き、下に 96dp の余白を取る。</p>
+          <span class="src">FolioApp.kt · tabsOpen</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">13</span>
+          <h3>グローバルメニュー</h3>
+          <span class="kind k-sheet">ModalBottomSheet</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="spacer"></span><span class="dot" style="margin-right:18px"></span>
+            </div>
+            <div class="home-top" style="padding-top:2px"><div class="home-title">ホーム</div></div>
+            <div class="daily-card">
+              <div class="daily-date">12月15日 火曜日</div>
+              <div class="daily-label">今日のデイリー</div>
+            </div>
+            <div class="home-sec">最近</div>
+            <div class="home-row"><div class="ht">Harmion の設計メモ</div><div class="he">同期の境界とローカル優先の扱い</div></div>
+            <div class="pb-nav"><span>←</span><span>→</span><span>⌕</span><span>＋</span><span>3</span><span class="on">⋯</span></div>
+          </div>
+          <div class="scrim"></div>
+          <div class="sheet global">
+            <div class="handle"></div>
+            <div class="msheet">
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3 2 12h3v9h6v-6h2v6h6v-9h3z"/></svg>ホーム</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 3h-1V1h-2v2H7V1H5v2H4c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 18H4V8h16v13z"/></svg>今日のデイリー</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm4 4h14v-2H7v2zm0 4h14v-2H7v2zM7 7v2h14V7H7z"/></svg>すべてのページ</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg>テンプレートから作る</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>同期の状態</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M19.14 12.94a7.5 7.5 0 0 0 .05-.94 7.5 7.5 0 0 0-.05-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.1 7.1 0 0 0-1.63-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54c-.58.24-1.13.56-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.7 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.03.31-.05.62-.05.94s.02.63.05.94L2.82 14.52a.5.5 0 0 0-.12.64l1.92 3.32c.13.23.4.32.64.22l2.39-.96c.5.38 1.05.7 1.63.94l.36 2.54c.04.24.25.42.5.42h3.84c.25 0 .46-.18.5-.42l.36-2.54c.58-.24 1.13-.56 1.63-.94l2.39.96c.24.1.51.01.64-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg>設定</div>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> ホームなどページ外の下部ナビのメニュー。移動の 6 項目だけ。</p>
+          <span class="src">FolioApp.kt · GlobalMenuSheet</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">14</span>
+          <h3>ページメニュー</h3>
+          <span class="kind k-sheet">ModalBottomSheet</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="pb-body">
+              <div class="pb-title">TestPage</div>
+              <div class="pb-date">12月15日</div>
+            </div>
+            <div class="pb-nav"><span>←</span><span>→</span><span>⌕</span><span>＋</span><span>3</span><span class="on">⋯</span></div>
+          </div>
+          <div class="scrim"></div>
+          <div class="sheet pagemenu">
+            <div class="handle"></div>
+            <div class="msheet">
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3 2 12h3v9h6v-6h2v6h6v-9h3z"/></svg>ホーム</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 3h-1V1h-2v2H7V1H5v2H4c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 18H4V8h16v13z"/></svg>今日のデイリー</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm4 4h14v-2H7v2zm0 4h14v-2H7v2zM7 7v2h14V7H7z"/></svg>すべてのページ</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg>テンプレートから作る</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>同期の状態</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M19.14 12.94a7.5 7.5 0 0 0 .05-.94 7.5 7.5 0 0 0-.05-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.1 7.1 0 0 0-1.63-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54c-.58.24-1.13.56-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.7 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.03.31-.05.62-.05.94s.02.63.05.94L2.82 14.52a.5.5 0 0 0-.12.64l1.92 3.32c.13.23.4.32.64.22l2.39-.96c.5.38 1.05.7 1.63.94l.36 2.54c.04.24.25.42.5.42h3.84c.25 0 .46-.18.5-.42l.36-2.54c.58-.24 1.13-.56 1.63-.94l2.39.96c.24.1.51.01.64-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg>設定</div>
+              <div class="mdiv"></div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg>タイトルを変更</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>プロパティを追加</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg>テンプレートにする</div>
+              <div class="mrow"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M18.3 5.7 12 12l6.3 6.3-1.4 1.4L10.6 13.4 4.3 19.7 2.9 18.3 9.2 12 2.9 5.7 4.3 4.3l6.3 6.3 6.3-6.3z"/></svg>ページを削除</div>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> ページの下部ナビのメニュー。上へドラッグして上端を画面いっぱいまで広げた状態。初期は途中の高さで、先に上端が広がる。ページ操作は仕切り線の下。</p>
+          <span class="src">FolioApp.kt · pageMenuOpen</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">15</span>
+          <h3>リンクパネル</h3>
+          <span class="kind k-sheet">ModalBottomSheet</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="pb-body">
+              <div class="pb-title">Harmion の設計メモ</div>
+              <div class="pb-date">12月14日</div>
+            </div>
+            <div class="pb-nav"><span>←</span><span>→</span><span>⌕</span><span>＋</span><span>3</span><span class="on">⋯</span></div>
+          </div>
+          <div class="scrim"></div>
+          <div class="sheet links">
+            <div class="handle"></div>
+            <div class="linksheet">
+              <div class="linkrow">
+                <div class="lt">ToDo</div>
+                <div class="le">未踏Jr の提案書をアップロード</div>
+              </div>
+              <div class="linkrow">
+                <div class="lt">買い物</div>
+                <div class="le">牛乳を買う 卵を買う パンを買う</div>
+              </div>
+              <div class="linkrow">
+                <div class="lt">未整理 <span class="linktag">未作成</span></div>
+                <div class="le">まだ本文がないページ</div>
+              </div>
+              <div class="groupgap"></div>
+              <div class="linkrow via">
+                <div class="lt">Syncing</div>
+              </div>
+              <div class="linkrow child">
+                <div class="lt">同期の状態</div>
+                <div class="le">接続、承認、オフラインの表示</div>
+              </div>
+              <div class="linkrow child">
+                <div class="lt">競合</div>
+                <div class="le">解決はノードアプリで行う</div>
+              </div>
+              <div class="groupgap"></div>
+              <div class="linkrow via">
+                <div class="lt">編集</div>
+              </div>
+              <div class="linkrow child">
+                <div class="lt">箇条書き</div>
+                <div class="le">自動継続と折りたたみ</div>
+              </div>
+            </div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> 下部ナビの「リンク」 / 本文末尾の上スワイプ。直リンクの後に 2 hop の子を置き、見出しは付けない。</p>
+          <span class="src">LinkPanel.kt · LinksSheet</span>
+        </div>
+      </article>
+
+    </div>
+  </section>
+
+  <section class="section" id="menus">
+    <div class="section-head">
+      <span class="section-num">05</span>
+      <h2>Popup / DropdownMenu</h2>
+      <span class="count">2 種類 · Dialog ではないメニュー</span>
+    </div>
+    <div class="grid">
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">16</span>
+          <h3>本文ツールバーの「その他」</h3>
+          <span class="kind k-menu">Popup</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="editor-back">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="editor-body-context">
+              <div class="editor-title">ToDo</div>
+              <div class="pb-date" style="margin-bottom:18px">12月15日</div>
+              <div class="editor-body">
+                <div>未踏Jr の提案書をアップロード<span class="cursor"></span></div>
+              </div>
+            </div>
+          </div>
+          <div class="toolbar">
+            <div class="tscroll">
+              <span class="ti">▧</span><span class="ti">↶</span><span class="ti">↷</span><span class="ti divider"></span>
+              <span class="ti" style="font-weight:700">H</span><span class="ti">⌁</span><span class="ti">•</span><span class="ti">⇤</span><span class="ti">⇥</span><span class="ti">❝</span><span class="ti">‹›</span>
+            </div>
+            <span class="ti more">⋮</span>
+          </div>
+          <div class="popup toolbar-overflow">
+            <div class="prow disabled">折りたたむ</div>
+            <div class="prow">リスト項目を上へ</div>
+            <div class="prow">リスト項目を下へ</div>
+          </div>
+          <div class="ime">
+            <div class="ime-strip"><span>⌨</span><span class="imic"><span>⌕</span><span>☺</span><span>GIF</span><span>☰</span><span>⚙</span><span>◐</span><span>●</span></span></div>
+            <div class="ime-keys">
+              <div class="ime-row"><span class="ime-key">q</span><span class="ime-key">w</span><span class="ime-key">e</span><span class="ime-key">r</span><span class="ime-key">t</span><span class="ime-key">y</span><span class="ime-key">u</span><span class="ime-key">i</span><span class="ime-key">o</span><span class="ime-key">p</span></div>
+              <div class="ime-row"><span class="ime-key">a</span><span class="ime-key">s</span><span class="ime-key">d</span><span class="ime-key">f</span><span class="ime-key">g</span><span class="ime-key">h</span><span class="ime-key">j</span><span class="ime-key">k</span><span class="ime-key">l</span></div>
+              <div class="ime-row"><span class="ime-key">⇧</span><span class="ime-key">z</span><span class="ime-key">x</span><span class="ime-key">c</span><span class="ime-key">v</span><span class="ime-key">b</span><span class="ime-key">n</span><span class="ime-key">m</span><span class="ime-key">⌫</span></div>
+              <div class="ime-row bottom"><span class="ime-key small">?123</span><span class="ime-key small">,</span><span class="ime-key wide">　</span><span class="ime-key small">.</span><span class="ime-key">↵</span></div>
+            </div>
+            <div class="ime-nav">⌄</div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> IME 上の本文ツールバーの「その他」。幅 240dp の Popup をツールバーの右上に出す。フォーカスは取らない。</p>
+          <span class="src">FolioApp.kt · ToolbarOverflow</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="idx">17</span>
+          <h3>埋め込みの「⋯」</h3>
+          <span class="kind k-menu">DropdownMenu</span>
+        </div>
+        <div class="phone"><div class="screen">
+          <div class="pb">
+            <div class="topbar">
+              <span class="iconbtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></span>
+              <span class="spacer"></span><span class="dot"></span>
+            </div>
+            <div class="pb-body">
+              <div class="pb-title">Harmion の設計メモ</div>
+              <div class="pb-date">12月14日</div>
+              <div class="pb-text">買い物リストを参照する。</div>
+            </div>
+            <div class="embed-demo">
+              <div class="embed-cap">
+                <span class="et">買い物リスト</span>
+                <span class="ek">ページ</span>
+                <span class="em"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></span>
+              </div>
+              <div class="embed-div"></div>
+              <div class="embed-body">
+                <div class="tline"><span class="cb">☐</span><span>牛乳を買う</span></div>
+                <div class="tline"><span class="cb">☐</span><span>卵を買う</span></div>
+                <div class="tline"><span class="cb">☐</span><span>パンを買う</span></div>
+              </div>
+            </div>
+            <div class="pb-nav"><span>←</span><span>→</span><span>⌕</span><span>＋</span><span>3</span><span class="on">⋯</span></div>
+          </div>
+          <div class="dropdown" style="top:260px;right:20px">
+            <div class="drow">折りたたむ</div>
+            <div class="drow">編集</div>
+            <div class="drow">ページで開く</div>
+            <div class="drow">取り込みを解除</div>
+          </div>
+        </div></div>
+        <div class="meta">
+          <p><b>開く元</b> 埋め込みキャップの「⋯」。M3 の DropdownMenu を行 13sp で使う。</p>
+          <span class="src">DocumentView.kt · DropdownMenu</span>
+        </div>
+      </article>
+
+    </div>
+  </section>
+</div>
+</body>
+</html>

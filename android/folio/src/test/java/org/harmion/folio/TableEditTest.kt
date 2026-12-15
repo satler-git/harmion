@@ -235,6 +235,30 @@ class TableEditTest {
         assertFalse(plan.structural)
     }
 
+
+    @Test
+    fun `editable table pads ragged rows and unescapes cells`() {
+        val table =
+            Block.Table(
+                BlockRange(0, 10, 1, 3),
+                listOf(Alignment.LEFT),
+                listOf(
+                    TableRow(1, listOf(TableCell("a", 2, 3), TableCell("b\\|c", 4, 7))),
+                    TableRow(3, listOf(TableCell("1", 10, 11))),
+                ),
+            )
+
+        assertEquals(2, tableColumns(table))
+        assertEquals(
+            listOf(listOf("a", "b|c"), listOf("1", "")),
+            editableTableCells(table),
+        )
+        assertEquals(
+            listOf(Alignment.LEFT, Alignment.NONE),
+            editableTableAlignments(table, 2),
+        )
+    }
+
     @Test
     fun `renderTable keeps at least one column`() {
         assertEquals("|  |\n| --- |", renderTable(listOf(emptyList()), emptyList()))

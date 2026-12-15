@@ -31,7 +31,12 @@ private sealed interface EmbeddedFailure {
 
     data class Title(val title: String) : EmbeddedFailure
 
-    data class Attribute(val namespace: String, val key: String, val value: String?) : EmbeddedFailure
+    data class Attribute(
+        val namespace: String,
+        val key: String,
+        val value: String?,
+        val previousKey: String? = null,
+    ) : EmbeddedFailure
 }
 
 /**
@@ -51,7 +56,7 @@ internal fun EmbeddedEditor(
     editDepthRemaining: Int = 2,
     onSaveBody: suspend (Page, String) -> Page?,
     onSaveTitle: suspend (Page, String) -> Page?,
-    onSaveAttribute: suspend (Page, String, String, String?) -> Page?,
+    onSaveAttribute: suspend (Page, String, String, String?, String?) -> Page?,
     onOpen: (String) -> Unit,
     onCreate: (String) -> Unit,
     onOpenDay: (Long) -> Unit,
@@ -103,10 +108,15 @@ internal fun EmbeddedEditor(
         return true
     }
 
-    suspend fun saveAttribute(namespace: String, key: String, value: String?): Boolean {
-        val saved = saveMutex.withLock { onSaveAttribute(page, namespace, key, value) }
+    suspend fun saveAttribute(
+        namespace: String,
+        key: String,
+        value: String?,
+        previousKey: String? = null,
+    ): Boolean {
+        val saved = saveMutex.withLock { onSaveAttribute(page, namespace, key, value, previousKey) }
         if (saved == null) {
-            failure = EmbeddedFailure.Attribute(namespace, key, value)
+            failure = EmbeddedFailure.Attribute(namespace, key, value, previousKey)
             return false
         }
         if (failure is EmbeddedFailure.Attribute) failure = null
@@ -157,8 +167,8 @@ internal fun EmbeddedEditor(
         scope.launch { saveTitle(trimmed) }
     }
 
-    fun setAttribute(namespace: String, key: String, value: String?) {
-        scope.launch { saveAttribute(namespace, key, value) }
+    fun setAttribute(namespace: String, key: String, value: String?, previousKey: String? = null) {
+        scope.launch { saveAttribute(namespace, key, value, previousKey) }
     }
 
     fun retryClose() {
@@ -172,7 +182,7 @@ internal fun EmbeddedEditor(
                     EmbeddedFailure.Body -> saveBody()
                     is EmbeddedFailure.Title -> saveTitle(current.title)
                     is EmbeddedFailure.Attribute ->
-                        saveAttribute(current.namespace, current.key, current.value)
+                        saveAttribute(current.namespace, current.key, current.value, current.previousKey)
                 }
             if (retried && saveBody()) {
                 onDismiss()

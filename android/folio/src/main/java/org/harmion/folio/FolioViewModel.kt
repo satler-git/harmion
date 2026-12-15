@@ -1180,12 +1180,22 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
      * Sets or (with a null [value]) removes a user attribute together with the
      * current draft. The node rejects writes to other namespaces.
      */
-    fun setAttribute(namespace: String, key: String, value: String?) {
+    fun setAttribute(
+        namespace: String,
+        key: String,
+        value: String?,
+        previousKey: String? = null,
+    ) {
         val state = _state.value
         if (!state.editing || state.finishing || state.externalChange) return
         if (key.isBlank()) return
         val page = state.current ?: return
         val token = state.editToken ?: return
+        val attributes =
+            buildMap<String, Any?> {
+                if (previousKey != null && previousKey != key) put(previousKey, null)
+                put(key, value)
+            }
         _state.value = state.copy(finishing = true, saving = true, saveFailed = false)
         viewModelScope.launch {
             save(
@@ -1193,7 +1203,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 token,
                 null,
                 retryToken = true,
-                attributes = mapOf(key to value),
+                attributes = attributes,
                 attributeNamespace = namespace,
             )
             _state.value = _state.value.copy(finishing = false, saving = false)
@@ -1397,7 +1407,6 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val trimmed = title.trim()
         if (trimmed.isEmpty() || trimmed == page.title) return
         if (dailyDate(page) != null) return
-        if (state.pages.any { it.id != page.id && titlesMatch(it.title, trimmed) }) return
         val token = state.editToken ?: return
         _state.value = state.copy(finishing = true, titleSaving = true, saving = true, saveFailed = false)
         viewModelScope.launch {
@@ -1635,8 +1644,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Creates an empty wiki page with [title] and opens it in the editor. A page
-     * with the same title (NFKC, case-insensitive) is opened instead.
+     * Creates an empty wiki page with [title] and opens it in the editor. Titles
+     * are not identities: a page with the same title is never reused or replaced.
      */
     fun create(
         title: String,
@@ -1657,11 +1666,6 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value.allPages -> Origin.AllPages
                 else -> _state.value.origin
             }
-        _state.value.pages.firstOrNull { titlesMatch(it.title, trimmed) }?.let {
-            _state.value = _state.value.copy(createFailed = false)
-            openInternal(it.id, origin, newTab = openInNewTab)
-            return
-        }
         val live = session
         if (live == null || _state.value.status != Status.Ready) {
             _state.value = _state.value.copy(createFailed = true)
@@ -1993,6 +1997,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         namespace: String,
         key: String,
         value: String?,
+        previousKey: String? = null,
     ): Page? {
         if (value == null) {
             return saveEmbedded(page, clear = namespace to key)
@@ -2001,6 +2006,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             page,
             attributes = mapOf(key to value),
             namespace = namespace,
+            clear = previousKey?.takeIf { it != key }?.let { namespace to it },
         )
     }
 

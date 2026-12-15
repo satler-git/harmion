@@ -38,7 +38,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -166,20 +165,16 @@ internal fun PageHeader(
 @Composable
 internal fun InlineTitleEditor(
     current: String,
-    existingTitles: List<String>,
     onRename: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var title by remember(current) { mutableStateOf(current) }
     val trimmed = title.trim()
-    val duplicate =
-        trimmed.isNotEmpty() && !titlesMatch(trimmed, current) &&
-            existingTitles.any { titlesMatch(it, trimmed) }
     val focus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val label = stringResource(R.string.label_title)
-    val valid = trimmed.isNotEmpty() && !duplicate
+    val valid = trimmed.isNotEmpty()
     var wasFocused by remember { mutableStateOf(false) }
     fun commitTitle() {
         if (!valid) return
@@ -218,23 +213,12 @@ internal fun InlineTitleEditor(
             }
             .semantics { contentDescription = label },
     )
-    if (duplicate) {
-        Text(
-            stringResource(R.string.error_title_taken),
-            color = MaterialTheme.colorScheme.error,
-            fontSize = 12.sp,
-        )
-    }
     LaunchedEffect(Unit) { focus.requestFocus() }
 }
 
-/**
- * Confirms deleting [title]. The node keeps no app-visible undo, so the dialog
- * says the page cannot be restored from here.
- */
+/** Asks for one confirmation before deleting the open page. */
 @Composable
 internal fun DeletePageDialog(
-    title: String,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -251,22 +235,8 @@ internal fun DeletePageDialog(
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Text(
-                    text = title,
-                    color = FolioColors.OnSurfaceVariant,
-                    fontSize = 14.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 10.dp),
-                )
-                Text(
-                    text = stringResource(R.string.delete_page_warning),
-                    color = MaterialTheme.colorScheme.error,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
                     horizontalArrangement = Arrangement.End,
                 ) {
                     TextButton(onClick = onDismiss) {

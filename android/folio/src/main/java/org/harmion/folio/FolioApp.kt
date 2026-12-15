@@ -81,6 +81,8 @@ import androidx.compose.material.icons.outlined.Today
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -203,6 +205,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
     }
     val saveFailedText = stringResource(R.string.state_save_failed)
     val createFailedText = stringResource(R.string.state_create_failed)
+    val newPageTitle = stringResource(R.string.action_new_page)
     var shownOutsideError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(state.saveFailed, state.createFailed, state.current) {
         val message =
@@ -219,7 +222,6 @@ private fun FolioContent(viewModel: FolioViewModel) {
             android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
         }
     }
-    var createOpen by remember { mutableStateOf(false) }
     var templatesOpen by remember { mutableStateOf(false) }
     var linkedId by remember { mutableStateOf<String?>(null) }
     val openLink: (String) -> Unit = { id ->
@@ -451,7 +453,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
                 onRetry = viewModel::retry,
                 onSearch = viewModel::openSearch,
                 onBack = viewModel::closeAllPages,
-                onCreate = { createOpen = true },
+                onCreate = { viewModel.createSaving(newPageTitle) },
                 onMenu = { globalMenuOpen = true },
             )
             else -> HomeScreen(
@@ -461,21 +463,12 @@ private fun FolioContent(viewModel: FolioViewModel) {
                 onRetry = viewModel::retry,
                 onDaily = viewModel::openDaily,
                 onAllPages = viewModel::openAllPages,
-                onCreate = { createOpen = true },
+                onCreate = { viewModel.createSaving(newPageTitle) },
             )
         }
     }
-    if (createOpen) {
-        CreatePageDialog(
-            onDismiss = { createOpen = false },
-            onCreate = { title ->
-                createOpen = false
-                viewModel.createSaving(title)
-            },
-        )
-    }
     if (templatesOpen) {
-        TemplatePickerDialog(
+        TemplatePickerScreen(
             templates = state.pages.filter { it.isTemplate },
             onDismiss = { templatesOpen = false },
             onCreate = { templateId, title ->
@@ -843,114 +836,153 @@ private fun MenuSheetRow(
     }
 }
 
-private enum class AllPagesSort(@StringRes val label: Int) {
-    Updated(R.string.action_sort_updated),
-    Links(R.string.action_sort_links),
-    Orphans(R.string.action_sort_orphans),
-}
-
 @Composable
-private fun TemplatePickerDialog(
+private fun TemplatePickerScreen(
     templates: List<Page>,
     onDismiss: () -> Unit,
     onCreate: (String, String) -> Unit,
 ) {
-    var selected by remember(templates) { mutableStateOf(templates.firstOrNull()?.id) }
-    var title by remember { mutableStateOf("") }
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            color = FolioColors.Surface1,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).imePadding(),
+    var query by rememberSaveable { mutableStateOf("") }
+    val visible =
+        remember(templates, query) {
+            if (query.isBlank()) {
+                templates
+            } else {
+                searchPages(templates, query).map { it.page }
+            }
+        }
+    BackHandler(onBack = onDismiss)
+    Column(
+        modifier =
+            Modifier
+                .fillMaxSize()
+                .background(FolioColors.Surface)
+                .safeDrawingPadding()
+                .imePadding(),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.padding(20.dp)) {
-                Text(
-                    text = stringResource(R.string.action_templates),
-                    color = FolioColors.OnSurface,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
+            BackButton(onDismiss)
+            Text(
+                text = stringResource(R.string.action_templates),
+                color = FolioColors.OnSurface,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        Surface(
+            color = FolioColors.Surface2,
+            shape = RoundedCornerShape(26.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+        ) {
+            Row(
+                modifier = Modifier.padding(start = 14.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Outlined.Search,
+                    contentDescription = null,
+                    tint = FolioColors.Outline,
+                    modifier = Modifier.size(18.dp),
                 )
-                if (templates.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.label_templates_empty),
-                        color = FolioColors.OnSurfaceVariant,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(top = 12.dp),
-                    )
-                } else {
-                    LazyColumn(modifier = Modifier.padding(top = 8.dp).heightIn(max = 260.dp)) {
-                        items(templates, key = { it.id }) { template ->
-                            val current = template.id == selected
-                            Column(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable(role = Role.Button) { selected = template.id }
-                                        .background(
-                                            if (current) FolioColors.Surface2 else Color.Transparent,
-                                        )
-                                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                            ) {
+                val fieldStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 15.sp, lineHeight = 20.sp)
+                BasicTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    textStyle = fieldStyle,
+                    cursorBrush = SolidColor(FolioColors.Primary),
+                    modifier = Modifier.weight(1f).padding(horizontal = 10.dp, vertical = 15.dp),
+                    decorationBox = { inner ->
+                        Box {
+                            if (query.isEmpty()) {
                                 Text(
-                                    text = template.title.ifEmpty { stringResource(R.string.untitled) },
-                                    color = FolioColors.OnSurface,
-                                    fontSize = 15.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    text = stringResource(R.string.template_search_hint),
+                                    style = fieldStyle.copy(color = FolioColors.Outline),
                                 )
-                                val preview =
-                                    template.body
-                                        .lineSequence()
-                                        .filter { it.isNotBlank() }
-                                        .take(2)
-                                        .joinToString(" ")
-                                if (preview.isNotEmpty()) {
-                                    Text(
-                                        text = preview,
-                                        color = FolioColors.Outline,
-                                        fontSize = 11.sp,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                            }
+                            inner()
+                        }
+                    },
+                )
+                Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                    if (query.isNotEmpty()) {
+                        IconAction(
+                            Icons.Outlined.Close,
+                            label = stringResource(R.string.action_clear_search),
+                            tint = FolioColors.Outline,
+                            buttonSize = 40.dp,
+                            iconSize = 18.dp,
+                        ) { query = "" }
+                    }
+                }
+            }
+        }
+        if (templates.isEmpty() || visible.isEmpty()) {
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                Text(
+                    text =
+                        stringResource(
+                            if (templates.isEmpty()) R.string.label_templates_empty else R.string.template_search_empty,
+                        ),
+                    color = FolioColors.Outline,
+                    fontSize = 13.sp,
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(bottom = 24.dp),
+            ) {
+                items(visible, key = { it.id }) { template ->
+                    val preview =
+                        template.body
+                            .lineSequence()
+                            .filter { it.isNotBlank() }
+                            .take(2)
+                            .joinToString(" ")
+                    val title = template.title.ifBlank { stringResource(R.string.action_new_page) }
+                    Column {
+                        Column(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable(role = Role.Button) { onCreate(template.id, title) }
+                                    .padding(horizontal = 20.dp, vertical = 11.dp),
+                        ) {
+                            Text(
+                                text = title,
+                                color = FolioColors.OnSurface,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (preview.isNotEmpty()) {
+                                Text(
+                                    text = preview,
+                                    color = FolioColors.OnSurfaceVariant,
+                                    fontSize = 12.5.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(top = 2.dp),
+                                )
                             }
                         }
-                    }
-                    OutlinedTextField(
-                        value = title,
-                        onValueChange = { title = it },
-                        label = { Text(stringResource(R.string.label_title), fontSize = 12.sp) },
-                        singleLine = true,
-                        textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 15.sp),
-                        colors =
-                            OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = FolioColors.Primary,
-                                unfocusedBorderColor = FolioColors.Hairline,
-                                focusedTextColor = FolioColors.OnSurface,
-                                unfocusedTextColor = FolioColors.OnSurface,
-                                cursorColor = FolioColors.Primary,
-                            ),
-                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    TextButton(onClick = onDismiss) {
-                        Text(stringResource(R.string.action_cancel))
-                    }
-                    TextButton(
-                        onClick = { selected?.let { onCreate(it, title) } },
-                        enabled = selected != null && title.isNotBlank(),
-                    ) {
-                        Text(stringResource(R.string.action_create))
+                        HorizontalDivider(color = FolioColors.Hairline)
                     }
                 }
             }
         }
     }
+}
+
+private enum class AllPagesSort(@StringRes val label: Int) {
+    Updated(R.string.action_sort_updated),
+    Links(R.string.action_sort_links),
+    Orphans(R.string.action_sort_orphans),
 }
 
 @Composable
@@ -1443,76 +1475,6 @@ private fun StatusLine(text: String, action: String? = null, onAction: () -> Uni
 }
 
 @Composable
-private fun CreatePageDialog(
-    onDismiss: () -> Unit,
-    onCreate: (String) -> Unit,
-) {
-    var title by remember { mutableStateOf("") }
-    val focus = remember { FocusRequester() }
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            color = FolioColors.Surface1,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).imePadding(),
-        ) {
-            Column(modifier = Modifier.padding(20.dp)) {
-                Text(
-                    text = stringResource(R.string.action_new_page),
-                    color = FolioColors.OnSurface,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(14.dp))
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    singleLine = true,
-                    label = { Text(stringResource(R.string.label_title)) },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions =
-                        KeyboardActions(onDone = { if (title.isNotBlank()) onCreate(title) }),
-                    colors =
-                        OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = FolioColors.OnSurface,
-                            unfocusedTextColor = FolioColors.OnSurface,
-                            focusedBorderColor = FolioColors.Primary,
-                            unfocusedBorderColor = FolioColors.OutlineVariant,
-                            focusedLabelColor = FolioColors.Primary,
-                            unfocusedLabelColor = FolioColors.OnSurfaceVariant,
-                            cursorColor = FolioColors.Primary,
-                        ),
-                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
-                )
-                Spacer(Modifier.height(16.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    TextButton(onClick = onDismiss) {
-                        Text(
-                            text = stringResource(R.string.action_cancel),
-                            color = FolioColors.OnSurfaceVariant,
-                            fontSize = 13.sp,
-                        )
-                    }
-                    TextButton(
-                        onClick = { if (title.isNotBlank()) onCreate(title) },
-                        enabled = title.isNotBlank(),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.action_create),
-                            color = if (title.isNotBlank()) FolioColors.Primary else FolioColors.Outline,
-                            fontSize = 13.sp,
-                        )
-                    }
-                }
-            }
-        }
-    }
-    LaunchedEffect(Unit) { focus.requestFocus() }
-}
-
-@Composable
 private fun MonthHeader(label: String) {
     Text(
         text = label,
@@ -1686,6 +1648,8 @@ private fun CodeEditor(
 }
 
 
+private data class TableCellFocus(val segmentIndex: Int, val row: Int, val column: Int)
+
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 internal fun EditorScreen(
@@ -1711,14 +1675,14 @@ internal fun EditorScreen(
     onEmbeddedEditor: (Boolean) -> Unit = {},
     onSaveEmbedded: suspend (Page, String) -> Page?,
     onSaveEmbeddedTitle: suspend (Page, String) -> Page?,
-    onSaveEmbeddedAttribute: suspend (Page, String, String, String?) -> Page?,
+    onSaveEmbeddedAttribute: suspend (Page, String, String, String?, String?) -> Page?,
     onOpen: (String) -> Unit,
     onCreate: (String) -> Unit,
     onCreateLinked: (String) -> Unit = onCreate,
     onRename: (String) -> Unit,
     onSetTemplate: (Boolean) -> Unit,
     onOpenDay: (Long) -> Unit,
-    onSetAttribute: (String, String, String?) -> Unit,
+    onSetAttribute: (String, String, String?, String?) -> Unit,
     onReload: () -> Unit,
     onOverwrite: () -> Unit,
     onDelete: () -> Unit,
@@ -1762,20 +1726,8 @@ internal fun EditorScreen(
         }
     }
     var codeText by remember(editSession) { mutableStateOf(TextFieldValue(draft)) }
-    // The ViewModel retains the current draft across configuration changes.
-    // Reparse it to restore the table's absolute cell spans.
-    val tableTargetSaver = Saver<Pair<Block.Table, String>?, Int>(
-        save = { target -> target?.first?.range?.start },
-        restore = { start ->
-            runCatching { FolioDocuments.parse(draft) }.getOrNull()?.blocks
-                ?.filterIsInstance<Block.Table>()?.firstOrNull { it.range.start == start }
-                ?.let { it to draft }
-        },
-    )
-    var editingTable by rememberSaveable(page.id, editSession, stateSaver = tableTargetSaver) {
-        mutableStateOf<Pair<Block.Table, String>?>(null)
-    }
     var editingEmbed by remember(editSession) { mutableStateOf<EmbeddedEdit?>(null) }
+    var activeTableCell by remember(editSession) { mutableStateOf<TableCellFocus?>(null) }
     var tableError by remember { mutableStateOf(false) }
     val host = remember(page, baseBody) { page.copy(body = baseBody) }
     val linkList = links ?: remember(page.id, index) { buildLinkList(page, index) }
@@ -1855,6 +1807,60 @@ internal fun EditorScreen(
         history.record(snapshotAt(segment), coalesce = coalesce)
         refreshHistoryFlags()
     }
+    fun currentTable(segmentIndex: Int): Pair<Block.Table, String>? {
+        val layout = layoutEditor(baseBody, segments, currentTexts())
+        val body = layout.body
+        val start = layout.widgetStarts.getOrNull(segmentIndex) ?: return null
+        val document = runCatching { FolioDocuments.parse(body) }.getOrNull() ?: return null
+        val table =
+            document.blocks
+                .filterIsInstance<Block.Table>()
+                .firstOrNull { it.range.start == start }
+                ?: return null
+        return table to body
+    }
+
+    fun updateTable(segmentIndex: Int, cells: List<List<String>>, align: List<TableAlignment>) {
+        val (table, body) = currentTable(segmentIndex) ?: run {
+            tableError = true
+            return
+        }
+        val plan = planTableSave(table, cells, align)
+        val updated =
+            runCatching {
+                if (plan.structural) {
+                    replaceTable(body, table, renderTable(cells, align))
+                } else {
+                    replaceTableCells(body, table, plan.cells)
+                }
+            }.getOrNull() ?: run {
+                tableError = true
+                return
+            }
+        recordHistory(focusedSegment, coalesce = true)
+        val document = runCatching { FolioDocuments.parse(updated) }.getOrNull()
+        val newSegments =
+            document?.let { editorSegments(it, updated) }
+                ?: listOf(TextSegment(0, updated.length))
+        val reconciled = reconcileTexts(texts, newSegments, updated)
+        texts.clear()
+        texts.addAll(reconciled)
+        baseBody = updated
+        segments = newSegments
+        foldedSegments.clear()
+        tableError = false
+        onChange(updated)
+    }
+
+    fun withTable(
+        segmentIndex: Int,
+        block: (Block.Table, List<List<String>>, List<TableAlignment>) -> Unit,
+    ) {
+        val (table, _) = currentTable(segmentIndex) ?: return
+        val columns = tableColumns(table)
+        block(table, editableTableCells(table, columns), editableTableAlignments(table, columns))
+    }
+
     fun applyHistorySnapshot(snapshot: EditorSnapshot) {
         val newBody = snapshot.body
         val document = runCatching { FolioDocuments.parse(newBody) }.getOrNull()
@@ -1875,7 +1881,7 @@ internal fun EditorScreen(
         texts.clear()
         texts.addAll(fresh)
         foldedSegments.clear()
-        editingTable = null
+        activeTableCell = null
         tableError = false
         if (target != null) {
             focusedSegment = target
@@ -1969,7 +1975,7 @@ internal fun EditorScreen(
      */
     fun reparseNow() {
         if (finishing || externalChange) return
-        if (editingTable != null ||
+        if (activeTableCell != null ||
             editingEmbed != null ||
             renameOpen ||
             deleteOpen ||
@@ -2423,7 +2429,6 @@ internal fun EditorScreen(
                     {
                         InlineTitleEditor(
                             current = page.title,
-                            existingTitles = pages.filter { it.id != page.id }.map { it.title },
                             onRename = {
                                 renameOpen = false
                                 onRename(it)
@@ -2437,10 +2442,34 @@ internal fun EditorScreen(
             )
             PropertiesSection(
                 page = page,
-                onEdit = { propertyEdit = it },
-                onAdd = {
+                enabled = !finishing && !externalChange,
+                editing = propertyEdit,
+                adding = propertyAdd,
+                onStartEdit = {
+                    if (!finishing && !externalChange) {
+                        propertyAdd = false
+                        propertyEdit = it
+                    }
+                },
+                onStartAdd = {
+                    if (!finishing && !externalChange) {
+                        propertyEdit = null
+                        propertyAdd = true
+                    }
+                },
+                onSave = { existing, key, value ->
+                    propertyAdd = false
                     propertyEdit = null
-                    propertyAdd = true
+                    onSetAttribute("user", key, value, existing?.key)
+                },
+                onDelete = { property ->
+                    propertyAdd = false
+                    propertyEdit = null
+                    onSetAttribute("user", property.key, null, null)
+                },
+                onDismiss = {
+                    propertyAdd = false
+                    propertyEdit = null
                 },
             )
             Spacer(Modifier.height(6.dp))
@@ -2549,45 +2578,32 @@ internal fun EditorScreen(
                     is WidgetSegment ->
                         when (val block = segment.block) {
                             is Block.Table -> {
-                                TableWidget(
-                                    onVisibleRow = { row, excerpt -> recordVisible(segmentIndex, row, excerpt) },
-                                    block = block,
-                                    index = index,
-                                    onOpen = {},
-                                    onEdit =
-                                        if (finishing || externalChange) {
-                                            null
-                                        } else {
-                                            {
-                                                val currentTexts = texts.map { it.text }
-                                                val current =
-                                                    assembleBody(
-                                                        baseBody,
-                                                        segments,
-                                                        currentTexts,
-                                                    )
-                                                val tableStart =
-                                                    editorOffset(
-                                                        baseBody,
-                                                        segments,
-                                                        currentTexts,
-                                                        segmentIndex,
-                                                    )
-                                                val currentDocument =
-                                                    runCatching { FolioDocuments.parse(current) }
-                                                        .getOrNull()
-                                                val table =
-                                                    currentDocument?.blocks
-                                                        ?.filterIsInstance<Block.Table>()
-                                                        ?.firstOrNull { it.range.start == tableStart }
-                                                if (table != null) {
-                                                    editingTable = table to current
-                                                    tableError = false
-                                                } else {
-                                                    tableError = true
-                                                }
+                                val cell = activeTableCell?.takeIf { it.segmentIndex == segmentIndex }
+                                EditableTableWidget(
+                                    table = block,
+                                    enabled = !finishing && !externalChange,
+                                    activeRow = cell?.row,
+                                    activeColumn = cell?.column,
+                                    onCellChange = { row, column, value ->
+                                        withTable(segmentIndex) { table, cells, align ->
+                                            val columns = tableColumns(table)
+                                            val next =
+                                                cells.map { it.toMutableList() }.toMutableList()
+                                            if (row in next.indices && column in next[row].indices) {
+                                                next[row][column] = value
+                                                updateTable(segmentIndex, next, align.take(columns))
                                             }
-                                        },
+                                        }
+                                    },
+                                    onCellFocus = { row, column, focused ->
+                                        val target = TableCellFocus(segmentIndex, row, column)
+                                        if (focused) {
+                                            activeTableCell = target
+                                        } else if (activeTableCell == target) {
+                                            activeTableCell = null
+                                        }
+                                    },
+                                    onVisibleRow = { row, excerpt -> recordVisible(segmentIndex, row, excerpt) },
                                 )
                             }
                             is Block.Embed ->
@@ -2636,7 +2652,7 @@ internal fun EditorScreen(
             Box(Modifier.align(Alignment.BottomCenter)) { navigation() }
         }
         }
-        if (codeLanguage == null && bodyHasFocus && imeOpen) {
+        if (codeLanguage == null && bodyHasFocus && imeOpen && activeTableCell == null) {
             EditorToolbar(
                 value = focusedValue,
                 pages = pages,
@@ -2662,34 +2678,53 @@ internal fun EditorScreen(
                 },
             )
         }
-        editingTable?.let { (table, bodyAtOpen) ->
-            TableEditorDialog(
-                table = table,
-                enabled = !finishing && !externalChange,
-                onDismiss = { editingTable = null },
-                onSave = { cells, align ->
-                    recordHistory(focusedSegment, coalesce = false)
-                    val plan = planTableSave(table, cells, align)
-                    val updated =
-                        if (plan.structural) {
-                            replaceTable(bodyAtOpen, table, renderTable(cells, align))
-                        } else {
-                            replaceTableCells(bodyAtOpen, table, plan.cells)
+        val activeCell = activeTableCell
+        if (codeLanguage == null && activeCell != null && imeOpen) {
+            val table =
+                (segments.getOrNull(activeCell.segmentIndex) as? WidgetSegment)?.block as? Block.Table
+            if (table != null) {
+                val columns = tableColumns(table)
+                TableToolbar(
+                    enabled = !finishing && !externalChange,
+                    alignment = table.align.getOrNull(activeCell.column) ?: TableAlignment.NONE,
+                    canDeleteRow = table.rows.size > 1,
+                    canDeleteColumn = columns > 1,
+                    onAddRow = {
+                        withTable(activeCell.segmentIndex) { current, cells, align ->
+                            updateTable(activeCell.segmentIndex, addRow(cells, tableColumns(current)), align)
                         }
-                    val newSegments =
-                        runCatching { FolioDocuments.parse(updated) }.getOrNull()
-                            ?.let { editorSegments(it, updated) }
-                            ?: listOf(TextSegment(0, updated.length))
-                    val reconciled = reconcileTexts(texts, newSegments, updated)
-                    texts.clear()
-                    texts.addAll(reconciled)
-                    baseBody = updated
-                    segments = newSegments
-                    foldedSegments.clear()
-                    onChange(updated)
-                    editingTable = null
-                },
-            )
+                    },
+                    onDeleteRow = {
+                        withTable(activeCell.segmentIndex) { _, cells, align ->
+                            val next = deleteRow(cells)
+                            updateTable(activeCell.segmentIndex, next, align)
+                            if (activeCell.row >= next.size) activeTableCell = null
+                        }
+                    },
+                    onAddColumn = {
+                        withTable(activeCell.segmentIndex) { _, cells, align ->
+                            updateTable(activeCell.segmentIndex, addColumn(cells), align + TableAlignment.NONE)
+                        }
+                    },
+                    onDeleteColumn = {
+                        withTable(activeCell.segmentIndex) { _, cells, align ->
+                            val next = deleteColumn(cells)
+                            val nextAlign = align.dropLast(1)
+                            updateTable(activeCell.segmentIndex, next, nextAlign)
+                            if (activeCell.column >= (next.firstOrNull()?.size ?: 1)) activeTableCell = null
+                        }
+                    },
+                    onAlign = { option ->
+                        withTable(activeCell.segmentIndex) { _, cells, align ->
+                            val next = align.toMutableList()
+                            if (activeCell.column in next.indices) {
+                                next[activeCell.column] = option
+                                updateTable(activeCell.segmentIndex, cells, next)
+                            }
+                        }
+                    },
+                )
+            }
         }
         editingEmbed?.let { edit ->
             EmbeddedEditor(
@@ -2711,28 +2746,6 @@ internal fun EditorScreen(
                 cached = cached,
             )
         }
-        if (propertyAdd || propertyEdit != null) {
-            AttributeDialog(
-                existing = propertyEdit,
-                onDismiss = {
-                    propertyAdd = false
-                    propertyEdit = null
-                },
-                onSave = { key, value ->
-                    propertyAdd = false
-                    propertyEdit = null
-                    onSetAttribute("user", key, value)
-                },
-                onDelete =
-                    propertyEdit?.let { property ->
-                        {
-                            propertyEdit = null
-                            propertyAdd = false
-                            onSetAttribute("user", property.key, null)
-                        }
-                    },
-            )
-        }
         if (linksOpen && !linkList.isEmpty) {
             LinksSheet(
                 links = linkList,
@@ -2743,7 +2756,6 @@ internal fun EditorScreen(
         }
         if (deleteOpen) {
             DeletePageDialog(
-                title = page.title.ifEmpty { stringResource(R.string.untitled) },
                 onDelete = {
                     deleteOpen = false
                     onDelete()
@@ -3210,24 +3222,37 @@ private fun ToolbarIconAction(
 @Composable
 private fun PropertiesSection(
     page: Page,
-    onEdit: (PageAttribute) -> Unit,
-    onAdd: () -> Unit,
+    enabled: Boolean,
+    editing: PageAttribute?,
+    adding: Boolean,
+    onStartEdit: (PageAttribute) -> Unit,
+    onStartAdd: () -> Unit,
+    onSave: (PageAttribute?, String, String) -> Unit,
+    onDelete: (PageAttribute) -> Unit,
+    onDismiss: () -> Unit,
 ) {
     val properties = visibleProperties(page)
-    if (properties.isEmpty()) return
+    val editingActive = adding || editing != null
     var expanded by rememberSaveable(page.id) { mutableStateOf(false) }
+    LaunchedEffect(editingActive) { if (editingActive) expanded = true }
+    if (properties.isEmpty() && !editingActive) return
     Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp).animateContentSize()) {
         Row(
             modifier =
                 Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button) { expanded = !expanded }
+                    .clickable(enabled = !editingActive, role = Role.Button) { expanded = !expanded }
                     .padding(horizontal = 2.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = stringResource(R.string.properties_count, properties.size),
+                text =
+                    if (properties.isEmpty()) {
+                        stringResource(R.string.label_properties)
+                    } else {
+                        stringResource(R.string.properties_count, properties.size)
+                    },
                 color = FolioColors.OnSurfaceVariant,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -3251,8 +3276,77 @@ private fun PropertiesSection(
                         .border(1.dp, FolioColors.OutlineVariant, RoundedCornerShape(10.dp))
                         .background(FolioColors.Surface1),
             ) {
-                for ((index, property) in properties.withIndex()) {
-                    if (index > 0) {
+                var shown = false
+                for (property in properties) {
+                    if (shown) {
+                        HorizontalDivider(
+                            color = FolioColors.Hairline,
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        )
+                    }
+                    if (editing != null && editing.id == property.id) {
+                        InlinePropertyEditor(
+                            existing = property,
+                            enabled = enabled,
+                            onSave = { key, value -> onSave(property, key, value) },
+                            onDelete = { onDelete(property) },
+                            onDismiss = onDismiss,
+                        )
+                    } else {
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 44.dp)
+                                    .clickable(
+                                        enabled = enabled && !editingActive,
+                                        role = Role.Button,
+                                    ) { onStartEdit(property) }
+                                    .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = property.key,
+                                color = FolioColors.OnSurfaceVariant,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                modifier = Modifier.weight(0.38f).padding(end = 10.dp),
+                            )
+                            Text(
+                                text = property.value.ifBlank { "—" },
+                                color = FolioColors.OnSurface,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                modifier = Modifier.weight(0.62f),
+                            )
+                            Icon(
+                                Icons.Outlined.ChevronRight,
+                                contentDescription = null,
+                                tint = FolioColors.Outline,
+                                modifier = Modifier.padding(start = 6.dp).size(18.dp),
+                            )
+                        }
+                    }
+                    shown = true
+                }
+                if (adding) {
+                    if (shown) {
+                        HorizontalDivider(
+                            color = FolioColors.Hairline,
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        )
+                    }
+                    InlinePropertyEditor(
+                        existing = null,
+                        enabled = enabled,
+                        onSave = { key, value -> onSave(null, key, value) },
+                        onDelete = null,
+                        onDismiss = onDismiss,
+                    )
+                    shown = true
+                }
+                if (!adding) {
+                    if (shown) {
                         HorizontalDivider(
                             color = FolioColors.Hairline,
                             modifier = Modifier.padding(horizontal = 12.dp),
@@ -3262,57 +3356,27 @@ private fun PropertiesSection(
                         modifier =
                             Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clickable(role = Role.Button) { onEdit(property) }
-                                .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                                .clickable(
+                                    enabled = enabled && !editingActive,
+                                    role = Role.Button,
+                                    onClick = onStartAdd,
+                                )
+                                .padding(horizontal = 12.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = property.key,
-                            color = FolioColors.OnSurfaceVariant,
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
-                            modifier = Modifier.weight(0.38f).padding(end = 10.dp),
-                        )
-                        Text(
-                            text = property.value.ifBlank { "—" },
-                            color = FolioColors.OnSurface,
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
-                            modifier = Modifier.weight(0.62f),
-                        )
                         Icon(
-                            imageVector = Icons.Outlined.ChevronRight,
+                            Icons.Outlined.Add,
                             contentDescription = null,
-                            tint = FolioColors.Outline,
-                            modifier = Modifier.padding(start = 6.dp).size(18.dp),
+                            tint = if (enabled && !editingActive) FolioColors.Primary else FolioColors.Outline,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.action_add_property),
+                            color = if (enabled && !editingActive) FolioColors.Primary else FolioColors.Outline,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(start = 8.dp),
                         )
                     }
-                }
-                HorizontalDivider(
-                    color = FolioColors.Hairline,
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                )
-                Row(
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable(role = Role.Button, onClick = onAdd)
-                            .padding(horizontal = 12.dp, vertical = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Add,
-                        contentDescription = null,
-                        tint = FolioColors.Primary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = stringResource(R.string.action_add_property),
-                        color = FolioColors.Primary,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(start = 8.dp),
-                    )
                 }
             }
         }
@@ -3320,78 +3384,156 @@ private fun PropertiesSection(
 }
 
 @Composable
-private fun AttributeDialog(
+private fun InlinePropertyEditor(
     existing: PageAttribute?,
+    enabled: Boolean,
     onSave: (String, String) -> Unit,
     onDelete: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
-    var key by remember(existing) { mutableStateOf(existing?.key ?: "") }
-    var value by remember(existing) { mutableStateOf(existing?.value ?: "") }
-    val colors =
-        OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = FolioColors.Primary,
-            unfocusedBorderColor = FolioColors.Hairline,
-            focusedTextColor = FolioColors.OnSurface,
-            unfocusedTextColor = FolioColors.OnSurface,
-            cursorColor = FolioColors.Primary,
-        )
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            color = FolioColors.Surface1,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).imePadding(),
-        ) {
-            Column(modifier = Modifier.padding(20.dp)) {
-                Text(
-                    text = existing?.id ?: stringResource(R.string.action_add_property),
-                    color = FolioColors.OnSurface,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                OutlinedTextField(
-                    value = key,
-                    onValueChange = { key = it },
-                    label = { Text(stringResource(R.string.label_key), fontSize = 12.sp) },
-                    singleLine = true,
-                    textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 15.sp),
-                    colors = colors,
-                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                )
-                OutlinedTextField(
-                    value = value,
-                    onValueChange = { value = it },
-                    label = { Text(stringResource(R.string.label_value), fontSize = 12.sp) },
-                    singleLine = true,
-                    textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 15.sp),
-                    colors = colors,
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (onDelete != null) {
-                        TextButton(onClick = onDelete) {
-                            Text(stringResource(R.string.action_delete))
-                        }
-                    }
-                    Spacer(Modifier.weight(1f))
-                    TextButton(onClick = onDismiss) {
-                        Text(stringResource(R.string.action_cancel))
-                    }
-                    TextButton(
-                        onClick = { onSave(key.trim(), value) },
-                        enabled = key.isNotBlank(),
-                    ) {
-                        Text(stringResource(R.string.action_save))
-                    }
-                }
+    var key by remember(existing?.id) { mutableStateOf(existing?.key ?: "") }
+    var value by remember(existing?.id) { mutableStateOf(existing?.value ?: "") }
+    var keyFocused by remember { mutableStateOf(false) }
+    var valueFocused by remember { mutableStateOf(false) }
+    var hadFocus by remember { mutableStateOf(false) }
+    var finished by remember { mutableStateOf(false) }
+    val keyFocus = remember { FocusRequester() }
+    val valueFocus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun end(commit: Boolean) {
+        if (finished) return
+        finished = true
+        focusManager.clearFocus(force = true)
+        keyboard?.hide()
+        if (!commit) {
+            onDismiss()
+            return
+        }
+        val trimmed = key.trim()
+        if (trimmed.isEmpty()) onDismiss() else onSave(trimmed, value)
+    }
+    LaunchedEffect(existing?.id) {
+        if (existing == null) keyFocus.requestFocus() else valueFocus.requestFocus()
+    }
+    LaunchedEffect(keyFocused, valueFocused) {
+        if (keyFocused || valueFocused) {
+            hadFocus = true
+        } else if (hadFocus && !finished) {
+            // Moving between the two fields passes through a frame with neither
+            // focused; only leave the editor when focus actually went elsewhere.
+            kotlinx.coroutines.delay(30)
+            if (!keyFocused && !valueFocused) {
+                hadFocus = false
+                end(commit = true)
             }
+        }
+    }
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        InlinePropertyField(
+            value = key,
+            onValueChange = { key = it },
+            placeholder = stringResource(R.string.label_key),
+            focused = keyFocused,
+            enabled = enabled,
+            textStyle = TextStyle(color = FolioColors.OnSurfaceVariant, fontSize = 12.sp, lineHeight = 18.sp),
+            focusRequester = keyFocus,
+            imeAction = ImeAction.Next,
+            onFocusChanged = { keyFocused = it },
+            onImeAction = { valueFocus.requestFocus() },
+            modifier = Modifier.weight(0.36f),
+        )
+        Spacer(Modifier.width(10.dp))
+        InlinePropertyField(
+            value = value,
+            onValueChange = { value = it },
+            placeholder = stringResource(R.string.label_value),
+            focused = valueFocused,
+            enabled = enabled,
+            textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 13.sp, lineHeight = 19.sp),
+            focusRequester = valueFocus,
+            imeAction = ImeAction.Done,
+            onFocusChanged = { valueFocused = it },
+            onImeAction = { end(commit = true) },
+            modifier = Modifier.weight(1f),
+        )
+        if (onDelete != null) {
+            Text(
+                text = stringResource(R.string.action_delete),
+                color = MaterialTheme.colorScheme.error,
+                fontSize = 12.sp,
+                modifier =
+                    Modifier
+                        .clickable(enabled = enabled, role = Role.Button) {
+                            if (finished) return@clickable
+                            finished = true
+                            focusManager.clearFocus(force = true)
+                            keyboard?.hide()
+                            onDelete()
+                        }
+                        .padding(start = 8.dp, top = 10.dp, bottom = 10.dp, end = 2.dp),
+            )
         }
     }
 }
 
+@Composable
+private fun InlinePropertyField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    focused: Boolean,
+    enabled: Boolean,
+    textStyle: TextStyle,
+    focusRequester: FocusRequester,
+    imeAction: ImeAction,
+    onFocusChanged: (Boolean) -> Unit,
+    onImeAction: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier) {
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            enabled = enabled,
+            textStyle = textStyle,
+            cursorBrush = SolidColor(FolioColors.Primary),
+            keyboardOptions = KeyboardOptions(imeAction = imeAction),
+            keyboardActions =
+                KeyboardActions(
+                    onNext = { onImeAction() },
+                    onDone = { onImeAction() },
+                ),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester)
+                    .onFocusChanged { onFocusChanged(it.isFocused) }
+                    .padding(vertical = 4.dp),
+            decorationBox = { inner ->
+                Box {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            style = textStyle.copy(color = FolioColors.Outline),
+                        )
+                    }
+                    inner()
+                }
+            },
+        )
+        HorizontalDivider(
+            color = if (focused) FolioColors.Primary else FolioColors.OutlineVariant,
+        )
+    }
+}
 @Composable
 private fun DailyCard(onClick: () -> Unit) {
     val today = LocalDate.now()
@@ -3620,17 +3762,86 @@ private fun SettingsScreen(
                     .padding(horizontal = 20.dp),
         ) {
             SettingsSectionLabel(R.string.settings_daily)
-            SettingsRow(
-                title = stringResource(R.string.settings_daily_template),
-                value =
-                    state.dailyTemplateId?.let { state.index.page(it)?.title }
-                        ?: stringResource(R.string.action_none),
-            ) { picker = true }
+            Box {
+                SettingsRow(
+                    title = stringResource(R.string.settings_daily_template),
+                    value =
+                        state.dailyTemplateId?.let { state.index.page(it)?.title }
+                            ?: stringResource(R.string.action_none),
+                ) { picker = true }
+                DropdownMenu(
+                    expanded = picker,
+                    onDismissRequest = { picker = false },
+                    modifier = Modifier.width(240.dp),
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.action_none)) },
+                        onClick = {
+                            onSelectDaily(null)
+                            picker = false
+                        },
+                    )
+                    for (template in state.pages.filter { it.isTemplate }) {
+                        val preview =
+                            template.body
+                                .lineSequence()
+                                .filter { it.isNotBlank() }
+                                .take(2)
+                                .joinToString(" ")
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(
+                                        text = template.title.ifEmpty { stringResource(R.string.untitled) },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (preview.isNotEmpty()) {
+                                        Text(
+                                            text = preview,
+                                            color = FolioColors.Outline,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            },
+                            onClick = {
+                                onSelectDaily(template.id)
+                                picker = false
+                            },
+                        )
+                    }
+                }
+            }
             SettingsSectionLabel(R.string.settings_section_display)
-            SettingsRow(
-                title = stringResource(R.string.settings_text_size),
-                value = stringResource(textSizeLabel(state.textSize)),
-            ) { textSizePicker = true }
+            Box {
+                SettingsRow(
+                    title = stringResource(R.string.settings_text_size),
+                    value = stringResource(textSizeLabel(state.textSize)),
+                ) { textSizePicker = true }
+                DropdownMenu(
+                    expanded = textSizePicker,
+                    onDismissRequest = { textSizePicker = false },
+                    modifier = Modifier.width(200.dp),
+                ) {
+                    for (size in BodyTextSize.entries) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = stringResource(textSizeLabel(size)),
+                                    color = if (size == state.textSize) FolioColors.Primary else FolioColors.OnSurface,
+                                )
+                            },
+                            onClick = {
+                                onSelectTextSize(size)
+                                textSizePicker = false
+                            },
+                        )
+                    }
+                }
+            }
             SettingsSectionLabel(R.string.settings_section_editing)
             SettingsToggle(
                 title = stringResource(R.string.settings_list_continuation),
@@ -3653,29 +3864,7 @@ private fun SettingsScreen(
             SettingsRow(title = stringResource(R.string.settings_about)) { onAbout() }
             Spacer(Modifier.height(24.dp))
         }
-    }
-    if (picker) {
-        DailyTemplateDialog(
-            templates = state.pages.filter { it.isTemplate },
-            selected = state.dailyTemplateId,
-            onSelect = {
-                onSelectDaily(it)
-                picker = false
-            },
-            onDismiss = { picker = false },
-        )
-    }
-    if (textSizePicker) {
-        TextSizeDialog(
-            selected = state.textSize,
-            onSelect = {
-                onSelectTextSize(it)
-                textSizePicker = false
-            },
-            onDismiss = { textSizePicker = false },
-        )
-    }
-}
+    }}
 
 @Composable
 private fun SettingsSectionLabel(@StringRes label: Int) {
@@ -3767,136 +3956,3 @@ private fun textSizeLabel(size: BodyTextSize): Int =
         BodyTextSize.Medium -> R.string.text_size_medium
         BodyTextSize.Large -> R.string.text_size_large
     }
-
-@Composable
-private fun TextSizeDialog(
-    selected: BodyTextSize,
-    onSelect: (BodyTextSize) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            color = FolioColors.Surface1,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).imePadding(),
-        ) {
-            Column(modifier = Modifier.padding(20.dp)) {
-                Text(
-                    text = stringResource(R.string.settings_text_size),
-                    color = FolioColors.OnSurface,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                for (size in BodyTextSize.entries) {
-                    TemplateChoice(
-                        title = stringResource(textSizeLabel(size)),
-                        current = size == selected,
-                    ) {
-                        onSelect(size)
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    TextButton(onClick = onDismiss) {
-                        Text(stringResource(R.string.action_cancel))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DailyTemplateDialog(
-    templates: List<Page>,
-    selected: String?,
-    onSelect: (String?) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            color = FolioColors.Surface1,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).imePadding(),
-        ) {
-            Column(modifier = Modifier.padding(20.dp)) {
-                Text(
-                    text = stringResource(R.string.label_daily_template),
-                    color = FolioColors.OnSurface,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                LazyColumn(modifier = Modifier.padding(top = 8.dp).heightIn(max = 300.dp)) {
-                    item {
-                        TemplateChoice(
-                            title = stringResource(R.string.action_none),
-                            current = selected == null,
-                        ) {
-                            onSelect(null)
-                        }
-                    }
-                    items(templates, key = { it.id }) { template ->
-                        val preview =
-                            template.body
-                                .lineSequence()
-                                .filter { it.isNotBlank() }
-                                .take(2)
-                                .joinToString(" ")
-                        TemplateChoice(
-                            title = template.title.ifEmpty { stringResource(R.string.untitled) },
-                            current = selected == template.id,
-                            preview = preview,
-                        ) {
-                            onSelect(template.id)
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    TextButton(onClick = onDismiss) {
-                        Text(stringResource(R.string.action_cancel))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TemplateChoice(
-    title: String,
-    current: Boolean,
-    preview: String = "",
-    onClick: () -> Unit,
-) {
-    Column(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(role = Role.Button, onClick = onClick)
-                .background(if (current) FolioColors.Surface2 else Color.Transparent)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-    ) {
-        Text(
-            text = title,
-            color = if (current) FolioColors.Primary else FolioColors.OnSurface,
-            fontSize = 15.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (preview.isNotEmpty()) {
-            Text(
-                text = preview,
-                color = FolioColors.Outline,
-                fontSize = 11.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}

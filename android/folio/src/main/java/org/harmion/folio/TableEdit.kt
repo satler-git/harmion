@@ -1,5 +1,10 @@
 package org.harmion.folio
 
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import org.harmion.folio.core.TableCellSpan
 import org.harmion.folio.core.escapeTableCell as coreEscapeTableCell
 import org.harmion.folio.core.Alignment as CoreTableAlignment
@@ -120,3 +125,37 @@ fun replaceTable(body: String, table: Block.Table, rendered: String): String {
 
 /** Keep one cell on one line and escape a pipe that is not already escaped. */
 fun escapeTableCell(text: String): String = coreEscapeTableCell(text)
+
+/** Header separator and the first column divider are slightly stronger than the rest of the grid. */
+internal val TableStrongLine = Color(0xFF5C586E)
+internal val TableSoftLine = Color(0x1CFFFFFF)
+
+internal fun Modifier.tableColumnDivider(column: Int): Modifier =
+    if (column <= 0) {
+        this
+    } else {
+        drawBehind {
+            drawLine(
+                color = if (column == 1) TableStrongLine else TableSoftLine,
+                start = Offset(0f, 0f),
+                end = Offset(0f, size.height),
+                strokeWidth = 1.dp.toPx(),
+            )
+        }
+    }
+
+/** Widest column count used while editing, including a trailing alignment-only column. */
+fun tableColumns(table: Block.Table): Int =
+    maxOf(table.rows.maxOfOrNull { it.cells.size } ?: 1, table.align.size, 1)
+
+/** Current cell values with pipes unescaped, padded to [columns]. */
+fun editableTableCells(table: Block.Table, columns: Int = tableColumns(table)): List<List<String>> =
+    table.rows.map { row ->
+        List(columns) { index ->
+            unescapeTableCell(row.cells.getOrNull(index)?.text ?: "")
+        }
+    }
+
+/** Current column alignments padded to [columns]. */
+fun editableTableAlignments(table: Block.Table, columns: Int = tableColumns(table)): List<TableAlignment> =
+    List(columns) { index -> table.align.getOrNull(index) ?: Alignment.NONE }

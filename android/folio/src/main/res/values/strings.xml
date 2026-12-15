@@ -59,6 +59,7 @@
     <string name="label_bold">太字</string>
     <string name="label_link">リンク</string>
     <string name="label_heading">見出し</string>
+    <string name="label_properties">プロパティ</string>
     <string name="properties_count">プロパティ %1$d</string>
     <string name="action_add_property">プロパティを追加</string>
     <string name="label_key">キー</string>
@@ -70,7 +71,6 @@
     <string name="action_delete_code">コードブロックを削除</string>
     <string name="state_delete_failed">削除できません</string>
     <string name="state_deleting">削除中</string>
-    <string name="delete_page_warning">元に戻せません</string>
     <string name="state_offline">オフライン</string>
     <string name="label_daily_template">デイリーのテンプレート</string>
     <string name="action_none">なし</string>
@@ -80,6 +80,8 @@
     <string name="action_new_page">新しいページ</string>
     <string name="action_all_pages">すべてのページ</string>
     <string name="action_templates">テンプレートから作る</string>
+    <string name="template_search_hint">テンプレートを検索</string>
+    <string name="template_search_empty">一致するテンプレートがありません</string>
     <string name="action_sync">同期の状態</string>
     <string name="label_recent">最近</string>
     <string name="label_templates_empty">テンプレートがありません</string>
@@ -94,7 +96,6 @@
     <string name="status_ready">接続済み</string>
     <string name="action_save">保存</string>
     <string name="action_cancel">キャンセル</string>
-    <string name="action_edit_table">表を編集</string>
     <string name="table_add_row">＋行</string>
     <string name="table_delete_row">−行</string>
     <string name="table_add_column">＋列</string>
@@ -122,7 +123,6 @@
     <string name="label_no_orphans">孤立したページはありません</string>
     <string name="count_links">%1$d リンク</string>
     <string name="action_rename_title">タイトルを変更</string>
-    <string name="error_title_taken">同じタイトルのページがあります</string>
     <string name="action_indent">インデント</string>
     <string name="action_quote">引用</string>
     <string name="action_code_block">コードブロック</string>
