@@ -44,6 +44,7 @@ class HarmionNodeService : Service() {
     private val statusThrottle = mutableMapOf<Int, Long>()
     private val callerRegistrationThrottle = mutableMapOf<Int, Long>()
     private val startGate = Any()
+    private val ensureGate = Any()
     private var lastGlobalStart = 0L
 
     override fun onCreate() {
@@ -117,7 +118,7 @@ class HarmionNodeService : Service() {
             return runBlocking { controller.statusJson() }.toString()
         }
 
-        override fun ensureRunning(): Boolean {
+        override fun ensureRunning(): Boolean = synchronized(ensureGate) {
             val uid = Binder.getCallingUid()
             val identity = callerIdentity(uid)
             val approved =
@@ -139,20 +140,23 @@ class HarmionNodeService : Service() {
                         ),
                 )
             }
-            if (controller.running) return true
-            if (!controller.isInitialized) return false
+            // A called start can take a while. Answer a concurrent caller with the
+            // same running runtime instead of failing its start throttle; the SDK's
+            // foreground heartbeat and the subscription both ask for the node.
+            if (controller.running) return@synchronized true
+            if (!controller.isInitialized) return@synchronized false
             // Re-evaluate Wi-Fi/battery policy before the runtime starts, so the
             // scheduler never opens with a stale "permitted" gate.
             controller.refreshPolicy()
             val window = if (approved) START_THROTTLE_MILLIS else BOOTSTRAP_START_THROTTLE_MILLIS
-            if (!admit(startThrottle, uid, window)) return false
+            if (!admit(startThrottle, uid, window)) return@synchronized false
             synchronized(startGate) {
                 val now = System.currentTimeMillis()
-                if (now - lastGlobalStart < GLOBAL_START_GATE_MILLIS) return false
+                if (now - lastGlobalStart < GLOBAL_START_GATE_MILLIS) return@synchronized false
                 lastGlobalStart = now
             }
             val started = runBlocking { controller.ensureStarted() }
-            if (started) {
+            if (started && !approved) {
                 // A bootstrap start must not leave the node resident forever.
                 // Hold it for a short window, then let the normal idle stop run.
                 controller.acquire()
@@ -164,7 +168,7 @@ class HarmionNodeService : Service() {
                     }
                 }
             }
-            return started
+            started
         }
 
         override fun releaseNode() {

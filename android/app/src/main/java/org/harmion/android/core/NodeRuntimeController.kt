@@ -162,15 +162,6 @@ class NodeRuntimeController(
             idleJob = null
             if (users == 0) armIdleStopLocked(ttl)
         }
-        // A lease can arrive just as the idle timer stops the runtime. Start
-        // immediately instead of waiting for the next heartbeat.
-        if (handle == 0L) {
-            scope.launch {
-                startMutex.withLock {
-                    if (handle == 0L && hasHolders()) startLocked()
-                }
-            }
-        }
     }
 
     /** Releases an explicit client hold and starts the configured background grace. */

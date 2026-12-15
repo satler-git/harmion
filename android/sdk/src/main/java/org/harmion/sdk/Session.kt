@@ -159,6 +159,10 @@ class HarmionSession internal constructor(
 
     /** Advisory check for stored authorization; guarded operations check again before I/O. */
     fun isAuthorized(): Boolean {
+        // The node may have stopped while this app was away. Start it before
+        // asking for discovery, or an approved client looks unauthorized and is
+        // sent back through the approval flow just because the runtime was cold.
+        ensureRunning()
         val stored = store.load() ?: return false
         val connection = runCatching { node.connectionInfo() }.getOrNull() ?: return false
         return stored.identity().matches(connection)
