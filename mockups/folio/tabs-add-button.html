@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Folio — タブ一覧の新規タブボタン</title>
+<style>
+  :root{
+    --bg:#101014; --surface:#1a1a20; --surface2:#232330; --surface3:#2c2c3a;
+    --text:#e8e6ec; --muted:#b9b5c6; --outline:#3a3746; --primary:#d3bbff;
+    --primary-container:#4c3b78; --on-primary-container:#e9ddff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:#0b0b0e;color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans JP","Hiragino Sans",sans-serif}
+  .wrap{max-width:1000px;margin:0 auto;padding:40px 24px 64px}
+  h1{font-size:22px;font-weight:650;margin:0 0 8px}
+  .lead{color:var(--muted);font-size:13px;line-height:1.7;margin:0 0 28px;max-width:760px}
+  .grid{display:grid;grid-template-columns:repeat(2,minmax(280px,1fr));gap:24px}
+  @media(max-width:800px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--surface);border:1px solid var(--outline);border-radius:22px;padding:18px}
+  .card h2{font-size:14px;margin:0 0 4px}
+  .card p{font-size:12px;color:var(--muted);line-height:1.6;margin:0 0 14px}
+  .phone{background:var(--bg);border:1px solid #2f2c3a;border-radius:26px;padding:10px;box-shadow:0 20px 50px #0008}
+  .screen{background:var(--bg);border-radius:18px;overflow:hidden;height:520px;position:relative;display:flex;flex-direction:column}
+  .handle{width:42px;height:4px;border-radius:2px;background:#4a4657;margin:8px auto 4px;flex:none}
+  .sheet{position:absolute;left:0;right:0;bottom:0;top:96px;background:var(--surface);border-radius:22px 22px 0 0;display:flex;flex-direction:column;overflow:hidden}
+  .list{overflow:auto;padding:12px 12px 96px;display:flex;flex-direction:column;gap:8px;flex:1;min-height:0}
+  .row{display:flex;align-items:center;gap:10px;padding:12px 12px;border-radius:14px;background:var(--surface2);flex:none}
+  .row.selected{background:var(--primary-container);color:var(--on-primary-container)}
+  .row .body{min-width:0;flex:1}
+  .row .title{font-size:13px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row .excerpt{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+  .row.selected .excerpt{color:#d9ccff}
+  .close{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;color:var(--muted);font-size:16px;flex:none}
+  .row.selected .close{color:#e9ddff}
+  .fab{position:absolute;right:16px;bottom:16px;width:56px;height:56px;border-radius:50%;background:var(--primary-container);color:var(--on-primary-container);display:grid;place-items:center;font-size:28px;border:0;box-shadow:0 6px 18px #0008}
+  .note{font-size:10px;color:#8f8a9e;margin-top:10px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Folio — タブ一覧の新規タブボタン</h1>
+  <p class="lead">新規タブはタブ一覧を開くと常に右下に浮かぶボタンに置きます。タブが少ないときはボタンと全タブがそのまま見え、多いときは下の余白までスクロールして、どの行もボタンに重ならない位置へ動かせます。</p>
+  <div class="grid">
+    <section class="card">
+      <h2>タブが少ないとき</h2>
+      <p>ボタンもタブもすべて表示する。</p>
+      <div class="phone"><div class="screen">
+        <div class="handle"></div>
+        <div class="sheet">
+          <div class="list">
+            <div class="row selected"><div class="body"><div class="title">Harmion の設計メモ</div><div class="excerpt">同期の境界とローカル優先の扱い</div></div><div class="close">×</div></div>
+            <div class="row"><div class="body"><div class="title">今日のデイリー</div><div class="excerpt">2026-12-15 / やったこと</div></div><div class="close">×</div></div>
+            <div class="row"><div class="body"><div class="title">ToDo</div><div class="excerpt">未踏Jr の提案書をアップロード</div></div><div class="close">×</div></div>
+          </div>
+          <button class="fab" aria-label="新しいタブ">＋</button>
+        </div>
+      </div></div>
+      <div class="note">ボタンは右下固定。リスト下の余白がボタン分の高さを確保する。</div>
+    </section>
+    <section class="card">
+      <h2>タブが多いとき</h2>
+      <p>スクロールして、見たい行をボタンと重ならない位置まで出せる。</p>
+      <div class="phone"><div class="screen">
+        <div class="handle"></div>
+        <div class="sheet">
+          <div class="list">
+            <div class="row"><div class="body"><div class="title">Rust</div><div class="excerpt">所有権とライフタイムのメモ</div></div><div class="close">×</div></div>
+            <div class="row"><div class="body"><div class="title">未踏Jr</div><div class="excerpt">提案書の構成</div></div><div class="close">×</div></div>
+            <div class="row"><div class="body"><div class="title">Harmion の設計メモ</div><div class="excerpt">同期の境界とローカル優先の扱い</div></div><div class="close">×</div></div>
+            <div class="row"><div class="body"><div class="title">今日のデイリー</div><div class="excerpt">2026-12-15 / やったこと</div></div><div class="close">×</div></div>
+            <div class="row selected"><div class="body"><div class="title">ToDo</div><div class="excerpt">未踏Jr の提案書をアップロード</div></div><div class="close">×</div></div>
+            <div class="row"><div class="body"><div class="title">daily</div><div class="excerpt">日報</div></div><div class="close">×</div></div>
+          </div>
+          <button class="fab" aria-label="新しいタブ">＋</button>
+        </div>
+      </div></div>
+      <div class="note">選択行を下の余白までスクロールすると、ボタンと重ならない。</div>
+    </section>
+  </div>
+</div>
+</body>
+</html>

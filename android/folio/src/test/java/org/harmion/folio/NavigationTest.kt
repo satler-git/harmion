@@ -88,6 +88,133 @@ class NavigationTest {
     }
 
     @Test
+    fun `back from a search result shows search again without changing the tab`() {
+        val snapshot = FolioViewModel.SearchReturn(
+            tabKey = 7L,
+            tab = FolioViewModel.Tab(7, "b", listOf("a")),
+            open = "b",
+            history = listOf("a"),
+            forward = emptyList(),
+            origin = FolioViewModel.Origin.Home,
+            allPages = false,
+        )
+        val state = FolioViewModel.State(
+            tabs = listOf(FolioViewModel.Tab(7, "c", emptyList())),
+            activeTab = 7L,
+            open = "c",
+            origin = FolioViewModel.Origin.Search,
+            searchReturn = snapshot,
+            editing = true,
+            draft = "c",
+        )
+        val next = returnToTabOrigin(state)
+        assertTrue(next.search)
+        assertFalse(next.editing)
+        assertEquals(listOf(FolioViewModel.Tab(7, "c", emptyList())), next.tabs)
+        assertEquals("c", next.open)
+        assertEquals(snapshot, next.searchReturn)
+    }
+
+    @Test
+    fun `closing search restores the original tab and its history`() {
+        val pages = listOf(page("a"), page("b"), page("c"))
+        val snapshot = FolioViewModel.SearchReturn(
+            tabKey = 7L,
+            tab = FolioViewModel.Tab(7, "b", listOf("a")),
+            open = "b",
+            history = listOf("a"),
+            forward = emptyList(),
+            origin = FolioViewModel.Origin.Home,
+            allPages = false,
+        )
+        val state = FolioViewModel.State(
+            pages = pages,
+            index = LinkIndex(pages),
+            tabs = listOf(FolioViewModel.Tab(7, "c", emptyList())),
+            activeTab = 7L,
+            open = "c",
+            origin = FolioViewModel.Origin.Search,
+            search = true,
+            searchReturn = snapshot,
+            editing = true,
+            draft = "c",
+        )
+        val next = closeSearchState(state, snapshot)
+        assertFalse(next.search)
+        assertNull(next.searchReturn)
+        assertEquals(listOf(FolioViewModel.Tab(7, "b", listOf("a"))), next.tabs)
+        assertEquals(7L, next.activeTab)
+        assertEquals("b", next.open)
+        assertEquals(listOf("a"), next.history)
+        assertEquals(emptyList<String>(), next.forward)
+        assertEquals(FolioViewModel.Origin.Home, next.origin)
+        assertTrue(next.editing)
+        assertEquals("b\n", next.draft)
+        assertEquals("b\n", next.savedBody)
+    }
+
+    @Test
+    fun `closing search keeps a blank new tab instead of deleting it`() {
+        val pages = listOf(page("c"))
+        val snapshot = FolioViewModel.SearchReturn(
+            tabKey = 8L,
+            tab = FolioViewModel.Tab(8, null, emptyList()),
+            open = null,
+            history = emptyList(),
+            forward = emptyList(),
+            origin = FolioViewModel.Origin.Home,
+            allPages = false,
+        )
+        val state = FolioViewModel.State(
+            pages = pages,
+            index = LinkIndex(pages),
+            tabs = listOf(FolioViewModel.Tab(8, "c", emptyList())),
+            activeTab = 8L,
+            open = "c",
+            origin = FolioViewModel.Origin.Search,
+            search = true,
+            searchReturn = snapshot,
+            editing = true,
+            draft = "c\n",
+        )
+        val next = closeSearchState(state, snapshot)
+        assertEquals(listOf(FolioViewModel.Tab(8, null, emptyList())), next.tabs)
+        assertEquals(8L, next.activeTab)
+        assertNull(next.open)
+        assertFalse(next.editing)
+    }
+
+    @Test
+    fun `closing search from no tab keeps the tab created by a result`() {
+        val pages = listOf(page("c"))
+        val snapshot = FolioViewModel.SearchReturn(
+            tabKey = null,
+            tab = null,
+            open = null,
+            history = emptyList(),
+            forward = emptyList(),
+            origin = FolioViewModel.Origin.Home,
+            allPages = false,
+        )
+        val state = FolioViewModel.State(
+            pages = pages,
+            index = LinkIndex(pages),
+            tabs = listOf(FolioViewModel.Tab(9, "c", emptyList())),
+            activeTab = 9L,
+            open = "c",
+            origin = FolioViewModel.Origin.Search,
+            search = true,
+            searchReturn = snapshot,
+            editing = true,
+            draft = "c\n",
+        )
+        val next = closeSearchState(state, snapshot)
+        assertEquals(listOf(FolioViewModel.Tab(9, "c", emptyList())), next.tabs)
+        assertNull(next.activeTab)
+        assertNull(next.open)
+    }
+
+    @Test
     fun `deleting the open page activates an existing home tab`() {
         val state = FolioViewModel.State(
             pages = listOf(page("a")),

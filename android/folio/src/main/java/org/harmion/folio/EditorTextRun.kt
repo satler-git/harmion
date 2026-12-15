@@ -1,21 +1,30 @@
 package org.harmion.folio
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -27,14 +36,24 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Read the first displayed line inside the scroll viewport, including a partially clipped line. */
@@ -125,7 +144,16 @@ internal fun EditorTextRun(
     val guideLines = remember(indentedItems) {
         guideLines(indentedItems.map { it.depth to it.line })
     }
-    BasicTextField(
+    val controls =
+        remember(value.text, focused, foldedStarts) {
+            visibleListControls(
+                value.text,
+                if (focused) activeLines(value) else emptySet(),
+                foldedStarts,
+            )
+        }
+    Box {
+        BasicTextField(
         value = value,
         onValueChange = onValueChange,
         readOnly = readOnly,
@@ -242,33 +270,6 @@ internal fun EditorTextRun(
                             )
                             return@awaitEachGesture
                         }
-                        val marker = tapOnOutlineMarker(value.text, sourceOffset)
-                        if (marker != null) {
-                            // Task items show a fold arrow followed by the checkbox;
-                            // tapping the arrow folds, tapping the box toggles.
-                            if (outlineHasChildren(value.text, marker)) {
-                                val visual = transformed.offsetMapping.originalToTransformed(marker.start)
-                                val arrowEnd = layoutResult.getHorizontalPosition(visual + 1, true)
-                                if (up.position.x < arrowEnd) {
-                                    onToggleFold(marker.start)
-                                    return@awaitEachGesture
-                                }
-                            }
-                            val toggled = toggleTaskAt(value.text, marker.start)
-                            if (toggled != null) {
-                                onValueChange(toggled)
-                                return@awaitEachGesture
-                            }
-                            onToggleFold(marker.start)
-                            return@awaitEachGesture
-                        }
-                        // The trailing ellipsis is the only visible control on a
-                        // folded line; tapping it should unfold the item.
-                        val sourceLine = lineStartOf(value.text, sourceOffset)
-                        if (sourceLine in foldedStarts && sourceOffset >= lineEndOf(value.text, sourceLine)) {
-                            onToggleFold(sourceLine)
-                            return@awaitEachGesture
-                        }
                         val url = inlineSpans.firstOrNull {
                             it.kind == InlineKind.WEB_LINK && sourceOffset in it.start until it.end
                         }?.target
@@ -295,6 +296,112 @@ internal fun EditorTextRun(
         visualTransformation = preview,
         onTextLayout = { layout = it },
     )
+        val textLayout = layout
+        if (textLayout != null) {
+            val mapping = transformed.offsetMapping
+            val density = LocalDensity.current
+            val foldLabel = stringResource(R.string.action_fold)
+            val unfoldLabel = stringResource(R.string.action_unfold)
+            val checkLabel = stringResource(R.string.action_toggle_check)
+            for (control in controls) {
+                var slot = 0
+                if (control.hasChildren) {
+                    val visual = mapping.originalToTransformed(control.markerStart) + slot
+                    controlSlotRect(textLayout, visual, includeTrailingSpace = false)?.let { rect ->
+                        val label = if (control.folded) unfoldLabel else foldLabel
+                        Box(
+                            Modifier
+                                .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
+                                .size(
+                                    with(density) { rect.width.toDp() },
+                                    with(density) { rect.height.toDp() },
+                                )
+                                .clickable(enabled = !readOnly, role = Role.Button) {
+                                    onToggleFold(control.lineStart)
+                                }
+                                .semantics { contentDescription = label },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector =
+                                    if (control.folded) {
+                                        Icons.Outlined.ChevronRight
+                                    } else {
+                                        Icons.Outlined.ExpandMore
+                                    },
+                                contentDescription = null,
+                                tint = FolioColors.OnSurfaceVariant,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    slot++
+                }
+                val checked = control.checked
+                if (checked != null) {
+                    val visual = mapping.originalToTransformed(control.markerStart) + slot
+                    controlSlotRect(textLayout, visual, includeTrailingSpace = true)?.let { rect ->
+                        Box(
+                            Modifier
+                                .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
+                                .size(
+                                    with(density) { rect.width.toDp() },
+                                    with(density) { rect.height.toDp() },
+                                )
+                                .toggleable(
+                                    value = checked,
+                                    enabled = !readOnly,
+                                    role = Role.Checkbox,
+                                ) {
+                                    toggleTaskText(value.text, control.markerStart)?.let { toggled ->
+                                        onValueChange(value.copy(text = toggled, composition = null))
+                                    }
+                                }
+                                .semantics { contentDescription = checkLabel },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector =
+                                    if (checked) {
+                                        Icons.Filled.CheckBox
+                                    } else {
+                                        Icons.Outlined.CheckBoxOutlineBlank
+                                    },
+                                contentDescription = null,
+                                tint = if (checked) FolioColors.Primary else FolioColors.Outline,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class ControlRect(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float,
+)
+
+/** The drawn icon's slot, in text-layout pixels. Each control reserves one EM SPACE. */
+private fun controlSlotRect(
+    layout: TextLayoutResult,
+    visual: Int,
+    includeTrailingSpace: Boolean,
+): ControlRect? {
+    val text = layout.layoutInput.text.text
+    if (visual !in 0 until text.length || text[visual] != '\u2003') return null
+    val end = (visual + if (includeTrailingSpace) 2 else 1).coerceAtMost(text.length)
+    val line = layout.getLineForOffset(visual)
+    val left = layout.getHorizontalPosition(visual, usePrimaryDirection = true)
+    val right = layout.getHorizontalPosition(end, usePrimaryDirection = true)
+    val top = layout.getLineTop(line)
+    val bottom = layout.getLineBottom(line)
+    if (right <= left || bottom <= top) return null
+    return ControlRect(left, top, right - left, bottom - top)
 }
 
 /**

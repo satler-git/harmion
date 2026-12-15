@@ -175,42 +175,56 @@ class LivePreviewTest {
     }
 
     @Test
-    fun `a folded subtree is hidden with an ellipsis`() {
-        val source = "- a\n  - b\n  - c\n- d"
+    fun `a folded task subtree is hidden with an ellipsis`() {
+        val source = "- [ ] a\n  - [ ] b\n  - [ ] c\n- [ ] d"
         val folded =
             livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("▸\u00A0a …\n- d", rendered(folded))
+        assertEquals("\u2003\u2003\u00A0a …\n- [ ] d", rendered(folded))
     }
 
     @Test
-    fun `a folded parent on the cursor line keeps its marker`() {
-        val source = "- a\n  - b\n- c"
+    fun `a folded task on the cursor line keeps its source marker`() {
+        val source = "- [ ] a\n  - [ ] b\n- [ ] c"
         val folded =
             livePreview(TextFieldValue(source, TextRange(2)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("- a …\n●\u00A0c", rendered(folded))
+        assertEquals("- [ ] a …\n\u2003\u00A0c", rendered(folded))
     }
 
     @Test
-    fun `folding without children changes nothing`() {
-        val source = "- a\n- b"
+    fun `folding a task without children changes nothing`() {
+        val source = "- [ ] a\n- [ ] b"
         val folded =
             livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("●\u00A0a\n- b", rendered(folded))
+        assertEquals("\u2003\u00A0a\n- [ ] b", rendered(folded))
     }
 
     @Test
-    fun `a fold with a blank line keeps the next sibling visible`() {
-        val source = "- alpha\n1. beta\n\n  delta\n- epsilon\nlink"
-        val cursor = source.length
+    fun `bullet and ordered folds reserve a chevron slot`() {
+        val source = "- a\n  - b\n- c"
         val folded =
+            livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
+                .filter(AnnotatedString(source))
+        assertEquals("\u2003●\u00A0a …\n- c", rendered(folded))
+
+        val ordered = "1. alpha\n   beta\n2. gamma"
+        val orderedFolded =
             livePreview(
-                TextFieldValue(source, TextRange(cursor)),
-                foldedStarts = setOf(source.indexOf("1. beta")),
-            ).filter(AnnotatedString(source))
-        assertEquals("●\u00A0alpha\n▸ 1.\u00A0beta …\n●\u00A0epsilon\nlink", rendered(folded))
+                TextFieldValue(ordered, TextRange(ordered.length)),
+                foldedStarts = setOf(0),
+            ).filter(AnnotatedString(ordered))
+        assertEquals("\u20031.\u00A0alpha …\n2. gamma", rendered(orderedFolded))
+    }
+
+    @Test
+    fun `a bullet with children shows its chevron slot even when open`() {
+        val source = "- parent\n  - child\n- leaf"
+        val result =
+            livePreview(TextFieldValue(source, TextRange(source.length)))
+                .filter(AnnotatedString(source))
+        assertEquals("\u2003●\u00A0parent\n  ●\u00A0child\n- leaf", rendered(result))
     }
 
     @Test
@@ -230,15 +244,15 @@ class LivePreviewTest {
     }
 
     @Test
-    fun `task items render a checkbox and keep the indentation`() {
+    fun `task items reserve icon slots and keep the indentation`() {
         val source = "  - [ ] nested\n- [x] done\nplain"
         val result =
             livePreview(TextFieldValue(source, TextRange(source.length)))
                 .filter(AnnotatedString(source))
         val text = rendered(result)
-        assertTrue(text.contains("☐"))
-        assertTrue(text.contains("☑"))
-        assertTrue(text.startsWith("  "))
+        assertEquals("  \u2003\u00A0nested\n\u2003\u00A0done\nplain", text)
+        assertFalse(text.contains("☐"))
+        assertFalse(text.contains("☑"))
         assertFalse(text.contains("[ ]"))
         assertFalse(text.contains("[x]"))
     }

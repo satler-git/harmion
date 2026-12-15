@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Folio — 2026-12-15 フィードバックの見た目メモ</title>
+<style>
+  :root{
+    --bg:#101014; --surface:#1a1a20; --surface2:#232330; --text:#e8e6ec;
+    --muted:#b9b5c6; --outline:#8e8a9b; --line:#3a3746; --primary:#d3bbff;
+    --primary-container:#4c3b78; --on-primary-container:#e9ddff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:#0b0b0e;color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans JP","Hiragino Sans",sans-serif}
+  .wrap{max-width:1240px;margin:0 auto;padding:36px 24px 64px}
+  h1{font-size:21px;font-weight:650;margin:0 0 8px}
+  .lead{color:var(--muted);font-size:13px;line-height:1.7;margin:0 0 26px;max-width:780px}
+  .grid{display:grid;grid-template-columns:repeat(3,minmax(240px,1fr));gap:22px}
+  @media(max-width:980px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:16px}
+  .card h2{font-size:14px;margin:0 0 4px}
+  .card p{font-size:11.5px;color:var(--muted);line-height:1.6;margin:0 0 12px}
+  .phone{background:var(--bg);border:1px solid #2f2c3a;border-radius:24px;padding:8px;box-shadow:0 16px 40px #0008}
+  .screen{background:var(--bg);border-radius:17px;overflow:hidden;height:360px;position:relative;display:flex;flex-direction:column}
+  .sheet{position:absolute;left:0;right:0;bottom:0;top:78px;background:var(--surface);border-radius:20px 20px 0 0;display:flex;flex-direction:column;overflow:hidden}
+  .sheet.full{top:0}
+  .handle{width:40px;height:4px;border-radius:2px;background:#4a4657;margin:8px auto 4px;flex:none}
+  .list{overflow:hidden;padding:8px 10px 82px;display:flex;flex-direction:column;gap:7px;flex:1;min-height:0}
+  .row{display:flex;align-items:center;gap:9px;padding:9px 10px;border-radius:12px;background:var(--surface2);flex:none}
+  .row.selected{background:var(--primary-container);color:var(--on-primary-container)}
+  .row .body{min-width:0;flex:1}
+  .row .title{font-size:12px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row .excerpt{font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+  .row.selected .excerpt{color:#d9ccff}
+  .close{width:26px;height:26px;display:grid;place-items:center;color:var(--muted);font-size:14px;flex:none}
+  .fab{position:absolute;right:14px;bottom:14px;width:52px;height:52px;border-radius:14px;background:var(--primary-container);color:var(--on-primary-container);display:grid;place-items:center;font-size:26px;border:0;box-shadow:0 6px 16px #0008}
+  .menu-row{display:flex;align-items:center;gap:12px;padding:10px 18px;font-size:12px}
+  .menu-row .ic{width:16px;text-align:center;color:var(--muted);font-size:12px}
+  .divider{height:1px;background:var(--line);margin:5px 0}
+  .search-bar{margin:10px;background:var(--surface2);border-radius:22px;padding:9px 12px;color:var(--outline);font-size:12px;display:flex;gap:8px;align-items:center}
+  .search-row{display:flex;align-items:center;gap:9px;padding:10px 14px;font-size:12px}
+  .search-row .plus{width:24px;height:24px;border-radius:7px;background:var(--surface2);display:grid;place-items:center;color:var(--primary)}
+  .search-row .date{color:var(--text)}
+  .search-row .sub{font-size:11px;color:var(--muted)}
+  .editor{padding:14px 16px;font-size:13px;line-height:25px;color:#dad7e2}
+  .title{font-size:20px;font-weight:700;color:var(--text);margin:4px 0 8px}
+  .task,.bullet{display:flex;align-items:flex-start;gap:8px;min-height:25px}
+  .task .lead{display:flex;align-items:center;gap:5px;flex:none;height:25px}
+  .indent{margin-left:18px}
+  .editor .title{font-size:20px}
+  .cb{width:16px;height:16px;flex:none;display:block}
+  .chev{width:13px;height:13px;flex:none;display:block;color:var(--muted);margin-top:6px}
+  .bullet-dot{width:6px;height:6px;border-radius:50%;background:var(--primary);flex:none;margin:10px 5px 0}
+  .muted{color:var(--muted);font-size:10px;line-height:1.5;margin-top:9px}
+  .arrowline{text-align:center;color:var(--muted);font-size:11px;margin:6px 0}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Folio — 2026-12-15 フィードバックの見た目メモ</h1>
+  <p class="lead">実装の最終確認用ではなく、意図した見た目のブリーフです。色・寸法は本番の Material 3 ダークテーマに合わせています。</p>
+
+  <div class="grid">
+    <section class="card">
+      <h2>1. タブ一覧：右下の新規タブ</h2>
+      <p>新規タブは右下に常に浮かぶ角丸の四角いボタン（Firefox の新規タブボタン風）。タブが少ないときは全行とボタンが重ならず、多いときは最後の行を上の方へスクロールしてボタンから離せます。</p>
+      <div class="phone"><div class="screen">
+        <div class="handle"></div>
+        <div class="sheet">
+          <div class="list">
+            <div class="row selected"><div class="body"><div class="title">Harmion の設計メモ</div><div class="excerpt">同期の境界とローカル優先の扱い</div></div><div class="close">×</div></div>
+            <div class="row"><div class="body"><div class="title">今日のデイリー</div><div class="excerpt">2026-12-15 / やったこと</div></div><div class="close">×</div></div>
+            <div class="row"><div class="body"><div class="title">ToDo</div><div class="excerpt">未踏Jr の提案書をアップロード</div></div><div class="close">×</div></div>
+          </div>
+          <button class="fab" aria-label="新しいタブ">＋</button>
+        </div>
+      </div></div>
+      <div class="muted">リスト下にボタン分の余白（96dp）を確保。タブ数が増えると一覧内がスクロールする。</div>
+    </section>
+
+    <section class="card">
+      <h2>2. 検索の空状態：作成される日付</h2>
+      <p>空入力の先頭に「今日のデイリー」というラベルではなく、実際に作られるページ名（今日の ISO 日付）を出す。検索欄のヒントは「ページ名、本文」のまま。</p>
+      <div class="phone"><div class="screen">
+        <div class="search-row"><div class="plus">＋</div><div><span class="date">『2026-12-15』を作る</span></div></div>
+        <div class="search-row"><div style="flex:1"><div>ToDo</div><div class="sub">12/13</div></div><div class="muted">›</div></div>
+        <div class="search-row"><div style="flex:1"><div>Harmion</div><div class="sub">12/14</div></div><div class="muted">›</div></div>
+        <div class="search-row"><div style="flex:1"><div>DailyTemplate <span class="sub">テンプレート</span></div></div><div class="muted">›</div></div>
+        <div style="flex:1"></div>
+        <div class="search-bar"><span>⌕</span><span>ページ名、本文</span></div>
+      </div></div>
+      <div class="muted">検索はタブ状態ではなく重ねる画面。結果から Back で検索へ戻り、検索を閉じると元のタブ・履歴へ戻る。</div>
+    </section>
+
+    <section class="card">
+      <h2>3. ページメニューの展開</h2>
+      <p>開いた直後は途中の高さで「移動」が見える。上へスクロールすると、先にシートの上端が画面の一番上まで広がり、その後に必要なら内容がスクロールする。</p>
+      <div class="phone"><div class="screen">
+        <div class="handle"></div>
+        <div class="sheet full">
+          <div class="handle"></div>
+          <div class="menu-row"><span class="ic">⌂</span>ホーム</div>
+          <div class="menu-row"><span class="ic">▣</span>今日のデイリー</div>
+          <div class="menu-row"><span class="ic">☰</span>すべてのページ</div>
+          <div class="menu-row"><span class="ic">▤</span>テンプレートから作る</div>
+          <div class="menu-row"><span class="ic">⟳</span>同期の状態</div>
+          <div class="menu-row"><span class="ic">⚙</span>設定</div>
+          <div class="divider"></div>
+          <div class="menu-row"><span class="ic">✎</span>タイトルを変更</div>
+          <div class="menu-row"><span class="ic">＋</span>プロパティを追加</div>
+          <div class="menu-row"><span class="ic">▤</span>テンプレートにする</div>
+          <div class="menu-row"><span class="ic">×</span>ページを削除</div>
+        </div>
+      </div></div>
+      <div class="muted">上端が画面上に来た状態。ここまで来て初めて、収まらないときだけ中身がスクロールする。</div>
+    </section>
+
+    <section class="card">
+      <h2>4. チェックリストとフォールド</h2>
+      <p>チェックボックスは文字（☐/☑）ではなくアイコン。チェック済みは accent color で塗る。タップでカーソルを置かず切り替える。fold は通常の箇条書き・番号付きリスト・タスク項目すべてで、子を持つ項目に chevron を出し、タップで本文編集に入らず折りたたむ。</p>
+      <div class="phone"><div class="screen">
+        <div class="editor">
+          <div class="title">買い物</div>
+          <div class="task">
+            <span class="lead">
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg>
+              <svg class="cb" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4" fill="none" stroke="#8e8a9b" stroke-width="2"/></svg>
+            </span>
+            <span>牛乳を買う</span>
+          </div>
+          <div class="task indent">
+            <span class="lead">
+              <svg class="cb" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4" fill="#d3bbff"/><path d="M7 12l3.2 3.2L17 8.5" fill="none" stroke="#2e1a57" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </span>
+            <span>卵（済み）</span>
+          </div>
+          <div class="task">
+            <span class="lead">
+              <svg class="cb" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4" fill="none" stroke="#8e8a9b" stroke-width="2"/></svg>
+            </span>
+            <span>パンを買う</span>
+          </div>
+          <div class="bullet">
+            <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg>
+            <span class="bullet-dot"></span><span>通常の箇条書きにも fold（子がある項目）</span>
+          </div>
+        </div>
+      </div></div>
+      <div class="muted">fold は全リスト種別で復活。表示は chevron アイコンで、タップで本文編集に入らない。今後使ってみて要否を判断。</div>
+    </section>
+  </div>
+</div>
+</body>
+</html>

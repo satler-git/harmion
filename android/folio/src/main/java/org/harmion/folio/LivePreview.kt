@@ -46,7 +46,7 @@ fun livePreview(
             },
     )
 
-private fun activeLines(value: TextFieldValue): Set<Int> {
+internal fun activeLines(value: TextFieldValue): Set<Int> {
     val first = lineIndexOf(value.text, value.selection.min)
     val last = lineIndexOf(value.text, value.selection.max)
     return if (first == last) setOf(first) else (first..last).toSet()
@@ -123,10 +123,7 @@ private fun blockMarker(
 }
 
 private val HEADING = Regex("""^(#{1,6})[ \t]+""")
-private val LIST_BULLET = Regex("""^([ \t]*)([-*+])[ \t]+""")
-private val TASK_ITEM = Regex("""^([ \t]*)([-*+])[ \t]+\[([ xX])\][ \t]*""")
 private val STRIKE = Regex("""~~(.+?)~~""")
-private val LIST_ORDERED = Regex("""^([ \t]*)(\d{1,9})([.)])[ \t]+""")
 private val QUOTE = Regex("""^([ \t]*)>[ \t]?""")
 private val MARKER = SpanStyle(color = FolioColors.Outline)
 private val BLOCK_MARKER = SpanStyle(color = FolioColors.OnSurfaceVariant)
@@ -235,18 +232,21 @@ private class LivePreview(
                     null
                 }
             val currentBlock = block
-            if (currentBlock?.visible != null) {
-                val item = outlineItemAt(source, lineStart)
-                if (item != null && outlineHasChildren(source, item)) {
-                    val arrow = if (lineStart in foldedStarts) "▸" else "▾"
+            if (currentBlock?.visible != null && !active) {
+                // Task checkboxes and list fold chevrons are painted by
+                // EditorTextRun as icons over these reserved slots. Ordinary
+                // bullets and ordered numbers keep their text after the fold
+                // slot.
+                val control = listControlForLine(source, line, lineStart, foldedStarts)
+                if (control != null) {
                     val marker =
                         when {
-                            TASK_ITEM.find(line) != null ->
-                                "$arrow ${currentBlock.visible.trimEnd('\u00A0')}"
-                            LIST_BULLET.find(line) != null -> arrow
-                            else -> "$arrow ${currentBlock.visible.trimEnd('\u00A0')}"
+                            control.isTask -> listControlPlaceholder(control.iconCount)
+                            control.hasChildren ->
+                                CONTROL_SLOT.toString() + currentBlock.visible
+                            else -> currentBlock.visible
                         }
-                    block = currentBlock.copy(visible = markerText(marker))
+                    block = currentBlock.copy(visible = marker)
                 }
             }
             var contentStart = lineStart
@@ -424,9 +424,16 @@ private class LivePreview(
                     block?.visible != null -> {
                         val level = line.takeWhile { it == ' ' || it == '\t' }.sumOf { if (it == '\t') 2L else 1L }
                         val leading = level * textSize.bodySp / 3f
-                        val marker = (block.visible.length * textSize.bodySp * 0.6f)
+                        val markerWidth =
+                            block.visible.sumOf { ch ->
+                                when (ch) {
+                                    CONTROL_SLOT -> 1.0
+                                    '\u00A0' -> 0.3
+                                    else -> 0.6
+                                }
+                            }.toFloat() * textSize.bodySp
                         builder.addStyle(ParagraphStyle(lineHeight = textSize.lineSp.sp, lineHeightStyle = editorLineHeightStyle, textIndent = TextIndent(
-                            firstLine = leading.sp, restLine = (leading * 2 + marker).sp,
+                            firstLine = leading.sp, restLine = (leading * 2 + markerWidth).sp,
                         )), lineVisibleStart, visible)
                     }
                     // A quote line starts right of the group's bar, whether the raw

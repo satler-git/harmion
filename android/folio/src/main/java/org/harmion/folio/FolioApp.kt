@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -266,19 +267,15 @@ private fun FolioContent(viewModel: FolioViewModel) {
             containerColor = FolioColors.Surface,
         ) {
             TransparentSheetBars()
-            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                Box(Modifier.fillMaxWidth().padding(bottom = 8.dp), contentAlignment = Alignment.Center) {
-                    Surface(shape = CircleShape, color = FolioColors.Surface2) {
-                        IconAction(Icons.Outlined.Add, stringResource(R.string.action_new_tab), tint = FolioColors.Primary) {
-                            tabsOpen = false
-                            viewModel.newTab()
-                        }
-                    }
-                }
+            // The add button is a floating control at the bottom-right of the
+            // tab list, where it stays easy to reach. Short lists keep the last
+            // row clear of it, and a long list has enough bottom padding to
+            // scroll any row out from under the button.
+            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
                 LazyColumn(
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 8.dp),
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 96.dp),
                 ) {
                     items(state.tabs, key = { it.key }) { tab ->
                         val page = tab.page?.let(state.index::page)
@@ -326,6 +323,25 @@ private fun FolioContent(viewModel: FolioViewModel) {
                                 if (state.tabs.size == 1) tabsOpen = false
                                 viewModel.closeTab(tab.key)
                             }
+                        }
+                    }
+                }
+                Box(
+                    Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val fabShape = RoundedCornerShape(16.dp)
+                    Surface(shape = fabShape, color = FolioColors.PrimaryContainer, shadowElevation = 6.dp) {
+                        IconAction(
+                            Icons.Outlined.Add,
+                            stringResource(R.string.action_new_tab),
+                            tint = FolioColors.OnPrimaryContainer,
+                            buttonSize = 56.dp,
+                            iconSize = 24.dp,
+                            shape = fabShape,
+                        ) {
+                            tabsOpen = false
+                            viewModel.newTab()
                         }
                     }
                 }
@@ -945,13 +961,14 @@ private fun IconAction(
     buttonSize: Dp = 48.dp,
     iconSize: Dp = 22.dp,
     enabled: Boolean = true,
+    shape: androidx.compose.ui.graphics.Shape = CircleShape,
     onClick: () -> Unit,
 ) {
     Box(
         modifier =
             Modifier
                 .size(buttonSize)
-                .clip(CircleShape)
+                .clip(shape)
                 .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
                 .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
@@ -1088,8 +1105,9 @@ private fun SearchScreen(
     val results = remember(visiblePages, query) { searchPages(visiblePages, query) }
     val needsCreate = remember(visiblePages, query) { searchNeedsCreate(visiblePages, query) }
     val now = remember { System.currentTimeMillis() * 1000L }
-    val daily = remember(visiblePages) {
-        findDailyPage(visiblePages, java.time.LocalDate.now().toString())
+    val today = remember { LocalDate.now().toString() }
+    val daily = remember(visiblePages, today) {
+        findDailyPage(visiblePages, today)
     }
     val suggestions =
         remember(visiblePages, state.recentIds, state.index, state.frecency, now, daily) {
@@ -1120,7 +1138,7 @@ private fun SearchScreen(
                     if (daily != null) {
                         PageRow(daily, onOpen)
                     } else {
-                        CreateNamedRow(stringResource(R.string.daily_today)) { onDaily() }
+                        CreateNamedRow(today) { onDaily() }
                     }
                 }
                 items(suggestions, key = { it.id }) { page -> PageRow(page, onOpen) }
@@ -1201,7 +1219,7 @@ private fun SearchScreen(
                     }
                 }
             }
-            if (state.activeTab != null && state.open == null) TabCountButton(state.tabs.size, onTabs)
+            if (state.activeTab != null) TabCountButton(state.tabs.size, onTabs)
         }
     }
 }
@@ -1903,8 +1921,8 @@ internal fun EditorScreen(
     val focusedText = focusedValue?.text.orEmpty()
     val focusedItem = focusedValue?.let { outlineItemAt(it.text, it.selection.min) }
     val focusedFolds = foldedSegments[focusedSegment].orEmpty()
-    val focusedFolded = focusedItem != null && focusedItem.start in focusedFolds
     val canFold = focusedItem != null && outlineHasChildren(focusedText, focusedItem)
+    val focusedFolded = focusedItem != null && focusedItem.start in focusedFolds
     val canMoveUp =
         focusedValue != null &&
             canMoveOutlineItem(focusedText, focusedValue.selection, up = true)
@@ -2742,10 +2760,13 @@ internal fun EditorScreen(
             containerColor = FolioColors.Surface1,
         ) {
             TransparentSheetBars()
+            // Fill the screen so an upward drag first expands the sheet's top
+            // edge to the top of the screen; only content taller than the
+            // expanded sheet scrolls after that.
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 340.dp)
+                    .fillMaxHeight()
                     .verticalScroll(rememberScrollState())
                     .padding(vertical = 8.dp),
             ) {

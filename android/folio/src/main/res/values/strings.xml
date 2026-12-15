@@ -135,6 +135,7 @@
     <string name="action_redo">やり直す</string>
     <string name="action_fold">折りたたむ</string>
     <string name="action_unfold">開く</string>
+    <string name="action_toggle_check">チェックを切り替える</string>
     <string name="action_move_up">リスト項目を上へ</string>
     <string name="action_move_down">リスト項目を下へ</string>
     <string name="action_insert_link">リンクを挿入</string>

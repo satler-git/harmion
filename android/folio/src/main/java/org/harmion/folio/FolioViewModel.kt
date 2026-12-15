@@ -131,6 +131,20 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         /** A Home tab has no page; opening a page from it creates a new tab. */
         val home: Boolean = false,
     )
+    /**
+     * The tab state Search was opened over. Search is an overlay, not a tab
+     * state: leaving a result restores this snapshot without touching the tab
+     * history.
+     */
+    data class SearchReturn(
+        val tabKey: Long?,
+        val tab: Tab?,
+        val open: String?,
+        val history: List<String>,
+        val forward: List<String>,
+        val origin: Origin,
+        val allPages: Boolean,
+    )
     data class ReadingPosition(val scroll: Int, val segment: Int, val start: Int, val end: Int, val excerpt: String)
 
     private var nextTab = 0L
@@ -176,6 +190,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val sync: Boolean = false,
         val search: Boolean = false,
         val searchQuery: String = "",
+        val searchReturn: SearchReturn? = null,
         val dailyTemplateId: String? = null,
         val listContinuation: Boolean = true,
         val textSize: BodyTextSize = BodyTextSize.Medium,
@@ -498,6 +513,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 open = null,
                 history = emptyList(),
                 forward = emptyList(),
+                search = false,
+                searchReturn = null,
                 editing = false,
                 draft = null,
                 savedBody = null,
@@ -938,6 +955,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     open = null,
                     history = emptyList(),
                     forward = emptyList(),
+                    search = false,
+                    searchReturn = null,
                     editing = false,
                     draft = null,
                     savedBody = null,
@@ -1045,7 +1064,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         finishToHome()
         val tab = Tab(++nextTab, null, emptyList())
         val state = _state.value
-        _state.value = state.copy(tabs = state.tabs + tab, activeTab = tab.key, search = true)
+        _state.value = state.copy(tabs = state.tabs + tab, activeTab = tab.key)
+        openSearch()
     }
 
     private fun showTab(tab: Tab?) {
@@ -1056,7 +1076,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val state = _state.value
-        _state.value = state.copy(activeTab = tab.key, search = tab.page == null)
+        _state.value = state.copy(activeTab = tab.key)
         if (tab.page != null && state.index.page(tab.page) != null) {
             openInternal(tab.page, Origin.Home)
             _state.value =
@@ -1065,8 +1085,6 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     forward = tab.forward,
                     tabs = state.tabs,
                 )
-        } else {
-            openSearch()
         }
     }
 
@@ -1089,22 +1107,44 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openSearch() {
-        _state.value = _state.value.copy(search = true, searchQuery = "")
+        val state = _state.value
+        if (state.search) {
+            _state.value = state.copy(searchQuery = "")
+            return
+        }
+        val active = state.activeTab?.let { key -> state.tabs.find { it.key == key } }
+        _state.value =
+            state.copy(
+                search = true,
+                searchQuery = "",
+                searchReturn =
+                    SearchReturn(
+                        tabKey = state.activeTab,
+                        tab = active,
+                        open = state.open,
+                        history = state.history,
+                        forward = state.forward,
+                        origin = state.origin,
+                        allPages = state.allPages,
+                    ),
+            )
     }
 
     fun closeSearch() {
-        val current = _state.value
-        val active = current.activeTab?.let { key -> current.tabs.find { it.key == key } }
-        if (current.open == null && active != null && !active.home) {
-            closeTab(active.key)
+        val state = _state.value
+        val snapshot = state.searchReturn
+        if (snapshot == null) {
+            _state.value = state.copy(search = false, searchQuery = "")
             return
         }
-        _state.value =
-            _state.value.copy(
-                search = false,
-                searchQuery = "",
-                origin = if (_state.value.open == null) Origin.Home else _state.value.origin,
-            )
+        val pending = snapshot.open?.let(pendingDrafts::get)
+        val next = closeSearchState(state, snapshot, pending)
+        _state.value = next
+        val restored = snapshot.open
+        if (restored != null && next.open == restored && state.open != restored) {
+            pruneImages(restored)
+            recordRecent(restored)
+        }
     }
 
     /** Keeps the query so Back from a search result can return to the results. */
@@ -1237,8 +1277,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     fun openDaily() {
         val today = LocalDate.now()
         val title = today.toString()
+        val origin = if (_state.value.search) Origin.Search else null
         findDailyPage(_state.value.pages, title)?.let {
-            openSaving(it.id)
+            openSaving(it.id, origin)
             return
         }
         val template = _state.value.dailyTemplateId?.let { _state.value.index.page(it) }
@@ -1448,9 +1489,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 null
             }
-        val history = if (newTab) emptyList() else pushHistory(state.open, id, state.history)
+        // Search is an overlay, not a tab state: a result opened from it starts
+        // the tab's page history fresh and the original tab is restored from
+        // SearchReturn when Search closes.
+        val fromSearch = origin == Origin.Search
+        val history =
+            if (newTab || fromSearch) emptyList() else pushHistory(state.open, id, state.history)
         val forward =
-            if (newTab || state.open != id) emptyList() else state.forward
+            if (newTab || fromSearch || state.open != id) emptyList() else state.forward
         val active = state.tabs.firstOrNull { it.key == state.activeTab }
         val fromHome = !newTab && active?.home == true
         val tab =
@@ -1736,6 +1782,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                         settings = false,
                         sync = false,
                         searchQuery = "",
+                        searchReturn = null,
                         origin = Origin.Home,
                     )
             }
@@ -1808,6 +1855,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 search = false,
                 allPages = false,
                 searchQuery = "",
+                searchReturn = null,
             )
     }
 
@@ -2827,6 +2875,7 @@ internal fun afterDeletion(
         open = if (keepOpen) state.open else null,
         history = state.history.filterNot { it == id },
         forward = state.forward.filterNot { it == id },
+        searchReturn = if (keepOpen) state.searchReturn else null,
         editing = keepOpen && state.editing,
         draft = if (keepOpen) state.draft else null,
         savedBody = if (keepOpen) state.savedBody else null,
@@ -2972,6 +3021,7 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
                 } else {
                     emptyList()
                 },
+            searchReturn = if (openDeleted) null else state.searchReturn,
             editing = if (openDeleted) false else state.editing,
             draft = if (openDeleted) null else state.draft,
             savedBody =
