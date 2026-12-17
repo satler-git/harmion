@@ -260,6 +260,19 @@ class TableEditTest {
     }
 
     @Test
+    fun `a wikilink after a table stays a paragraph and pipes inside links stay in cells`() {
+        val body = "| a | b |\n|---|---|\n| [[id:abc|label]] | 2 |\n[[id:abc|Infobox]]\n"
+        val document = FolioDocuments.parse(body)
+        assertEquals(2, document.blocks.size)
+        val table = document.blocks[0] as Block.Table
+        assertEquals(2, table.rows.size)
+        assertEquals(2, table.rows[1].cells.size)
+        assertEquals("[[id:abc|label]]", table.rows[1].cells[0].text)
+        assertEquals("2", table.rows[1].cells[1].text)
+        assertEquals("[[id:abc|Infobox]]", (document.blocks[1] as Block.Paragraph).text)
+    }
+
+    @Test
     fun `renderTable keeps at least one column`() {
         assertEquals("|  |\n| --- |", renderTable(listOf(emptyList()), emptyList()))
     }

@@ -47,20 +47,40 @@ fun applyLinkCompletion(
     return TextFieldValue(text, TextRange(completion.start + replacement.length))
 }
 
-/** Pages whose titles match the query, prefix matches first; templates last. */
-fun linkCandidates(pages: List<Page>, query: String, limit: Int = 6): List<Page> {
+/**
+ * Pages whose titles match the query. Exact matches come first, then prefixes,
+ * then other matches; templates last. Pages with the same match rank are
+ * ordered by frecency, so an empty query lists the pages opened most often and
+ * recently instead of alphabetically.
+ */
+fun linkCandidates(
+    pages: List<Page>,
+    query: String,
+    limit: Int = 6,
+    visits: Map<String, Visit> = emptyMap(),
+    now: Long = 0L,
+): List<Page> {
     val needle = normalizeSearch(query)
+    fun rank(page: Page): Int {
+        if (needle.isEmpty()) return 0
+        val title = normalizeSearch(page.title)
+        return when {
+            title == needle -> 0
+            title.startsWith(needle) -> 1
+            else -> 2
+        }
+    }
     return pages
         .asSequence()
         .filter { it.title.isNotEmpty() }
         .filter { needle.isEmpty() || normalizeSearch(it.title).contains(needle) }
         .sortedWith(
-            compareBy<Page>(
-                { !normalizeSearch(it.title).startsWith(needle) },
-                { it.isTemplate },
-                { normalizeSearch(it.title) },
-                { it.id },
-            ),
+            compareBy<Page> { rank(it) }
+                .thenBy { it.isTemplate }
+                .thenByDescending { frecencyScore(visits[it.id], now) }
+                .thenByDescending { visits[it.id]?.lastOpened ?: 0L }
+                .thenBy { normalizeSearch(it.title) }
+                .thenBy { it.id },
         )
         .take(limit)
         .toList()

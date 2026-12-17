@@ -70,6 +70,7 @@ internal fun closeSearchState(
     state: FolioViewModel.State,
     snapshot: FolioViewModel.SearchReturn,
     pending: Draft? = null,
+    ownPageBody: Boolean = false,
 ): FolioViewModel.State {
     val restoredTab = snapshot.tab
     val unchanged =
@@ -117,7 +118,8 @@ internal fun closeSearchState(
         saving = false,
         finishing = false,
         saveFailed = false,
-        externalChange = hasPage && pendingForPage != null && pendingForPage.base != page!!.body,
+        externalChange =
+            hasPage && pendingForPage != null && pendingForPage.base != page!!.body && !ownPageBody,
         deletedRemotely = false,
         deleteFailed = false,
     )

@@ -8,8 +8,11 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
@@ -105,6 +108,7 @@ internal fun EditorTextRun(
     onToggleFold: (Int) -> Unit,
     onOpenLink: (String) -> Unit,
     onKeyEvent: (KeyEvent) -> Boolean,
+    cursorRequester: BringIntoViewRequester? = null,
     modifier: Modifier = Modifier,
     onMissingLink: (String, LinkIndex) -> Unit = { _, _ -> },
 ) {
@@ -300,6 +304,24 @@ internal fun EditorTextRun(
         if (textLayout != null) {
             val mapping = transformed.offsetMapping
             val density = LocalDensity.current
+            if (focused && cursorRequester != null) {
+                val cursor =
+                    mapping
+                        .originalToTransformed(value.selection.min.coerceIn(0, value.text.length))
+                        .coerceIn(0, transformed.text.length)
+                val line = textLayout.getLineForOffset(cursor)
+                val top = textLayout.getLineTop(line)
+                val bottom = textLayout.getLineBottom(line)
+                if (bottom > top) {
+                    Box(
+                        Modifier
+                            .offset { IntOffset(0, top.roundToInt()) }
+                            .fillMaxWidth()
+                            .height(with(density) { (bottom - top).toDp() })
+                            .bringIntoViewRequester(cursorRequester),
+                    )
+                }
+            }
             val foldLabel = stringResource(R.string.action_fold)
             val unfoldLabel = stringResource(R.string.action_unfold)
             val checkLabel = stringResource(R.string.action_toggle_check)

@@ -226,26 +226,18 @@ pub fn move_outline_item(text: &str, start: usize, end: usize, up: bool) -> Opti
     let block = text[item.start..block_end].to_owned();
 
     if !up {
-        let mut next_start = block_end;
-        let mut next_item = None;
-        while next_start < text.len() {
-            if text.as_bytes().get(next_start) == Some(&b'\n') {
-                next_start += 1;
-                continue;
-            }
-            let line_end = line_end_at(text, next_start);
-            let line = &text[next_start..line_end];
-            if line.trim().is_empty() {
-                next_start = line_end + 1;
-                continue;
-            }
-            if leading_width(line) != item.indent {
-                return None;
-            }
-            next_item = Some(outline_item_at(text, next_start)?);
-            break;
+        // Only the item immediately after this subtree is a sibling in the
+        // same contiguous list. A blank line or another block ends the list.
+        if block_end >= text.len() || text.as_bytes().get(block_end) != Some(&b'\n') {
+            return None;
         }
-        let sibling = next_item?;
+        let next_start = block_end + 1;
+        let next_end = line_end_at(text, next_start);
+        let line = &text[next_start..next_end];
+        if line.trim().is_empty() || leading_width(line) != item.indent {
+            return None;
+        }
+        let sibling = outline_item_at(text, next_start)?;
         let sibling_end = outline_subtree_end(text, &sibling);
         let gap = &text[block_end..sibling.start];
         let sibling_text = &text[sibling.start..sibling_end];
@@ -287,6 +279,10 @@ pub fn move_outline_item(text: &str, start: usize, end: usize, up: bool) -> Opti
     let previous = previous_start?;
     let previous_item = outline_item_at(text, previous)?;
     let previous_end = outline_subtree_end(text, &previous_item);
+    // A blank line or another block between the siblings ends the list.
+    if previous_end + 1 != item.start {
+        return None;
+    }
     let gap = &text[previous_end..item.start];
     let previous_text = &text[previous..previous_end];
     let new_text = format!(
@@ -311,24 +307,16 @@ pub fn can_move_outline_item(text: &str, start: usize, up: bool) -> bool {
         return false;
     };
     if !up {
-        let mut at = outline_subtree_end(text, &item);
-        while at < text.len() {
-            if text.as_bytes().get(at) == Some(&b'\n') {
-                at += 1;
-                continue;
-            }
-            let end = line_end_at(text, at);
-            let line = &text[at..end];
-            if line.trim().is_empty() {
-                at = end + 1;
-                continue;
-            }
-            if leading_width(line) != item.indent {
-                return false;
-            }
-            return outline_item_at(text, at).is_some();
+        let block_end = outline_subtree_end(text, &item);
+        if block_end >= text.len() || text.as_bytes().get(block_end) != Some(&b'\n') {
+            return false;
         }
-        return false;
+        let at = block_end + 1;
+        let end = line_end_at(text, at);
+        let line = &text[at..end];
+        return !line.trim().is_empty()
+            && leading_width(line) == item.indent
+            && outline_item_at(text, at).is_some();
     }
     let mut previous = None;
     let mut at = 0;
@@ -349,7 +337,11 @@ pub fn can_move_outline_item(text: &str, start: usize, up: bool) -> bool {
         }
         at = end + 1;
     }
-    previous.is_some_and(|at| outline_item_at(text, at).is_some())
+    previous.is_some_and(|at| {
+        outline_item_at(text, at).is_some_and(|previous_item| {
+            outline_subtree_end(text, &previous_item) + 1 == item.start
+        })
+    })
 }
 
 /// The item whose marker contains `offset`.
@@ -399,6 +391,15 @@ mod tests {
         assert_eq!(edit.text, "- b\n- a\n  - a1");
         let edit = move_outline_item(&edit.text, edit.text.find("- a").unwrap(), 0, true).unwrap();
         assert_eq!(edit.text, "- a\n  - a1\n- b");
+    }
+
+    #[test]
+    fn blank_separated_items_do_not_swap() {
+        let text = "- a\n\n- b";
+        assert!(move_outline_item(text, 0, 0, false).is_none());
+        assert!(move_outline_item(text, 5, 5, true).is_none());
+        assert!(!can_move_outline_item(text, 0, false));
+        assert!(!can_move_outline_item(text, 5, true));
     }
 
     #[test]

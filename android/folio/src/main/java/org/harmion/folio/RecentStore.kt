@@ -54,9 +54,23 @@ fun RecentStore.saveVisits(visits: Map<String, Visit>) {
 }
 
 /**
- * Firefox-style frecency: frequency weighted by how recently the page was opened.
- * Ties fall back to the title so the list is stable.
+ * Firefox-style frecency: frequency weighted by how recently the page was
+ * opened. Ties fall back to the title so the list is stable.
  */
+internal fun frecencyScore(visit: Visit?, now: Long): Double {
+    if (visit == null) return 0.0
+    val age = (now - visit.lastOpened).coerceAtLeast(0L)
+    val recency =
+        when {
+            age <= 1.hours -> 4.0
+            age <= 24.hours -> 3.0
+            age <= 7.days -> 2.0
+            age <= 30.days -> 1.0
+            else -> 0.5
+        }
+    return visit.count * recency
+}
+
 fun frecencyOrder(
     pages: List<Page>,
     visits: Map<String, Visit>,
@@ -67,19 +81,8 @@ fun frecencyOrder(
         .asSequence()
         .filter { it.id in visits }
         .sortedWith(
-            compareByDescending<Page> { page ->
-                val visit = visits[page.id] ?: return@compareByDescending 0.0
-                val age = (now - visit.lastOpened).coerceAtLeast(0L)
-                val recency =
-                    when {
-                        age <= 1.hours -> 4.0
-                        age <= 24.hours -> 3.0
-                        age <= 7.days -> 2.0
-                        age <= 30.days -> 1.0
-                        else -> 0.5
-                    }
-                visit.count * recency
-            }.thenByDescending { visits[it.id]?.lastOpened ?: 0L }
+            compareByDescending<Page> { frecencyScore(visits[it.id], now) }
+                .thenByDescending { visits[it.id]?.lastOpened ?: 0L }
                 .thenBy { it.title }
                 .thenBy { it.id },
         )

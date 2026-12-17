@@ -252,8 +252,12 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }.toMutableMap()
     private var draftSeq: Long = pendingDrafts.values.maxOfOrNull { it.seq } ?: 0L
     private var retryJob: Job? = null
-    /** Bodies this process wrote, so the subscription echo is not a remote edit. */
-    private val localWrites = WriteLog()
+    /**
+     * Bodies and body versions this device wrote, so neither a subscription
+     * echo nor this device's own earlier save after a restart is a remote edit.
+     */
+    private val writeLogStore = WriteLogStore(app)
+    private val localWrites = WriteLog(onChanged = writeLogStore::save).also(writeLogStore::loadInto)
     /** Serializes page-set changes with subscription snapshots. */
     private val pageSetMutex = Mutex()
     /** Pages created here that the next subscription snapshot must confirm. */
@@ -1138,7 +1142,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val pending = snapshot.open?.let(pendingDrafts::get)
-        val next = closeSearchState(state, snapshot, pending)
+        val ownPageBody = snapshot.open?.let(state.index::page)?.let(::isOwnBody) == true
+        val next = closeSearchState(state, snapshot, pending, ownPageBody)
         _state.value = next
         val restored = snapshot.open
         if (restored != null && next.open == restored && state.open != restored) {
@@ -1486,15 +1491,39 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         openSaving(id, Origin.AllPages)
     }
 
+    /** Whether [page]'s current body is a version this device saved itself. */
+    private fun isOwnBody(page: Page): Boolean =
+        localWrites.containsBody(page.id, page.body) ||
+            (page.bodyUpdateId?.isNotEmpty() == true &&
+                localWrites.containsVersion(page.id, page.bodyUpdateId))
+
+    /**
+     * Keeps a draft that is newer than the node's body. If the node already has
+     * an earlier save from this device (the cache or an interrupted process left
+     * the draft's base behind), rebase the draft instead of calling it another
+     * device's edit.
+     */
+    private fun pendingDraftFor(page: Page): Draft? {
+        val pending = pendingDrafts[page.id] ?: return null
+        if (pending.body == page.body) return null
+        if (pending.base == page.body) return pending
+        if (!isOwnBody(page)) return pending
+        val rebased = pending.copy(base = page.body, token = page.token)
+        pendingDrafts[page.id] = rebased
+        viewModelScope.launch(Dispatchers.IO) { drafts.save(rebased) }
+        return rebased
+    }
+
     private fun openInternal(id: String, origin: Origin?, newTab: Boolean = false) {
         debounceJob?.cancel()
         editEpoch++
         val state = _state.value
         val page = state.index.page(id) ?: return
         val pending = pendingDrafts[id]
+        val pendingForPage = pendingDraftFor(page)
         val pendingBody =
-            if (pending != null && pending.body != page.body) {
-                pending.body
+            if (pendingForPage != null) {
+                pendingForPage.body
             } else {
                 null
             }
@@ -1548,7 +1577,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             finishing = false,
             saveFailed = pending?.batch != null,
             createFailed = false,
-            externalChange = pendingBody != null && pending?.base != page.body,
+            externalChange = pendingBody != null && pendingForPage?.base != page.body,
             deletedRemotely = false,
             deleteFailed = false,
             search = false,
@@ -2714,7 +2743,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val state = _state.value
         val previous = state.history.lastOrNull()
         val page = previous?.let(state.index::page)
-        val pending = page?.let { pendingDrafts[it.id] }
+        val pending = page?.let(::pendingDraftFor)
         val pendingForPage =
             if (page != null && pending != null && pending.body != page.body) {
                 pending
@@ -2783,7 +2812,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val page = state.index.page(step.target) ?: return
         val history = step.history
         val forward = step.forward
-        val pending = pendingDrafts[page.id]
+        val pending = pendingDraftFor(page)
         val pendingForPage =
             if (pending != null && pending.body != page.body) {
                 pending

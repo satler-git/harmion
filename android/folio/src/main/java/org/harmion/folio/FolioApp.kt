@@ -45,6 +45,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -108,6 +110,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -139,6 +142,7 @@ import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -411,6 +415,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
                     editSession = state.editSession,
                     listContinuation = state.listContinuation,
                     textSize = state.textSize,
+                    frecency = state.frecency,
                     finishing = state.finishing,
                     saveFailed = state.saveFailed,
                     createFailed = state.createFailed,
@@ -1661,6 +1666,7 @@ internal fun EditorScreen(
     editSession: Int,
     listContinuation: Boolean,
     textSize: BodyTextSize,
+    frecency: Map<String, Visit> = emptyMap(),
     codeLanguage: String? = null,
     editDepthRemaining: Int = 2,
     finishing: Boolean,
@@ -1768,8 +1774,18 @@ internal fun EditorScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     var bodyHasFocus by remember(editSession) { mutableStateOf(false) }
+    val cursorRequester = remember { BringIntoViewRequester() }
+    var viewportHeight by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val imeOpen = WindowInsets.ime.getBottom(density) > 0
+    val focusedIsText = (segments.getOrNull(focusedSegment) as? TextSegment) != null
+    LaunchedEffect(bodyHasFocus, imeOpen, focusedSegment, viewportHeight, focusedIsText) {
+        if (!bodyHasFocus || !focusedIsText) return@LaunchedEffect
+        // Wait for the new focus/IME layout, then keep the cursor line above the
+        // bottom bar so the writer does not have to scroll after starting.
+        withFrameNanos { }
+        runCatching { cursorRequester.bringIntoView() }
+    }
     val canRenameTitle = dailyDate(page) == null && !finishing && !externalChange
     val titleHeightPx = with(density) { (2.dp + 33.sp.toDp()).toPx() }
     val titleScrolledOff by
@@ -2355,10 +2371,12 @@ internal fun EditorScreen(
                 )
             }
         }
+        val bottomReserve = if (navigation != null) 72.dp else if (imeOpen) 64.dp else 16.dp
         BoxWithConstraints(
             Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .onSizeChanged { viewportHeight = it.height }
                 .pointerInput(Unit) {
                     detectTapGestures {
                         focusManager.clearFocus()
@@ -2413,12 +2431,14 @@ internal fun EditorScreen(
                     }
                 },
         ) {
+        val scrollMinHeight = maxOf(maxHeight - bottomReserve, 0.dp)
         Column(
             modifier =
                 Modifier
                     .fillMaxWidth()
+                    .padding(bottom = bottomReserve)
                     .verticalScroll(bodyScroll)
-                    .heightIn(min = maxHeight)
+                    .heightIn(min = scrollMinHeight)
                     .padding(vertical = 8.dp),
         ) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
@@ -2554,6 +2574,7 @@ internal fun EditorScreen(
                                 }
                             },
                             onKeyEvent = { event -> handleEditorKey(segmentIndex, event) },
+                            cursorRequester = if (segmentIndex == focusedSegment) cursorRequester else null,
                             modifier = modifier,
                         )
                     }
@@ -2645,86 +2666,91 @@ internal fun EditorScreen(
             }
             }
             }
-            Spacer(Modifier.height(if (navigation == null) 40.dp else 72.dp))
+            Spacer(Modifier.height(40.dp))
             Spacer(Modifier.weight(1f))
         }
-        if (!imeOpen && navigation != null) {
-            Box(Modifier.align(Alignment.BottomCenter)) { navigation() }
-        }
-        }
-        if (codeLanguage == null && bodyHasFocus && imeOpen && activeTableCell == null) {
-            EditorToolbar(
-                value = focusedValue,
-                pages = pages,
-                enabled = !finishing,
-                canUndo = canUndo,
-                canRedo = canRedo,
-                canFold = canFold,
-                folded = focusedFolded,
-                canMoveUp = canMoveUp,
-                canMoveDown = canMoveDown,
-                onCreate = onCreate,
-                onCreateLinked = onCreateLinked,
-                onInsertImage = { pickImage?.invoke() },
-                onUndo = { undoEdit() },
-                onRedo = { redoEdit() },
-                onFold = { toggleFocusedFold() },
-                onMoveUp = { moveFocused(up = true) },
-                onMoveDown = { moveFocused(up = false) },
-                onApply = { value ->
-                    if (focusedValue != null) {
-                        applyTextChange(focusedSegment, value, coalesce = false)
-                    }
-                },
-            )
-        }
         val activeCell = activeTableCell
-        if (codeLanguage == null && activeCell != null && imeOpen) {
-            val table =
-                (segments.getOrNull(activeCell.segmentIndex) as? WidgetSegment)?.block as? Block.Table
-            if (table != null) {
-                val columns = tableColumns(table)
-                TableToolbar(
-                    enabled = !finishing && !externalChange,
-                    alignment = table.align.getOrNull(activeCell.column) ?: TableAlignment.NONE,
-                    canDeleteRow = table.rows.size > 1,
-                    canDeleteColumn = columns > 1,
-                    onAddRow = {
-                        withTable(activeCell.segmentIndex) { current, cells, align ->
-                            updateTable(activeCell.segmentIndex, addRow(cells, tableColumns(current)), align)
-                        }
-                    },
-                    onDeleteRow = {
-                        withTable(activeCell.segmentIndex) { _, cells, align ->
-                            val next = deleteRow(cells)
-                            updateTable(activeCell.segmentIndex, next, align)
-                            if (activeCell.row >= next.size) activeTableCell = null
-                        }
-                    },
-                    onAddColumn = {
-                        withTable(activeCell.segmentIndex) { _, cells, align ->
-                            updateTable(activeCell.segmentIndex, addColumn(cells), align + TableAlignment.NONE)
-                        }
-                    },
-                    onDeleteColumn = {
-                        withTable(activeCell.segmentIndex) { _, cells, align ->
-                            val next = deleteColumn(cells)
-                            val nextAlign = align.dropLast(1)
-                            updateTable(activeCell.segmentIndex, next, nextAlign)
-                            if (activeCell.column >= (next.firstOrNull()?.size ?: 1)) activeTableCell = null
-                        }
-                    },
-                    onAlign = { option ->
-                        withTable(activeCell.segmentIndex) { _, cells, align ->
-                            val next = align.toMutableList()
-                            if (activeCell.column in next.indices) {
-                                next[activeCell.column] = option
-                                updateTable(activeCell.segmentIndex, cells, next)
-                            }
+        Box(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth(),
+        ) {
+            if (!imeOpen && navigation != null) {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { navigation() }
+            } else if (codeLanguage == null && bodyHasFocus && imeOpen && activeCell == null) {
+                EditorToolbar(
+                    value = focusedValue,
+                    pages = pages,
+                    visits = frecency,
+                    enabled = !finishing,
+                    canUndo = canUndo,
+                    canRedo = canRedo,
+                    canFold = canFold,
+                    folded = focusedFolded,
+                    canMoveUp = canMoveUp,
+                    canMoveDown = canMoveDown,
+                    onCreate = onCreate,
+                    onCreateLinked = onCreateLinked,
+                    onInsertImage = { pickImage?.invoke() },
+                    onUndo = { undoEdit() },
+                    onRedo = { redoEdit() },
+                    onFold = { toggleFocusedFold() },
+                    onMoveUp = { moveFocused(up = true) },
+                    onMoveDown = { moveFocused(up = false) },
+                    onApply = { value ->
+                        if (focusedValue != null) {
+                            applyTextChange(focusedSegment, value, coalesce = false)
                         }
                     },
                 )
+            } else if (codeLanguage == null && activeCell != null && imeOpen) {
+                val table =
+                    (segments.getOrNull(activeCell.segmentIndex) as? WidgetSegment)?.block as? Block.Table
+                if (table != null) {
+                    val columns = tableColumns(table)
+                    TableToolbar(
+                        enabled = !finishing && !externalChange,
+                        alignment = table.align.getOrNull(activeCell.column) ?: TableAlignment.NONE,
+                        canDeleteRow = table.rows.size > 1,
+                        canDeleteColumn = columns > 1,
+                        onAddRow = {
+                            withTable(activeCell.segmentIndex) { current, cells, align ->
+                                updateTable(activeCell.segmentIndex, addRow(cells, tableColumns(current)), align)
+                            }
+                        },
+                        onDeleteRow = {
+                            withTable(activeCell.segmentIndex) { _, cells, align ->
+                                val next = deleteRow(cells)
+                                updateTable(activeCell.segmentIndex, next, align)
+                                if (activeCell.row >= next.size) activeTableCell = null
+                            }
+                        },
+                        onAddColumn = {
+                            withTable(activeCell.segmentIndex) { _, cells, align ->
+                                updateTable(activeCell.segmentIndex, addColumn(cells), align + TableAlignment.NONE)
+                            }
+                        },
+                        onDeleteColumn = {
+                            withTable(activeCell.segmentIndex) { _, cells, align ->
+                                val next = deleteColumn(cells)
+                                val nextAlign = align.dropLast(1)
+                                updateTable(activeCell.segmentIndex, next, nextAlign)
+                                if (activeCell.column >= (next.firstOrNull()?.size ?: 1)) activeTableCell = null
+                            }
+                        },
+                        onAlign = { option ->
+                            withTable(activeCell.segmentIndex) { _, cells, align ->
+                                val next = align.toMutableList()
+                                if (activeCell.column in next.indices) {
+                                    next[activeCell.column] = option
+                                    updateTable(activeCell.segmentIndex, cells, next)
+                                }
+                            }
+                        },
+                    )
+                }
             }
+        }
         }
         editingEmbed?.let { edit ->
             EmbeddedEditor(
@@ -2913,6 +2939,7 @@ private fun ConflictBanner(
 private fun EditorToolbar(
     value: TextFieldValue?,
     pages: List<Page>,
+    visits: Map<String, Visit> = emptyMap(),
     enabled: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
@@ -2941,9 +2968,10 @@ private fun EditorToolbar(
                 null
             }
         }
+    val now = remember { System.currentTimeMillis() * 1000L }
     val candidates =
-        remember(pages, completion?.query) {
-            completion?.let { linkCandidates(pages, it.query) }.orEmpty()
+        remember(pages, completion?.query, visits, now) {
+            completion?.let { linkCandidates(pages, it.query, visits = visits, now = now) }.orEmpty()
         }
     val create = completion != null && completion.query.isNotBlank() &&
         searchNeedsCreate(pages, completion.query)
@@ -2993,7 +3021,7 @@ private fun EditorToolbar(
                         Modifier
                             .weight(1f)
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                            .padding(horizontal = 4.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(1.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -3019,16 +3047,18 @@ private fun EditorToolbar(
                     )
                     ToolbarDivider()
                     ToolbarTextAction(
-                        label = "H",
+                        label = "#",
                         description = stringResource(R.string.label_heading),
                         enabled = value != null,
+                        fontSize = 17.sp,
                     ) {
                         if (value != null) onApply(toggleHeadingLine(value))
                     }
-                    ToolbarIconAction(
-                        icon = Icons.Outlined.Link,
+                    ToolbarTextAction(
+                        label = "[[]]",
                         description = stringResource(R.string.label_link),
                         enabled = value != null,
+                        fontSize = 12.sp,
                     ) {
                         if (value != null) onApply(wrapSelection(value, "[[", "]]"))
                     }
@@ -3038,24 +3068,6 @@ private fun EditorToolbar(
                         enabled = value != null,
                     ) {
                         if (value != null) onApply(toggleBulletLines(value))
-                    }
-                    ToolbarIconAction(
-                        icon = Icons.Outlined.FormatIndentDecrease,
-                        description = stringResource(R.string.action_outdent),
-                        enabled = value != null,
-                    ) {
-                        if (value != null) {
-                            onApply(indentSelection(value.text, value.selection, indent = false))
-                        }
-                    }
-                    ToolbarIconAction(
-                        icon = Icons.Outlined.FormatIndentIncrease,
-                        description = stringResource(R.string.action_indent),
-                        enabled = value != null,
-                    ) {
-                        if (value != null) {
-                            onApply(indentSelection(value.text, value.selection, indent = true))
-                        }
                     }
                     ToolbarIconAction(
                         icon = Icons.Outlined.FormatQuote,
@@ -3070,6 +3082,24 @@ private fun EditorToolbar(
                         enabled = value != null,
                     ) {
                         if (value != null) onApply(wrapCodeBlock(value))
+                    }
+                }
+                ToolbarIconAction(
+                    icon = Icons.Outlined.FormatIndentDecrease,
+                    description = stringResource(R.string.action_outdent),
+                    enabled = value != null,
+                ) {
+                    if (value != null) {
+                        onApply(indentSelection(value.text, value.selection, indent = false))
+                    }
+                }
+                ToolbarIconAction(
+                    icon = Icons.Outlined.FormatIndentIncrease,
+                    description = stringResource(R.string.action_indent),
+                    enabled = value != null,
+                ) {
+                    if (value != null) {
+                        onApply(indentSelection(value.text, value.selection, indent = true))
                     }
                 }
                 ToolbarOverflow(
@@ -3175,6 +3205,7 @@ private fun ToolbarTextAction(
     label: String,
     description: String,
     enabled: Boolean = true,
+    fontSize: androidx.compose.ui.unit.TextUnit = 14.sp,
     onClick: () -> Unit,
 ) {
     Box(
@@ -3189,7 +3220,7 @@ private fun ToolbarTextAction(
         Text(
             text = label,
             color = if (enabled) FolioColors.OnSurfaceVariant else FolioColors.Outline,
-            fontSize = 14.sp,
+            fontSize = fontSize,
             fontWeight = FontWeight.SemiBold,
         )
     }

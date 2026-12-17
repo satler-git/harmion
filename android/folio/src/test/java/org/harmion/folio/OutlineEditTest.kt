@@ -98,12 +98,12 @@ class OutlineEditTest {
     }
 
     @Test
-    fun `blank lines between siblings are preserved`() {
+    fun `blank lines end the list so items cannot be swapped across them`() {
         val text = "- a\n\n- b"
-        val down = moveOutlineItem(text, TextRange(2), up = false)!!
-        assertEquals("- b\n\n- a", down.text)
-        val up = moveOutlineItem(text, TextRange(6), up = true)!!
-        assertEquals("- b\n\n- a", up.text)
+        assertNull(moveOutlineItem(text, TextRange(2), up = false))
+        assertNull(moveOutlineItem(text, TextRange(6), up = true))
+        assertFalse(canMoveOutlineItem(text, TextRange(2), up = false))
+        assertFalse(canMoveOutlineItem(text, TextRange(6), up = true))
     }
 
     @Test

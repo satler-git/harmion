@@ -56,9 +56,9 @@ class SyncReconcileTest {
         incoming: List<Page>,
         ownBodies: List<String> = emptyList(),
         ownVersions: List<String> = emptyList(),
+        log: WriteLog = WriteLog(),
     ): FolioViewModel.State {
         val flow = MutableStateFlow(state)
-        val log = WriteLog()
         ownBodies.forEach { log.recordBody(state.open!!, it) }
         ownVersions.forEach { log.recordVersion(state.open!!, it) }
         flow.mergePageSnapshot(
@@ -209,6 +209,23 @@ class SyncReconcileTest {
         assertFalse(merged.externalChange)
         assertEquals("two\n", merged.savedBody)
         assertEquals("two\n", merged.index.page("a")?.body)
+        assertEquals("t2", merged.editToken)
+    }
+
+    @Test
+    fun `a restored write log recognizes this device's save after a restart`() = runBlocking {
+        val local = page("a", "old\n", 1, "t1", version = "v1")
+        val state = State(local, savedBody = "old\n", draft = "old\n")
+        val incoming = listOf(page("a", "new\n", 2, "t2", version = "v2"))
+        val previous = WriteLog()
+        previous.recordVersion("a", "v2")
+        val restored = WriteLog()
+        restored.restore(readWriteLog(writeLogJson(previous.snapshot()))!!)
+
+        val merged = merge(state, incoming, log = restored)
+
+        assertFalse(merged.externalChange)
+        assertEquals("new\n", merged.savedBody)
         assertEquals("t2", merged.editToken)
     }
 

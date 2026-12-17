@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -37,7 +36,6 @@ import androidx.compose.ui.unit.sp
 private val GUIDE_WIDTH = 2.dp
 private val GUIDE_LEFT = 12.dp
 private val GUIDE_CONTENT = 27.dp
-private val GROUP_GAP = 18.dp
 
 /**
  * The page's links in one list: direct links first, then 2-hop routes. There are
@@ -91,15 +89,11 @@ internal fun LinksSheet(
                 hasRows = links.plainDirect.isNotEmpty()
 
                 links.groups.forEach { group ->
-                    if (hasRows) {
-                        item(key = "gap-" + group.via.id) { Spacer(Modifier.height(GROUP_GAP)) }
-                    }
                     item(key = "via-" + group.via.id) {
                         LinkRow(
                             target = LinkTarget(group.via, group.via.title, null, false),
                             child = false,
-                            showDivider = false,
-                            via = true,
+                            showDivider = hasRows,
                             onOpen = open,
                             onCreate = create,
                         )
@@ -130,7 +124,6 @@ private fun LinkRow(
     showDivider: Boolean,
     onOpen: (String) -> Unit,
     onCreate: (String) -> Unit,
-    via: Boolean = false,
 ) {
     val page = target.page
     val enabled = page != null || target.creatable
@@ -196,7 +189,7 @@ private fun LinkRow(
                 modifier =
                     Modifier.padding(
                         top = verticalPadding,
-                        bottom = if (via) 10.dp else verticalPadding,
+                        bottom = verticalPadding,
                     ),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

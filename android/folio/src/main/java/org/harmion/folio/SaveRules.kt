@@ -145,13 +145,22 @@ internal fun decideBodySnapshot(
  * Both windows are bounded per page: a body can be large and only a handful of
  * recent writes can still echo.
  */
-internal class WriteLog(private val perPage: Int = 8) {
+internal data class WriteLogSnapshot(
+    val bodies: Map<String, List<String>>,
+    val versions: Map<String, List<String>>,
+)
+
+internal class WriteLog(
+    private val perPage: Int = 8,
+    private val onChanged: (WriteLog) -> Unit = {},
+) {
     private val bodies = mutableMapOf<String, ArrayDeque<String>>()
     private val versions = mutableMapOf<String, ArrayDeque<String>>()
 
     @Synchronized
     fun recordBody(pageId: String, body: String) {
         record(bodies, pageId, fingerprint(body))
+        onChanged(this)
     }
 
     @Synchronized
@@ -166,6 +175,7 @@ internal class WriteLog(private val perPage: Int = 8) {
     fun recordVersion(pageId: String, version: String) {
         if (version.isEmpty()) return
         record(versions, pageId, version)
+        onChanged(this)
     }
 
     @Synchronized
@@ -180,6 +190,27 @@ internal class WriteLog(private val perPage: Int = 8) {
     fun clear(pageId: String) {
         bodies.remove(pageId)
         versions.remove(pageId)
+        onChanged(this)
+    }
+
+    /** The fingerprints and versions needed to recognize this process's saves after a restart. */
+    @Synchronized
+    fun snapshot(): WriteLogSnapshot =
+        WriteLogSnapshot(
+            bodies = bodies.mapValues { (_, values) -> values.toList() },
+            versions = versions.mapValues { (_, values) -> values.toList() },
+        )
+
+    @Synchronized
+    fun restore(snapshot: WriteLogSnapshot) {
+        bodies.clear()
+        versions.clear()
+        snapshot.bodies.forEach { (pageId, values) ->
+            bodies[pageId] = ArrayDeque(values.takeLast(perPage))
+        }
+        snapshot.versions.forEach { (pageId, values) ->
+            versions[pageId] = ArrayDeque(values.takeLast(perPage))
+        }
     }
 
     private fun record(

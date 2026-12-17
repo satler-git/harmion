@@ -84,6 +84,18 @@ class SaveRulesTest {
     }
 
     @Test
+    fun `local writes survive a process restart through the persisted log`() {
+        val writes = WriteLog(perPage = 2)
+        writes.recordBody("a", "one\n")
+        writes.recordVersion("a", "v1")
+        val stored = writeLogJson(writes.snapshot())
+        val restored = WriteLog(perPage = 2)
+        restored.restore(readWriteLog(stored)!!)
+        assertTrue(restored.containsBody("a", "one\n"))
+        assertTrue(restored.containsVersion("a", "v1"))
+    }
+
+    @Test
     fun `returning reopens the subscription unless approval is pending or denied`() {
         assertTrue(reconnectOnReturn(FolioViewModel.Status.Ready))
         assertTrue(reconnectOnReturn(FolioViewModel.Status.Failed))

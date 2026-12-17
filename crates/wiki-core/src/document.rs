@@ -544,10 +544,35 @@ fn is_provider(value: &str) -> bool {
 }
 
 fn is_table_start(lines: &[Line<'_>], i: usize) -> bool {
-    if i + 1 >= lines.len() || !lines[i].content.contains('|') {
+    if i + 1 >= lines.len() || !has_table_separator(lines[i].content) {
         return false;
     }
     is_delimiter_row(lines[i + 1].content)
+}
+
+/// A `|` that separates table cells, not the label separator inside a
+/// `[[target|label]]` / `![[target|label]]` link.
+fn has_table_separator(content: &str) -> bool {
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'|') {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' && bytes.get(i + 1) == Some(&b'[') {
+            let rest = &content[i + 2..];
+            if let Some(end) = rest.find("]]") {
+                i += 2 + end + 2;
+                continue;
+            }
+        }
+        if bytes[i] == b'|' {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_delimiter_row(content: &str) -> bool {
@@ -568,7 +593,7 @@ fn parse_table(lines: &[Line<'_>], i: usize) -> (TableBlock, usize) {
     while j < lines.len() {
         let content = lines[j].content;
         if content.trim().is_empty()
-            || !content.contains('|')
+            || !has_table_separator(content)
             || fence_open(content).is_some()
             || page_embed(content).is_some()
             || query_embed(content).is_some()
@@ -611,6 +636,13 @@ fn parse_cells(content: &str, line_start: usize) -> Vec<TableCell> {
         if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'|') {
             i += 2;
             continue;
+        }
+        if bytes[i] == b'[' && bytes.get(i + 1) == Some(&b'[') {
+            let rest = &content[i + 2..];
+            if let Some(end) = rest.find("]]") {
+                i += 2 + end + 2;
+                continue;
+            }
         }
         if bytes[i] == b'|' {
             spans.push((start, i));
@@ -908,6 +940,36 @@ mod tests {
             assert_eq!(cell.text, "");
             assert_eq!(cell.start, cell.end);
         }
+    }
+
+    #[test]
+    fn wikilinks_in_table_cells_keep_their_pipe() {
+        let body = "| a | b |\n|---|---|\n| [[id:abc|label]] | 2 |\n";
+        let doc = parse_document(body).unwrap();
+        let BlockKind::Table(table) = &doc.blocks[0].kind else {
+            panic!("expected table");
+        };
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[1].cells.len(), 2);
+        assert_eq!(table.rows[1].cells[0].text, "[[id:abc|label]]");
+        assert_eq!(table.rows[1].cells[1].text, "2");
+    }
+
+    #[test]
+    fn a_wikilink_line_after_a_table_is_a_paragraph() {
+        let body = "| a | b |\n|---|---|\n| 1 | 2 |\n[[id:abc|Infobox]]\n";
+        let doc = parse_document(body).unwrap();
+        assert_eq!(doc.blocks.len(), 2);
+        let BlockKind::Table(table) = &doc.blocks[0].kind else {
+            panic!("expected table first");
+        };
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(
+            doc.blocks[1].kind,
+            BlockKind::Paragraph {
+                text: "[[id:abc|Infobox]]".into()
+            }
+        );
     }
 
     #[test]

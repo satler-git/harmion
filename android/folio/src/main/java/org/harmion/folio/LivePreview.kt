@@ -23,8 +23,10 @@ import androidx.compose.ui.unit.sp
  * mapped back to the source so the caret and IME stay on the same characters.
  *
  * A field that does not have focus renders every line, so a multi-field editor
- * never leaves a previous field's last line raw. While the IME composes, the
- * cursor line stays plain source so the composition does not restyle per word.
+ * never leaves a previous field's last line raw. While the IME composes, only
+ * the composing range stays plain source; committed text on the same line keeps
+ * its styles (including link color) so it cannot flicker as composition
+ * starts and ends.
  */
 fun livePreview(
     value: TextFieldValue,
@@ -37,7 +39,7 @@ fun livePreview(
     LivePreview(
         activeLines = if (focused) activeLines(value) else emptySet(),
         missingLinks = missingLinks,
-        composing = value.composition != null,
+        composition = value.composition,
         foldedStarts = foldedStarts,
         textSize = textSize,
         inlineSpans =
@@ -57,6 +59,8 @@ private data class Piece(
     val end: Int,
     val style: SpanStyle?,
     val hidden: Boolean = false,
+    /** An IME-composing range: kept as source text and not restyled. */
+    val plain: Boolean = false,
 )
 
 private data class StyledRange(val start: Int, val end: Int, val style: SpanStyle)
@@ -172,7 +176,7 @@ internal const val LINE_ANCHOR = '\u2060'
 
 private class LivePreview(
     private val activeLines: Set<Int>,
-    private val composing: Boolean,
+    private val composition: TextRange?,
     private val missingLinks: Set<String>,
     private val foldedStarts: Set<Int>,
     private val textSize: BodyTextSize,
@@ -218,7 +222,6 @@ private class LivePreview(
                 continue
             }
             val active = lineIndex in activeLines
-            val plainActive = active && composing
             val line = source.substring(lineStart, lineEnd)
             val lineVisibleStart = visible
             val heading = HEADING.find(line)
@@ -259,7 +262,7 @@ private class LivePreview(
                         source,
                         lineStart,
                         markerEnd,
-                        if (plainActive) null else MARKER,
+                        MARKER,
                         !active,
                         originalToTransformed,
                         transformedToOriginal,
@@ -291,7 +294,7 @@ private class LivePreview(
                             source,
                             block.start,
                             block.end,
-                            if (plainActive) null else MARKER,
+                            MARKER,
                             false,
                             originalToTransformed,
                             transformedToOriginal,
@@ -333,35 +336,45 @@ private class LivePreview(
                     lineStart,
                     line,
                     active,
-                )
+                ).let { raw -> if (active) withoutCompositionStyles(raw, composition) else raw }
             var contentVisibleStart = -1
             var contentVisibleEnd = -1
+            var compositionVisibleStart = -1
+            var compositionVisibleEnd = -1
             for (piece in pieces) {
-                if (!piece.hidden) {
-                    if (contentVisibleStart < 0) contentVisibleStart = visible
-                    contentVisibleEnd = visible + (piece.end - piece.start)
-                }
+                val pieceVisibleStart = visible
                 visible =
                     append(
                         builder,
                         source,
                         piece.start,
                         piece.end,
-                        if (plainActive) null else piece.style,
+                        piece.style,
                         piece.hidden,
                         originalToTransformed,
                         transformedToOriginal,
                         visible,
                         spans,
                     )
+                if (!piece.hidden) {
+                    if (contentVisibleStart < 0) contentVisibleStart = pieceVisibleStart
+                    contentVisibleEnd = visible
+                }
+                if (piece.plain) {
+                    if (compositionVisibleStart < 0) compositionVisibleStart = pieceVisibleStart
+                    compositionVisibleEnd = visible
+                }
             }
-            if (heading != null && !plainActive && contentVisibleStart >= 0 &&
+            if (heading != null && contentVisibleStart >= 0 &&
                 contentVisibleEnd > contentVisibleStart
             ) {
-                builder.addStyle(
+                addStyleExcluding(
+                    builder,
                     headingStyle(heading.groupValues[1].length),
                     contentVisibleStart,
                     contentVisibleEnd,
+                    compositionVisibleStart,
+                    compositionVisibleEnd,
                 )
             }
             if (lineIndex in foldedLines) {
@@ -533,6 +546,51 @@ private fun hideStrikeDelimiters(
         if (cursor < piece.end) out += piece.copy(start = cursor)
     }
     return out
+}
+
+/**
+ * An IME composition keeps committed text on the same line styled; only the
+ * composing range itself stays plain source so it is not restyled per word.
+ */
+private fun withoutCompositionStyles(
+    pieces: List<Piece>,
+    composition: TextRange?,
+): List<Piece> {
+    if (composition == null || composition.max <= composition.min) return pieces
+    val start = composition.min
+    val end = composition.max
+    val out = ArrayList<Piece>(pieces.size + 2)
+    for (piece in pieces) {
+        if (piece.end <= start || piece.start >= end) {
+            out += piece
+            continue
+        }
+        if (piece.start < start) out += piece.copy(end = start)
+        val from = maxOf(piece.start, start)
+        val to = minOf(piece.end, end)
+        if (to > from) out += piece.copy(start = from, end = to, style = null, plain = true)
+        if (piece.end > end) out += piece.copy(start = end)
+    }
+    return out
+}
+
+/** Add [style] over [start,end), leaving the composing range [plainStart,plainEnd) unstyled. */
+private fun addStyleExcluding(
+    builder: AnnotatedString.Builder,
+    style: SpanStyle,
+    start: Int,
+    end: Int,
+    plainStart: Int,
+    plainEnd: Int,
+) {
+    if (plainStart < 0 || plainEnd <= plainStart || plainEnd <= start || plainStart >= end) {
+        builder.addStyle(style, start, end)
+        return
+    }
+    val from = maxOf(start, plainStart)
+    val to = minOf(end, plainEnd)
+    if (start < from) builder.addStyle(style, start, from)
+    if (to < end) builder.addStyle(style, to, end)
 }
 
 private fun spanPieces(

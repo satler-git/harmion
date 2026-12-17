@@ -170,6 +170,20 @@ class LivePreviewTest {
     }
 
     @Test
+    fun `a committed link keeps its color while composing later on the same line`() {
+        val source = "[[ToDo]] にほん"
+        val value =
+            TextFieldValue(
+                source,
+                selection = TextRange(source.length),
+                composition = TextRange(9, source.length),
+            )
+        val spans = livePreview(value, missingLinks = emptySet()).filter(AnnotatedString(source)).text.spanStyles
+        assertTrue(spans.any { it.start <= 2 && it.end >= 6 && it.item.color == FolioColors.Primary })
+        assertTrue(spans.none { it.start <= 9 && it.end >= source.length && it.item.color == FolioColors.Primary })
+    }
+
+    @Test
     fun `an empty link label shows the target`() {
         assertEquals("Title\nx", rendered(transformed("[[Title|]]\nx")))
     }

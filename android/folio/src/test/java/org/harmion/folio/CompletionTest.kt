@@ -55,6 +55,28 @@ class CompletionTest {
     }
 
     @Test
+    fun `equal match strength is ordered by frecency`() {
+        val now = 1_000_000_000_000L
+        val pages = listOf(page("Alpha"), page("Alpine"))
+        val visits = mapOf("Alpine" to Visit(10, now))
+        assertEquals(
+            listOf("Alpine", "Alpha"),
+            linkCandidates(pages, "Al", visits = visits, now = now).map { it.title },
+        )
+    }
+
+    @Test
+    fun `an empty query starts with the most frecent page`() {
+        val now = 1_000_000_000_000L
+        val pages = (1..10).map { page("P$it") }
+        val visits = mapOf("P8" to Visit(20, now))
+        assertEquals(
+            "P8",
+            linkCandidates(pages, "", visits = visits, now = now).first().title,
+        )
+    }
+
+    @Test
     fun `applying replaces the query and keeps a closing bracket`() {
         val value = TextFieldValue("see [[Al", TextRange(8))
         val completion = linkCompletion(value.text, value.selection.start)!!

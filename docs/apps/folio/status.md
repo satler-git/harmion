@@ -1,6 +1,6 @@
 # Folio の実装状況
 
-状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-09
+状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-17
 正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)、[apps/wiki-lsp](../../../apps/wiki-lsp)、[apps/wiki/nvim](../../../apps/wiki/nvim)
 
 Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は閲覧と外部 Neovim での編集、Android は本文と取り込み先のその場編集（全ページエディタ）まで実装済み。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は Desktop の領域編集（W-9）、原子保存（C-8・W-10）、購読の追従（W-4）、標準検索 API（C-10）。
@@ -116,6 +116,14 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | リンクパネル（直リンクと 2 hop の1本のリスト、オーバースクロール／下部ナビ、0件は無効） | `Links.kt`、`LinkPanel.kt`、`FolioApp.kt` |
 | 下部ナビのメニュー（ページ操作、ホーム・デイリー・一覧・テンプレート・同期・設定）と、検索/一覧から開いたページの戻り先の保持 | `FolioApp.kt`、`FolioViewModel.kt` |
 | 本文タイトルのタップで変更（デイリーは除く）。上バーの重複タイトルを廃止 | `PageChrome.kt`、`FolioApp.kt` |
+| IME 変換中は変換範囲だけを素のまま保ち、同じ行の確定済みリンクの色を変えない | `LivePreview.kt` |
+| リンク候補は一致の強さが同じなら frecency 順。空クエリも frecency 順 | `Completion.kt`、`RecentStore.kt`、`FolioApp.kt` |
+| 箇条書きの入れ替えは同じ親の連続した兄弟だけ。空行・別ブロックをまたがない | `outline_edit.rs`、`OutlineEdit.kt` |
+| 編集バーの見出しは `#`、リンクは `[[]]` で示し、アウトデント・インデントを横スクロール外に固定 | `FolioApp.kt` |
+| リンク一覧の 2 hop 入口も普通の行と同じ間隔・ヘアラインで区切る | `LinkPanel.kt` |
+| 下部ナビと編集バーを同じ位置・高さの重ね面にし、編集開始時にカーソル行を自動スクロール | `FolioApp.kt`、`EditorTextRun.kt` |
+| 自分の保存の本文指紋・版 ID を端末に永続化し、再起動後のキャッシュ復元でも別端末の更新と誤認しない | `SaveRules.kt`、`WriteLogStore.kt`、`FolioViewModel.kt` |
+| 表の行判定・セル分割で wikilink 内の `|` を区切りにしない（Scrapbox 取り込みの infobox の直後のリンク行が表に吸収されない） | `crates/wiki-core/src/document.rs` |
 | デイリー（今日のデイリー、設定のテンプレート、ISO 日付タイトル、`wiki.period=daily` / `wiki.date` / `wiki.template` = テンプレートの Content ID、前日/翌日。無い日はテンプレートから生成） | `SettingsStore.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | タイトル変更（`wiki.title`。デイリーの期間タイトルは変更しない） | `FolioViewModel.kt`、`PageChrome.kt` |
 | テンプレートから作る（一覧・プレビュー、`{title}` / `{today}` / `{yesterday}` と strftime 風の書式） | `Template.kt`、`FolioApp.kt` |
@@ -150,7 +158,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | 購読の自分の保存エコーと遠隔更新の区別（本文の版 ID、送信済み本文、下書き） | `FolioViewModel.kt`、`SaveRules.kt` |
 | 結果不明の本文保存の回収（同じ request_id の再送を次の本文より先に行う） | `FolioViewModel.kt` |
 
-- 249 unit テストが通る（2026-12-09）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。ページ別の下書き（`DraftStore`）、離脱ガード、購読エコーと版 ID の判定、結果不明保存の回収条件、復帰判定、リンク一覧の統合（相互リンク・直リンク優先・2 hop の経由）はテストする。`FolioViewModel` の保存・競合・削除の経路とダイアログの UI テストは無い。
+- 294 unit テストが通る（2026-12-17）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。ページ別の下書き（`DraftStore`）、離脱ガード、購読エコーと版 ID の判定、結果不明保存の回収条件、復帰判定、リンク一覧の統合（相互リンク・直リンク優先・2 hop の経由）はテストする。`FolioViewModel` の保存・競合・削除の経路とダイアログの UI テストは無い。
 
 ### できないこと・未確認
 
