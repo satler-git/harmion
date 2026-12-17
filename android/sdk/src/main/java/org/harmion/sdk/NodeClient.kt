@@ -30,9 +30,9 @@ class NodeClient private constructor(
     private var closed = false
 
     fun connectionInfo(): NodeConnection =
-        NodeConnection.fromJson(JSONObject(call { service.connectionInfo() }))
+        NodeConnection.fromJson(serviceReply(call { service.connectionInfo() }))
 
-    fun status(): NodeStatus = NodeStatus.fromJson(JSONObject(call { service.status() }))
+    fun status(): NodeStatus = NodeStatus.fromJson(serviceReply(call { service.status() }))
 
     fun ensureRunning(): Boolean = call { service.ensureRunning() }
 
@@ -83,6 +83,23 @@ class NodeClient private constructor(
                 null
             }
         context.startActivity(intent, options)
+    }
+
+    /**
+     * The service reports refused calls as `{"ok":false,"error":{...}}` rather
+     * than a binder failure. Keep that code so callers can tell a transient
+     * rate limit or cold runtime apart from a real authorization mismatch.
+     */
+    private fun serviceReply(text: String): JSONObject {
+        val json = JSONObject(text)
+        if (!json.optBoolean("ok", true)) {
+            val error = json.optJSONObject("error")
+            throw HarmionException(
+                error?.optString("code").orEmpty().ifEmpty { "node_unavailable" },
+                error?.optString("message").orEmpty(),
+            )
+        }
+        return json
     }
 
     private fun <T> call(block: IHarmionNodeService.() -> T): T {

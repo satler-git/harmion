@@ -283,7 +283,51 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             var opened: HarmionSession? = null
             var bound: CaptureRepository? = null
             var watchdog: Job? = null
+            var phaseWatchdog: Job? = null
             try {
+                phaseWatchdog = launch {
+                    var loading = 0L
+                    var approving = 0L
+                    while (isActive) {
+                        delay(500)
+                        when (_state.value.connection) {
+                            MoteConnection.Ready,
+                            MoteConnection.NeedsApproval,
+                            MoteConnection.Unavailable,
+                            MoteConnection.Failed -> return@launch
+                            MoteConnection.Loading -> {
+                                approving = 0L
+                                loading += 500
+                                if (loading >= 35_000L) {
+                                    if (generation == connectionGeneration) {
+                                        updateConnection(
+                                            MoteConnection.Unavailable,
+                                            "Harmion に接続できませんでした。",
+                                            preserveTransient = quiet,
+                                        )
+                                        self?.cancel()
+                                    }
+                                    return@launch
+                                }
+                            }
+                            MoteConnection.Approving -> {
+                                loading = 0L
+                                approving += 500
+                                if (approving >= 12 * 60_000L) {
+                                    if (generation == connectionGeneration) {
+                                        updateConnection(
+                                            MoteConnection.NeedsApproval,
+                                            "承認の待ち時間が終了しました。",
+                                            preserveTransient = quiet,
+                                        )
+                                        self?.cancel()
+                                    }
+                                    return@launch
+                                }
+                            }
+                        }
+                    }
+                }
                 val session = withTimeout(8_000L) { Harmion.connect(getApplication()).also { opened = it } }
                 // The preloaded file may belong to a node this app no longer
                 // targets. Compare the local node identity before trusting it.
@@ -447,6 +491,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                     )
                 }
             } finally {
+                phaseWatchdog?.cancel()
                 watchdog?.cancel()
                 if (bound != null && repository === bound) repository = null
                 if (generation == connectionGeneration) {

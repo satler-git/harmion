@@ -96,14 +96,85 @@ class SaveRulesTest {
     }
 
     @Test
-    fun `returning reopens the subscription unless approval is pending or denied`() {
+    fun `returning reopens the subscription unless denied`() {
         assertTrue(reconnectOnReturn(FolioViewModel.Status.Ready))
         assertTrue(reconnectOnReturn(FolioViewModel.Status.Failed))
         assertTrue(reconnectOnReturn(FolioViewModel.Status.Connecting))
-        // Reopening while an approval is in flight would start a second request;
-        // a denial must remain until the user retries explicitly.
-        assertFalse(reconnectOnReturn(FolioViewModel.Status.AwaitingApproval))
+        // Leaving for the node approval screen cancels the session; returning
+        // must resume the pending approval instead of spinning forever.
+        assertTrue(reconnectOnReturn(FolioViewModel.Status.AwaitingApproval))
+        // A denial must remain until the user retries explicitly.
         assertFalse(reconnectOnReturn(FolioViewModel.Status.Denied))
+    }
+
+    @Test
+    fun `a cached basis is refreshed before sending a body write`() {
+        val same = reconcileFreshBasis("base\n", "t1", "local\n", "base\n", "t2", ownBody = false)
+        assertEquals(FreshBasisOutcome.Proceed, same.outcome)
+        assertEquals("base\n", same.base)
+        assertEquals("t2", same.token)
+
+        // This device's earlier save advanced the body; move the basis instead
+        // of treating its own update as another device's edit.
+        val own = reconcileFreshBasis("base\n", "t1", "local\n", "own\n", "t2", ownBody = true)
+        assertEquals(FreshBasisOutcome.Proceed, own.outcome)
+        assertEquals("own\n", own.base)
+        assertEquals("t2", own.token)
+
+        // The node already has the text being saved.
+        val stored = reconcileFreshBasis("base\n", "t1", "local\n", "local\n", "t2", ownBody = false)
+        assertEquals(FreshBasisOutcome.AlreadyStored, stored.outcome)
+        assertEquals("t2", stored.token)
+
+        // A genuine remote body edit must surface as a conflict, never be
+        // overwritten from the cached token.
+        val remote = reconcileFreshBasis("base\n", "t1", "local\n", "remote\n", "t2", ownBody = false)
+        assertEquals(FreshBasisOutcome.Conflict, remote.outcome)
+        assertEquals("base\n", remote.base)
+        assertEquals("t1", remote.token)
+
+        // Title/property writes have no local body but still need the current
+        // token, and must stop when a remote body change conflicts with the page.
+        val titleSame = reconcileFreshBasis("base\n", "t1", null, "base\n", "t2", ownBody = false)
+        assertEquals(FreshBasisOutcome.Proceed, titleSame.outcome)
+        assertEquals("t2", titleSame.token)
+        val titleOwn = reconcileFreshBasis("base\n", "t1", null, "own\n", "t2", ownBody = true)
+        assertEquals(FreshBasisOutcome.Proceed, titleOwn.outcome)
+        assertEquals("own\n", titleOwn.base)
+        val titleRemote = reconcileFreshBasis("base\n", "t1", null, "remote\n", "t2", ownBody = false)
+        assertEquals(FreshBasisOutcome.Conflict, titleRemote.outcome)
+        assertEquals("t1", titleRemote.token)
+
+        // Without a writable fresh token, do not silently reuse the cached one.
+        val noToken = reconcileFreshBasis("base\n", "t1", "local\n", "base\n", "", ownBody = false)
+        assertEquals(FreshBasisOutcome.Unwritable, noToken.outcome)
+        val alreadyStored = reconcileFreshBasis("base\n", "t1", "base\n", "base\n", "", ownBody = false)
+        assertEquals(FreshBasisOutcome.AlreadyStored, alreadyStored.outcome)
+    }
+
+    @Test
+    fun `a draft carries a refreshed basis without losing its pending edit`() {
+        val draft =
+            Draft(
+                pageId = "a",
+                body = "new\n",
+                token = "t1",
+                base = "old\n",
+                requestId = "req",
+                seq = 4,
+            )
+        val refreshed = draft.withBasis("old\n", "t2")
+        assertEquals("t2", refreshed.token)
+        assertEquals(draft.body, refreshed.body)
+        assertEquals(draft.base, refreshed.base)
+        assertEquals(draft.requestId, refreshed.requestId)
+        assertEquals(draft.seq, refreshed.seq)
+
+        // An empty token cannot be paired with a new basis; it also must not
+        // erase the usable token when the basis did not change.
+        assertEquals(draft, draft.withBasis("new-base\n", ""))
+        assertEquals("t1", draft.withBasis("old\n", "").token)
+        assertEquals(draft, draft.withBasis("old\n", "t1"))
     }
 
     @Test

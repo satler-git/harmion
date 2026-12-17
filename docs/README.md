@@ -87,6 +87,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | [2026-12-17-folio-android-feedback.md](records/2026-12-17-folio-android-feedback.md) | Folio Android フィードバックの理解と対応、Scrapbox 表の対応（2026-12-17） |
 | [2026-12-17-folio-android-display-fixes.md](records/2026-12-17-folio-android-display-fixes.md) | 同名リンク選択、読み取り面の統一、未作成リンク、接続帯、タップ領域の対応（2026-12-17） |
 | [2026-12-17-folio-android-toolbar-motion-and-guides.md](records/2026-12-17-folio-android-toolbar-motion-and-guides.md) | 編集バーの詰め込み、下部バーの遷移、fold の左ガター、破線インデントガイド、自動スクロールの遅延（2026-12-17） |
+| [2026-12-17-folio-cached-basis-and-connection.md](records/2026-12-17-folio-cached-basis-and-connection.md) | キャッシュ・下書きの古い編集元による単一端末の競合と、接続中のまま残る問題の調査（2026-12-17） |
 | [2026-12-13-mote-hud-draft-resume.md](records/2026-12-13-mote-hud-draft-resume.md) | Mote HUD の Capture・返信の下書き保持と復元（2026-12-13） |
 | [2026-12-12-folio-bullet-url-wrap.md](records/2026-12-12-folio-bullet-url-wrap.md) | Folio Android の箇条書き URL の折り返しと行間（2026-12-12） |
 | [2026-12-09-mote-image-copy-and-hud-row-overflow.md](records/2026-12-09-mote-image-copy-and-hud-row-overflow.md) | Mote の画像コピーと HUD 長文行の描画（2026-12-09） |

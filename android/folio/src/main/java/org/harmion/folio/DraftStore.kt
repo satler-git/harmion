@@ -10,7 +10,19 @@ import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
-data class PendingDocumentBatch(val encoded: String, val target: String, val principal: String) {
+data class PendingDocumentBatch(
+    val encoded: String,
+    val target: String,
+    val principal: String,
+    /** Host body the batch would store; used to verify a committed batch. */
+    val hostBody: String = "",
+    /** Embedded page body the batch was prepared against. */
+    val targetBase: String = "",
+    /** JSON field objects for the embedded page update. */
+    val childFields: List<String> = emptyList(),
+    /** Whether the frozen [encoded] request was already attempted. */
+    val attempted: Boolean = false,
+) {
     override fun toString() = "PendingDocumentBatch(redacted)"
 }
 
@@ -131,7 +143,21 @@ class DraftStore internal constructor(
             .put("base", draft.base)
             .put("requestId", draft.requestId)
             .put("seq", draft.seq)
-            .apply { draft.batch?.let { put("batch", JSONObject().put("encoded", it.encoded).put("target", it.target).put("principal", it.principal)) } }
+            .apply {
+                draft.batch?.let {
+                    put(
+                        "batch",
+                        JSONObject()
+                            .put("encoded", it.encoded)
+                            .put("target", it.target)
+                            .put("principal", it.principal)
+                            .put("hostBody", it.hostBody)
+                            .put("targetBase", it.targetBase)
+                            .put("childFields", JSONArray(it.childFields))
+                            .put("attempted", it.attempted),
+                    )
+                }
+            }
             .put("images", JSONArray().apply {
                 draft.images.forEach { put(JSONObject().put("scope", it.scope).put("page", it.page).put("id", it.id)) }
             })
@@ -148,7 +174,20 @@ class DraftStore internal constructor(
                 base = json.optString("base", json.optString("body", "")),
                 requestId = json.optString("requestId").ifEmpty { Requests.randomIdHex() },
                 seq = json.optLong("seq", 0L),
-                batch = json.optJSONObject("batch")?.let { PendingDocumentBatch(it.getString("encoded"), it.getString("target"), it.getString("principal")) },
+                batch = json.optJSONObject("batch")?.let {
+                    PendingDocumentBatch(
+                        encoded = it.getString("encoded"),
+                        target = it.getString("target"),
+                        principal = it.getString("principal"),
+                        hostBody = it.optString("hostBody"),
+                        targetBase = it.optString("targetBase"),
+                        childFields =
+                            it.optJSONArray("childFields")?.let { fields ->
+                                List(fields.length()) { index -> fields.getString(index) }
+                            }.orEmpty(),
+                        attempted = it.optBoolean("attempted", false),
+                    )
+                },
                 images = json.optJSONArray("images")?.let { refs ->
                     List(refs.length()) { index ->
                         val ref = refs.getJSONObject(index)

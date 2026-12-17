@@ -26,6 +26,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.harmion.sdk.AuthorizationIdentity
 import org.harmion.sdk.AuthorizationRequest
 import org.harmion.sdk.CachedSubscriptionEvent
@@ -74,12 +75,13 @@ internal fun recoveryAfterWriteFailure(code: String?): BodyWriteRecovery =
         else -> BodyWriteRecovery.Unknown
     }
 
-/** The exact request sent for a body write, so a lost receipt can be retried. */
+/** The exact request sent for a write, so a lost receipt can be retried. */
 private data class UnresolvedBodyWrite(
     val requestId: String,
     val token: String,
-    val body: String,
+    val body: String?,
     val requestJson: String,
+    val descriptors: List<String> = emptyList(),
 )
 
 /** A page this device created that no subscription snapshot has confirmed yet. */
@@ -536,6 +538,27 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         var watchdog: Job? = null
         try {
             _state.value = _state.value.copy(status = Status.Connecting)
+            // Cover the whole connection attempt, not only the subscription:
+            // a blocked binder call for node start can outlive withTimeout and
+            // otherwise leave the status spinner up indefinitely.
+            watchdog = viewModelScope.launch {
+                var connecting = 0L
+                while (isActive) {
+                    delay(500)
+                    when (_state.value.status) {
+                        Status.Ready, Status.Denied, Status.Failed -> return@launch
+                        Status.AwaitingApproval -> connecting = 0L
+                        Status.Connecting -> {
+                            connecting += 500
+                            if (connecting >= SNAPSHOT_TIMEOUT_MS) {
+                                publishFailure("timeout")
+                                self?.cancel()
+                                return@launch
+                            }
+                        }
+                    }
+                }
+            }
             val opened = withTimeout(CONNECT_TIMEOUT_MS) { Harmion.connect(getApplication()) }
             session = opened
             opened.setForeground(!backgrounded)
@@ -567,13 +590,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 } finally {
                     approvalInFlight = false
                 }
-            }
-            watchdog = viewModelScope.launch {
-                delay(SNAPSHOT_TIMEOUT_MS)
-                if (self?.isActive == true && _state.value.status != Status.Ready) {
-                    publishFailure("timeout")
-                    self.cancel()
-                }
+                // Approval is done; waiting for the first live snapshot is an
+                // ordinary connection phase and must be covered by the watchdog.
+                _state.value = _state.value.copy(status = Status.Connecting)
             }
             observeCached(opened)
         } catch (timeout: TimeoutCancellationException) {
@@ -750,9 +769,6 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             settingsStore.setDailyTemplate(clusterTemplate)
             _state.value = _state.value.copy(dailyTemplateId = clusterTemplate)
         }
-        if (dailyTemplateDirty && _state.value.status == Status.Ready) {
-            syncDailyTemplateToCluster(pendingDailyTemplate)
-        }
         pendingCreates.clear()
         pendingCreates.putAll(retainedCreates)
         fun watchedRemote(st: FolioViewModel.State): Boolean {
@@ -812,6 +828,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         }
         val recovered = live && (start.status == Status.Failed || resyncWhenLive)
         if (live) resyncWhenLive = false
+        if (dailyTemplateDirty && _state.value.live) {
+            syncDailyTemplateToCluster(pendingDailyTemplate)
+        }
         clearConfirmedUnresolved(previous.pages)
         clearAcknowledgedOpenDraft()
         retryPendingDrafts()
@@ -821,8 +840,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     /** Drops an unresolved write whose body a snapshot now proves is stored. */
     private fun clearConfirmedUnresolved(pages: List<Page>) {
         for ((id, pending) in unresolvedBodyWrites.toList()) {
+            val body = pending.body ?: continue
             val page = pages.firstOrNull { it.id == id } ?: continue
-            if (bodyEqualsPage(pending.body, page.body)) unresolvedBodyWrites.remove(id)
+            if (bodyEqualsPage(body, page.body)) unresolvedBodyWrites.remove(id)
         }
     }
 
@@ -838,7 +858,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         // The snapshot proves the write landed, so its earlier unknown receipt no
         // longer needs to be recovered before a newer body.
         unresolvedBodyWrites[id]?.let { pending ->
-            if (bodyEqualsPage(pending.body, page.body)) unresolvedBodyWrites.remove(id)
+            val body = pending.body
+            if (body != null && bodyEqualsPage(body, page.body)) unresolvedBodyWrites.remove(id)
         }
         val pending = pendingDrafts[id] ?: return
         if (pending.batch != null || !bodyEqualsPage(pending.body, page.body)) return
@@ -857,14 +878,14 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun retryPendingDrafts() {
         if (pendingDrafts.isEmpty()) return
-        if (_state.value.status != Status.Ready) return
+        if (!_state.value.live) return
         if (_state.value.editing || _state.value.finishing) return
         if (retryJob?.isActive == true) return
         retryJob = viewModelScope.launch {
             try {
                 val snapshot = pendingDrafts.values.toList()
                 for (draft in snapshot) {
-                    if (_state.value.editing || _state.value.status != Status.Ready) break
+                    if (_state.value.editing || !_state.value.live) break
                     // The map is replaced on every keystroke. If this snapshot is
                     // no longer the current draft, leave the newer one alone.
                     if (draft.batch != null || pendingDrafts[draft.pageId] != draft) continue
@@ -877,30 +898,62 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                         // later snapshot may make the page readable again.
                         continue
                     }
-                    // The node already has this body (another device accepted it
-                    // or the draft was a duplicate): nothing left to publish.
-                    if (bodyEqualsPage(draft.body, page.body) && draft.images.all { _state.value.index.page(it.id) != null }) {
-                        unresolvedBodyWrites[draft.pageId]?.let { pending ->
-                            if (bodyEqualsPage(pending.body, page.body)) {
-                                unresolvedBodyWrites.remove(draft.pageId)
+                    val live = session ?: break
+                    // Verify the node's current basis before retrying a closed page.
+                    // The snapshot token can lag behind another write.
+                    val fresh =
+                        try {
+                            withContext(Dispatchers.IO) { live.get(draft.pageId) }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            continue
+                        }.let(::pageFrom) ?: continue
+                    val decision =
+                        reconcileFreshBasis(
+                            localBase = page.body,
+                            localToken = page.token,
+                            localBody = draft.body,
+                            freshBody = fresh.body,
+                            freshToken = fresh.token,
+                            ownBody = isOwnBody(fresh),
+                        )
+                    if (decision.outcome == FreshBasisOutcome.Conflict ||
+                        decision.outcome == FreshBasisOutcome.Unwritable
+                    ) continue
+                    if (decision.outcome == FreshBasisOutcome.AlreadyStored) {
+                        if (fresh.imagesOk(draft, _state.value)) {
+                            unresolvedBodyWrites[draft.pageId]?.let { pending ->
+                                if (pending.body != null &&
+                                    bodyEqualsPage(pending.body, fresh.body)
+                                ) {
+                                    unresolvedBodyWrites.remove(draft.pageId)
+                                }
+                            }
+                            pendingDrafts.remove(draft.pageId)
+                            withContext(Dispatchers.IO) { drafts.clear(draft.pageId, draft.seq) }
+                        } else {
+                            val updated = draft.withBasis(decision.base, decision.token)
+                            if (updated != draft) {
+                                pendingDrafts[draft.pageId] = updated
+                                withContext(Dispatchers.IO) { drafts.save(updated) }
                             }
                         }
-                        pendingDrafts.remove(draft.pageId)
-                        withContext(Dispatchers.IO) { drafts.clear(draft.pageId, draft.seq) }
                         continue
                     }
-                    // The page changed while the draft was on disk; keep the draft
-                    // and let the editor surface it with the conflict banner when
-                    // the page is opened.
-                    if (page.body != draft.base) continue
                     if (pendingDrafts[draft.pageId] != draft) continue
+                    val basis = draft.withBasis(decision.base, decision.token)
+                    if (basis != draft) {
+                        pendingDrafts[draft.pageId] = basis
+                        withContext(Dispatchers.IO) { drafts.save(basis) }
+                    }
                     save(
-                        draft.pageId,
-                        draft.token,
-                        draft.body,
+                        basis.pageId,
+                        basis.token,
+                        basis.body,
                         retryToken = true,
                         allowClosed = true,
-                        requestId = draft.requestId,
+                        requestId = basis.requestId,
                     )
                 }
             } finally {
@@ -910,6 +963,9 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun Page.imagesOk(draft: Draft, state: FolioViewModel.State): Boolean =
+        draft.images.all { state.index.page(it.id) != null }
+
     /**
      * Sends the open page's pending body once a connection is back. A failed
      * background save is retried here instead of waiting for another keystroke;
@@ -917,7 +973,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun retryOpenDraft() {
         val state = _state.value
-        if (state.status != Status.Ready || !state.editing) return
+        if (!state.live || !state.editing) return
         if (state.finishing || state.saving || state.externalChange) return
         val page = state.current ?: return
         val text = state.draft ?: return
@@ -1217,62 +1273,114 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Stores the daily template on the cluster so every device sees it. */
     private fun syncDailyTemplateToCluster(id: String?) {
-        if (_state.value.status != Status.Ready || session == null) return
+        if (!_state.value.live || session == null) return
         if (dailyTemplateSyncJob?.isActive == true) return
         dailyTemplateSyncJob =
             viewModelScope.launch {
                 val live = session ?: return@launch
                 val requested = id
                 try {
-                    val settings = _state.value.pages.firstOrNull { "folio-settings" in it.kinds }
-                    val newId = if (settings == null) Requests.randomIdHex() else null
-                    val result =
-                        withContext(Dispatchers.IO) {
-                            if (settings == null) {
-                                live.createContent(
-                                    body = "",
-                                    attributes =
-                                        mapOf(
-                                            "title" to getApplication<android.app.Application>().getString(R.string.label_folio_settings),
-                                            "type" to "page",
-                                            "schema" to 1,
-                                        ),
-                                    userAttributes = mapOf("daily-template" to id.orEmpty()),
-                                    kinds = listOf(WIKI, "folio-settings"),
-                                    contentId = newId!!,
-                                    namespace = WIKI,
-                                )
-                            } else if (id == null) {
-                                live.clearAttribute(
-                                    settings.id,
-                                    settings.token,
-                                    "user",
-                                    "daily-template",
-                                )
-                            } else {
-                                live.editContent(
-                                    settings.id,
-                                    settings.token,
-                                    attributes = mapOf("daily-template" to id),
-                                    namespace = "user",
-                                )
+                    writeMutex.withLock {
+                        var settings =
+                            _state.value.pages.firstOrNull { "folio-settings" in it.kinds }
+                        if (settings == null) {
+                            val newId = Requests.randomIdHex()
+                            val result =
+                                withContext(Dispatchers.IO) {
+                                    live.createContent(
+                                        body = "",
+                                        attributes =
+                                            mapOf(
+                                                "title" to getApplication<android.app.Application>().getString(R.string.label_folio_settings),
+                                                "type" to "page",
+                                                "schema" to 1,
+                                            ),
+                                        userAttributes = mapOf("daily-template" to id.orEmpty()),
+                                        kinds = listOf(WIKI, "folio-settings"),
+                                        contentId = newId,
+                                        namespace = WIKI,
+                                    )
+                                }
+                            if (result.conflicted) {
+                                Log.w("Folio", "daily template sync conflicted")
+                                return@withLock
                             }
-                        }
-                    if (result.conflicted) {
-                        Log.w("Folio", "daily template sync conflicted")
-                        return@launch
-                    }
-                    if (settings == null) {
-                        val raw = result.view ?: withContext(Dispatchers.IO) { live.get(newId!!) }
-                        val page = pageFrom(raw.optJSONObject("view") ?: raw)
-                        if (page != null) {
-                            pageSetMutex.withLock {
-                                pendingCreates[page.id] = PendingCreate(page, nowMicros())
-                                publishLocked(
-                                    _state.value.pages.filterNot { it.id == page.id } + page,
-                                    live = true,
-                                    confirmCreates = false,
-                                )
+                            val raw = result.view ?: withContext(Dispatchers.IO) { live.get(newId) }
+                            val page = pageFrom(raw.optJSONObject("view") ?: raw)
+                            if (page != null) {
+                                pageSetMutex.withLock {
+                                    pendingCreates[page.id] = PendingCreate(page, nowMicros())
+                                    publishLocked(
+                                        _state.value.pages.filterNot { it.id == page.id } + page,
+                                        live = true,
+                                        confirmCreates = false,
+                                    )
+                                }
+                            }
+                        } else {
+                            var result: SaveResult? = null
+                            var fresh: Page? = null
+                            repeat(2) { attempt ->
+                                val current =
+                                    withContext(Dispatchers.IO) { live.get(settings.id) }
+                                        .let(::pageFrom) ?: return@withLock
+                                fresh = current
+                                val token = current.token
+                                if (token.isEmpty()) return@withLock
+                                result =
+                                    try {
+                                        withContext(Dispatchers.IO) {
+                                            if (id == null) {
+                                                live.clearAttribute(
+                                                    current.id,
+                                                    token,
+                                                    "user",
+                                                    "daily-template",
+                                                )
+                                            } else {
+                                                live.editContent(
+                                                    current.id,
+                                                    token,
+                                                    attributes = mapOf("daily-template" to id),
+                                                    namespace = "user",
+                                                )
+                                            }
+                                        }
+                                    } catch (failure: HarmionException) {
+                                        if (attempt == 0 &&
+                                            (failure.code == "http_410" ||
+                                                failure.code == "token_expired")
+                                        ) {
+                                            return@repeat
+                                        }
+                                        throw failure
+                                    }
+                            }
+                            if (result?.conflicted == true) {
+                                Log.w("Folio", "daily template sync conflicted")
+                                return@withLock
+                            }
+                            val saved = result?.view?.let(::pageFrom) ?: fresh
+                            if (saved != null) {
+                                val ordered =
+                                    (_state.value.pages.filterNot { it.id == saved.id } + saved)
+                                        .sortedWith(
+                                            compareByDescending<Page> { it.updatedAt }
+                                                .thenBy { it.id },
+                                        )
+                                val index =
+                                    withContext(Dispatchers.Default) { LinkIndex(ordered) }
+                                _state.value =
+                                    _state.value.copy(
+                                        pages = ordered,
+                                        index = index,
+                                        editToken =
+                                            if (_state.value.open == saved.id) {
+                                                saved.token
+                                            } else {
+                                                _state.value.editToken
+                                            },
+                                    )
                             }
                         }
                     }
@@ -1369,9 +1477,51 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                                 throw HarmionException("unresolved_write", "the previous save is unresolved")
                             else -> Unit
                         }
-                        val writeToken =
-                            _state.value.editToken?.takeIf { it.isNotEmpty() } ?: page.token
+                        val before = _state.value
+                        var writeToken =
+                            before.editToken?.takeIf { it.isNotEmpty() } ?: page.token
                         if (writeToken.isEmpty()) return@withLock null
+                        if (!before.live) {
+                            val fresh =
+                                runCatching {
+                                    withContext(Dispatchers.IO) { live.get(page.id) }
+                                }.getOrNull()?.let(::pageFrom) ?: return@withLock null
+                            val decision =
+                                reconcileFreshBasis(
+                                    localBase = before.savedBody ?: page.body,
+                                    localToken = writeToken,
+                                    localBody = null,
+                                    freshBody = fresh.body,
+                                    freshToken = fresh.token,
+                                    ownBody = isOwnBody(fresh),
+                                )
+                            if (decision.outcome == FreshBasisOutcome.Conflict) {
+                                editEpoch++
+                                _state.value =
+                                    before.copy(
+                                        externalChange = true,
+                                        saving = false,
+                                        saveFailed = false,
+                                    )
+                                return@withLock null
+                            }
+                            if (decision.outcome == FreshBasisOutcome.Unwritable) {
+                                _state.value = before.copy(saving = false, saveFailed = true)
+                                return@withLock null
+                            }
+                            writeToken = decision.token
+                            val pending = pendingDrafts[page.id]
+                            val updated = pending?.withBasis(decision.base, decision.token)
+                            if (updated != null && updated != pending) {
+                                pendingDrafts[page.id] = updated
+                                withContext(Dispatchers.IO) { drafts.save(updated) }
+                            }
+                            _state.value =
+                                before.copy(
+                                    savedBody = decision.base,
+                                    editToken = decision.token,
+                                )
+                        }
                         val result =
                             withContext(Dispatchers.IO) {
                                 live.setKind(page.id, writeToken, "template", template)
@@ -1506,9 +1656,18 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     private fun pendingDraftFor(page: Page): Draft? {
         val pending = pendingDrafts[page.id] ?: return null
         if (pending.body == page.body) return null
-        if (pending.base == page.body) return pending
+        if (pending.base == page.body) {
+            // The body is still the draft's base; only the edit token advanced
+            // (for example after a title or property save). Keep the file in
+            // step so a background retry uses the current basis.
+            val refreshed = pending.withBasis(page.body, page.token)
+            if (refreshed == pending) return pending
+            pendingDrafts[page.id] = refreshed
+            viewModelScope.launch(Dispatchers.IO) { drafts.save(refreshed) }
+            return refreshed
+        }
         if (!isOwnBody(page)) return pending
-        val rebased = pending.copy(base = page.body, token = page.token)
+        val rebased = pending.withBasis(page.body, page.token)
         pendingDrafts[page.id] = rebased
         viewModelScope.launch(Dispatchers.IO) { drafts.save(rebased) }
         return rebased
@@ -1659,7 +1818,13 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching {
                     withContext(Dispatchers.IO) { live.get(page.id) }
                 }.getOrNull()?.let(::pageFrom)
-            val writeToken = fresh?.token?.takeIf { it.isNotEmpty() } ?: token
+            val writeToken = fresh?.token?.takeIf { it.isNotEmpty() }
+            if (writeToken == null) {
+                // Never turn an overwrite into a stale-basis sibling write.
+                _state.value =
+                    _state.value.copy(finishing = false, saving = false, saveFailed = true)
+                return@launch
+            }
             if (save(page.id, writeToken, text, retryToken = true, forceOverwrite = true, startedEpoch = started)) {
                 _state.value = _state.value.copy(
                     finishing = false,
@@ -1923,7 +2088,53 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 writeMutex.withLock {
                     when (recoverUnresolvedBody(page.id, "")) {
                         BodyWriteRecovery.Blocked, BodyWriteRecovery.Unknown -> false
-                        else -> deletePage(live, page.id, _state.value.editToken ?: token)
+                        else -> {
+                            val before = _state.value
+                            val currentToken = before.editToken ?: token
+                            val fresh =
+                                runCatching {
+                                    withContext(Dispatchers.IO) { live.get(page.id) }
+                                }.getOrNull()?.let(::pageFrom)
+                            if (fresh == null) return@withLock false
+                            val decision =
+                                reconcileFreshBasis(
+                                    localBase = before.savedBody ?: page.body,
+                                    localToken = currentToken,
+                                    localBody = null,
+                                    freshBody = fresh.body,
+                                    freshToken = fresh.token,
+                                    ownBody = isOwnBody(fresh),
+                                )
+                            if (decision.outcome != FreshBasisOutcome.Proceed ||
+                                fresh.conflicts.isNotEmpty() ||
+                                fresh.deletedConflict
+                            ) {
+                                if (decision.outcome == FreshBasisOutcome.Conflict) {
+                                    editEpoch++
+                                    _state.value =
+                                        before.copy(
+                                            externalChange = true,
+                                            finishing = false,
+                                            deleting = false,
+                                            deleteFailed = false,
+                                        )
+                                } else {
+                                    _state.value =
+                                        before.copy(
+                                            finishing = false,
+                                            deleting = false,
+                                            deleteFailed = true,
+                                        )
+                                }
+                                return@withLock false
+                            }
+                            _state.value =
+                                before.copy(
+                                    savedBody = decision.base,
+                                    editToken = decision.token,
+                                )
+                            deletePage(live, page.id, decision.token)
+                        }
                     }
                 }
             if (deleted) {
@@ -2082,22 +2293,99 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         if (host.id == page.id || state.externalChange || draft.images.isNotEmpty() || page.token.isEmpty()) return@withLock null
         val live = session ?: return@withLock null
         val principal = cachedIdentity ?: return@withLock null
+        val hostToken = state.editToken?.takeIf { it.isNotEmpty() } ?: draft.token
+        val childToken = page.token
+        var basisDraft: Draft = draft
+        var targetBase = page.body
+        run {
+            // Token strings are freshly minted on every read, so the only safe
+            // check is the node's current basis. Verify both pages even while
+            // live: a lost receipt or delayed notification can leave both stale.
+            val freshHost =
+                runCatching {
+                    withContext(Dispatchers.IO) { live.get(host.id, principal) }
+                }.getOrNull()?.let(::pageFrom) ?: return@withLock null
+            val freshChild =
+                runCatching {
+                    withContext(Dispatchers.IO) { live.get(page.id, principal) }
+                }.getOrNull()?.let(::pageFrom) ?: return@withLock null
+            targetBase = freshChild.body
+            val hostDecision =
+                reconcileFreshBasis(
+                    localBase = state.savedBody ?: host.body,
+                    localToken = hostToken,
+                    localBody = draft.body,
+                    freshBody = freshHost.body,
+                    freshToken = freshHost.token,
+                    ownBody = isOwnBody(freshHost),
+                )
+            if (hostDecision.outcome == FreshBasisOutcome.Conflict) {
+                editEpoch++
+                _state.value = _state.value.copy(externalChange = true, saving = false, saveFailed = false)
+                return@withLock null
+            }
+            if (hostDecision.outcome == FreshBasisOutcome.Unwritable) {
+                _state.value = _state.value.copy(saveFailed = true, saving = false)
+                return@withLock null
+            }
+            val childDecision =
+                reconcileFreshBasis(
+                    localBase = page.body,
+                    localToken = childToken,
+                    localBody = body,
+                    freshBody = freshChild.body,
+                    freshToken = freshChild.token,
+                    ownBody = isOwnBody(freshChild),
+                )
+            if (childDecision.outcome == FreshBasisOutcome.Conflict ||
+                childDecision.outcome == FreshBasisOutcome.Unwritable
+            ) {
+                if (_state.value.open == host.id) {
+                    val remoteConflict = childDecision.outcome == FreshBasisOutcome.Conflict
+                    _state.value =
+                        _state.value.copy(
+                            saveFailed = !remoteConflict,
+                            saving = false,
+                            externalChange = _state.value.externalChange || remoteConflict,
+                        )
+                }
+                return@withLock null
+            }
+            basisDraft = draft.withBasis(hostDecision.base, hostDecision.token)
+            if (basisDraft != draft) {
+                pendingDrafts[host.id] = basisDraft
+                withContext(Dispatchers.IO) { drafts.save(basisDraft) }
+            }
+            _state.value =
+                _state.value.copy(
+                    savedBody = hostDecision.base,
+                    editToken = hostDecision.token,
+                )
+        }
         val fields = buildList {
             body?.let { add(Requests.body(FolioDocuments.normalizeBody(it))) }
             attributes.forEach { (key, value) -> add(Requests.attribute(namespace, key, value)) }
             clear?.let { add(Requests.unsetAttribute(it.first, it.second)) }
         }
-        val hostToken = state.editToken?.takeIf { it.isNotEmpty() } ?: draft.token
-        val hostRequest = Requests.edit(host.id, hostToken, listOf(Requests.body(FolioDocuments.normalizeBody(draft.body))))
-        val childRequest = Requests.edit(page.id, page.token, fields)
         try {
-            if (!live.supportsSaveBatch(principal)) throw HarmionException("batch_unsupported", "unsupported node")
-            if (pendingDrafts[host.id] != draft || cachedIdentity != principal) return@withLock null
-            val encoded = live.prepareBatch(listOf(hostRequest, childRequest))
-            val journal = draft.copy(seq = ++draftSeq, batch = PendingDocumentBatch(encoded, page.id, imageScope(principal)))
+            if (pendingDrafts[host.id] != basisDraft || cachedIdentity != principal) return@withLock null
+            val journal =
+                basisDraft.copy(
+                    seq = ++draftSeq,
+                    batch =
+                        PendingDocumentBatch(
+                            encoded = "",
+                            target = page.id,
+                            principal = imageScope(principal),
+                            hostBody = FolioDocuments.normalizeBody(draft.body),
+                            targetBase = targetBase,
+                            childFields = fields.map { it.toString() },
+                            attempted = false,
+                        ),
+                )
             pendingDrafts[host.id] = journal
             if (!withContext(NonCancellable + Dispatchers.IO) { drafts.save(journal) }) {
-                pendingDrafts[host.id] = draft
+                pendingDrafts[host.id] = basisDraft
                 return@withLock null
             }
             localWrites.recordBody(host.id, FolioDocuments.normalizeBody(draft.body))
@@ -2111,7 +2399,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun batchRejected(failure: Exception): Boolean =
-        failure is HarmionException && failure.code in setOf("http_400", "http_403", "http_404", "http_409", "http_410", "http_413")
+        failure is HarmionException &&
+            failure.code in setOf(
+                "http_400", "http_403", "http_404", "http_409", "http_410", "http_413",
+                "invalid_request", "token_expired", "request_id_reuse",
+            )
 
     private suspend fun releaseDocumentBatch(frozen: Draft) {
         if (pendingDrafts[frozen.pageId] != frozen) return
@@ -2119,14 +2411,175 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         if (withContext(Dispatchers.IO) { drafts.save(editable) }) pendingDrafts[editable.pageId] = editable
     }
 
-    /** Both the first submission and explicit recovery use the frozen request and principal. */
+    private fun pageMatchesBatchFields(page: Page, fields: List<String>): Boolean {
+        if (fields.isEmpty()) return false
+        return fields.all { text ->
+            val field = runCatching { JSONObject(text) }.getOrNull() ?: return false
+            when (field.optString("field")) {
+                "body" -> page.body == FolioDocuments.normalizeBody(field.optString("text"))
+                "attribute" -> {
+                    val namespace = field.optString("namespace")
+                    val key = field.optString("key")
+                    if (namespace.isEmpty() || key.isEmpty()) return false
+                    if (field.optBoolean("absent")) {
+                        if (namespace == WIKI && key == "title") page.title.isEmpty()
+                        else page.attributes.none { it.namespace == namespace && it.key == key }
+                    } else {
+                        val value = if (field.isNull("value")) "" else field.opt("value")?.toString() ?: ""
+                        if (namespace == WIKI && key == "title") page.title == value
+                        else page.attributes.any {
+                            it.namespace == namespace && it.key == key && it.value == value
+                        }
+                    }
+                }
+                else -> false
+            }
+        }
+    }
+
+    private suspend fun finishDocumentBatch(
+        draft: Draft,
+        batch: PendingDocumentBatch,
+        pages: List<Page>,
+        identity: AuthorizationIdentity,
+    ): Page {
+        val host = pages.first()
+        val target = pages.last()
+        host.bodyUpdateId?.takeIf { it.isNotEmpty() }?.let {
+            localWrites.recordVersion(draft.pageId, it)
+        }
+        target.bodyUpdateId?.takeIf { it.isNotEmpty() }?.let {
+            localWrites.recordVersion(batch.target, it)
+        }
+        if (cachedIdentity != identity || pendingDrafts[draft.pageId] != draft) return target
+        pendingDrafts.remove(draft.pageId)
+        withContext(Dispatchers.IO) { drafts.clear(draft.pageId, draft.seq) }
+        if (_state.value.open == draft.pageId) {
+            _state.value =
+                _state.value.copy(
+                    savedBody = host.body,
+                    draft = host.body,
+                    editToken = host.token,
+                    saving = false,
+                    saveFailed = false,
+                    externalChange = false,
+                )
+        }
+        publish(_state.value.pages.filterNot { it.id == draft.pageId || it.id == batch.target } + pages)
+        return target
+    }
+
+    /** Both the first submission and explicit recovery verify the basis before sending. */
     private suspend fun submitDocumentBatch(draft: Draft): Page? {
-        val batch = draft.batch ?: return null
+        val initialBatch = draft.batch ?: return null
         val identity = cachedIdentity ?: return null
         val live = session ?: return null
-        if (imageScope(identity) != batch.principal || pendingDrafts[draft.pageId] != draft) return null
+        if (imageScope(identity) != initialBatch.principal || pendingDrafts[draft.pageId] != draft) return null
         var confirmed = false
+        var workingDraft = draft
         return try {
+            var batch = initialBatch
+            if (batch.childFields.isEmpty() && batch.encoded.isNotEmpty()) {
+                // Legacy journal cannot be reconstructed safely; keep the draft
+                // editable instead of replaying frozen tokens.
+                releaseDocumentBatch(draft)
+                _state.value = _state.value.copy(saveFailed = true, saving = false)
+                return null
+            }
+            if (batch.attempted) {
+                if (batch.encoded.isEmpty()) {
+                    releaseDocumentBatch(draft)
+                    _state.value = _state.value.copy(saveFailed = true, saving = false)
+                    return null
+                }
+                val hostFresh = pageFrom(live.get(draft.pageId, identity)) ?: return null
+                val targetFresh = pageFrom(live.get(batch.target, identity)) ?: return null
+                val applied =
+                    batch.hostBody.isNotEmpty() &&
+                        batch.childFields.isNotEmpty() &&
+                        bodyEqualsPage(batch.hostBody, hostFresh.body) &&
+                        pageMatchesBatchFields(targetFresh, batch.childFields)
+                if (!applied) {
+                    // The frozen request is not provably committed and its basis
+                    // is no longer current. Do not replay stale tokens.
+                    releaseDocumentBatch(draft)
+                    _state.value = _state.value.copy(saveFailed = true, saving = false)
+                    return null
+                }
+                return finishDocumentBatch(draft, batch, listOf(hostFresh, targetFresh), identity)
+            }
+            if (!live.supportsSaveBatch(identity)) {
+                throw HarmionException("batch_unsupported", "unsupported node")
+            }
+            val hostFresh = pageFrom(live.get(draft.pageId, identity)) ?: return null
+            val targetFresh = pageFrom(live.get(batch.target, identity)) ?: return null
+            val hostBody = batch.hostBody.ifEmpty { FolioDocuments.normalizeBody(draft.body) }
+            val hostDecision =
+                reconcileFreshBasis(
+                    localBase = draft.base.ifEmpty { hostFresh.body },
+                    localToken = draft.token,
+                    localBody = hostBody,
+                    freshBody = hostFresh.body,
+                    freshToken = hostFresh.token,
+                    ownBody = isOwnBody(hostFresh),
+                )
+            if (hostDecision.outcome == FreshBasisOutcome.Conflict) {
+                if (_state.value.open == draft.pageId) {
+                    editEpoch++
+                    _state.value =
+                        _state.value.copy(externalChange = true, saving = false, saveFailed = false)
+                }
+                return null
+            }
+            if (hostDecision.outcome == FreshBasisOutcome.Unwritable) {
+                _state.value = _state.value.copy(saveFailed = true, saving = false)
+                return null
+            }
+            val childFields = batch.childFields.map { JSONObject(it) }
+            val targetBody =
+                childFields.firstOrNull { it.optString("field") == "body" }?.optString("text")
+            val targetDecision =
+                reconcileFreshBasis(
+                    localBase = batch.targetBase.ifEmpty { targetFresh.body },
+                    localToken = targetFresh.token,
+                    localBody = targetBody,
+                    freshBody = targetFresh.body,
+                    freshToken = targetFresh.token,
+                    ownBody = isOwnBody(targetFresh),
+                )
+            if (targetDecision.outcome == FreshBasisOutcome.Conflict) {
+                if (_state.value.open == draft.pageId) {
+                    _state.value = _state.value.copy(saveFailed = true, saving = false)
+                }
+                return null
+            }
+            if (targetDecision.outcome == FreshBasisOutcome.Unwritable) {
+                _state.value = _state.value.copy(saveFailed = true, saving = false)
+                return null
+            }
+            val hostRequest =
+                Requests.edit(
+                    draft.pageId,
+                    hostDecision.token,
+                    listOf(Requests.body(hostBody)),
+                )
+            val childRequest = Requests.edit(batch.target, targetDecision.token, childFields)
+            val encoded = live.prepareBatch(listOf(hostRequest, childRequest))
+            val prepared =
+                batch.copy(
+                    encoded = encoded,
+                    targetBase = targetFresh.body,
+                    attempted = true,
+                )
+            val journal = workingDraft.copy(seq = ++draftSeq, batch = prepared)
+            if (pendingDrafts[workingDraft.pageId] != workingDraft) return null
+            pendingDrafts[workingDraft.pageId] = journal
+            if (!withContext(NonCancellable + Dispatchers.IO) { drafts.save(journal) }) {
+                pendingDrafts[journal.pageId] = workingDraft
+                return null
+            }
+            workingDraft = journal
+            batch = prepared
             val receipts = live.saveBatch(batch.encoded, 2, identity)
             confirmed = true
             // Results follow the request order: the host page then the target.
@@ -2135,20 +2588,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             val pages = listOf(draft.pageId, batch.target).map { id ->
                 pageFrom(live.get(id, identity)) ?: return null
             }
-            if (cachedIdentity != identity || pendingDrafts[draft.pageId] != draft) return null
-            pendingDrafts.remove(draft.pageId)
-            withContext(Dispatchers.IO) { drafts.clear(draft.pageId, draft.seq) }
-            if (_state.value.open == draft.pageId) {
-                val host = pages.first()
-                _state.value = _state.value.copy(savedBody = host.body, draft = host.body,
-                    editToken = host.token, saving = false, saveFailed = false, externalChange = false)
-            }
-            publish(_state.value.pages.filterNot { it.id == draft.pageId || it.id == batch.target } + pages)
-            pages.last()
+            finishDocumentBatch(workingDraft, batch, pages, identity)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            if (!confirmed && batchRejected(failure)) releaseDocumentBatch(draft)
+            if (!confirmed && batchRejected(failure)) releaseDocumentBatch(workingDraft)
             _state.value = _state.value.copy(saveFailed = true, saving = false)
             null
         }
@@ -2163,15 +2607,32 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     ): Page? {
         val live = session ?: return null
         if (page.id == _state.value.open) return null
-        var token = page.token
-        if (token.isEmpty()) {
-            val fresh =
-                runCatching {
-                    withContext(Dispatchers.IO) { live.get(page.id) }
-                }.getOrNull()?.let(::pageFrom)
-            token = fresh?.token.orEmpty()
-            if (token.isEmpty()) return null
+        val fresh =
+            runCatching {
+                withContext(Dispatchers.IO) { live.get(page.id) }
+            }.getOrNull()?.let(::pageFrom) ?: return null
+        val decision =
+            reconcileFreshBasis(
+                localBase = page.body,
+                localToken = page.token,
+                localBody = body,
+                freshBody = fresh.body,
+                freshToken = fresh.token,
+                ownBody = isOwnBody(fresh),
+            )
+        if (decision.outcome == FreshBasisOutcome.Conflict ||
+            decision.outcome == FreshBasisOutcome.Unwritable
+        ) return null
+        if (decision.outcome == FreshBasisOutcome.AlreadyStored) {
+            publish(
+                _state.value.pages.filterNot { it.id == fresh.id } + fresh,
+                live = _state.value.live,
+            )
+            return fresh
         }
+        var token = decision.token
+        var base = decision.base
+        if (token.isEmpty()) return null
         repeat(2) { attempt ->
             try {
                 val result =
@@ -2217,9 +2678,33 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                         runCatching {
                             withContext(Dispatchers.IO) { live.get(page.id) }
                         }.getOrNull()?.let(::pageFrom)
-                    if (fresh != null && fresh.token.isNotEmpty()) {
-                        token = fresh.token
-                        return@repeat
+                    if (fresh != null) {
+                        val retry =
+                            reconcileFreshBasis(
+                                localBase = base,
+                                localToken = token,
+                                localBody = body,
+                                freshBody = fresh.body,
+                                freshToken = fresh.token,
+                                ownBody = isOwnBody(fresh),
+                            )
+                        when (retry.outcome) {
+                            FreshBasisOutcome.Proceed -> {
+                                base = retry.base
+                                token = retry.token
+                                return@repeat
+                            }
+                            FreshBasisOutcome.AlreadyStored -> {
+                                publish(
+                                    _state.value.pages.filterNot { it.id == fresh.id } + fresh,
+                                    live = _state.value.live,
+                                )
+                                return fresh
+                            }
+                            FreshBasisOutcome.Conflict, FreshBasisOutcome.Unwritable -> {
+                                return null
+                            }
+                        }
                     }
                 }
                 Log.w("Folio", "embedded save failed", failure)
@@ -2313,7 +2798,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     /**
-     * Resolves a body write whose earlier receipt was lost before a newer body is
+     * Resolves a write whose earlier receipt was lost before a newer write is
      * sent. The node returns the first receipt for the same request id, so the
      * app learns the basis it never saw instead of writing a sibling candidate.
      */
@@ -2325,7 +2810,13 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         if (pending.requestId == incomingRequestId) return BodyWriteRecovery.None
         val live = session ?: return BodyWriteRecovery.Unknown
         return try {
-            val result = live.save(pending.requestJson)
+            val result =
+                if (pending.descriptors.isEmpty()) {
+                    live.save(pending.requestJson)
+                } else {
+                    val identity = cachedIdentity ?: return BodyWriteRecovery.Unknown
+                    live.saveOriginals(pending.requestJson, pending.descriptors, identity)
+                }
             unresolvedBodyWrites.remove(pageId)
             applyRecoveredBody(pageId, pending, result)
             BodyWriteRecovery.Recovered
@@ -2359,48 +2850,65 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         pending: UnresolvedBodyWrite,
         result: SaveResult,
     ) {
-        localWrites.recordVersion(pageId, result.updateId)
+        if (pending.body != null) localWrites.recordVersion(pageId, result.updateId)
         val state = _state.value
-        if (state.open != pageId) return
-        val current = state.current ?: return
+        val openSame = state.open == pageId
+        val current = state.index.page(pageId) ?: return
         // The page moved on (a remote edit) while the earlier receipt was lost.
         // Do not apply that receipt's older body or token over the newer page.
-        if (state.savedBody != null && current.body != state.savedBody && current.body != pending.body) {
+        if (openSame && state.savedBody != null && current.body != state.savedBody &&
+            pending.body != null && current.body != pending.body
+        ) {
             return
         }
         val saved = result.view?.let(::pageFrom)
         val savedBody = saved?.body ?: pending.body
+        val pageBody =
+            if (pending.body != null) savedBody ?: current.body else saved?.body ?: current.body
         val page =
             (saved ?: current).copy(
-                body = savedBody,
+                body = pageBody,
                 token = result.editToken.ifEmpty { saved?.token ?: current.token },
                 updatedAt = maxOf(saved?.updatedAt ?: 0L, result.updatedAt ?: 0L, current.updatedAt),
                 bodyUpdateId =
-                    saved?.bodyUpdateId ?: result.updateId.takeIf { it.isNotEmpty() }
-                        ?: current.bodyUpdateId,
+                    saved?.bodyUpdateId ?: (if (pending.body != null) {
+                        result.updateId.takeIf { it.isNotEmpty() }
+                    } else null) ?: current.bodyUpdateId,
             )
         val ordered =
             (state.pages.filterNot { it.id == pageId } + page)
                 .sortedWith(compareByDescending<Page> { it.updatedAt }.thenBy { it.id })
         val index = withContext(Dispatchers.Default) { LinkIndex(ordered) }
-        _state.value =
+        val bodyForState = savedBody ?: pageBody
+        val next =
             state.copy(
                 pages = ordered,
                 index = index,
-                editToken = result.editToken.ifEmpty { pending.token },
-                savedBody = savedBody,
-                draft = draftAfterSave(pending.body, state.draft, savedBody),
-                saving = false,
-                saveFailed = false,
+                editToken =
+                    if (openSame) result.editToken.ifEmpty { pending.token } else state.editToken,
+                savedBody = if (openSame && pending.body != null) bodyForState else state.savedBody,
+                draft =
+                    if (openSame && pending.body != null) {
+                        draftAfterSave(pending.body, state.draft, bodyForState)
+                    } else {
+                        state.draft
+                    },
+                saving = if (openSame) false else state.saving,
+                saveFailed = if (openSame) false else state.saveFailed,
                 status = if (state.status == Status.Failed) Status.Ready else state.status,
             )
+        _state.value = next
         val draft = pendingDrafts[pageId]
         if (draft != null) {
-            if (bodyEqualsPage(draft.body, savedBody)) {
+            val draftBody = if (pending.body != null) bodyForState else page.body
+            if (pending.body != null &&
+                bodyEqualsPage(draft.body, bodyForState) &&
+                draft.images.all { next.index.page(it.id) != null }
+            ) {
                 pendingDrafts.remove(pageId)
                 withContext(Dispatchers.IO) { drafts.clear(pageId, draft.seq) }
             } else {
-                val rebased = draft.copy(base = savedBody)
+                val rebased = draft.withBasis(draftBody, result.editToken)
                 pendingDrafts[pageId] = rebased
                 withContext(Dispatchers.IO) { drafts.save(rebased) }
             }
@@ -2447,13 +2955,16 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         // A newer write must not be sent while an earlier body write's outcome is
         // unknown: the old token would name a basis the node may have advanced.
         val initial = _state.value
-        if (initial.open == pageId) {
+        if (initial.open == pageId || allowClosed) {
             when (recoverUnresolvedBody(pageId, writeRequestId)) {
                 BodyWriteRecovery.Recovered -> {
+                    val targetBody =
+                        if (initial.open == pageId) _state.value.savedBody
+                        else _state.value.index.page(pageId)?.body
                     if (body != null && attributes.isEmpty() &&
-                        bodyEqualsPage(body, _state.value.savedBody ?: "")
+                        targetBody != null && bodyEqualsPage(body, targetBody)
                     ) {
-                        clearAcknowledgedOpenDraft()
+                        if (initial.open == pageId) clearAcknowledgedOpenDraft()
                         clearSaving()
                         return true
                     }
@@ -2487,55 +2998,203 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             clearSaving()
             return false
         }
-        val writeToken =
+        var writeToken =
             if (!forceOverwrite && editingThis) {
                 stateNow.editToken?.takeIf { it.isNotEmpty() } ?: token
             } else {
                 token
             }
-        val baseAtStart = if (editingThis) stateNow.savedBody else stateNow.index.page(pageId)?.body
+        var baseAtStart = if (editingThis) stateNow.savedBody else stateNow.index.page(pageId)?.body
         fun forOpen(): Boolean = current() && _state.value.open == pageId
         fun applied(): Boolean = forOpen() || (allowClosed && current())
+        // A page restored from the offline cache can carry an old basis. Writing
+        // from it makes the node create a sibling candidate even on one device.
+        // Verify the basis once before the first live snapshot arrives, for body,
+        // title and property writes alike.
+        if (editingThis && !forceOverwrite && !stateNow.live) {
+            val fresh =
+                try {
+                    withContext(Dispatchers.IO) { live.get(pageId) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Log.w("Folio", "cannot verify cached basis before save", failure)
+                    if (forOpen()) {
+                        _state.value = _state.value.copy(saving = false, saveFailed = true)
+                    }
+                    return false
+                }.let(::pageFrom)
+            if (fresh == null) {
+                if (forOpen()) {
+                    _state.value = _state.value.copy(saving = false, saveFailed = true)
+                }
+                return false
+            }
+            var acknowledged = false
+            var conflicted = false
+            var unwritable = false
+            var aborted = false
+            var refreshedDraft: Draft? = null
+            var clearedDraft: Draft? = null
+            pageSetMutex.withLock {
+                val latest = _state.value
+                if (!current() || latest.open != pageId || !latest.editing) {
+                    aborted = true
+                    return@withLock
+                }
+                val localBase = latest.savedBody ?: latest.index.page(pageId)?.body.orEmpty()
+                val localToken = latest.editToken?.takeIf { it.isNotEmpty() } ?: token
+                val own =
+                    localWrites.containsBody(pageId, fresh.body) ||
+                        (fresh.bodyUpdateId?.isNotEmpty() == true &&
+                            localWrites.containsVersion(pageId, fresh.bodyUpdateId))
+                val decision =
+                    reconcileFreshBasis(
+                        localBase = localBase,
+                        localToken = localToken,
+                        localBody = body,
+                        freshBody = fresh.body,
+                        freshToken = fresh.token,
+                        ownBody = own,
+                    )
+                val ordered =
+                    (latest.pages.filterNot { it.id == fresh.id } + fresh)
+                        .sortedWith(compareByDescending<Page> { it.updatedAt }.thenBy { it.id })
+                val newIndex = withContext(Dispatchers.Default) { LinkIndex(ordered) }
+                when (decision.outcome) {
+                    FreshBasisOutcome.AlreadyStored -> {
+                        acknowledged = true
+                        val pending = pendingDrafts[pageId]
+                        if (pending != null &&
+                            bodyEqualsPage(pending.body, fresh.body) &&
+                            pending.images.all { latest.index.page(it.id) != null }
+                        ) {
+                            pendingDrafts.remove(pageId)
+                            clearedDraft = pending
+                        } else if (pending != null) {
+                            val updated = pending.withBasis(fresh.body, decision.token)
+                            if (updated != pending) {
+                                pendingDrafts[pageId] = updated
+                                refreshedDraft = updated
+                            }
+                        }
+                        _state.value =
+                            latest.copy(
+                                pages = ordered,
+                                index = newIndex,
+                                saving = false,
+                                saveFailed = false,
+                                savedBody = fresh.body,
+                                draft = draftAfterSave(text, latest.draft, fresh.body),
+                                editToken = decision.token,
+                                externalChange = false,
+                                deletedRemotely = false,
+                                status =
+                                    if (latest.status == Status.Failed) Status.Ready else latest.status,
+                            )
+                    }
+                    FreshBasisOutcome.Conflict -> {
+                        conflicted = true
+                        editEpoch++
+                        _state.value =
+                            latest.copy(
+                                pages = ordered,
+                                index = newIndex,
+                                saving = false,
+                                saveFailed = false,
+                                externalChange = true,
+                            )
+                    }
+                    FreshBasisOutcome.Unwritable -> {
+                        unwritable = true
+                        _state.value =
+                            latest.copy(
+                                pages = ordered,
+                                index = newIndex,
+                                saving = false,
+                                saveFailed = true,
+                            )
+                    }
+                    FreshBasisOutcome.Proceed -> {
+                        writeToken = decision.token
+                        baseAtStart = decision.base
+                        val pending = pendingDrafts[pageId]
+                        if (pending != null) {
+                            val updated = pending.withBasis(decision.base, decision.token)
+                            if (updated != pending) {
+                                pendingDrafts[pageId] = updated
+                                refreshedDraft = updated
+                            }
+                        }
+                        _state.value =
+                            latest.copy(
+                                pages = ordered,
+                                index = newIndex,
+                                savedBody = decision.base,
+                                editToken = decision.token,
+                            )
+                    }
+                }
+            }
+            clearedDraft?.let { draft ->
+                withContext(Dispatchers.IO) { drafts.clear(pageId, draft.seq) }
+            }
+            refreshedDraft?.let { draft ->
+                withContext(Dispatchers.IO) { drafts.save(draft) }
+            }
+            if (aborted) {
+                clearSaving()
+                return false
+            }
+            if (acknowledged) return true
+            if (conflicted || unwritable) return false
+            if (!current()) {
+                clearSaving()
+                return false
+            }
+        }
         val writeNamespace =
             if (attributes.isEmpty() || attributeNamespace == WIKI) WIKI else attributeNamespace
         return try {
             if (body != null) localWrites.recordBody(pageId, body)
             val pending = pendingImages.references(body, pendingDrafts[pageId]?.images.orEmpty())
-            val result = if (pending.isEmpty()) {
-                if (body != null && attributes.isEmpty()) {
-                    // Keep the exact request so a lost receipt can be retried with
-                    // the same id before a newer body uses a newer basis.
-                    val request =
-                        Requests.edit(pageId, writeToken, listOf(Requests.body(body)), writeRequestId)
-                    unresolvedBodyWrites[pageId] =
-                        UnresolvedBodyWrite(writeRequestId, writeToken, body, request)
+            val expected = if (pending.isEmpty()) null else requireNotNull(cachedIdentity)
+            if (expected != null) check(pending.all { it.scope == imageScope(expected) })
+            val descriptors = if (pending.isEmpty()) emptyList() else pending.mapNotNull { ref ->
+                val image = withContext(Dispatchers.IO) {
+                    try { pendingImages.read(ref) } catch (_: java.io.FileNotFoundException) { null }
+                }
+                if (image == null) {
+                    // Another page may already have committed this shared image.
+                    // Require the node to confirm it exists under the original grant.
+                    live.get(ref.id, expected!!)
+                    null
+                } else live.prepareOriginal(ref.id, image.name, image.media, image.bytes, expected!!)
+            }
+            val fields = mutableListOf<JSONObject>()
+            if (body != null) fields += Requests.body(body)
+            attributes.forEach { (key, value) ->
+                fields += Requests.attribute(writeNamespace, key, value)
+            }
+            if (fields.isEmpty()) {
+                clearSaving()
+                return false
+            }
+            val request = Requests.edit(pageId, writeToken, fields, writeRequestId)
+            // Keep the exact request (and uploaded originals) so a lost receipt
+            // can be replayed with the same id before a newer write uses a newer
+            // basis.
+            unresolvedBodyWrites[pageId] =
+                UnresolvedBodyWrite(writeRequestId, writeToken, body, request, descriptors)
+            val result =
+                if (descriptors.isEmpty()) {
                     live.save(request)
                 } else {
-                    live.editContent(pageId, writeToken, body = body, attributes = attributes,
-                        namespace = writeNamespace, requestId = writeRequestId)
+                    live.saveOriginals(request, descriptors, expected!!)
                 }
-            } else {
-                val expected = requireNotNull(cachedIdentity)
-                check(pending.all { it.scope == imageScope(expected) })
-                val descriptors = pending.mapNotNull { ref ->
-                    val image = withContext(Dispatchers.IO) {
-                        try { pendingImages.read(ref) } catch (_: java.io.FileNotFoundException) { null }
-                    }
-                    if (image == null) {
-                        // Another page may already have committed this shared image.
-                        // Require the node to confirm it exists under the original grant.
-                        live.get(ref.id, expected)
-                        null
-                    } else live.prepareOriginal(ref.id, image.name, image.media, image.bytes, expected)
-                }
-                val fields = mutableListOf(Requests.body(requireNotNull(body)))
-                attributes.forEach { (key, value) -> fields += Requests.attribute(writeNamespace, key, value) }
-                val request = Requests.edit(pageId, writeToken, fields, writeRequestId)
-                val receipt = if (descriptors.isEmpty()) live.save(request, expected)
-                    else live.saveOriginals(request, descriptors, expected)
+            if (pending.isNotEmpty()) {
                 val committed = pendingImages.release(pending)
                 withContext(Dispatchers.IO) { committed.forEach(pendingImages::delete) }
-                receipt
             }
             if (unresolvedBodyWrites[pageId]?.requestId == writeRequestId) {
                 unresolvedBodyWrites.remove(pageId)
@@ -2577,6 +3236,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     if (pending != null && pending.body == text) {
                         pendingDrafts.remove(pageId)
                         withContext(Dispatchers.IO) { drafts.clear(pageId, pending.seq) }
+                    } else if (pending != null) {
+                        val savedBody = FolioDocuments.normalizeBody(text)
+                        val updated = pending.withBasis(savedBody, result.editToken)
+                        pendingDrafts[pageId] = updated
+                        withContext(Dispatchers.IO) { drafts.save(updated) }
                     }
                 }
                 return applied()
@@ -2643,7 +3307,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                         pendingDrafts.remove(pageId)
                         withContext(Dispatchers.IO) { drafts.clear(pageId, pending.seq) }
                     } else if (forOpen()) {
-                        val updated = pending.copy(base = saved.body)
+                        val updated =
+                            pending.withBasis(
+                                saved.body,
+                                result.editToken.ifEmpty { saved.token },
+                            )
                         pendingDrafts[pageId] = updated
                         withContext(Dispatchers.IO) { drafts.save(updated) }
                     }
@@ -2701,6 +3369,28 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                                 )
                         }
                         return false
+                    }
+                    if (text == null && !forceOverwrite) {
+                        // A stale title/property token can also mean another
+                        // writer changed this page. Refresh only when the whole
+                        // displayed view still matches the node.
+                        val displayed = _state.value.index.page(pageId)
+                        if (displayed == null ||
+                            fresh.copy(token = "") != displayed.copy(token = "")
+                        ) {
+                            if (_state.value.open == pageId) {
+                                editEpoch++
+                                _state.value =
+                                    _state.value.copy(
+                                        externalChange = true,
+                                        saving = false,
+                                        saveFailed = false,
+                                    )
+                            } else {
+                                _state.value = _state.value.copy(saveFailed = true)
+                            }
+                            return false
+                        }
                     }
                     if (fresh.token.isNotEmpty()) {
                         return saveAttempt(
@@ -2858,16 +3548,44 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 durableDraft?.let(drafts::save)
                 if (current != null && durableDraft != null && durableDraft.images.isEmpty() &&
-                    pending.editing && !pending.externalChange &&
+                    pending.live && pending.editing && !pending.externalChange &&
+                    !pending.saving && !pending.finishing &&
                     unresolvedBodyWrites[pending.open] == null &&
                     pending.current?.let { !bodyEqualsPage(durableDraft.body, it.body) } == true
                 ) {
                     kotlinx.coroutines.runBlocking {
-                        current.editContent(
-                            durableDraft.pageId, pending.editToken ?: durableDraft.token,
-                            body = FolioDocuments.normalizeBody(durableDraft.body),
-                            requestId = durableDraft.requestId,
-                        )
+                        withTimeoutOrNull(5_000L) {
+                            writeMutex.withLock {
+                                if (!_state.value.live || _state.value.externalChange) {
+                                    return@withLock
+                                }
+                                val page = _state.value.current ?: return@withLock
+                                val fresh =
+                                    runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            current.get(durableDraft.pageId)
+                                        }
+                                    }.getOrNull()?.let(::pageFrom) ?: return@withLock
+                                val decision =
+                                    reconcileFreshBasis(
+                                        localBase = pending.savedBody ?: page.body,
+                                        localToken = pending.editToken ?: durableDraft.token,
+                                        localBody = durableDraft.body,
+                                        freshBody = fresh.body,
+                                        freshToken = fresh.token,
+                                        ownBody = isOwnBody(fresh),
+                                    )
+                                if (decision.outcome != FreshBasisOutcome.Proceed) {
+                                    return@withLock
+                                }
+                                current.editContent(
+                                    durableDraft.pageId,
+                                    decision.token,
+                                    body = FolioDocuments.normalizeBody(durableDraft.body),
+                                    requestId = durableDraft.requestId,
+                                )
+                            }
+                        }
                     }
                 }
             } catch (failure: Exception) {
@@ -2942,10 +3660,15 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
         val openIncoming = openId?.let(snapshotIndex::page)
         val localOpen = openId?.let(state.index::page)
         val incomingBody = openIncoming?.body
+        // The first live snapshot after a disk cache is authoritative for the
+        // basis even when the persisted WriteLog still remembers a newer
+        // unacknowledged body. Otherwise the cached token would stay paired
+        // with live=true and the next save would skip verification.
+        val resuming = live && !state.live
         // Fallback for nodes without body_update_id: a snapshot older than the
         // page the editor already holds is a delayed echo, not a remote edit.
         val notOlder =
-            openIncoming == null || localOpen == null ||
+            resuming || openIncoming == null || localOpen == null ||
                 openIncoming.updatedAt <= 0 || localOpen.updatedAt <= 0 ||
                 openIncoming.updatedAt >= localOpen.updatedAt
         val draftBody = state.draft?.let(FolioDocuments::normalizeBody)
@@ -2954,12 +3677,14 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
             openId != null && incomingVersion != null &&
                 writeLog.containsVersion(openId, incomingVersion)
         val latestOwnVersion =
-            ownVersion && writeLog.isLatestVersion(openId.orEmpty(), incomingVersion.orEmpty())
+            ownVersion &&
+                (resuming || writeLog.isLatestVersion(openId.orEmpty(), incomingVersion.orEmpty()))
         val ownBody =
             openId != null && incomingBody != null &&
                 writeLog.containsBody(openId, incomingBody)
         val latestOwnBody =
-            ownBody && writeLog.isLatestBody(openId.orEmpty(), incomingBody.orEmpty())
+            ownBody &&
+                (resuming || writeLog.isLatestBody(openId.orEmpty(), incomingBody.orEmpty()))
         val decision =
             decideBodySnapshot(
                 editing = state.editing,

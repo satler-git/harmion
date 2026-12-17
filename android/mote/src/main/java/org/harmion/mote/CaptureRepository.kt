@@ -116,6 +116,38 @@ internal class CaptureRepository(
 
     override suspend fun saveWikiBatch(encoded: String, count: Int) { session.saveBatch(encoded, count, identity) }
 
+    override suspend fun resumeWikiBatch(pending: PendingWikiCopy): WikiBatchResume {
+        val copied =
+            try {
+                session.get(pending.contentId, identity)
+                true
+            } catch (error: HarmionException) {
+                if (error.code == "http_404" || error.code == "not_found") false else throw error
+            }
+        if (copied) return WikiBatchResume.Completed
+        // The batch never committed (its create content is absent). Rebuild it
+        // from fresh source views so it cannot send a token captured before a
+        // restart or another device's update.
+        val now = nowMicros()
+        val requests = mutableListOf(pending.requestJson)
+        for (sourceId in pending.sourceIds) {
+            val current = currentView(sourceId)
+            val capture = current.capture()
+            val digest = pending.sourceDigests[sourceId]
+            if (current.hasDeletionConflict || current.hasConflicts ||
+                !capture.canCopyToWiki(now) ||
+                (digest != null && capture.wikiSourceDigest() != digest)
+            ) {
+                return WikiBatchResume.Fallback
+            }
+            requests += Requests.edit(sourceId, current.token, archiveEditFields(true, now))
+        }
+        if (!session.supportsSaveBatch(identity)) {
+            throw HarmionException("batch_unsupported", "unsupported node")
+        }
+        return WikiBatchResume.Send(session.prepareBatch(requests))
+    }
+
     override suspend fun createWikiCopy(requestJson: String) {
         val receipt = session.save(requestJson, identity)
         check(receipt.updateId.isNotBlank()) { "missing save receipt" }
@@ -211,9 +243,10 @@ internal class CaptureRepository(
         if (current.hasDeletionConflict || current.hasConflicts ||
             current.capture().copy(token = capture.token) != capture
         ) changed()
-        // A fresh get verifies visibility and the displayed values, but is not a CAS. Keep the
-        // confirmed basis; never silently substitute a newer token in a destructive operation.
-        session.save(Requests.delete(capture.id, capture.token), identity)
+        // A fresh get verifies visibility and the displayed values. Delete with
+        // that fresh basis: the displayed token may come from the disk cache and
+        // a delete from it can create a deletion conflict on the current state.
+        session.save(Requests.delete(capture.id, current.token), identity)
     }
 
     /** Closes an open draft session and deletes its Content, with the displayed values checked first. */

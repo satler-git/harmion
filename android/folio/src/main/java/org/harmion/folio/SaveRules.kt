@@ -23,12 +23,61 @@ internal fun leaveBlocked(editing: Boolean, finishing: Boolean, externalChange: 
     finishing || (editing && externalChange)
 
 /**
- * Whether returning to the app should reopen the subscription. A pending or
- * denied approval owns the connection state; reopening there would duplicate
- * the approval flow or bypass the denial.
+ * Whether returning to the app should reopen the subscription. A denial stays
+ * until the user retries explicitly. Leaving for the node approval screen
+ * cancels the in-flight session, so returning while approval is pending must
+ * resume that approval rather than leave the spinner up forever.
  */
 internal fun reconnectOnReturn(status: FolioViewModel.Status): Boolean =
-    status != FolioViewModel.Status.AwaitingApproval && status != FolioViewModel.Status.Denied
+    status != FolioViewModel.Status.Denied
+
+/** Result of checking a cached page against the node right before a write. */
+internal enum class FreshBasisOutcome { Proceed, AlreadyStored, Conflict, Unwritable }
+
+internal data class FreshBasis(
+    val outcome: FreshBasisOutcome,
+    val base: String,
+    val token: String,
+)
+
+/**
+ * Reconcile the cached basis held by the editor with a fresh node view before
+ * sending a body write. The node accepts a write from an older basis as a
+ * sibling candidate, which turns a stale cache or draft token into a conflict.
+ */
+internal fun reconcileFreshBasis(
+    localBase: String,
+    localToken: String,
+    localBody: String?,
+    freshBody: String,
+    freshToken: String,
+    ownBody: Boolean,
+): FreshBasis {
+    if (localBody != null && bodyEqualsPage(localBody, freshBody)) {
+        return FreshBasis(FreshBasisOutcome.AlreadyStored, freshBody, freshToken)
+    }
+    // Never fall back to the local token: a fresh view without a writable token
+    // (read-only or missing grant) must stop the write instead of sending the
+    // old basis.
+    if (freshToken.isEmpty()) {
+        return FreshBasis(FreshBasisOutcome.Unwritable, localBase, localToken)
+    }
+    if (freshBody == localBase || ownBody) {
+        return FreshBasis(FreshBasisOutcome.Proceed, freshBody, freshToken)
+    }
+    return FreshBasis(FreshBasisOutcome.Conflict, localBase, localToken)
+}
+
+/**
+ * A draft keeps the basis it was written against. Whenever a newer basis is
+ * known (a fresh node view or a save receipt), carry it into the draft so a
+ * later restart does not resend the old token as a sibling write.
+ */
+internal fun Draft.withBasis(base: String, token: String): Draft {
+    if (base != this.base && token.isEmpty()) return this
+    if (this.base == base && (token.isEmpty() || this.token == token)) return this
+    return copy(base = base, token = token)
+}
 
 /**
  * The draft to keep after a body write: the normalized body the node saved, but

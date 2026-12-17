@@ -72,11 +72,26 @@ internal data class PendingWikiCopy(
     override fun toString(): String = "PendingWikiCopy(redacted)"
 }
 
+internal sealed interface WikiBatchResume {
+    /** Send [encoded]; it is either the already verified frozen batch or a rebuilt one. */
+    data class Send(val encoded: String) : WikiBatchResume
+
+    /** The batch was already committed on the node. */
+    data object Completed : WikiBatchResume
+
+    /** The batch cannot be replayed safely; continue with the per-source path. */
+    data object Fallback : WikiBatchResume
+}
+
 internal interface WikiCopyNode {
     val identity: AuthorizationIdentity
     suspend fun saveWikiBatch(encoded: String, count: Int)
     suspend fun createWikiCopy(requestJson: String)
     suspend fun archiveWikiSource(id: String, digest: String?): Boolean
+
+    /** Verify or rebuild a persisted batch before replay. */
+    suspend fun resumeWikiBatch(pending: PendingWikiCopy): WikiBatchResume =
+        pending.batch?.let { WikiBatchResume.Send(it) } ?: WikiBatchResume.Fallback
 }
 
 /** The persisted progress always trails the last confirmed node write. */
@@ -88,17 +103,33 @@ internal suspend fun finishWikiCopy(
     if (pending.identity != node.identity) {
         throw HarmionException("pending_authorization_changed", "pending Wiki copy belongs to another approval")
     }
-    pending.batch?.let { encoded ->
-        try {
-            node.saveWikiBatch(encoded, 1 + pending.sourceIds.size)
-        } catch (failure: HarmionException) {
-            if (failure.code in setOf("http_400","http_403","http_404","http_409","http_410","http_413")) persist(null)
-            throw failure
-        }
-        persist(null)
-        return 0
-    }
     var progress = pending
+    if (progress.batch != null) {
+        when (val resume = node.resumeWikiBatch(progress)) {
+            is WikiBatchResume.Completed -> {
+                persist(null)
+                return 0
+            }
+            is WikiBatchResume.Fallback -> {
+                progress = progress.copy(batch = null)
+                persist(progress)
+            }
+            is WikiBatchResume.Send -> {
+                if (resume.encoded != progress.batch) {
+                    progress = progress.copy(batch = resume.encoded)
+                    persist(progress)
+                }
+                try {
+                    node.saveWikiBatch(resume.encoded, 1 + progress.sourceIds.size)
+                } catch (failure: HarmionException) {
+                    if (failure.code in setOf("http_400","http_403","http_404","http_409","http_410","http_413","invalid_request","token_expired","request_id_reuse")) persist(null)
+                    throw failure
+                }
+                persist(null)
+                return 0
+            }
+        }
+    }
     if (!progress.created) {
         node.createWikiCopy(progress.requestJson)
         progress = progress.copy(created = true)

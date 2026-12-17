@@ -164,8 +164,10 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | 復帰時の再接続と同期の再開（購読の開き直し、未送信本文の再送） | `MainActivity.kt`、`FolioViewModel.kt` |
 | 購読の自分の保存エコーと遠隔更新の区別（本文の版 ID、送信済み本文、下書き） | `FolioViewModel.kt`、`SaveRules.kt` |
 | 結果不明の本文保存の回収（同じ request_id の再送を次の本文より先に行う） | `FolioViewModel.kt` |
+| キャッシュ表示中の書き込み（本文・タイトル・プロパティ・削除・テンプレート種別・埋め込み保存）の前にノードの現在の編集元を取得し、下書きの base と edit token を receipt・再送・再起動で最新へ保つ | `FolioViewModel.kt`、`SaveRules.kt`、`WriteLogStore.kt` |
+| 認可確認で discovery の一時失敗を再試行し、承認待ちからの復帰で承認を再開。接続開始から live スナップショットまでを watchdog で打ち切る | `Session.kt`、`NodeClient.kt`、`FolioViewModel.kt` |
 
-- 304 unit テストが通る（2026-12-17）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。ページ別の下書き（`DraftStore`）、離脱ガード、購読エコーと版 ID の判定、結果不明保存の回収条件、復帰判定、リンク一覧の統合（相互リンク・直リンク優先・2 hop の経由）はテストする。`FolioViewModel` の保存・競合・削除の経路とダイアログの UI テストは無い。
+- 310 unit テストが通る（2026-12-17）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。ページ別の下書き（`DraftStore`）、離脱ガード、購読エコーと版 ID の判定、結果不明保存の回収条件、復帰判定、リンク一覧の統合（相互リンク・直リンク優先・2 hop の経由）はテストする。`FolioViewModel` の保存・競合・削除の経路とダイアログの UI テストは無い。
 
 ### できないこと・未確認
 

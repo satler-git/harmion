@@ -158,13 +158,16 @@ class HarmionSession internal constructor(
     fun nodeSummary(): JSONObject = node.nodeSummary()
 
     /** Advisory check for stored authorization; guarded operations check again before I/O. */
-    fun isAuthorized(): Boolean {
+    suspend fun isAuthorized(): Boolean {
         // The node may have stopped while this app was away. Start it before
         // asking for discovery, or an approved client looks unauthorized and is
         // sent back through the approval flow just because the runtime was cold.
         ensureRunning()
         val stored = store.load() ?: return false
-        val connection = runCatching { node.connectionInfo() }.getOrNull() ?: return false
+        // Discovery is briefly rate-limited and the listener is published just
+        // after the runtime starts. Treat those as transient; a discovery error
+        // must not look like "not authorized" and launch a fresh approval.
+        val connection = awaitConnection()
         return stored.identity().matches(connection)
     }
 
@@ -402,13 +405,23 @@ class HarmionSession internal constructor(
                     System.currentTimeMillis() + reply.optLong("expires_in", 600L) * 1000L,
                 scope = reply.optString("scope"),
             )
-        if (!stored.identity().matches(awaitConnection())) {
+        if (!stored.identity().matches(connection)) {
             throw HarmionException("not_authorized", "the node changed during approval")
         }
-        if (!node.registerCaller(approval.connectionId, approval.requestSecret)) {
-            throw HarmionException(
-                "not_authorized",
-                "the node did not register this app as an approved caller",
+        // The approval is already consumed by connect-complete. Registering the
+        // caller is still needed for approved discovery, but a transient rate
+        // limit or a node restart must not discard the credentials the owner
+        // just approved; otherwise the next attempt asks the owner again.
+        var registered = node.registerCaller(approval.connectionId, approval.requestSecret)
+        repeat(2) {
+            if (registered) return@repeat
+            delay(1_200L)
+            registered = node.registerCaller(approval.connectionId, approval.requestSecret)
+        }
+        if (!registered) {
+            android.util.Log.w(
+                "HarmionSession",
+                "caller registration failed after approval; keeping the issued credentials",
             )
         }
         withContext(NonCancellable) {

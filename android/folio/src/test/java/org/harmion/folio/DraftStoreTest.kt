@@ -21,6 +21,23 @@ class DraftStoreTest {
         assertEquals(original, store().loadAll()["host"])
     }
 
+    @Test
+    fun pendingCompositeKeepsBasisVerificationMetadataAcrossRestart() {
+        val batch =
+            PendingDocumentBatch(
+                encoded = "",
+                target = "child",
+                principal = "principal",
+                hostBody = "host body\n",
+                targetBase = "child base\n",
+                childFields = listOf("""{"field":"body","text":"child body\n"}"""),
+                attempted = false,
+            )
+        val original = draft("host", "changed").copy(batch = batch, seq = 2)
+        assertTrue(store().save(original))
+        assertEquals(batch, store().loadAll()["host"]?.batch)
+    }
+
     private fun store() = DraftStore(File(temp.root, "drafts"), File(temp.root, "draft.json"))
 
     private fun draft(

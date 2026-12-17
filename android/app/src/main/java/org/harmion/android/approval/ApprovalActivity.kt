@@ -4,6 +4,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
@@ -133,6 +134,14 @@ class ApprovalActivity : FragmentActivity() {
             }
         grant = pending
         tokenValid = error == null
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    closeRequest()
+                }
+            },
+        )
         setContent {
             HarmionTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
@@ -147,19 +156,8 @@ class ApprovalActivity : FragmentActivity() {
                         loaded = loaded,
                         deciding = deciding,
                         onAllow = { days -> decide(true, days) },
-                        onDeny = {
-                            val current = token
-                            if (tokenValid && current != null && ApprovalRegistry.peek(current) != null) {
-                                decide(false)
-                            } else {
-                                setResult(RESULT_CANCELED)
-                                finishAndRemoveTask()
-                            }
-                        },
-                        onClose = {
-                            setResult(RESULT_CANCELED)
-                            finishAndRemoveTask()
-                        },
+                        onDeny = { closeRequest() },
+                        onClose = { closeRequest() },
                         modifier = Modifier.padding(padding),
                     )
                 }
@@ -244,6 +242,21 @@ class ApprovalActivity : FragmentActivity() {
                     }
                 }
                 .onFailure { error = errorLabel(it) }
+        }
+    }
+
+    /**
+     * Closing the approval screen is a decision, not a silent dismissal. Leaving
+     * the request pending would make the requesting app reopen the screen as
+     * soon as it returns to the foreground.
+     */
+    private fun closeRequest() {
+        val current = token
+        if (tokenValid && current != null && ApprovalRegistry.peek(current) != null) {
+            decide(false)
+        } else {
+            setResult(RESULT_CANCELED)
+            finishAndRemoveTask()
         }
     }
 
