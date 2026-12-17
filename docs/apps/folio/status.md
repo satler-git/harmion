@@ -114,6 +114,13 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | 検索（購読済みページの即時検索、ページ/本文のグループ、Markdown 記号を除いた抜粋、空ページ、『X』を作る） | `Search.kt`、`FolioApp.kt` |
 | ページ面（大きなタイトル、リンクパネル、未作成リンクの作成） | `PageChrome.kt`、`LinkPanel.kt`、`Links.kt`、`FolioApp.kt` |
 | リンクパネル（直リンクと 2 hop の1本のリスト、オーバースクロール／下部ナビ、0件は無効） | `Links.kt`、`LinkPanel.kt`、`FolioApp.kt` |
+| リンク元の行だけタイトル前に小さめのアイコン。未作成・参照不可の印をやめ、未解決リンクは灰色のタイトル。空ページの印は付けない | `Links.kt`、`LinkPanel.kt` |
+| 同名タイトルのリンクは下部シートで候補を選ぶ。上部に「同名のページがあります」とページ名、候補行はページ名を繰り返さず本文プレビューを4行まで出し、「今回だけ」か「常に（本文のリンクを `[[id:…|表示名]]` に正規化）」を選ぶ。埋め込みの同名表示は従来どおり | `LinkSelection.kt`、`FolioApp.kt`、`LinkPanel.kt`、`InlineText.kt`、`Page.kt` |
+| 未作成リンクは低コントラストの灰色に破線下線。本文は `MissingLinkBody`、リンクパネルは `MissingLink` と分ける。読み取り面でも同じ表示で、タップで作成・同名選択 | `InlineText.kt`、`LinkUnderline.kt`、`LivePreview.kt`、`EditorTextRun.kt`、`DocumentView.kt`、`LinkPanel.kt`、`FolioTheme.kt` |
+| 読み取り面（埋め込み先・リンク先ダイアログ）を編集面と同じ `BodyTextSize`・行高・リスト記号・チェックボックスアイコン・インデントガイドにする | `DocumentView.kt`、`CollectionEmbed.kt` |
+| 編集画面の接続失敗帯を削除し、右上の状態点（失敗時はタップで再試行）に一本化 | `FolioApp.kt` |
+| 検索を開いたときは常に検索欄へフォーカス。リンク補完の候補と「作る」から内部の `folio-settings` を除外 | `FolioApp.kt` |
+| 48dp 未満だったタップ領域（埋め込みキャップの「⋯」、コードのコピー・削除、表ツールバー、日付の矢印、検索欄のクリア）を拡大 | `DocumentView.kt`、`CodeBlock.kt`、`TableEditor.kt`、`FolioApp.kt` |
 | 下部ナビのメニュー（ページ操作、ホーム・デイリー・一覧・テンプレート・同期・設定）と、検索/一覧から開いたページの戻り先の保持 | `FolioApp.kt`、`FolioViewModel.kt` |
 | 本文タイトルのタップで変更（デイリーは除く）。上バーの重複タイトルを廃止 | `PageChrome.kt`、`FolioApp.kt` |
 | IME 変換中は変換範囲だけを素のまま保ち、同じ行の確定済みリンクの色を変えない | `LivePreview.kt` |
@@ -158,7 +165,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | 購読の自分の保存エコーと遠隔更新の区別（本文の版 ID、送信済み本文、下書き） | `FolioViewModel.kt`、`SaveRules.kt` |
 | 結果不明の本文保存の回収（同じ request_id の再送を次の本文より先に行う） | `FolioViewModel.kt` |
 
-- 294 unit テストが通る（2026-12-17）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。ページ別の下書き（`DraftStore`）、離脱ガード、購読エコーと版 ID の判定、結果不明保存の回収条件、復帰判定、リンク一覧の統合（相互リンク・直リンク優先・2 hop の経由）はテストする。`FolioViewModel` の保存・競合・削除の経路とダイアログの UI テストは無い。
+- 304 unit テストが通る（2026-12-17）。`buildRustHost` がホスト用 `libfolio_core.so` を作り、JVM テストが JNA 経由で UniFFI を呼ぶ。CI は `:folio:lintDebug` も実行する。ページ別の下書き（`DraftStore`）、離脱ガード、購読エコーと版 ID の判定、結果不明保存の回収条件、復帰判定、リンク一覧の統合（相互リンク・直リンク優先・2 hop の経由）はテストする。`FolioViewModel` の保存・競合・削除の経路とダイアログの UI テストは無い。
 
 ### できないこと・未確認
 

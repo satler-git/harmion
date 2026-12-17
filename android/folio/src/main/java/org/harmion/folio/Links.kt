@@ -9,6 +9,11 @@ internal data class LinkTarget(
     val title: String,
     val target: String?,
     val creatable: Boolean,
+    /** True only for rows that come from a backlink and not from an outgoing link. */
+    val backlink: Boolean = false,
+    /** True when a title reference matches more than one page. */
+    val ambiguous: Boolean = false,
+    val candidates: List<Page> = emptyList(),
 ) {
     val id: String? get() = page?.id
 }
@@ -50,12 +55,22 @@ internal fun buildLinkList(page: Page, index: LinkIndex): LinkList {
             if (resolved != null) {
                 LinkTarget(resolved, resolved.title, null, false)
             } else {
-                LinkTarget(null, link.label, link.target, link.creatable)
+                LinkTarget(
+                    page = null,
+                    title = link.label,
+                    target = link.target,
+                    creatable = link.creatable,
+                    ambiguous = link.ambiguous,
+                    candidates = if (link.ambiguous) index.pagesWithTitle(link.label) else emptyList(),
+                )
             },
         )
     }
     for (backlink in index.backlinks(page.id)) {
-        direct.putIfAbsent(backlink.id, LinkTarget(backlink, backlink.title, null, false))
+        direct.putIfAbsent(
+            backlink.id,
+            LinkTarget(backlink, backlink.title, null, false, backlink = true),
+        )
     }
 
     val directIds = direct.values.mapNotNullTo(HashSet()) { it.id }

@@ -6,6 +6,7 @@ import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -77,9 +78,10 @@ internal fun CodeHeader(
         Row(
             modifier =
                 Modifier
+                    .size(48.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable(role = Role.Button, onClick = onCopy)
-                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                    .clickable(role = Role.Button, onClick = onCopy),
+            horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -96,7 +98,7 @@ internal fun CodeHeader(
             )
         }
         if (onDelete != null) {
-            IconButton(onClick = onDelete, modifier = Modifier.size(40.dp)) {
+            IconButton(onClick = onDelete, modifier = Modifier.size(48.dp)) {
                 Icon(
                     Icons.Outlined.Delete,
                     contentDescription = stringResource(R.string.action_delete_code),

@@ -16,12 +16,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,12 +40,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -78,6 +84,9 @@ fun DocumentBody(
     fragment: String? = null,
     interactive: Boolean = true,
     onEditTarget: ((Page, String?) -> Unit)? = null,
+    textSize: BodyTextSize = BodyTextSize.Medium,
+    onCreateLink: ((String) -> Unit)? = null,
+    onAmbiguousLink: ((String) -> Unit)? = null,
 ) {
     val document = remember(page.id, page.body) { DocumentCache.parse(page) }
     val path = seen + page.id
@@ -92,8 +101,8 @@ fun DocumentBody(
             Text(
                 text = page.body,
                 color = FolioColors.BodyText,
-                fontSize = 15.sp,
-                lineHeight = 28.sp,
+                fontSize = textSize.bodySp.sp,
+                lineHeight = textSize.lineSp.sp,
             )
         }
         return
@@ -107,11 +116,34 @@ fun DocumentBody(
         )
         return
     }
+    val guides = remember(blocks) { bulletGuideLines(blocks) }
     Column {
-        for (block in blocks) {
-            DocBlockView(block, page, index, onOpen, depth, path, interactive, onEditTarget)
+        blocks.forEachIndexed { blockIndex, block ->
+            DocBlockView(
+                block = block,
+                host = page,
+                index = index,
+                onOpen = onOpen,
+                depth = depth,
+                path = path,
+                interactive = interactive,
+                onEditTarget = onEditTarget,
+                textSize = textSize,
+                onCreateLink = onCreateLink,
+                onAmbiguousLink = onAmbiguousLink,
+                showGuide = blockIndex in guides,
+            )
         }
     }
+}
+
+/** Guide candidates follow the editor's rule: indented items with siblings under the same parent. */
+private fun bulletGuideLines(blocks: List<Block>): Set<Int> {
+    val items =
+        blocks.mapIndexedNotNull { blockIndex, block ->
+            (block as? Block.Bullet)?.takeIf { it.indent > 0 }?.let { it.indent to blockIndex }
+        }
+    return guideLines(items)
 }
 
 @Composable
@@ -124,16 +156,23 @@ private fun DocBlockView(
     path: Set<String>,
     interactive: Boolean,
     onEditTarget: ((Page, String?) -> Unit)?,
+    textSize: BodyTextSize,
+    onCreateLink: ((String) -> Unit)?,
+    onAmbiguousLink: ((String) -> Unit)?,
+    showGuide: Boolean,
 ) {
     val resolve: (String) -> Page? = { target -> index.resolve(target)?.let(index::page) }
+    val titleCount: (String) -> Int = index::titleCount
+    fun inlineOf(text: String): InlineRendering =
+        inlineRendering(text, resolve, onOpen, onCreateLink, onAmbiguousLink, titleCount)
     when (block) {
         is Block.Heading ->
-            Text(
-                text = inlineText(block.text, resolve, onOpen),
+            InlineMarkdownText(
+                rendered = inlineOf(block.text),
                 color = FolioColors.OnSurface,
                 fontSize = headingSize(block.level),
-                lineHeight = headingLine(block.level),
-                fontWeight = FontWeight.Bold,
+                lineHeight = maxOf(textSize.lineSp, headingLine(block.level)).sp,
+                fontWeight = headingWeight(block.level),
                 modifier =
                     Modifier.padding(
                         top = if (block.level == 1) 20.dp else 14.dp,
@@ -142,11 +181,11 @@ private fun DocBlockView(
             )
 
         is Block.Paragraph ->
-            Text(
-                text = inlineText(block.text, resolve, onOpen),
+            InlineMarkdownText(
+                rendered = inlineOf(block.text),
                 color = FolioColors.BodyText,
-                fontSize = 15.sp,
-                lineHeight = 28.sp,
+                fontSize = textSize.bodySp.sp,
+                lineHeight = textSize.lineSp.sp,
                 modifier = Modifier.padding(vertical = 3.dp),
             )
 
@@ -156,7 +195,7 @@ private fun DocBlockView(
                     Modifier
                         .fillMaxWidth()
                         .height(IntrinsicSize.Min)
-                        .padding(start = 4.dp, top = 4.dp, bottom = 4.dp),
+                        .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.Top,
             ) {
                 Box(
@@ -166,77 +205,124 @@ private fun DocBlockView(
                             .fillMaxHeight()
                             .background(FolioColors.OutlineVariant, RoundedCornerShape(2.dp)),
                 )
-                Spacer(Modifier.width(9.dp))
-                Text(
-                    text = inlineText(block.text, resolve, onOpen),
-                    color = FolioColors.OnSurfaceVariant,
-                    fontSize = 14.sp,
-                    lineHeight = 21.sp,
+                Spacer(Modifier.width(5.dp))
+                InlineMarkdownText(
+                    rendered = inlineOf(block.text),
+                    color = FolioColors.BodyText,
+                    fontSize = textSize.bodySp.sp,
+                    lineHeight = (textSize.lineSp - 4).coerceAtLeast(1).sp,
                     modifier = Modifier.weight(1f),
                 )
             }
 
-        is Block.Bullet ->
+        is Block.Bullet -> {
+            val density = LocalDensity.current
+            val leadingSp = block.indent * textSize.bodySp / 3f
+            val leading = with(density) { leadingSp.sp.toDp() }
+            val lineHeight = with(density) { textSize.lineSp.sp.toDp() }
+            val guideX = with(density) { (leadingSp + (block.indent - 1).coerceAtLeast(0) * textSize.bodySp * 0.28f).sp.toDp() }
             Row(
                 modifier =
                     Modifier
-                        .drawBehind {
-                            repeat(block.depth) { level ->
-                                val x = (level * 18 + 9).dp.toPx()
-                                drawLine(
-                                    FolioColors.OutlineVariant,
-                                    Offset(x, 0f),
-                                    Offset(x, size.height),
-                                    strokeWidth = 1.dp.toPx(),
-                                )
-                            }
-                        }
-                        .padding(start = (block.depth * 18).dp, top = 2.dp, bottom = 2.dp),
+                        .fillMaxWidth()
+                        .then(
+                            if (showGuide) {
+                                Modifier.drawBehind {
+                                    val x = guideX.toPx()
+                                    drawLine(
+                                        FolioColors.Outline,
+                                        Offset(x, 0f),
+                                        Offset(x, size.height),
+                                        strokeWidth = 2.dp.toPx(),
+                                    )
+                                }
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(start = leading, top = 2.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.Top,
             ) {
                 val task = taskText(block.text)
-                Text(
-                    text =
-                        task?.let { if (it.checked) "☑" else "☐" }
-                            ?: listMarker(block.marker),
-                    color = FolioColors.Outline,
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(end = 6.dp),
-                )
-                Text(
-                    text = inlineText(task?.body ?: block.text, resolve, onOpen),
+                if (task != null) {
+                    Box(
+                        modifier = Modifier.height(lineHeight).width(22.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector =
+                                if (task.checked) {
+                                    Icons.Filled.CheckBox
+                                } else {
+                                    Icons.Outlined.CheckBoxOutlineBlank
+                                },
+                            contentDescription = null,
+                            tint = if (task.checked) FolioColors.Primary else FolioColors.Outline,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                } else {
+                    Text(
+                        text = listMarker(block.marker),
+                        color = FolioColors.OnSurfaceVariant,
+                        fontSize = textSize.bodySp.sp,
+                        lineHeight = textSize.lineSp.sp,
+                        modifier = Modifier.padding(end = 6.dp),
+                    )
+                }
+                InlineMarkdownText(
+                    rendered = inlineOf(task?.body ?: block.text),
                     color = FolioColors.BodyText,
-                    fontSize = 15.sp,
-                    lineHeight = 26.sp,
+                    fontSize = textSize.bodySp.sp,
+                    lineHeight = textSize.lineSp.sp,
+                    modifier = Modifier.weight(1f),
                 )
             }
+        }
 
         is Block.Code -> CodeView(block.text, block.language)
 
-        is Block.Table -> TableWidget(block, index, onOpen)
+        is Block.Table -> TableWidget(block, index, onOpen, onCreateLink, onAmbiguousLink)
 
-        is Block.Embed -> EmbedWidget(block, host, index, onOpen, depth, path, interactive, onEditTarget = onEditTarget)
+        is Block.Embed ->
+            EmbedWidget(
+                embed = block,
+                host = host,
+                index = index,
+                onOpen = onOpen,
+                depth = depth,
+                path = path,
+                interactive = interactive,
+                onEditTarget = onEditTarget,
+                textSize = textSize,
+                onCreateLink = onCreateLink,
+                onAmbiguousLink = onAmbiguousLink,
+            )
     }
 }
 
 private fun headingSize(level: Int) =
     when (level) {
         1 -> 24.sp
-        2 -> 20.sp
+        2 -> 21.sp
         3 -> 18.sp
         else -> 16.sp
     }
 
 private fun headingLine(level: Int) =
     when (level) {
-        1 -> 32.sp
-        2 -> 28.sp
-        3 -> 26.sp
-        else -> 24.sp
+        1 -> 32
+        2 -> 28
+        3 -> 26
+        else -> 24
     }
+
+private fun headingWeight(level: Int) =
+    if (level <= 2) FontWeight.Bold else FontWeight.SemiBold
 
 private fun listMarker(marker: ListMarker): String =
     when (marker) {
-        is ListMarker.Bullet -> "・"
+        is ListMarker.Bullet -> "●"
         is ListMarker.Ordered -> "${marker.number}${marker.delimiter}"
     }
 
@@ -246,6 +332,8 @@ internal fun TableWidget(
     block: Block.Table,
     index: LinkIndex,
     onOpen: (String) -> Unit,
+    onCreateLink: ((String) -> Unit)? = null,
+    onAmbiguousLink: ((String) -> Unit)? = null,
     onVisibleRow: ((Int, String?) -> Unit)? = null,
 ) {
     val resolve: (String) -> Page? = { target -> index.resolve(target)?.let(index::page) }
@@ -279,13 +367,16 @@ internal fun TableWidget(
                             ?.text
                             ?.let(::unescapeTableCell)
                             .orEmpty()
-                    Text(
-                        text =
-                            if (text.isEmpty()) {
-                                AnnotatedString(" ")
-                            } else {
-                                inlineText(text, resolve, onOpen)
-                            },
+                    InlineMarkdownText(
+                        rendered =
+                            inlineRendering(
+                                text = if (text.isEmpty()) " " else text,
+                                resolve = resolve,
+                                onOpen = onOpen,
+                                onCreate = onCreateLink,
+                                onAmbiguous = onAmbiguousLink,
+                                titleCount = index::titleCount,
+                            ),
                         color =
                             if (rowIndex == 0) {
                                 FolioColors.OnSurface
@@ -332,13 +423,16 @@ internal fun EmbedWidget(
     onRemove: (() -> Unit)? = null,
     onEditQuery: ((String) -> Unit)? = null,
     onEditTarget: ((Page, String?) -> Unit)? = null,
+    textSize: BodyTextSize = BodyTextSize.Medium,
+    onCreateLink: ((String) -> Unit)? = null,
+    onAmbiguousLink: ((String) -> Unit)? = null,
 ) {
     when (embed) {
         is Block.Embed.Page ->
-            PageEmbed(embed, host, index, onOpen, depth, path, interactive, onRemove, onEditTarget)
+            PageEmbed(embed, host, index, onOpen, depth, path, interactive, onRemove, onEditTarget, textSize, onCreateLink, onAmbiguousLink)
         is Block.Embed.Fence -> FenceEmbed(embed, index, onOpen, interactive, onRemove, onEditTarget)
         is Block.Embed.Query ->
-            CollectionEmbed(embed, index, onOpen, depth, path, onRemove, onEditQuery)
+            CollectionEmbed(embed, index, onOpen, depth, path, onRemove, onEditQuery, textSize, onCreateLink, onAmbiguousLink)
         is Block.Embed.Interpreter ->
             MarkerEmbed(
                 title = embed.provider,
@@ -360,6 +454,9 @@ private fun PageEmbed(
     interactive: Boolean,
     onRemove: (() -> Unit)? = null,
     onEditTarget: ((Page, String?) -> Unit)? = null,
+    textSize: BodyTextSize = BodyTextSize.Medium,
+    onCreateLink: ((String) -> Unit)? = null,
+    onAmbiguousLink: ((String) -> Unit)? = null,
 ) {
     // `![[#section]]` refers to a section of the page it is written on.
     val fragmentOnly = embed.id == null && embed.title == null && embed.fragment != null
@@ -461,6 +558,9 @@ private fun PageEmbed(
                 fragment,
                 interactive,
                 onEditTarget,
+                textSize,
+                onCreateLink,
+                onAmbiguousLink,
             )
         }
     }
@@ -571,8 +671,9 @@ internal fun CapFrame(
             modifier =
                 Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 40.dp)
                     .then(click)
-                    .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                    .padding(start = 12.dp, end = 0.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -595,19 +696,23 @@ internal fun CapFrame(
             if (onToggle != null || onEdit != null || onOpenPage != null || onRemove != null) {
                 val menu = stringResource(R.string.action_menu)
                 Box {
-                    Text(
-                        text = "⋯",
-                        color = FolioColors.OnSurfaceVariant,
-                        fontSize = 16.sp,
+                    Box(
                         modifier =
                             Modifier
+                                .size(48.dp)
                                 .clickable(role = Role.Button) {
                                     keyboard?.hide()
                                     menuOpen = true
                                 }
-                                .semantics { contentDescription = menu }
-                                .padding(horizontal = 8.dp, vertical = 2.dp),
-                    )
+                                .semantics { contentDescription = menu },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "⋯",
+                            color = FolioColors.OnSurfaceVariant,
+                            fontSize = 16.sp,
+                        )
+                    }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                         if (onToggle != null) {
                             DropdownMenuItem(

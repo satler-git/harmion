@@ -52,8 +52,10 @@ internal data class OutgoingLink(
     val target: String,
     val label: String,
     val page: Page?,
+    val ambiguous: Boolean = false,
 ) {
-    val creatable: Boolean get() = page == null && !target.trim().startsWith("id:")
+    val creatable: Boolean
+        get() = page == null && !ambiguous && !target.trim().startsWith("id:")
 }
 
 private val ISO_DATE = Regex("""\d{4}-\d{2}-\d{2}""")
@@ -92,7 +94,11 @@ internal fun outgoingLinks(index: LinkIndex, page: Page): List<OutgoingLink> {
         val label =
             resolved?.title?.takeIf { it.isNotBlank() }
                 ?: displayTarget(link.target)
-        links += OutgoingLink(link.target, label, resolved)
+        val ambiguous =
+            resolved == null &&
+                !link.target.trim().startsWith("id:") &&
+                index.titleCount(displayTarget(link.target)) > 1
+        links += OutgoingLink(link.target, label, resolved, ambiguous)
     }
     return links
 }

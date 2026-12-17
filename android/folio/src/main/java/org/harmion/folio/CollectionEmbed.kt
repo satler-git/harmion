@@ -34,6 +34,9 @@ internal fun CollectionEmbed(
     path: Set<String>,
     onRemove: (() -> Unit)?,
     onEditQuery: ((String) -> Unit)? = null,
+    textSize: BodyTextSize = BodyTextSize.Medium,
+    onCreateLink: ((String) -> Unit)? = null,
+    onAmbiguousLink: ((String) -> Unit)? = null,
 ) {
     var editing by remember { mutableStateOf(false) }
     var query by remember(embed.text) { mutableStateOf(embed.text) }
@@ -88,7 +91,16 @@ internal fun CollectionEmbed(
         }
         for (page in pages) {
             key(page.id) {
-                DocumentBody(page, index, onOpen, depth = depth + 1, seen = path)
+                DocumentBody(
+                    page,
+                    index,
+                    onOpen,
+                    depth = depth + 1,
+                    seen = path,
+                    textSize = textSize,
+                    onCreateLink = onCreateLink,
+                    onAmbiguousLink = onAmbiguousLink,
+                )
                 TextButton(onClick = { onOpen(page.id) }) {
                     Text(stringResource(R.string.action_open_page))
                 }
@@ -144,7 +156,15 @@ private fun CollectionQueryEditor(
 }
 
 @Composable
-internal fun LinkedContentDialog(id: String, index: LinkIndex, onOpen: (String) -> Unit, onDismiss: () -> Unit) {
+internal fun LinkedContentDialog(
+    id: String,
+    index: LinkIndex,
+    onOpen: (String) -> Unit,
+    onDismiss: () -> Unit,
+    textSize: BodyTextSize = BodyTextSize.Medium,
+    onCreateLink: ((String) -> Unit)? = null,
+    onAmbiguousLink: ((String) -> Unit)? = null,
+) {
     val model = LocalOriginals.current ?: return
     val state by model.state.collectAsStateWithLifecycle()
     val page by produceState<Result<Page?>?>(null, model, id, state.status, state.live) {
@@ -168,7 +188,15 @@ internal fun LinkedContentDialog(id: String, index: LinkIndex, onOpen: (String) 
                     !state.live || (page != null && target == null) -> Text(stringResource(R.string.embed_unresolved), color = FolioColors.OnSurfaceVariant)
                     target == null -> CircularProgressIndicator()
                     "attachment" in target.kinds -> OriginalImage(target, onRemove = null)
-                    else -> DocumentBody(target, index, onOpen)
+                    else ->
+                        DocumentBody(
+                            target,
+                            index,
+                            onOpen,
+                            textSize = textSize,
+                            onCreateLink = onCreateLink,
+                            onAmbiguousLink = onAmbiguousLink,
+                        )
                 }
             }
         },

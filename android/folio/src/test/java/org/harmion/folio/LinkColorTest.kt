@@ -21,7 +21,7 @@ class LinkColorTest {
     @Test
     fun `a pre-create index paints the link missing and a rebuilt index colors it`() {
         val todo = Page("todo", "ToDo", "", setOf("wiki"), 2)
-        assertTrue(FolioColors.Outline in colors(LinkIndex(emptyList())))
+        assertTrue(FolioColors.MissingLinkBody in colors(LinkIndex(emptyList())))
         assertTrue(FolioColors.Primary in colors(LinkIndex(listOf(todo))))
     }
 }

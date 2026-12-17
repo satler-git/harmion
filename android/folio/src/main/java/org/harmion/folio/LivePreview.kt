@@ -130,6 +130,7 @@ private val HEADING = Regex("""^(#{1,6})[ \t]+""")
 private val STRIKE = Regex("""~~(.+?)~~""")
 private val QUOTE = Regex("""^([ \t]*)>[ \t]?""")
 private val MARKER = SpanStyle(color = FolioColors.Outline)
+private val MISSING_LINK = SpanStyle(color = FolioColors.MissingLinkBody)
 private val BLOCK_MARKER = SpanStyle(color = FolioColors.OnSurfaceVariant)
 private val BOLD = SpanStyle(fontWeight = FontWeight.Bold)
 private val ITALIC = SpanStyle(fontStyle = FontStyle.Italic)
@@ -622,7 +623,7 @@ private fun spanPieces(
                     }
                 InlineKind.CODE -> CODE
                 InlineKind.WEB_LINK -> if (span.bold) LINK_BOLD else LINK
-                InlineKind.LINK -> if (span.target in missingLinks) MARKER else if (span.bold) LINK_BOLD else LINK
+                InlineKind.LINK -> if (span.target in missingLinks) MISSING_LINK else if (span.bold) LINK_BOLD else LINK
                 InlineKind.MARKER -> MARKER
                 InlineKind.HIDDEN -> null
             }

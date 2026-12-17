@@ -281,4 +281,14 @@ class LivePreviewTest {
         assertEquals(5, sourceLineEndForVisualStart(source, text.text.indexOf('x'), text.offsetMapping))
     }
 
+
+    @Test
+    fun `a missing title link uses the muted colour and maps the dashed range`() {
+        val source = "[[Missing]]"
+        val spans = FolioDocuments.inlineSpans(source)
+        val missing = setOf("Missing")
+        val result = livePreview(TextFieldValue(source, TextRange(source.length)), missingLinks = missing).filter(AnnotatedString(source))
+        assertTrue(result.text.spanStyles.any { it.item.color == FolioColors.MissingLinkBody })
+        assertEquals(listOf(2..8), missingLinkRanges(spans, missing))
+    }
 }

@@ -106,6 +106,10 @@
     <string name="align_right">右</string>
     <string name="untitled">無題</string>
     <string name="label_template">テンプレート</string>
+    <string name="label_backlink">リンク元</string>
+    <string name="ambiguous_link_heading">同名のページがあります</string>
+    <string name="ambiguous_open_once">今回だけ</string>
+    <string name="ambiguous_open_always">常に</string>
     <string name="embed_uncreated">未作成</string>
     <string name="embed_unresolved">参照不可</string>
     <string name="embed_ambiguous">同名のページが複数</string>

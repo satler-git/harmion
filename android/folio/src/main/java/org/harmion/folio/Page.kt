@@ -82,6 +82,7 @@ class LinkIndex(pages: List<Page>) {
     val pageCount: Int = pages.size
 
     private val byId = pages.associateBy { it.id }
+    private val byTitle = pages.filter { it.title.isNotEmpty() }.groupBy { it.title }
     private val handle =
         coreLinkGraphNew(
             pages.map { page -> CorePageRef(page.id, page.title, page.updatedAt) },
@@ -92,6 +93,9 @@ class LinkIndex(pages: List<Page>) {
 
     /** How many pages carry this title; more than one makes a title link ambiguous. */
     fun titleCount(title: String): Int = coreLinkGraphTitleCount(handle, title)
+
+    /** The pages carrying [title], in the order they were given to the index. */
+    fun pagesWithTitle(title: String): List<Page> = byTitle[title.trim()].orEmpty()
 
     /** Canonical id for an authored target, or null when it is missing or ambiguous. */
     fun resolve(target: String): String? = coreLinkGraphResolve(handle, target)
@@ -194,12 +198,13 @@ private fun JSONArray.toFieldNames(): Set<String> {
     return out
 }
 
-internal fun Page.bodyExcerpt(): String? = plainExcerpt(body).takeIf { it.isNotBlank() }?.takeExcerptPrefix()
+internal fun Page.bodyExcerpt(maxChars: Int = 160): String? =
+    plainExcerpt(body).takeIf { it.isNotBlank() }?.takeExcerptPrefix(maxChars)
 
 /** Limit a preview without splitting a displayed character at the boundary. */
-internal fun String.takeExcerptPrefix(): String {
-    if (length <= 160) return this
+internal fun String.takeExcerptPrefix(maxChars: Int = 160): String {
+    if (length <= maxChars) return this
     val boundaries = BreakIterator.getCharacterInstance(Locale.ROOT).apply { setText(this@takeExcerptPrefix) }
-    val end = boundaries.next(160)
+    val end = boundaries.next(maxChars)
     return if (end == BreakIterator.DONE) this else substring(0, end)
 }

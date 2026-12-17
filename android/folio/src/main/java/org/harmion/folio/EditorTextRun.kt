@@ -106,7 +106,7 @@ internal fun EditorTextRun(
     onValueChange: (TextFieldValue) -> Unit,
     onVisibleLine: (String?) -> Unit = {},
     onToggleFold: (Int) -> Unit,
-    onOpenLink: (String) -> Unit,
+    onOpenLink: (SourceLink) -> Unit,
     onKeyEvent: (KeyEvent) -> Boolean,
     cursorRequester: BringIntoViewRequester? = null,
     modifier: Modifier = Modifier,
@@ -119,6 +119,7 @@ internal fun EditorTextRun(
             runCatching { FolioDocuments.inlineSpans(value.text) }.getOrElse { emptyList() }
         }
     val missingLinks = remember(inlineSpans, index) { missingLinkTargets(inlineSpans, index) }
+    val missingRanges = remember(inlineSpans, missingLinks) { missingLinkRanges(inlineSpans, missingLinks) }
     val reportedMissing = remember(index) { mutableSetOf<String>() }
     LaunchedEffect(missingLinks, index) {
         for (target in missingLinks) {
@@ -221,6 +222,19 @@ internal fun EditorTextRun(
                             cornerRadius = CornerRadius(corner, corner),
                         )
                     }
+                    val renderedMissing =
+                        missingRanges.mapNotNull { range ->
+                            val start =
+                                mapping
+                                    .originalToTransformed(range.first.coerceIn(0, value.text.length))
+                                    .coerceIn(0, lastOffset)
+                            val end =
+                                mapping
+                                    .originalToTransformed((range.last + 1).coerceIn(0, value.text.length))
+                                    .coerceIn(start, lastOffset)
+                            if (end > start) start until end else null
+                        }
+                    drawDashedUnderlines(textLayout, renderedMissing, FolioColors.MissingLinkBody)
                 }
                 .onPreviewKeyEvent(onKeyEvent)
                 .pointerInput(value.text, foldedStarts, readOnly) {
@@ -283,7 +297,7 @@ internal fun EditorTextRun(
                         }
                         val link = linkAt(value.text, sourceOffset)
                         if (link != null) {
-                            onOpenLink(link.target)
+                            onOpenLink(link)
                             return@awaitEachGesture
                         }
                     }

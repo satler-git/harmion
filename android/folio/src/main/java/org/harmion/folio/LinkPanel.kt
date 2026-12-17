@@ -1,6 +1,5 @@
 package org.harmion.folio
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -9,11 +8,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.CallReceived
 import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
@@ -49,6 +52,7 @@ internal fun LinksSheet(
     onDismiss: () -> Unit,
     onOpen: (String) -> Unit,
     onCreate: (String) -> Unit,
+    onAmbiguous: (LinkTarget) -> Unit = {},
 ) {
     val open: (String) -> Unit = { id ->
         onDismiss()
@@ -57,6 +61,10 @@ internal fun LinksSheet(
     val create: (String) -> Unit = { title ->
         onDismiss()
         onCreate(title)
+    }
+    val ambiguous: (LinkTarget) -> Unit = { target ->
+        onDismiss()
+        onAmbiguous(target)
     }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -84,6 +92,7 @@ internal fun LinksSheet(
                         showDivider = row > 0,
                         onOpen = open,
                         onCreate = create,
+                        onAmbiguous = ambiguous,
                     )
                 }
                 hasRows = links.plainDirect.isNotEmpty()
@@ -96,6 +105,7 @@ internal fun LinksSheet(
                             showDivider = hasRows,
                             onOpen = open,
                             onCreate = create,
+                            onAmbiguous = ambiguous,
                         )
                     }
                     itemsIndexed(
@@ -108,6 +118,7 @@ internal fun LinksSheet(
                             showDivider = row > 0,
                             onOpen = open,
                             onCreate = create,
+                            onAmbiguous = ambiguous,
                         )
                     }
                     hasRows = true
@@ -124,9 +135,10 @@ private fun LinkRow(
     showDivider: Boolean,
     onOpen: (String) -> Unit,
     onCreate: (String) -> Unit,
+    onAmbiguous: (LinkTarget) -> Unit,
 ) {
     val page = target.page
-    val enabled = page != null || target.creatable
+    val enabled = page != null || target.creatable || target.ambiguous
     val unresolvedId = target.target?.trim()?.startsWith("id:") == true
     val title =
         when {
@@ -134,19 +146,16 @@ private fun LinkRow(
             unresolvedId -> stringResource(R.string.embed_unresolved)
             else -> target.title
         }
-    val tag =
-        when {
-            target.target == null -> null
-            target.creatable -> stringResource(R.string.embed_uncreated)
-            unresolvedId -> null
-            else -> stringResource(R.string.embed_unresolved)
-        }
     val excerpt = remember(page?.body) { page?.bodyExcerpt() }
     val verticalPadding = if (child) 11.dp else 13.dp
     val titleSize = if (child) 15.sp else 16.sp
     val titleWeight = if (child) FontWeight.Medium else FontWeight.SemiBold
     val excerptSize = if (child) 13.sp else 13.5.sp
-    val titleColor = if (enabled) FolioColors.OnSurface else FolioColors.Outline
+    val titleColor =
+        when {
+            page != null -> FolioColors.OnSurface
+            else -> FolioColors.MissingLink
+        }
     val createLabel =
         if (target.target != null && target.creatable) {
             stringResource(R.string.action_create_named, target.title)
@@ -178,7 +187,11 @@ private fun LinkRow(
                     role = Role.Button,
                     onClickLabel = createLabel,
                 ) {
-                    if (page != null) onOpen(page.id) else if (target.creatable) onCreate(target.title)
+                    when {
+                        page != null -> onOpen(page.id)
+                        target.ambiguous -> onAmbiguous(target)
+                        target.creatable -> onCreate(target.title)
+                    }
                 },
         verticalAlignment = Alignment.Top,
     ) {
@@ -193,6 +206,14 @@ private fun LinkRow(
                     ),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (target.backlink) {
+                        Icon(
+                            Icons.AutoMirrored.Outlined.CallReceived,
+                            contentDescription = stringResource(R.string.label_backlink),
+                            tint = FolioColors.OnSurfaceVariant,
+                            modifier = Modifier.padding(end = 6.dp).size(14.dp),
+                        )
+                    }
                     Text(
                         text = title,
                         color = titleColor,
@@ -203,18 +224,6 @@ private fun LinkRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (tag != null) {
-                        Text(
-                            text = tag,
-                            color = FolioColors.Outline,
-                            fontSize = 10.sp,
-                            modifier =
-                                Modifier
-                                    .padding(start = 8.dp)
-                                    .background(FolioColors.Surface2, RoundedCornerShape(4.dp))
-                                    .padding(horizontal = 5.dp, vertical = 2.dp),
-                        )
-                    }
                 }
                 if (!excerpt.isNullOrBlank()) {
                     Text(

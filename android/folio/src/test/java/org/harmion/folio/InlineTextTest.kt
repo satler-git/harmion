@@ -1,8 +1,10 @@
 package org.harmion.folio
 
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.style.TextDecoration
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InlineTextTest {
@@ -70,4 +72,43 @@ class InlineTextTest {
         assertEquals(null, taskText("plain"))
     }
 
+
+    @Test
+    fun `an unresolved link records its dashed range at the muted colour`() {
+        val rendered = inlineRendering("[[missing]]", ::resolve, {})
+        assertEquals("missing", rendered.text.text)
+        assertEquals(listOf(0..6), rendered.dashedUnderlines)
+        assertTrue(rendered.text.spanStyles.any { it.item.color == FolioColors.MissingLinkBody })
+    }
+
+    @Test
+    fun `an unresolved title is clickable to create when a callback exists`() {
+        val rendered = inlineRendering("[[Missing]]", ::resolve, {}, onCreate = {})
+        val clickable = rendered.text.getLinkAnnotations(0, rendered.text.length).single().item as LinkAnnotation.Clickable
+        assertEquals("Missing", clickable.tag)
+    }
+
+    @Test
+    fun `an ambiguous title is clickable for selection instead of creating`() {
+        var created = 0
+        val rendered =
+            inlineRendering(
+                "[[Same]]",
+                ::resolve,
+                {},
+                onCreate = { created++ },
+                onAmbiguous = {},
+                titleCount = { 2 },
+            )
+        assertTrue(created == 0)
+        val clickable = rendered.text.getLinkAnnotations(0, rendered.text.length).single().item as LinkAnnotation.Clickable
+        assertEquals("Same", clickable.tag)
+    }
+
+    @Test
+    fun `dashed ranges follow the text after strikethrough delimiters are removed`() {
+        val rendered = inlineRendering("~~done~~ [[missing]]", ::resolve, {})
+        assertEquals("done missing", rendered.text.text)
+        assertEquals(listOf(5..11), rendered.dashedUnderlines)
+    }
 }

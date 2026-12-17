@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -163,17 +164,21 @@ internal fun TableToolbar(
             ) { onDeleteColumn() }
             Spacer(Modifier.weight(1f))
             Box {
-                Text(
-                    text = "⋯",
-                    color = FolioColors.OnSurfaceVariant,
-                    fontSize = 18.sp,
-                    lineHeight = 24.sp,
+                Box(
                     modifier =
                         Modifier
+                            .size(48.dp)
                             .semantics { contentDescription = moreLabel }
-                            .clickable(enabled = enabled, role = Role.Button) { menuOpen = true }
-                            .padding(horizontal = 10.dp, vertical = 10.dp),
-                )
+                            .clickable(enabled = enabled, role = Role.Button) { menuOpen = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "⋯",
+                        color = FolioColors.OnSurfaceVariant,
+                        fontSize = 18.sp,
+                        lineHeight = 24.sp,
+                    )
+                }
                 if (menuOpen) {
                     BackHandler { menuOpen = false }
                     Popup(
@@ -221,16 +226,21 @@ internal fun TableToolbar(
 
 @Composable
 private fun TableToolbarAction(label: String, enabled: Boolean, onClick: () -> Unit) {
-    Text(
-        text = label,
-        color = if (enabled) FolioColors.Primary else FolioColors.Outline,
-        fontSize = 13.sp,
-        lineHeight = 18.sp,
+    Box(
         modifier =
             Modifier
+                .heightIn(min = 48.dp)
                 .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-    )
+                .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (enabled) FolioColors.Primary else FolioColors.Outline,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+        )
+    }
 }
 
 private fun alignmentRes(alignment: TableAlignment): Int =

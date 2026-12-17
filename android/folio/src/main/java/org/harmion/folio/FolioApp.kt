@@ -228,6 +228,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
     }
     var templatesOpen by remember { mutableStateOf(false) }
     var linkedId by remember { mutableStateOf<String?>(null) }
+    var ambiguousContentLink by remember { mutableStateOf<AmbiguousLinkRequest?>(null) }
     val openLink: (String) -> Unit = { id ->
         if (state.index.page(id) != null) {
             linkedId = null
@@ -237,7 +238,34 @@ private fun FolioContent(viewModel: FolioViewModel) {
         }
     }
     linkedId?.let { id ->
-        LinkedContentDialog(id, state.index, openLink, onDismiss = { linkedId = null })
+        LinkedContentDialog(
+            id = id,
+            index = state.index,
+            onOpen = openLink,
+            onDismiss = { linkedId = null },
+            textSize = state.textSize,
+            onCreateLink = { title ->
+                linkedId = null
+                viewModel.createSaving(title)
+            },
+            onAmbiguousLink = { title ->
+                val candidates = state.index.pagesWithTitle(title)
+                if (candidates.size > 1) {
+                    linkedId = null
+                    ambiguousContentLink = AmbiguousLinkRequest(title, candidates, null)
+                }
+            },
+        )
+    }
+    ambiguousContentLink?.let { request ->
+        AmbiguousLinkSheet(
+            request = request,
+            onDismiss = { ambiguousContentLink = null },
+            onChoose = { target, _ ->
+                ambiguousContentLink = null
+                openLink(target.id)
+            },
+        )
     }
     var tabsOpen by remember { mutableStateOf(false) }
     val open = state.current
@@ -912,13 +940,13 @@ private fun TemplatePickerScreen(
                         }
                     },
                 )
-                Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                     if (query.isNotEmpty()) {
                         IconAction(
                             Icons.Outlined.Close,
                             label = stringResource(R.string.action_clear_search),
                             tint = FolioColors.Outline,
-                            buttonSize = 40.dp,
+                            buttonSize = 48.dp,
                             iconSize = 18.dp,
                         ) { query = "" }
                     }
@@ -1137,7 +1165,7 @@ private fun SearchScreen(
 ) {
     val query = state.searchQuery
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { if (query.isEmpty() && (state.open != null || state.activeTab == null)) focus.requestFocus() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
     val visiblePages = remember(state.pages) { state.pages.filterNot { it.isSettings } }
     val results = remember(visiblePages, query) { searchPages(visiblePages, query) }
     val needsCreate = remember(visiblePages, query) { searchNeedsCreate(visiblePages, query) }
@@ -1243,13 +1271,13 @@ private fun SearchScreen(
                     )
                     // Reserve the clear action's width even while it is hidden,
                     // so typing does not shrink the field and move the caret.
-                    Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                         if (query.isNotEmpty()) {
                             IconAction(
                                 icon = Icons.Outlined.Close,
                                 label = stringResource(R.string.action_clear_search),
                                 tint = FolioColors.Outline,
-                                buttonSize = 40.dp,
+                                buttonSize = 48.dp,
                                 iconSize = 18.dp,
                             ) { onQueryChange("") }
                         }
@@ -1734,6 +1762,7 @@ internal fun EditorScreen(
     var codeText by remember(editSession) { mutableStateOf(TextFieldValue(draft)) }
     var editingEmbed by remember(editSession) { mutableStateOf<EmbeddedEdit?>(null) }
     var activeTableCell by remember(editSession) { mutableStateOf<TableCellFocus?>(null) }
+    var ambiguousLink by remember(editSession) { mutableStateOf<AmbiguousLinkRequest?>(null) }
     var tableError by remember { mutableStateOf(false) }
     val host = remember(page, baseBody) { page.copy(body = baseBody) }
     val linkList = links ?: remember(page.id, index) { buildLinkList(page, index) }
@@ -1981,6 +2010,91 @@ internal fun EditorScreen(
         tableError = false
         onChange(assembleBody(baseBody, segments, currentTexts()))
         reparseTick++
+    }
+
+    fun findEditorLinkSource(target: String): EditorLinkSource? {
+        val title = authoredLinkTitle(target)
+        for (segmentIndex in segments.indices) {
+            if (segments[segmentIndex] !is TextSegment) continue
+            val text = texts.getOrNull(segmentIndex)?.text ?: continue
+            val link = linkRanges(text).firstOrNull { authoredLinkTitle(it.target) == title } ?: continue
+            return EditorLinkSource(segmentIndex, link.start, link.end)
+        }
+        return null
+    }
+
+    fun showAmbiguousLink(title: String, source: EditorLinkSource?) {
+        val candidates = index.pagesWithTitle(title)
+        if (candidates.size <= 1) return
+        focusManager.clearFocus()
+        keyboard?.hide()
+        ambiguousLink =
+            AmbiguousLinkRequest(
+                title = title,
+                candidates = candidates,
+                source = source?.takeIf { !finishing && !externalChange },
+            )
+    }
+
+    fun openAmbiguousTarget(target: LinkTarget) {
+        if (!target.ambiguous) return
+        val raw = target.target ?: target.title
+        showAmbiguousLink(target.title, findEditorLinkSource(raw))
+    }
+
+    fun openLinkAt(segmentIndex: Int, link: SourceLink) {
+        val target = link.target
+        val id = index.resolve(target) ?: canonicalContentId(target)
+        if (id != null) {
+            if (id != page.id) onOpen(id)
+            return
+        }
+        val raw = target.trim()
+        if (raw.startsWith("id:")) return
+        val title = authoredLinkTitle(raw)
+        if (title.isEmpty()) return
+        val count = index.titleCount(title)
+        when {
+            count > 1 ->
+                showAmbiguousLink(
+                    title,
+                    EditorLinkSource(segmentIndex, link.start, link.end),
+                )
+            count == 0 -> onCreate(title)
+            else -> Unit
+        }
+    }
+
+    fun chooseAmbiguous(request: AmbiguousLinkRequest, target: Page, mode: AmbiguousOpenMode) {
+        ambiguousLink = null
+        val source = request.source
+        if (mode == AmbiguousOpenMode.Always && source != null && !finishing && !externalChange) {
+            val value = texts.getOrNull(source.segment)
+            val segment = segments.getOrNull(source.segment)
+            if (value != null && segment is TextSegment) {
+                val updated = normalizeAmbiguousLink(value.text, source, target)
+                if (updated != null && updated != value.text) {
+                    val delta = updated.length - value.text.length
+                    fun mapOffset(offset: Int): Int =
+                        when {
+                            offset <= source.start -> offset
+                            offset >= source.end -> (offset + delta).coerceIn(0, updated.length)
+                            else -> (source.start + (offset - source.start)).coerceIn(0, updated.length)
+                        }
+                    val selection =
+                        TextRange(
+                            mapOffset(value.selection.start),
+                            mapOffset(value.selection.end),
+                        )
+                    applyTextChange(
+                        source.segment,
+                        value.copy(text = updated, selection = selection, composition = null),
+                        coalesce = false,
+                    )
+                }
+            }
+        }
+        if (target.id != page.id) onOpen(target.id)
     }
 
     /**
@@ -2266,7 +2380,7 @@ internal fun EditorScreen(
                     icon = Icons.Outlined.ChevronLeft,
                     label = stringResource(R.string.action_prev_day),
                     tint = FolioColors.OnSurfaceVariant,
-                    buttonSize = 40.dp,
+                    buttonSize = 48.dp,
                     iconSize = 20.dp,
                     onClick = { onOpenDay(-1) },
                 )
@@ -2274,7 +2388,7 @@ internal fun EditorScreen(
                     icon = Icons.Outlined.ChevronRight,
                     label = stringResource(R.string.action_next_day),
                     tint = FolioColors.OnSurfaceVariant,
-                    buttonSize = 40.dp,
+                    buttonSize = 48.dp,
                     iconSize = 20.dp,
                     onClick = { onOpenDay(1) },
                 )
@@ -2301,32 +2415,6 @@ internal fun EditorScreen(
                 failed = resolveFailed,
                 onResolve = { resolveFailed = !NodeConflicts.open(context, page.id) },
             )
-        }
-        if (status == FolioViewModel.Status.Failed || status == FolioViewModel.Status.Denied) {
-            Row(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .background(FolioColors.Surface1)
-                        .padding(start = 20.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = statusText(status, cached),
-                    color = FolioColors.OnSurfaceVariant,
-                    fontSize = 12.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = stringResource(R.string.action_retry),
-                    color = FolioColors.Primary,
-                    fontSize = 12.sp,
-                    modifier =
-                        Modifier
-                            .clickable(role = Role.Button, onClick = onRetry)
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
-                )
-            }
         }
         if (externalChange) {
             Row(
@@ -2562,17 +2650,7 @@ internal fun EditorScreen(
                                     )
                             },
                             onMissingLink = onMissingLink,
-                            onOpenLink = { target ->
-                                val id = index.resolve(target) ?: canonicalContentId(target)
-                                if (id != null) {
-                                    if (id != page.id) onOpen(id)
-                                } else {
-                                    val title = target.substringBefore('#').trim()
-                                    if (title.isNotEmpty() && !title.startsWith("id:") && index.titleCount(title) == 0) {
-                                        onCreate(title)
-                                    }
-                                }
-                            },
+                            onOpenLink = { link -> openLinkAt(segmentIndex, link) },
                             onKeyEvent = { event -> handleEditorKey(segmentIndex, event) },
                             cursorRequester = if (segmentIndex == focusedSegment) cursorRequester else null,
                             modifier = modifier,
@@ -2659,6 +2737,9 @@ internal fun EditorScreen(
                                                 }
                                             }
                                         },
+                                    textSize = textSize,
+                                    onCreateLink = onCreate,
+                                    onAmbiguousLink = { title -> showAmbiguousLink(title, null) },
                                 )
                             else -> Unit
                         }
@@ -2778,6 +2859,14 @@ internal fun EditorScreen(
                 onDismiss = onLinksClose,
                 onOpen = onOpen,
                 onCreate = onCreate,
+                onAmbiguous = { target -> openAmbiguousTarget(target) },
+            )
+        }
+        ambiguousLink?.let { request ->
+            AmbiguousLinkSheet(
+                request = request,
+                onDismiss = { ambiguousLink = null },
+                onChoose = { target, mode -> chooseAmbiguous(request, target, mode) },
             )
         }
         if (deleteOpen) {
@@ -2958,6 +3047,7 @@ private fun EditorToolbar(
     onApply: (TextFieldValue) -> Unit,
 ) {
     if (!enabled) return
+    val visiblePages = remember(pages) { pages.filterNot { it.isSettings } }
     val completion =
         value?.let {
             val cursor = it.selection.start
@@ -2970,11 +3060,11 @@ private fun EditorToolbar(
         }
     val now = remember { System.currentTimeMillis() * 1000L }
     val candidates =
-        remember(pages, completion?.query, visits, now) {
-            completion?.let { linkCandidates(pages, it.query, visits = visits, now = now) }.orEmpty()
+        remember(visiblePages, completion?.query, visits, now) {
+            completion?.let { linkCandidates(visiblePages, it.query, visits = visits, now = now) }.orEmpty()
         }
     val create = completion != null && completion.query.isNotBlank() &&
-        searchNeedsCreate(pages, completion.query)
+        searchNeedsCreate(visiblePages, completion.query)
     Surface(
         color = FolioColors.Surface1,
         shadowElevation = 8.dp,
