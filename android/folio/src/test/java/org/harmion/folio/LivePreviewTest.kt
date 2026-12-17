@@ -194,7 +194,7 @@ class LivePreviewTest {
         val folded =
             livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("\u2003\u2003\u00A0a …\n- [ ] d", rendered(folded))
+        assertEquals("\u2003\u00A0a …\n- [ ] d", rendered(folded))
     }
 
     @Test
@@ -216,12 +216,12 @@ class LivePreviewTest {
     }
 
     @Test
-    fun `bullet and ordered folds reserve a chevron slot`() {
+    fun `bullet and ordered folds keep their text marker`() {
         val source = "- a\n  - b\n- c"
         val folded =
             livePreview(TextFieldValue(source, TextRange(source.length)), foldedStarts = setOf(0))
                 .filter(AnnotatedString(source))
-        assertEquals("\u2003●\u00A0a …\n- c", rendered(folded))
+        assertEquals("●\u00A0a …\n- c", rendered(folded))
 
         val ordered = "1. alpha\n   beta\n2. gamma"
         val orderedFolded =
@@ -229,7 +229,7 @@ class LivePreviewTest {
                 TextFieldValue(ordered, TextRange(ordered.length)),
                 foldedStarts = setOf(0),
             ).filter(AnnotatedString(ordered))
-        assertEquals("\u20031.\u00A0alpha …\n2. gamma", rendered(orderedFolded))
+        assertEquals("1.\u00A0alpha …\n2. gamma", rendered(orderedFolded))
     }
 
     @Test
@@ -238,7 +238,7 @@ class LivePreviewTest {
         val result =
             livePreview(TextFieldValue(source, TextRange(source.length)))
                 .filter(AnnotatedString(source))
-        assertEquals("\u2003●\u00A0parent\n  ●\u00A0child\n- leaf", rendered(result))
+        assertEquals("●\u00A0parent\n  ●\u00A0child\n- leaf", rendered(result))
     }
 
     @Test

@@ -2,8 +2,17 @@ package org.harmion.folio
 
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,7 +55,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -110,7 +118,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.saveable.Saver
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -1807,14 +1814,7 @@ internal fun EditorScreen(
     var viewportHeight by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val imeOpen = WindowInsets.ime.getBottom(density) > 0
-    val focusedIsText = (segments.getOrNull(focusedSegment) as? TextSegment) != null
-    LaunchedEffect(bodyHasFocus, imeOpen, focusedSegment, viewportHeight, focusedIsText) {
-        if (!bodyHasFocus || !focusedIsText) return@LaunchedEffect
-        // Wait for the new focus/IME layout, then keep the cursor line above the
-        // bottom bar so the writer does not have to scroll after starting.
-        withFrameNanos { }
-        runCatching { cursorRequester.bringIntoView() }
-    }
+    val bottomReserve = if (navigation != null) 72.dp else if (imeOpen) 64.dp else 16.dp
     val canRenameTitle = dailyDate(page) == null && !finishing && !externalChange
     val titleHeightPx = with(density) { (2.dp + 33.sp.toDp()).toPx() }
     val titleScrolledOff by
@@ -2459,7 +2459,6 @@ internal fun EditorScreen(
                 )
             }
         }
-        val bottomReserve = if (navigation != null) 72.dp else if (imeOpen) 64.dp else 16.dp
         BoxWithConstraints(
             Modifier
                 .weight(1f)
@@ -2529,7 +2528,8 @@ internal fun EditorScreen(
                     .heightIn(min = scrollMinHeight)
                     .padding(vertical = 8.dp),
         ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 2.dp)) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
             PageHeader(
                 page = page,
                 onTitleClick = if (canRenameTitle) ::startRenaming else null,
@@ -2581,6 +2581,7 @@ internal fun EditorScreen(
                 },
             )
             Spacer(Modifier.height(6.dp))
+            }
             if (codeLanguage != null) {
                 BasicTextField(
                     value = codeText,
@@ -2589,7 +2590,7 @@ internal fun EditorScreen(
                         onChange(it.text)
                     },
                     readOnly = bodyReadOnly,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp),
                     textStyle =
                         TextStyle(
                             color = FolioColors.CodeText,
@@ -2653,6 +2654,8 @@ internal fun EditorScreen(
                             onOpenLink = { link -> openLinkAt(segmentIndex, link) },
                             onKeyEvent = { event -> handleEditorKey(segmentIndex, event) },
                             cursorRequester = if (segmentIndex == focusedSegment) cursorRequester else null,
+                            cursorInset = bottomReserve,
+                            scrollKey = viewportHeight * 2 + if (imeOpen) 1 else 0,
                             modifier = modifier,
                         )
                     }
@@ -2665,6 +2668,7 @@ internal fun EditorScreen(
                             onKeyEvent = { handleEditorKey(segmentIndex, it) },
                             readOnly = bodyReadOnly,
                             modifier = Modifier
+                                .padding(horizontal = 18.dp)
                                 .then(if (editingCodeSegment == segmentIndex) Modifier.focusRequester(codeFocus) else Modifier)
                                 .onFocusChanged {
                                     if (it.isFocused || focusedSegment == segmentIndex) {
@@ -2675,6 +2679,7 @@ internal fun EditorScreen(
                             onDelete = if (finishing || externalChange) null else { { removeBlock(segmentIndex) } },
                         )
                     is WidgetSegment ->
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
                         when (val block = segment.block) {
                             is Block.Table -> {
                                 val cell = activeTableCell?.takeIf { it.segmentIndex == segmentIndex }
@@ -2743,6 +2748,7 @@ internal fun EditorScreen(
                                 )
                             else -> Unit
                         }
+                        }
                 }
             }
             }
@@ -2751,84 +2757,135 @@ internal fun EditorScreen(
             Spacer(Modifier.weight(1f))
         }
         val activeCell = activeTableCell
+        val bottomBar =
+            when {
+                !imeOpen && navigation != null -> BottomBarMode.Navigation
+                codeLanguage == null && bodyHasFocus && imeOpen && activeCell == null ->
+                    BottomBarMode.Editor
+                codeLanguage == null && activeCell != null && imeOpen -> BottomBarMode.Table
+                else -> BottomBarMode.Hidden
+            }
         Box(
             Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth(),
         ) {
-            if (!imeOpen && navigation != null) {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { navigation() }
-            } else if (codeLanguage == null && bodyHasFocus && imeOpen && activeCell == null) {
-                EditorToolbar(
-                    value = focusedValue,
-                    pages = pages,
-                    visits = frecency,
-                    enabled = !finishing,
-                    canUndo = canUndo,
-                    canRedo = canRedo,
-                    canFold = canFold,
-                    folded = focusedFolded,
-                    canMoveUp = canMoveUp,
-                    canMoveDown = canMoveDown,
-                    onCreate = onCreate,
-                    onCreateLinked = onCreateLinked,
-                    onInsertImage = { pickImage?.invoke() },
-                    onUndo = { undoEdit() },
-                    onRedo = { redoEdit() },
-                    onFold = { toggleFocusedFold() },
-                    onMoveUp = { moveFocused(up = true) },
-                    onMoveDown = { moveFocused(up = false) },
-                    onApply = { value ->
-                        if (focusedValue != null) {
-                            applyTextChange(focusedSegment, value, coalesce = false)
+            AnimatedContent(
+                targetState = bottomBar,
+                transitionSpec = {
+                    when {
+                        targetState == BottomBarMode.Navigation ->
+                            (fadeIn(tween(180)) +
+                                expandHorizontally(
+                                    expandFrom = Alignment.CenterHorizontally,
+                                    animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                ))
+                                .togetherWith(fadeOut(tween(130)) + shrinkVertically(tween(160)))
+                        initialState == BottomBarMode.Navigation ->
+                            (fadeIn(tween(160)) +
+                                expandVertically(
+                                    expandFrom = Alignment.Bottom,
+                                    animationSpec = tween(200, easing = FastOutSlowInEasing),
+                                ))
+                                .togetherWith(
+                                    fadeOut(tween(120)) +
+                                        shrinkHorizontally(
+                                            shrinkTowards = Alignment.CenterHorizontally,
+                                            animationSpec = tween(160),
+                                        ),
+                                )
+                        else -> fadeIn(tween(160)).togetherWith(fadeOut(tween(120)))
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.BottomCenter,
+                label = "bottomBar",
+            ) { mode ->
+                when (mode) {
+                    BottomBarMode.Navigation -> {
+                        val nav = navigation
+                        if (nav != null) {
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { nav() }
                         }
-                    },
-                )
-            } else if (codeLanguage == null && activeCell != null && imeOpen) {
-                val table =
-                    (segments.getOrNull(activeCell.segmentIndex) as? WidgetSegment)?.block as? Block.Table
-                if (table != null) {
-                    val columns = tableColumns(table)
-                    TableToolbar(
-                        enabled = !finishing && !externalChange,
-                        alignment = table.align.getOrNull(activeCell.column) ?: TableAlignment.NONE,
-                        canDeleteRow = table.rows.size > 1,
-                        canDeleteColumn = columns > 1,
-                        onAddRow = {
-                            withTable(activeCell.segmentIndex) { current, cells, align ->
-                                updateTable(activeCell.segmentIndex, addRow(cells, tableColumns(current)), align)
-                            }
-                        },
-                        onDeleteRow = {
-                            withTable(activeCell.segmentIndex) { _, cells, align ->
-                                val next = deleteRow(cells)
-                                updateTable(activeCell.segmentIndex, next, align)
-                                if (activeCell.row >= next.size) activeTableCell = null
-                            }
-                        },
-                        onAddColumn = {
-                            withTable(activeCell.segmentIndex) { _, cells, align ->
-                                updateTable(activeCell.segmentIndex, addColumn(cells), align + TableAlignment.NONE)
-                            }
-                        },
-                        onDeleteColumn = {
-                            withTable(activeCell.segmentIndex) { _, cells, align ->
-                                val next = deleteColumn(cells)
-                                val nextAlign = align.dropLast(1)
-                                updateTable(activeCell.segmentIndex, next, nextAlign)
-                                if (activeCell.column >= (next.firstOrNull()?.size ?: 1)) activeTableCell = null
-                            }
-                        },
-                        onAlign = { option ->
-                            withTable(activeCell.segmentIndex) { _, cells, align ->
-                                val next = align.toMutableList()
-                                if (activeCell.column in next.indices) {
-                                    next[activeCell.column] = option
-                                    updateTable(activeCell.segmentIndex, cells, next)
+                    }
+                    BottomBarMode.Editor -> {
+                        EditorToolbar(
+                            value = focusedValue,
+                            pages = pages,
+                            visits = frecency,
+                            enabled = !finishing,
+                            canUndo = canUndo,
+                            canRedo = canRedo,
+                            canFold = canFold,
+                            folded = focusedFolded,
+                            canMoveUp = canMoveUp,
+                            canMoveDown = canMoveDown,
+                            onCreate = onCreate,
+                            onCreateLinked = onCreateLinked,
+                            onInsertImage = { pickImage?.invoke() },
+                            onUndo = { undoEdit() },
+                            onRedo = { redoEdit() },
+                            onFold = { toggleFocusedFold() },
+                            onMoveUp = { moveFocused(up = true) },
+                            onMoveDown = { moveFocused(up = false) },
+                            onApply = { value ->
+                                if (focusedValue != null) {
+                                    applyTextChange(focusedSegment, value, coalesce = false)
                                 }
+                            },
+                        )
+                    }
+                    BottomBarMode.Table -> {
+                        val cell = activeCell
+                        val table =
+                            cell?.let {
+                                (segments.getOrNull(it.segmentIndex) as? WidgetSegment)?.block as? Block.Table
                             }
-                        },
-                    )
+                        if (cell != null && table != null) {
+                            val columns = tableColumns(table)
+                            TableToolbar(
+                                enabled = !finishing && !externalChange,
+                                alignment = table.align.getOrNull(cell.column) ?: TableAlignment.NONE,
+                                canDeleteRow = table.rows.size > 1,
+                                canDeleteColumn = columns > 1,
+                                onAddRow = {
+                                    withTable(cell.segmentIndex) { current, cells, align ->
+                                        updateTable(cell.segmentIndex, addRow(cells, tableColumns(current)), align)
+                                    }
+                                },
+                                onDeleteRow = {
+                                    withTable(cell.segmentIndex) { _, cells, align ->
+                                        val next = deleteRow(cells)
+                                        updateTable(cell.segmentIndex, next, align)
+                                        if (cell.row >= next.size) activeTableCell = null
+                                    }
+                                },
+                                onAddColumn = {
+                                    withTable(cell.segmentIndex) { _, cells, align ->
+                                        updateTable(cell.segmentIndex, addColumn(cells), align + TableAlignment.NONE)
+                                    }
+                                },
+                                onDeleteColumn = {
+                                    withTable(cell.segmentIndex) { _, cells, align ->
+                                        val next = deleteColumn(cells)
+                                        val nextAlign = align.dropLast(1)
+                                        updateTable(cell.segmentIndex, next, nextAlign)
+                                        if (cell.column >= (next.firstOrNull()?.size ?: 1)) activeTableCell = null
+                                    }
+                                },
+                                onAlign = { option ->
+                                    withTable(cell.segmentIndex) { _, cells, align ->
+                                        val next = align.toMutableList()
+                                        if (cell.column in next.indices) {
+                                            next[cell.column] = option
+                                            updateTable(cell.segmentIndex, cells, next)
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                    BottomBarMode.Hidden -> Unit
                 }
             }
         }
@@ -3024,6 +3081,13 @@ private fun ConflictBanner(
     }
 }
 
+private enum class BottomBarMode {
+    Navigation,
+    Editor,
+    Table,
+    Hidden,
+}
+
 @Composable
 private fun EditorToolbar(
     value: TextFieldValue?,
@@ -3111,8 +3175,8 @@ private fun EditorToolbar(
                         Modifier
                             .weight(1f)
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 4.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(1.dp),
+                            .padding(horizontal = 2.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(0.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (onInsertImage != null) {
@@ -3140,7 +3204,7 @@ private fun EditorToolbar(
                         label = "#",
                         description = stringResource(R.string.label_heading),
                         enabled = value != null,
-                        fontSize = 17.sp,
+                        fontSize = 18.sp,
                     ) {
                         if (value != null) onApply(toggleHeadingLine(value))
                     }
@@ -3148,7 +3212,7 @@ private fun EditorToolbar(
                         label = "[[]]",
                         description = stringResource(R.string.label_link),
                         enabled = value != null,
-                        fontSize = 12.sp,
+                        fontSize = 13.sp,
                     ) {
                         if (value != null) onApply(wrapSelection(value, "[[", "]]"))
                     }
@@ -3301,7 +3365,7 @@ private fun ToolbarTextAction(
     Box(
         modifier =
             Modifier
-                .size(width = 48.dp, height = 48.dp)
+                .size(width = 38.dp, height = 48.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
                 .semantics { contentDescription = description },
@@ -3326,7 +3390,7 @@ private fun ToolbarIconAction(
     Box(
         modifier =
             Modifier
-                .size(width = 48.dp, height = 48.dp)
+                .size(width = 38.dp, height = 48.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
                 .semantics { contentDescription = description },
@@ -3336,7 +3400,7 @@ private fun ToolbarIconAction(
             icon,
             contentDescription = null,
             tint = if (enabled) FolioColors.OnSurfaceVariant else FolioColors.Outline,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(20.dp),
         )
     }
 }

@@ -22,7 +22,7 @@ class ListControlsTest {
         assertEquals(true, done.checked)
         // The indented line below makes this item a parent, so it also folds.
         assertTrue(done.hasChildren)
-        assertEquals(2, done.iconCount)
+        assertEquals(1, done.iconCount)
 
         val nested = controls[2]
         assertEquals(true, nested.checked)
@@ -37,7 +37,7 @@ class ListControlsTest {
         val parent = controls[0]
         assertTrue(parent.hasChildren)
         assertTrue(parent.folded)
-        assertEquals(2, parent.iconCount)
+        assertEquals(1, parent.iconCount)
         val next = controls[1]
         assertEquals(source.indexOf("- [ ] next"), next.lineStart)
         assertFalse(next.folded)
@@ -72,7 +72,7 @@ class ListControlsTest {
         assertFalse(bullet.isTask)
         assertTrue(bullet.hasChildren)
         assertTrue(bullet.folded)
-        assertEquals(1, bullet.iconCount)
+        assertEquals(0, bullet.iconCount)
 
         val ordered = controls[1]
         assertEquals(orderedStart, ordered.lineStart)
@@ -80,7 +80,7 @@ class ListControlsTest {
         assertEquals(null, ordered.checked)
         assertTrue(ordered.hasChildren)
         assertTrue(ordered.folded)
-        assertEquals(1, ordered.iconCount)
+        assertEquals(0, ordered.iconCount)
     }
 
     @Test

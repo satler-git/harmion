@@ -126,9 +126,9 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | IME 変換中は変換範囲だけを素のまま保ち、同じ行の確定済みリンクの色を変えない | `LivePreview.kt` |
 | リンク候補は一致の強さが同じなら frecency 順。空クエリも frecency 順 | `Completion.kt`、`RecentStore.kt`、`FolioApp.kt` |
 | 箇条書きの入れ替えは同じ親の連続した兄弟だけ。空行・別ブロックをまたがない | `outline_edit.rs`、`OutlineEdit.kt` |
-| 編集バーの見出しは `#`、リンクは `[[]]` で示し、アウトデント・インデントを横スクロール外に固定 | `FolioApp.kt` |
+| 編集バーの見出しは `#`、リンクは `[[]]` で示し、アウトデント・インデントを横スクロール外に固定。操作を幅 38dp・間隔 0 に詰め、箇条書きまで見えるようにする | `FolioApp.kt` |
 | リンク一覧の 2 hop 入口も普通の行と同じ間隔・ヘアラインで区切る | `LinkPanel.kt` |
-| 下部ナビと編集バーを同じ位置・高さの重ね面にし、編集開始時にカーソル行を自動スクロール | `FolioApp.kt`、`EditorTextRun.kt` |
+| 下部ナビと編集バーを同じ位置・高さの重ね面にし、ナビは横に開いて切り替える。編集開始・カーソル移動・IME 表示中にカーソル行を自動スクロール | `FolioApp.kt`、`EditorTextRun.kt` |
 | 自分の保存の本文指紋・版 ID を端末に永続化し、再起動後のキャッシュ復元でも別端末の更新と誤認しない | `SaveRules.kt`、`WriteLogStore.kt`、`FolioViewModel.kt` |
 | 表の行判定・セル分割で wikilink 内の `|` を区切りにしない（Scrapbox 取り込みの infobox の直後のリンク行が表に吸収されない） | `crates/wiki-core/src/document.rs` |
 | デイリー（今日のデイリー、設定のテンプレート、ISO 日付タイトル、`wiki.period=daily` / `wiki.date` / `wiki.template` = テンプレートの Content ID、前日/翌日。無い日はテンプレートから生成） | `SettingsStore.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
@@ -139,7 +139,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | エディタ（文書1本、テキスト連続＋表/コード/埋め込みのウィジェット、下書きの即時保存・デバウンス・失敗表示・遠隔更新の検知） | `EditorDocument.kt`、`EditorTextRun.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | 競合中・保存中は、新規作成・デイリー・他ページへの移動を開かない（本文は下書きに残る） | `FolioViewModel.kt` |
 | タブ（新規・一覧・切替・個別に閉じる）と下部ナビの戻る・進む（タブごとのページ履歴。移動前に下書きを保存する） | `FolioApp.kt`、`FolioViewModel.kt`、`Navigation.kt` |
-| 箇条書きのインデントガイド（同じ深さの項目が続く間は途切れさせない） | `EditorTextRun.kt` |
+| 箇条書きのインデントガイド（同じ深さの項目が続く間は途切れさせない）。子ブロックを挟む親兄弟は親のインデント位置の破線でつなぐ。fold は左ガターに出し、本文をずらさない | `EditorTextRun.kt`、`ListControls.kt`、`LivePreview.kt`、`DocumentView.kt` |
 | エディタの常設ツールバー（選択時は書式、カーソル時は折りたたみ・上下移動、undo/redo、コードブロック挿入） | `EditorTextRun.kt`、`EditorHistory.kt`、`FolioApp.kt` |
 | アウトライナー（点のタップで折りたたみ、ツールバーと Alt+↑/↓ で兄弟内を上下移動） | `OutlineEdit.kt`、`LivePreview.kt`、`FolioApp.kt` |
 | 本文リンクのタップ（解決済みは開く、未作成は作る。コード内のリンクは除外） | `EditorTextRun.kt`、`OutlineEdit.kt` |

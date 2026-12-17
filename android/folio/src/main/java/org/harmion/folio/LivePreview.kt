@@ -237,20 +237,13 @@ private class LivePreview(
                 }
             val currentBlock = block
             if (currentBlock?.visible != null && !active) {
-                // Task checkboxes and list fold chevrons are painted by
-                // EditorTextRun as icons over these reserved slots. Ordinary
-                // bullets and ordered numbers keep their text after the fold
-                // slot.
+                // A task checkbox is painted by EditorTextRun as an icon over
+                // this reserved slot. Ordinary bullets and ordered numbers keep
+                // their text; the fold chevron is drawn in the left gutter so
+                // it does not shift the parent line.
                 val control = listControlForLine(source, line, lineStart, foldedStarts)
-                if (control != null) {
-                    val marker =
-                        when {
-                            control.isTask -> listControlPlaceholder(control.iconCount)
-                            control.hasChildren ->
-                                CONTROL_SLOT.toString() + currentBlock.visible
-                            else -> currentBlock.visible
-                        }
-                    block = currentBlock.copy(visible = marker)
+                if (control != null && control.isTask) {
+                    block = currentBlock.copy(visible = listControlPlaceholder(control.iconCount))
                 }
             }
             var contentStart = lineStart

@@ -39,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -116,7 +117,14 @@ fun DocumentBody(
         )
         return
     }
-    val guides = remember(blocks) { bulletGuideLines(blocks) }
+    val bulletItems =
+        remember(blocks) {
+            blocks.mapIndexedNotNull { blockIndex, block ->
+                (block as? Block.Bullet)?.let { it.indent to blockIndex }
+            }
+        }
+    val guides = remember(blocks) { guideLines(bulletItems) }
+    val dashed = remember(blocks) { dashedGuides(bulletItems) }
     Column {
         blocks.forEachIndexed { blockIndex, block ->
             DocBlockView(
@@ -132,18 +140,14 @@ fun DocumentBody(
                 onCreateLink = onCreateLink,
                 onAmbiguousLink = onAmbiguousLink,
                 showGuide = blockIndex in guides,
+                dashedDepths =
+                    dashed
+                        .filter { blockIndex in it.fromLine..it.toLine }
+                        .map { it.depth }
+                        .distinct(),
             )
         }
     }
-}
-
-/** Guide candidates follow the editor's rule: indented items with siblings under the same parent. */
-private fun bulletGuideLines(blocks: List<Block>): Set<Int> {
-    val items =
-        blocks.mapIndexedNotNull { blockIndex, block ->
-            (block as? Block.Bullet)?.takeIf { it.indent > 0 }?.let { it.indent to blockIndex }
-        }
-    return guideLines(items)
 }
 
 @Composable
@@ -160,6 +164,7 @@ private fun DocBlockView(
     onCreateLink: ((String) -> Unit)?,
     onAmbiguousLink: ((String) -> Unit)?,
     showGuide: Boolean,
+    dashedDepths: List<Int> = emptyList(),
 ) {
     val resolve: (String) -> Page? = { target -> index.resolve(target)?.let(index::page) }
     val titleCount: (String) -> Int = index::titleCount
@@ -221,25 +226,42 @@ private fun DocBlockView(
             val leading = with(density) { leadingSp.sp.toDp() }
             val lineHeight = with(density) { textSize.lineSp.sp.toDp() }
             val guideX = with(density) { (leadingSp + (block.indent - 1).coerceAtLeast(0) * textSize.bodySp * 0.28f).sp.toDp() }
+            val dashedXs =
+                dashedDepths.map { depth ->
+                    with(density) { (depth * textSize.bodySp / 3f).sp.toDp() }
+                }
             Row(
                 modifier =
                     Modifier
                         .fillMaxWidth()
-                        .then(
+                        .drawBehind {
                             if (showGuide) {
-                                Modifier.drawBehind {
-                                    val x = guideX.toPx()
+                                val x = guideX.toPx()
+                                drawLine(
+                                    FolioColors.Outline,
+                                    Offset(x, 0f),
+                                    Offset(x, size.height),
+                                    strokeWidth = 2.dp.toPx(),
+                                )
+                            }
+                            if (dashedXs.isNotEmpty()) {
+                                val dash =
+                                    PathEffect.dashPathEffect(
+                                        floatArrayOf(4.dp.toPx(), 4.dp.toPx()),
+                                        0f,
+                                    )
+                                for (guide in dashedXs) {
+                                    val x = guide.toPx()
                                     drawLine(
                                         FolioColors.Outline,
                                         Offset(x, 0f),
                                         Offset(x, size.height),
                                         strokeWidth = 2.dp.toPx(),
+                                        pathEffect = dash,
                                     )
                                 }
-                            } else {
-                                Modifier
-                            },
-                        )
+                            }
+                        }
                         .padding(start = leading, top = 2.dp, bottom = 2.dp),
                 verticalAlignment = Alignment.Top,
             ) {

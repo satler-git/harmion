@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -26,13 +27,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -41,6 +47,7 @@ import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
@@ -54,6 +61,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
@@ -109,6 +118,9 @@ internal fun EditorTextRun(
     onOpenLink: (SourceLink) -> Unit,
     onKeyEvent: (KeyEvent) -> Boolean,
     cursorRequester: BringIntoViewRequester? = null,
+    cursorInset: Dp = 0.dp,
+    scrollKey: Int = 0,
+    gutter: Dp = 18.dp,
     modifier: Modifier = Modifier,
     onMissingLink: (String, LinkIndex) -> Unit = { _, _ -> },
 ) {
@@ -133,22 +145,26 @@ internal fun EditorTextRun(
     }
     var layout by remember(segmentIndex) { mutableStateOf<TextLayoutResult?>(null) }
     val quoteBars = remember(value.text) { quoteBarRanges(value.text) }
-    val indentedItems = remember(value.text, foldedStarts) {
+    val listItems = remember(value.text, foldedStarts) {
         val hidden = if (foldedStarts.isEmpty()) emptySet() else hiddenLineIndices(value.text, foldedStarts)
         var start = 0
         buildList {
             value.text.splitToSequence('\n').forEachIndexed { index, line ->
-                val indent = INDENTED_LIST_ITEM.find(line)?.groupValues?.get(1).orEmpty()
-                if (indent.isNotEmpty() && index !in hidden) {
-                    add(IndentGuideItem(start, start + line.length, indent, index))
+                val match = LIST_LINE.find(line)
+                if (match != null && index !in hidden) {
+                    add(IndentGuideItem(start, start + line.length, match.groupValues[1], index))
                 }
                 start += line.length + 1
             }
         }
     }
-    val guideLines = remember(indentedItems) {
-        guideLines(indentedItems.map { it.depth to it.line })
+    val guideLines = remember(listItems) {
+        guideLines(listItems.map { it.depth to it.line })
     }
+    val dashedGuides = remember(listItems) {
+        dashedGuides(listItems.map { it.depth to it.line })
+    }
+    val itemsByLine = remember(listItems) { listItems.associateBy { it.line } }
     val controls =
         remember(value.text, focused, foldedStarts) {
             visibleListControls(
@@ -157,7 +173,35 @@ internal fun EditorTextRun(
                 foldedStarts,
             )
         }
-    Box {
+    val density = LocalDensity.current
+    val gutterPx = with(density) { gutter.roundToPx() }
+    val insetPx = with(density) { cursorInset.toPx() }
+    var cursorBoxSize by remember { mutableStateOf(IntSize.Zero) }
+    val latestValue by rememberUpdatedState(value)
+    val latestLayout by rememberUpdatedState(layout)
+    val latestScrollKey by rememberUpdatedState(scrollKey)
+    LaunchedEffect(focused, cursorRequester != null) {
+        val requester = cursorRequester ?: return@LaunchedEffect
+        if (!focused) return@LaunchedEffect
+        snapshotFlow {
+            CursorScroll(
+                latestValue.selection.min,
+                latestLayout,
+                latestScrollKey,
+                cursorBoxSize,
+            )
+        }.collect { request ->
+            if (request.layout == null || request.size == IntSize.Zero) return@collect
+            withFrameNanos { }
+            runCatching {
+                requester.bringIntoView(
+                    Rect(0f, 0f, request.size.width.toFloat(), request.size.height.toFloat() + insetPx),
+                )
+            }
+        }
+    }
+    Box(Modifier.fillMaxWidth()) {
+      Box(Modifier.fillMaxWidth().padding(horizontal = gutter)) {
         BasicTextField(
         value = value,
         onValueChange = onValueChange,
@@ -172,7 +216,7 @@ internal fun EditorTextRun(
                     if (textLayout.layoutInput.text.text != transformed.text.text) return@drawBehind
                     val mapping = transformed.offsetMapping
                     val lastOffset = transformed.text.length
-                    for ((index, item) in indentedItems.withIndex()) {
+                    for ((index, item) in listItems.withIndex()) {
                         if (item.line !in guideLines) continue
                         val firstLine = textLayout.getLineForOffset(mapping.originalToTransformed(item.start))
                         val lastLine = textLayout.getLineForOffset(mapping.originalToTransformed(item.end))
@@ -181,7 +225,7 @@ internal fun EditorTextRun(
                         val x = textLayout.getHorizontalPosition(offset, usePrimaryDirection = true)
                         // Keep the guide unbroken through the gap before the next
                         // item at the same depth; a shallower or deeper line ends it.
-                        val next = indentedItems.getOrNull(index + 1)
+                        val next = listItems.getOrNull(index + 1)
                         val nextLine =
                             if (next != null && next.line == item.line + 1 && next.depth == item.depth) {
                                 textLayout.getLineForOffset(mapping.originalToTransformed(next.start))
@@ -200,6 +244,36 @@ internal fun EditorTextRun(
                             end = Offset(x, bottom),
                             strokeWidth = 2.dp.toPx(),
                         )
+                    }
+                    if (dashedGuides.isNotEmpty()) {
+                        val dash = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx()), 0f)
+                        for (guide in dashedGuides) {
+                            val parent = itemsByLine[guide.parentLine] ?: continue
+                            val first = itemsByLine[guide.fromLine] ?: continue
+                            val last = itemsByLine[guide.toLine] ?: continue
+                            val parentVisual =
+                                mapping
+                                    .originalToTransformed(parent.start + parent.indent.length)
+                                    .coerceIn(0, lastOffset)
+                            val x = textLayout.getHorizontalPosition(parentVisual, usePrimaryDirection = true)
+                            val firstVisual =
+                                mapping.originalToTransformed(first.start).coerceIn(0, lastOffset)
+                            val lastVisual =
+                                mapping.originalToTransformed(last.end).coerceIn(0, lastOffset)
+                            val top =
+                                textLayout.getLineTop(textLayout.getLineForOffset(firstVisual))
+                            val bottom =
+                                textLayout.getLineBottom(textLayout.getLineForOffset(lastVisual))
+                            if (bottom > top) {
+                                drawLine(
+                                    color = FolioColors.Outline,
+                                    start = Offset(x, top),
+                                    end = Offset(x, bottom),
+                                    strokeWidth = 2.dp.toPx(),
+                                    pathEffect = dash,
+                                )
+                            }
+                        }
                     }
                     val barWidth = QUOTE_BAR_WIDTH.toPx()
                     val corner = QUOTE_BAR_RADIUS.toPx()
@@ -315,105 +389,136 @@ internal fun EditorTextRun(
         onTextLayout = { layout = it },
     )
         val textLayout = layout
-        if (textLayout != null) {
+        if (textLayout != null && focused && cursorRequester != null) {
             val mapping = transformed.offsetMapping
-            val density = LocalDensity.current
-            if (focused && cursorRequester != null) {
-                val cursor =
+            val cursor =
+                mapping
+                    .originalToTransformed(value.selection.min.coerceIn(0, value.text.length))
+                    .coerceIn(0, transformed.text.length)
+            val line = textLayout.getLineForOffset(cursor)
+            val top = textLayout.getLineTop(line)
+            val bottom = textLayout.getLineBottom(line)
+            if (bottom > top) {
+                Box(
+                    Modifier
+                        .offset { IntOffset(0, top.roundToInt()) }
+                        .fillMaxWidth()
+                        .height(with(density) { (bottom - top).toDp() })
+                        .onSizeChanged { cursorBoxSize = it }
+                        .bringIntoViewRequester(cursorRequester),
+                )
+            }
+        }
+      }
+      val textLayout = layout
+      if (textLayout != null) {
+        val mapping = transformed.offsetMapping
+        val lastOffset = transformed.text.length
+        val foldLabel = stringResource(R.string.action_fold)
+        val unfoldLabel = stringResource(R.string.action_unfold)
+        val checkLabel = stringResource(R.string.action_toggle_check)
+        val foldWidth = 18.dp
+        val foldWidthPx = with(density) { foldWidth.toPx() }
+        for (control in controls) {
+            if (control.hasChildren) {
+                val visual =
                     mapping
-                        .originalToTransformed(value.selection.min.coerceIn(0, value.text.length))
-                        .coerceIn(0, transformed.text.length)
-                val line = textLayout.getLineForOffset(cursor)
+                        .originalToTransformed(control.markerStart)
+                        .coerceIn(0, lastOffset)
+                val markerLeft = textLayout.getHorizontalPosition(visual, usePrimaryDirection = true)
+                val line = textLayout.getLineForOffset(visual)
                 val top = textLayout.getLineTop(line)
                 val bottom = textLayout.getLineBottom(line)
                 if (bottom > top) {
+                    val label = if (control.folded) unfoldLabel else foldLabel
                     Box(
                         Modifier
-                            .offset { IntOffset(0, top.roundToInt()) }
-                            .fillMaxWidth()
-                            .height(with(density) { (bottom - top).toDp() })
-                            .bringIntoViewRequester(cursorRequester),
-                    )
+                            .offset {
+                                IntOffset(
+                                    (gutterPx + markerLeft - foldWidthPx).roundToInt(),
+                                    top.roundToInt(),
+                                )
+                            }
+                            .size(
+                                foldWidth,
+                                with(density) { (bottom - top).toDp() },
+                            )
+                            .clickable(enabled = !readOnly, role = Role.Button) {
+                                onToggleFold(control.lineStart)
+                            }
+                            .semantics { contentDescription = label },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector =
+                                if (control.folded) {
+                                    Icons.Outlined.ChevronRight
+                                } else {
+                                    Icons.Outlined.ExpandMore
+                                },
+                            contentDescription = null,
+                            tint = FolioColors.OnSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                 }
             }
-            val foldLabel = stringResource(R.string.action_fold)
-            val unfoldLabel = stringResource(R.string.action_unfold)
-            val checkLabel = stringResource(R.string.action_toggle_check)
-            for (control in controls) {
-                var slot = 0
-                if (control.hasChildren) {
-                    val visual = mapping.originalToTransformed(control.markerStart) + slot
-                    controlSlotRect(textLayout, visual, includeTrailingSpace = false)?.let { rect ->
-                        val label = if (control.folded) unfoldLabel else foldLabel
-                        Box(
-                            Modifier
-                                .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
-                                .size(
-                                    with(density) { rect.width.toDp() },
-                                    with(density) { rect.height.toDp() },
+            val checked = control.checked
+            if (checked != null) {
+                val visual =
+                    mapping
+                        .originalToTransformed(control.markerStart)
+                        .coerceIn(0, lastOffset)
+                controlSlotRect(textLayout, visual, includeTrailingSpace = true)?.let { rect ->
+                    Box(
+                        Modifier
+                            .offset {
+                                IntOffset(
+                                    (gutterPx + rect.left).roundToInt(),
+                                    rect.top.roundToInt(),
                                 )
-                                .clickable(enabled = !readOnly, role = Role.Button) {
-                                    onToggleFold(control.lineStart)
-                                }
-                                .semantics { contentDescription = label },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector =
-                                    if (control.folded) {
-                                        Icons.Outlined.ChevronRight
-                                    } else {
-                                        Icons.Outlined.ExpandMore
-                                    },
-                                contentDescription = null,
-                                tint = FolioColors.OnSurfaceVariant,
-                                modifier = Modifier.size(16.dp),
+                            }
+                            .size(
+                                with(density) { rect.width.toDp() },
+                                with(density) { rect.height.toDp() },
                             )
-                        }
-                    }
-                    slot++
-                }
-                val checked = control.checked
-                if (checked != null) {
-                    val visual = mapping.originalToTransformed(control.markerStart) + slot
-                    controlSlotRect(textLayout, visual, includeTrailingSpace = true)?.let { rect ->
-                        Box(
-                            Modifier
-                                .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
-                                .size(
-                                    with(density) { rect.width.toDp() },
-                                    with(density) { rect.height.toDp() },
-                                )
-                                .toggleable(
-                                    value = checked,
-                                    enabled = !readOnly,
-                                    role = Role.Checkbox,
-                                ) {
-                                    toggleTaskText(value.text, control.markerStart)?.let { toggled ->
-                                        onValueChange(value.copy(text = toggled, composition = null))
-                                    }
+                            .toggleable(
+                                value = checked,
+                                enabled = !readOnly,
+                                role = Role.Checkbox,
+                            ) {
+                                toggleTaskText(value.text, control.markerStart)?.let { toggled ->
+                                    onValueChange(value.copy(text = toggled, composition = null))
                                 }
-                                .semantics { contentDescription = checkLabel },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector =
-                                    if (checked) {
-                                        Icons.Filled.CheckBox
-                                    } else {
-                                        Icons.Outlined.CheckBoxOutlineBlank
-                                    },
-                                contentDescription = null,
-                                tint = if (checked) FolioColors.Primary else FolioColors.Outline,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+                            }
+                            .semantics { contentDescription = checkLabel },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector =
+                                if (checked) {
+                                    Icons.Filled.CheckBox
+                                } else {
+                                    Icons.Outlined.CheckBoxOutlineBlank
+                                },
+                            contentDescription = null,
+                            tint = if (checked) FolioColors.Primary else FolioColors.Outline,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }
         }
+      }
     }
 }
+
+private data class CursorScroll(
+    val selection: Int,
+    val layout: TextLayoutResult?,
+    val scrollKey: Int,
+    val size: IntSize,
+)
 
 private data class ControlRect(
     val left: Float,
@@ -464,10 +569,35 @@ internal fun guideLines(items: List<Pair<Int, Int>>): Set<Int> {
     return out
 }
 
+/**
+ * A dashed guide connects a parent item to its next sibling at the same depth
+ * across the child block. The lines between them carry the parent's guide.
+ */
+internal data class DashedGuide(
+    val depth: Int,
+    val parentLine: Int,
+    val fromLine: Int,
+    val toLine: Int,
+)
+
+internal fun dashedGuides(items: List<Pair<Int, Int>>): List<DashedGuide> {
+    val out = ArrayList<DashedGuide>()
+    for (index in items.indices) {
+        val (depth, line) = items[index]
+        var next = index + 1
+        while (next < items.size && items[next].first > depth) next++
+        if (next == index + 1) continue
+        if (next < items.size && items[next].first == depth) {
+            out += DashedGuide(depth, line, items[index + 1].second, items[next - 1].second)
+        }
+    }
+    return out
+}
+
 /** Matches the reading view's quote bar: 3dp wide with 2dp rounded ends. */
 private val QUOTE_BAR_WIDTH = 3.dp
 private val QUOTE_BAR_RADIUS = 2.dp
-private val INDENTED_LIST_ITEM = Regex("""^([ \t]+)(?:[-*+]|\d{1,9}[.)])[ \t]+""")
+private val LIST_LINE = Regex("""^([ \t]*)(?:[-*+]|\d{1,9}[.)])[ \t]+""")
 
 /** A list line's source range, leading indent and source line. */
 private data class IndentGuideItem(

@@ -16,8 +16,8 @@ internal data class ListControl(
 ) {
     val isTask: Boolean get() = checked != null
 
-    /** Fold comes first, then the checkbox for a task. */
-    val iconCount: Int get() = (if (hasChildren) 1 else 0) + (if (isTask) 1 else 0)
+    /** Only a task's checkbox replaces its marker; the fold chevron sits in the left gutter. */
+    val iconCount: Int get() = if (isTask) 1 else 0
 }
 
 internal val TASK_ITEM = Regex("""^([ \t]*)([-*+])[ \t]+\[([ xX])\][ \t]*""")
