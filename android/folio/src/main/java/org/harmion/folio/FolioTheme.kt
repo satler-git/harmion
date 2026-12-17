@@ -23,11 +23,14 @@ object FolioColors {
     val PrimaryContainer = Color(0xFF4C3B78)
     val OnPrimaryContainer = Color(0xFFE9DDFF)
     val Outline = Color(0xFF8E8A9B)
-    /** Unresolved title links in the link panel: muted, with the row title used as its label. */
+    /** Unresolved title links in the link panel: muted gray, with the row title used as its label. */
     val MissingLink = Color(0xFF6A6577)
 
-    /** Unresolved title links in body text: further muted than the link panel. */
-    val MissingLinkBody = Color(0xFF55505F)
+    /**
+     * Unresolved title links in body text. Close to [BodyText] so the contrast
+     * against the surrounding prose stays low; the dashed underline marks them.
+     */
+    val MissingLinkBody = Color(0xFF9D9BA4)
     val OutlineVariant = Color(0xFF3A3746)
     val Hairline = Color(0x14FFFFFF)
     val BodyText = Color(0xFFDAD7E2)

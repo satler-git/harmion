@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Folio — 未作成リンクの色</title>
+<style>
+  :root {
+    --body: #dad7e2;
+    --bg: #101014;
+    --surface1: #1a1a20;
+    --surface2: #232330;
+    --on: #e8e6ec;
+    --onvar: #b9b5c6;
+    --primary: #d3bbff;
+    --outline: #8e8a9b;
+    --hairline: rgba(255,255,255,.08);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --missing-body: #9d9ba4;
+    --missing-panel: #6a6577;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #08080b; color: var(--on);
+    font-family: -apple-system, BlinkMacSystemFont, "Noto Sans JP", "Hiragino Sans", sans-serif;
+  }
+  .page { max-width: 1120px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 22px; margin: 0 0 18px; font-weight: 650; letter-spacing: -.01em; }
+  .layout { display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: 24px; align-items: start; }
+  @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
+  .card {
+    background: #121217; border: 1px solid #24222d; border-radius: 18px; padding: 16px;
+  }
+  .card + .card { margin-top: 14px; }
+  .card h2 { font-size: 12px; color: var(--onvar); margin: 0 0 12px; font-weight: 650; letter-spacing: .04em; }
+  .color-line { display: flex; align-items: center; gap: 10px; }
+  input[type=color] {
+    width: 46px; height: 42px; padding: 0; border: 1px solid #3a3746; border-radius: 10px;
+    background: transparent; cursor: pointer;
+  }
+  input[type=text] {
+    width: 110px; height: 42px; padding: 0 10px; border-radius: 10px;
+    border: 1px solid #3a3746; background: #1a1a20; color: var(--on);
+    font-family: var(--mono); font-size: 14px;
+  }
+  input[type=range] { width: 100%; margin-top: 14px; accent-color: var(--primary); }
+  .range-row { display: flex; justify-content: space-between; font-size: 11px; color: var(--outline); margin-top: 4px; }
+  .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; }
+  .metric { background: #1a1a20; border-radius: 10px; padding: 9px 10px; }
+  .metric .label { font-size: 10px; color: var(--outline); line-height: 1.4; }
+  .metric .value { font-size: 18px; font-weight: 650; font-family: var(--mono); margin-top: 2px; }
+  .metric .value small { font-size: 10px; font-weight: 400; color: var(--outline); }
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .preset {
+    display: flex; align-items: center; gap: 5px; padding: 4px 7px 4px 5px; border-radius: 8px;
+    border: 1px solid #2c2c3a; background: #1a1a20; color: var(--onvar);
+    font-family: var(--mono); font-size: 10px; cursor: pointer;
+  }
+  .preset:hover { border-color: #5a566c; color: var(--on); }
+  .swatch { width: 14px; height: 14px; border-radius: 4px; border: 1px solid rgba(255,255,255,.18); }
+  .snippet {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-top: 12px; padding: 9px 10px; border-radius: 10px; background: #1a1a20;
+    font-family: var(--mono); font-size: 11px; color: var(--onvar);
+  }
+  .snippet code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .snippet button {
+    flex: none; border: 1px solid #3a3746; background: #232330; color: var(--on);
+    border-radius: 7px; padding: 5px 8px; font-size: 11px; cursor: pointer;
+  }
+  .preview-title { font-size: 12px; color: var(--onvar); margin: 0 0 8px; font-weight: 650; letter-spacing: .04em; }
+  .preview-wrap + .preview-wrap { margin-top: 18px; }
+  .screen {
+    background: var(--bg); border: 1px solid #2b2936; border-radius: 20px; padding: 18px 18px 20px;
+    line-height: 26px;
+  }
+  .screen.surface { background: var(--surface1); }
+  .screen h3 { font-size: 24px; line-height: 32px; margin: 0 0 10px; font-weight: 700; color: var(--on); }
+  .screen p { margin: 0 0 6px; font-size: 15px; line-height: 26px; color: var(--body); }
+  .screen .small { font-size: 13px; line-height: 20px; color: var(--onvar); }
+  .resolved-link { color: var(--primary); text-decoration: underline; text-underline-offset: 3px; }
+  .missing-link {
+    color: var(--missing-body);
+    text-decoration: underline dashed;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+  }
+  .panel-missing { color: var(--missing-panel); }
+  .embed {
+    margin-top: 12px; border: 1px solid #3a3746; border-radius: 12px; overflow: hidden;
+  }
+  .embed-cap {
+    display: flex; align-items: center; justify-content: space-between; padding: 8px 12px;
+    border-bottom: 1px solid #2c2c3a; font-size: 12px; color: var(--on);
+  }
+  .embed-body { padding: 14px 12px; }
+  .embed-body h3 { font-size: 20px; margin: 0 0 8px; }
+  .quote {
+    display: flex; gap: 8px; margin: 6px 0 10px; font-size: 15px; line-height: 22px; color: var(--body);
+  }
+  .quote::before { content: ""; width: 3px; border-radius: 2px; background: #3a3746; flex: none; }
+  .panel-row { padding: 10px 0; border-bottom: 1px solid var(--hairline); }
+  .panel-row:last-child { border-bottom: 0; }
+  .panel-row .name { font-size: 16px; line-height: 22px; font-weight: 600; color: var(--on); }
+  .panel-row .name.missing { color: var(--missing-panel); font-weight: 600; }
+  .panel-row .excerpt { font-size: 13px; line-height: 20px; color: var(--onvar); margin-top: 3px; }
+  .panel-row .backlink-icon { display: inline-block; width: 10px; color: var(--onvar); margin-right: 6px; font-size: 12px; }
+  .hint { font-size: 11px; line-height: 1.5; color: var(--outline); margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>未作成リンクの色</h1>
+  <div class="layout">
+    <div>
+      <div class="card">
+        <h2>本文・読み取り面</h2>
+        <div class="color-line">
+          <input id="bodyColor" type="color" value="#9d9ba4" aria-label="本文の未作成リンク色">
+          <input id="bodyHex" type="text" value="#9d9ba4" spellcheck="false" aria-label="本文の未作成リンク色の16進">
+        </div>
+        <input id="mix" type="range" min="0" max="100" value="8" aria-label="本文色から背景色へ混ぜる">
+        <div class="range-row"><span>本文色 #dad7e2</span><span>背景 #101014</span></div>
+        <div class="metrics">
+          <div class="metric">
+            <div class="label">本文色との比</div>
+            <div class="value" id="vsBody">–</div>
+          </div>
+          <div class="metric">
+            <div class="label">背景との比</div>
+            <div class="value" id="vsBg">–</div>
+          </div>
+          <div class="metric">
+            <div class="label">パネル背景との比</div>
+            <div class="value" id="vsPanelBg">–</div>
+          </div>
+        </div>
+        <div class="presets" id="bodyPresets"></div>
+        <div class="snippet">
+          <code id="snippet">FolioColors.MissingLinkBody = Color(0xFF9D9BA4)</code>
+          <button id="copySnippet" type="button">コピー</button>
+        </div>
+        <div class="hint">本文色（白）との比を 1.00 に近づけるほど、通常の本文に近い見え方になります。</div>
+      </div>
+
+      <div class="card">
+        <h2>リンクパネル</h2>
+        <div class="color-line">
+          <input id="panelColor" type="color" value="#6a6577" aria-label="リンクパネルの未解決色">
+          <input id="panelHex" type="text" value="#6a6577" spellcheck="false" aria-label="リンクパネルの未解決色の16進">
+        </div>
+        <div class="metrics">
+          <div class="metric">
+            <div class="label">パネル背景との比</div>
+            <div class="value" id="panelVsBg">–</div>
+          </div>
+          <div class="metric">
+            <div class="label">本文色との比</div>
+            <div class="value" id="panelVsBody">–</div>
+          </div>
+          <div class="metric">
+            <div class="label">背景との比</div>
+            <div class="value" id="panelVsPage">–</div>
+          </div>
+        </div>
+        <div class="snippet">
+          <code id="panelSnippet">FolioColors.MissingLink = Color(0xFF6A6577)</code>
+          <button id="copyPanelSnippet" type="button">コピー</button>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="preview-wrap">
+        <div class="preview-title">本文・読み取り面</div>
+        <div class="screen">
+          <h3>LinkHost</h3>
+          <p><strong>Links</strong></p>
+          <p>
+            通常の本文テキスト。
+            <span class="resolved-link">解決済みリンク</span>
+            と
+            <span class="missing-link">未作成リンク</span>
+            が並ぶ行。
+          </p>
+          <p>未作成のタイトルが本文の中でどう目立つかを見るためのプレビュー。</p>
+          <div class="embed">
+            <div class="embed-cap"><span>EmbedMe</span><span>⋯</span></div>
+            <div class="embed-body">
+              <h3>Embed</h3>
+              <div class="quote">引用された一行</div>
+              <p>本文の段落。チェックリストや箇条書きの隣でも確認できる。</p>
+              <p>☐ Open task</p>
+              <p>☑ Done task</p>
+              <p>● Parent</p>
+              <p style="padding-left:18px">● Child one</p>
+              <p>
+                <span class="resolved-link">LinkHost</span>
+                と
+                <span class="missing-link">Ghost2</span>
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="preview-wrap">
+        <div class="preview-title">リンクパネル（Surface1 #1a1a20）</div>
+        <div class="screen surface">
+          <div class="panel-row">
+            <div class="name">解決済みのページ</div>
+            <div class="excerpt">本文の抜粋がここに入る。2行まで表示される。</div>
+          </div>
+          <div class="panel-row">
+            <div class="name missing">未作成のページ</div>
+            <div class="excerpt">未解決のリンクはタイトルを灰色にする。</div>
+          </div>
+          <div class="panel-row">
+            <div class="name"><span class="backlink-icon">↙</span>リンク元のページ</div>
+            <div class="excerpt">バックリンクの行だけにアイコンが付く。</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+  const BODY = '#dad7e2';
+  const BG = '#101014';
+  const PANEL_BG = '#1a1a20';
+  const PRESETS = ['#dad7e2','#cfcbda','#c9c5d4','#bfbbcb','#9d9ba4','#b9b5c6','#a8a4b8','#8e8a9b','#6a6577'];
+
+  const bodyColor = document.getElementById('bodyColor');
+  const bodyHex = document.getElementById('bodyHex');
+  const panelColor = document.getElementById('panelColor');
+  const panelHex = document.getElementById('panelHex');
+  const mix = document.getElementById('mix');
+  const root = document.documentElement;
+
+  function rgb(hex) {
+    const h = hex.replace('#','');
+    return [0,2,4].map(i => parseInt(h.slice(i,i+2),16));
+  }
+  function toHex(rgb) {
+    return '#' + rgb.map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2,'0')).join('');
+  }
+  function mixHex(a, b, t) {
+    const x = rgb(a), y = rgb(b);
+    return toHex(x.map((v,i) => v + (y[i]-v)*t));
+  }
+  function lin(v) {
+    v /= 255;
+    return v <= 0.04045 ? v/12.92 : Math.pow((v+0.055)/1.055, 2.4);
+  }
+  function lum(hex) {
+    const [r,g,b] = rgb(hex).map(lin);
+    return 0.2126*r + 0.7152*g + 0.0722*b;
+  }
+  function contrast(a, b) {
+    let x = lum(a), y = lum(b);
+    if (x < y) [x,y] = [y,x];
+    return (x + 0.05) / (y + 0.05);
+  }
+  function fmt(n) { return n.toFixed(2); }
+  function normalizeHex(value) {
+    const v = value.trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{6}$/.test(v)) return '#' + v.toLowerCase();
+    if (/^[0-9a-fA-F]{3}$/.test(v)) return '#' + v.split('').map(c => c+c).join('').toLowerCase();
+    return null;
+  }
+  function updateBody(hex, syncInputs = true, syncMix = true) {
+    hex = normalizeHex(hex) || '#9d9ba4';
+    root.style.setProperty('--missing-body', hex);
+    if (syncInputs) {
+      bodyColor.value = hex;
+      bodyHex.value = hex;
+    }
+    if (syncMix) {
+      const l = lum(hex), lb = lum(BODY), lg = lum(BG);
+      const t = Math.max(0, Math.min(1, (lb - l) / (lb - lg)));
+      mix.value = Math.round(t * 100);
+    }
+    document.getElementById('vsBody').textContent = fmt(contrast(hex, BODY));
+    document.getElementById('vsBg').textContent = fmt(contrast(hex, BG));
+    document.getElementById('vsPanelBg').textContent = fmt(contrast(hex, PANEL_BG));
+    const upper = hex.slice(1).toUpperCase();
+    document.getElementById('snippet').textContent = `FolioColors.MissingLinkBody = Color(0xFF${upper})`;
+    updatePresetStates();
+  }
+  function updatePanel(hex, syncInputs = true) {
+    hex = normalizeHex(hex) || '#6a6577';
+    root.style.setProperty('--missing-panel', hex);
+    if (syncInputs) {
+      panelColor.value = hex;
+      panelHex.value = hex;
+    }
+    document.getElementById('panelVsBg').textContent = fmt(contrast(hex, PANEL_BG));
+    document.getElementById('panelVsBody').textContent = fmt(contrast(hex, BODY));
+    document.getElementById('panelVsPage').textContent = fmt(contrast(hex, BG));
+    const upper = hex.slice(1).toUpperCase();
+    document.getElementById('panelSnippet').textContent = `FolioColors.MissingLink = Color(0xFF${upper})`;
+  }
+  function updatePresetStates() {
+    const current = bodyHex.value.toLowerCase();
+    for (const el of document.querySelectorAll('.preset')) {
+      el.style.borderColor = el.dataset.color === current ? '#d3bbff' : '#2c2c3a';
+    }
+  }
+  function buildPresets() {
+    const host = document.getElementById('bodyPresets');
+    for (const hex of PRESETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'preset';
+      btn.dataset.color = hex;
+      btn.innerHTML = `<span class="swatch" style="background:${hex}"></span>${hex} <span style="color:#8e8a9b">${fmt(contrast(hex, BODY))}</span>`;
+      btn.addEventListener('click', () => updateBody(hex));
+      host.appendChild(btn);
+    }
+  }
+  function copyText(text, button) {
+    const done = () => { const t = button.textContent; button.textContent = 'コピー済み'; setTimeout(() => { button.textContent = t; }, 1200); };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+    } else fallbackCopy(text, done);
+  }
+  function fallbackCopy(text, done) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch (_) {}
+    ta.remove();
+  }
+
+  bodyColor.addEventListener('input', () => updateBody(bodyColor.value, true, true));
+  bodyHex.addEventListener('input', () => { const n = normalizeHex(bodyHex.value); if (n) updateBody(n, false, true); });
+  bodyHex.addEventListener('blur', () => updateBody(bodyHex.value));
+  panelColor.addEventListener('input', () => updatePanel(panelColor.value));
+  panelHex.addEventListener('input', () => { const n = normalizeHex(panelHex.value); if (n) updatePanel(n, false); });
+  panelHex.addEventListener('blur', () => updatePanel(panelHex.value));
+  mix.addEventListener('input', () => {
+    const t = Number(mix.value) / 100;
+    updateBody(mixHex(BODY, BG, t), true, false);
+  });
+  document.getElementById('copySnippet').addEventListener('click', e => copyText(document.getElementById('snippet').textContent, e.currentTarget));
+  document.getElementById('copyPanelSnippet').addEventListener('click', e => copyText(document.getElementById('panelSnippet').textContent, e.currentTarget));
+
+  buildPresets();
+  updateBody(bodyColor.value, true, true);
+  updatePanel(panelColor.value, true);
+</script>
+</body>
+</html>
