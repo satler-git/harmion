@@ -17,6 +17,7 @@ pub mod owner;
 pub mod provisioning;
 pub mod query;
 pub mod replication;
+pub mod search;
 pub mod sshsig;
 pub mod storage;
 pub mod subscription;
@@ -57,6 +58,10 @@ pub enum Error {
     QueryExpired,
     QueryCapacity,
     QueryItemTooLarge,
+    SearchExpired,
+    SearchCapacity,
+    SearchTooBroad,
+    SearchUnavailable,
     ResponseTooLarge,
     ExportBusy,
     SubscriptionCapacity,

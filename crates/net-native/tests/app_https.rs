@@ -891,3 +891,365 @@ async fn verify_batch_body_limit(info: &ConnectionInfo, credential: &[u8; 32]) {
     drop(sender);
     task.abort();
 }
+
+#[tokio::test]
+async fn search_api_exposes_fields_pagination_and_validation_errors() {
+    use harmion_protocol::search::{
+        SearchCoverage, SearchCursor, SearchField, SearchSemanticState, SearchSource,
+    };
+    let identity = Identity {
+        cluster: ClusterId([11; 32]),
+        node: NodeId([12; 32]),
+        epoch: LogEpoch([13; 32]),
+    };
+    let mut db = SqliteStore::open(":memory:", identity).unwrap();
+    let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let store = SharedStore::new(db);
+    let tls = Arc::new(TlsIdentity::generate().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let info = ConnectionInfo {
+        version: 1,
+        cluster_id: hex(&identity.cluster.0),
+        node_id: hex(&identity.node.0),
+        certificate: hex(tls.certificate()),
+        endpoint: endpoint.clone(),
+        oauth_origin: None,
+    };
+    let registration = PeerRegistration {
+        signing_key: None,
+        cluster_root: None,
+        version: 2,
+        cluster_id: info.cluster_id.clone(),
+        node_id: info.node_id.clone(),
+        binding: PeerBinding::Https {
+            certificate: info.certificate.clone(),
+            endpoint,
+        },
+    };
+    let (stop, receiver) = watch::channel(false);
+    let server = tokio::spawn(app::serve(
+        listener,
+        store.clone(),
+        tls,
+        registration,
+        receiver,
+    ));
+    let client = Client::new(info.clone(), *admin.expose_bytes()).unwrap();
+    let capabilities = client.call("capabilities", &[]).await.unwrap();
+    assert_eq!(capabilities["search"], true);
+    assert_eq!(capabilities["search_max_page_items"], 32);
+    assert_eq!(capabilities["search_ttl_seconds"], 300);
+    assert_eq!(capabilities["search_max_active"], 64);
+    assert_eq!(capabilities["search_max_results"], 1_000_000);
+    assert_eq!(capabilities["search_max_fields"], 16);
+    assert_eq!(capabilities["search_max_terms"], 16);
+    assert_eq!(capabilities["search_max_text_bytes"], 1024);
+    assert!(
+        capabilities["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|method| method == "search")
+    );
+    let save = |id: u8, body: &str, title: &str| SaveRequest {
+        request_id: RequestId([id; 32]),
+        content_id: ContentId([id; 32]),
+        command: Command::Create {
+            fields: [
+                (Field::Body, Value::Body(body.into())),
+                (
+                    Field::Attribute {
+                        namespace: "wiki".into(),
+                        key: "title".into(),
+                    },
+                    Value::Attribute(AttributeValue::String(title.into())),
+                ),
+            ]
+            .into(),
+        },
+    };
+    client
+        .save(&save(1, "alpha beta plain", "Plain"))
+        .await
+        .unwrap();
+    client
+        .save(&save(2, "alpha beta body", "Alpha Title"))
+        .await
+        .unwrap();
+    client.save(&save(3, "Maße", "German")).await.unwrap();
+
+    let title = SearchField::Attribute {
+        namespace: "wiki".into(),
+        key: "title".into(),
+    };
+    let fields = [title.clone(), SearchField::Body];
+    let page = client
+        .search("alpha", Some(&fields), query::Condition::And(vec![]), 1)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, ContentId([2; 32]));
+    assert_eq!(page.items[0].fields.len(), 2);
+    assert_eq!(page.items[0].fields[0].field, title);
+    assert!(page.items[0].fields[0].matched);
+    assert_eq!(
+        page.items[0].fields[0].excerpt.as_deref(),
+        Some("Alpha Title")
+    );
+    assert_eq!(page.source, SearchSource::Node);
+    assert_eq!(page.coverage, SearchCoverage::All);
+    assert_eq!(page.semantic, SearchSemanticState::Unavailable);
+    let first_cursor = page.next.unwrap();
+    let tail = client.search_next(first_cursor, 10).await.unwrap();
+    assert_eq!(tail.items.len(), 1);
+    assert_eq!(tail.items[0].id, ContentId([1; 32]));
+    assert!(tail.next.is_none());
+    // Retrying a final page returns the same page while the cursor is valid.
+    assert_eq!(client.search_next(first_cursor, 10).await.unwrap(), tail);
+    assert!(matches!(
+        client.search_next(SearchCursor([9; 32]), 10).await,
+        Err(harmion_client::Error::Http(410))
+    ));
+
+    // Case folding through the HTTP path.
+    let folded = client
+        .search(
+            "MASSE",
+            Some(&[SearchField::Body]),
+            query::Condition::And(vec![]),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(folded.items.len(), 1);
+    assert_eq!(folded.items[0].id, ContentId([3; 32]));
+
+    // Missing/wrong credential is 401; a write-only app is 403.
+    let wrong = Client::new(info.clone(), [99; 32]).unwrap();
+    assert!(matches!(
+        wrong
+            .search("alpha", None, query::Condition::And(vec![]), 10)
+            .await,
+        Err(harmion_client::Error::Http(401))
+    ));
+    let reader_issued = client
+        .call(
+            "issue-app",
+            &serde_json::to_vec(&IssueAppRequest {
+                grants: GrantSpec {
+                    read: Some(FilterSpec::All),
+                    write: None,
+                    call: false,
+                    provide: false,
+                    provide_names: Vec::new(),
+                    manage_apps: false,
+                    manage_nodes: false,
+                },
+                expires_at: i64::MAX.to_string(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let reader = Client::new(
+        info.clone(),
+        unhex(reader_issued["credential"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    // The reader app can start its own search, but cannot use another app's cursor.
+    let reader_page = reader
+        .search("alpha", None, query::Condition::And(vec![]), 10)
+        .await
+        .unwrap();
+    assert_eq!(reader_page.items.len(), 2);
+    let foreign = reader.search_next(first_cursor, 10).await;
+    assert!(
+        matches!(foreign, Err(harmion_client::Error::Http(410))),
+        "foreign cursor result: {foreign:?}"
+    );
+    let writer_issued = client
+        .call(
+            "issue-app",
+            &serde_json::to_vec(&IssueAppRequest {
+                grants: GrantSpec {
+                    read: None,
+                    write: Some(FilterSpec::All),
+                    call: false,
+                    provide: false,
+                    provide_names: Vec::new(),
+                    manage_apps: false,
+                    manage_nodes: false,
+                },
+                expires_at: i64::MAX.to_string(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let writer = Client::new(
+        info,
+        unhex(writer_issued["credential"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        writer
+            .search("alpha", None, query::Condition::And(vec![]), 10)
+            .await,
+        Err(harmion_client::Error::Http(403))
+    ));
+
+    // Request validation and malformed codec input.
+    assert!(matches!(
+        client.call("search", &[0]).await,
+        Err(harmion_client::Error::Http(400))
+    ));
+    assert!(matches!(
+        client
+            .search("   ", None, query::Condition::And(vec![]), 10)
+            .await,
+        Err(harmion_client::Error::Http(400))
+    ));
+    assert!(matches!(
+        client
+            .search("alpha", Some(&[]), query::Condition::And(vec![]), 10)
+            .await,
+        Err(harmion_client::Error::Http(400))
+    ));
+    assert!(matches!(
+        client
+            .search("alpha", None, query::Condition::And(vec![]), 0)
+            .await,
+        Err(harmion_client::Error::Http(400))
+    ));
+    assert!(matches!(
+        client
+            .search("alpha", None, query::Condition::And(vec![]), 33)
+            .await,
+        Err(harmion_client::Error::Http(400))
+    ));
+    assert!(matches!(
+        client
+            .search(&"a".repeat(1025), None, query::Condition::And(vec![]), 10)
+            .await,
+        Err(harmion_client::Error::Http(400))
+    ));
+    assert!(matches!(
+        client
+            .search(
+                &(0..17)
+                    .map(|index| format!("x{index}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                None,
+                query::Condition::And(vec![]),
+                10
+            )
+            .await,
+        Err(harmion_client::Error::Http(400))
+    ));
+    let mut unique_fields = Vec::new();
+    for index in 0..=16 {
+        unique_fields.push(SearchField::Attribute {
+            namespace: "wiki".into(),
+            key: format!("k{index}"),
+        });
+    }
+    assert!(matches!(
+        client
+            .search(
+                "alpha",
+                Some(&unique_fields),
+                query::Condition::And(vec![]),
+                10
+            )
+            .await,
+        Err(harmion_client::Error::Http(400))
+    ));
+    for bad in [
+        SearchField::Attribute {
+            namespace: String::new(),
+            key: "title".into(),
+        },
+        SearchField::Attribute {
+            namespace: "wiki".into(),
+            key: String::new(),
+        },
+    ] {
+        assert!(matches!(
+            client
+                .search("alpha", Some(&[bad]), query::Condition::And(vec![]), 10)
+                .await,
+            Err(harmion_client::Error::Http(400))
+        ));
+    }
+    // Duplicate fields are removed before the 16-field limit is checked.
+    let duplicates = vec![SearchField::Body; 17];
+    client
+        .search(
+            "alpha",
+            Some(&duplicates),
+            query::Condition::And(vec![]),
+            10,
+        )
+        .await
+        .unwrap();
+
+    let missing = SearchField::Attribute {
+        namespace: "wiki".into(),
+        key: "missing".into(),
+    };
+    let page = client
+        .search(
+            "beta",
+            Some(&[missing, SearchField::Body]),
+            query::Condition::And(vec![]),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert!(!page.items[0].fields[0].matched);
+    assert!(page.items[0].fields[0].excerpt.is_none());
+
+    // The work budget maps to 429 search_too_broad.
+    let chunk = format!("{}x", "ab".repeat(49));
+    let mut big_body = String::with_capacity(300_000 + chunk.len());
+    while big_body.len() < 300_000 {
+        big_body.push_str(&chunk);
+    }
+    let big = SaveRequest {
+        request_id: RequestId([77; 32]),
+        content_id: ContentId([77; 32]),
+        command: Command::Create {
+            fields: [(Field::Body, Value::Body(big_body))].into(),
+        },
+    };
+    client.save(&big).await.unwrap();
+    assert!(matches!(
+        client
+            .search(&"ab".repeat(100), None, query::Condition::And(vec![]), 10)
+            .await,
+        Err(harmion_client::Error::Http(429))
+    ));
+
+    // Fixed-session capacity maps to 429 search_capacity.
+    let mut capacity_seen = false;
+    for _ in 0..70 {
+        match client
+            .search("alpha", None, query::Condition::And(vec![]), 1)
+            .await
+        {
+            Ok(_) => {}
+            Err(harmion_client::Error::Http(429)) => {
+                capacity_seen = true;
+                break;
+            }
+            Err(error) => panic!("unexpected search error: {error:?}"),
+        }
+    }
+    assert!(capacity_seen);
+
+    let _ = stop.send(true);
+    let _ = server.await;
+}

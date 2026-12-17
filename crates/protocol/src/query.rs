@@ -8,7 +8,7 @@ use harmion_domain::{AttributeKey, AttributeValue, Number};
 
 const MAGIC: &[u8; 4] = b"HQU\x01";
 const MAX_CONDITION_DEPTH: usize = 16;
-const MAX_QUERY_TERMS: usize = 128;
+pub(crate) const MAX_QUERY_TERMS: usize = 128;
 pub const MAX_QUERY_PAGE_ITEMS: u32 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +122,7 @@ fn debit(remaining: &mut usize, count: usize) -> Result<(), CodecError> {
     Ok(())
 }
 
-fn write_condition(
+pub(crate) fn write_condition(
     encoder: &mut Encoder,
     condition: &Condition,
     depth: usize,
@@ -167,7 +167,7 @@ fn write_condition(
     }
 }
 
-fn read_condition(
+pub(crate) fn read_condition(
     decoder: &mut Decoder<'_>,
     depth: usize,
     budget: &mut usize,

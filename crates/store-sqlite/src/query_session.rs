@@ -16,17 +16,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn initialize(sql: &Connection) -> Result<(), Error> {
     sql.execute_batch(
-        "CREATE TABLE query_sessions (
+        "CREATE TABLE IF NOT EXISTS query_sessions (
             session BLOB PRIMARY KEY NOT NULL CHECK(length(session)=32),
             app BLOB NOT NULL REFERENCES apps(app_id), expires_at INTEGER NOT NULL,
             version_refs INTEGER NOT NULL DEFAULT 0 CHECK(version_refs>=0));
-        CREATE INDEX query_expiry ON query_sessions(expires_at);
-        CREATE TABLE query_basis (
+        CREATE INDEX IF NOT EXISTS query_expiry ON query_sessions(expires_at);
+        CREATE TABLE IF NOT EXISTS query_basis (
             session BLOB NOT NULL REFERENCES query_sessions(session) ON DELETE CASCADE,
             content BLOB NOT NULL CHECK(length(content)=32),
             update_id BLOB NOT NULL REFERENCES accept_log(update_id),
             PRIMARY KEY(session,content,update_id));
-        CREATE TABLE query_cursors (
+        CREATE TABLE IF NOT EXISTS query_cursors (
             cursor BLOB PRIMARY KEY NOT NULL CHECK(length(cursor)=32),
             session BLOB NOT NULL REFERENCES query_sessions(session) ON DELETE CASCADE,
             after_content BLOB NOT NULL CHECK(length(after_content)=32),

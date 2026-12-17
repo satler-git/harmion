@@ -1,9 +1,7 @@
 //! SQLite projection and execution for collection queries.
 
 use crate::{db, fixed};
-use harmion_domain::{
-    AttributeValue, Content, ContentId, ContentSnapshot, FieldState, Graph, Life, Number,
-};
+use harmion_domain::{AttributeValue, ContentId, ContentSnapshot, FieldState, Graph, Life, Number};
 use harmion_node::{Error, access::Filter};
 use harmion_protocol::AppId;
 use harmion_protocol::query::{
@@ -38,11 +36,10 @@ pub(super) fn initialize(sql: &Connection) -> Result<(), Error> {
             content BLOB NOT NULL REFERENCES search_contents(content) ON DELETE CASCADE,
             namespace TEXT NOT NULL, name TEXT NOT NULL, value BLOB NOT NULL,
             PRIMARY KEY(content,namespace,name,value));
-        CREATE INDEX search_element ON search_elements(namespace,name,value,content);
-        CREATE VIRTUAL TABLE IF NOT EXISTS search_bodies USING fts5(
-            content UNINDEXED, title, body, tokenize='trigram');",
+        CREATE INDEX search_element ON search_elements(namespace,name,value,content);",
     )
-    .map_err(db)
+    .map_err(db)?;
+    super::search::initialize_fields(sql)
 }
 
 pub(super) fn initialize_version_refs(sql: &Connection, graph: &Graph) -> Result<(), Error> {
@@ -75,81 +72,17 @@ pub(super) fn initialize_version_refs(sql: &Connection, graph: &Graph) -> Result
     Ok(())
 }
 
-/// Creates the body index for a database that predates it.
-///
-/// `initialize` only runs for databases created by this version. A store that
-/// was created before the body index existed opens at the current schema
-/// version and never executes that path, so its writes would otherwise fail
-/// on the missing virtual table.
-pub(super) fn ensure_bodies(sql: &Connection) -> Result<(), Error> {
-    sql.execute_batch(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS search_bodies USING fts5(
-            content UNINDEXED, title, body, tokenize='trigram');",
-    )
-    .map_err(db)
-}
-
-/// Rebuilds the body index from the materialized graph.
-///
-/// The index is a projection, so replacing it wholesale is safe and also
-/// repairs entries left behind by an interrupted write.
-pub(super) fn backfill_bodies(sql: &Connection, graph: &Graph) -> Result<(), Error> {
-    sql.execute("DELETE FROM search_bodies", []).map_err(db)?;
-    let mut insert = sql
-        .prepare("INSERT INTO search_bodies(content,title,body) VALUES (?1,?2,?3)")
-        .map_err(db)?;
-    for id in graph.content_ids() {
-        let snapshot = graph.snapshot(id).ok_or(Error::CorruptLog)?;
-        let Some(content) = snapshot.visible_content() else {
-            continue;
-        };
-        insert
-            .execute(params![
-                harmion_protocol::hex(&id.0),
-                body_title(content),
-                content.body
-            ])
-            .map_err(db)?;
-    }
-    Ok(())
-}
-
-fn body_title(content: &Content) -> &str {
-    content
-        .attributes
-        .iter()
-        .find(|(key, _)| key.namespace == "wiki" && key.key == "title")
-        .and_then(|(_, value)| match value {
-            AttributeValue::String(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .unwrap_or("")
-}
-
 pub(super) fn put_projection(sql: &Connection, snapshot: &ContentSnapshot) -> Result<(), Error> {
     let id = snapshot.content.id.0;
+    super::search::remove_fields(sql, ContentId(id))?;
     sql.execute("DELETE FROM search_contents WHERE content=?1", [id])
         .map_err(db)?;
-    sql.execute(
-        "DELETE FROM search_bodies WHERE content=?1",
-        [harmion_protocol::hex(&id)],
-    )
-    .map_err(db)?;
     let Some(content) = snapshot.visible_content() else {
         return Ok(());
     };
     sql.execute(
         "INSERT INTO search_contents VALUES (?1,?2,?3)",
         params![id, snapshot.updated_at, conflict_state(snapshot)],
-    )
-    .map_err(db)?;
-    sql.execute(
-        "INSERT INTO search_bodies(content,title,body) VALUES (?1,?2,?3)",
-        params![
-            harmion_protocol::hex(&id),
-            body_title(content),
-            content.body
-        ],
     )
     .map_err(db)?;
     let mut basis = sql
@@ -203,7 +136,7 @@ pub(super) fn put_projection(sql: &Connection, snapshot: &ContentSnapshot) -> Re
             }
         }
     }
-    Ok(())
+    super::search::write_fields(sql, content)
 }
 
 /// Conflict state is internal, so a hidden kind conflict still counts.
@@ -264,58 +197,6 @@ pub(super) fn search(
         .prepare(&format!(
             "SELECT content FROM search_contents WHERE {constraints}
          {resume} ORDER BY content LIMIT ?"
-        ))
-        .map_err(db)?;
-    let mut rows = statement.query(params_from_iter(bindings)).map_err(db)?;
-    let mut matches = Vec::new();
-    while let Some(row) = rows.next().map_err(db)? {
-        matches.push(ContentId(fixed(row.get(0).map_err(db)?)?));
-    }
-    Ok(matches)
-}
-
-/// Full-text match over bodies and titles (search.md §11). Three or more
-/// characters use the FTS5 trigram index; shorter queries fall back to a
-/// case-folded substring scan. Conditions and the Read Filter apply in the same
-/// statement, and the result is ordered by Content ID for the cursor.
-pub(super) fn search_text(
-    sql: &Connection,
-    text: &str,
-    condition: &Condition,
-    read: &Filter,
-    after: Option<ContentId>,
-    limit: u32,
-) -> Result<Vec<ContentId>, Error> {
-    let query = text.trim();
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (constraints, mut bindings) = search_constraints(condition, read, None)?;
-    let needle = query.to_lowercase();
-    let text_match = if query.chars().count() >= 3 {
-        bindings.push(Value::Text(format!("\"{}\"", query.replace('"', "\"\""))));
-        "lower(hex(content)) IN (SELECT lower(content) FROM search_bodies
-            WHERE search_bodies MATCH ?)"
-            .to_string()
-    } else {
-        bindings.push(Value::Text(needle.clone()));
-        bindings.push(Value::Text(needle));
-        "lower(hex(content)) IN (SELECT lower(content) FROM search_bodies
-            WHERE instr(lower(body), ?) > 0 OR instr(lower(title), ?) > 0)"
-            .to_string()
-    };
-    let resume = if let Some(after) = after {
-        bindings.push(Value::Blob(after.0.to_vec()));
-        "AND content > ?"
-    } else {
-        ""
-    };
-    bindings.push(Value::Integer(i64::from(limit)));
-    let mut statement = sql
-        .prepare(&format!(
-            "SELECT content FROM search_contents
-             WHERE ({constraints}) AND ({text_match})
-             {resume} ORDER BY content LIMIT ?"
         ))
         .map_err(db)?;
     let mut rows = statement.query(params_from_iter(bindings)).map_err(db)?;
@@ -509,117 +390,5 @@ mod tests {
                 assert_eq!(decimal_key(left).cmp(&decimal_key(right)), left.cmp(right));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod search_tests {
-    use super::*;
-    use harmion_domain::{
-        AttributeKey, ClusterId, Content, ContentId, ContentSnapshot, Graph, Life,
-    };
-    use rusqlite::Connection;
-
-    fn snapshot(id: u8, title: &str, body: &str) -> ContentSnapshot {
-        ContentSnapshot {
-            content: Content {
-                id: ContentId([id; 32]),
-                body: body.into(),
-                attributes: [(
-                    AttributeKey {
-                        namespace: "wiki".into(),
-                        key: "title".into(),
-                    },
-                    AttributeValue::String(title.into()),
-                )]
-                .into(),
-                kinds: Default::default(),
-            },
-            life: Life::Live,
-            created_at: 0,
-            updated_at: 0,
-            basis: Default::default(),
-            fields: Default::default(),
-        }
-    }
-
-    fn database() -> Connection {
-        let sql = Connection::open_in_memory().unwrap();
-        sql.execute_batch(
-            "CREATE TABLE accept_log(seq INTEGER PRIMARY KEY, update_id BLOB UNIQUE, bytes BLOB, digest BLOB);",
-        )
-        .unwrap();
-        initialize(&sql).unwrap();
-        initialize_version_refs(&sql, &Graph::new(ClusterId([0; 32]))).unwrap();
-        sql
-    }
-
-    fn ids(found: Vec<ContentId>) -> Vec<u8> {
-        found.into_iter().map(|id| id.0[0]).collect()
-    }
-
-    #[test]
-    fn search_text_matches_titles_bodies_and_short_queries() {
-        let sql = database();
-        put_projection(&sql, &snapshot(1, "Alpha Page", "")).unwrap();
-        put_projection(&sql, &snapshot(2, "Notes", "alpha in body")).unwrap();
-        put_projection(&sql, &snapshot(3, "Unrelated", "zzz")).unwrap();
-        let all = Condition::And(Vec::new());
-
-        assert_eq!(
-            ids(search_text(&sql, "alpha", &all, &Filter::All, None, 10).unwrap()),
-            vec![1, 2]
-        );
-        assert_eq!(
-            ids(search_text(&sql, "alp", &all, &Filter::All, None, 10).unwrap()),
-            vec![1, 2]
-        );
-        assert_eq!(
-            ids(search_text(&sql, "al", &all, &Filter::All, None, 10).unwrap()),
-            vec![1, 2]
-        );
-        assert_eq!(
-            ids(search_text(&sql, "zzz", &all, &Filter::All, None, 10).unwrap()),
-            vec![3]
-        );
-        assert!(
-            search_text(&sql, "nomatch", &all, &Filter::All, None, 10)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn search_text_respects_the_kind_condition() {
-        let sql = database();
-        put_projection(&sql, &snapshot(1, "Alpha", "")).unwrap();
-        let condition = Condition::Kind("daily".into());
-        assert!(
-            search_text(&sql, "alpha", &condition, &Filter::All, None, 10)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn search_text_orders_and_pages_by_content_id() {
-        let sql = database();
-        put_projection(&sql, &snapshot(2, "Two alpha", "")).unwrap();
-        put_projection(&sql, &snapshot(1, "One alpha", "")).unwrap();
-        let all = Condition::And(Vec::new());
-        assert_eq!(
-            ids(search_text(&sql, "alpha", &all, &Filter::All, None, 1).unwrap()),
-            vec![1]
-        );
-        let second = search_text(
-            &sql,
-            "alpha",
-            &all,
-            &Filter::All,
-            Some(ContentId([1; 32])),
-            1,
-        )
-        .unwrap();
-        assert_eq!(ids(second), vec![2]);
     }
 }

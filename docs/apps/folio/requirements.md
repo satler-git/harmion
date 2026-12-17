@@ -2,9 +2,9 @@
 
 状態: 要件
 対象: Harmion 上で動く最初の実用アプリ「Folio」（Desktop と Android）
-最終更新: 2026-11-30
+最終更新: 2026-12-17
 正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)
-関連: [実装状況](status.md) / [現時点の仕様](../../core/requirements.md) / [App API](../../core/app-api.md) / [Interpreter v1](../../../contracts/interpreter-v1.md) / [標準検索の草案](../../core/search.md) / [Architecture](../../core/architecture.md)
+関連: [実装状況](status.md) / [現時点の仕様](../../core/requirements.md) / [App API](../../core/app-api.md) / [Interpreter v1](../../../contracts/interpreter-v1.md) / [標準検索](../../core/search.md) / [Architecture](../../core/architecture.md)
 
 この文書は v1 の要件を持つ。決定は roadmap の ID（`D-`）で参照し、いま何が動くかは [status.md](status.md) に置く。日付入りの改訂注記がある節は、注記を優先する。
 
@@ -644,18 +644,17 @@ flowchart LR
 ## 12. 検索・索引の要件
 
 - 検索は**ノードの1実装**に寄せる（D-25・C-10）。Folio は条件を渡し、端末内に検索索引を持たない。オフラインで読むための購読キャッシュは持つが、そこから検索索引を作らない（[core/search.md](../../core/search.md#8-実装形態-1つの契約ノードの1実装)）。
-- 対象は `title`、`aliases`、本文（リンク・埋め込みの式を含む）、スニペットの本文と `format` / `language` / kinds。`tags` は D-38 で使わない。取り込みで展開された内容と解釈結果は既定で索引しない（重複・古い結果を避ける）。索引する場合は設定で明示する。
-- ページとスニペットを区別して検索できる。既定は両方、ページ一覧は `type=page` のみ。format / language / kind で絞り込める。
-- 日本語の部分一致を扱う。ノードの FTS5 trigram と、2文字語の部分一致フォールバックを使う（C-10）。
-- NFKC 正規化、大小文字の畳み込み、全角半角の同一視を行う。索引と検索で同じ正規化を使う。
-- 順位はタイトル・別名の一致を本文より重視し、次に更新時刻で決める。同順位は Content ID で決定的にする。結果は取得元と網羅性（ノード全体 / 購読範囲）を含む。
-- 抜粋は一致箇所の周辺を返し、ハイライトする。
-- 索引は派生データ。バージョン・トークナイザ設定を保存し、不一致なら再構築する。破棄しても本文は失われない。
-- 購読の upsert / remove で差分更新する。権限変更で読めなくなった内容は索引から削除する。
+- 検索対象の欄は API の `fields` で指定する。Folio はページ検索で `wiki.title`・`wiki.aliases`・本文を指定し、スニペット検索では `wiki.name`・`wiki.format`・`wiki.language`・本文を指定する。ノードは `wiki.title` を特別扱いしない。`tags` は D-38 で使わない。取り込みで展開された内容と解釈結果は既定で索引しない（重複・古い結果を避ける）。
+- ページとスニペットを区別して検索できる。検索結果の種別の既定は両方で、ページ一覧は kind の条件でページだけに絞る。format / language / kind などの絞り込みは `filter` に Query 条件を渡す。ページ検索の既定の `fields` は `wiki.title`・`wiki.aliases`・本文をこの順で指定する（API の `fields` 省略時の `body` のみとは別に、Folio が明示送信する）。スニペット検索は `wiki.name`・`wiki.format`・`wiki.language`・本文を指定し、format / language / kind の絞り込みは `fields` ではなく `filter` の条件で行う。
+- 複数語は空白区切りの AND で、日本語の部分一致（2文字語を含む）と NFKC・大小文字の正規化、文字レベルの typo 許容に従う（[core/search.md](../../core/search.md#3-一致と順位)）。読み替え・同音異義・類義語は扱わない。
+- 順位は標準検索の規則に従う。Folio は `fields` の先頭に `wiki.title` と `wiki.aliases` を置き、タイトル・別名の一致を本文より上位にする。完全な部分一致は typo 一致より上位にし、欄ごとの語数、全欄の一致回数、最終編集時刻、Content ID の順で決定的にする。結果は取得元と網羅性を含める。
+- 結果は指定した欄ごとの抜粋を返し、表示に必要な文字列属性も `fields` から受け取る。一致箇所をハイライトする。
+- 索引は派生データ。索引形式バージョン・行数・FTS5 設定を保存し、起動時に表・列・FTS5 設定・メタデータ・行数・FTS5 整合性の不整合や破損を検出して検索表を全再構築する。破棄しても本文は失われない。トークナイザは SQLite FTS5 の固定設定で、表記の正規化（NFKC と Unicode ケースフォールド）はノード実装が行う。旧 trigram 本文索引は使用しない。
+- 購読の upsert / remove とローカル保存・同期受信を、ノードの索引への差分更新と同じトランザクションで扱う。権限変更は検索時の Read Filter で反映する。
 - バックリンク、埋め込み元、スニペットの使用箇所の索引も同様に差分更新する。
 - セマンティック検索は v1 では扱わない（D-44）。Interpreter の埋め込み Provider として将来検討する。
 
-> **現状**: C-10 が入るまでは、Desktop GUI と Android が読み込み済み Content に対してローカル検索する。これは移行中の実装で、目標ではない（[status.md](status.md#4-android)）。
+> **現状**: ノードの `search` API・SQLite FTS5 n-gram 索引・App HTTPS・Rust SDK は実装済み（2026-12-18、C-10）。Desktop GUI と Android は接続が終わるまで読み込み済み Content に対してローカル検索する。これは移行中の実装で、目標ではない（[status.md](status.md#4-android)）。
 
 ## 13. エクスポート・インポート
 
@@ -731,7 +730,7 @@ wiki-export/
 |---|---|---|
 | 複数 Content の原子的更新がない | ホストと埋め込み先を一度に保存できない | バッチ受理（全却下）を入れる（C-8、D-18）。それまでは Content 単位で保存し、部分失敗を表示する |
 | バイナリ保存がない | 画像・PDF を添付できない | 画像は C-9 で CAS に置く（D-20・D-22・D-27）。PDF は対象外。外部 URL も使える |
-| アプリ向け `Search` がない（草案） | 全文検索をノードでできない | ノードに `search` を足す（C-10）。それまでは購読範囲のローカル検索で回避する |
+| アプリ向け `Search` がない（ノード API は実装済み・Folio 未接続） | 全文検索をノードでできない | ノードの `search`（C-10）。Folio が接続するまでは購読範囲のローカル検索で回避する |
 | 共通祖先の取得が所有者専用 | 3-way マージができない | 2-way の差分を見せ、解決はノードアプリで行う（D-42） |
 | 過去版の取得 API がない | 履歴・タイムトラベルができない | ローカル下書きのみ。履歴は Could |
 | provider の service activation がない | 埋め込みのたびに手動起動が要る | unavailable 表示と起動案内。将来要望 |
@@ -770,7 +769,7 @@ wiki-export/
 | Q12 | ページ階層 | フラット。ツリーは Could。タグは持たない（D-38） | 決定 |
 | Q13 | リンクの正規形 | Content ID へ正規化 | 決定（実装済み） |
 | Q14 | 競合 UX | ノードアプリの競合画面で解決。アプリは解決 UI を持たない（D-42・C-11） | 決定 |
-| Q15 | 検索実装 | ノードの SQLite FTS5 trigram＋短語フォールバック。端末内の索引は持たない（D-25） | 決定 |
+| Q15 | 検索実装 | ノードの SQLite FTS5 bigram/unigram 転置索引と候補検証（索引は派生データ）。端末内の索引は持たない（D-25・D-48） | 決定（ノード実装済み、Folio 接続は C-10） |
 | Q16 | 配布形態 | `wiki` バイナリ＋GUI＋Neovim プラグイン | 未決 |
 | Q17 | Android UI | Compose。Desktop と同じ文書モデルを Folio 専用の UniFFI（`crates/folio-ffi`）経由で使う | 決定（実装済み） |
 | Q18 | 複数 Folio | `wiki/workspace` 属性＋フィルタ（権限境界ではない） | 未決 |
@@ -797,7 +796,7 @@ wiki-export/
 | MS2.5 | LSP MVP: `wiki-lsp`、仮想 URI、diagnostics / definition / references / completion / hover | 済 |
 | MS3 | 編集可能な埋め込み、`!` フェンス、正規形、kinds | `!` フェンスと正規形は済。埋め込みのその場編集は Android 実装済み。Desktop は W-9 |
 | MS4 | Interpreter: ストリーミング入力、query 変換、call、表示、キャッシュ、Folio provider | 済（Android の結果表示を除く） |
-| MS5 | 検索・索引 | 一部（ノードの FTS5 索引は済。`search` API は C-10） |
+| MS5 | 検索・索引 | 一部（ノードの `search` API・FTS5 n-gram 索引・Rust SDK は実装済み。Folio の接続が C-10） |
 | MS6 | オフライン・エクスポート・インポート | 一部（エクスポートとキャッシュは済。ノード import は W-1a） |
 | MS7 | 仕上げ: スニペット一覧、使用箇所、設定、アクセシビリティ、UIの磨き込み | 一部（[status.md](status.md) の残り） |
 | MS8 | Android ノード＋Folio アプリ | 済（[android/folio](../../../android/folio)） |

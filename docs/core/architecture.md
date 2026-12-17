@@ -250,6 +250,7 @@ workers-rsで必要なSQL transaction境界を表せない場合は、薄いJS/T
 - 端末の保存はSQLite＋rusqliteを選ぶ。bundledでSQLiteを同梱する案とし、nativeではDB専用スレッドで短い同期トランザクションを実行する。
 - CloudflareはSQLite-backed Durable ObjectsのSQL APIを使う。rusqliteで別DBを作らず、DO固有のtransaction adapterを実装する。
 - 初期は正本、再構築可能な現在値・索引、OAuth等のローカル状態をノードDB内の別テーブルへ格納する。同期するレコードを明示し、DBファイル全体を同期しない。ノード秘密鍵は別途OS・実行環境に適した保管方法を選ぶ。
+- 一時的な固定結果・カーソルのうち、Search はノードプロセスのメモリだけに置く（購読状態と同じ）。検索語と検索結果を durable な DB に書く理由はないため、再起動でカーソルを失効させる。Query は固定結果の版参照と編集トークンの basis を Content 更新と同じトランザクションで確定し、再起動をまたいで返す必要があるため SQLite に置く。保存するのは Content ID・版ID・カーソルと、アプリID・期限・版参照数・カーソル位置などの管理情報だけで、条件 AST は保存しない。Query の一時セッション表はバックアップに含めず、Search にはセッション表自体がない。既存の Query の DB セッションは代償（読み取り時の書き込み）を伴うので、Search の前例にはしない。
 - 共通の保存契約は、型付きQuery条件、Read Filter、固定スナップショット、順序・ページングの意味を定める。native SQLiteでのパラメータ付きSQLと索引、Durable Objectsでの検索方法とトランザクションは、それぞれの保存アダプタが実装する。通常表示の検索用データは更新の受理と同じトランザクションで反映する。
 - 検索APIでは、保存側で候補の絞り込みとページ取得を行う。単一Contentを評価するRustの実装を参照に、各アダプタで同じ比較ケースを検証する。不在とnull、正確な10進数、配列、Read Filter、時刻境界を含める。
 

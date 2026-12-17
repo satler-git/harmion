@@ -36,6 +36,7 @@ struct RequestContext<S> {
     identity: Arc<crate::NativeTransport>,
     registration: PeerRegistration,
     subscriptions: Arc<crate::subscriptions::Service>,
+    searches: Arc<harmion_node::search::Sessions>,
     interpreter: Arc<Service>,
     export_slot: Arc<Semaphore>,
     /// Bounds request processing, not idle connections: a client that opens a
@@ -83,6 +84,7 @@ pub async fn serve_with_transport<S: Store + Send + 'static>(
         identity: identity.clone(),
         registration,
         subscriptions: Arc::new(crate::subscriptions::Service::new()),
+        searches: Arc::new(harmion_node::search::Sessions::default()),
         interpreter,
         export_slot: Arc::new(Semaphore::new(1)),
         request_slots: Arc::new(Semaphore::new(REQUEST_LIMIT)),
@@ -203,6 +205,12 @@ fn failure(error: Error) -> Response<Body> {
         Error::Node(N::TokenExpired) => (StatusCode::GONE, "token_expired"),
         Error::Node(N::QueryExpired) => (StatusCode::GONE, "query_expired"),
         Error::Node(N::QueryCapacity) => (StatusCode::TOO_MANY_REQUESTS, "query_capacity"),
+        Error::Node(N::SearchExpired) => (StatusCode::GONE, "search_expired"),
+        Error::Node(N::SearchCapacity) => (StatusCode::TOO_MANY_REQUESTS, "search_capacity"),
+        Error::Node(N::SearchTooBroad) => (StatusCode::TOO_MANY_REQUESTS, "search_too_broad"),
+        Error::Node(N::SearchUnavailable) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "search_unavailable")
+        }
         Error::Node(N::ExportBusy) => (StatusCode::TOO_MANY_REQUESTS, "export_busy"),
         Error::Node(N::OAuthCapacity) => (StatusCode::TOO_MANY_REQUESTS, "oauth_capacity"),
         Error::Node(N::SubscriptionCapacity) => {
@@ -1030,6 +1038,7 @@ async fn dispatch<S: Store + Send + 'static>(
         return Ok(json!({"approved":true}));
     }
     let signer = identity.membership_signer.clone();
+    let searches = context.searches.clone();
     let local_save = store.local_save.clone();
     let changes = store.changes.clone();
     let oauth = store.oauth.get().cloned();
@@ -1077,6 +1086,44 @@ async fn dispatch<S: Store + Send + 'static>(
                 };
                 let items: Vec<_> = page.items.iter().map(|item| read_view_json(item, mode.edit_tokens)).collect();
                 Ok(json!({"items":items,"next":page.next.map(|cursor| hex(&cursor.0))}))
+            },
+            "search" => {
+                use harmion_protocol::search::{
+                    SearchCoverage, SearchPage, SearchRequest, SearchSemanticState, SearchSource,
+                    decode_request, page_json,
+                };
+                let page = match decode_request(&body)? {
+                    SearchRequest::Start {
+                        text,
+                        fields,
+                        condition,
+                        limit,
+                    } => harmion_node::search::start(
+                        &searches,
+                        s,
+                        &mut host,
+                        &credential,
+                        &text,
+                        fields.as_deref(),
+                        &condition,
+                        limit,
+                    )?,
+                    SearchRequest::Next { cursor, limit } => harmion_node::search::next(
+                        &searches,
+                        s,
+                        &mut host,
+                        &credential,
+                        cursor,
+                        limit,
+                    )?
+                };
+                Ok(page_json(&SearchPage {
+                    items: page.items,
+                    next: page.next,
+                    source: SearchSource::Node,
+                    coverage: SearchCoverage::All,
+                    semantic: SearchSemanticState::Unavailable,
+                }))
             },
             "apps" => {
                 let apps = application::list_apps(s, &credential, host.now_micros())?;
@@ -1190,10 +1237,10 @@ async fn dispatch<S: Store + Send + 'static>(
                     },
                     "permissions" => json!(GrantSpec::from(permissions)),
                     _ => {
-                        let mut methods = vec!["save-batch","original-open","original-prepare","original-commit","get","query","apps","subscribe","resume","unsubscribe","export","conflicts","inspect","merge-input","save","identity","permissions","capabilities","members","approve","provision-manifest","join","join-recovery","retire","confirm-retirement","dismiss-retirement","trust-recovery-peer","sync","issue-app","change-grants","revoke-self","interpreter-list","interpreter-describe","interpreter-register","interpreter-approve","interpreter-call","interpreter-call-stream","interpreter-cancel"];
+                        let mut methods = vec!["save-batch","original-open","original-prepare","original-commit","get","query","search","apps","subscribe","resume","unsubscribe","export","conflicts","inspect","merge-input","save","identity","permissions","capabilities","members","approve","provision-manifest","join","join-recovery","retire","confirm-retirement","dismiss-retirement","trust-recovery-peer","sync","issue-app","change-grants","revoke-self","interpreter-list","interpreter-describe","interpreter-register","interpreter-approve","interpreter-call","interpreter-call-stream","interpreter-cancel"];
                         methods.extend(["metrics", "sync-status", "owner-status", "owner-challenge", "owner-enroll", "owner-revoke", "owner-recover", "owner-rotate-recovery", "owner-enforce"]);
                         if oauth.is_some() { methods.extend(["oauth-register","oauth-consent","oauth-preview"]); }
-                        json!({"version":1,"save_batch_v1":true,"oauth":oauth.is_some(),"query":true,"subscriptions":true,
+                        json!({"version":1,"save_batch_v1":true,"oauth":oauth.is_some(),"query":true,"search":true,"subscriptions":true,
                         "interpreter":true,
                         "interpreter_contract_version":harmion_protocol::interpreter::CONTRACT_VERSION,
                         "interpreter_stream_input_version":harmion_protocol::interpreter::STREAM_INPUT_VERSION,
@@ -1209,6 +1256,13 @@ async fn dispatch<S: Store + Send + 'static>(
                         "query_ttl_seconds":harmion_node::query::QUERY_TTL_MICROS / 1_000_000,
                         "query_max_active":harmion_node::query::MAX_ACTIVE_QUERIES,
                         "query_max_version_refs":harmion_node::query::MAX_QUERY_VERSION_REFS,
+                        "search_max_page_items":harmion_protocol::search::MAX_SEARCH_PAGE_ITEMS,
+                        "search_ttl_seconds":harmion_node::search::SEARCH_TTL_MICROS / 1_000_000,
+                        "search_max_active":harmion_node::search::MAX_ACTIVE_SEARCHES,
+                        "search_max_results":harmion_node::search::MAX_SEARCH_RESULTS,
+                        "search_max_fields":harmion_protocol::search::MAX_SEARCH_FIELDS,
+                        "search_max_terms":harmion_protocol::search::MAX_SEARCH_TERMS,
+                        "search_max_text_bytes":harmion_protocol::search::MAX_SEARCH_TEXT_BYTES,
                         "subscription_max_active":harmion_node::subscription::MAX_SUBSCRIPTIONS,
                         "subscription_max_visible":harmion_node::subscription::MAX_VISIBLE_CONTENTS,
                         "subscription_retained_changes":harmion_node::storage::MAX_RETAINED_CHANGES,
@@ -1259,6 +1313,43 @@ mod response_tests {
         assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let bytes = oversized.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(bytes.as_ref(), br#"{"error":"response_too_large"}"#);
+    }
+
+    #[tokio::test]
+    async fn search_errors_map_to_their_documented_http_status() {
+        for (error, status, code) in [
+            (
+                harmion_node::Error::SearchExpired,
+                StatusCode::GONE,
+                "search_expired",
+            ),
+            (
+                harmion_node::Error::SearchCapacity,
+                StatusCode::TOO_MANY_REQUESTS,
+                "search_capacity",
+            ),
+            (
+                harmion_node::Error::SearchTooBroad,
+                StatusCode::TOO_MANY_REQUESTS,
+                "search_too_broad",
+            ),
+            (
+                harmion_node::Error::SearchUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "search_unavailable",
+            ),
+            (
+                harmion_node::Error::ResponseTooLarge,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "response_too_large",
+            ),
+        ] {
+            let response = failure(error.into());
+            assert_eq!(response.status(), status);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Json = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body, json!({"error": code}));
+        }
     }
 
     #[tokio::test]

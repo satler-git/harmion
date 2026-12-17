@@ -1,9 +1,9 @@
 # Folio の実装状況
 
-状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-17
+状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-18
 正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)、[apps/wiki-lsp](../../../apps/wiki-lsp)、[apps/wiki/nvim](../../../apps/wiki/nvim)
 
-Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は閲覧と外部 Neovim での編集、Android は本文と取り込み先のその場編集（全ページエディタ）まで実装済み。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は Desktop の領域編集（W-9）、原子保存（C-8・W-10）、購読の追従（W-4）、標準検索 API（C-10）。
+Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は閲覧と外部 Neovim での編集、Android は本文と取り込み先のその場編集（全ページエディタ）まで実装済み。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は Desktop の領域編集（W-9）、原子保存（C-8・W-10）、購読の追従（W-4）、標準検索 API へのアプリ接続（C-10）。ノードの検索 API と索引は実装済みで、Folio の接続が残っている。
 
 この文書が Folio の実装状況の唯一の場所。要件は [requirements.md](requirements.md)、Desktop の設計は [design.md](design.md)、Android の設計は [android-design.md](android-design.md)、取り込みと合成の整理は [composition.md](composition.md)、デイリーは [daily-note.md](daily-note.md) を参照する。
 
@@ -47,7 +47,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - `!` フェンスは保存時に snippet へ抽出し、ホストを正規形へ置き換える。`save --auto-convert` は複数のフェンスを順に処理する。
 - `wiki/backlinks` / `wiki/outline` / `wiki/transclude` をローカル provider として実装。プラットフォームへの登録は接続時に別途行う。
 - OAuth の統合接続、refresh token のローテーション、`<node>/credentials.json`（0600）への保存。`serve --node` はノードのスナップショットを使い、`save` は本文が変わっていないときだけ通す。
-- 検索は読み込み済み Content に対する SQLite FTS5（trigram・NFKC）。ノード側にも本文とタイトルの FTS5 索引が入ったが、App API の `search` は未公開（C-10）。
+- 検索は読み込み済み Content に対する SQLite FTS5（trigram・NFKC）。ノードの `search` は SQLite FTS5 の bigram/unigram 転置索引とメモリ上の検索セッションで本文と文字列属性を検索できる（2026-12-18、C-10）。Folio はまだローカル検索のまま。
 - 64 unit + 3 socket integration テストが通る（2026-11-29）。
 - 既存4ソースの一回限りの移行は [`apps/notes-import`](../../../apps/notes-import) で完了した（W-1b）。停止した `main` へ1030ページ・106画像を取り込んだ。`wiki-server import` の node 対応（W-1a）は別に残る。
 - 制約:
@@ -177,7 +177,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - 本文の版 ID `body_update_id` を保存結果の `update_id` と照合する。旧ノードはこのフィールドを返さないため、`updated_at` と送信済み本文でフォールバックする。`updated_at` は表示用で因果順序ではない（要件 3.1）。
 - 結果不明の本文保存は、プロセス内で同じ request_id の再送を行い、receipt を回収してから次の本文を送る。回収できない間は下書きを保持し、保存失敗として表示する。プロセス終了をまたぐ回収、画像付き保存、一括保存は対象外。
 - 他端末で削除された、または読み取り権限を失ったページは購読から消える。編集画面は閉じるが、端末の下書きは消さない（ノードが受理していない編集は復元できず、競合画面にも出ない。[android-design §11](android-design.md#11-競合オフライン)）。ページが再び読めるようになったときだけ再送する。
-- 検索は購読範囲のローカル検索。ノードの `search` は未接続（C-10）。Query 相当のフィルター（§24）は無い。
+- 検索は購読範囲のローカル検索。ノードの `search` API は実装済みだが Folio は未接続（C-10）。Query 相当のフィルター（§24）は無い。
 - ノードが落ちている間は、最後に購読したスナップショットを表示する。編集は下書きに残るが、保存・作成・削除はノードに届くまで失敗する（D-43 の SDK キャッシュを接続した）。
 - 編集メニューから端末の画像を選んで本文に挿入できる。原本が未到着の場合はファイル名を表示し、再読み込みできる。
 - ページ削除はアプリから行え、確認のうえノードの受理後に一覧から消える。取り消しは無く、復元は管理ツールで行う。競合中のページは削除できない。
@@ -202,7 +202,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | W-4 | 起動時スナップショットをやめ、Subscribe に繋ぐ | Desktop は `watch` の long-poll のまま。Android は SDK の購読を使う |
 | W-5 | 添付画像・SVG の埋め込み表示 | Android は実装済み。Desktop は未対応 |
 | W-6 | 3-way マージ、アプリからの kind/delete 競合解決 | 未着手 |
-| C-10 | 標準検索 API | ノードの FTS5 索引は実装済み。App API とアプリの接続が未 |
+| C-10 | 標準検索 API | 契約は [search.md](../../core/search.md) で確定（2026-12-17）。ノードの `search` API・SQLite FTS5 n-gram 索引・メモリ上の検索セッション・App HTTPS・Rust SDK は実装済み（2026-12-18）。Folio・Mote のアプリ接続が未 |
 | C-11 | ノードアプリの競合解決画面 | 実装済み。ノードアプリの全画面フローと、Folio/Mote の「解決」から content_id 付きで開く入口がある |
 | C-9 | 添付（画像の CAS） | 画像付きノートの native CLI 取り込み、原本保存・バックアップ復元、通常同期での双方向複製、Folio Android の画像挿入・表示、所有者向け Export を実装 |
 
@@ -217,7 +217,7 @@ Android 側の残り（デイリーの合成、アウトライナーのドラッ
 | D-33: 保存をユーザーに意識させない | Android は自動保存。Desktop の編集は Neovim 側の保存 |
 | D-34: 深さ2まで編集、3は読み取り専用 | Android は深さ3まで展開し、深さ4で「深すぎる」。取り込み先は深さ2まで通常のページエディタでその場編集できる |
 | D-42: 競合の解決はノードアプリで行う | Folio と Mote は「解決」でノードアプリの競合画面を開き、アプリ内では解決しない（C-11） |
-| D-25: 検索はノードの1実装 | 索引はノードにあるが、App API が未公開（C-10） |
+| D-25: 検索はノードの1実装 | ノードの `search` は実装済み。Folio は購読範囲のローカル検索から未移行、Mote は未実装（C-10） |
 | D-43: 購読キャッシュを端末に持つ | Android は SDK の `observeCached` と保存済みの先読みで、起動時とオフラインの閲覧に使う |
 
 ## 7. 確認方法

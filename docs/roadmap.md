@@ -1,6 +1,6 @@
 # ロードマップ
 
-状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-12-09
+状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-12-18
 正となる実装: 各項目の「根拠」列
 
 この文書は「何を作るか」ではなく「何を先に決め、何を先に使い始めるか」を持つ。順序は確定ではない。
@@ -37,7 +37,7 @@
 | D-22 | 添付の上限 | 1件 10 MiB のみ。合計クォータは設けない | 容量管理は利用者に委ね、参照の無いバイト列だけ GC する |
 | D-23 | 添付の回収 | 自動で走らせない。任意のタイミングで実行できる操作として提供する | Wiki などから起動する（[attachments.md](core/attachments.md)） |
 | D-24 | Android の原本転送 | 通常同期に従う | 一方から接続した同じラウンドで双方の不足原本を複製する |
-| D-25 | 検索の統合 | 1つの契約、実装はノードのみ | ノードは端末の中で動くので、逐次検索もノードで行う。アプリは条件を渡すだけで、端末内の索引を持たない（2026-11-29 改訂）。Mote の現行検索と将来の検索もこの契約に寄せる（[search.md](core/search.md)） |
+| D-25 | 検索の統合 | 1つの契約、実装はノードのみ | ノードは端末の中で動くので、逐次検索もノードで行う。アプリは条件を渡すだけで、端末内の索引を持たない（2026-11-29 改訂）。Mote CLI/HUD の既存ローカル検索と、Android Mote の未実装検索もこの契約に寄せる（[search.md](core/search.md)） |
 | D-26 | 添付のサムネイル | クライアントが作り、端末のキャッシュに持つ | ノードに置かない。原本は常に1つ（[attachments.md](core/attachments.md)） |
 | D-27 | 添付は画像に限らない | `media_type` は任意。上限は 1件 10 MiB 以内。超えるものは対象外 | PDF は v1 の移行対象外というだけ |
 | D-28 | 合成編集の面 | GUI と Android は一枚に近い形で編集。Neovim は別 pane（維持は未定） | 実装は Android を優先する（[composition.md](apps/folio/composition.md)） |
@@ -60,6 +60,7 @@
 | D-45 | OAuth refresh の再送 | 消費から120秒以内の再送は応答喪失からの再試行として扱い、同じ系列で新しい組を発行する。120秒を超えた再利用は系列を失効させる | HUD の定期 refresh がノード再起動中に応答を取りこぼし、再試行が再利用と判定されて再認証になる事故を防ぐ。盗難検知は最大120秒遅れる（[app-api.md](core/app-api.md#6-oauthとローカル構成)） |
 | D-46 | 再接続後の旧接続 | 新しい credential を保存する前に、旧 client を `revoke-self` で失効させる。管理画面の「接続済み」は app が有効で OAuth family を持つ完了要求だけを出し、それ以外は接続履歴に「失効」として出す | 再接続のたびに使えない接続が管理画面に増えるのを防ぐ。失敗しても新接続は成立し、旧系列は最長30日で消える |
 | D-47 | リンクの表示（Android） | 本文末尾のインライン一覧をやめ、直リンクと 2 hop を1本のリンクパネルに統合する。入口は下部ナビの「リンク」と本文末尾の上スワイプ。リンク元/リンク先の区別をなくし、相互は1行。0件はパネルを出さない | D-40 の「本文の下に置く」を Android では置き換える。2 hop の件数制限と重み付けはそのまま（[android-design.md](apps/folio/android-design.md#5-リンクパネルv5)） |
+| D-48 | 標準検索 v1 の一致規則 | 空白区切りの複数語は AND。完全な部分一致と文字レベルの typo を長さに応じた上限で許容し、1〜2文字語は部分一致のみ。読み・同音異義に基づく読み替えと意味検索は対象外 | 検索対象は API の `fields` で本文または属性キーを指定し、指定順を優先する。`wiki.title` などの属性を特別扱いしない。`filter` と `Read<Filter>` を候補選択に適用し、アプリは索引を持たない（[search.md](core/search.md)、2026-12-17） |
 
 ## 2. 現状（事実）
 
@@ -67,7 +68,7 @@
 - Wiki の実装は資料より進んでいる。Desktop GUI（閲覧と Neovim 編集）、Android Folio（本文のその場編集、デイリー生成、プロパティ、検索）、共有基盤（取り込み、スニペット、provider、ストリーミング）が動く。
   node モードの `save` / `create_page` / `create_snippet` / `convert_fence` / `delete` / `update_meta` は使える
   （[store.rs:900](../apps/wiki-server/src/store.rs#L900)）。
-- ノードの SQLite に本文とタイトルの FTS5 索引が入った（2026-11-29）。ただし App API の `search` は未公開で、アプリは購読範囲をローカル検索している（C-10）。
+- ノードに本文と文字列属性の検索 API `search` が入った（2026-12-18、契約は [search.md](core/search.md)）。索引は SQLite FTS5 の bigram/unigram 転置索引、検索セッションはプロセスのメモリに持つ。Folio はまだ購読範囲をローカル検索しており、Mote の検索は未実装（C-10）。
 - 実装状況の正本は [docs/apps/folio/status.md](apps/folio/status.md)。
 
 ### 2.1 Pebble の音声は電話側で処理される
@@ -163,7 +164,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 |---|---|---|---|---|
 | M-1 | OS 音声入力で日常運用を1週間試し、不足を記録する | S | D-1 | 不足が要件（背景・長時間・元音声）に戻るなら D-2 を見直す |
 | M-2 | 整形（LLM）と派生 Content | M | A-1, U-4 | 旧 Mote の整形ステップ（roadmap の ID に置き換え済み）。`derived_from` の定義が前提（[mote-design.md](apps/mote/design.md) で未定義） |
-| M-3 | 検索 | S | — | 要件のみ（[mote-search-requirements.md](apps/mote/search.md)）、コード無し |
+| M-3 | 検索 | S | C-10 | 標準検索に接続する（[Mote の検索](apps/mote/search.md)）。端末内に索引を持たない |
 | M-4 | デイリーノートへ追記する経路の実装 | M | U-1 | Mote Android・HUD の「Wiki へ」と、Folio Android の collection・ID リンクを実装済み。[設計と受け入れ条件](apps/mote/design.md) |
 | M-5 | Pebble 連携: AppMessage 受信サービス、UUID 登録、短文 capture 生成、outbox 再利用 | M | S-1 | 切断・再送・認可エラー表示まで。watch に認可情報を置かない |
 | M-6 | Capture のスヌーズと期限での Inbox 復帰 | M | — | Android・Linux の通知を含む。[Mote 要件](apps/mote/requirements.md) |
@@ -192,7 +193,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 | C-7 | Write の前状態検査 | S | — | 実装は更新後の kind だけを検査する（[application.rs:629](../crates/node/src/application.rs#L629)）。仕様の「変更は変更前後」に合わせ、前状態が Filter 外の Content を後状態で当てにいく経路を塞ぐ |
 | C-8 | 複数 Content のバッチ受理（原子性） | L | D-18 | [実装契約と受け入れ条件](core/app-api.md#一括保存)。**全却下**（1件でも競合・権限違反なら何も書かない）。保証はローカル原子性のみ。protocol / node / store / SDK / 仕様 §3.2 と §5.3 の改訂を含む。W-10 の前提。受付ノードの HTTPS API・SQLite での原子保存は実装済み。Rust・Android SDK、Mote の Wiki 転送（HUD・Android）、Folio Android の親本文と埋め込み先の保存に接続済み。Desktop の snippet 変換は W-10 |
 | C-9 | 添付（画像の CAS） | L | — | 既存画像 127件・約45 MB を取り込み、Folio Android の本文中で表示する。各 Content の原本は任意で 1 個。Content は参照、バイト列は SQLite の BLOB。PDF は対象外（[attachments.md](core/attachments.md)） |
-| C-10 | 標準検索 API | L | — | ノードに `search` を1つ足す（D-25）。本文とタイトルの FTS5 索引は実装済みで、API が無い。全文検索を v1、意味検索は試作の後。Folio のローカル検索と Mote の部分一致を置き換える（[search.md](core/search.md)） |
+| C-10 | 標準検索 API | L | — | ノードに `search` を1つ足す（D-25・D-48）。契約は [search.md](core/search.md)（2026-12-17）。ノードの `search` API・SQLite FTS5 n-gram 属性キー付き索引・Unicode ケースフォールド・OSA typo・メモリ上の検索セッション・Rust SDK は実装済み（2026-12-18）。残りは Folio と Mote のアプリ接続で、ローカル検索と端末内検索を置き換える |
 | C-11 | ノードアプリの競合解決画面を強化 | M | — | フィールドごとの候補選択・差分表示・解決後の再取得。Folio から開ける exported の入口（Intent）を付ける（D-42） |
 
 ### 4.5 Agent・LLM 基盤（G3）
@@ -224,6 +225,10 @@ D-10 の判断は正しい。影響範囲は限られる。
 | S-5 | Haas-ja の量子化モデルがスマホで実用的な速度・精度で動くか | 1–2日 | 保留のまま（D-1 は影響を受けない） |
 
 ## 6. 推奨順序（提案）
+
+2026-12-18 の更新。ノードの Search API、FTS5 の bigram/unigram 転置索引、Unicode ケースフォールド、メモリ上の検索セッション、Rust SDK を実装した。監査で見つかったバックアップ除外・最終ページ再試行・索引破損時の全再構築・旧 trigram 索引の削除・ページ生成の作業量上限も反映した。10,000ページ・本文約49MiBの合成データで検索 p50 6.5〜115.0ms、索引再構築2.80秒、DB 210.5MiB を計測した（[search.md](core/search.md#性能計測2026-12-18)）。次は Folio・Mote を接続して端末内検索を置き換える（C-10・M-3）。
+
+2026-12-17 の着手判断。検索の契約を確定し（D-48）、**C-10 の実装（ノードの Search API と Rust SDK）を先に進める**。Mote の検索（M-3）は C-10 の後に接続する。
 
 2026-11-30 の着手判断。直近の実装は **W-1a → W-1b の本文・属性・リンク → G1 の実使用確認** を推す。node の import が部分失敗を報告し、再実行で重複しないことを小さな入力で確認してから、既存4ソースを取り込む。画像は C-9 後に追加する。W-3 のデイリー生成と D-43 の読み取りキャッシュは利用できる。週1回 Folio で整理する際にどこで困るかを見て、次を選ぶ。
 

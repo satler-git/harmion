@@ -1,4 +1,5 @@
 use harmion_domain::*;
+use harmion_node::search::SearchQuery;
 use harmion_node::{
     Error,
     access::{App, Credential, Filter, Grants},
@@ -9,6 +10,7 @@ use harmion_protocol::AppId;
 use harmion_protocol::query::{
     AttributePredicate as Predicate, Condition, OrderOperator, OrderedValue,
 };
+use harmion_protocol::search::SearchField;
 use harmion_protocol::{LogEntry, LogEpoch, Page, Record};
 use harmion_store_sqlite::SqliteStore;
 use std::{
@@ -94,6 +96,17 @@ fn count(store: &mut SqliteStore) -> usize {
 fn search_all(store: &mut SqliteStore) -> Vec<ContentId> {
     store
         .transaction(|tx| tx.search_content_ids(&Condition::And(vec![]), &Filter::All, None, 100))
+        .unwrap()
+}
+
+fn search_terms(store: &mut SqliteStore, term: &str) -> Vec<ContentId> {
+    let query = SearchQuery {
+        terms: vec![term.into()],
+        fields: vec![SearchField::Body],
+        condition: Condition::And(Vec::new()),
+    };
+    store
+        .transaction(|tx| tx.search_ranked(&query, AppId([99; 32]), &Filter::All))
         .unwrap()
 }
 
@@ -267,9 +280,11 @@ fn search_projection_tracks_received_deletion_and_restoration() {
     transfer(&mut sender, &mut receiver);
     assert_eq!(search_all(&mut receiver), [content()]);
 
+    assert_eq!(search_terms(&mut receiver, "base"), [content()]);
     save(&mut sender, &[record(2, Action::Delete, &[1], None)]);
     transfer(&mut sender, &mut receiver);
     assert!(search_all(&mut receiver).is_empty());
+    assert!(search_terms(&mut receiver, "base").is_empty());
 
     save(
         &mut sender,
@@ -277,6 +292,8 @@ fn search_projection_tracks_received_deletion_and_restoration() {
     );
     transfer(&mut sender, &mut receiver);
     assert_eq!(search_all(&mut receiver), [content()]);
+    assert_eq!(search_terms(&mut receiver, "restored"), [content()]);
+    assert!(search_terms(&mut receiver, "base").is_empty());
 }
 fn transfer(a: &mut SqliteStore, b: &mut SqliteStore) {
     let sender = a.identity();
@@ -760,7 +777,7 @@ fn attachment_originals_survive_backup_and_enforce_size_limit() {
     );
     let mut target = directory.store(2);
     target
-        .restore_backup(&directory.path("1.db"), source.identity())
+        .restore_backup(directory.path("1.db"), source.identity())
         .unwrap();
     assert_eq!(
         harmion_node::attachments::read(&mut target, &hash).unwrap(),

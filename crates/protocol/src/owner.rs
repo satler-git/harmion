@@ -92,6 +92,7 @@ pub fn risk(operation: &str) -> Risk {
         | "original-open"
         | "get"
         | "query"
+        | "search"
         | "apps"
         | "conflicts"
         | "inspect"
@@ -207,6 +208,8 @@ mod tests {
         assert_eq!(risk("merge-plan"), Risk::Content);
         assert_eq!(risk("sync"), Risk::Content);
         assert_eq!(risk("get"), Risk::Read);
+        assert_eq!(risk("query"), Risk::Read);
+        assert_eq!(risk("search"), Risk::Read);
         assert!(!requires_assertion("owner-recover"));
         assert!(!requires_assertion("owner-challenge"));
     }
@@ -301,6 +304,8 @@ mod tests {
     fn unknown_operations_require_owner_approval() {
         assert_eq!(risk("future-operation"), Risk::Owner);
         assert_eq!(risk("get"), Risk::Read);
+        assert_eq!(risk("query"), Risk::Read);
+        assert_eq!(risk("search"), Risk::Read);
         assert_eq!(risk("save"), Risk::Content);
         assert_eq!(risk("owner-recover"), Risk::Read);
     }

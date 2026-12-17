@@ -31,6 +31,7 @@ pub use app::{
 pub mod query;
 mod record;
 pub mod resolution;
+pub mod search;
 pub mod subscription;
 pub mod sync_status;
 pub use peer::{

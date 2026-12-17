@@ -1,6 +1,7 @@
 use crate::Error;
 use crate::membership::Peer;
 use crate::query::{QueryPosition, QueryRevision};
+use crate::search::SearchQuery;
 use crate::{
     access::{App, Filter},
     application::{RequestResult, TokenState},
@@ -225,18 +226,14 @@ pub trait Transaction: crate::oauth::Storage {
         after: Option<ContentId>,
         limit: u32,
     ) -> Result<Vec<ContentId>, Error>;
-    /// Match visible Content whose body or title contains `text`, with the same
-    /// Read Filter and Condition. Ordered by ID; the bound applies after both.
-    /// Implementations without a text index may return an empty page.
-    fn search_text_content_ids(
+    /// Rank matching visible Content from the derived search index.
+    fn search_ranked(
         &mut self,
-        _text: &str,
-        _condition: &Condition,
+        _query: &SearchQuery,
+        _app: AppId,
         _read: &Filter,
-        _after: Option<ContentId>,
-        _limit: u32,
     ) -> Result<Vec<ContentId>, Error> {
-        Ok(Vec::new())
+        Err(Error::Unsupported)
     }
     /// Capture matching IDs and their edit bases within the current transaction.
     fn freeze_query(
@@ -454,10 +451,7 @@ pub fn read_graph(tx: &mut dyn Transaction) -> Result<Graph, Error> {
     graph_from_entries(tx.identity().cluster, tx.entries()?)
 }
 
-pub(crate) fn read_content_graph(
-    tx: &mut dyn Transaction,
-    content: ContentId,
-) -> Result<Graph, Error> {
+pub fn read_content_graph(tx: &mut dyn Transaction, content: ContentId) -> Result<Graph, Error> {
     read_content_graph_through(tx, content, None)
 }
 

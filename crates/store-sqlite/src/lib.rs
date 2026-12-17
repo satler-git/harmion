@@ -6,6 +6,7 @@ mod changes;
 mod oauth;
 mod query;
 mod query_session;
+mod search;
 mod startup;
 mod sync_status;
 
@@ -19,6 +20,7 @@ use harmion_node::{
     application::{RequestResult, TokenPurpose, TokenState},
     owner::{OwnerAudit, OwnerChallenge, OwnerCredential, OwnerPolicy},
     query::{QueryPosition, QueryRevision},
+    search::SearchQuery,
     storage::{ChangeWindow, ContentChange, Identity, Store, Transaction},
 };
 use harmion_protocol::connect::{ConnectionId, ConnectionStatus};
@@ -94,7 +96,19 @@ pub fn snapshot_database(source: &Path, destination: &Path) -> Result<(), Error>
     // leave the seal key in a backup that may leave the host.
     let snapshot = Connection::open(destination).map_err(db)?;
     snapshot
-        .execute_batch("DROP TABLE IF EXISTS edit_token_key;")
+        .execute_batch(
+            "DROP TABLE IF EXISTS edit_token_key;
+             DROP TABLE IF EXISTS search_cursors;
+             DROP TABLE IF EXISTS search_results;
+             DROP TABLE IF EXISTS search_sessions;
+             DROP TABLE IF EXISTS query_cursors;
+             DROP TABLE IF EXISTS query_basis;
+             DROP TABLE IF EXISTS query_sessions;
+             DROP TABLE IF EXISTS search_field_grams;
+             DROP TABLE IF EXISTS search_fields;
+             DROP TABLE IF EXISTS search_index_meta;
+             DROP TABLE IF EXISTS search_bodies;",
+        )
         .map_err(db)?;
     #[cfg(unix)]
     {
@@ -355,7 +369,7 @@ impl SqliteStore {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(db)?;
-        if !(0..=23).contains(&version) {
+        if !(0..=25).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
@@ -366,6 +380,16 @@ impl SqliteStore {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
+        // The legacy trigram body index was superseded by the standard search
+        // index. Drop it unconditionally so backups and old databases do not
+        // keep maintaining unused full-text data.
+        tx.execute_batch("DROP TABLE IF EXISTS search_bodies;")
+            .map_err(db)?;
+        if version < 25 {
+            // Search tables are derived and their shape may predate the current
+            // index. Drop them before earlier migrations run projections.
+            search::drop_tables(&tx)?;
+        }
         if version == 0 {
             tx.execute_batch("
                 CREATE TABLE identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -634,12 +658,6 @@ impl SqliteStore {
             }
             tx.pragma_update(None, "user_version", 19).map_err(db)?;
         }
-        if version < 20 {
-            // The body index was added after the last schema bump. A database
-            // created before it only ran the fresh-create path, so create the
-            // table here and backfill it from the graph below.
-            query::ensure_bodies(&tx)?;
-        }
         {
             let mut storage = SqlTransaction { sql: &tx, identity };
             // Reject broken bytes/dependencies at startup; never salvage only the
@@ -651,17 +669,15 @@ impl SqliteStore {
                 if version < 6 {
                     query::initialize(&tx)?;
                 }
+                search::initialize_fields(&tx)?;
                 query::initialize_version_refs(&tx, &graph)?;
                 query_session::initialize(&tx)?;
                 membership
             } else {
                 startup::verify_content_history(&tx, identity)?;
-                if version < 20 {
+                if version < 19 {
                     let graph = harmion_node::storage::read_graph(&mut storage)?;
-                    if version < 19 {
-                        query::backfill_conflicts(&tx, &graph)?;
-                    }
-                    query::backfill_bodies(&tx, &graph)?;
+                    query::backfill_conflicts(&tx, &graph)?;
                 }
                 harmion_node::membership_state::state(&mut storage)?
             };
@@ -720,6 +736,19 @@ impl SqliteStore {
             .map_err(db)?;
             tx.pragma_update(None, "user_version", 23).map_err(db)?;
         }
+        let rebuild_search = version < 25 || search::needs_rebuild(&tx);
+        if rebuild_search {
+            search::drop_tables(&tx)?;
+            search::initialize_fields(&tx)?;
+            rebuild_search_fields(&tx, identity)?;
+        }
+        // A backup omits derived indexes and ephemeral fixed-session tables.
+        // Recreate the Query session schema when opening a snapshot so normal
+        // queries remain possible.
+        query_session::initialize(&tx)?;
+        if version < 25 {
+            tx.pragma_update(None, "user_version", 25).map_err(db)?;
+        }
         ensure_edit_token_key(&tx)?;
         tx.commit().map_err(db)?;
         Ok(Self {
@@ -750,7 +779,7 @@ impl SqliteStore {
         let version: i64 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db)?;
-        if !(1..=23).contains(&version) {
+        if !(1..=25).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
@@ -788,6 +817,28 @@ impl SqliteStore {
         }
         output.commit().map_err(db)
     }
+}
+
+fn rebuild_search_fields(tx: &rusqlite::Transaction<'_>, identity: Identity) -> Result<(), Error> {
+    let mut ids = Vec::new();
+    {
+        let mut statement = tx
+            .prepare("SELECT DISTINCT content FROM content_records ORDER BY content")
+            .map_err(db)?;
+        let mut rows = statement.query([]).map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            ids.push(ContentId(fixed(row.get(0).map_err(db)?)?));
+        }
+    }
+    let mut storage = SqlTransaction { sql: tx, identity };
+    for id in ids {
+        let graph = harmion_node::storage::read_content_graph(&mut storage, id)?;
+        let snapshot = graph.snapshot(id).ok_or(Error::CorruptLog)?;
+        if let Some(content) = snapshot.visible_content() {
+            search::write_fields(tx, content)?;
+        }
+    }
+    Ok(())
 }
 
 struct SqlTransaction<'a> {
@@ -1849,16 +1900,6 @@ impl Transaction for SqlTransaction<'_> {
     ) -> Result<Vec<ContentId>, Error> {
         query::search(self.sql, condition, read, after, limit)
     }
-    fn search_text_content_ids(
-        &mut self,
-        text: &str,
-        condition: &Condition,
-        read: &Filter,
-        after: Option<ContentId>,
-        limit: u32,
-    ) -> Result<Vec<ContentId>, Error> {
-        query::search_text(self.sql, text, condition, read, after, limit)
-    }
     fn freeze_query(
         &mut self,
         start: QueryCursor,
@@ -1890,6 +1931,14 @@ impl Transaction for SqlTransaction<'_> {
         cursor: QueryCursor,
     ) -> Result<QueryCursor, Error> {
         query_session::put_cursor(self.sql, session, after, cursor)
+    }
+    fn search_ranked(
+        &mut self,
+        query: &SearchQuery,
+        app: AppId,
+        read: &Filter,
+    ) -> Result<Vec<ContentId>, Error> {
+        search::ranked(self.sql, query, app, read)
     }
     fn cursor(&mut self, sender: NodeId, epoch: LogEpoch) -> Result<u64, Error> {
         let cursor: Option<i64> = self

@@ -1,17 +1,17 @@
 # App APIの契約
 
-更新日: 2026-12-08
+更新日: 2026-12-18
 
 現在のnative実装では、証明書を固定したloopback HTTPSの`POST /app/v1/{operation}`を使う。保存要求はHRQ-v1（32バイトトークン）またはHRQ-v2（可変長トークン）で、返却値は明示的なJSON view。App APIはHostを検査しOrigin付き要求を拒否する。ブラウザで行うOAuth認可には専用のHTTPS入口を使う。有効にしたノードのcapabilitiesは `oauth: true` と `oauth_origin` を返す。
 
-会話で合意した取得・編集・購読・OAuthの契約。公開済みの Query・Subscribe の転送形式はそれぞれの節に記録する。未公開のメソッドの転送形式・期限・サイズは実装時に定める。
+会話で合意した取得・編集・購読・検索・OAuthの契約。公開済みの Query・Search・Subscribe の転送形式はそれぞれの節に記録する。未公開のメソッドの転送形式・期限・サイズは実装時に定める。
 
 ## 1. 操作の分類
 
 | 分類 | 操作 |
 |---|---|
 | Content | get、create、edit、get_conflicts、resolve、delete、keep、restore、save-batch |
-| 読み出し・購読 | query、subscribe、resume、unsubscribe |
+| 読み出し・購読 | query、search、subscribe、resume、unsubscribe |
 | Interpreter | list、describe、call、cancel、提供元の登録・接続 |
 | 接続状態 | capabilities、permissions、sync_status |
 | 管理 | アプリ認可・失効、ノード追加・退役、export |
@@ -75,6 +75,7 @@ queryは一回の固定スナップショットをページ取得し、購読を
 - 開始時に Content ID の昇順で一致集合と編集元を固定する。各ページは取得時の資格情報で、固定時と現在の可視状態への Read を検査する。権限外や削除済みになった項目を飛ばすため、空のページでも `next` があれば続きがある。各項目の編集トークンは固定時の編集元に結び付く。
 - 応答は `items` と `next` を持つ JSON。項目は get と同じ view。`next` はアプリに結び付いた不透明なカーソルを16進で表し、終端は `null`。カーソルの期限は開始から最大5分。別のアプリのカーソルや失効・未知のカーソルには HTTP 410 を返す。資格情報の失効は HTTP 401。
 - ページごとの候補数は1〜32。応答のサイズ上限内でページを区切り、1件が上限を超える場合は HTTP 413。ノード全体で固定結果を同時に64件、版の参照を合計100万件まで保持し、上限超過では HTTP 429 を返す。期限切れの固定結果は新しい Query の開始時に削除する。
+- Query の固定セッションを SQLite に置く理由と代償: 固定結果は Content ID と `update_id` の組とカーソルを持ち、条件 AST や検索語は保存しない（保存するのはこれに加えてアプリ ID、期限、版参照数、カーソル位置などの管理情報だけ）。編集トークンの basis を再構築せずに返すため、Content の更新と同じトランザクションで版参照を確定し、再起動をまたいでも最大5分の期限まで同じカーソルを扱えるようにしている。一方で読み取り要求が書き込みトランザクションと一時表への書き込みを伴う。これは Query の既存設計の判断であり、Search にそのまま適用する理由にはしない。Search の固定結果はプロセスのメモリだけに置き、Query を含む一時セッション表はバックアップに含めない。
 
 ### 条件の評価
 
@@ -95,6 +96,40 @@ queryは一回の固定スナップショットをページ取得し、購読を
 | `contains_any` / `contains_all` | 属性が配列で、指定値のいずれか／すべてと等しい要素があれば真。指定値の重複で必要な要素数は増えない。指定値が空なら `contains_any` は偽、`contains_all` は配列に対して真 |
 
 属性が存在しない場合、その属性の条件は偽。`not` は評価結果を反転する。Read Filterと削除状態は `not` の対象外。演算子名は論理名で、転送形式はページング契約と合わせて定める。
+
+### 検索
+
+native 実装と Rust SDK は実装済み（2026-12-18）。
+
+- `POST /app/v1/search` は HSQ v1 の開始要求または継続要求を受け取る。Rust SDK の `search` と `search_next` が型付き要求を符号化する。[コーデック](../../crates/protocol/src/search.rs)。一致・順位・索引の正本は [search.md](search.md)。
+- 開始要求は検索文 `text`、欄 `fields`、Query と同じ型付き条件 `filter`、ページ件数 `limit` を持つ。検索文は正規化後 1〜1024 バイト・16語以下、欄は重複を除いて 1〜16 個（要求配列の重複は除去して扱う）、件数は開始・継続とも 1〜32。欄は `body` または属性キー（名前空間とキー）で、指定順を優先順位とする。欄を省略した場合は `body` のみ。空の検索文・条件不正・空の名前空間/キー・16欄超・件数範囲外は HTTP 400 `invalid_request`。
+- 継続要求はカーソルとページ件数を持ち、開始時の検索文・欄・条件の固定結果を使う。条件を変えるには新しい開始要求を行う。固定結果とカーソルはノードプロセスのメモリだけに置き、DB・バックアップには保存しない。カーソルの期限は開始から最大5分で、ノード再起動後は失効する。別アプリのカーソルや失効・未知のカーソルには HTTP 410 `search_expired`、資格情報の失効は HTTP 401。
+- 応答は `items`・`next`・`source`・`coverage`・`semantic`。`next` はアプリに結び付いた不透明なカーソルを16進で表し、終端は `null`。`source` は v1 で `"node"`、`coverage` は v1 で `"all"`（接続先ノードの通常表示のうち現在の資格情報で読める範囲。クラスタ全体ではない）、`semantic` は v1 で `"unavailable"`（将来 `"building"` / `"ready"`）。
+- `items` の各項目は Content ID の16進を表す `id` と、`fields` を持つ。`fields` は要求した欄と同じ順で、各要素は `field`・`matched`・`excerpt` を持つ。`field` は `{"type":"body"}` または `{"type":"attribute","namespace":"...","key":"..."}`。`matched` はその欄で1語以上一致したか、`excerpt` は一致箇所の周辺または一致しない欄の先頭の可視テキストで、可視の文字列値が無ければ `null`、空文字の値は空文字。`excerpt` は160文字を上限とし、切り詰めた側に省略記号を付ける。
+
+```json
+{
+  "items": [
+    {
+      "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "fields": [
+        {"field": {"type": "attribute", "namespace": "wiki", "key": "title"}, "matched": true, "excerpt": "Alpha Page"},
+        {"field": {"type": "body"}, "matched": false, "excerpt": "alpha in body"}
+      ]
+    }
+  ],
+  "next": null,
+  "source": "node",
+  "coverage": "all",
+  "semantic": "unavailable"
+}
+```
+
+- 開始時に一致集合と順位を固定する。各ページは取得時の資格情報で `Read<Filter>` と可視状態を再検査し、権限外・削除済みになった項目を飛ばすため空のページでも `next` があれば続きがある。`matched` と `excerpt` は送信時の可視状態から作る。
+- ノード全体で固定結果を同時に64件、保持する結果を合計100万件まで保持し、上限超過は HTTP 429 `search_capacity`。候補検証の作業量が上限を超えた場合は HTTP 429 `search_too_broad`。全文索引を利用できない場合は HTTP 503 `search_unavailable`。期限切れの固定結果は新しい検索の開始時に削除する。応答サイズを事前に見積もってページを切り、1件自体が上限を超える場合は HTTP 413 `response_too_large`。
+- 検索は読取り専用で編集トークンを返さない。`x-harmion-edit-tokens` と `x-harmion-edit-token-format` の値は検索応答に適用しないが、HTTP 入口で共通に行うヘッダー形式の検証（不正な値や重複ヘッダーは400）は受ける。
+- 候補生成はノードの SQLite FTS5 n-gram 転置索引で行い、`search` は検索語・セッションを DB に保存しない。索引の詳細と再構築は [search.md](search.md#5-索引) を参照。
+- `capabilities` は `search: true`、`search_max_page_items`、`search_ttl_seconds`、`search_max_active`、`search_max_results`、`search_max_fields`、`search_max_terms`、`search_max_text_bytes` を返す。
 
 ### 購読
 

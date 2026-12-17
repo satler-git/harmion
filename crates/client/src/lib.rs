@@ -27,6 +27,7 @@ use protocol::connect::{
 use protocol::interpreter::{CallRequest, InvocationId, ProviderId, ProviderRegistration};
 use protocol::owner::{Challenge, ChallengeRequest};
 use protocol::query::{Condition, QueryCursor, QueryRequest};
+use protocol::search::{SearchCursor, SearchField, SearchPage, SearchRequest};
 use protocol::{ConnectionInfo, GrantSpec, MAX_APP_RESPONSE_BYTES, MAX_RECORD_BYTES, TLS_NAME};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 use std::{
@@ -721,6 +722,35 @@ impl Client {
     ) -> Result<QueryPage, Error> {
         self.query_page(QueryRequest::Next { cursor, limit }, false)
             .await
+    }
+
+    /// Start a standard Search. `None` fields use the node default (body only).
+    pub async fn search(
+        &self,
+        text: &str,
+        fields: Option<&[SearchField]>,
+        condition: Condition,
+        limit: u32,
+    ) -> Result<SearchPage, Error> {
+        self.search_page(SearchRequest::Start {
+            text: text.to_owned(),
+            fields: fields.map(<[SearchField]>::to_vec),
+            condition,
+            limit,
+        })
+        .await
+    }
+
+    pub async fn search_next(&self, cursor: SearchCursor, limit: u32) -> Result<SearchPage, Error> {
+        self.search_page(SearchRequest::Next { cursor, limit })
+            .await
+    }
+
+    async fn search_page(&self, request: SearchRequest) -> Result<SearchPage, Error> {
+        let request =
+            protocol::search::encode_request(&request).map_err(|_| Error::InvalidRequest)?;
+        let response = self.call("search", &request).await?;
+        protocol::search::decode_page(&response).map_err(|_| Error::InvalidResponse)
     }
 
     async fn query_page(

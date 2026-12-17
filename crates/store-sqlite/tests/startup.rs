@@ -166,7 +166,7 @@ fn version_20_database_gains_refresh_consumption_time() {
     assert_eq!(
         sql.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        23
+        25
     );
     let columns: i64 = sql
         .query_row(
@@ -201,7 +201,7 @@ fn indexed_legacy_versions_still_migrate_after_stream_verification() {
         assert_eq!(
             sql.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            23
+            25
         );
         assert_eq!(test.counts(), (6, 6));
     }
@@ -334,7 +334,7 @@ fn version_22_database_gains_self_describing_token_state() {
     assert_eq!(
         sql.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        23
+        25
     );
     let key_len: i64 = sql
         .query_row(
