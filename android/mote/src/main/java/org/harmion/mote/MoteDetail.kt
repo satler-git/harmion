@@ -96,6 +96,8 @@ internal fun CaptureDetail(
     backdrop: MoteBackdrop,
     topPadding: Dp,
     bottomPadding: Dp,
+    previews: Map<String, LinkPreviewState>,
+    onLinkPreview: (String) -> Unit,
     onOpenReplyTarget: (Capture) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -104,6 +106,8 @@ internal fun CaptureDetail(
     val body = capture.body.ifBlank { "（本文なし）" }
     val slices = remember(body, capture.isLong) { if (capture.isLong) threadSlices(body) else emptyList() }
     val replyTarget = capture.replyTo?.let(byId::get)
+    val firstLink = remember(capture.body) { firstUrl(capture.body) }
+    val preview = rememberLinkPreview(firstLink, previews, onLinkPreview)
     Box(
         Modifier.fillMaxSize().background(colors.background)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
@@ -140,7 +144,23 @@ internal fun CaptureDetail(
                 if (capture.isLong) {
                     items(slices, key = { it.start }) { slice -> LongCaptureThreadSlice(body, slice) }
                 } else {
-                    item(key = "body") { Text(body, style = MaterialTheme.typography.bodyLarge, color = colors.onSurface) }
+                    item(key = "body") {
+                        LinkifiedText(
+                            body,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = colors.onSurface,
+                        )
+                    }
+                }
+                if (preview != null) {
+                    item(key = "link-preview") {
+                        LinkPreviewCard(
+                            preview,
+                            large = true,
+                            showHost = true,
+                            modifier = Modifier.padding(top = 12.dp),
+                        )
+                    }
                 }
             }
         }

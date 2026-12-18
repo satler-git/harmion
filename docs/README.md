@@ -80,6 +80,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-19-mote-url-preview.md](records/2026-12-19-mote-url-preview.md) | Mote Android・HUD の URL リンク表示と OGP プレビューカード（2026-12-19） |
 | [implementation-review.md](records/implementation-review.md) | 実装レビューの台帳（`R` 番号の正本） |
 | [2026-12-13-folio-android-feedback-triage.md](records/2026-12-13-folio-android-feedback-triage.md) | Folio Android に受けたフィードバックの整理と作業範囲（2026-12-13） |
 | [2026-12-14-folio-android-followup.md](records/2026-12-14-folio-android-followup.md) | Folio Android の追加フィードバック整理（2026-12-14） |

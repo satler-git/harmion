@@ -6,7 +6,26 @@ pub(super) fn snapshot(out: &str, filter: ListFilter) {
     let height = (SURFACE_H as f64 * scale) as u32;
     let ui = UiState::new();
     ui.filter.set(filter);
-    let model = snapshot_model(filter);
+    let mut model = snapshot_model(filter);
+    if let Some(base) = model.captures.first().cloned() {
+        let mut capture = base;
+        capture.id = "ab".repeat(32);
+        capture.body =
+            "設計メモ: https://example.org/mote-hud と https://example.org/second を確認する。"
+                .into();
+        capture.created_at_micros = capture.created_at_micros.map(|micros| micros + 60_000_000);
+        model.captures.insert(0, capture);
+    }
+    let preview_url = "https://example.org/mote-hud";
+    seed_preview(
+        preview_url,
+        Some(LinkPreview {
+            url: preview_url.into(),
+            title: Some("Mote HUD の設計メモ".into()),
+            description: Some("URL プレビューカードと本文中のリンク表示".into()),
+            image: None,
+        }),
+    );
     anti_webui::app::headless::render_png(out, width, height, scale, || {
         surface(static_panel(&model, ui))
     })

@@ -13,6 +13,7 @@ pub(super) struct HudRow {
     pub(super) reply_parent: Option<String>,
     pub(super) wiki_eligible: bool,
     pub(super) mark: Option<bool>,
+    pub(super) preview: Option<Arc<LinkPreview>>,
 }
 
 pub(super) struct Entry<'a> {
@@ -122,6 +123,7 @@ pub(super) fn list(model: &Model, ui: UiState) -> Div {
     let now = now();
     let query = ui.query.get();
     let searching = !query.trim().is_empty();
+    let previews = link_previews();
     let entries = filtered_entries(model, &query, filter, now);
     let selected = selected_index(&entries, ui.selected.get(), ui.selected_id.get().as_deref());
     let wiki_selection = ui.wiki_selection.get();
@@ -175,10 +177,19 @@ pub(super) fn list(model: &Model, ui: UiState) -> Div {
             };
             (wiki_eligible, (wiki_eligible || marked).then_some(marked))
         };
+        let first_link = first_url(entry.body);
+        if let Some(url) = first_link.as_deref() {
+            request_link_preview(url);
+        }
+        let link_preview = first_link
+            .as_ref()
+            .and_then(|url| previews.get(url))
+            .and_then(|preview| preview.clone());
         let mut item = row_of(
             entry,
             reply_parent_preview(model, entry),
             if mark.is_some() { ROW_MARK_WIDTH } else { 0.0 },
+            link_preview,
         );
         item.cursor = index == selected;
         item.wiki_eligible = wiki_eligible;
@@ -232,6 +243,9 @@ pub(super) fn list(model: &Model, ui: UiState) -> Div {
                 )
                 .cursor(CursorIcon::Pointer)
                 .on_click(move |_| {
+                    if consume_link_click() {
+                        return;
+                    }
                     ui.selected.set(index);
                     ui.selected_id.set(Some(key.clone()));
                     if !ui.wiki_selection.get().is_empty() {
@@ -544,4 +558,3 @@ pub(super) fn trailer_flags(entry: &Entry<'_>) -> TrailerFlags {
         },
     }
 }
-

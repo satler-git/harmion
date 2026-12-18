@@ -242,6 +242,8 @@ internal fun SearchResults(
     hits: List<CaptureSearchHit>,
     query: String,
     byId: Map<String, Capture>,
+    previews: Map<String, LinkPreviewState>,
+    onLinkPreview: (String) -> Unit,
     archiveView: ArchiveView,
     archivePreviews: Map<String, ArchivePreview>,
     listState: LazyListState,
@@ -308,6 +310,8 @@ internal fun SearchResults(
                 items(rows, key = { it.first.id }, contentType = { "search" }) { (hit, capture) ->
                     CaptureRow(
                         capture = capture,
+                        previews = previews,
+                        onLinkPreview = onLinkPreview,
                         timeMicros = timeOf(capture),
                         enabled = enabled && capture.id !in updating,
                         canReply = canReply && capture.id !in updating,

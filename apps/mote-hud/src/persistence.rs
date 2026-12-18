@@ -23,9 +23,22 @@ pub(super) fn cursor_state_path() -> Result<PathBuf, String> {
     state_path(CURSOR_FILE)
 }
 
-/// Writes through a temporary file so a crash never leaves half a document.
-pub(super) fn write_private_file(path: &std::path::Path, bytes: &[u8]) {
-    let temporary = path.with_extension("tmp");
+/// Writes through a unique temporary file so a crash never leaves half a
+/// document and concurrent writers cannot share a temporary path.
+pub(super) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temporary = path.with_file_name(temp_name);
     {
         use std::io::Write;
         #[cfg(unix)]
@@ -37,19 +50,20 @@ pub(super) fn write_private_file(path: &std::path::Path, bytes: &[u8]) {
         };
         #[cfg(not(unix))]
         let mut options = std::fs::OpenOptions::new();
-        let Ok(mut file) = options
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temporary)
-        else {
-            return;
+        let Ok(mut file) = options.write(true).create_new(true).open(&temporary) else {
+            return false;
         };
         if file.write_all(bytes).is_err() {
-            return;
+            drop(file);
+            let _ = std::fs::remove_file(&temporary);
+            return false;
         }
     }
-    let _ = std::fs::rename(&temporary, path);
+    if std::fs::rename(&temporary, path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return false;
+    }
+    true
 }
 
 pub(super) fn load_last_cursor() -> Option<LastCursor> {
@@ -78,7 +92,7 @@ pub(super) fn save_last_cursor(cursor: Option<&LastCursor>) {
     }) else {
         return;
     };
-    write_private_file(&path, &bytes);
+    let _ = write_private_file(&path, &bytes);
 }
 
 pub(super) fn cursor_is_fresh(cursor: &LastCursor, now: i64) -> bool {
@@ -189,7 +203,7 @@ pub(super) fn save_drafts(drafts: &Drafts) {
     }) else {
         return;
     };
-    write_private_file(&path, &bytes);
+    let _ = write_private_file(&path, &bytes);
 }
 
 /// Close the HUD the same way the `quit` command does when a session manager

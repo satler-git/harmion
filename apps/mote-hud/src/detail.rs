@@ -1,6 +1,10 @@
 use super::*;
 
-pub(super) fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
+pub(super) fn detail_panel(
+    session: &Session,
+    ui: UiState,
+    layer: Rc<RefCell<Option<LayerHandle>>>,
+) -> Div {
     let Some(id) = ui.detail.get() else {
         return div();
     };
@@ -19,6 +23,10 @@ pub(super) fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Opt
             .child(ui_text("見つかりません", 11.5, TEXT_MUTED));
     };
     let at = local_at(capture.created_at());
+    let first_link = first_url(&capture.body);
+    if let Some(url) = first_link.as_deref() {
+        request_link_preview(url);
+    }
     let mut body = div()
         .flex_1()
         .min_h(0.0_f32)
@@ -109,11 +117,15 @@ pub(super) fn detail_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Opt
         if paragraph.is_empty() {
             continue;
         }
-        body = body.child(
-            ui_text(paragraph, 15.0, TEXT)
-                .line_height(LineHeight::Px(26.0_f32))
-                .w_full(),
-        );
+        body = body.child(rich_text_body(&paragraph, 15.0, TEXT, 26.0, false).w_full());
+    }
+    if let Some(url) = first_link {
+        body = body.child(dyn_view(move || {
+            let preview = link_previews()
+                .get(&url)
+                .and_then(|preview| preview.clone())?;
+            Some(link_preview_card(&preview, true))
+        }));
     }
     if let Some(id) = capture.photo_id.clone() {
         body = body.child(dyn_view({

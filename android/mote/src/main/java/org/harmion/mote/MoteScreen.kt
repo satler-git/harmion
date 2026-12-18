@@ -82,6 +82,8 @@ import kotlinx.coroutines.delay
 @Composable
 internal fun MoteScreen(
     state: MoteUiState,
+    previews: Map<String, LinkPreviewState>,
+    onLinkPreview: (String) -> Unit,
     onDraft: (String) -> Unit,
     onSubmit: () -> Unit,
     onConnect: () -> Unit,
@@ -494,7 +496,8 @@ internal fun MoteScreen(
     val long = state.longCapture
     if (state.longCaptureVisible && long != null) {
         LongCaptureScreen(
-            state = long, onLeave = onLeaveLong, onDraft = onLongDraft, onAppend = onAppendLong,
+            state = long, previews = previews, onLinkPreview = onLinkPreview,
+            onLeave = onLeaveLong, onDraft = onLongDraft, onAppend = onAppendLong,
             onFinish = onFinishLong, onCheck = onCheckLong, onForget = onForgetLong,
             onDeleteDraft = onDeleteLongDraft,
             connection = state.connection, onConnect = onConnect, onAuthorize = onAuthorize,
@@ -556,7 +559,7 @@ internal fun MoteScreen(
                     BackHandler(enabled = deleteTarget == null) { selectedId = null }
                     key(selected.id) {
                         CaptureDetail(
-                            selected, byId, backdrop, topPadding, dockPadding,
+                            selected, byId, backdrop, topPadding, dockPadding, previews, onLinkPreview,
                             onOpenReplyTarget = { target -> jumpToReplyTarget(target) },
                         )
                     }
@@ -621,6 +624,8 @@ internal fun MoteScreen(
                                     hits = state.search.hits,
                                     query = searchQuery,
                                     byId = byId,
+                                    previews = previews,
+                                    onLinkPreview = onLinkPreview,
                                     archiveView = archiveView,
                                     archivePreviews = state.archivePreviews,
                                     listState = searchList,
@@ -685,6 +690,8 @@ internal fun MoteScreen(
                         key(archiveView, pinnedOnly) {
                             CaptureTimeline(
                                 captures = filtered,
+                                previews = previews,
+                                onLinkPreview = onLinkPreview,
                                 listState = homeList,
                                 backdrop = backdrop,
                                 topPadding = homeTopPadding,

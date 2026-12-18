@@ -39,6 +39,7 @@ import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.Requests
 
 internal class MoteViewModel(application: Application) : AndroidViewModel(application) {
+    internal val linkPreviews = LinkPreviews(application)
     internal val journal = CaptureJournal(application)
     internal val shareJournal = CaptureJournal(application, shared = true)
     internal val draftLoaded = CompletableDeferred<Unit>()
@@ -162,6 +163,10 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
 
     val photos = MotePhotos(getApplication())
     suspend fun readPhoto(id: String): ByteArray? = repository?.photo(id)
+
+    internal fun requestLinkPreview(url: String) {
+        linkPreviews.ensure(url, viewModelScope)
+    }
 
     internal fun change(transform: MoteUiState.() -> MoteUiState) {
         val next = _state.value.transform()

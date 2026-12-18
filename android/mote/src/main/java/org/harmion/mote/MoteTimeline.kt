@@ -62,9 +62,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -93,6 +91,8 @@ internal fun gapPadding(micros: Long?): Dp = when {
 @Composable
 internal fun CaptureTimeline(
     captures: List<Capture>,
+    previews: Map<String, LinkPreviewState>,
+    onLinkPreview: (String) -> Unit,
     listState: LazyListState,
     backdrop: MoteBackdrop,
     topPadding: Dp,
@@ -187,6 +187,8 @@ internal fun CaptureTimeline(
                     items(entries, key = Capture::id, contentType = { "capture" }) { capture ->
                         CaptureRow(
                             capture = capture,
+                            previews = previews,
+                            onLinkPreview = onLinkPreview,
                             timeMicros = timeOf(capture),
                             enabled = enabled && capture.id !in updating,
                             canReply = canReply && capture.id !in updating,
@@ -304,6 +306,8 @@ internal fun TimelineDay(day: LocalDate?, today: LocalDate) {
 @Composable
 internal fun CaptureRow(
     capture: Capture,
+    previews: Map<String, LinkPreviewState> = emptyMap(),
+    onLinkPreview: (String) -> Unit = {},
     timeMicros: Long?,
     enabled: Boolean,
     canReply: Boolean,
@@ -403,26 +407,18 @@ internal fun CaptureRow(
     val preview = remember(capture.body, capture.isLong, searchExcerpt) {
         (searchExcerpt ?: capture.body.trimStart()).ifBlank { "（本文なし）" }
     }
-    val displayText = remember(preview, searchMode, searchQuery, colors) {
-        if (!searchMode) {
-            AnnotatedString(preview)
-        } else {
-            buildAnnotatedString {
-                append(preview)
-                for (range in searchHighlightRanges(preview, searchQuery)) {
-                    addStyle(
-                        SpanStyle(
-                            color = colors.onPrimaryContainer,
-                            background = colors.primaryContainer,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                        range.first,
-                        range.last + 1,
-                    )
-                }
-            }
-        }
+    val highlightRanges = remember(preview, searchMode, searchQuery) {
+        if (searchMode) searchHighlightRanges(preview, searchQuery) else emptyList()
     }
+    val highlightStyle = remember(colors) {
+        SpanStyle(
+            color = colors.onPrimaryContainer,
+            background = colors.primaryContainer,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+    val firstLink = remember(capture.body, searchMode) { if (searchMode) null else firstUrl(capture.body) }
+    val previewCard = rememberLinkPreview(firstLink, previews, onLinkPreview)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val gutter = 44.dp
         val bubbleMaxWidth = (maxWidth - gutter - 6.dp) * MaxTextWidthFraction
@@ -537,15 +533,18 @@ internal fun CaptureRow(
                             }
                             capture.photoId?.let { CapturePhoto(it, draft = false, ready = enabled, onClick = openCapture) }
                             if (capture.isLong) {
-                                Text(
-                                    displayText,
+                                LinkifiedText(
+                                    text = preview,
                                     style = MaterialTheme.typography.bodyMedium,
                                     maxLines = 3,
                                     overflow = TextOverflow.Ellipsis,
+                                    highlightRanges = highlightRanges,
+                                    highlightStyle = if (searchMode) highlightStyle else null,
                                 )
+                                previewCard?.let { LinkPreviewCard(it) }
                             } else {
-                                if (searchMode || capture.body.isNotBlank() || capture.photoId == null) Text(
-                                    text = displayText,
+                                if (searchMode || capture.body.isNotBlank() || capture.photoId == null) LinkifiedText(
+                                    text = preview,
                                     style = MaterialTheme.typography.bodyMedium,
                                     maxLines = when {
                                         searchMode -> SearchShortLines
@@ -553,10 +552,13 @@ internal fun CaptureRow(
                                         else -> CollapsedShortLines
                                     },
                                     overflow = if (!searchMode && expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+                                    highlightRanges = highlightRanges,
+                                    highlightStyle = if (searchMode) highlightStyle else null,
                                     onTextLayout = { layout ->
                                         if (!searchMode && !expanded) foldable = layout.hasVisualOverflow
                                     },
                                 )
+                                previewCard?.let { LinkPreviewCard(it) }
                                 if (!selecting && !searchMode) {
                                     when {
                                         expanded -> {

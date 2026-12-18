@@ -12,6 +12,11 @@ path = "src/main.rs"
 [dependencies]
 sha2 = "0.10"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+encoding_rs = "0.8"
+regex = "1"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls-no-provider"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+url = "2"
 anti-webui = { git = "https://github.com/bea4dev/AntiWebUI", rev = "6908e3119db4ecf7080f57de59870e083f2cbc98", default-features = false, features = ["wayland", "x11", "svg", "svg-text", "wayland-shell", "shell-niri"] }
 anti-webui-symbols-outlined = { git = "https://github.com/bea4dev/AntiWebUI", rev = "6908e3119db4ecf7080f57de59870e083f2cbc98" }
 harmion-client = { version = "0.2.2", path = "../../crates/client" }

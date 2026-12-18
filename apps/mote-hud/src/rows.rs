@@ -72,18 +72,29 @@ pub(super) fn row_text(entry: &Entry<'_>, extra_width: f32) -> RowText {
     row
 }
 
-pub(super) fn row_of(entry: &Entry<'_>, reply_parent: Option<String>, extra_width: f32) -> HudRow {
+pub(super) fn row_of(
+    entry: &Entry<'_>,
+    reply_parent: Option<String>,
+    extra_width: f32,
+    preview: Option<Arc<LinkPreview>>,
+) -> HudRow {
     let text = row_text(entry, extra_width);
     let capture = match entry.kind {
         EntryKind::Capture(capture) => Some(capture),
         EntryKind::Pending => None,
     };
     let parent_height = if reply_parent.is_some() { 16.0 } else { 0.0 };
+    let preview_height = if preview.is_some() {
+        LINK_PREVIEW_CARD_HEIGHT + LINK_PREVIEW_CARD_GAP
+    } else {
+        0.0
+    };
     HudRow {
         time: hhmm(entry.micros),
         height: (21.0_f32
             + BODY_LINE_HEIGHT * text.lines as f32
             + parent_height
+            + preview_height
             + if capture.is_some_and(|c| c.photo_id.is_some()) {
                 128.0
             } else {
@@ -100,6 +111,7 @@ pub(super) fn row_of(entry: &Entry<'_>, reply_parent: Option<String>, extra_widt
         mark: None,
         body: text.preview,
         body_width: text.width,
+        preview,
     }
 }
 
@@ -187,10 +199,11 @@ pub(super) fn row(item: &HudRow, photo: Option<Div>, mark: Option<bool>) -> Div 
     }
     // Draw at the measured width so the painted wrap matches `row_text`.
     content = content.child(
-        ui_text(item.body.clone(), 13.5, TEXT)
-            .line_height(LineHeight::Px(19.0_f32))
-            .w(item.body_width),
+        rich_text_body(&item.body, BODY_SIZE, TEXT, BODY_LINE_HEIGHT, true).w(item.body_width),
     );
+    if let Some(preview) = item.preview.as_deref() {
+        content = content.child(link_preview_card(preview, false));
+    }
     if let Some(photo) = photo {
         content = content.child(photo);
     }

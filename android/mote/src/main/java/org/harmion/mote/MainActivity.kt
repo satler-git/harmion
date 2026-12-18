@@ -45,6 +45,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MoteTheme {
                 val state by mote.state.collectAsStateWithLifecycle()
+                val linkPreviews by mote.linkPreviews.state.collectAsStateWithLifecycle()
                 // Do not reconcile reminders against the initial empty state or
                 // an unavailable cache; only a loaded snapshot is authoritative.
                 LaunchedEffect(state.captures, state.snapshotLoaded, state.cacheLoaded) {
@@ -81,6 +82,8 @@ class MainActivity : ComponentActivity() {
                 if (state.sharedVisible) {
                     SharedCaptureScreen(
                         state = state,
+                        previews = linkPreviews,
+                        onLinkPreview = mote::requestLinkPreview,
                         onDraft = mote::setSharedDraft,
                         onSend = mote::sendShared,
                         onCancel = mote::cancelShared,
@@ -109,6 +112,8 @@ class MainActivity : ComponentActivity() {
                     screenState.SaveableStateProvider("home") {
                         MoteScreen(
                             state = state,
+                            previews = linkPreviews,
+                            onLinkPreview = mote::requestLinkPreview,
                             onDraft = mote::setDraft,
                             onSubmit = mote::submit,
                             onConnect = mote::reconnect,

@@ -70,6 +70,8 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun LongCaptureScreen(
     state: LongCaptureUi,
+    previews: Map<String, LinkPreviewState>,
+    onLinkPreview: (String) -> Unit,
     onLeave: () -> Unit,
     onDraft: (String) -> Unit,
     onAppend: () -> Unit,
@@ -86,6 +88,8 @@ internal fun LongCaptureScreen(
     var confirmDelete by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val slices = remember(state.body) { threadSlices(state.body) }
+    val firstLink = remember(state.body) { firstUrl(state.body) }
+    val preview = rememberLinkPreview(firstLink, previews, onLinkPreview)
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val canEdit = !state.busy && !state.pending
@@ -249,6 +253,17 @@ internal fun LongCaptureScreen(
                     items(slices, key = { it.start }) { slice ->
                         LongCaptureThreadSlice(state.body, slice)
                     }
+                    if (preview != null) {
+                        item(key = "link-preview") {
+                            LinkPreviewCard(
+                                preview,
+                                titleLines = 2,
+                                descriptionLines = 2,
+                                showHost = true,
+                                modifier = Modifier.padding(top = 12.dp),
+                            )
+                        }
+                    }
                     item(key = "tail") { Spacer(Modifier.height(12.dp)) }
                 }
             }
@@ -378,10 +393,10 @@ internal fun LongCaptureThreadSlice(body: String, slice: ThreadSlice) {
         if (slice.startsBlock && slice.start > 0) {
             HorizontalDivider(Modifier.padding(top = 11.dp, bottom = 13.dp), color = colors.outlineVariant)
         }
-        Text(
+        LinkifiedText(
             text = remember(body, slice) { body.substring(slice.start, slice.end) },
-            color = colors.onBackground,
             style = MaterialTheme.typography.bodyLarge,
+            color = colors.onBackground,
         )
     }
 }
@@ -390,6 +405,7 @@ internal data class ThreadSlice(val start: Int, val end: Int, val startsBlock: B
 
 /** Blank lines are visual breaks, not authoritative append boundaries. Bound even huge single paragraphs. */
 internal fun threadSlices(body: String): List<ThreadSlice> = buildList {
+    val links = findUrls(body)
     var start = 0
     var startsBlock = true
     while (start < body.length) {
@@ -417,6 +433,10 @@ internal fun threadSlices(body: String): List<ThreadSlice> = buildList {
             limit == body.length || body[limit - 1] == '\n' -> limit
             whitespaceBreak > start + (limit - start) * 3 / 4 -> whitespaceBreak
             else -> limit
+        }
+        // Keep a URL that crosses the slice boundary whole so it stays one tappable link.
+        links.firstOrNull { it.start < end && end < it.end }?.let { link ->
+            end = if (link.start > start) link.start else link.end
         }
         if (end < body.length && body[end].isLowSurrogate() && body[end - 1].isHighSurrogate()) end--
         val next = when {

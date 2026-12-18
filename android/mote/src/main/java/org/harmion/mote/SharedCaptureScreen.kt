@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -45,6 +46,8 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.net.URI
@@ -53,6 +56,8 @@ import java.net.URI
 @Composable
 internal fun SharedCaptureScreen(
     state: MoteUiState,
+    previews: Map<String, LinkPreviewState>,
+    onLinkPreview: (String) -> Unit,
     onDraft: (String) -> Unit,
     onSend: () -> Unit,
     onCancel: () -> Unit,
@@ -78,6 +83,7 @@ internal fun SharedCaptureScreen(
         state.connection == MoteConnection.Ready && !state.busy
 
     val link = remember(state.sharedDraft) { sharedLinkDraft(state.sharedDraft) }
+    val preview = rememberLinkPreview(link?.url, previews, onLinkPreview)
     var editBody by rememberSaveable { mutableStateOf(false) }
     val readOnly = pending || state.busy
 
@@ -136,21 +142,56 @@ internal fun SharedCaptureScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (link != null && !editBody) {
-                    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = colors.surfaceContainerHigh) {
-                        Row(
-                            Modifier.padding(start = 15.dp, top = 9.dp, bottom = 9.dp, end = 5.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            MoteIcon(MoteGlyph.Link, null, tint = colors.primary)
-                            Column(Modifier.weight(1f)) {
-                                Text(link.host, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (link.url != "https://${link.host}" && link.url != "https://${link.host}/") {
-                                    Text(link.url, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (preview != null) {
+                        LinkPreviewCard(
+                            preview,
+                            titleLines = 2,
+                            descriptionLines = 2,
+                            showHost = true,
+                            trailing = {
+                                IconButton(onClick = { editBody = true }, enabled = state.sharedAvailable && !readOnly) {
+                                    MoteIcon(MoteGlyph.Edit, "リンクを編集", Modifier.size(19.dp))
                                 }
-                            }
-                            IconButton(onClick = { editBody = true }, enabled = state.sharedAvailable && !readOnly) {
-                                MoteIcon(MoteGlyph.Edit, "リンクを編集", Modifier.size(19.dp))
+                            },
+                        )
+                    } else {
+                        val uriHandler = LocalUriHandler.current
+                        Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = colors.surfaceContainerHigh) {
+                            Row(
+                                Modifier.padding(start = 15.dp, top = 9.dp, bottom = 9.dp, end = 5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    Modifier.weight(1f).clickable { runCatching { uriHandler.openUri(link.url) } }
+                                        .padding(vertical = 2.dp),
+                                ) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        MoteIcon(MoteGlyph.Link, null, tint = colors.primary)
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                link.host,
+                                                color = colors.primary,
+                                                textDecoration = TextDecoration.Underline,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (link.url != "https://${link.host}" && link.url != "https://${link.host}/") {
+                                                Text(
+                                                    link.url,
+                                                    color = colors.primary,
+                                                    textDecoration = TextDecoration.Underline,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                IconButton(onClick = { editBody = true }, enabled = state.sharedAvailable && !readOnly) {
+                                    MoteIcon(MoteGlyph.Edit, "リンクを編集", Modifier.size(19.dp))
+                                }
                             }
                         }
                     }
