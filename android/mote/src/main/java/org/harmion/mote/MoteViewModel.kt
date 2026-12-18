@@ -81,6 +81,7 @@ internal data class MoteUiState(
     val wikiCopyGranted: Boolean = false,
     val wikiCopyPending: Boolean = false,
     val wikiCopyBusy: Boolean = false,
+    val search: MoteSearchUi = MoteSearchUi(),
 ) {
     override fun toString(): String = "MoteUiState(connection=$connection)"
 }
@@ -148,6 +149,12 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
     private var editBackupReplyTo: String? = null
     private var editCapture: Capture? = null
     private var noticeSequence = 0L
+    private var searchJob: Job? = null
+    private var searchSnoozeJob: Job? = null
+    private var searchGeneration = 0L
+    private var requestedSearchQuery = ""
+    private var searchView = ArchiveView.Inbox
+    private var searchPinnedOnly = false
     /** Identity of the preloaded SDK cache; compared with the bound node. */
     private var cachedIdentity: AuthorizationIdentity? = null
 
@@ -367,6 +374,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 repository = captures
                 change { copy(wikiCopyGranted = wikiCopyGranted) }
                 updateConnection(MoteConnection.Ready, preserveTransient = quiet)
+                refreshSearch()
                 startSyncPolling(captures)
                 watchdog = launch {
                     // A resumed list can take 20 seconds to receive an idle reply.
@@ -453,6 +461,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                                 )
                             }
                             lastConnectionMessage = null
+                            refreshSearch()
                             if (resumeWikiCopyOnSnapshot && wikiCopyGranted && !_state.value.busy) {
                                 resumeWikiCopyOnSnapshot = false
                                 resumeWikiCopy()
@@ -509,6 +518,108 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
 
     val photos = MotePhotos(getApplication())
     suspend fun readPhoto(id: String): ByteArray? = repository?.photo(id)
+
+    /** Updates the live search query and the filter it runs in. Called for every input change. */
+    fun setSearch(query: String, view: ArchiveView, pinnedOnly: Boolean) {
+        requestedSearchQuery = query
+        searchView = view
+        searchPinnedOnly = pinnedOnly
+        val trimmed = query.trim()
+        if (trimmed.isEmpty() || _state.value.connection != MoteConnection.Ready || repository == null) {
+            cancelSearch()
+            change { copy(search = MoteSearchUi(query = query)) }
+            return
+        }
+        startSearch(query, trimmed, view, pinnedOnly, refresh = false)
+    }
+
+    private fun startSearch(
+        rawQuery: String,
+        trimmed: String,
+        view: ArchiveView,
+        pinnedOnly: Boolean,
+        refresh: Boolean,
+    ) {
+        cancelSearch()
+        val generation = searchGeneration
+        val captures = repository
+        if (captures == null || _state.value.connection != MoteConnection.Ready) {
+            change {
+                copy(search = if (refresh) search.copy(query = rawQuery, loading = false, failure = null) else MoteSearchUi(query = rawQuery))
+            }
+            return
+        }
+        change {
+            copy(
+                search = if (refresh) {
+                    search.copy(query = rawQuery, loading = true, failure = null)
+                } else {
+                    MoteSearchUi(query = rawQuery, loading = true)
+                },
+            )
+        }
+        searchJob = viewModelScope.launch {
+            try {
+                delay(SEARCH_DEBOUNCE_MS)
+                // Serialize with writes and session close so the native handle cannot be closed
+                // while a search page is still being fetched.
+                val hits = withContext(Dispatchers.IO) {
+                    sessionUse.withLock { captures.search(trimmed, view, pinnedOnly) }
+                }
+                if (generation != searchGeneration || repository !== captures) return@launch
+                change { copy(search = search.copy(query = rawQuery, hits = hits, loading = false, failure = null)) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (generation != searchGeneration || repository !== captures) return@launch
+                val code = (error as? HarmionException)?.code
+                android.util.Log.w("Mote", "search failure: ${code ?: error.javaClass.simpleName}")
+                if (code in connectionErrorCodes) {
+                    val (connection, reason) = connectionFailure(error)
+                    connectionJob?.cancel()
+                    updateConnection(connection, reason)
+                } else {
+                    val failure = searchFailureFor(code)
+                    change {
+                        copy(search = search.copy(query = rawQuery, hits = emptyList(), loading = false, failure = failure))
+                    }
+                }
+            }
+        }
+        scheduleSearchSnoozeRefresh(view)
+    }
+
+    /** Re-run when a snooze deadline passes so Inbox/Snoozed search membership stays current. */
+    private fun scheduleSearchSnoozeRefresh(view: ArchiveView) {
+        searchSnoozeJob?.cancel()
+        searchSnoozeJob = null
+        if (view == ArchiveView.Archived) return
+        if (requestedSearchQuery.trim().isEmpty()) return
+        val now = System.currentTimeMillis() * 1_000L
+        val nearest = nextSnoozeDeadline(_state.value.captures, now) ?: return
+        searchSnoozeJob = viewModelScope.launch {
+            val waitMillis = ((nearest - now) / 1_000L).coerceAtLeast(50L) + 100L
+            delay(waitMillis)
+            if (requestedSearchQuery.trim().isNotEmpty()) refreshSearch()
+        }
+    }
+
+    /** Re-runs the current search after subscription changes or a reconnect. */
+    private fun refreshSearch() {
+        val query = requestedSearchQuery
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return
+        if (_state.value.connection != MoteConnection.Ready || repository == null) return
+        startSearch(query, trimmed, searchView, searchPinnedOnly, refresh = true)
+    }
+
+    private fun cancelSearch() {
+        searchGeneration++
+        searchJob?.cancel()
+        searchJob = null
+        searchSnoozeJob?.cancel()
+        searchSnoozeJob = null
+    }
 
     fun cameraUnavailable() = change { copy(message = "カメラを開けません。") }
 
@@ -1293,6 +1404,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         cachedIdentity = null
         // The previous principal's reservations must not fire after switching.
         MoteSnoozes.reset(getApplication())
+        cancelSearch()
         change {
             copy(
                 captures = emptyList(),
@@ -1300,6 +1412,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 cacheLoaded = false,
                 cacheSavedAtMicros = null,
                 archivePreviews = emptyMap(),
+                search = MoteSearchUi(query = requestedSearchQuery),
             )
         }
     }
@@ -1317,6 +1430,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             cachedIdentity = null
             MoteSnoozes.reset(getApplication())
         }
+        if (connection != MoteConnection.Ready) cancelSearch()
         change {
             copy(
                 connection = connection,
@@ -1329,6 +1443,11 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 message = if (preserveTransient) message else reason ?: message,
                 sync = if (connection == MoteConnection.Ready) sync else sync.copy(inFlight = false, retrying = 0),
                 syncRequestBusy = if (connection == MoteConnection.Ready) syncRequestBusy else false,
+                search = if (connection == MoteConnection.Ready) search else search.copy(
+                    hits = emptyList(),
+                    loading = false,
+                    failure = null,
+                ),
             )
         }
     }
@@ -1472,6 +1591,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
 
     private companion object {
         const val MAX_DRAFT_CHARS = 1024 * 1024
+        const val SEARCH_DEBOUNCE_MS = 120L
         const val UNKNOWN_CREATE = "Harmion での保存を確認できません。本文は端末に残っています。"
         const val UNKNOWN_MUTATION = "操作結果を確認できません。一覧で最新状態を確認してください。"
         val connectionErrorCodes = setOf("not_authorized", "http_401", "oauth_invalid_grant", "node_unavailable", "reauthorize")

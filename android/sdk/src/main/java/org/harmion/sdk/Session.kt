@@ -102,8 +102,12 @@ private fun searchPageFrom(response: JSONObject): SearchPage {
         response.optJSONArray("items")?.let { array ->
             (0 until array.length()).map { array.getJSONObject(it) }
         } ?: emptyList()
-    return SearchPage(items = items, next = response.optString("next").ifEmpty { null })
+    return SearchPage(items = items, next = pageCursor(response))
 }
+
+/** `optString` renders JSON null as the string "null"; a missing or null cursor is terminal. */
+internal fun pageCursor(response: JSONObject): String? =
+    if (response.isNull("next")) null else response.optString("next").ifEmpty { null }
 
 class HarmionSession internal constructor(
     private val context: Context,
@@ -610,7 +614,7 @@ class HarmionSession internal constructor(
                 response.optJSONArray("items")?.let { array ->
                     (0 until array.length()).map { array.getJSONObject(it) }
                 } ?: emptyList()
-            QueryPage(items = items, next = response.optString("next").ifEmpty { null })
+            QueryPage(items = items, next = pageCursor(response))
         }
 
     /**

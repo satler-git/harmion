@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mote Android — 検索 UI 案</title>
+<style>
+  :root{
+    --ink:#14111D; --mist:#FAF6FF; --lavender:#D9C0FF;
+    --surface-low:#191624; --surface:#201B2B; --surface-high:#2A2438; --surface-highest:#383047;
+    --outline:#483D5A; --muted:#D0C4E0; --dim:#A99CBD;
+    --primary-container:#433455; --on-primary-container:#F0E3FF;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;background:#0b0a0f;color:var(--mist);
+    font-family:"Source Han Sans K VF","Noto Sans CJK JP","Noto Sans JP",sans-serif;
+  }
+  .wrap{max-width:1700px;margin:0 auto;padding:36px 36px 48px}
+  h1{font-size:22px;font-weight:650;margin:0 0 8px}
+  .lead{color:var(--dim);font-size:13px;line-height:1.7;margin:0 0 26px;max-width:1100px}
+  .grid{display:grid;grid-template-columns:repeat(4,360px);gap:28px;justify-content:space-between}
+  .panel{display:flex;flex-direction:column;gap:12px}
+  .tag{font-size:11px;letter-spacing:.08em;color:var(--lavender);font-weight:600}
+  .caption{font-size:12px;color:var(--dim);line-height:1.65;margin:0}
+  .caption b{color:var(--mist);font-weight:600}
+  .phone{
+    width:360px;height:780px;border-radius:30px;background:#0c0a12;
+    border:1px solid #322c40;padding:8px;box-shadow:0 24px 60px #000a;
+  }
+  .screen{
+    position:relative;width:100%;height:100%;border-radius:23px;overflow:hidden;
+    background:var(--ink);display:flex;flex-direction:column;
+  }
+  .statusbar{
+    height:26px;display:flex;align-items:center;justify-content:space-between;
+    padding:0 16px;font-size:10px;color:var(--muted);flex:none;background:var(--ink);
+  }
+  .statusbar .right{display:flex;align-items:center;gap:5px}
+  .sig{display:flex;align-items:flex-end;gap:1.5px;height:9px}
+  .sig i{display:block;width:2px;background:var(--muted);border-radius:1px}
+  .sig i:nth-child(1){height:3px}.sig i:nth-child(2){height:5px}.sig i:nth-child(3){height:7px}.sig i:nth-child(4){height:9px}
+  .batt{width:17px;height:9px;border:1px solid var(--muted);border-radius:2px;padding:1px}
+  .batt i{display:block;height:100%;width:70%;background:var(--muted);border-radius:1px}
+
+  .header{
+    flex:none;display:flex;align-items:center;gap:2px;
+    height:54px;padding:0 6px 0 14px;
+    background:rgba(20,17,29,.88);
+  }
+  .header.active{
+    height:62px;padding:0 14px 0 8px;gap:6px;
+  }
+  .hbtn{
+    width:48px;height:48px;flex:none;border:0;background:transparent;color:var(--muted);
+    display:grid;place-items:center;border-radius:50%;
+  }
+  .hbtn svg{width:20px;height:20px}
+  .searchpill{
+    flex:1;height:40px;border-radius:20px;background:var(--surface);
+    border:1px solid var(--outline);display:flex;align-items:center;gap:8px;
+    padding:0 13px;color:var(--dim);font-size:13px;min-width:0;margin-right:2px;
+  }
+  .searchpill svg{width:18px;height:18px;flex:none;color:var(--muted)}
+  .searchfield{
+    flex:1;height:44px;border-radius:22px;background:var(--surface);
+    border:1px solid rgba(217,192,255,.6);display:flex;align-items:center;gap:8px;
+    padding:0 9px 0 14px;min-width:0;
+    box-shadow:0 0 0 3px rgba(217,192,255,.08);
+  }
+  .searchfield svg.search{width:18px;height:18px;flex:none;color:var(--lavender)}
+  .query{font-size:14px;color:var(--mist);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .caret{width:1.5px;height:18px;background:var(--lavender);border-radius:1px;margin-left:-5px}
+  .clear{
+    margin-left:auto;width:28px;height:28px;border-radius:50%;flex:none;
+    display:grid;place-items:center;color:var(--muted);background:var(--surface-high);
+  }
+  .clear svg{width:14px;height:14px}
+
+  .content{flex:1;min-height:0;overflow:hidden;position:relative}
+  .dayhead{
+    padding:10px 18px 4px;font-size:11px;font-weight:600;color:var(--muted);
+    display:flex;gap:8px;align-items:baseline;
+  }
+  .dayhead span{font-weight:400;color:var(--dim);font-size:10px}
+  .rowmsg{display:flex;align-items:flex-start;gap:7px;padding:4px 14px 4px 8px}
+  .gutter{
+    width:42px;flex:none;text-align:right;padding-top:5px;
+    font-size:10px;color:var(--dim);line-height:1.25;
+  }
+  .gutter .date{display:block;font-size:9px;color:var(--dim);opacity:.85}
+  .markers{display:flex;justify-content:flex-end;gap:2px;margin-bottom:2px;color:var(--lavender)}
+  .markers svg{width:9px;height:9px}
+  .bubble{
+    margin-left:auto;max-width:88%;background:var(--surface-high);
+    border-radius:18px;border-top-right-radius:6px;
+    padding:9px 13px;font-size:13px;line-height:1.62;color:var(--mist);
+  }
+  .longcard{
+    flex:1;background:var(--surface);border:1px solid var(--outline);
+    border-radius:16px;padding:10px 12px;
+  }
+  .longcard .meta{font-size:10px;color:var(--dim);margin-bottom:4px;display:flex;gap:6px;align-items:center}
+  .longcard .meta b{color:var(--muted);font-weight:500}
+  .longcard p{margin:0;font-size:12.5px;line-height:1.65;color:var(--mist)}
+  .clamp2{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .clamp3{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+  mark{
+    background:var(--primary-container);color:var(--on-primary-container);
+    border-radius:3px;padding:0 1.5px;font-weight:600;
+  }
+
+  .centerstate{
+    position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;gap:12px;padding:0 32px;text-align:center;
+  }
+  .centerstate .iconring{
+    width:52px;height:52px;border-radius:50%;background:var(--surface);
+    display:grid;place-items:center;color:var(--dim);
+  }
+  .centerstate .iconring svg{width:24px;height:24px}
+  .centerstate p{margin:0;font-size:13px;color:var(--muted);line-height:1.6}
+  .textbtn{
+    border:0;background:transparent;color:var(--lavender);font-size:13px;font-weight:600;
+    padding:8px 14px;border-radius:16px;background:var(--primary-container);
+  }
+
+  .dock{flex:none;padding:0 20px 7px;display:flex;flex-direction:column;gap:5px;background:var(--ink)}
+  .filterrow{display:flex;align-items:center;justify-content:flex-end;gap:5px;height:44px}
+  .seg{display:flex;border:1px solid var(--outline);border-radius:22px;overflow:hidden;height:40px;background:var(--surface-low)}
+  .seg .item{
+    width:54px;display:grid;place-items:center;color:var(--muted);
+  }
+  .seg .item svg{width:18px;height:18px}
+  .seg .item.active{background:var(--primary-container);color:var(--on-primary-container)}
+  .seg .item + .item{border-left:1px solid var(--outline)}
+  .pintoggle{
+    width:40px;height:40px;border-radius:20px;background:var(--surface);
+    display:grid;place-items:center;color:var(--muted);
+  }
+  .pintoggle svg{width:18px;height:18px}
+
+  .composer{
+    background:var(--surface);border:1px solid var(--outline);border-radius:25px;padding:5px;
+  }
+  .field{
+    min-height:48px;border-radius:19px;background:var(--surface-high);
+    display:flex;align-items:center;padding:0 8px;
+  }
+  .field .plus{
+    width:38px;height:38px;border-radius:50%;display:grid;place-items:center;
+    color:var(--muted);flex:none;
+  }
+  .field .plus svg{width:20px;height:20px}
+  .send{
+    margin-left:auto;width:38px;height:38px;border-radius:50%;background:var(--lavender);
+    color:#322148;display:grid;place-items:center;flex:none;
+  }
+  .send svg{width:19px;height:19px}
+
+  .searchdock{flex:none;background:var(--ink);border-top:1px solid rgba(72,61,90,.55)}
+  .searchdock .filterrow{padding:0 20px 7px;height:52px}
+  .keyboard{
+    flex:none;background:#100d18;padding:7px 5px 10px;border-top:1px solid #241e32;
+  }
+  .suggest{display:flex;gap:8px;padding:0 6px 7px;font-size:10px;color:var(--dim)}
+  .suggest span{background:var(--surface);border-radius:11px;padding:4px 9px;flex:1;text-align:center}
+  .krow{display:flex;gap:4px;justify-content:center;margin-bottom:5px}
+  .key{
+    flex:1;height:34px;border-radius:7px;background:var(--surface-high);
+    display:grid;place-items:center;font-size:11px;color:var(--muted);
+    box-shadow:0 1px 0 #0008;
+  }
+  .key.wide{flex:1.5}.key.space{flex:4.2}.key.enter{flex:1.6;background:var(--lavender);color:#322148;font-weight:600}
+  .key.mod{background:var(--surface);color:var(--dim)}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-sync" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v5h-5"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06-1.9 1.9-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V20h-2.68v-.08a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06-1.9-1.9.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1.03H3v-2.68h.08A1.7 1.7 0 0 0 4.6 10.2a1.7 1.7 0 0 0-.34-1.87l-.06-.06 1.9-1.9.06.06A1.7 1.7 0 0 0 8.03 6.8 1.7 1.7 0 0 0 9.07 5.3V5h2.68v.08a1.7 1.7 0 0 0 1.03 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06 1.9 1.9-.06.06a1.7 1.7 0 0 0-.34 1.87 1.7 1.7 0 0 0 1.55 1.03H20v2.68h-.08a1.7 1.7 0 0 0-1.55 1.03z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.6l6.4 15.5-6.4-3.2-6.4 3.2L12 3.6z"/></symbol>
+  <symbol id="i-snooze" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="7"/><path d="M12 9.5V13l2.4 1.7M5 4.5L7.5 3M19 4.5L16.5 3"/></symbol>
+  <symbol id="i-inbox" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13l2.5-7h11L20 13v5H4v-5z"/><path d="M4 13h4.5a3.5 3.5 0 0 0 7 0H20"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="4" rx="1"/><path d="M6 9v9h12V9M10 13h4"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5zM12 14v6"/></symbol>
+  <symbol id="i-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l14 14M9.5 9.7A5 5 0 0 0 8 13l4 3 4-3a5.2 5.2 0 0 0-.7-2.1M7.3 7.6A8.5 8.5 0 0 1 20 12l-3.5 2.7M4 12l2.2 1.7"/></symbol>
+</svg>
+
+<div class="wrap">
+  <h1>Mote Android — 検索 UI 案</h1>
+  <p class="lead">
+    ヘッダーの「Mote」を消し、その位置に検索欄を置く案。通常時は左の余白を詰めて検索欄を置き、右に同期・設定を並べる。
+    タップするとヘッダーを少し高くして余白を取り、検索欄と戻るだけに切り替える（同期・設定は隠す）。
+    検索結果は通常のタイムラインを置き換え、日付見出しを出さず順位順に並べる。
+    検索中は下の入力欄を隠し、フィルター（Snoozed / Inbox / Archived とピン）だけをキーボードの上に固定する。
+  </p>
+  <div class="grid">
+
+    <section class="panel">
+      <div class="tag">01 通常時</div>
+      <div class="phone"><div class="screen">
+        <div class="statusbar">
+          <span>12:45</span>
+          <span class="right"><span class="sig"><i></i><i></i><i></i><i></i></span><span class="batt"><i></i></span></span>
+        </div>
+        <div class="header">
+          <div class="searchpill"><svg><use href="#i-search"/></svg><span>検索</span></div>
+          <button class="hbtn"><svg><use href="#i-sync"/></svg></button>
+          <button class="hbtn"><svg><use href="#i-gear"/></svg></button>
+        </div>
+        <div class="content">
+          <div class="dayhead">12月18日（木）<span>今日 4件</span></div>
+          <div class="rowmsg">
+            <div class="gutter">12:31</div>
+            <div class="bubble">明日の打ち合わせ、資料は夕方までに送る</div>
+          </div>
+          <div class="rowmsg">
+            <div class="gutter">11:58</div>
+            <div class="longcard">
+              <div class="meta"><b>長文 2,340字</b></div>
+              <p class="clamp3">購買リストの件、Wi-Fi ルーターの設定を変えた。管理画面のパスワードは前と同じで、SSID だけ分けた。</p>
+            </div>
+          </div>
+          <div class="rowmsg">
+            <div class="gutter">
+              <div class="markers"><svg><use href="#i-pin"/></svg></div>
+              09:12
+            </div>
+            <div class="bubble">API のエラーはタイムアウトではなく証明書の期限切れだった</div>
+          </div>
+          <div class="rowmsg">
+            <div class="gutter">08:40</div>
+            <div class="bubble">Mote Android の検索 UI、ヘッダーに置く案を試す</div>
+          </div>
+        </div>
+        <div class="dock">
+          <div class="filterrow">
+            <div class="seg">
+              <div class="item"><svg><use href="#i-snooze"/></svg></div>
+              <div class="item active"><svg><use href="#i-inbox"/></svg></div>
+              <div class="item"><svg><use href="#i-archive"/></svg></div>
+            </div>
+            <div class="pintoggle"><svg><use href="#i-pin"/></svg></div>
+          </div>
+          <div class="composer"><div class="field">
+            <div class="plus"><svg><use href="#i-plus"/></svg></div>
+            <div class="send"><svg><use href="#i-send"/></svg></div>
+          </div></div>
+        </div>
+      </div></div>
+      <p class="caption"><b>「Mote」の位置に検索欄。</b>常時見えるので、探すときは1タップ。接続状態・即時同期・設定は今までどおり。</p>
+    </section>
+
+    <section class="panel">
+      <div class="tag">02 検索中・結果あり</div>
+      <div class="phone"><div class="screen">
+        <div class="statusbar">
+          <span>12:45</span>
+          <span class="right"><span class="sig"><i></i><i></i><i></i><i></i></span><span class="batt"><i></i></span></span>
+        </div>
+        <div class="header active">
+          <button class="hbtn"><svg><use href="#i-back"/></svg></button>
+          <div class="searchfield">
+            <svg class="search"><use href="#i-search"/></svg>
+            <span class="query">同期</span><span class="caret"></span>
+            <span class="clear"><svg><use href="#i-close"/></svg></span>
+          </div>
+        </div>
+        <div class="content">
+          <div class="rowmsg" style="padding-top:14px">
+            <div class="gutter">12:31</div>
+            <div class="bubble">端末とノードの<mark>同期</mark>が完了した。次は写真の添付を確認する</div>
+          </div>
+          <div class="rowmsg">
+            <div class="gutter">11:58</div>
+            <div class="longcard">
+              <div class="meta"><b>長文</b></div>
+              <p class="clamp2">購読の再接続中は、<mark>同期</mark>状態の表示だけを保持したい。書き込みは止め、一覧は読み取り専用で出す。</p>
+            </div>
+          </div>
+          <div class="rowmsg">
+            <div class="gutter">09:12</div>
+            <div class="bubble">バックグラウンドでの<mark>同期</mark>が止まったときのログを残す</div>
+          </div>
+          <div class="rowmsg">
+            <div class="gutter"><span class="date">12/17</span>22:10</div>
+            <div class="bubble">同期間隔を短くしすぎると電池を食う</div>
+          </div>
+        </div>
+        <div class="searchdock">
+          <div class="filterrow">
+            <div class="seg">
+              <div class="item"><svg><use href="#i-snooze"/></svg></div>
+              <div class="item active"><svg><use href="#i-inbox"/></svg></div>
+              <div class="item"><svg><use href="#i-archive"/></svg></div>
+            </div>
+            <div class="pintoggle"><svg><use href="#i-pin"/></svg></div>
+          </div>
+        </div>
+        <div class="keyboard">
+          <div class="suggest"><span>同期</span><span>しよう</span><span>症状</span></div>
+          <div class="krow"><div class="key">q</div><div class="key">w</div><div class="key">e</div><div class="key">r</div><div class="key">t</div><div class="key">y</div><div class="key">u</div><div class="key">i</div><div class="key">o</div><div class="key">p</div></div>
+          <div class="krow"><div class="key">a</div><div class="key">s</div><div class="key">d</div><div class="key">f</div><div class="key">g</div><div class="key">h</div><div class="key">j</div><div class="key">k</div><div class="key">l</div></div>
+          <div class="krow"><div class="key mod">⇧</div><div class="key">z</div><div class="key">x</div><div class="key">c</div><div class="key">v</div><div class="key">b</div><div class="key">n</div><div class="key">m</div><div class="key mod">⌫</div></div>
+          <div class="krow"><div class="key mod">123</div><div class="key mod">あ</div><div class="key space"> </div><div class="key mod">.</div><div class="key enter">↵</div></div>
+        </div>
+      </div></div>
+      <p class="caption"><b>検索中はヘッダーを全幅の検索欄に。</b>左の戻るで検索を閉じ、右の × で語だけ消す。結果は順位順、抜粋の一致語を強調。古い結果は時刻の上に日付を添える。</p>
+    </section>
+
+    <section class="panel">
+      <div class="tag">03 検索中・0件</div>
+      <div class="phone"><div class="screen">
+        <div class="statusbar">
+          <span>12:45</span>
+          <span class="right"><span class="sig"><i></i><i></i><i></i><i></i></span><span class="batt"><i></i></span></span>
+        </div>
+        <div class="header active">
+          <button class="hbtn"><svg><use href="#i-back"/></svg></button>
+          <div class="searchfield">
+            <svg class="search"><use href="#i-search"/></svg>
+            <span class="query">見つからない語</span><span class="caret"></span>
+            <span class="clear"><svg><use href="#i-close"/></svg></span>
+          </div>
+        </div>
+        <div class="content">
+          <div class="centerstate">
+            <div class="iconring"><svg><use href="#i-search"/></svg></div>
+            <p>一致する capture はありません</p>
+          </div>
+        </div>
+        <div class="searchdock">
+          <div class="filterrow">
+            <div class="seg">
+              <div class="item"><svg><use href="#i-snooze"/></svg></div>
+              <div class="item active"><svg><use href="#i-inbox"/></svg></div>
+              <div class="item"><svg><use href="#i-archive"/></svg></div>
+            </div>
+            <div class="pintoggle"><svg><use href="#i-pin"/></svg></div>
+          </div>
+        </div>
+        <div class="keyboard">
+          <div class="suggest"><span>見つからない語</span><span>見つかる</span><span>三日月</span></div>
+          <div class="krow"><div class="key">q</div><div class="key">w</div><div class="key">e</div><div class="key">r</div><div class="key">t</div><div class="key">y</div><div class="key">u</div><div class="key">i</div><div class="key">o</div><div class="key">p</div></div>
+          <div class="krow"><div class="key">a</div><div class="key">s</div><div class="key">d</div><div class="key">f</div><div class="key">g</div><div class="key">h</div><div class="key">j</div><div class="key">k</div><div class="key">l</div></div>
+          <div class="krow"><div class="key mod">⇧</div><div class="key">z</div><div class="key">x</div><div class="key">c</div><div class="key">v</div><div class="key">b</div><div class="key">n</div><div class="key">m</div><div class="key mod">⌫</div></div>
+          <div class="krow"><div class="key mod">123</div><div class="key mod">あ</div><div class="key space"> </div><div class="key mod">.</div><div class="key enter">↵</div></div>
+        </div>
+      </div></div>
+      <p class="caption"><b>0件のとき。</b>メッセージは結果領域の中央に1行だけ。フィルターを変えれば別の一覧で探し直せる。</p>
+    </section>
+
+    <section class="panel">
+      <div class="tag">04 検索中・未接続</div>
+      <div class="phone"><div class="screen">
+        <div class="statusbar">
+          <span>12:45</span>
+          <span class="right"><span class="sig"><i></i><i></i><i></i><i></i></span><span class="batt"><i></i></span></span>
+        </div>
+        <div class="header active">
+          <button class="hbtn"><svg><use href="#i-back"/></svg></button>
+          <div class="searchfield">
+            <svg class="search"><use href="#i-search"/></svg>
+            <span class="query">同期</span><span class="caret"></span>
+            <span class="clear"><svg><use href="#i-close"/></svg></span>
+          </div>
+        </div>
+        <div class="content">
+          <div class="centerstate">
+            <div class="iconring"><svg><use href="#i-off"/></svg></div>
+            <p>Harmion に未接続</p>
+            <button class="textbtn">再接続</button>
+          </div>
+        </div>
+        <div class="searchdock">
+          <div class="filterrow">
+            <div class="seg">
+              <div class="item"><svg><use href="#i-snooze"/></svg></div>
+              <div class="item active"><svg><use href="#i-inbox"/></svg></div>
+              <div class="item"><svg><use href="#i-archive"/></svg></div>
+            </div>
+            <div class="pintoggle"><svg><use href="#i-pin"/></svg></div>
+          </div>
+        </div>
+        <div class="keyboard">
+          <div class="suggest"><span>同期</span><span>しよう</span><span>症状</span></div>
+          <div class="krow"><div class="key">q</div><div class="key">w</div><div class="key">e</div><div class="key">r</div><div class="key">t</div><div class="key">y</div><div class="key">u</div><div class="key">i</div><div class="key">o</div><div class="key">p</div></div>
+          <div class="krow"><div class="key">a</div><div class="key">s</div><div class="key">d</div><div class="key">f</div><div class="key">g</div><div class="key">h</div><div class="key">j</div><div class="key">k</div><div class="key">l</div></div>
+          <div class="krow"><div class="key mod">⇧</div><div class="key">z</div><div class="key">x</div><div class="key">c</div><div class="key">v</div><div class="key">b</div><div class="key">n</div><div class="key">m</div><div class="key mod">⌫</div></div>
+          <div class="krow"><div class="key mod">123</div><div class="key mod">あ</div><div class="key space"> </div><div class="key mod">.</div><div class="key enter">↵</div></div>
+        </div>
+      </div></div>
+      <p class="caption"><b>ノードが応答できないとき。</b>端末内の検索に逃げず、結果領域で未接続と再接続を出す。検索語とフィルターは保持する。</p>
+    </section>
+
+  </div>
+</div>
+</body>
+</html>

@@ -16,7 +16,7 @@ import androidx.compose.ui.unit.dp
 
 internal enum class MoteGlyph {
     Back, More, Pin, Archive, Restore, Copy, Share, Delete, Expand, Send, Check, Close, Inbox, Snooze, Edit, Link, Alert, Dots, Settings,
-    Sync, Reply, Fold, Unfold, Info,
+    Sync, Reply, Fold, Unfold, Info, Search,
 }
 
 @Composable
@@ -105,6 +105,11 @@ private val MoteGlyphs = mapOf(
         moveTo(11f, 5.5f)
         lineTo(4.5f, 12f)
         lineTo(11f, 18.5f)
+    },
+    MoteGlyph.Search to outline(MoteGlyph.Search) {
+        dot(10.5f, 10.5f, 6.2f)
+        moveTo(15.2f, 15.2f)
+        lineTo(20f, 20f)
     },
     MoteGlyph.More to solid("More") {
         dot(12f, 5.5f, 1.45f)

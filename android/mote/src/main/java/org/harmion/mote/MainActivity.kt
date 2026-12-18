@@ -137,6 +137,7 @@ class MainActivity : ComponentActivity() {
                             onBeginEdit = mote::beginEdit,
                             onCancelEdit = mote::cancelEdit,
                             onSync = mote::requestSync,
+                            onSearch = mote::setSearch,
                             preferences = preferences,
                             backdrop = backdrop,
                             onOpenSettings = { settingsVisible = true },

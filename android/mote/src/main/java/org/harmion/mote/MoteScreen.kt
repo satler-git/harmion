@@ -36,6 +36,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -72,6 +74,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -93,6 +98,7 @@ import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.OutlinedTextField
@@ -138,8 +144,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
@@ -150,10 +159,17 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -173,6 +189,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import org.harmion.sdk.NodeConflicts
 
 private const val CollapsedShortLines = 7
+private const val SearchShortLines = 4
 private const val MaxTextWidthFraction = .97f
 
 // A fixed finger distance keeps short and long captures equally easy to dismiss.
@@ -220,6 +237,7 @@ internal fun MoteScreen(
     onBeginEdit: (Capture) -> Unit,
     onCancelEdit: () -> Unit,
     onSync: () -> Unit,
+    onSearch: (String, ArchiveView, Boolean) -> Unit,
     preferences: MotePreferences,
     backdrop: MoteBackdrop,
     onOpenSettings: () -> Unit,
@@ -253,6 +271,13 @@ internal fun MoteScreen(
     var archiveView by rememberSaveable { mutableStateOf(ArchiveView.Inbox) }
     var nowMicros by remember { mutableLongStateOf(System.currentTimeMillis() * 1_000L) }
     var pinnedOnly by rememberSaveable { mutableStateOf(false) }
+    var searchActive by rememberSaveable { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var searchPreView by rememberSaveable { mutableStateOf(ArchiveView.Inbox) }
+    var searchPrePinned by rememberSaveable { mutableStateOf(false) }
+    val searchFocus = remember { FocusRequester() }
+    val searchList = rememberLazyListState()
+    var searchDockHeight by rememberSaveable { mutableStateOf(0) }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteSnapshot by remember { mutableStateOf<Capture?>(null) }
     var confirmRelease by remember { mutableStateOf(false) }
@@ -275,7 +300,6 @@ internal fun MoteScreen(
     // Home and detail keep separate insets. Sharing them made the timeline use the detail
     // dock's height for its first frame when returning. Save them so a top-level round trip
     // (settings) does not fall back to the 76/164 defaults either.
-    var homeHeaderHeight by rememberSaveable { mutableStateOf(0) }
     var detailHeaderHeight by rememberSaveable { mutableStateOf(0) }
     var homeDockHeight by rememberSaveable { mutableStateOf(0) }
     var homeDockExpandedHeight by rememberSaveable { mutableStateOf(0) }
@@ -318,13 +342,23 @@ internal fun MoteScreen(
         { capture -> capture.displayTime(archiveView, nowMicros) }
     }
     val headerVisible = selected == null
-    val homeTopPadding = with(density) { (if (homeHeaderHeight == 0) 76.dp else homeHeaderHeight.toDp()) + 4.dp }
+    val safeTop = WindowInsets.safeDrawing.only(WindowInsetsSides.Top).asPaddingValues().calculateTopPadding()
+    val homeTopPadding = safeTop + (if (searchActive) 62.dp else 54.dp) + 4.dp
     val homeDockInset = when {
         imeVisible -> homeDockHeight
         homeDockExpandedHeight != 0 -> homeDockExpandedHeight
         else -> homeDockHeight
     }
-    val homeDockPadding = with(density) { (if (homeDockInset == 0) 164.dp else homeDockInset.toDp()) + 6.dp }
+    val normalDockPadding = with(density) { (if (homeDockInset == 0) 164.dp else homeDockInset.toDp()) + 6.dp }
+    val searchDockPadding = with(density) { (if (searchDockHeight == 0) 60.dp else searchDockHeight.toDp()) + 6.dp }
+    val selectionDockPadding = with(density) {
+        (if (homeDockExpandedHeight == 0) 164.dp else homeDockExpandedHeight.toDp()) + 6.dp
+    }
+    val homeDockPadding = when {
+        searchActive && selecting -> selectionDockPadding
+        searchActive -> searchDockPadding
+        else -> normalDockPadding
+    }
     val detailTopPadding = with(density) { (if (detailHeaderHeight == 0) 76.dp else detailHeaderHeight.toDp()) + 4.dp }
     val detailDockPadding = with(density) { (if (detailDockHeight == 0) 112.dp else detailDockHeight.toDp()) + 6.dp }
     val topPadding = if (selected == null) homeTopPadding else detailTopPadding
@@ -367,6 +401,40 @@ internal fun MoteScreen(
     fun dismissInput() {
         focusManager.clearFocus()
         keyboard?.hide()
+    }
+
+    fun openSearch() {
+        if (searchActive) return
+        selecting = false
+        selectedIds.clear()
+        searchPreView = archiveView
+        searchPrePinned = pinnedOnly
+        searchActive = true
+    }
+
+    fun closeSearch() {
+        archiveView = searchPreView
+        pinnedOnly = searchPrePinned
+        searchQuery = ""
+        searchActive = false
+        dismissInput()
+    }
+
+    LaunchedEffect(searchActive) {
+        if (searchActive && selectedId == null) {
+            withFrameNanos { }
+            if (runCatching { searchFocus.requestFocus() }.isSuccess) keyboard?.show()
+        }
+    }
+    LaunchedEffect(searchActive, archiveView, pinnedOnly) {
+        if (searchActive) {
+            onSearch(searchQuery, archiveView, pinnedOnly)
+        } else if (state.search.query.isNotBlank()) {
+            onSearch("", archiveView, pinnedOnly)
+        }
+    }
+    LaunchedEffect(searchActive, searchQuery, archiveView, pinnedOnly) {
+        if (searchActive && searchQuery.isNotBlank()) searchList.scrollToItem(0)
     }
 
     fun toggleExpand(id: String) {
@@ -621,7 +689,99 @@ internal fun MoteScreen(
                     }
                 }
                 else -> {
-                    if (filtered.isEmpty()) {
+                    if (searchActive && searchQuery.isNotBlank()) {
+                        when {
+                            state.connection != MoteConnection.Ready -> {
+                                val busy = state.connection == MoteConnection.Loading ||
+                                    state.connection == MoteConnection.Approving
+                                SearchMessage(
+                                    text = if (busy) "接続しています" else "Harmion に未接続",
+                                    modifier = Modifier.fillMaxSize(),
+                                    topPadding = homeTopPadding,
+                                    bottomPadding = homeDockPadding,
+                                    loading = busy,
+                                    glyph = if (busy) null else MoteGlyph.Link,
+                                    action = if (busy) null else {
+                                        {
+                                            FilledTonalButton(
+                                                onClick = if (state.connection == MoteConnection.NeedsApproval) onAuthorize else onConnect,
+                                            ) {
+                                                Text(if (state.connection == MoteConnection.NeedsApproval) "承認をリクエスト" else "再接続")
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                            state.search.failure != null -> {
+                                val failure = state.search.failure
+                                SearchMessage(
+                                    text = if (failure == SearchFailure.TooBroad) "検索語が広すぎます" else "検索できませんでした",
+                                    modifier = Modifier.fillMaxSize(),
+                                    topPadding = homeTopPadding,
+                                    bottomPadding = homeDockPadding,
+                                    glyph = MoteGlyph.Alert,
+                                    action = if (failure == SearchFailure.Failed) {
+                                        { TextButton(onClick = { onSearch(searchQuery, archiveView, pinnedOnly) }) { Text("再試行") } }
+                                    } else null,
+                                )
+                            }
+                            state.search.loading && state.search.hits.isEmpty() -> {
+                                SearchMessage(
+                                    text = "検索しています",
+                                    modifier = Modifier.fillMaxSize(),
+                                    topPadding = homeTopPadding,
+                                    bottomPadding = homeDockPadding,
+                                    loading = true,
+                                )
+                            }
+                            state.search.hits.isEmpty() -> {
+                                SearchMessage(
+                                    text = "一致する capture はありません",
+                                    modifier = Modifier.fillMaxSize(),
+                                    topPadding = homeTopPadding,
+                                    bottomPadding = homeDockPadding,
+                                    glyph = MoteGlyph.Search,
+                                )
+                            }
+                            else -> {
+                                SearchResults(
+                                    hits = state.search.hits,
+                                    query = searchQuery,
+                                    byId = byId,
+                                    archiveView = archiveView,
+                                    archivePreviews = state.archivePreviews,
+                                    listState = searchList,
+                                    topPadding = homeTopPadding,
+                                    bottomPadding = homeDockPadding,
+                                    loading = state.search.loading,
+                                    timeOf = timeOf,
+                                    enabled = canMutate,
+                                    updating = state.archivePreviews.keys,
+                                    hapticsEnabled = preferences.haptics,
+                                    selecting = selecting,
+                                    selectedIds = selectedIds,
+                                    replyTo = state.replyTo,
+                                    canReply = !state.busy && !state.pending && state.draftAvailable,
+                                    onSelect = { dismissInput(); selectedId = it.id },
+                                    onReply = { closeSearch(); beginReply(it) },
+                                    onArchive = { dismissInput(); onArchive(it, !it.archived) },
+                                    onPin = { togglePin(it) },
+                                    onCopy = { copyCapture(context, it.body) },
+                                    onShare = { shareCapture(context, it.body) },
+                                    onDelete = { deleteSnapshot = it },
+                                    onEdit = { closeSearch(); requestReplyFocus = true; onBeginEdit(it) },
+                                    onEnterSelection = { enterSelection(it) },
+                                    onToggleSelection = {
+                                        haptics.perform(MoteHaptic.Tick)
+                                        if (it.id in selectedIds) selectedIds.remove(it.id) else selectedIds.add(it.id)
+                                        if (selectedIds.isEmpty()) selecting = false
+                                    },
+                                    onOpenReplyTarget = { target -> closeSearch(); jumpToReplyTarget(target) },
+                                    onMenu = { dismissInput(); menuTargetId = it.id },
+                                )
+                            }
+                        }
+                    } else if (filtered.isEmpty()) {
                         BoxWithSafeHorizontal(Modifier.fillMaxSize()) {
                             Column(
                                 Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
@@ -692,6 +852,21 @@ internal fun MoteScreen(
             }
         }
 
+        if (selected == null && searchActive && searchQuery.isNotBlank() &&
+            state.search.loading && state.search.hits.isNotEmpty()
+        ) {
+            Box(
+                Modifier.align(Alignment.TopCenter).widthIn(max = 680.dp).fillMaxWidth()
+                    .padding(top = homeTopPadding - 2.dp, start = 20.dp, end = 20.dp),
+            ) {
+                LinearProgressIndicator(
+                    Modifier.fillMaxWidth().height(2.dp),
+                    color = colors.primary,
+                    trackColor = Color.Transparent,
+                )
+            }
+        }
+
         if (selected == null) {
             AnimatedVisibility(
                 visible = headerVisible,
@@ -702,12 +877,20 @@ internal fun MoteScreen(
                 Box(Modifier.dismissInputOnTap { dismissInput() }) {
                     HomeHeader(
                         state = state,
+                        searchActive = searchActive,
+                        searchQuery = searchQuery,
+                        searchFocus = searchFocus,
+                        onOpenSearch = { openSearch() },
+                        onCloseSearch = { closeSearch() },
+                        onSearchQuery = {
+                            searchQuery = it
+                            onSearch(it, archiveView, pinnedOnly)
+                        },
                         onConnect = onConnect,
                         onAuthorize = onAuthorize,
                         onSync = onSync,
                         onOpenSettings = { dismissInput(); onOpenSettings() },
                         backdrop = backdrop,
-                        modifier = Modifier.onSizeChanged { homeHeaderHeight = it.height },
                     )
                 }
             }
@@ -750,6 +933,26 @@ internal fun MoteScreen(
                         modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
                     )
                 }
+            } else if (searchActive) {
+                SearchFilterDock(
+                    ready = ready || state.cacheLoaded,
+                    archiveView = archiveView,
+                    pinnedOnly = pinnedOnly,
+                    dockHeight = { searchDockHeight = it },
+                    onArchiveView = {
+                        if (it != archiveView) {
+                            haptics.perform(MoteHaptic.Tick)
+                            archiveView = it
+                        }
+                    },
+                    onPinnedOnly = {
+                        if (it != pinnedOnly) {
+                            haptics.perform(if (it) MoteHaptic.ToggleOn else MoteHaptic.ToggleOff)
+                            pinnedOnly = it
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
             } else {
                 HomeDock(
                     state = state,
@@ -867,8 +1070,15 @@ internal fun MoteScreen(
             enabled = canMutate,
             canReply = !state.busy && !state.pending && state.draftAvailable,
             onDismiss = { menuTargetId = null },
-            onReply = { beginReply(target) },
-            onEdit = { requestReplyFocus = true; onBeginEdit(target) },
+            onReply = {
+                if (searchActive) closeSearch()
+                beginReply(target)
+            },
+            onEdit = {
+                if (searchActive) closeSearch()
+                requestReplyFocus = true
+                onBeginEdit(target)
+            },
             onDetail = { selectedId = target.id },
             onSelect = { enterSelection(target) },
             onPin = { togglePin(target) },
@@ -960,6 +1170,7 @@ internal fun MoteScreen(
         )
     }
     BackHandler(enabled = selecting && selected == null) { leaveSelection() }
+    BackHandler(enabled = searchActive && !selecting && selected == null) { closeSearch() }
 }
 
 private val quietSuccessMessages = setOf(
@@ -973,6 +1184,12 @@ private val quietSuccessMessages = setOf(
 @Composable
 private fun HomeHeader(
     state: MoteUiState,
+    searchActive: Boolean,
+    searchQuery: String,
+    searchFocus: FocusRequester,
+    onOpenSearch: () -> Unit,
+    onCloseSearch: () -> Unit,
+    onSearchQuery: (String) -> Unit,
     onConnect: () -> Unit,
     onAuthorize: () -> Unit,
     onSync: () -> Unit,
@@ -988,28 +1205,147 @@ private fun HomeHeader(
         modifier.fillMaxWidth(),
         tint = colors.background.copy(alpha = if (backdrop.blurSupported) .06f else .55f),
     ) {
-        Row(
-            Modifier.fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                .heightIn(min = 54.dp)
-                .padding(start = 10.dp, end = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            HeaderStatus(state, ready, onConnect, onAuthorize, onOpenSettings)
-            Spacer(Modifier.width(2.dp))
-            Text("Mote", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
-            Spacer(Modifier.weight(1f))
-            SyncButton(
-                ready = ready,
-                syncing = syncing,
-                enabled = ready,
-                onClick = onSync,
-            )
-            IconButton(onClick = onOpenSettings) {
-                MoteIcon(MoteGlyph.Settings, "設定", tint = colors.onSurfaceVariant)
+        if (searchActive) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                    .heightIn(min = 62.dp)
+                    .padding(start = 8.dp, end = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onCloseSearch) {
+                    MoteIcon(MoteGlyph.Back, "検索を閉じる", tint = colors.onSurface)
+                }
+                Spacer(Modifier.width(6.dp))
+                SearchField(
+                    value = searchQuery,
+                    onValueChange = onSearchQuery,
+                    focusRequester = searchFocus,
+                    modifier = Modifier.weight(1f),
+                )
+                HeaderStatus(state, ready, onConnect, onAuthorize, onOpenSettings)
+            }
+        } else {
+            Row(
+                Modifier.fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                    .heightIn(min = 54.dp)
+                    .padding(start = 14.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                HeaderStatus(state, ready, onConnect, onAuthorize, onOpenSettings)
+                SearchEntry(onClick = onOpenSearch, modifier = Modifier.weight(1f))
+                Spacer(Modifier.width(2.dp))
+                SyncButton(
+                    ready = ready,
+                    syncing = syncing,
+                    enabled = ready,
+                    onClick = onSync,
+                )
+                IconButton(onClick = onOpenSettings) {
+                    MoteIcon(MoteGlyph.Settings, "設定", tint = colors.onSurfaceVariant)
+                }
             }
         }
     }
+}
+
+@Composable
+private fun SearchEntry(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier.height(48.dp).clip(RoundedCornerShape(24.dp))
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().height(40.dp),
+            shape = RoundedCornerShape(20.dp),
+            color = colors.surfaceContainer,
+            contentColor = colors.onSurfaceVariant,
+            border = BorderStroke(1.dp, colors.outlineVariant),
+        ) {
+            Row(
+                Modifier.fillMaxSize().padding(horizontal = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MoteIcon(MoteGlyph.Search, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                Text("検索", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    focusRequester: FocusRequester,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val interactions = remember { MutableInteractionSource() }
+    val focused by interactions.collectIsFocusedAsState()
+    val imeVisible = WindowInsets.isImeVisible
+    var wasImeVisible by remember { mutableStateOf(false) }
+    // A dismissed IME must not leave a blinking cursor in an unfocused-looking field.
+    LaunchedEffect(imeVisible) {
+        if (wasImeVisible && !imeVisible) focusManager.clearFocus()
+        wasImeVisible = imeVisible
+    }
+    val stroke by animateColorAsState(
+        if (focused) colors.primary.copy(alpha = .65f) else colors.outlineVariant,
+        tween(140),
+        label = "search focus",
+    )
+    val shape = RoundedCornerShape(22.dp)
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier
+            .height(44.dp)
+            .focusRequester(focusRequester)
+            .background(colors.surfaceContainer, shape)
+            .border(1.dp, stroke, shape)
+            .semantics { contentDescription = "capture を検索" },
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+        interactionSource = interactions,
+        cursorBrush = SolidColor(colors.primary),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }),
+        decorationBox = { inner ->
+            Row(
+                Modifier.fillMaxSize().padding(start = 14.dp, end = if (value.isNotEmpty()) 0.dp else 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MoteIcon(MoteGlyph.Search, null, Modifier.size(18.dp), tint = colors.primary)
+                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) {
+                        Text("検索", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                    }
+                    inner()
+                }
+                if (value.isNotEmpty()) {
+                    Box(
+                        Modifier.size(44.dp).clip(CircleShape)
+                            .clickable(role = Role.Button) { onValueChange("") }
+                            .semantics { contentDescription = "検索語を消す" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MoteIcon(MoteGlyph.Close, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                    }
+                }
+            }
+        },
+    )
 }
 
 @Composable
@@ -1038,7 +1374,7 @@ private fun HeaderStatus(
                 MoteIcon(MoteGlyph.Alert, "同期の状態", tint = colors.tertiary)
             }
         }
-        else -> Spacer(Modifier.size(48.dp))
+        else -> Unit
     }
 }
 
@@ -1228,6 +1564,45 @@ private fun BoxWithSafeHorizontal(modifier: Modifier, content: @Composable BoxSc
     Box(modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)), content = content)
 }
 
+@Composable
+private fun SearchMessage(
+    text: String,
+    modifier: Modifier = Modifier,
+    topPadding: Dp = 0.dp,
+    bottomPadding: Dp = 0.dp,
+    loading: Boolean = false,
+    glyph: MoteGlyph? = null,
+    action: (@Composable () -> Unit)? = null,
+) {
+    val colors = MaterialTheme.colorScheme
+    BoxWithSafeHorizontal(modifier.padding(top = topPadding, bottom = bottomPadding)) {
+        Column(
+            Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (loading) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            } else if (glyph != null) {
+                Box(
+                    Modifier.size(52.dp).background(colors.surfaceContainer, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MoteIcon(glyph, null, Modifier.size(24.dp), tint = colors.onSurfaceVariant)
+                }
+            }
+            Text(
+                text,
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            if (action != null) action()
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun HomeDock(
@@ -1343,6 +1718,43 @@ private fun HomeDock(
                         }
                     }
                     MoteSendButton(canSubmit, if (editing) "保存" else if (state.pending) "再送" else "送信", onSubmit)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchFilterDock(
+    ready: Boolean,
+    archiveView: ArchiveView,
+    pinnedOnly: Boolean,
+    dockHeight: (Int) -> Unit,
+    onArchiveView: (ArchiveView) -> Unit,
+    onPinnedOnly: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    Box(modifier.fillMaxWidth().background(colors.background).onSizeChanged { dockHeight(it.height) }) {
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+            Column(
+                Modifier.widthIn(max = 680.dp).fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                    .padding(horizontal = 20.dp, vertical = 7.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Spacer(Modifier.weight(1f))
+                    FilterRow(
+                        ready = ready,
+                        archiveView = archiveView,
+                        pinnedOnly = pinnedOnly,
+                        onArchiveView = onArchiveView,
+                        onPinnedOnly = onPinnedOnly,
+                    )
                 }
             }
         }
@@ -1503,6 +1915,111 @@ private fun ReplyComposerStrip(target: Capture?, missing: Boolean, onCancel: () 
 private data class ExpandAnchor(val id: String, val top: Int, val firstIndex: Int, val firstOffset: Int)
 
 private data class ReplyScroll(val id: String, val sequence: Long)
+
+@Composable
+private fun SearchResults(
+    hits: List<CaptureSearchHit>,
+    query: String,
+    byId: Map<String, Capture>,
+    archiveView: ArchiveView,
+    archivePreviews: Map<String, ArchivePreview>,
+    listState: LazyListState,
+    topPadding: Dp,
+    bottomPadding: Dp,
+    loading: Boolean,
+    timeOf: (Capture) -> Long?,
+    enabled: Boolean,
+    updating: Set<String>,
+    hapticsEnabled: Boolean,
+    selecting: Boolean,
+    selectedIds: List<String>,
+    replyTo: String?,
+    canReply: Boolean,
+    onSelect: (Capture) -> Unit,
+    onReply: (Capture) -> Unit,
+    onArchive: (Capture) -> Unit,
+    onPin: (Capture) -> Unit,
+    onCopy: (Capture) -> Unit,
+    onShare: (Capture) -> Unit,
+    onDelete: (Capture) -> Unit,
+    onEdit: (Capture) -> Unit,
+    onEnterSelection: (Capture) -> Unit,
+    onToggleSelection: (Capture) -> Unit,
+    onOpenReplyTarget: (Capture) -> Unit,
+    onMenu: (Capture) -> Unit,
+) {
+    val rows = remember(hits, byId, archiveView, archivePreviews) {
+        hits.mapNotNull { hit ->
+            val raw = byId[hit.id] ?: return@mapNotNull null
+            val capture = archivePreviews[raw.id]?.let { preview ->
+                raw.copy(archived = preview.archived, archivedAtMicros = preview.archivedAtMicros)
+            } ?: raw
+            val inView = if (archiveView == ArchiveView.Archived) capture.archived else !capture.archived
+            if (inView) hit to capture else null
+        }
+    }
+    if (rows.isEmpty()) {
+        val waiting = loading
+        SearchMessage(
+            text = if (waiting) "検索しています" else "一致する capture はありません",
+            modifier = Modifier.fillMaxSize(),
+            topPadding = topPadding,
+            bottomPadding = bottomPadding,
+            loading = waiting,
+            glyph = if (waiting) null else MoteGlyph.Search,
+        )
+        return
+    }
+    Box(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Box(
+            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            LazyColumn(
+                Modifier.widthIn(max = 680.dp).fillMaxSize(),
+                state = listState,
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = topPadding, bottom = bottomPadding),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(rows, key = { it.first.id }, contentType = { "search" }) { (hit, capture) ->
+                    CaptureRow(
+                        capture = capture,
+                        timeMicros = timeOf(capture),
+                        enabled = enabled && capture.id !in updating,
+                        canReply = canReply && capture.id !in updating,
+                        hapticsEnabled = hapticsEnabled,
+                        gapBeforeMicros = null,
+                        selecting = selecting,
+                        selected = capture.id in selectedIds,
+                        expanded = false,
+                        highlighted = false,
+                        isReplyTarget = replyTo == capture.id,
+                        replyTarget = capture.replyTo?.let(byId::get),
+                        searchExcerpt = hit.excerpt,
+                        searchQuery = query,
+                        showDate = true,
+                        onSelect = onSelect,
+                        onReply = onReply,
+                        onArchive = onArchive,
+                        onPin = onPin,
+                        onCopy = onCopy,
+                        onShare = onShare,
+                        onDelete = onDelete,
+                        onEdit = onEdit,
+                        onEnterSelection = onEnterSelection,
+                        onToggleSelection = onToggleSelection,
+                        onToggleExpand = {},
+                        onOpenReplyTarget = onOpenReplyTarget,
+                        onMenu = onMenu,
+                    )
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun CaptureTimeline(
@@ -1729,6 +2246,9 @@ private fun CaptureRow(
     highlighted: Boolean,
     isReplyTarget: Boolean,
     replyTarget: Capture?,
+    searchExcerpt: String? = null,
+    searchQuery: String = "",
+    showDate: Boolean = false,
     onSelect: (Capture) -> Unit,
     onReply: (Capture) -> Unit,
     onArchive: (Capture) -> Unit,
@@ -1810,8 +2330,29 @@ private fun CaptureRow(
     )
     val shape = if (capture.isLong) RoundedCornerShape(18.dp) else
         RoundedCornerShape(topStart = 17.dp, topEnd = 17.dp, bottomEnd = 7.dp, bottomStart = 17.dp)
-    val preview = remember(capture.body, capture.isLong) {
-        capture.body.trimStart().ifBlank { "（本文なし）" }
+    val searchMode = searchExcerpt != null
+    val preview = remember(capture.body, capture.isLong, searchExcerpt) {
+        (searchExcerpt ?: capture.body.trimStart()).ifBlank { "（本文なし）" }
+    }
+    val displayText = remember(preview, searchMode, searchQuery, colors) {
+        if (!searchMode) {
+            AnnotatedString(preview)
+        } else {
+            buildAnnotatedString {
+                append(preview)
+                for (range in searchHighlightRanges(preview, searchQuery)) {
+                    addStyle(
+                        SpanStyle(
+                            color = colors.onPrimaryContainer,
+                            background = colors.primaryContainer,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        range.first,
+                        range.last + 1,
+                    )
+                }
+            }
+        }
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val gutter = 44.dp
@@ -1824,7 +2365,7 @@ private fun CaptureRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.Bottom,
             ) {
-                CaptureTimeGutter(capture, timeMicros, selected, Modifier.width(gutter))
+                CaptureTimeGutter(capture, timeMicros, selected, Modifier.width(gutter), showDate = showDate)
                 Box(Modifier.widthIn(max = bubbleMaxWidth)) {
                     SwipeToDismissBox(
                 state = swipe,
@@ -1864,6 +2405,7 @@ private fun CaptureRow(
                     val openCapture = {
                         when {
                             selecting -> if (!capture.isLong) onToggleSelection(capture)
+                            searchMode -> onSelect(capture)
                             capture.isLong -> onSelect(capture)
                             expanded -> onSelect(capture)
                             foldable -> onToggleExpand(capture)
@@ -1927,20 +2469,26 @@ private fun CaptureRow(
                             capture.photoId?.let { CapturePhoto(it, draft = false, ready = enabled, onClick = openCapture) }
                             if (capture.isLong) {
                                 Text(
-                                    preview,
+                                    displayText,
                                     style = MaterialTheme.typography.bodyMedium,
                                     maxLines = 3,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             } else {
-                                if (capture.body.isNotBlank() || capture.photoId == null) Text(
-                                    text = preview.ifBlank { "（本文なし）" },
+                                if (searchMode || capture.body.isNotBlank() || capture.photoId == null) Text(
+                                    text = displayText,
                                     style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = if (expanded) Int.MAX_VALUE else CollapsedShortLines,
-                                    overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
-                                    onTextLayout = { layout -> if (!expanded) foldable = layout.hasVisualOverflow },
+                                    maxLines = when {
+                                        searchMode -> SearchShortLines
+                                        expanded -> Int.MAX_VALUE
+                                        else -> CollapsedShortLines
+                                    },
+                                    overflow = if (!searchMode && expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+                                    onTextLayout = { layout ->
+                                        if (!searchMode && !expanded) foldable = layout.hasVisualOverflow
+                                    },
                                 )
-                                if (!selecting) {
+                                if (!selecting && !searchMode) {
                                     when {
                                         expanded -> {
                                             TextButton(
@@ -2007,9 +2555,12 @@ private fun CaptureTimeGutter(
     timeMicros: Long?,
     selected: Boolean,
     modifier: Modifier = Modifier,
+    showDate: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
-    val time = timeMicros?.atZone(ZoneId.systemDefault())?.format(shortTime) ?: "—"
+    val zone = ZoneId.systemDefault()
+    val zoned = timeMicros?.atZone(zone)
+    val time = zoned?.format(shortTime) ?: "—"
     val markers = capture.pinned || capture.replyTo != null || selected || capture.conflicted
     Column(
         modifier.padding(bottom = 7.dp),
@@ -2023,6 +2574,14 @@ private fun CaptureTimeGutter(
                 if (capture.conflicted) MoteIcon(MoteGlyph.Alert, "競合", Modifier.size(9.dp), colors.error)
                 if (selected) MoteIcon(MoteGlyph.Check, "選択中", Modifier.size(9.dp), colors.primary)
             }
+        }
+        if (showDate && zoned != null && zoned.toLocalDate() != LocalDate.now(zone)) {
+            Text(
+                "${zoned.monthValue}/${zoned.dayOfMonth}",
+                color = colors.onSurfaceVariant.copy(alpha = .78f),
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+            )
         }
         Text(time, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1)
     }

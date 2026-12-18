@@ -1,7 +1,7 @@
 # Mote Android版のライブ検索（初期要件）
 
-状態: 要件 / 対象: Mote Android / 最終更新: 2026-12-18
-正となる実装: 未実装（M-3）。検索は[標準検索](../../core/search.md) の v1 を使う（C-10）。Android SDK には `HarmionSession.search` / `searchNext` が追加済みで、Mote CLI/HUD は接続済み。Mote Android の検索 UI はこれから実装する。
+状態: 実装済み / 対象: Mote Android / 最終更新: 2026-12-18
+正となる実装: [`MoteScreen.kt`](../../../android/mote/src/main/java/org/harmion/mote/MoteScreen.kt)・[`MoteViewModel.kt`](../../../android/mote/src/main/java/org/harmion/mote/MoteViewModel.kt)・[`MoteSearch.kt`](../../../android/mote/src/main/java/org/harmion/mote/MoteSearch.kt)・[`CaptureRepository.kt`](../../../android/mote/src/main/java/org/harmion/mote/CaptureRepository.kt)。検索は[標準検索](../../core/search.md) の v1 を使う（C-10）。
 
 ## 目的
 
@@ -11,8 +11,9 @@ Captureが一時的に増えたときや、過去のCaptureを見返したいと
 
 - ホーム画面から検索欄を開ける。
 - 検索欄への入力に合わせて、その場で結果を更新する。検索の確定操作は不要とする。
-- 検索開始時は、現在表示しているInbox／AllとPinnedの状態を引き継ぐ。
-- 検索中もInbox／AllとPinnedを切り替えられる。切り替えても検索語は保持する。アーカイブ済みのCaptureはAllで検索できる。
+- ヘッダーの検索欄をタップすると検索を開く。通常時はヘッダーの左に検索欄、右に同期と設定を置く。
+- 検索開始時は、現在表示しているSnoozed／Inbox／ArchivedとPinnedの状態を引き継ぐ。
+- 検索中もSnoozed／Inbox／ArchivedとPinnedを切り替えられる。切り替えても検索語は保持する。アーカイブ済みのCaptureはArchivedで検索できる。
 - 検索語を消すと、現在のフィルターに対応する通常の一覧に戻る。検索を閉じると、検索開始前の一覧に戻る。
 
 ## 一致判定と結果表示
@@ -29,7 +30,7 @@ Captureが一時的に増えたときや、過去のCaptureを見返したいと
 - 入力ごとの問い合わせは外部ネットワークへの送信ではない。古い検索語の応答が後から届いても、現在の検索語の結果を上書きしない。
 - 検索中に購読から追加・更新・削除が届いた場合は、同じ検索語とフィルターで Search API へ問い合わせ直して結果を更新する。
 - ノードが停止している間は検索できない。購読キャッシュから端末内の代替検索をしない（D-25）。
-- `filter` には Inbox／All・Pinned・アーカイブの状態を Query 条件として渡す。
+- `filter` には Snoozed／Inbox／Archived・Pinned・アーカイブの状態を Query 条件として渡す。
 
 ## 利用後に見直す点
 

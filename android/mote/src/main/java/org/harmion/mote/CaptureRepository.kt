@@ -3,6 +3,8 @@ package org.harmion.mote
 import java.time.LocalDate
 import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -15,7 +17,9 @@ import org.harmion.sdk.Requests
 import org.json.JSONObject
 
 internal const val CAPTURE_KIND = "capture"
-private const val CAPTURE_NAMESPACE = "capture"
+internal const val CAPTURE_NAMESPACE = "capture"
+private const val SEARCH_PAGE = 32
+private const val MAX_SEARCH_HITS = 20_000
 private const val CREATED_AT = "created_at_micros"
 private const val ARCHIVED = "archived"
 private const val ARCHIVED_AT = "archived_at_micros"
@@ -55,6 +59,40 @@ internal class CaptureRepository(
 
     /** A pause-free nudge for the node scheduler; the node still applies its own policy. */
     suspend fun requestSync() = session.requestSync()
+
+    /**
+     * Live search against the node's Search API. Only the body is searched; the
+     * current archive view and pin filter are pushed into the Query condition.
+     * Fetches the fixed result set only for this request; no local index is kept.
+     */
+    suspend fun search(query: String, view: ArchiveView, pinnedOnly: Boolean): List<CaptureSearchHit> {
+        val fields = listOf(Requests.searchBody())
+        val hits = mutableListOf<CaptureSearchHit>()
+        var restarted = false
+        var condition = captureSearchCondition(view, pinnedOnly, nowMicros())
+        var page = session.search(query, fields, condition, SEARCH_PAGE)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            hits += parseSearchHits(page.items)
+            if (hits.size > MAX_SEARCH_HITS) {
+                throw HarmionException("search_too_many", "too many search results")
+            }
+            val next = page.next ?: return hits
+            page = try {
+                session.searchNext(next, SEARCH_PAGE)
+            } catch (error: HarmionException) {
+                // A cursor expires after five minutes; restart the fixed search once.
+                if (error.code == "http_410" && !restarted) {
+                    restarted = true
+                    hits.clear()
+                    condition = captureSearchCondition(view, pinnedOnly, nowMicros())
+                    session.search(query, fields, condition, SEARCH_PAGE)
+                } else {
+                    throw error
+                }
+            }
+        }
+    }
 
     suspend fun syncStatus(): NodeStatus =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { session.status() }

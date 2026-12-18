@@ -2,7 +2,7 @@
 
 状態: 要件 / 対象: 基盤（node・SDK）+ Wiki + Mote
 最終更新: 2026-12-18
-正となる実装: v1 の全文検索は実装済み（[protocol](../../crates/protocol/src/search.rs)・[node](../../crates/node/src/search.rs)・[store-sqlite](../../crates/store-sqlite/src/search.rs)・[App HTTPS](../../crates/net-native/src/app.rs)・[Rust SDK](../../crates/client/src/lib.rs)・[Android SDK](../../android/sdk/src/main/java/org/harmion/sdk/Session.kt)）。候補生成は SQLite FTS5 の bigram/unigram 転置索引、検索セッションはノードプロセスのメモリに持つ。Folio（Desktop のノード接続・Android）と Mote CLI/HUD は接続済み。Mote Android の検索 UI は未実装（M-3）
+正となる実装: v1 の全文検索は実装済み（[protocol](../../crates/protocol/src/search.rs)・[node](../../crates/node/src/search.rs)・[store-sqlite](../../crates/store-sqlite/src/search.rs)・[App HTTPS](../../crates/net-native/src/app.rs)・[Rust SDK](../../crates/client/src/lib.rs)・[Android SDK](../../android/sdk/src/main/java/org/harmion/sdk/Session.kt)）。候補生成は SQLite FTS5 の bigram/unigram 転置索引、検索セッションはノードプロセスのメモリに持つ。Folio（Desktop のノード接続・Android）と Mote CLI/HUD/Android は接続済み。
 
 複数のアプリが保存した Content を、覚えている語から探せるようにする。`Query` は条件で厳密に絞るためのもの、`Search` は語で探して関連度順に返すためのもの。v1 は全文検索のみとし、意味検索は後回しにする（D-44）。一致規則は D-48。HTTP と転送形式は [App API の検索](app-api.md#検索) を参照する。
 
@@ -15,7 +15,7 @@
 | 基盤の Search | v1 の全文検索をノード API・SQLite FTS5 n-gram 索引・App HTTPS・Rust SDK・Android SDK に実装（2026-12-18）。検索セッションはメモリのみ |
 | Query | 実装済み。条件 AST、カーソル、Read の適用 |
 | Wiki の検索 | 接続済み。wiki-server はノード接続時だけ標準の Search API を使い、JSON/メモリの開発用バックエンドでは検索を拒否する（503）。wiki-gui・Neovim・LSP は wiki-server 経由。Android Folio はページ・テンプレート選択とも Search API を使い、購読ページのローカル全文検索を持たない |
-| Mote の検索 | Mote CLI と HUD は接続済み（本文のみ、`filter` で Capture を限定）。Mote Android の検索 UI は未実装で、実装時はこの契約を使う（[Mote の検索](../apps/mote/search.md)） |
+| Mote の検索 | Mote CLI・HUD・Android は接続済み（本文のみ、`filter` で Capture を限定）。Android の検索 UI は[実装済み](../apps/mote/search.md) |
 
 ## 2. 契約（v1）
 
@@ -165,7 +165,7 @@
 | アプリ | いまの回避 | 移行後 |
 |---|---|---|
 | Wiki | ローカル検索は削除済み。wiki-server はノード接続時のみ Search API を使い、wiki-gui はオフラインで検索できない。Android Folio は Search API の結果と順位を使い、購読ページはタイトル表示・ページ移動のためにだけ使う | 接続済み。wiki-server は `fields` に `wiki.title`・`wiki.aliases`・`wiki.tags`・`wiki.format`・`wiki.language`・本文を指定し、Android Folio は `wiki.title`・`wiki.aliases`・`wiki.name`・`wiki.format`・`wiki.language`・本文を指定する。どちらも `filter` で `kind=wiki` を渡す。結果の順位はノードのまま |
-| Mote | 端末内の購読絞り込み（旧要件） | Mote CLI と HUD は接続済み。`fields` は本文だけを指定する。入力ごとにローカルノードへ問い合わせ、古い応答を捨てる。ノードが応答できない間は検索できない。Mote Android の検索 UI は M-3 |
+| Mote | 端末内の購読絞り込み（旧要件） | Mote CLI・HUD・Android は接続済み。`fields` は本文だけを指定する。入力ごとにローカルノードへ問い合わせ、古い応答を捨てる。ノードが応答できない間は検索できない |
 
 ## 10. 解決済みの論点
 
@@ -190,7 +190,7 @@
 3. **権限**: 実装済み。`Read<Filter>` と `filter` を候補選択とページ送信で適用する。
 4. **一致**: 実装済み。複数語の AND、NFKC と Unicode ケースフォールド、完全な部分一致（2文字語を含む）、OSA 距離の文字レベル typo 許容（1〜2文字は完全一致のみ、3〜6文字は1編集、7文字以上は2編集）、読み替えなし。候補生成は FTS5 の bigram/unigram 転置索引で行い、完全一致は全 bigram の AND、typo は長さに応じた共有 bigram 条件または unigram 部分集合で候補を絞り、候補だけを Rust で検証する。
 5. **順位と抜粋**: 実装済み。§3.3 の順位、欄ごとの可視テキストからの抜粋（160文字上限）、固定結果のページング。検索セッションはメモリに置き、最終ページの応答喪失後も TTL 内なら同じカーソルで再試行できる。再起動でカーソルは失効する。
-6. **アプリ**: 接続済み。Folio（wiki-server のノードバックエンド・wiki-gui・Android）と Mote CLI/HUD を接続し、端末内の検索索引を持たない。Mote Android の検索 UI は M-3 で残る。
+6. **アプリ**: 接続済み。Folio（wiki-server のノードバックエンド・wiki-gui・Android）と Mote CLI/HUD/Android を接続し、端末内の検索索引を持たない。
 
 ### 性能計測（2026-12-18）
 
