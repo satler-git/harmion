@@ -1,0 +1,338 @@
+use super::policy::{BlockReason, PolicyGate, SyncControl, SyncGate, SyncTrigger};
+use super::schedule::{retry_due_micros, SyncSchedule, MAX_BACKOFF_MICROS};
+use super::is_reachability;
+use harmion_domain::NodeId;
+use std::collections::BTreeSet;
+use std::time::Duration;
+use tokio::time::Instant;
+
+#[test]
+fn policy_gate_blocks_with_stable_reason() {
+    let gate = PolicyGate::new();
+    assert!(gate.permit().is_ok());
+    gate.set(false, Some(BlockReason::new("wifi_only")));
+    assert_eq!(gate.permit().unwrap_err().code, "wifi_only");
+    gate.set(true, None);
+    assert!(gate.permit().is_ok());
+    assert!(gate.blocked_reason().is_none());
+}
+
+#[test]
+fn triggers_coalesce() {
+    let control = SyncControl::default();
+    assert!(!control.pending());
+    control.request(SyncTrigger::AppConnect);
+    control.request(SyncTrigger::NetworkReturn);
+    control.request(SyncTrigger::AppConnect);
+    let taken = control.take();
+    assert_eq!(taken.len(), 2);
+    assert!(taken.contains(&SyncTrigger::AppConnect));
+    assert!(!control.pending());
+}
+
+#[test]
+fn only_reachability_codes_are_unreachable() {
+    for code in ["timeout", "transport_error", "capacity"] {
+        assert!(is_reachability(code), "{code}");
+    }
+    for code in [
+        "invalid_response",
+        "record_rejected",
+        "peer_retired",
+        "membership_conflict",
+        "unauthenticated",
+        "identity_mismatch",
+        "storage_error",
+        "sync_error",
+    ] {
+        assert!(!is_reachability(code), "{code}");
+    }
+}
+
+#[test]
+fn a_peer_becomes_unreachable_after_three_reachability_failures() {
+    let node = NodeId([1; 32]);
+    let now = Instant::now();
+    let mut schedule = SyncSchedule::default();
+    schedule.start_ready(BTreeSet::from([node]), false, now);
+
+    schedule.complete(node, 1, now, Some("timeout"));
+    assert_eq!(schedule.unreachable(), 0);
+    schedule.complete(node, 2, now, Some("transport_error"));
+    assert_eq!(schedule.unreachable(), 0);
+    schedule.complete(node, 3, now, Some("capacity"));
+    assert_eq!(schedule.unreachable(), 1);
+    schedule.complete(node, 4, now, Some("timeout"));
+    assert_eq!(schedule.unreachable(), 1);
+    // A real failure ends the streak: the next timeout starts over.
+    schedule.complete(node, 5, now, Some("record_rejected"));
+    assert_eq!(schedule.unreachable(), 0);
+    schedule.complete(node, 6, now, Some("timeout"));
+    assert_eq!(schedule.unreachable(), 0);
+    // A success clears it too.
+    schedule.complete(node, 0, now, None);
+    assert_eq!(schedule.unreachable(), 0);
+}
+
+#[test]
+fn schedule_backs_off_and_recovers() {
+    let now = Instant::now();
+    let peers: BTreeSet<NodeId> = [NodeId([1; 32]), NodeId([2; 32])].into_iter().collect();
+    let mut schedule = SyncSchedule::default();
+    assert_eq!(schedule.start_ready(peers.clone(), false, now).len(), 2);
+    let retry = now + Duration::from_secs(30);
+    schedule.complete(NodeId([1; 32]), 1, retry, Some("timeout"));
+    schedule.complete(NodeId([2; 32]), 0, retry, None);
+    // Neither the failed peer nor the successful one is due before `retry`.
+    assert_eq!(schedule.start_ready(peers.clone(), false, now).len(), 0);
+    // A recovery hint waits for interfaces to settle and then bypasses backoff.
+    schedule.request_recovery(now);
+    assert_eq!(schedule.start_ready(peers.clone(), false, now).len(), 0);
+    assert_eq!(
+        schedule
+            .start_ready(peers, false, now + Duration::from_secs(2))
+            .len(),
+        2
+    );
+}
+
+// Ported from the daemon's previous in-process scheduler tests: ordering and
+// backoff semantics must not change when the daemon moves onto this loop.
+#[test]
+fn waiting_peer_gets_next_slot_during_continuous_saves() {
+    let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(|id| NodeId([id; 32]));
+    let peers = BTreeSet::from([a, b, c, d, e]);
+    let now = Instant::now();
+    let periodic_due = now + Duration::from_secs(120);
+    let mut schedule = SyncSchedule::default();
+
+    assert_eq!(
+        schedule.start_ready(peers.clone(), false, now),
+        [a, b, c, d]
+    );
+    assert!(schedule.start_ready(peers.clone(), true, now).is_empty());
+    schedule.complete(a, 0, periodic_due, None);
+    assert_eq!(schedule.start_ready(peers.clone(), true, now), [e]);
+
+    schedule.complete(b, 0, periodic_due, None);
+    assert_eq!(schedule.start_ready(peers, true, now), [a]);
+}
+
+#[test]
+fn recovery_bypasses_backoff_once_after_settling_and_preserves_failures() {
+    let node = NodeId([1; 32]);
+    let peers = BTreeSet::from([node]);
+    let now = Instant::now();
+    let mut schedule = SyncSchedule::default();
+    assert_eq!(schedule.start_ready(peers.clone(), false, now), [node]);
+    schedule.complete(node, 4, now + Duration::from_secs(3600), Some("timeout"));
+    schedule.request_recovery(now);
+    assert!(
+        schedule
+            .start_ready(peers.clone(), false, now + Duration::from_secs(1))
+            .is_empty()
+    );
+    assert_eq!(
+        schedule.start_ready(peers.clone(), false, now + Duration::from_secs(2)),
+        [node]
+    );
+    assert_eq!(schedule.retries[&node].failures, 4);
+    schedule.complete(node, 5, now + Duration::from_secs(3600), Some("timeout"));
+    assert!(
+        schedule
+            .start_ready(peers, true, now + Duration::from_secs(3))
+            .is_empty()
+    );
+}
+
+#[test]
+fn recovery_during_an_inflight_round_is_retained_for_one_followup() {
+    let node = NodeId([1; 32]);
+    let peers = BTreeSet::from([node]);
+    let now = Instant::now();
+    let mut schedule = SyncSchedule::default();
+    assert_eq!(schedule.start_ready(peers.clone(), false, now), [node]);
+    schedule.request_recovery(now);
+    assert!(
+        schedule
+            .start_ready(peers.clone(), false, now + Duration::from_secs(2))
+            .is_empty()
+    );
+    schedule.complete(node, 3, now + Duration::from_secs(3600), Some("timeout"));
+    assert_eq!(
+        schedule.start_ready(peers.clone(), false, now + Duration::from_secs(3)),
+        [node]
+    );
+    schedule.complete(node, 4, now + Duration::from_secs(3600), Some("timeout"));
+    assert!(
+        schedule
+            .start_ready(peers, false, now + Duration::from_secs(4))
+            .is_empty()
+    );
+}
+
+#[test]
+fn recovery_bursts_are_coalesced_but_a_later_reconnect_is_not_lost() {
+    let node = NodeId([1; 32]);
+    let peers = BTreeSet::from([node]);
+    let now = Instant::now();
+    let mut schedule = SyncSchedule::default();
+    schedule.start_ready(peers.clone(), false, now);
+    schedule.complete(node, 1, now + Duration::from_secs(3600), Some("timeout"));
+    schedule.request_recovery(now);
+    schedule.request_recovery(now + Duration::from_secs(1));
+    assert_eq!(
+        schedule.start_ready(peers.clone(), false, now + Duration::from_secs(2)),
+        [node]
+    );
+    schedule.complete(node, 2, now + Duration::from_secs(3600), Some("timeout"));
+    schedule.request_recovery(now + Duration::from_secs(3));
+    schedule.request_recovery(now + Duration::from_secs(20));
+    assert!(
+        schedule
+            .start_ready(peers.clone(), false, now + Duration::from_secs(31))
+            .is_empty()
+    );
+    assert_eq!(
+        schedule.start_ready(peers, false, now + Duration::from_secs(32)),
+        [node]
+    );
+}
+
+#[test]
+fn recovery_preserves_four_slot_limit_and_existing_wait_order() {
+    let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(|id| NodeId([id; 32]));
+    let peers = BTreeSet::from([a, b, c, d, e]);
+    let now = Instant::now();
+    let mut schedule = SyncSchedule::default();
+    assert_eq!(
+        schedule.start_ready(peers.clone(), false, now),
+        [a, b, c, d]
+    );
+    schedule.request_recovery(now);
+    assert!(
+        schedule
+            .start_ready(peers.clone(), false, now + Duration::from_secs(2))
+            .is_empty()
+    );
+    schedule.complete(a, 3, now + Duration::from_secs(3600), Some("timeout"));
+    assert_eq!(
+        schedule.start_ready(peers.clone(), false, now + Duration::from_secs(3)),
+        [e]
+    );
+    schedule.complete(b, 2, now + Duration::from_secs(3600), Some("timeout"));
+    assert_eq!(
+        schedule.start_ready(peers, false, now + Duration::from_secs(4)),
+        [a]
+    );
+}
+
+#[test]
+fn cold_start_restores_success_and_failure_windows() {
+    let now = Instant::now();
+    let now_micros = 10_000_000i64;
+    let interval = 30 * 60 * 1_000_000i64;
+    let failed = NodeId([1; 32]);
+    let succeeded = NodeId([2; 32]);
+    let failure = harmion_node::sync_status::Failure {
+        attempted_at: now_micros - 5 * 60 * 1_000_000,
+        code: "timeout".into(),
+    };
+    let observation = harmion_node::sync_status::Observation {
+        local_epoch: harmion_protocol::LogEpoch([1; 32]),
+        acknowledged_through: 0,
+        remote_epoch: harmion_protocol::LogEpoch([2; 32]),
+        remote_high: 0,
+        received_through: 0,
+        succeeded_at: now_micros - 5 * 60 * 1_000_000,
+    };
+    let mut schedule = SyncSchedule::default();
+    schedule.seed(
+        [
+            (
+                failed,
+                retry_due_micros(Some(&failure), None, interval, now_micros),
+                true,
+            ),
+            (
+                succeeded,
+                retry_due_micros(None, Some(&observation), interval, now_micros),
+                false,
+            ),
+        ],
+        now_micros,
+        now,
+    );
+    let peers = BTreeSet::from([failed, succeeded]);
+    // The offline peer waits out its one-hour cooldown; the online peer waits
+    // out the configured interval. Neither is attempted on a cold start.
+    assert!(schedule.start_ready(peers.clone(), false, now).is_empty());
+    assert!(
+        schedule
+            .start_ready(peers.clone(), false, now + Duration::from_secs(24 * 60))
+            .is_empty()
+    );
+    assert_eq!(
+        schedule.start_ready(peers, false, now + Duration::from_secs(25 * 60)),
+        [succeeded]
+    );
+}
+
+#[test]
+fn a_future_timestamp_cannot_skip_a_peer_for_years() {
+    let now_micros = 10_000_000i64;
+    let observation = harmion_node::sync_status::Observation {
+        local_epoch: harmion_protocol::LogEpoch([1; 32]),
+        acknowledged_through: 0,
+        remote_epoch: harmion_protocol::LogEpoch([2; 32]),
+        remote_high: 0,
+        received_through: 0,
+        succeeded_at: now_micros + 10 * 365 * 24 * 60 * 60 * 1_000_000,
+    };
+    assert_eq!(
+        retry_due_micros(None, Some(&observation), 30 * 60 * 1_000_000, now_micros),
+        Some(now_micros + MAX_BACKOFF_MICROS)
+    );
+}
+
+#[test]
+fn inbound_contact_clears_backoff_for_a_pending_save() {
+    let now = Instant::now();
+    let now_micros = 10_000_000i64;
+    let interval = 30 * 60 * 1_000_000i64;
+    let node = NodeId([1; 32]);
+    let peers = BTreeSet::from([node]);
+    let failure = harmion_node::sync_status::Failure {
+        attempted_at: now_micros,
+        code: "timeout".into(),
+    };
+    let mut schedule = SyncSchedule::default();
+    schedule.seed(
+        [(
+            node,
+            retry_due_micros(Some(&failure), None, interval, now_micros),
+            true,
+        )],
+        now_micros,
+        now,
+    );
+    assert!(schedule.start_ready(peers.clone(), true, now).is_empty());
+
+    schedule.peer_seen(node, now, Duration::from_secs(1800));
+    // A save after the peer contacted us must not wait for the old backoff.
+    assert_eq!(schedule.start_ready(peers, true, now), [node]);
+}
+
+#[test]
+fn pending_save_does_not_bypass_failure_backoff() {
+    let node = NodeId([1; 32]);
+    let peers = BTreeSet::from([node]);
+    let now = Instant::now();
+    let retry_due = now + Duration::from_secs(60);
+    let mut schedule = SyncSchedule::default();
+
+    assert_eq!(schedule.start_ready(peers.clone(), false, now), [node]);
+    schedule.complete(node, 1, retry_due, Some("timeout"));
+    assert!(schedule.start_ready(peers.clone(), true, now).is_empty());
+    assert_eq!(schedule.start_ready(peers, false, retry_due), [node]);
+}

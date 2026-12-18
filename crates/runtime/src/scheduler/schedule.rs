@@ -1,0 +1,222 @@
+use super::failures::is_reachability;
+use harmion_domain::NodeId;
+use harmion_node::{Error, storage::Transaction};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::Duration,
+};
+use tokio::time::Instant;
+
+/// Consecutive reachability failures before a peer is reported as unreachable.
+/// A single timeout is ordinary; only a peer that stays away for several rounds
+/// is worth telling the user about.
+const UNREACHABLE_AFTER_FAILURES: u32 = 3;
+
+/// Automatic rounds must not spend the manual budget on a peer that is known to
+/// be offline. A manual round keeps the historical 30-second exchange budget.
+pub(crate) const AUTO_SYNC_DEADLINE: Duration = Duration::from_secs(15);
+pub(crate) const MANUAL_SYNC_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The scheduler never waits longer than this between attempts to one peer.
+pub(super) const MAX_BACKOFF_MICROS: i64 = 60 * 60 * 1_000_000;
+
+/// WorkManager's periodic work may run up to its flex window before the exact
+/// due time. Treating that small early window as due keeps a 30-minute setting
+/// from silently becoming 60 minutes.
+const AUTO_DUE_GRACE_MICROS: i64 = 5 * 60 * 1_000_000;
+
+/// The latest attempt's failure code, retained so status can tell ordinary
+/// reachability failures from failures that need attention.
+pub(super) struct Retry {
+    pub(super) failures: u32,
+    /// Consecutive reachability failures. A success or a real failure resets it.
+    reachability_streak: u32,
+    next: Instant,
+}
+
+/// Earliest time this peer is worth attempting again, in Unix microseconds.
+///
+/// A reachability failure is retried after twice the configured interval (capped
+/// at one hour, matching the in-process backoff after one failure). A completed
+/// round is retried after one interval. A peer with neither record is due.
+pub(crate) fn retry_due_micros(
+    failure: Option<&harmion_node::sync_status::Failure>,
+    observation: Option<&harmion_node::sync_status::Observation>,
+    interval_micros: i64,
+    now_micros: i64,
+) -> Option<i64> {
+    let cooldown = interval_micros.saturating_mul(2).min(MAX_BACKOFF_MICROS);
+    let due = if let Some(failure) = failure.filter(|failure| is_reachability(&failure.code)) {
+        failure.attempted_at.saturating_add(cooldown)
+    } else {
+        observation?.succeeded_at.saturating_add(interval_micros)
+    };
+    // A clock that moved backwards can leave a timestamp in the future. Never
+    // skip a peer for longer than the backoff cap, and never build an `Instant`
+    // far enough ahead to overflow.
+    Some(due.min(now_micros.saturating_add(MAX_BACKOFF_MICROS)))
+}
+
+/// Whether an automatic round may attempt this peer now.
+pub(crate) fn peer_is_due(
+    tx: &mut dyn Transaction,
+    node: NodeId,
+    now: i64,
+    interval_micros: i64,
+) -> Result<bool, Error> {
+    let failure = tx.sync_failure(node)?;
+    let observation = tx.sync_observation(node)?;
+    Ok(
+        retry_due_micros(failure.as_ref(), observation.as_ref(), interval_micros, now)
+            .is_none_or(|due| due <= now.saturating_add(AUTO_DUE_GRACE_MICROS)),
+    )
+}
+
+#[derive(Default)]
+pub(super) struct SyncSchedule {
+    pub(super) retries: BTreeMap<NodeId, Retry>,
+    pub(super) inflight: BTreeSet<NodeId>,
+    pending_saves: BTreeSet<NodeId>,
+    pending_recovery: BTreeSet<NodeId>,
+    recovery_due: Option<Instant>,
+    last_recovery: Option<Instant>,
+    ready: VecDeque<NodeId>,
+}
+
+impl SyncSchedule {
+    /// A hint is not proof of connectivity. Coalesce it, allow interfaces two
+    /// seconds to settle, and admit at most one backoff-bypassing wave per 30s.
+    /// Preserve failure counts so a failed recovery attempt resumes backoff.
+    pub(super) fn request_recovery(&mut self, now: Instant) {
+        let due = self
+            .last_recovery
+            .map_or(now + Duration::from_secs(2), |last| {
+                (last + Duration::from_secs(30)).max(now + Duration::from_secs(2))
+            });
+        self.recovery_due.get_or_insert(due);
+    }
+
+    /// Restores persisted retry state after a cold start. Without this a new
+    /// runtime immediately retries every peer, including one that just failed.
+    pub(super) fn seed(
+        &mut self,
+        entries: impl IntoIterator<Item = (NodeId, Option<i64>, bool)>,
+        now_micros: i64,
+        now: Instant,
+    ) {
+        for (node, due_at, failed) in entries {
+            let next = match due_at {
+                Some(due_at) if due_at > now_micros => {
+                    now + Duration::from_micros((due_at - now_micros) as u64)
+                }
+                _ => now,
+            };
+            self.retries.insert(
+                node,
+                Retry {
+                    failures: u32::from(failed),
+                    reachability_streak: u32::from(failed),
+                    next,
+                },
+            );
+        }
+    }
+
+    /// The peer synchronized with this node inbound. Clear its failure streak so
+    /// a pending local save can sync it at the next opportunity instead of
+    /// inheriting a backoff that was earned while it was away.
+    pub(super) fn peer_seen(&mut self, node: NodeId, now: Instant, interval: Duration) {
+        if self.inflight.contains(&node) {
+            return;
+        }
+        self.retries.insert(
+            node,
+            Retry {
+                failures: 0,
+                reachability_streak: 0,
+                next: now + interval,
+            },
+        );
+        self.pending_recovery.remove(&node);
+    }
+
+    pub(super) fn start_ready(
+        &mut self,
+        peers: BTreeSet<NodeId>,
+        saved: bool,
+        now: Instant,
+    ) -> Vec<NodeId> {
+        const MAX_ROUNDS: usize = 4;
+        self.retries.retain(|node, _| peers.contains(node));
+        self.pending_saves.retain(|node| peers.contains(node));
+        self.pending_recovery.retain(|node| peers.contains(node));
+        self.ready.retain(|node| peers.contains(node));
+        if self.recovery_due.is_some_and(|due| due <= now) {
+            self.pending_recovery.extend(&peers);
+            self.last_recovery = Some(now);
+            self.recovery_due = None;
+        }
+        if saved {
+            self.pending_saves.extend(&peers);
+        }
+
+        // A new save can make a peer ready again, behind peers already waiting.
+        for node in peers {
+            if self.inflight.contains(&node)
+                || self.ready.contains(&node)
+                || self.retries.get(&node).is_some_and(|retry| {
+                    retry.next > now
+                        && !self.pending_recovery.contains(&node)
+                        && (retry.failures != 0 || !self.pending_saves.contains(&node))
+                })
+            {
+                continue;
+            }
+            self.ready.push_back(node);
+        }
+        let count = (MAX_ROUNDS - self.inflight.len()).min(self.ready.len());
+        let starting: Vec<_> = self.ready.drain(..count).collect();
+        for node in &starting {
+            self.inflight.insert(*node);
+            // A later save can schedule a follow-up to this fixed-high round.
+            self.pending_saves.remove(node);
+            self.pending_recovery.remove(node);
+        }
+        starting
+    }
+
+    pub(super) fn complete(
+        &mut self,
+        node: NodeId,
+        failures: u32,
+        next: Instant,
+        code: Option<&'static str>,
+    ) {
+        self.inflight.remove(&node);
+        let reachability_streak = if code.is_some_and(is_reachability) {
+            self.retries
+                .get(&node)
+                .map_or(1, |retry| retry.reachability_streak.saturating_add(1))
+        } else {
+            0
+        };
+        self.retries.insert(
+            node,
+            Retry {
+                failures,
+                reachability_streak,
+                next,
+            },
+        );
+    }
+
+    /// Peers that stayed unreachable for several consecutive rounds. Only the
+    /// latest attempt counts: a success or a real failure resets the streak, so
+    /// this never accumulates over unrelated problems.
+    pub(super) fn unreachable(&self) -> usize {
+        self.retries
+            .values()
+            .filter(|retry| retry.reachability_streak >= UNREACHABLE_AFTER_FAILURES)
+            .count()
+    }
+}
