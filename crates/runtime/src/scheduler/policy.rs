@@ -1,8 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeSet,
-    sync::Mutex,
-};
+use std::{collections::BTreeSet, sync::Mutex};
 
 /// Why sync was requested. The trigger is diagnostic only; it never bypasses
 /// the gate and never expands what is synchronized.

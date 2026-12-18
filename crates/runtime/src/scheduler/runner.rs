@@ -1,14 +1,11 @@
 use super::{
     failures::{failure_code, is_reachability, retrying_of},
     policy::{SyncControl, SyncGate, SyncTrigger},
-    schedule::{SyncSchedule, AUTO_SYNC_DEADLINE, retry_due_micros},
+    schedule::{AUTO_SYNC_DEADLINE, SyncSchedule, retry_due_micros},
     state::SchedulerState,
 };
 use harmion_net_native::{SharedStore, SystemHost, sync};
-use harmion_node::{
-    application::Host,
-    storage::Store,
-};
+use harmion_node::{application::Host, storage::Store};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,

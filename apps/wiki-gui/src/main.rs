@@ -10,26 +10,26 @@
 //! `workspace`, `search`, `save`). When the server is unavailable the GUI uses a
 //! built-in fixture and says so in the toolbar and the status bar.
 
-mod highlight;
-mod neovide;
-mod palette;
-mod shelf;
-mod toolbar;
-mod ui;
 mod fixtures;
+#[cfg(test)]
+mod gui_markdown_tests;
+mod highlight;
 mod inspector;
 mod markdown;
 mod markdown_render;
+mod neovide;
 mod outline;
 mod overlays;
+mod palette;
 mod runtime;
+mod shelf;
 mod shell;
 mod sidebar;
 mod state_ops;
 mod text;
+mod toolbar;
+mod ui;
 mod workspace_view;
-#[cfg(test)]
-mod gui_markdown_tests;
 
 use fixtures::*;
 use inspector::*;
@@ -37,18 +37,18 @@ use markdown::*;
 use markdown_render::*;
 use outline::*;
 use overlays::*;
+use palette::palette;
 use runtime::*;
+use shelf::shelf;
 use shell::*;
 use sidebar::*;
 use text::*;
-use workspace_view::*;
-use palette::palette;
-use shelf::shelf;
 use toolbar::toolbar;
 use ui::{
     chip, divider, dot, icon, icon_button, icon_text_button, kbd, mono_text, nav_row,
     section_label, ui_text, vdiv,
 };
+use workspace_view::*;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

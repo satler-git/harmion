@@ -1,6 +1,6 @@
 use super::codec::{host_error, position};
 use super::transaction::WorkerTransaction;
-use crate::sql::{blob_u64, SqlValue};
+use crate::sql::{SqlValue, blob_u64};
 use harmion_domain::{ContentId, ContentSnapshot, UpdateId};
 use harmion_node::Error;
 use harmion_protocol::{
@@ -39,11 +39,7 @@ impl WorkerTransaction<'_> {
     pub(super) fn accepted_high(&mut self) -> Result<u64, Error> {
         self.high("accept_log")
     }
-    pub(super) fn accepted_page(
-        &mut self,
-        after: u64,
-        high: u64,
-    ) -> Result<Vec<LogEntry>, Error> {
+    pub(super) fn accepted_page(&mut self, after: u64, high: u64) -> Result<Vec<LogEntry>, Error> {
         let mut entries = self.read_records(
             "SELECT seq,update_id,bytes,digest FROM accept_log
              WHERE seq>? AND seq<=? ORDER BY seq LIMIT ?",

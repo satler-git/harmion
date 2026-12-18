@@ -37,13 +37,11 @@ fn search_bridge_parses_fields_and_validates_before_network() {
         "invalid_request"
     );
     assert_eq!(
-        serde_json::from_str::<Value>(&search(9999, "x", "", condition, 33)).unwrap()["error"]
-            ["code"],
+        serde_json::from_str::<Value>(&search(9999, "x", "", condition, 33)).unwrap()["error"]["code"],
         "invalid_request"
     );
     assert_eq!(
-        serde_json::from_str::<Value>(&search(9999, "x", "[]", condition, 32)).unwrap()["error"]
-            ["code"],
+        serde_json::from_str::<Value>(&search(9999, "x", "[]", condition, 32)).unwrap()["error"]["code"],
         "unknown_handle"
     );
     let cursor = "00".repeat(32);

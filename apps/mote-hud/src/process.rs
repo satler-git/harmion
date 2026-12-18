@@ -123,7 +123,11 @@ pub(super) fn activate_process(
     }
 }
 
-pub(super) fn process_sheet(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
+pub(super) fn process_sheet(
+    session: &Session,
+    ui: UiState,
+    layer: Rc<RefCell<Option<LayerHandle>>>,
+) -> Div {
     let capture = ui.process.get().and_then(|id| capture_by_id(session, &id));
     let actions = process_actions(session, ui, capture.as_ref());
     let height = 248.0_f32 + 44.0_f32 * (actions.len() - 4) as f32;

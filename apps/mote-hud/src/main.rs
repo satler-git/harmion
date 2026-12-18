@@ -1,11 +1,6 @@
 //! Mote desktop HUD. P0 spike: a layer surface, keyboard focus, IME and a resident
 //! process that is summoned through a Unix socket.
 
-mod notifications;
-mod photos;
-mod session;
-mod wiki_copy;
-mod wiki_picker;
 mod actions;
 mod chrome;
 mod daemon;
@@ -16,17 +11,27 @@ mod layout;
 mod link_preview;
 mod list;
 mod menu;
+mod notifications;
 mod panel;
 mod persistence;
+mod photos;
 mod process;
 mod rows;
+mod session;
 mod snapshot;
 mod state;
-mod ui;
 #[cfg(test)]
 mod tests;
+mod ui;
+mod wiki_copy;
+mod wiki_picker;
 
 pub(crate) use actions::*;
+use anti_webui::core::geometry::RectI;
+use anti_webui::core::text::{ShapeStyle, TextLayout, shape_glyphs, with_text};
+use anti_webui::prelude::*;
+use anti_webui::shell::{Shell, prelude::*};
+use anti_webui_symbols_outlined as icons;
 pub(crate) use chrome::*;
 pub(crate) use daemon::*;
 pub(crate) use detail::*;
@@ -36,24 +41,18 @@ pub(crate) use layout::*;
 pub(crate) use link_preview::*;
 pub(crate) use list::*;
 pub(crate) use menu::*;
+use mote::now_micros;
+use mote::spool::{PendingCapture, Spool};
+use mote_core::Capture;
 pub(crate) use panel::*;
 pub(crate) use persistence::*;
 pub(crate) use process::*;
 pub(crate) use rows::*;
-pub(crate) use snapshot::*;
-pub(crate) use state::*;
-pub(crate) use ui::*;
-use anti_webui::core::geometry::RectI;
-use anti_webui::core::text::{ShapeStyle, TextLayout, shape_glyphs, with_text};
-use anti_webui::prelude::*;
-use anti_webui::shell::{Shell, prelude::*};
-use anti_webui_symbols_outlined as icons;
-use mote::now_micros;
-use mote::spool::{PendingCapture, Spool};
-use mote_core::Capture;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use session::{Model, Session, Status};
+pub(crate) use snapshot::*;
+pub(crate) use state::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -67,6 +66,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use time::{OffsetDateTime, UtcOffset, Weekday};
+pub(crate) use ui::*;
 
 // ---------------------------------------------------------------------------
 // Design tokens (OpenPencil "mote-desktop", v2 Quick Panel)
@@ -123,7 +123,6 @@ const CURSOR_RESTORE_MICROS: i64 = 8 * 60 * 60 * 1_000_000;
 
 const DRAFT_FILE: &str = "hud-draft.json";
 const DRAFT_VERSION: u8 = 1;
-
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

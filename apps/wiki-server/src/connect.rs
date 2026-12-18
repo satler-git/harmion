@@ -252,8 +252,11 @@ pub(super) fn print_call(
     Ok(())
 }
 
-
-pub(super) fn call(socket: &Path, method: &str, params: Value) -> Result<Value, Box<dyn std::error::Error>> {
+pub(super) fn call(
+    socket: &Path,
+    method: &str,
+    params: Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
     let mut stream = UnixStream::connect(socket)?;
     let request = json!({ "id": 1, "method": method, "params": params });
     let mut bytes = serde_json::to_vec(&request)?;
@@ -269,4 +272,3 @@ pub(super) fn call(socket: &Path, method: &str, params: Value) -> Result<Value, 
     }
     Ok(response.get("result").cloned().unwrap_or(Value::Null))
 }
-

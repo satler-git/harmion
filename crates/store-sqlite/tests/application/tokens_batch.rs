@@ -409,7 +409,10 @@ fn batch_process_exit_at_commit_boundary() {
     for before in [true, false] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
-            .args(["--exact", "tokens_batch::batch_process_exit_at_commit_boundary"])
+            .args([
+                "--exact",
+                "tokens_batch::batch_process_exit_at_commit_boundary",
+            ])
             .env(DB, t.path.join("node.db"))
             .env(
                 "HARMION_BATCH_TEST_CREDENTIAL",
@@ -472,4 +475,3 @@ fn batch_history_limit_is_shared_between_items() {
     let high = t.store.transaction(|tx| tx.accepted_high()).unwrap();
     assert_eq!(high, 2);
 }
-

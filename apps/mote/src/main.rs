@@ -159,7 +159,6 @@ struct Output {
     color: bool,
 }
 
-
 struct Clock {
     offset: UtcOffset,
 }

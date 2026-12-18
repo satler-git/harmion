@@ -366,7 +366,12 @@ pub(super) fn render_markdown_body(
     out
 }
 
-pub(super) fn render_interpreter(state: &AppState, workspace: &Workspace, provider: &str, args: &str) -> Div {
+pub(super) fn render_interpreter(
+    state: &AppState,
+    workspace: &Workspace,
+    provider: &str,
+    args: &str,
+) -> Div {
     let mut params = json!({
         "name": provider,
         "id": workspace.page.id,

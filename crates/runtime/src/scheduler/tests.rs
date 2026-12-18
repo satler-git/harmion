@@ -1,6 +1,6 @@
-use super::policy::{BlockReason, PolicyGate, SyncControl, SyncGate, SyncTrigger};
-use super::schedule::{retry_due_micros, SyncSchedule, MAX_BACKOFF_MICROS};
 use super::is_reachability;
+use super::policy::{BlockReason, PolicyGate, SyncControl, SyncGate, SyncTrigger};
+use super::schedule::{MAX_BACKOFF_MICROS, SyncSchedule, retry_due_micros};
 use harmion_domain::NodeId;
 use std::collections::BTreeSet;
 use std::time::Duration;

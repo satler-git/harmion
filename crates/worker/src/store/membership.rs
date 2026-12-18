@@ -1,6 +1,6 @@
 use super::codec::{fixed, host_error, position, value};
 use super::transaction::WorkerTransaction;
-use crate::sql::{blob_u64, SqlValue};
+use crate::sql::{SqlValue, blob_u64};
 use harmion_domain::NodeId;
 use harmion_node::Error;
 use harmion_protocol::membership::Certificate;

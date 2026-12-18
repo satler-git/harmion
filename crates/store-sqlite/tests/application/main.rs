@@ -387,8 +387,7 @@ fn wiki() -> Filter {
     Filter::Kinds(BTreeSet::from(["wiki".into()]))
 }
 
-
 mod mutations;
+mod search;
 mod subscription_query;
 mod tokens_batch;
-mod search;

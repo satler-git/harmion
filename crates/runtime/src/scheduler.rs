@@ -13,10 +13,12 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use policy::{BlockReason, OpenGate, PolicyGate, SyncControl, SyncGate, SyncTrigger};
-pub use runner::Scheduler;
-pub use state::SchedulerState;
 #[allow(unused_imports)]
 pub(crate) use failures::{failure_code, is_reachability};
+pub use policy::{BlockReason, OpenGate, PolicyGate, SyncControl, SyncGate, SyncTrigger};
+pub use runner::Scheduler;
 #[allow(unused_imports)]
-pub(crate) use schedule::{AUTO_SYNC_DEADLINE, MANUAL_SYNC_DEADLINE, peer_is_due, retry_due_micros};
+pub(crate) use schedule::{
+    AUTO_SYNC_DEADLINE, MANUAL_SYNC_DEADLINE, peer_is_due, retry_due_micros,
+};
+pub use state::SchedulerState;

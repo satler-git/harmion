@@ -201,4 +201,3 @@ pub(super) fn fixtures() -> BTreeMap<String, Content> {
 
     contents
 }
-

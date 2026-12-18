@@ -456,4 +456,3 @@ pub(super) fn dispatch_result(
         other => Err(RpcError::new(404, format!("unknown method {other}"))),
     }
 }
-

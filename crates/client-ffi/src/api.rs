@@ -116,23 +116,23 @@ pub(crate) fn parse_optional_id(text: &str) -> Result<Option<[u8; 32]>, ()> {
     unhex::<32>(text).map(Some).map_err(|_| ())
 }
 
-mod client;
-mod query;
-mod subscriptions;
-mod cache;
 mod approvals;
-mod owner;
+mod cache;
+mod client;
 mod merge;
 mod originals;
-pub use client::*;
-pub use query::*;
-pub use subscriptions::*;
-pub use cache::*;
+mod owner;
+mod query;
+mod subscriptions;
 pub use approvals::*;
-pub use owner::*;
+pub use cache::*;
+pub use client::*;
 pub use merge::*;
 pub use originals::*;
-#[cfg(test)]
-mod tests;
+pub use owner::*;
+pub use query::*;
+pub use subscriptions::*;
 #[cfg(test)]
 mod cache_tests;
+#[cfg(test)]
+mod tests;

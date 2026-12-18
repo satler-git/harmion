@@ -91,8 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           nix develop .#android --command bash -euo pipefail -c '
-            cd android
-            gradle --no-daemon \
+            android/scripts/gradle-retry.sh \
               -PharmionRustAbis=arm64-v8a \
               :app:assembleDebug :sdk:assembleDebug :mote:assembleDebug \
               :folio:assembleDebug
@@ -102,8 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           nix develop .#android --command bash -euo pipefail -c '
-            cd android
-            gradle --no-daemon -PharmionRustAbis=arm64-v8a \
+            android/scripts/gradle-retry.sh -PharmionRustAbis=arm64-v8a \
               :app:testDebugUnitTest :sdk:testDebugUnitTest \
               :mote:testDebugUnitTest :folio:testDebugUnitTest
           '
@@ -112,8 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           nix develop .#android --command bash -euo pipefail -c '
-            cd android
-            gradle --no-daemon -PharmionRustAbis=arm64-v8a \
+            android/scripts/gradle-retry.sh -PharmionRustAbis=arm64-v8a \
               :app:lintDebug :sdk:lintDebug :mote:lintDebug :folio:lintDebug
           '
 

@@ -1,6 +1,10 @@
 use super::*;
 
-pub(super) fn action_bar_live(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
+pub(super) fn action_bar_live(
+    session: &Session,
+    ui: UiState,
+    layer: Rc<RefCell<Option<LayerHandle>>>,
+) -> Div {
     let session = session.clone();
     div()
         .h(56.0_f32)
@@ -17,7 +21,11 @@ pub(super) fn action_bar_live(session: &Session, ui: UiState, layer: Rc<RefCell<
         }))
 }
 
-pub(super) fn capture_actions(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
+pub(super) fn capture_actions(
+    session: &Session,
+    ui: UiState,
+    layer: Rc<RefCell<Option<LayerHandle>>>,
+) -> Div {
     let process_session = session.clone();
     let open_session = session.clone();
     let open_layer = layer.clone();

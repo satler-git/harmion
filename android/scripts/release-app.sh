@@ -222,23 +222,10 @@ release_abis="${HARMION_RELEASE_ABIS:-arm64-v8a}"
 
 # Resolve the root plugins before the long release build. Repository blips at
 # configuration time otherwise fail after the signing material is fetched.
-# Gradle caches a failed lookup for hours, so a plain retry in the same Gradle
-# home repeats the cached failure; refresh the dependencies and back off long
-# enough for a repository or CDN blip to clear.
-for attempt in 1 2 3 4; do
-    refresh=()
-    if ((attempt > 1)); then
-        refresh=(--refresh-dependencies)
-    fi
-    if (cd android && gradle --no-daemon help --stacktrace "${refresh[@]}"); then
-        break
-    fi
-    if ((attempt == 4)); then
-        echo "could not configure the Android build after 4 attempts" >&2
-        exit 1
-    fi
-    sleep $((30 * 2 ** (attempt - 1)))
-done
+if ! android/scripts/gradle-retry.sh help --stacktrace; then
+    echo "could not configure the Android build after 4 attempts" >&2
+    exit 1
+fi
 
 (
     cd android

@@ -1,5 +1,5 @@
-use super::transaction::WorkerTransaction;
 use super::UNSUPPORTED;
+use super::transaction::WorkerTransaction;
 use harmion_domain::{ContentId, ContentSnapshot, NodeId, UpdateId};
 use harmion_node::{
     Error,
@@ -86,11 +86,7 @@ impl Transaction for WorkerTransaction<'_> {
     fn append_membership(&mut self, certificate: &Certificate) -> Result<u64, Error> {
         WorkerTransaction::append_membership(self, certificate)
     }
-    fn membership_cursor(
-        &mut self,
-        sender: NodeId,
-        epoch: LogEpoch,
-    ) -> Result<u64, Error> {
+    fn membership_cursor(&mut self, sender: NodeId, epoch: LogEpoch) -> Result<u64, Error> {
         WorkerTransaction::membership_cursor(self, sender, epoch)
     }
     fn set_membership_cursor(
@@ -241,11 +237,7 @@ impl Transaction for WorkerTransaction<'_> {
     fn sync_failure(&mut self, node: NodeId) -> Result<Option<Failure>, Error> {
         WorkerTransaction::sync_failure(self, node)
     }
-    fn put_sync_failure(
-        &mut self,
-        _node: NodeId,
-        _failure: Option<&Failure>,
-    ) -> Result<(), Error> {
+    fn put_sync_failure(&mut self, _node: NodeId, _failure: Option<&Failure>) -> Result<(), Error> {
         Err(Error::Storage(UNSUPPORTED.into()))
     }
     fn has_apps(&mut self) -> Result<bool, Error> {

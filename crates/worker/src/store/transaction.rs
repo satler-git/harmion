@@ -1,9 +1,6 @@
 use super::codec::{host_error, position, value};
 use crate::sql::{SqlTransaction, SqlValue};
-use harmion_node::{
-    Error,
-    storage::Identity,
-};
+use harmion_node::{Error, storage::Identity};
 use harmion_protocol::{LogEntry, Record};
 
 pub(super) struct WorkerTransaction<'a> {

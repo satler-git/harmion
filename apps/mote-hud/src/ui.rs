@@ -32,4 +32,3 @@ pub(super) fn mono_text(label: impl Into<String>, size: f32, color: u32) -> Text
         .text_size(size)
         .text_color(rgb(color))
 }
-

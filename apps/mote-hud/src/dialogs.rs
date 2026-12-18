@@ -1,6 +1,10 @@
 use super::*;
 
-pub(super) fn confirm_sheet(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
+pub(super) fn confirm_sheet(
+    session: &Session,
+    ui: UiState,
+    layer: Rc<RefCell<Option<LayerHandle>>>,
+) -> Div {
     let target = ui.confirm.get().and_then(|id| {
         session
             .model()
@@ -222,7 +226,11 @@ pub(super) fn help_sheet(ui: UiState) -> Div {
         .child(body)
 }
 
-pub(super) fn command_menu(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
+pub(super) fn command_menu(
+    session: &Session,
+    ui: UiState,
+    layer: Rc<RefCell<Option<LayerHandle>>>,
+) -> Div {
     let list_session = session.clone();
     div()
         .w(560.0_f32)
@@ -284,7 +292,11 @@ pub(super) fn command_menu(session: &Session, ui: UiState, layer: Rc<RefCell<Opt
         }))
 }
 
-pub(super) fn command_list(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
+pub(super) fn command_list(
+    session: &Session,
+    ui: UiState,
+    layer: Rc<RefCell<Option<LayerHandle>>>,
+) -> Div {
     let actions = filtered_actions(session, ui);
     let pinned = current_capture(session, ui).is_some_and(|capture| capture.pinned);
     if actions.is_empty() {

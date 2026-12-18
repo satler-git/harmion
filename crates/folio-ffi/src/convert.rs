@@ -160,4 +160,3 @@ pub(super) fn embed_json(embed: &core::Embed) -> Embed {
         },
     }
 }
-

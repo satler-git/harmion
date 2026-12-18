@@ -158,7 +158,11 @@ pub(super) fn hud_overlays(
 
 /// Everything between the status bar and the action bar. Data changes rebuild
 /// only the list and the status line, so the search field keeps its text.
-pub(super) fn live_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
+pub(super) fn live_panel(
+    session: &Session,
+    ui: UiState,
+    layer: Rc<RefCell<Option<LayerHandle>>>,
+) -> Div {
     let model = session.model();
     panel_frame(
         header(ui, Some(session.clone())),

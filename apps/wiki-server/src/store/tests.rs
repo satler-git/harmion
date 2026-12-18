@@ -414,8 +414,8 @@ fn workspace_keeps_the_gui_contract_shape() {
     assert_eq!(
         keys,
         [
-            "after", "before", "embeds", "info", "links", "outline", "page", "recent",
-            "related", "snippet"
+            "after", "before", "embeds", "info", "links", "outline", "page", "recent", "related",
+            "snippet"
         ]
     );
     let link_keys = value["links"]

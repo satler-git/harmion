@@ -505,7 +505,11 @@ pub(super) fn surface(child: Div) -> Div {
 // List
 // ---------------------------------------------------------------------------
 
-pub(super) fn live_surface(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
+pub(super) fn live_surface(
+    session: &Session,
+    ui: UiState,
+    layer: Rc<RefCell<Option<LayerHandle>>>,
+) -> Div {
     let list_session = session.clone();
     let detail_session = session.clone();
     let list_layer = layer.clone();

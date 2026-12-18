@@ -857,4 +857,3 @@ fn synchronized_content_does_not_transfer_credentials_tokens_or_request_results(
     .unwrap();
     assert_eq!(t.snapshot().fields[&Field::Body].candidates.len(), 2);
 }
-

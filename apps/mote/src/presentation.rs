@@ -31,7 +31,11 @@ pub(super) fn prepare_body(raw: String) -> Result<String> {
     Ok(body)
 }
 
-pub(super) fn print_captures(captures: &mut [Capture], output: Output, clock: &Clock) -> Result<()> {
+pub(super) fn print_captures(
+    captures: &mut [Capture],
+    output: Output,
+    clock: &Clock,
+) -> Result<()> {
     if output.json {
         writeln!(io::stdout(), "{}", serde_json::to_string_pretty(captures)?)?;
         return Ok(());
@@ -210,4 +214,3 @@ pub(super) fn paint(enabled: bool, code: &str, text: &str) -> String {
         text.to_owned()
     }
 }
-

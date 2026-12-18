@@ -22,7 +22,13 @@ pub(super) fn sync_active_heading(state: &AppState) {
     }
 }
 
-pub(super) fn highlighted_text(text: &str, query: &str, size: f32, base: Color, accent: Color) -> RichText {
+pub(super) fn highlighted_text(
+    text: &str,
+    query: &str,
+    size: f32,
+    base: Color,
+    accent: Color,
+) -> RichText {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return rich_text(vec![span(text).text_color(base).text_size(size)]);

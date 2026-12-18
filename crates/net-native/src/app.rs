@@ -1277,6 +1277,6 @@ async fn dispatch<S: Store + Send + 'static>(
 }
 
 #[cfg(test)]
-mod response_tests;
-#[cfg(test)]
 mod read_mode_tests;
+#[cfg(test)]
+mod response_tests;

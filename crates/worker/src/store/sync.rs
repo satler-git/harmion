@@ -6,10 +6,7 @@ use harmion_node::{
 };
 
 impl WorkerTransaction<'_> {
-    pub(super) fn sync_observation(
-        &mut self,
-        _node: NodeId,
-    ) -> Result<Option<Observation>, Error> {
+    pub(super) fn sync_observation(&mut self, _node: NodeId) -> Result<Option<Observation>, Error> {
         Ok(None)
     }
 

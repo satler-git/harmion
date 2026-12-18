@@ -1,6 +1,10 @@
 use super::*;
 
-pub(super) async fn connect_cmd(args: ConnectArgs, node: Option<String>, output: Output) -> Result<()> {
+pub(super) async fn connect_cmd(
+    args: ConnectArgs,
+    node: Option<String>,
+    output: Output,
+) -> Result<()> {
     let directory = resolve_mote_node(&node_spec(node)?)?;
     let info = auth::connection_info(&directory)?;
     // Keep the credential being replaced so the old grant can be revoked once
@@ -176,7 +180,11 @@ pub(super) async fn connect_cmd(args: ConnectArgs, node: Option<String>, output:
     Ok(())
 }
 
-pub(super) async fn auth_cmd(command: AuthCommand, node: Option<String>, output: Output) -> Result<()> {
+pub(super) async fn auth_cmd(
+    command: AuthCommand,
+    node: Option<String>,
+    output: Output,
+) -> Result<()> {
     let directory = resolve_mote_node(&node_spec(node)?)?;
     match command {
         AuthCommand::Status => {
@@ -250,7 +258,10 @@ pub(super) async fn auth_cmd(command: AuthCommand, node: Option<String>, output:
     Ok(())
 }
 
-pub(super) async fn revoke_credentials(directory: &Path, credentials: &mut Credentials) -> Result<()> {
+pub(super) async fn revoke_credentials(
+    directory: &Path,
+    credentials: &mut Credentials,
+) -> Result<()> {
     if credentials.expires_at <= auth::now_seconds() {
         if !credentials.refresh_available() {
             return Err(Error::Message(
@@ -426,4 +437,3 @@ pub(super) fn read_token_file(path: &Path) -> Result<String> {
     validate_token(&token)?;
     Ok(token)
 }
-

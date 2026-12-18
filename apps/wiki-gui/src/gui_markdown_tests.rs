@@ -10,9 +10,9 @@ fn parses_headings_lists_tables_and_embeds() {
             .any(|block| matches!(block, MdBlock::Heading(2, title) if title == "Section"))
     );
     assert!(
-        blocks.iter().any(
-            |block| matches!(block, MdBlock::List(false, items) if items == &["one", "two"])
-        )
+        blocks
+            .iter()
+            .any(|block| matches!(block, MdBlock::List(false, items) if items == &["one", "two"]))
     );
     assert!(
         blocks
@@ -37,15 +37,21 @@ fn strips_wiki_links_without_trailing_brackets() {
 fn splits_wiki_blocks_out_of_markdown() {
     let body = "# Title\n\nintro\n\n## Section\n\ntext\n\n```rust\nfn main() {}\n```\n\n!```ledger||abc\n```\n\n![[p-home]]\n";
     let segments = split_segments(body, "Title");
-    assert!(segments.iter().any(
-        |segment| matches!(segment, BodySegment::Heading(2, title) if title == "Section")
-    ));
-    assert!(segments.iter().any(
-        |segment| matches!(segment, BodySegment::Markdown(text) if text.contains("intro"))
-    ));
-    assert!(segments.iter().any(
-        |segment| matches!(segment, BodySegment::Code(language, _) if language == "rust")
-    ));
+    assert!(
+        segments
+            .iter()
+            .any(|segment| matches!(segment, BodySegment::Heading(2, title) if title == "Section"))
+    );
+    assert!(
+        segments.iter().any(
+            |segment| matches!(segment, BodySegment::Markdown(text) if text.contains("intro"))
+        )
+    );
+    assert!(
+        segments
+            .iter()
+            .any(|segment| matches!(segment, BodySegment::Code(language, _) if language == "rust"))
+    );
     assert!(
         segments
             .iter()

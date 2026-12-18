@@ -241,7 +241,13 @@ pub(super) fn fixture_workspace(id: &str, title: &str) -> Option<Workspace> {
     }
 }
 
-pub(super) fn fixture_page(id: &str, title: &str, kind: &str, tags: &[&str], body: &str) -> Content {
+pub(super) fn fixture_page(
+    id: &str,
+    title: &str,
+    kind: &str,
+    tags: &[&str],
+    body: &str,
+) -> Content {
     Content {
         id: id.to_owned(),
         content_type: "page".to_owned(),

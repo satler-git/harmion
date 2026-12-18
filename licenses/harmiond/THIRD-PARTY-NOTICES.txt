@@ -4295,6 +4295,7 @@ Used by:
   - netwatch 0.19.3 <https://github.com/n0-computer/net-tools>
   - rcgen 0.14.10 <https://github.com/rustls/rcgen>
   - rustls-platform-verifier-android 0.2.0 <https://github.com/rustls/rustls-platform-verifier>
+  - unicode-casefold 0.2.0 <https://github.com/lfairy/unicode-casefold>
 
 MIT License
 

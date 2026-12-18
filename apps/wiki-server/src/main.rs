@@ -409,9 +409,9 @@ struct ConnectOptions {
     poll_secs: u64,
 }
 
-mod connect;
-mod serve;
 #[cfg(test)]
 mod cli_tests;
+mod connect;
+mod serve;
 pub(crate) use connect::*;
 pub(crate) use serve::*;

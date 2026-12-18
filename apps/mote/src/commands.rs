@@ -70,7 +70,10 @@ pub(super) fn print_saved(id: &str, update_id: &str, output: Output) -> Result<(
     Ok(())
 }
 
-pub(super) async fn send_pending(client: &Client, pending: &PendingCapture) -> Result<(String, String)> {
+pub(super) async fn send_pending(
+    client: &Client,
+    pending: &PendingCapture,
+) -> Result<(String, String)> {
     let reply_to = match pending.reply_to.as_deref() {
         Some(id) => Some(resolve(client, id).await?.id),
         None => None,
@@ -217,8 +220,12 @@ pub(super) async fn retry(client: &Client, id: Option<String>, output: Output) -
     Ok(())
 }
 
-
-pub(super) async fn list(client: &Client, args: ListArgs, output: Output, clock: &Clock) -> Result<()> {
+pub(super) async fn list(
+    client: &Client,
+    args: ListArgs,
+    output: Output,
+    clock: &Clock,
+) -> Result<()> {
     let filter = Filter {
         archive: args.archive_filter(),
         pinned_only: args.pinned,
@@ -248,7 +255,12 @@ pub(super) async fn list(client: &Client, args: ListArgs, output: Output, clock:
     print_captures(&mut captures, output, clock)
 }
 
-pub(super) async fn search(client: &Client, args: SearchArgs, output: Output, clock: &Clock) -> Result<()> {
+pub(super) async fn search(
+    client: &Client,
+    args: SearchArgs,
+    output: Output,
+    clock: &Clock,
+) -> Result<()> {
     let query = args.query.trim();
     if query.is_empty() {
         return Err(Error::Message("search query is empty".into()));
@@ -353,7 +365,12 @@ pub(super) fn select(
     (captures, total)
 }
 
-pub(super) async fn show(client: &Client, args: ShowArgs, output: Output, clock: &Clock) -> Result<()> {
+pub(super) async fn show(
+    client: &Client,
+    args: ShowArgs,
+    output: Output,
+    clock: &Clock,
+) -> Result<()> {
     if args.meta && (output.json || output.tsv) {
         return Err(Error::Message(
             "--meta cannot be combined with --json or --tsv".into(),
@@ -544,7 +561,10 @@ impl Mutation {
     }
 }
 
-pub(super) async fn fetch_all(client: &Client, condition: protocol::query::Condition) -> Result<Vec<Capture>> {
+pub(super) async fn fetch_all(
+    client: &Client,
+    condition: protocol::query::Condition,
+) -> Result<Vec<Capture>> {
     const PAGE: u32 = 32;
     const MAX_CAPTURES: usize = 100_000;
     let mut restarted = false;
@@ -652,4 +672,3 @@ pub(super) fn content_id(value: &str) -> Result<ContentId> {
         Error::Message("invalid content ID".into())
     })?))
 }
-
