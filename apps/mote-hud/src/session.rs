@@ -5,7 +5,7 @@ use crate::{notifications, wiki_copy};
 use anti_webui::prelude::{SharedSignal, shared_signal};
 use harmion_client::protocol::{
     Command as SaveCommand, EditToken, MAX_EDIT_TOKEN_BYTES, RequestId, SaveRequest,
-    domain::ContentId, unhex, unhex_bytes,
+    domain::ContentId, hex, search::SearchField, unhex, unhex_bytes,
 };
 use harmion_client::{Client, random_id};
 use mote::auth::Credentials;
@@ -36,6 +36,14 @@ pub enum Status {
     NoCredentials,
 }
 
+#[derive(Clone, Default)]
+pub struct SearchState {
+    pub query: String,
+    pub ids: Vec<String>,
+    pub loading: bool,
+    pub failed: bool,
+}
+
 #[derive(Clone)]
 pub struct Model {
     pub gallery: Option<Arc<crate::photos::Gallery>>,
@@ -50,6 +58,7 @@ pub struct Model {
     pub wiki_pending: bool,
     pub wiki_granted: bool,
     pub wiki_message: Option<String>,
+    pub search: SearchState,
 }
 
 impl Model {
@@ -66,6 +75,7 @@ impl Model {
             wiki_pending: false,
             wiki_granted: false,
             wiki_message: None,
+            search: SearchState::default(),
         }
     }
 }
@@ -82,6 +92,7 @@ pub enum Command {
     Retry,
     WikiCopy(Vec<Capture>, time::Date),
     ResumeWikiCopy,
+    Search(String),
 }
 
 #[derive(Clone)]
@@ -118,10 +129,16 @@ impl Session {
                 refresh(&worker, &node).await;
                 announce_due(&worker);
                 let mut resumed_wiki = resume_wiki_on_connect(&worker, &node).await;
+                let mut search_query = String::new();
                 loop {
                     let wait =
                         next_snooze_wait(&worker.get().captures, mote::now_micros().unwrap_or(0));
+                    let mut rerun_search = false;
                     match receiver.recv_timeout(wait) {
+                        Ok(Command::Search(query)) => {
+                            search_query = query;
+                            search_captures(&worker, &node, &search_query).await;
+                        }
                         Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => {
                             announce_due(&worker);
                             refresh(&worker, &node).await;
@@ -132,6 +149,7 @@ impl Session {
                             if !worker.get().pending.is_empty() {
                                 retry_pending(&worker, &node).await;
                             }
+                            rerun_search = true;
                         }
                         Ok(Command::Photo(id)) => {
                             let current = worker.get();
@@ -148,18 +166,23 @@ impl Session {
                         }
                         Ok(Command::Archive(id)) => {
                             mutate(&worker, &node, &id, Change::Archive).await;
+                            rerun_search = true;
                         }
                         Ok(Command::Unarchive(id)) => {
                             mutate(&worker, &node, &id, Change::Unarchive).await;
+                            rerun_search = true;
                         }
                         Ok(Command::Pin(id, pinned)) => {
                             mutate(&worker, &node, &id, Change::Pin(pinned)).await;
+                            rerun_search = true;
                         }
                         Ok(Command::Snooze(id, until)) => {
                             mutate(&worker, &node, &id, Change::Snooze(until)).await;
+                            rerun_search = true;
                         }
                         Ok(Command::Delete(id)) => {
                             delete_capture(&worker, &node, &id).await;
+                            rerun_search = true;
                         }
                         Ok(Command::Retry) => {
                             retry_pending(&worker, &node).await;
@@ -171,6 +194,9 @@ impl Session {
                             send_wiki(&worker, &node, None, false).await;
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                    if rerun_search && !search_query.trim().is_empty() {
+                        search_captures(&worker, &node, &search_query).await;
                     }
                 }
             });
@@ -221,6 +247,85 @@ impl Session {
     pub fn resume_wiki(&self) {
         let _ = self.commands.send(Command::ResumeWikiCopy);
     }
+
+    pub fn search(&self, query: &str) {
+        let _ = self.commands.send(Command::Search(query.to_owned()));
+    }
+}
+
+async fn search_capture_ids(client: &Client, query: &str) -> Result<Vec<String>, String> {
+    let condition = mote_core::query_condition(&Filter {
+        archive: ArchiveFilter::All,
+        pinned_only: false,
+    });
+    let fields = [SearchField::Body];
+    let mut restarted = false;
+    'search: loop {
+        let mut page = client
+            .search(query, Some(&fields), condition.clone(), PAGE)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let mut ids = Vec::new();
+        loop {
+            for item in &page.items {
+                ids.push(hex(&item.id.0));
+                if ids.len() > MAX_CAPTURES {
+                    return Err(format!("{MAX_CAPTURES} 件を超えています"));
+                }
+            }
+            match page.next {
+                Some(cursor) => match client.search_next(cursor, PAGE).await {
+                    Ok(next) => page = next,
+                    Err(harmion_client::Error::Http(410)) if !restarted => {
+                        restarted = true;
+                        continue 'search;
+                    }
+                    Err(error) => return Err(format!("{error:?}")),
+                },
+                None => return Ok(ids),
+            }
+        }
+    }
+}
+
+async fn search_captures(model: &SharedSignal<Arc<Model>>, node: &Option<String>, query: &str) {
+    let query = query.trim();
+    let mut next = (*model.get()).clone();
+    next.search = SearchState {
+        query: query.to_owned(),
+        ids: Vec::new(),
+        loading: !query.is_empty(),
+        failed: false,
+    };
+    model.set(Arc::new(next));
+    if query.is_empty() {
+        return;
+    }
+    let result = async {
+        let directory = node_dir(node)?;
+        let (client, _credentials) = client_and_credentials(&directory).await?;
+        search_capture_ids(&client, query).await
+    }
+    .await;
+    let mut next = (*model.get()).clone();
+    next.search = match result {
+        Ok(ids) => SearchState {
+            query: query.to_owned(),
+            ids,
+            loading: false,
+            failed: false,
+        },
+        Err(error) => {
+            eprintln!("mote-hud: search: {error}");
+            SearchState {
+                query: query.to_owned(),
+                ids: Vec::new(),
+                loading: false,
+                failed: true,
+            }
+        }
+    };
+    model.set(Arc::new(next));
 }
 
 async fn resume_wiki_on_connect(model: &SharedSignal<Arc<Model>>, node: &Option<String>) -> bool {
@@ -653,6 +758,7 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
         wiki_pending: wiki_copy::pending(&directory),
         wiki_granted,
         wiki_message: previous.wiki_message.clone(),
+        search: previous.search.clone(),
     };
     model.set(Arc::new(next));
     let _ = save_snapshot(&views);

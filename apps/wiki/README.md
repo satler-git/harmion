@@ -25,6 +25,10 @@ cargo build -p harmion-wiki-server -p harmion-wiki-gui -p harmion-wiki-lsp
 WIKI_SOCKET=target/wiki.sock ./target/debug/wiki-gui
 ```
 
+Search (`search` RPC and the GUI palette) requires the node backend
+(`serve --node DIR`). The `--data` JSON backend is a local fixture store and
+returns 503 for search, so the GUI does not keep a separate search index.
+
 If the GUI cannot create a window, run it inside `nix develop`; the devShell
 sets the Vulkan/EGL paths. `wiki-gui --snapshot PATH` renders offscreen;
 `--search`, `--query TEXT`, `--shelf`, `--info`, `--outline`, `--shortcuts`,

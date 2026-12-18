@@ -184,14 +184,6 @@ impl SearchArgs {
             ArchiveFilter::Inbox
         }
     }
-
-    pub fn order(&self) -> mote_core::Sort {
-        match self.archive_filter() {
-            ArchiveFilter::Archived => mote_core::Sort::Archive,
-            ArchiveFilter::All => mote_core::Sort::Created,
-            ArchiveFilter::Inbox => mote_core::Sort::Inbox,
-        }
-    }
 }
 
 #[cfg(test)]

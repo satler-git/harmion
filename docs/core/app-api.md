@@ -99,9 +99,9 @@ queryは一回の固定スナップショットをページ取得し、購読を
 
 ### 検索
 
-native 実装と Rust SDK は実装済み（2026-12-18）。
+native 実装、Rust SDK、Android SDK は実装済み（2026-12-18）。
 
-- `POST /app/v1/search` は HSQ v1 の開始要求または継続要求を受け取る。Rust SDK の `search` と `search_next` が型付き要求を符号化する。[コーデック](../../crates/protocol/src/search.rs)。一致・順位・索引の正本は [search.md](search.md)。
+- `POST /app/v1/search` は HSQ v1 の開始要求または継続要求を受け取る。Rust SDK の `search` / `search_next` と Android SDK の `HarmionSession.search` / `searchNext` が型付き要求を符号化する。[コーデック](../../crates/protocol/src/search.rs)。一致・順位・索引の正本は [search.md](search.md)。
 - 開始要求は検索文 `text`、欄 `fields`、Query と同じ型付き条件 `filter`、ページ件数 `limit` を持つ。検索文は正規化後 1〜1024 バイト・16語以下、欄は重複を除いて 1〜16 個（要求配列の重複は除去して扱う）、件数は開始・継続とも 1〜32。欄は `body` または属性キー（名前空間とキー）で、指定順を優先順位とする。欄を省略した場合は `body` のみ。空の検索文・条件不正・空の名前空間/キー・16欄超・件数範囲外は HTTP 400 `invalid_request`。
 - 継続要求はカーソルとページ件数を持ち、開始時の検索文・欄・条件の固定結果を使う。条件を変えるには新しい開始要求を行う。固定結果とカーソルはノードプロセスのメモリだけに置き、DB・バックアップには保存しない。カーソルの期限は開始から最大5分で、ノード再起動後は失効する。別アプリのカーソルや失効・未知のカーソルには HTTP 410 `search_expired`、資格情報の失効は HTTP 401。
 - 応答は `items`・`next`・`source`・`coverage`・`semantic`。`next` はアプリに結び付いた不透明なカーソルを16進で表し、終端は `null`。`source` は v1 で `"node"`、`coverage` は v1 で `"all"`（接続先ノードの通常表示のうち現在の資格情報で読める範囲。クラスタ全体ではない）、`semantic` は v1 で `"unavailable"`（将来 `"building"` / `"ready"`）。

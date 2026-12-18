@@ -934,30 +934,27 @@ impl AppState {
                                     self.palette_error.set(None);
                                 }
                                 Err(error) => {
-                                    self.results
-                                        .set(local_search(&self.summaries.get_untracked(), &query));
+                                    self.results.set(Vec::new());
                                     self.palette_error
                                         .set(Some(format!("検索結果の解釈に失敗: {error}")));
                                 }
                             },
                             None => {
-                                self.results
-                                    .set(local_search(&self.summaries.get_untracked(), &query));
+                                self.results.set(Vec::new());
                                 self.palette_error
                                     .set(Some("検索結果に items がありません。".to_owned()));
                             }
                         },
                         Err(error) => {
-                            self.results
-                                .set(local_search(&self.summaries.get_untracked(), &query));
+                            self.results.set(Vec::new());
                             self.palette_error
                                 .set(Some(format!("検索サーバーに接続できません: {error}")));
                         }
                     }
                 } else {
-                    self.results
-                        .set(local_search(&self.summaries.get_untracked(), &query));
-                    self.palette_error.set(None);
+                    self.results.set(Vec::new());
+                    self.palette_error
+                        .set(Some("検索サーバーに接続できません".to_owned()));
                 }
             }
             Some(PaletteMode::Rename | PaletteMode::Tags) => {
@@ -1252,24 +1249,6 @@ fn summary_kind(summary: &Summary) -> String {
         return language.clone();
     }
     summary.content_type.clone()
-}
-
-fn local_search(summaries: &[Summary], query: &str) -> Vec<Summary> {
-    let needle = query.to_lowercase();
-    let mut results = summaries
-        .iter()
-        .filter(|summary| {
-            summary.title.to_lowercase().contains(&needle)
-                || summary.excerpt.to_lowercase().contains(&needle)
-                || summary
-                    .kinds
-                    .iter()
-                    .any(|kind| kind.to_lowercase().contains(&needle))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    results.truncate(20);
-    results
 }
 
 // ---------------------------------------------------------------------------

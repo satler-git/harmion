@@ -1,5 +1,7 @@
 package org.harmion.folio
 
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -10,36 +12,6 @@ class SearchTest {
         Page(id = id, title = title, body = body, kinds = setOf("wiki"), updatedAt = updated)
 
     @Test
-    fun `title matches come before body matches and empty pages`() {
-        val pages =
-            listOf(
-                page("empty", "Alpha tag", "", updated = 3),
-                page("body", "Beta", "mentions alpha here", updated = 2),
-                page("title", "Alpha note", "other", updated = 1),
-            )
-        val hits = searchPages(pages, "alpha")
-        assertEquals(listOf("title", "body", "empty"), hits.map { it.page.id })
-        assertTrue(hits[0].titleMatch)
-        assertFalse(hits[1].titleMatch)
-        assertTrue(hits[2].empty)
-    }
-
-    @Test
-    fun `matching is case and width insensitive`() {
-        val hits = searchPages(listOf(page("a", "ＡＬＰＨＡ", "x")), "alpha")
-        assertEquals(listOf("a"), hits.map { it.page.id })
-    }
-
-    @Test
-    fun `the excerpt surrounds the match`() {
-        val body = "start " + "x".repeat(100) + " needle " + "y".repeat(100) + " end"
-        val hit = searchPages(listOf(page("a", "note", body)), "needle").single()
-        assertTrue(hit.excerpt.contains("needle"))
-        assertTrue(hit.excerpt.startsWith("…"))
-        assertTrue(hit.excerpt.endsWith("…"))
-    }
-
-    @Test
     fun `an exact title suppresses the create action`() {
         val pages = listOf(page("a", "Memo", "x"), page("b", "Memo 2", "x"))
         assertFalse(searchNeedsCreate(pages, " memo "))
@@ -47,9 +19,76 @@ class SearchTest {
     }
 
     @Test
-    fun `an empty query has no results`() {
-        assertTrue(searchPages(listOf(page("a", "A", "x")), "  ").isEmpty())
+    fun `an empty query does not offer to create`() {
         assertFalse(searchNeedsCreate(listOf(page("a", "A", "x")), "  "))
+    }
+
+    @Test
+    fun `search api items map to rows with title matches and body excerpts`() {
+        val local = page("a", "Alpha note", "body")
+        val item =
+            JSONObject()
+                .put("id", "a")
+                .put(
+                    "fields",
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put(
+                                    "field",
+                                    JSONObject()
+                                        .put("type", "attribute")
+                                        .put("namespace", "wiki")
+                                        .put("key", "aliases"),
+                                )
+                                .put("matched", true)
+                                .put("excerpt", "alpha alias"),
+                        )
+                        .put(
+                            JSONObject()
+                                .put("field", JSONObject().put("type", "body"))
+                                .put("matched", false)
+                                .put("excerpt", "…alpha body…"),
+                        ),
+                )
+        val hit = searchHits(listOf(item), LinkIndex(listOf(local))).single()
+        assertEquals("a", hit.page.id)
+        assertTrue(hit.titleMatch)
+        assertEquals("…alpha body…", hit.excerpt)
+        assertFalse(hit.empty)
+    }
+
+    @Test
+    fun `a result missing from the subscription uses the search field title`() {
+        val item =
+            JSONObject()
+                .put("id", "b")
+                .put(
+                    "fields",
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put(
+                                    "field",
+                                    JSONObject()
+                                        .put("type", "attribute")
+                                        .put("namespace", "wiki")
+                                        .put("key", "title"),
+                                )
+                                .put("matched", true)
+                                .put("excerpt", "Remote"),
+                        )
+                        .put(
+                            JSONObject()
+                                .put("field", JSONObject().put("type", "body"))
+                                .put("matched", false)
+                                .put("excerpt", ""),
+                        ),
+                )
+        val hit = searchHits(listOf(item), LinkIndex(emptyList())).single()
+        assertEquals("Remote", hit.page.title)
+        assertTrue(hit.titleMatch)
+        assertTrue(hit.empty)
     }
 
     @Test
@@ -59,23 +98,4 @@ class SearchTest {
         assertEquals(emptyList<IntRange>(), searchHighlight("abc", ""))
     }
 
-    @Test
-    fun `the excerpt drops block markers`() {
-        val body = "# Heading\n\n- alpha needle beta\n\n> quote"
-        val hit = searchPages(listOf(page("a", "note", body)), "needle").single()
-        assertEquals("Heading alpha needle beta quote", hit.excerpt)
-    }
-
-    @Test
-    fun `the excerpt strips inline markers`() {
-        val body = "Read [[Alpha|the note]] and **needle** with `code` and ~~old~~."
-        val hit = searchPages(listOf(page("a", "note", body)), "needle").single()
-        assertEquals("Read the note and needle with code and old.", hit.excerpt)
-    }
-
-    @Test
-    fun `the result count is capped`() {
-        val pages = (1..10).map { page("id$it", "Q$it", "body q") }
-        assertEquals(3, searchPages(pages, "q", limit = 3).size)
-    }
 }

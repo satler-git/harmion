@@ -112,7 +112,7 @@ Android は実装済み。取り込みの上キャップ（またはメニュー
 | kind の any-kind 認可 | アプリ側で kind ごとの Write を検査し、プラットフォームに制約を要望 | 回避中 |
 | 共通祖先の取得が所有者専用 | 3-way マージ不可。2-way diff＋手動マージ | 回避中 |
 | Query が32件/ページ・カーソル5分 | 購読キャッシュを主経路にする | 回避中 |
-| アプリ向け `Search` がない | 購読範囲のローカル検索 | ノード API は実装済み（2026-12-18）。Folio は未接続（C-10） |
+| アプリ向け `Search` | 接続済み。wiki-server はノード接続時のみ Search API を使い、Android Folio も Search API を使う。ローカル全文検索は削除した（2026-12-18、C-10）。Mote Android の検索 UI は M-3 |
 | バイナリ保存がない | 外部 URL のみ。画像は C-9 で CAS へ | 回避中（C-9） |
 
 kind の any-kind 認可については、実装が**更新後の kind だけ**を検査している（[application.rs:629](../../../crates/node/src/application.rs#L629)）。仕様の「変更は変更前後」（[core の要件](../../core/requirements.md#62-権限)）と突き合わせると、前状態が Filter 外の Content を後状態で当てにいく経路が残る（C-7）。

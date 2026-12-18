@@ -49,6 +49,9 @@ private const val CONNECT_TIMEOUT_MS = 8_000L
 private const val SNAPSHOT_TIMEOUT_MS = 35_000L
 private const val STATUS_TIMEOUT_MS = 5_000L
 private const val DEBOUNCE_MS = 700L
+private const val SEARCH_DEBOUNCE_MS = 150L
+private const val SEARCH_PAGE = 32
+private const val SEARCH_LIMIT = 50
 private val SUBSCRIPTION_RETRY_CODES =
     setOf("transport", "io", "timeout", "node_unavailable", "http_503", "reauthorize")
 
@@ -192,6 +195,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val sync: Boolean = false,
         val search: Boolean = false,
         val searchQuery: String = "",
+        val searchResults: List<SearchHit> = emptyList(),
+        val searchLoading: Boolean = false,
+        val searchFailed: Boolean = false,
+        val searchNeedsCreate: Boolean = false,
         val searchReturn: SearchReturn? = null,
         val dailyTemplateId: String? = null,
         val listContinuation: Boolean = true,
@@ -227,6 +234,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     val state: StateFlow<State> = _state.asStateFlow()
 
     private var job: Job? = null
+    private var searchJob: Job? = null
     private var session: HarmionSession? = null
     /// Cancels only the debounce; a write that already reached the node keeps its
     /// result.
@@ -467,6 +475,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     /** Reconnects. [forceAuthorize] opens a fresh approval instead of trusting a stored grant. */
     fun start(forceAuthorize: Boolean = false) {
         if (forceAuthorize) clearCachedPages()
+        searchJob?.cancel()
+        searchJob = null
         val previous = job
         previous?.cancel()
         // Drop the stale red state immediately; the old long-poll may take a
@@ -520,6 +530,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 history = emptyList(),
                 forward = emptyList(),
                 search = false,
+                searchQuery = "",
+                searchResults = emptyList(),
+                searchLoading = false,
+                searchFailed = false,
+                searchNeedsCreate = false,
                 searchReturn = null,
                 editing = false,
                 draft = null,
@@ -1039,6 +1054,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun closeSession() {
+        searchJob?.cancel()
+        searchJob = null
         val current = session ?: return
         session = null
         withContext(NonCancellable + Dispatchers.IO) { current.close() }
@@ -1168,8 +1185,17 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openSearch() {
         val state = _state.value
+        searchJob?.cancel()
+        searchJob = null
         if (state.search) {
-            _state.value = state.copy(searchQuery = "")
+            _state.value =
+                state.copy(
+                    searchQuery = "",
+                    searchResults = emptyList(),
+                    searchLoading = false,
+                    searchFailed = false,
+                    searchNeedsCreate = false,
+                )
             return
         }
         val active = state.activeTab?.let { key -> state.tabs.find { it.key == key } }
@@ -1177,6 +1203,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
             state.copy(
                 search = true,
                 searchQuery = "",
+                searchResults = emptyList(),
+                searchLoading = false,
+                searchFailed = false,
+                searchNeedsCreate = false,
                 searchReturn =
                     SearchReturn(
                         tabKey = state.activeTab,
@@ -1192,14 +1222,30 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun closeSearch() {
         val state = _state.value
+        searchJob?.cancel()
+        searchJob = null
         val snapshot = state.searchReturn
         if (snapshot == null) {
-            _state.value = state.copy(search = false, searchQuery = "")
+            _state.value =
+                state.copy(
+                    search = false,
+                    searchQuery = "",
+                    searchResults = emptyList(),
+                    searchLoading = false,
+                    searchFailed = false,
+                    searchNeedsCreate = false,
+                )
             return
         }
         val pending = snapshot.open?.let(pendingDrafts::get)
         val ownPageBody = snapshot.open?.let(state.index::page)?.let(::isOwnBody) == true
-        val next = closeSearchState(state, snapshot, pending, ownPageBody)
+        val next =
+            closeSearchState(state, snapshot, pending, ownPageBody).copy(
+                searchResults = emptyList(),
+                searchLoading = false,
+                searchFailed = false,
+                searchNeedsCreate = false,
+            )
         _state.value = next
         val restored = snapshot.open
         if (restored != null && next.open == restored && state.open != restored) {
@@ -1210,7 +1256,112 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Keeps the query so Back from a search result can return to the results. */
     fun setSearchQuery(query: String) {
-        _state.value = _state.value.copy(searchQuery = query)
+        val state = _state.value
+        val searching = state.search && query.isNotBlank()
+        _state.value =
+            state.copy(
+                searchQuery = query,
+                searchResults = emptyList(),
+                searchLoading = searching,
+                searchFailed = false,
+                searchNeedsCreate = false,
+            )
+        scheduleSearch(query)
+    }
+
+    private fun searchFields(): List<JSONObject> =
+        listOf(
+            Requests.searchAttribute("wiki", "title"),
+            Requests.searchAttribute("wiki", "aliases"),
+            Requests.searchAttribute("wiki", "name"),
+            Requests.searchAttribute("wiki", "format"),
+            Requests.searchAttribute("wiki", "language"),
+            Requests.searchBody(),
+        )
+
+    /** Search only templates for the template picker's full-screen list. */
+    internal suspend fun searchTemplates(query: String): List<Page> {
+        val live = session ?: return emptyList()
+        if (!_state.value.live) return emptyList()
+        val condition = Requests.and(Requests.kindIs(WIKI), Requests.kindIs("template"))
+        val page =
+            withContext(Dispatchers.IO) {
+                live.search(query, searchFields(), condition, SEARCH_PAGE)
+            }
+        val current = _state.value
+        if (live !== session || !current.live) return emptyList()
+        return page.items.mapNotNull { item ->
+            current.index.page(item.optString("id"))
+        }
+    }
+
+    private fun scheduleSearch(query: String) {
+        searchJob?.cancel()
+        searchJob = null
+        if (!_state.value.search || query.isBlank()) return
+        val live = session
+        if (live == null || !_state.value.live) {
+            _state.value =
+                _state.value.copy(searchLoading = false, searchFailed = true)
+            return
+        }
+        searchJob =
+            viewModelScope.launch {
+                try {
+                    delay(SEARCH_DEBOUNCE_MS)
+                    val condition = Requests.kindIs(WIKI)
+                    val fields = searchFields()
+                    var page =
+                        withContext(Dispatchers.IO) {
+                            live.search(query, fields, condition, SEARCH_PAGE)
+                        }
+                    val items = page.items.toMutableList()
+                    var next = page.next
+                    while (items.size < SEARCH_LIMIT && next != null) {
+                        val limit = minOf(SEARCH_PAGE, SEARCH_LIMIT - items.size)
+                        page =
+                            withContext(Dispatchers.IO) {
+                                live.searchNext(requireNotNull(next), limit)
+                            }
+                        items.addAll(page.items)
+                        next = page.next
+                    }
+                    val current = _state.value
+                    if (live !== session || !current.search || current.searchQuery != query) {
+                        return@launch
+                    }
+                    val hits =
+                        withContext(Dispatchers.Default) {
+                            searchHits(items, current.index)
+                        }
+                    val trimmed = query.trim()
+                    val existing =
+                        current.pages.filterNot { it.isSettings }.any {
+                            titlesMatch(it.title, trimmed)
+                        } ||
+                            hits.any { titlesMatch(it.page.title, trimmed) }
+                    _state.value =
+                        _state.value.copy(
+                            searchResults = hits,
+                            searchLoading = false,
+                            searchFailed = false,
+                            searchNeedsCreate = trimmed.isNotEmpty() && !existing,
+                        )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    val current = _state.value
+                    if (live === session && current.search && current.searchQuery == query) {
+                        _state.value =
+                            current.copy(
+                                searchResults = emptyList(),
+                                searchLoading = false,
+                                searchFailed = true,
+                                searchNeedsCreate = false,
+                            )
+                    }
+                }
+            }
     }
 
     fun setDailyTemplate(id: String?) {

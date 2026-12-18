@@ -174,6 +174,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mikepenz.aboutlibraries.ui.compose.android.produceLibraries
 import com.mikepenz.aboutlibraries.ui.compose.m3.LibrariesContainer
 import com.mikepenz.aboutlibraries.ui.compose.variant.LibraryDetailMode
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -510,6 +511,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
     if (templatesOpen) {
         TemplatePickerScreen(
             templates = state.pages.filter { it.isTemplate },
+            onSearch = viewModel::searchTemplates,
             onDismiss = { templatesOpen = false },
             onCreate = { templateId, title ->
                 templatesOpen = false
@@ -879,18 +881,21 @@ private fun MenuSheetRow(
 @Composable
 private fun TemplatePickerScreen(
     templates: List<Page>,
+    onSearch: suspend (String) -> List<Page>,
     onDismiss: () -> Unit,
     onCreate: (String, String) -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
-    val visible =
-        remember(templates, query) {
-            if (query.isBlank()) {
-                templates
-            } else {
-                searchPages(templates, query).map { it.page }
-            }
+    var results by remember { mutableStateOf<List<Page>?>(null) }
+    LaunchedEffect(query, templates) {
+        if (query.isBlank()) {
+            results = null
+            return@LaunchedEffect
         }
+        delay(150)
+        results = runCatching { onSearch(query) }.getOrDefault(emptyList())
+    }
+    val visible = if (query.isBlank()) templates else results.orEmpty()
     BackHandler(onBack = onDismiss)
     Column(
         modifier =
@@ -1174,8 +1179,8 @@ private fun SearchScreen(
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     val visiblePages = remember(state.pages) { state.pages.filterNot { it.isSettings } }
-    val results = remember(visiblePages, query) { searchPages(visiblePages, query) }
-    val needsCreate = remember(visiblePages, query) { searchNeedsCreate(visiblePages, query) }
+    val results = state.searchResults
+    val needsCreate = state.searchNeedsCreate && !state.searchLoading && !state.searchFailed
     val now = remember { System.currentTimeMillis() * 1000L }
     val today = remember { LocalDate.now().toString() }
     val daily = remember(visiblePages, today) {
@@ -1215,6 +1220,12 @@ private fun SearchScreen(
                 }
                 items(suggestions, key = { it.id }) { page -> PageRow(page, onOpen) }
             } else {
+                if (state.searchLoading) {
+                    item { StatusLine(stringResource(R.string.search_loading)) }
+                }
+                if (state.searchFailed) {
+                    item { StatusLine(stringResource(R.string.search_error)) }
+                }
                 if (titleHits.isNotEmpty()) {
                         item { SearchGroupHeader(R.string.search_group_pages) }
                         items(titleHits, key = { "t-" + it.page.id }) { hit ->
@@ -1229,7 +1240,7 @@ private fun SearchScreen(
                     }
             }
         }
-        if (query.isNotBlank() && needsCreate) {
+        if (query.isNotBlank() && !state.searchLoading && needsCreate) {
             CreateNamedRow(query.trim(), onCreate)
         }
         Row(

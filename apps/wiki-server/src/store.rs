@@ -74,7 +74,6 @@ enum Backend {
 pub struct State {
     contents: BTreeMap<String, Content>,
     backend: Backend,
-    search: RefCell<Option<crate::search::SearchIndex>>,
     watch: Arc<(Mutex<u64>, Condvar)>,
     conflicts: RefCell<BTreeMap<String, Value>>,
 }
@@ -88,7 +87,6 @@ impl State {
             return Ok(Self {
                 contents: fixtures(),
                 backend: Backend::Memory,
-                search: RefCell::new(None),
                 watch: Arc::new((Mutex::new(0), Condvar::new())),
                 conflicts: RefCell::new(BTreeMap::new()),
             });
@@ -100,7 +98,6 @@ impl State {
             return Ok(Self {
                 contents,
                 backend: Backend::Json { path },
-                search: RefCell::new(None),
                 watch: Arc::new((Mutex::new(0), Condvar::new())),
                 conflicts: RefCell::new(BTreeMap::new()),
             });
@@ -111,7 +108,6 @@ impl State {
         Ok(Self {
             contents,
             backend: Backend::Json { path },
-            search: RefCell::new(None),
             watch: Arc::new((Mutex::new(0), Condvar::new())),
             conflicts: RefCell::new(BTreeMap::new()),
         })
@@ -125,7 +121,6 @@ impl State {
         Ok(Self {
             contents,
             backend: Backend::Node(node),
-            search: RefCell::new(None),
             watch: Arc::new((Mutex::new(0), Condvar::new())),
             conflicts: RefCell::new(BTreeMap::new()),
         })
@@ -136,7 +131,6 @@ impl State {
         Self {
             contents,
             backend: Backend::Memory,
-            search: RefCell::new(None),
             watch: Arc::new((Mutex::new(0), Condvar::new())),
             conflicts: RefCell::new(BTreeMap::new()),
         }
@@ -341,43 +335,25 @@ impl State {
         *self.watch.0.lock().expect("watch lock")
     }
 
-    pub fn search(&self, query: &str) -> Vec<Summary> {
-        if self.search.borrow().is_none()
-            && let Ok(index) = crate::search::SearchIndex::build(&self.contents)
-        {
-            *self.search.borrow_mut() = Some(index);
-        }
-        if let Some(index) = self.search.borrow().as_ref()
-            && let Ok(ids) = index.search(query, 20)
-        {
-            let items = ids
-                .into_iter()
-                .filter_map(|id| self.contents.get(&id).map(Summary::from))
-                .collect::<Vec<_>>();
-            if !items.is_empty() {
-                return items;
+    pub fn search(&mut self, query: &str) -> RpcResult<Vec<Summary>> {
+        let Backend::Node(node) = &mut self.backend else {
+            return Err(RpcError::new(
+                503,
+                "search requires the node backend; start wiki-server with --node DIR",
+            ));
+        };
+        let ids = node.search(query)?;
+        let mut items = Vec::with_capacity(ids.len());
+        for id in ids {
+            let content = match self.contents.get(&id) {
+                Some(content) => Some(content.clone()),
+                None => node.fetch_content(&id).ok(),
+            };
+            if let Some(content) = content {
+                items.push(Summary::from(&content));
             }
         }
-        let needle = query.to_lowercase();
-        let mut scored = self
-            .contents
-            .values()
-            .filter_map(|content| {
-                let score = search_score(content, &needle);
-                (score > 0).then_some((score, content))
-            })
-            .collect::<Vec<_>>();
-        scored.sort_by(|(a_score, a), (b_score, b)| {
-            b_score
-                .cmp(a_score)
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        scored
-            .into_iter()
-            .take(20)
-            .map(|(_, content)| Summary::from(content))
-            .collect()
+        Ok(items)
     }
 
     pub fn create_page(
@@ -925,7 +901,6 @@ impl State {
             })?;
         }
         self.contents = candidate;
-        *self.search.borrow_mut() = None;
         let (generation, changed) = &*self.watch;
         *generation.lock().expect("watch lock") += 1;
         changed.notify_all();
@@ -986,50 +961,6 @@ fn validate_kind(kind: &str) -> RpcResult<()> {
         )));
     }
     Ok(())
-}
-
-fn search_score(content: &Content, needle: &str) -> u32 {
-    if needle.is_empty() {
-        return 1;
-    }
-    let title = content.title.to_lowercase();
-    if title == needle {
-        100
-    } else if title.starts_with(needle) {
-        80
-    } else if title.contains(needle) {
-        60
-    } else if content
-        .aliases
-        .iter()
-        .any(|alias| alias.to_lowercase().contains(needle))
-    {
-        50
-    } else if content
-        .tags
-        .iter()
-        .any(|tag| tag.to_lowercase().contains(needle))
-        || content
-            .kinds
-            .iter()
-            .any(|kind| kind.to_lowercase().contains(needle))
-    {
-        40
-    } else if content
-        .format
-        .as_deref()
-        .is_some_and(|format| format.to_lowercase().contains(needle))
-        || content
-            .language
-            .as_deref()
-            .is_some_and(|language| language.to_lowercase().contains(needle))
-    {
-        35
-    } else if content.body.to_lowercase().contains(needle) {
-        20
-    } else {
-        0
-    }
 }
 
 fn derived_snippet_title(block: &EmbeddedBlock) -> String {
@@ -1835,34 +1766,10 @@ mod tests {
     }
 
     #[test]
-    fn search_finds_japanese_titles_and_snippets() {
-        let state = State::load(None).unwrap();
-        let hits = state.search("電気");
-        assert!(hits.iter().any(|item| item.id == "p-electricity"));
-        assert!(hits.iter().any(|item| item.id == super::POWER_ID));
-    }
-
-    #[test]
-    fn search_matches_title_body_and_filters() {
-        let mut state = sample_state();
-        let created = state
-            .create_snippet(
-                "Zebra ledger",
-                "unique-body-token\n".to_owned(),
-                Some("ledger".to_owned()),
-                None,
-                vec![],
-            )
-            .unwrap();
-        assert_eq!(state.search("ZEBRA")[0].id, created.id);
-        assert_eq!(state.search("unique-body-token")[0].id, created.id);
-        assert!(
-            state
-                .search("ledger")
-                .iter()
-                .any(|item| item.id == created.id)
-        );
-        assert!(state.search("does-not-exist").is_empty());
+    fn search_requires_the_node_backend() {
+        let mut state = State::load(None).unwrap();
+        let error = state.search("電気").unwrap_err();
+        assert_eq!(error.code, 503);
     }
 
     #[test]

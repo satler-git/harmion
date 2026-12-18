@@ -1384,6 +1384,7 @@ fn layer_view(
             match &event.key {
                 Key::Named(NamedKey::Escape) => {
                     ui.query.set(String::new());
+                    session.search("");
                     ui.search_focused.set(false);
                     reset_scroll(ui);
                     root.focus();
@@ -1414,6 +1415,7 @@ fn layer_view(
                     ui.wiki_selection.set(Vec::new());
                 } else if !ui.query.get().is_empty() {
                     ui.query.set(String::new());
+                    session.search("");
                     reset_scroll(ui);
                 } else {
                     close_window();
@@ -1877,7 +1879,7 @@ fn hud_overlays(
 fn live_panel(session: &Session, ui: UiState, layer: Rc<RefCell<Option<LayerHandle>>>) -> Div {
     let model = session.model();
     panel_frame(
-        header(ui),
+        header(ui, Some(session.clone())),
         scroll_list(
             ui,
             dyn_view({
@@ -1927,7 +1929,7 @@ fn panel_frame(
 
 fn static_panel(model: &Model, ui: UiState) -> Div {
     panel_frame(
-        header(ui),
+        header(ui, None),
         scroll_list(ui, list(model, ui)),
         action_bar(),
         status_bar(model, ActionBarMode::Capture),
@@ -1935,7 +1937,7 @@ fn static_panel(model: &Model, ui: UiState) -> Div {
     )
 }
 
-fn header(ui: UiState) -> Div {
+fn header(ui: UiState, session: Option<Session>) -> Div {
     div()
         .h(64.0_f32)
         .w_full()
@@ -1969,6 +1971,9 @@ fn header(ui: UiState) -> Div {
                             ui.query.set(text.to_owned());
                             ui.selected.set(0);
                             ui.selected_id.set(None);
+                            if let Some(session) = &session {
+                                session.search(text);
+                            }
                         })
                         .on_focus_change(move |focused| ui.search_focused.set(focused))
                         .node_ref(ui.search)
@@ -2202,15 +2207,30 @@ fn filtered_entries<'a>(
     filter: ListFilter,
     now: i64,
 ) -> Vec<Entry<'a>> {
-    let query = query.trim().to_lowercase();
-    let mut entries = entries(model, filter, now);
-    if !query.is_empty() {
-        entries.retain(|entry| match entry.kind {
-            EntryKind::Capture(capture) => capture.matches(&query),
-            EntryKind::Pending => entry.body.to_lowercase().contains(&query),
-        });
+    let query = query.trim();
+    if query.is_empty() {
+        return entries(model, filter, now);
     }
-    entries
+    let search = &model.search;
+    if search.query != query || search.loading || search.failed {
+        return Vec::new();
+    }
+    let by_id: HashMap<&str, &Capture> = model
+        .captures
+        .iter()
+        .map(|capture| (capture.id.as_str(), capture))
+        .collect();
+    search
+        .ids
+        .iter()
+        .filter_map(|id| by_id.get(id.as_str()).copied())
+        .filter(|capture| filter.matches(capture, now))
+        .map(|capture| Entry {
+            micros: filter.time_of(capture, now),
+            body: &capture.body,
+            kind: EntryKind::Capture(capture),
+        })
+        .collect()
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -2237,7 +2257,9 @@ fn selected_index(entries: &[Entry<'_>], current: usize, id: Option<&str>) -> us
 fn list(model: &Model, ui: UiState) -> Div {
     let filter = ui.filter.get();
     let now = now();
-    let entries = filtered_entries(model, &ui.query.get(), filter, now);
+    let query = ui.query.get();
+    let searching = !query.trim().is_empty();
+    let entries = filtered_entries(model, &query, filter, now);
     let selected = selected_index(&entries, ui.selected.get(), ui.selected_id.get().as_deref());
     let wiki_selection = ui.wiki_selection.get();
     // An empty list keeps `selected_id`: the model is still loading, and the id
@@ -2261,7 +2283,7 @@ fn list(model: &Model, ui: UiState) -> Div {
     let scroll = ui.scroll_y.get();
 
     if entries.is_empty() {
-        return empty_state(model, filter, &ui.query.get());
+        return empty_state(model, filter, &query);
     }
 
     let mut items: Vec<ListItem> = Vec::new();
@@ -2272,7 +2294,7 @@ fn list(model: &Model, ui: UiState) -> Div {
     for (index, entry) in entries.iter().enumerate() {
         let time = local_at(entry.micros);
         let day = (time.year(), time.month() as u8, time.day());
-        if current_day != Some(day) {
+        if !searching && current_day != Some(day) {
             items.push(ListItem::Node(date_header(&date_label(time)), 32.0));
             offset += 32.0;
             current_day = Some(day);
@@ -2434,11 +2456,17 @@ fn empty_state(model: &Model, filter: ListFilter, query: &str) -> Div {
     };
     let query = query.trim();
     let message = if !query.is_empty() {
-        let mut short: String = query.chars().take(16).collect();
-        if query.chars().count() > 16 {
-            short.push('…');
+        if model.search.failed {
+            "検索できません".to_owned()
+        } else if model.search.loading || model.search.query != query {
+            "検索中".to_owned()
+        } else {
+            let mut short: String = query.chars().take(16).collect();
+            if query.chars().count() > 16 {
+                short.push('…');
+            }
+            format!("「{short}」に一致なし")
         }
-        format!("「{short}」に一致なし")
     } else {
         match model.status {
             Status::Connecting if model.captures.is_empty() && model.pending.is_empty() => {
@@ -3785,6 +3813,7 @@ fn activate_process(
                 );
             if !visible {
                 ui.query.set(String::new());
+                session.search("");
                 ui.filter.set(ListFilter::inbox());
             }
             ui.detail.set(None);
@@ -4783,6 +4812,7 @@ fn fixture_model() -> Model {
         wiki_pending: false,
         wiki_granted: true,
         wiki_message: None,
+        search: Default::default(),
     }
 }
 
@@ -5260,6 +5290,38 @@ mod tests {
             .find(|entry| matches!(entry.kind, EntryKind::Capture(capture) if capture.id == model.captures[0].id))
             .expect("the returned capture is back in the inbox");
         assert_eq!(returned.micros, deadline);
+    }
+
+    #[test]
+    fn search_results_use_node_order_and_the_current_filter() {
+        let now = now();
+        let mut model = fixture_model();
+        let older = model.captures[1].id.clone();
+        let newer = model.captures[0].id.clone();
+        model.search = session::SearchState {
+            query: "mote".into(),
+            ids: vec![older.clone(), newer.clone()],
+            loading: false,
+            failed: false,
+        };
+        let entries = filtered_entries(&model, " mote ", ListFilter::inbox(), now);
+        assert_eq!(
+            entries
+                .iter()
+                .filter_map(|entry| match entry.kind {
+                    EntryKind::Capture(capture) => Some(capture.id.as_str()),
+                    EntryKind::Pending => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![older.as_str(), newer.as_str()]
+        );
+        model.search.loading = true;
+        assert!(filtered_entries(&model, "mote", ListFilter::inbox(), now).is_empty());
+        model.search.loading = false;
+        model.search.failed = true;
+        assert!(filtered_entries(&model, "mote", ListFilter::inbox(), now).is_empty());
+        model.search.failed = false;
+        assert!(filtered_entries(&model, "different", ListFilter::inbox(), now).is_empty());
     }
 
     #[test]

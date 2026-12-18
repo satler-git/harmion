@@ -61,10 +61,9 @@ class FolioDocumentsTest {
         assertEquals("…㈱", coreExcerpt("abc㈱", "株", 0))
 
         val body = "Ａ".repeat(120) + "needle" + "㈱".repeat(120)
-        val page = Page(id = "a", title = "note", body = body, kinds = emptySet(), updatedAt = 0)
-        val hit = searchPages(listOf(page), "needle").single()
-        assertTrue(hit.excerpt.contains("needle"))
-        assertTrue(hit.excerpt.contains("Ａ"))
-        assertTrue(hit.excerpt.contains("㈱"))
+        val excerpt = coreExcerpt(body, "needle", 60)
+        assertTrue(excerpt.contains("needle"))
+        assertTrue(excerpt.contains("Ａ"))
+        assertTrue(excerpt.contains("㈱"))
     }
 }

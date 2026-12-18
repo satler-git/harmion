@@ -1,7 +1,7 @@
 # Mote Android版のライブ検索（初期要件）
 
-状態: 要件 / 対象: Mote Android / 最終更新: 2026-12-17
-正となる実装: 未実装。検索は[標準検索](../../core/search.md) の v1 を使う（C-10）。
+状態: 要件 / 対象: Mote Android / 最終更新: 2026-12-18
+正となる実装: 未実装（M-3）。検索は[標準検索](../../core/search.md) の v1 を使う（C-10）。Android SDK には `HarmionSession.search` / `searchNext` が追加済みで、Mote CLI/HUD は接続済み。Mote Android の検索 UI はこれから実装する。
 
 ## 目的
 

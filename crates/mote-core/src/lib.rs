@@ -171,13 +171,6 @@ impl Capture {
         self.id.get(..8).unwrap_or(&self.id)
     }
 
-    pub fn matches(&self, query: &str) -> bool {
-        if query.is_empty() {
-            return true;
-        }
-        self.body.to_lowercase().contains(&query.to_lowercase())
-    }
-
     pub fn created_at(&self) -> i64 {
         self.created_at_micros.unwrap_or(i64::MIN)
     }
@@ -687,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_and_search() {
+    fn filter_matches_a_capture() {
         let mut capture = Capture::from_view(&view("Hello world", json!([]))).unwrap();
         capture.created_at_micros = Some(1);
         let filter = Filter {
@@ -695,8 +688,6 @@ mod tests {
             pinned_only: false,
         };
         assert!(filter.matches(&capture));
-        assert!(capture.matches("hello"));
-        assert!(!capture.matches("missing"));
     }
 
     #[test]

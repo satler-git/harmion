@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 use harmion_client::protocol::{
     Command, ConnectionInfo, EditToken, RequestId, SaveRequest, domain::AttributeValue,
-    domain::ContentId, domain::Field, domain::Number, domain::Value, query::Condition, unhex,
+    domain::ContentId, domain::Field, domain::Number, domain::Value, hex, query::Condition,
+    search::SearchField, unhex,
 };
 use harmion_client::{Client, Error as ClientError, OAuthTokenClient, random_id};
 use serde_json::Value as Json;
@@ -315,6 +316,56 @@ impl NodeAdapter {
             },
         };
         self.save_request(&request)
+    }
+
+    /// Search through the node's standard Search API. Title, aliases, tags and
+    /// snippet metadata are searched before the body, matching the Wiki RPC
+    /// summary fields that callers render.
+    pub fn search(&mut self, query: &str) -> RpcResult<Vec<String>> {
+        let text = query.trim();
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fields = [
+            SearchField::Attribute {
+                namespace: "wiki".to_owned(),
+                key: "title".to_owned(),
+            },
+            SearchField::Attribute {
+                namespace: "wiki".to_owned(),
+                key: "aliases".to_owned(),
+            },
+            SearchField::Attribute {
+                namespace: "wiki".to_owned(),
+                key: "tags".to_owned(),
+            },
+            SearchField::Attribute {
+                namespace: "wiki".to_owned(),
+                key: "format".to_owned(),
+            },
+            SearchField::Attribute {
+                namespace: "wiki".to_owned(),
+                key: "language".to_owned(),
+            },
+            SearchField::Body,
+        ];
+        let runtime = self.runtime.clone();
+        let text = text.to_owned();
+        let condition = Condition::Kind("wiki".to_owned());
+        let page = self.call(move |client| {
+            runtime.block_on(client.search(&text, Some(&fields), condition.clone(), 20))
+        })?;
+        Ok(page.items.into_iter().map(|item| hex(&item.id.0)).collect())
+    }
+
+    /// Re-read a Content that is missing from the startup snapshot, such as one
+    /// created after this server started. Search results always reflect the
+    /// node's current index.
+    pub fn fetch_content(&mut self, id: &str) -> RpcResult<Content> {
+        let content = parse_content_id(id)?;
+        let view = self.get_view(content)?;
+        content_from_view(&view)
+            .ok_or_else(|| RpcError::new(502, "node returned a malformed content view"))
     }
 
     pub fn write_unsupported(&self, method: &str) -> RpcError {

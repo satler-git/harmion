@@ -89,6 +89,13 @@ object Requests {
 
     fun body(text: String): JSONObject = JSONObject().put("field", "body").put("text", text)
 
+    /** A body field for the Search API's requested `fields` list. */
+    fun searchBody(): JSONObject = JSONObject().put("type", "body")
+
+    /** An attribute field for the Search API's requested `fields` list. */
+    fun searchAttribute(namespace: String, key: String): JSONObject =
+        JSONObject().put("type", "attribute").put("namespace", namespace).put("key", key)
+
     fun attribute(namespace: String, key: String, value: Any?): JSONObject =
         JSONObject()
             .put("field", "attribute")

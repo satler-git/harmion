@@ -13,7 +13,6 @@ mod import;
 mod model;
 mod provider;
 mod provider_loop;
-mod search;
 mod slug;
 mod store;
 mod transclude;
@@ -943,8 +942,8 @@ fn dispatch_result(
         }
         "search" => {
             let query = optional_str(params, "query")?.unwrap_or_default();
-            let state = state.lock().expect("state lock");
-            Ok(json!({ "items": state.search(&query) }))
+            let mut state = state.lock().expect("state lock");
+            Ok(json!({ "items": state.search(&query)? }))
         }
         "save" => {
             let id = required_str(params, "id")?;

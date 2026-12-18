@@ -87,6 +87,8 @@ data class AuthorizationIdentity(val clusterId: String, val nodeId: String, val 
 
 data class QueryPage(val items: List<JSONObject>, val next: String?)
 
+data class SearchPage(val items: List<JSONObject>, val next: String?)
+
 /**
  * Authorized client session for one node.
  *
@@ -95,6 +97,14 @@ data class QueryPage(val items: List<JSONObject>, val next: String?)
  * completes the PKCE exchange. Tokens live in Keystore-encrypted storage and are
  * refreshed without extending the owner-approved absolute expiry.
  */
+private fun searchPageFrom(response: JSONObject): SearchPage {
+    val items =
+        response.optJSONArray("items")?.let { array ->
+            (0 until array.length()).map { array.getJSONObject(it) }
+        } ?: emptyList()
+    return SearchPage(items = items, next = response.optString("next").ifEmpty { null })
+}
+
 class HarmionSession internal constructor(
     private val context: Context,
     internal val node: NodeClient,
@@ -601,6 +611,39 @@ class HarmionSession internal constructor(
                     (0 until array.length()).map { array.getJSONObject(it) }
                 } ?: emptyList()
             QueryPage(items = items, next = response.optString("next").ifEmpty { null })
+        }
+
+    /**
+     * Standard node Search API. [fields] is the ordered list of visible fields
+     * to search; an empty list means body only. The returned items carry their
+     * requested field excerpts, and [SearchPage.next] continues the same fixed
+     * result set while the node retains it.
+     */
+    suspend fun search(
+        text: String,
+        fields: List<JSONObject> = emptyList(),
+        condition: JSONObject = Requests.and(),
+        limit: Int = 32,
+    ): SearchPage =
+        authed { handle ->
+            val response =
+                nativeReply(
+                    HarmionNative.search(
+                        handle,
+                        text,
+                        JSONArray(fields).toString(),
+                        condition.toString(),
+                        limit,
+                    ),
+                ) { it }
+            searchPageFrom(response)
+        }
+
+    suspend fun searchNext(cursor: String, limit: Int = 32): SearchPage =
+        authed { handle ->
+            val response =
+                nativeReply(HarmionNative.searchNext(handle, cursor, limit)) { it }
+            searchPageFrom(response)
         }
 
     /** A complete paginated read, scoped to the same principal across pages. */

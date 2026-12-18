@@ -156,6 +156,48 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_queryNext<'local>
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_search<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    text: JString<'local>,
+    fields: JString<'local>,
+    condition: JString<'local>,
+    limit: jint,
+) -> JString<'local> {
+    call(&mut env, |env| {
+        let text = read(env, &text);
+        let fields = read(env, &fields);
+        let condition = read(env, &condition);
+        Ok(api::search(
+            handle as u64,
+            &text,
+            &fields,
+            &condition,
+            limit.max(0) as u32,
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_searchNext<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    cursor: JString<'local>,
+    limit: jint,
+) -> JString<'local> {
+    call(&mut env, |env| {
+        let cursor = read(env, &cursor);
+        Ok(api::search_next(
+            handle as u64,
+            &cursor,
+            limit.max(0) as u32,
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_subscribe<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,

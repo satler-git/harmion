@@ -1,8 +1,8 @@
 package org.harmion.folio
 
-import org.harmion.folio.core.excerpt as coreExcerpt
 import org.harmion.folio.core.normalizeSearch as coreNormalizeSearch
 import org.harmion.folio.core.searchHighlight as coreSearchHighlight
+import org.json.JSONObject
 
 /** One result over the pages the app already holds, in display order. */
 data class SearchHit(
@@ -16,33 +16,6 @@ data class SearchHit(
 fun searchHighlight(text: String, query: String): List<IntRange> =
     coreSearchHighlight(text, query).map { it.start until it.end }
 
-/**
- * Immediate search over the subscribed pages (android-design §20): title matches
- * first, then body matches, then empty pages (tags) whose title matches. A match
- * is NFKC-normalized and case-folded; the excerpt is a window around the match
- * in the body. The node-wide search and Query filters arrive with C-10.
- */
-fun searchPages(pages: List<Page>, query: String, limit: Int = 50): List<SearchHit> {
-    val needle = normalizeSearch(query)
-    if (needle.isEmpty()) return emptyList()
-    val byTitle = mutableListOf<SearchHit>()
-    val byBody = mutableListOf<SearchHit>()
-    val empty = mutableListOf<SearchHit>()
-    for (page in pages) {
-        val blank = page.body.isBlank()
-        val titleHit = normalizeSearch(page.title).contains(needle)
-        when {
-            blank && titleHit -> empty += SearchHit(page, true, "", true)
-            titleHit -> byTitle += SearchHit(page, true, excerpt(page.body, needle), false)
-            !blank && normalizeSearch(page.body).contains(needle) ->
-                byBody += SearchHit(page, false, excerpt(page.body, needle), false)
-        }
-    }
-    fun List<SearchHit>.byRecency() =
-        sortedWith(compareByDescending<SearchHit> { it.page.updatedAt }.thenBy { it.page.id })
-    return (byTitle.byRecency() + byBody.byRecency() + empty.byRecency()).take(limit)
-}
-
 /** True when no page with this title exists, so the search offers 作る. */
 fun searchNeedsCreate(pages: List<Page>, query: String): Boolean {
     val trimmed = query.trim()
@@ -52,5 +25,55 @@ fun searchNeedsCreate(pages: List<Page>, query: String): Boolean {
 
 fun normalizeSearch(text: String): String = coreNormalizeSearch(text)
 
-private fun excerpt(body: String, needle: String, radius: Int = 60): String =
-    coreExcerpt(body, needle, radius)
+
+/** Maps Search API items to the rows the app displays. */
+internal fun searchHits(items: List<JSONObject>, index: LinkIndex): List<SearchHit> =
+    items.mapNotNull { item ->
+        val id = item.optString("id").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val local = index.page(id)
+        var titleMatch = false
+        var bodySeen = false
+        var bodyExcerpt = ""
+        var titleFallback: String? = null
+        val fields = item.optJSONArray("fields")
+        if (fields != null) {
+            for (fieldIndex in 0 until fields.length()) {
+                val field = fields.optJSONObject(fieldIndex) ?: continue
+                val descriptor = field.optJSONObject("field") ?: continue
+                val excerpt =
+                    if (field.isNull("excerpt")) "" else field.optString("excerpt")
+                when (descriptor.optString("type")) {
+                    "body" -> {
+                        bodySeen = true
+                        bodyExcerpt = excerpt
+                    }
+                    "attribute" -> {
+                        if (field.optBoolean("matched")) titleMatch = true
+                        val key = descriptor.optString("key")
+                        if ((key == "title" || key == "name") &&
+                            excerpt.isNotEmpty() &&
+                            titleFallback == null
+                        ) {
+                            titleFallback = excerpt
+                        }
+                    }
+                }
+            }
+        }
+        val title = local?.title ?: titleFallback?.takeIf { it.isNotBlank() } ?: id
+        val page =
+            local
+                ?: Page(
+                    id = id,
+                    title = title,
+                    body = "",
+                    kinds = emptySet(),
+                    updatedAt = 0,
+                )
+        SearchHit(
+            page = page,
+            titleMatch = titleMatch,
+            excerpt = bodyExcerpt,
+            empty = local?.body?.isBlank() ?: (bodySeen && bodyExcerpt.isBlank()),
+        )
+    }

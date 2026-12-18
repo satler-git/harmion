@@ -227,21 +227,8 @@ fn socket_round_trip_create_convert_save_export_and_restart() {
             .all(|item| item["type"] == "page")
     );
 
-    let hits = ok(&socket, "search", json!({ "query": "電気" }));
-    assert!(
-        hits["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["id"] == "p-electricity")
-    );
-    assert!(
-        hits["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["title"] == "電気代")
-    );
+    let search = rpc(&socket, "search", json!({ "query": "電気" }));
+    assert_eq!(search["error"]["code"], 503);
 
     let workspace = ok(&socket, "workspace", json!({ "id": "p-home" }));
     for key in [

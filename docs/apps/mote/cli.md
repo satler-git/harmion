@@ -94,6 +94,8 @@ mote search "Wi-Fi"
 mote search "Wi-Fi" --all
 mote search "Wi-Fi" --archived
 
+`search` はノードの標準検索（本文のみ、複数語 AND、typo 許容）を順位どおりに表示する。`list --search` は同じ検索で一致した Capture を一覧の並び順で表示する。どちらもアプリ側で部分一致の絞り込みをしない。ノードが応答できない間は検索できない。
+
 `list` / `search` は M-6 の Snoozed 表示を持たず、期限が未来の Capture も返す。スヌーズの設定・表示は HUD と Android が担う。
 
 # 本文だけを出力（パイプ向け）

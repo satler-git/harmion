@@ -6,7 +6,7 @@ use harmion_client::{
     Client, protocol,
     protocol::{
         Command as SaveCommand, EditToken, MAX_EDIT_TOKEN_BYTES, RequestId, SaveRequest,
-        domain::ContentId, unhex, unhex_bytes,
+        domain::ContentId, search::SearchField, unhex, unhex_bytes,
     },
     random_id,
 };
@@ -662,10 +662,17 @@ async fn list(client: &Client, args: ListArgs, output: Output, clock: &Clock) ->
         archive: args.archive_filter(),
         pinned_only: args.pinned,
     };
+    let condition = mote_core::query_condition(&filter);
+    let search_ids = match args.search.as_deref().map(str::trim) {
+        Some(query) if !query.is_empty() => {
+            Some(search_all_ids(client, query, condition.clone()).await?)
+        }
+        _ => None,
+    };
     let (mut captures, total) = select(
-        fetch_all(client, mote_core::query_condition(&filter)).await?,
+        fetch_all(client, condition).await?,
         filter,
-        args.search.as_deref(),
+        search_ids.as_deref(),
         args.order(),
         args.reverse,
         args.limit,
@@ -681,43 +688,98 @@ async fn list(client: &Client, args: ListArgs, output: Output, clock: &Clock) ->
 }
 
 async fn search(client: &Client, args: SearchArgs, output: Output, clock: &Clock) -> Result<()> {
-    if args.query.trim().is_empty() {
+    let query = args.query.trim();
+    if query.is_empty() {
         return Err(Error::Message("search query is empty".into()));
     }
     let filter = Filter {
         archive: args.archive_filter(),
         pinned_only: args.pinned,
     };
-    let (mut captures, total) = select(
-        fetch_all(client, mote_core::query_condition(&filter)).await?,
-        filter,
-        Some(&args.query),
-        args.order(),
-        args.reverse,
-        args.limit,
-    );
-    if args.limit > 0 && total > captures.len() {
+    let condition = mote_core::query_condition(&filter);
+    let mut ids = search_all_ids(client, query, condition).await?;
+    if args.reverse {
+        ids.reverse();
+    }
+    let total = ids.len();
+    if args.limit > 0 {
+        ids.truncate(args.limit);
+    }
+    if args.limit > 0 && total > ids.len() {
         eprintln!(
             "mote: showing {} of {}; use --limit 0 for all",
-            captures.len(),
+            ids.len(),
             total
         );
     }
+    let mut captures = Vec::with_capacity(ids.len());
+    for id in ids {
+        let content_id = content_id(&id)?;
+        let view = client.get_read_only(content_id).await?;
+        let capture = Capture::from_view(&view)
+            .map_err(|error| Error::Message(format!("content {id}: {error}")))?;
+        captures.push(capture);
+    }
     print_captures(&mut captures, output, clock)
+}
+
+/// Fetches every Search result ID in node ranking order. Cursors expire after
+/// five minutes; a long scan restarts once from a fresh fixed search.
+async fn search_all_ids(
+    client: &Client,
+    query: &str,
+    condition: protocol::query::Condition,
+) -> Result<Vec<String>> {
+    const PAGE: u32 = 32;
+    const MAX_RESULTS: usize = 100_000;
+    let fields = [SearchField::Body];
+    let mut restarted = false;
+    'search: loop {
+        let mut page = client
+            .search(query, Some(&fields), condition.clone(), PAGE)
+            .await?;
+        let mut ids = Vec::new();
+        loop {
+            for item in &page.items {
+                ids.push(protocol::hex(&item.id.0));
+                if ids.len() > MAX_RESULTS {
+                    return Err(Error::Message(format!(
+                        "more than {MAX_RESULTS} search results; narrow the query"
+                    )));
+                }
+            }
+            match page.next {
+                Some(cursor) => match client.search_next(cursor, PAGE).await {
+                    Ok(next) => page = next,
+                    Err(harmion_client::Error::Http(410)) if !restarted => {
+                        restarted = true;
+                        continue 'search;
+                    }
+                    Err(error) => return Err(error.into()),
+                },
+                None => return Ok(ids),
+            }
+        }
+    }
 }
 
 fn select(
     captures: Vec<Capture>,
     filter: Filter,
-    query: Option<&str>,
+    search_ids: Option<&[String]>,
     order: Sort,
     reverse: bool,
     limit: usize,
 ) -> (Vec<Capture>, usize) {
+    let ids = search_ids.map(|ids| {
+        ids.iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>()
+    });
     let mut captures: Vec<_> = captures
         .into_iter()
         .filter(|capture| filter.matches(capture))
-        .filter(|capture| query.is_none_or(|query| capture.matches(query)))
+        .filter(|capture| ids.as_ref().is_none_or(|ids| ids.contains(&capture.id)))
         .collect();
     let total = captures.len();
     mote_core::sort_captures(&mut captures, order);

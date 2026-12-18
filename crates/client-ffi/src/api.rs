@@ -14,7 +14,9 @@ use harmion_protocol::{
         ConnectionApproval, ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest,
     },
     domain::ContentId,
+    hex,
     query::QueryCursor,
+    search::{SearchField, SearchItem, SearchPage},
     unhex, unhex_bytes,
 };
 use serde::Deserialize;
@@ -312,6 +314,134 @@ pub fn query_next(handle: u64, cursor_hex: &str, limit: u32) -> String {
             "items": page.items,
             "next": page.next.map(|cursor| harmion_protocol::hex(&cursor.0)),
         })),
+        Err(reply) => reply,
+    }
+}
+
+fn search_fields(fields_json: &str) -> Result<Option<Vec<SearchField>>, String> {
+    if fields_json.trim().is_empty() || fields_json.trim() == "null" {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(fields_json).map_err(|error| error.to_string())?;
+    let array = value
+        .as_array()
+        .ok_or_else(|| "fields must be an array".to_owned())?;
+    if array.is_empty() {
+        return Ok(None);
+    }
+    let mut fields = Vec::with_capacity(array.len());
+    for value in array {
+        match value.get("type").and_then(Value::as_str) {
+            Some("body") => fields.push(SearchField::Body),
+            Some("attribute") => {
+                let namespace = value
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "attribute field is missing namespace".to_owned())?;
+                let key = value
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "attribute field is missing key".to_owned())?;
+                fields.push(SearchField::Attribute {
+                    namespace: namespace.to_owned(),
+                    key: key.to_owned(),
+                });
+            }
+            _ => return Err("unknown search field type".to_owned()),
+        }
+    }
+    Ok(Some(fields))
+}
+
+fn search_field_json(field: &SearchField) -> Value {
+    match field {
+        SearchField::Body => json!({"type": "body"}),
+        SearchField::Attribute { namespace, key } => {
+            json!({"type": "attribute", "namespace": namespace, "key": key})
+        }
+    }
+}
+
+fn search_item_json(item: &SearchItem) -> Value {
+    json!({
+        "id": hex(&item.id.0),
+        "fields": item.fields.iter().map(|field| json!({
+            "field": search_field_json(&field.field),
+            "matched": field.matched,
+            "excerpt": field.excerpt,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn search_reply(page: SearchPage) -> String {
+    let source = match page.source {
+        harmion_protocol::search::SearchSource::Node => "node",
+    };
+    let coverage = match page.coverage {
+        harmion_protocol::search::SearchCoverage::All => "all",
+    };
+    let semantic = match page.semantic {
+        harmion_protocol::search::SearchSemanticState::Unavailable => "unavailable",
+        harmion_protocol::search::SearchSemanticState::Building => "building",
+        harmion_protocol::search::SearchSemanticState::Ready => "ready",
+    };
+    ok(json!({
+        "items": page.items.iter().map(search_item_json).collect::<Vec<_>>(),
+        "next": page.next.map(|cursor| hex(&cursor.0)),
+        "source": source,
+        "coverage": coverage,
+        "semantic": semantic,
+    }))
+}
+
+pub fn search(
+    handle: u64,
+    text: &str,
+    fields_json: &str,
+    condition_json: &str,
+    limit: u32,
+) -> String {
+    if !(1..=32).contains(&limit) {
+        return error_reply("invalid_request", "search limit must be between 1 and 32");
+    }
+    let fields = match search_fields(fields_json) {
+        Ok(fields) => fields,
+        Err(message) => return error_reply("invalid_request", message),
+    };
+    let condition = match spec::condition_from_str(condition_json) {
+        Ok(condition) => condition,
+        Err(message) => return error_reply("invalid_condition", message),
+    };
+    match with_client(handle, |client| {
+        client
+            .tokio
+            .block_on(
+                client
+                    .client
+                    .search(text, fields.as_deref(), condition, limit),
+            )
+            .map_err(|error| failure(&error))
+    }) {
+        Ok(page) => search_reply(page),
+        Err(reply) => reply,
+    }
+}
+
+pub fn search_next(handle: u64, cursor_hex: &str, limit: u32) -> String {
+    if !(1..=32).contains(&limit) {
+        return error_reply("invalid_request", "search limit must be between 1 and 32");
+    }
+    let cursor = match unhex::<32>(cursor_hex) {
+        Ok(cursor) => harmion_protocol::search::SearchCursor(cursor),
+        Err(_) => return error_reply("invalid_cursor", "cursor must be 32 hex bytes"),
+    };
+    match with_client(handle, |client| {
+        client
+            .tokio
+            .block_on(client.client.search_next(cursor, limit))
+            .map_err(|error| failure(&error))
+    }) {
+        Ok(page) => search_reply(page),
         Err(reply) => reply,
     }
 }
@@ -987,6 +1117,41 @@ mod tests {
             "invalid_discovery"
         );
         assert!(random_hex(32).contains("\"hex\""));
+    }
+
+    #[test]
+    fn search_bridge_parses_fields_and_validates_before_network() {
+        assert_eq!(search_fields("").unwrap(), None);
+        assert_eq!(search_fields("[]").unwrap(), None);
+        assert_eq!(
+            search_fields(r#"[{"type":"body"}]"#).unwrap(),
+            Some(vec![SearchField::Body])
+        );
+        assert!(search_fields(r#"[{"type":"unknown"}]"#).is_err());
+        let condition = r#"{"type":"and","conditions":[]}"#;
+        assert_eq!(
+            serde_json::from_str::<Value>(&search(9999, "x", "", condition, 0)).unwrap()["error"]["code"],
+            "invalid_request"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&search(9999, "x", "", condition, 33)).unwrap()["error"]
+                ["code"],
+            "invalid_request"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&search(9999, "x", "[]", condition, 32)).unwrap()["error"]
+                ["code"],
+            "unknown_handle"
+        );
+        let cursor = "00".repeat(32);
+        assert_eq!(
+            serde_json::from_str::<Value>(&search_next(9999, &cursor, 0)).unwrap()["error"]["code"],
+            "invalid_request"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&search_next(9999, "zz", 32)).unwrap()["error"]["code"],
+            "invalid_cursor"
+        );
     }
 
     #[test]
