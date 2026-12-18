@@ -24,6 +24,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TimeInput
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.TimePickerDialog
+import androidx.compose.material3.TimePickerDialogDefaults
+import androidx.compose.material3.TimePickerDisplayMode
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -316,29 +320,46 @@ internal fun SnoozeDateTimeDialog(
             initialMinute = default.minute,
             is24Hour = true,
         )
+        var inputMode by rememberSaveable { mutableStateOf(false) }
+        val displayMode =
+            if (inputMode) TimePickerDisplayMode.Input else TimePickerDisplayMode.Picker
         val until = pickedDate.atTime(timeState.hour, timeState.minute)
             .atZone(zone).toInstant().toEpochMilli() * 1_000L
         val valid = until > nowMicros
-        AlertDialog(
+        TimePickerDialog(
             onDismissRequest = onDismiss,
-            title = { Text("時刻") },
-            text = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    TimeInput(state = timeState)
-                    if (!valid) {
-                        Text(
-                            "未来の日時を選んでください",
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                    }
-                }
+            title = {
+                Text(
+                    "${pickedDate.monthValue}月${pickedDate.dayOfMonth}日の時刻",
+                    modifier = Modifier.padding(bottom = 20.dp),
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            },
+            modeToggleButton = {
+                TimePickerDialogDefaults.DisplayModeToggle(
+                    onDisplayModeChange = { inputMode = !inputMode },
+                    displayMode = displayMode,
+                )
             },
             confirmButton = {
                 TextButton(enabled = valid, onClick = { onPicked(until) }) { Text("設定") }
             },
             dismissButton = { TextButton(onClick = onDismiss) { Text("キャンセル") } },
-        )
+        ) {
+            if (inputMode) {
+                TimeInput(state = timeState)
+            } else {
+                TimePicker(state = timeState)
+            }
+            if (!valid) {
+                Text(
+                    "未来の日時を選んでください",
+                    modifier = Modifier.padding(top = 8.dp),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+        }
     }
 }
 

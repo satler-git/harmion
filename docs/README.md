@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-12-18
+最終更新: 2026-12-19
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md#L79) は入口だけを持つ。
 
@@ -80,6 +80,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-19-mote-snooze-time-picker.md](records/2026-12-19-mote-snooze-time-picker.md) | Mote Android のスヌーズ時刻選択を標準 Material 3 の時刻ピッカーに変更（2026-12-19） |
 | [2026-12-19-mote-url-preview.md](records/2026-12-19-mote-url-preview.md) | Mote Android・HUD の URL リンク表示と OGP プレビューカード（2026-12-19） |
 | [implementation-review.md](records/implementation-review.md) | 実装レビューの台帳（`R` 番号の正本） |
 | [2026-12-13-folio-android-feedback-triage.md](records/2026-12-13-folio-android-feedback-triage.md) | Folio Android に受けたフィードバックの整理と作業範囲（2026-12-13） |
