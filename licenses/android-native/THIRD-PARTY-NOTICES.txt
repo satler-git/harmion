@@ -3776,7 +3776,6 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - netdev 0.46.3 <https://github.com/shellrow/netdev>
   - netdev 0.48.1 <https://github.com/shellrow/netdev>
 
 MIT License
@@ -4051,13 +4050,9 @@ Used by:
   - jni 0.22.5 <https://github.com/jni-rs/jni-rs>
   - n0-error-macros 1.0.3 <https://github.com/n0-computer/n0-error>
   - ndk-context 0.1.1 <https://github.com/rust-windowing/android-ndk-rs>
-  - netlink-packet-core 0.8.2 <https://github.com/rust-netlink/netlink-packet-core>
   - netlink-packet-core 0.9.0 <https://github.com/rust-netlink/netlink-packet-core>
-  - netlink-proto 0.12.2 <https://github.com/rust-netlink/netlink-proto>
   - netlink-proto 0.13.0 <https://github.com/rust-netlink/netlink-proto>
-  - netlink-sys 0.8.8 <https://github.com/rust-netlink/netlink-sys>
   - netlink-sys 0.9.0 <https://github.com/rust-netlink/netlink-sys>
-  - netwatch 0.19.3 <https://github.com/n0-computer/net-tools>
   - netwatch 0.20.3 <https://github.com/n0-computer/net-tools>
   - rcgen 0.14.12 <https://github.com/rustls/rcgen>
   - rustls-platform-verifier-android 0.2.0 <https://github.com/rustls/rustls-platform-verifier>
@@ -4212,7 +4207,6 @@ Used by:
   - num_enum_derive 0.7.6 <https://github.com/illicitonion/num_enum>
   - once_cell 1.21.4 <https://github.com/matklad/once_cell>
   - parking 2.2.1 <https://github.com/smol-rs/parking>
-  - paste 1.0.15 <https://github.com/dtolnay/paste>
   - pin-project-internal 1.2.0 <https://github.com/taiki-e/pin-project>
   - pin-project-lite 0.2.19 <https://github.com/taiki-e/pin-project-lite>
   - pin-project 1.2.0 <https://github.com/taiki-e/pin-project>
@@ -4293,7 +4287,6 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - netlink-packet-route 0.31.0 <https://github.com/rust-netlink/netlink-packet-route>
   - netlink-packet-route 0.33.0 <https://github.com/rust-netlink/netlink-packet-route>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
@@ -6663,35 +6656,6 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - base64 0.22.1 <https://github.com/marshallpierce/rust-base64>
-
-The MIT License (MIT)
-
-Copyright (c) 2015 Alice Maz
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-
-MIT License (MIT)
---------------------------------------------------------------------------------
-
-Used by:
   - memchr 2.8.4 <https://github.com/BurntSushi/memchr>
 
 The MIT License (MIT)
@@ -6726,6 +6690,35 @@ Used by:
 The MIT License (MIT)
 
 Copyright (c) 2015 Nicholas Allegra (comex).
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - base64 0.23.1 <https://github.com/marshallpierce/rust-base64>
+
+The MIT License (MIT)
+
+Copyright (c) 2025 Alice Maz, Marshall Pierce
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
