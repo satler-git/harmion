@@ -1,0 +1,10 @@
+{
+  "git": {
+    "flow": "relaxed"
+  },
+  "files": {
+    "include": [
+      "."
+    ]
+  }
+}
