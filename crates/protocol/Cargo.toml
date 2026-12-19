@@ -8,11 +8,11 @@ publish = false
 [dependencies]
 thiserror.workspace = true
 harmion-domain = { path = "../domain" }
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 url = "2.5.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
-base64 = "0.22.1"
+base64 = "0.23.1"
 sha1 = "0.11.0"
 
 [lints]
