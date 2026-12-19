@@ -10,7 +10,7 @@ thiserror.workspace = true
 harmion-domain = { path = "../domain" }
 harmion-protocol = { path = "../protocol" }
 harmion-node = { path = "../node" }
-url = "2.5.8"
+url = "2.5.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2.6.1"
@@ -19,7 +19,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 
 [dev-dependencies]
 harmion-store-sqlite = { path = "../store-sqlite" }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 
 [lints]

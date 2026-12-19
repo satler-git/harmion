@@ -219,8 +219,8 @@ Apache License 2.0 (Apache-2.0)
 --------------------------------------------------------------------------------
 
 Used by:
-  - moxcms 0.8.1 <https://github.com/awxkee/moxcms.git>
-  - pxfm 0.1.30 <https://github.com/awxkee/pxfm>
+  - moxcms 0.8.2 <https://github.com/awxkee/moxcms.git>
+  - pxfm 0.2.2 <https://github.com/awxkee/pxfm>
 
                                  Apache License
                            Version 2.0, January 2004
@@ -1184,7 +1184,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - form_urlencoded 1.2.2 <https://github.com/servo/rust-url>
+  - form_urlencoded 1.2.3 <https://github.com/servo/rust-url>
 
 Copyright (c) 2013-2016 The rust-url developers
 
@@ -1220,7 +1220,7 @@ Used by:
   - data-url 0.3.2 <https://github.com/servo/rust-url>
   - idna 1.1.0 <https://github.com/servo/rust-url/>
   - percent-encoding 2.3.2 <https://github.com/servo/rust-url/>
-  - url 2.5.8 <https://github.com/servo/rust-url>
+  - url 2.5.9 <https://github.com/servo/rust-url>
 
 Copyright (c) 2013-2025 The rust-url developers
 
@@ -1253,9 +1253,9 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - cc 1.11.2 <https://github.com/rust-lang/cc-rs>
+  - cc 1.15.0 <https://github.com/rust-lang/cc-rs>
   - cfg-if 1.0.5 <https://github.com/rust-lang/cfg-if>
-  - find-msvc-tools 0.1.15 <https://github.com/rust-lang/cc-rs>
+  - find-msvc-tools 0.1.18 <https://github.com/rust-lang/cc-rs>
   - pkg-config 0.3.34 <https://github.com/rust-lang/pkg-config-rs>
   - scoped-tls 1.0.1 <https://github.com/alexcrichton/scoped-tls>
 
@@ -1516,7 +1516,7 @@ MIT License (MIT)
 Used by:
   - unicode-bidi 0.3.18 <https://github.com/servo/unicode-bidi>
   - unicode-normalization 0.1.26 <https://github.com/unicode-rs/unicode-normalization>
-  - unicode-segmentation 1.13.3 <https://github.com/unicode-rs/unicode-segmentation>
+  - unicode-segmentation 1.14.0 <https://github.com/unicode-rs/unicode-segmentation>
   - unicode-width 0.2.3 <https://github.com/unicode-rs/unicode-width>
 
 Copyright (c) 2015 The Rust Project Developers
@@ -1697,10 +1697,10 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - const-random-macro 0.1.16 <https://github.com/tkaitchuck/constrandom>
-  - const-random 0.1.18 <https://github.com/tkaitchuck/constrandom>
+  - const-random-macro 0.1.18 <https://github.com/tkaitchuck/constrandom>
+  - const-random 0.1.20 <https://github.com/tkaitchuck/constrandom>
   - hashbrown 0.16.1 <https://github.com/rust-lang/hashbrown>
-  - hashbrown 0.17.1 <https://github.com/rust-lang/hashbrown>
+  - hashbrown 0.17.2 <https://github.com/rust-lang/hashbrown>
 
 Copyright (c) 2016 Amanieu d'Antras
 
@@ -1828,7 +1828,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - indexmap 2.14.2 <https://github.com/indexmap-rs/indexmap>
+  - indexmap 2.15.0 <https://github.com/indexmap-rs/indexmap>
 
 Copyright (c) 2016--2017
 
@@ -1992,7 +1992,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - autocfg 1.5.1 <https://github.com/cuviper/autocfg>
+  - autocfg 1.5.2 <https://github.com/cuviper/autocfg>
 
 Copyright (c) 2018 Josh Stone
 
@@ -2025,7 +2025,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - kurbo 0.13.1 <https://github.com/linebender/kurbo>
+  - kurbo 0.13.2 <https://github.com/linebender/kurbo>
   - polycool 0.4.0 <https://github.com/linebender/kurbo>
 
 Copyright (c) 2018 Raph Levien
@@ -2092,7 +2092,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - ahash 0.8.12 <https://github.com/tkaitchuck/ahash>
+  - ahash 0.8.17 <https://github.com/tkaitchuck/ahash>
 
 Copyright (c) 2018 Tom Kaitchuck
 
@@ -2153,9 +2153,9 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - getrandom 0.2.17 <https://github.com/rust-random/getrandom>
+  - getrandom 0.4.4 <https://github.com/rust-random/getrandom>
 
-Copyright (c) 2018-2024 The rust-random Project Developers
+Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -2222,7 +2222,9 @@ MIT License (MIT)
 Used by:
   - font-types 0.12.7 <https://github.com/googlefonts/fontations>
   - read-fonts 0.41.0 <https://github.com/googlefonts/fontations>
+  - read-fonts 0.47.0 <https://github.com/googlefonts/fontations>
   - skrifa 0.44.0 <https://github.com/googlefonts/fontations>
+  - skrifa 0.50.0 <https://github.com/googlefonts/fontations>
 
 Copyright (c) 2019 Fontations Developers
 
@@ -2316,7 +2318,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - swash 0.2.10 <https://github.com/dfrg/swash>
+  - swash 0.2.11 <https://github.com/dfrg/swash>
 
 Copyright (c) 2020 Chad Brokaw
 
@@ -2434,7 +2436,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - litrs 1.0.1 <https://github.com/LukasKalbertodt/litrs>
+  - litrs 1.1.0 <https://github.com/LukasKalbertodt/litrs>
 
 Copyright (c) 2020 Project Developers
 
@@ -2795,7 +2797,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - arrayvec 0.7.8 <https://github.com/bluss/arrayvec>
+  - arrayvec 0.7.9 <https://github.com/bluss/arrayvec>
 
 Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
 
@@ -2944,7 +2946,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - parlance 0.1.1 <https://github.com/linebender/parley>
+  - parlance 0.1.2 <https://github.com/linebender/parley>
   - parley 0.12.0 <https://github.com/linebender/parley>
   - parley_data 0.12.0 <https://github.com/linebender/parley>
 
@@ -3014,8 +3016,8 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - zerocopy-derive 0.8.63 <https://github.com/google/zerocopy>
-  - zerocopy 0.8.63 <https://github.com/google/zerocopy>
+  - zerocopy-derive 0.8.66 <https://github.com/google/zerocopy>
+  - zerocopy 0.8.66 <https://github.com/google/zerocopy>
 
 Copyright 2023 The Fuchsia Authors
 
@@ -3209,7 +3211,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - crc32fast 1.5.5 <https://github.com/srijs/rust-crc32fast>
+  - crc32fast 1.5.6 <https://github.com/srijs/rust-crc32fast>
 
 MIT License
 
@@ -3360,11 +3362,40 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - xcursor 0.3.11 <https://github.com/esposm03/xcursor-rs>
+  - xcursor 0.3.12 <https://github.com/esposm03/xcursor-rs>
 
 MIT License
 
 Copyright (c) 2020 Samuele Esposito
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - fontconfig-parser 0.5.9 <https://github.com/Riey/fontconfig-parser>
+
+MIT License
+
+Copyright (c) 2021 Riey
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -3447,7 +3478,7 @@ Used by:
   - tree-sitter-md 0.5.4 <https://github.com/tree-sitter-grammars/tree-sitter-markdown>
   - tree-sitter-toml-ng 0.7.0 <https://github.com/tree-sitter-grammars/tree-sitter-toml>
   - tree-sitter-typescript 0.23.2 <https://github.com/tree-sitter/tree-sitter-typescript>
-  - xim-ctext 0.5.0 <https://github.com/Riey/xim-rs>
+  - xim-ctext 0.5.1 <https://github.com/Riey/xim-rs>
   - xim-parser 0.3.0 <https://github.com/Riey/xim-rs>
 
 MIT License
@@ -3503,8 +3534,8 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - zune-core 0.5.3 <https://github.com/etemesi254/zune-image>
-  - zune-jpeg 0.5.15 <https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg>
+  - zune-core 0.5.5 <https://github.com/etemesi254/zune-image>
+  - zune-jpeg 0.5.17 <https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg>
 
 MIT License
 
@@ -3568,7 +3599,7 @@ MIT License (MIT)
 
 Used by:
   - fdeflate 0.3.7 <https://github.com/image-rs/fdeflate>
-  - image-webp 0.2.4 <https://github.com/image-rs/image-webp>
+  - image-webp 0.2.5 <https://github.com/image-rs/image-webp>
   - image 0.25.10 <https://github.com/image-rs/image>
 
 MIT License
@@ -3691,35 +3722,6 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - fontconfig-parser 0.5.8 <https://github.com/Riey/fontconfig-parser>
-
-MIT License
-
-Copyright (c) 2021 Riey
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-MIT License (MIT)
---------------------------------------------------------------------------------
-
-Used by:
   - adler2 2.0.1 <https://github.com/oyvindln/adler2>
   - displaydoc 0.2.7 <https://github.com/yaahc/displaydoc>
   - itoa 1.0.19 <https://github.com/dtolnay/itoa>
@@ -3731,10 +3733,10 @@ Used by:
   - rustc-hash 1.1.0 <https://github.com/rust-lang-nursery/rustc-hash>
   - rustix 1.1.6 <https://github.com/bytecodealliance/rustix>
   - rustversion 1.0.23 <https://github.com/dtolnay/rustversion>
-  - serde 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_core 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_derive 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_json 1.0.154 <https://github.com/serde-rs/json>
+  - serde 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_core 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_derive 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_json 1.0.157 <https://github.com/serde-rs/json>
   - syn 2.0.119 <https://github.com/dtolnay/syn>
   - syn 3.0.10 <https://github.com/dtolnay/syn>
   - thiserror-impl 2.0.21 <https://github.com/dtolnay/thiserror>
@@ -3801,7 +3803,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - allocator-api2 0.2.21 <https://github.com/zakarumych/allocator-api2>
+  - allocator-api2 0.2.22 <https://github.com/zakarumych/allocator-api2>
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -3832,7 +3834,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - siphasher 1.0.4 <https://github.com/jedisct1/rust-siphash>
+  - siphasher 1.0.5 <https://github.com/jedisct1/rust-siphash>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -3899,7 +3901,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - android_system_properties 0.1.6 <https://github.com/nical/android_system_properties>
+  - android_system_properties 0.1.7 <https://github.com/nical/android_system_properties>
 
 The MIT License (MIT)
 
@@ -3960,7 +3962,7 @@ MIT License (MIT)
 Used by:
   - aho-corasick 1.1.5 <https://github.com/BurntSushi/aho-corasick>
   - byteorder-lite 0.1.0 <https://github.com/image-rs/byteorder-lite>
-  - memchr 2.8.3 <https://github.com/BurntSushi/memchr>
+  - memchr 2.8.4 <https://github.com/BurntSushi/memchr>
 
 The MIT License (MIT)
 
@@ -4165,7 +4167,7 @@ MIT License (MIT)
 Used by:
   - tree-sitter-css 0.25.0 <https://github.com/tree-sitter/tree-sitter-css>
   - tree-sitter-language 0.1.9 <https://github.com/tree-sitter/tree-sitter>
-  - tree-sitter 0.27.2 <https://github.com/tree-sitter/tree-sitter>
+  - tree-sitter 0.27.3 <https://github.com/tree-sitter/tree-sitter>
 
 The MIT License (MIT)
 
@@ -4224,8 +4226,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - roxmltree 0.20.0 <https://github.com/RazrFalcon/roxmltree>
-  - roxmltree 0.21.2 <https://github.com/RazrFalcon/roxmltree>
+  - roxmltree 0.21.3 <https://github.com/RazrFalcon/roxmltree>
 
 The MIT License (MIT)
 
@@ -4430,7 +4431,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - yeslogic-fontconfig-sys 6.0.1 <https://github.com/yeslogic/fontconfig-rs>
+  - yeslogic-fontconfig-sys 6.0.2 <https://github.com/yeslogic/fontconfig-rs>
 
 The MIT License (MIT)
 

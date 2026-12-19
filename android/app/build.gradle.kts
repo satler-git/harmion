@@ -140,6 +140,6 @@ dependencies {
     implementation(libs.zxing.core)
     implementation(libs.androidx.glance.appwidget)
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20180813")
+    testImplementation("org.json:json:20261213")
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

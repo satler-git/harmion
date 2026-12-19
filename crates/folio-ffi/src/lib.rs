@@ -909,26 +909,20 @@ pub fn svg_preview(bytes: Vec<u8>) -> Option<Vec<u8>> {
     if bytes.len() > 10 * 1024 * 1024 {
         return None;
     }
-    let select_font = resvg::usvg::FontResolver::default_font_selector();
     let options = resvg::usvg::Options {
-        font_resolver: resvg::usvg::FontResolver {
-            select_font: Box::new(move |font, database| {
-                if database.is_empty() {
-                    *database = svg_fonts();
-                }
-                select_font(font, database)
-            }),
-            ..Default::default()
-        },
         font_family: "sans-serif".to_owned(),
-        image_href_resolver: resvg::usvg::ImageHrefResolver {
-            resolve_string: Box::new(|_, _| None),
-            resolve_data: Box::new(|_, _, _| None),
-        },
         ..Default::default()
     };
+    let font_resolver = resvg::usvg::FontdbResolver::new(svg_fonts);
+    let resolvers = resvg::usvg::Resolvers {
+        image_href: resvg::usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _, _| None),
+            resolve_data: Box::new(|_, _, _, _| None),
+        },
+        font: &font_resolver,
+    };
     let text = std::str::from_utf8(&bytes).ok()?;
-    let tree = resvg::usvg::Tree::from_str(text, &options).ok()?;
+    let tree = resvg::usvg::Tree::from_str(text, &options, &resolvers).ok()?;
     let size = tree.size();
     let scale = (1280.0 / size.width().max(size.height())).min(1.0);
     let mut pixmap = tiny_skia::Pixmap::new(

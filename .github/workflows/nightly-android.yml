@@ -17,7 +17,6 @@ permissions:
 env:
   NIX_CONFIG: |
     experimental-features = nix-command flakes
-    accept-flake-config = true
 
 jobs:
   plan:
@@ -30,9 +29,10 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Plan the nightlies
         id: plan
         env:

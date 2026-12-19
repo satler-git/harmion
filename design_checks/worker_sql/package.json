@@ -4,6 +4,6 @@
   "version": "0.0.0",
   "description": "Local-only workerd SQL runtime experiment; not a Harmion service",
   "devDependencies": {
-    "workerd": "1.20261120.1"
+    "workerd": "1.20261217.1"
   }
 }

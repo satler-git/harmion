@@ -11,7 +11,7 @@ Apache License 2.0 (Apache-2.0)
 --------------------------------------------------------------------------------
 
 Used by:
-  - backon 1.6.0 <https://github.com/Xuanwo/backon>
+  - backon 1.7.1 <https://github.com/Xuanwo/backon>
 
                                  Apache License
                            Version 2.0, January 2004
@@ -428,10 +428,10 @@ Apache License 2.0 (Apache-2.0)
 --------------------------------------------------------------------------------
 
 Used by:
-  - blake3 1.8.7 <https://github.com/BLAKE3-team/BLAKE3>
-  - constant_time_eq 0.4.2 <https://github.com/cesarb/constant_time_eq>
+  - blake3 1.8.9 <https://github.com/BLAKE3-team/BLAKE3>
+  - constant_time_eq 0.6.2 <https://codeberg.org/cesarb/constant_time_eq>
   - ryu 1.0.23 <https://github.com/dtolnay/ryu>
-  - sync_wrapper 1.0.2 <https://github.com/Actyx/sync_wrapper>
+  - sync_wrapper 1.0.3 <https://github.com/Actyx/sync_wrapper>
 
 Apache License
 Version 2.0, January 2004
@@ -581,10 +581,11 @@ BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License (BSD-3-Clause)
 --------------------------------------------------------------------------------
 
 Used by:
-  - curve25519-dalek 5.0.0 <https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek>
+  - curve25519-dalek 5.1.0 <https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek>
 
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -846,7 +847,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - form_urlencoded 1.2.2 <https://github.com/servo/rust-url>
+  - form_urlencoded 1.2.3 <https://github.com/servo/rust-url>
 
 Copyright (c) 2013-2016 The rust-url developers
 
@@ -881,7 +882,7 @@ MIT License (MIT)
 Used by:
   - idna 1.1.0 <https://github.com/servo/rust-url/>
   - percent-encoding 2.3.2 <https://github.com/servo/rust-url/>
-  - url 2.5.8 <https://github.com/servo/rust-url>
+  - url 2.5.9 <https://github.com/servo/rust-url>
 
 Copyright (c) 2013-2025 The rust-url developers
 
@@ -914,12 +915,12 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - cc 1.11.2 <https://github.com/rust-lang/cc-rs>
+  - cc 1.15.0 <https://github.com/rust-lang/cc-rs>
   - cfg-if 1.0.5 <https://github.com/rust-lang/cfg-if>
-  - find-msvc-tools 0.1.15 <https://github.com/rust-lang/cc-rs>
+  - find-msvc-tools 0.1.18 <https://github.com/rust-lang/cc-rs>
   - openssl-probe 0.2.2 <https://github.com/rustls/openssl-probe>
   - pkg-config 0.3.34 <https://github.com/rust-lang/pkg-config-rs>
-  - socket2 0.6.5 <https://github.com/rust-lang/socket2>
+  - socket2 0.6.7 <https://github.com/rust-lang/socket2>
 
 Copyright (c) 2014 Alex Crichton
 
@@ -952,7 +953,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - mio 1.2.5 <https://github.com/tokio-rs/mio>
+  - mio 1.2.6 <https://github.com/tokio-rs/mio>
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 
@@ -1114,8 +1115,8 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - libsqlite3-sys 0.38.2 <https://github.com/rusqlite/rusqlite>
-  - rusqlite 0.40.2 <https://github.com/rusqlite/rusqlite>
+  - libsqlite3-sys 0.41.0 <https://github.com/rusqlite/rusqlite>
+  - rusqlite 0.44.0 <https://github.com/rusqlite/rusqlite>
 
 Copyright (c) 2014 The rusqlite developers
 
@@ -1142,7 +1143,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - rand_pcg 0.10.2 <https://github.com/rust-random/rngs>
+  - rand_pcg 0.10.3 <https://github.com/rust-random/rngs>
 
 Copyright (c) 2014-2017 Melissa O'Neill and PCG Project contributors
 Copyright 2018 Developers of the Rand project
@@ -1176,7 +1177,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - hyper 1.12.0 <https://github.com/hyperium/hyper>
+  - hyper 1.13.1 <https://github.com/hyperium/hyper>
 
 Copyright (c) 2014-2026 Sean McArthur
 
@@ -1205,7 +1206,7 @@ MIT License (MIT)
 Used by:
   - heck 0.5.0 <https://github.com/withoutboats/heck>
   - unicode-normalization 0.1.26 <https://github.com/unicode-rs/unicode-normalization>
-  - unicode-segmentation 1.13.3 <https://github.com/unicode-rs/unicode-segmentation>
+  - unicode-segmentation 1.14.0 <https://github.com/unicode-rs/unicode-segmentation>
   - unicode-xid 0.2.6 <https://github.com/unicode-rs/unicode-xid>
 
 Copyright (c) 2015 The Rust Project Developers
@@ -1422,7 +1423,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - hashbrown 0.17.1 <https://github.com/rust-lang/hashbrown>
+  - hashbrown 0.17.2 <https://github.com/rust-lang/hashbrown>
 
 Copyright (c) 2016 Amanieu d'Antras
 
@@ -1455,9 +1456,9 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - hyper-rustls 0.27.10 <https://github.com/rustls/hyper-rustls>
+  - hyper-rustls 0.27.11 <https://github.com/rustls/hyper-rustls>
   - rustls-native-certs 0.8.5 <https://github.com/rustls/rustls-native-certs>
-  - rustls 0.23.46 <https://github.com/rustls/rustls>
+  - rustls 0.23.49 <https://github.com/rustls/rustls>
 
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -1505,7 +1506,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - httpdate 1.0.3 <https://github.com/pyfisch/httpdate>
+  - httpdate 1.0.4 <https://github.com/pyfisch/httpdate>
 
 Copyright (c) 2016 Pyfisch
 
@@ -1592,7 +1593,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - indexmap 2.14.2 <https://github.com/indexmap-rs/indexmap>
+  - indexmap 2.15.0 <https://github.com/indexmap-rs/indexmap>
 
 Copyright (c) 2016--2017
 
@@ -1658,9 +1659,9 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - cipher 0.4.4 <https://github.com/RustCrypto/traits>
+  - cipher 0.5.2 <https://github.com/RustCrypto/traits>
 
-Copyright (c) 2016-2020 RustCrypto Developers
+Copyright (c) 2016-2025 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -1720,7 +1721,7 @@ MIT License (MIT)
 
 Used by:
   - sha1 0.11.0 <https://github.com/RustCrypto/hashes>
-  - sha2 0.11.1 <https://github.com/RustCrypto/hashes>
+  - sha2 0.11.3 <https://github.com/RustCrypto/hashes>
 
 Copyright (c) 2016-2026 The RustCrypto Project Developers
 Copyright (c) 2016 Artyom Pavlov
@@ -1759,6 +1760,39 @@ Used by:
   - digest 0.10.7 <https://github.com/RustCrypto/traits>
 
 Copyright (c) 2017 Artyom Pavlov
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - fnv 1.0.7 <https://github.com/servo/rust-fnv>
+
+Copyright (c) 2017 Contributors
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -1888,7 +1922,40 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - http 1.5.0 <https://github.com/hyperium/http>
+  - h2 0.4.21 <https://github.com/hyperium/h2>
+
+Copyright (c) 2017 h2 authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - http 1.6.0 <https://github.com/hyperium/http>
 
 Copyright (c) 2017 http-rs authors
 
@@ -1954,7 +2021,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - signal-hook-registry 1.4.8 <https://github.com/vorner/signal-hook>
+  - signal-hook-registry 1.4.9 <https://github.com/vorner/signal-hook>
 
 Copyright (c) 2017 tokio-jsonrpc developers
 
@@ -1991,39 +2058,6 @@ Used by:
 
 Copyright (c) 2017-2025 RustCrypto Developers
 Copyright (c) 2017 Artyom Pavlov
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-MIT License (MIT)
---------------------------------------------------------------------------------
-
-Used by:
-  - aes 0.8.4 <https://github.com/RustCrypto/block-ciphers>
-
-Copyright (c) 2018 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2181,7 +2215,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - ctr 0.9.2 <https://github.com/RustCrypto/block-modes>
+  - ctr 0.10.1 <https://github.com/RustCrypto/block-modes>
 
 Copyright (c) 2018-2022 RustCrypto Developers
 Copyright (c) 2018 Artyom Pavlov
@@ -2244,9 +2278,10 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - opaque-debug 0.3.1 <https://github.com/RustCrypto/utils>
+  - aes 0.9.4 <https://github.com/RustCrypto/block-ciphers>
 
 Copyright (c) 2018-2024 The RustCrypto Project Developers
+Copyright (c) 2018 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2311,7 +2346,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - block-buffer 0.12.1 <https://github.com/RustCrypto/utils>
+  - block-buffer 0.12.3 <https://github.com/RustCrypto/utils>
 
 Copyright (c) 2018-2025 The RustCrypto Project Developers
 
@@ -2344,9 +2379,9 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - noq-proto 1.4.0 <https://github.com/n0-computer/noq>
-  - noq-udp 1.4.0 <https://github.com/n0-computer/noq>
-  - noq 1.4.0 <https://github.com/n0-computer/noq>
+  - noq-proto 1.7.0 <https://github.com/n0-computer/noq>
+  - noq-udp 1.7.0 <https://github.com/n0-computer/noq>
+  - noq 1.7.0 <https://github.com/n0-computer/noq>
 
 Copyright (c) 2018-2025 The quinn Developers
 Copyright (c) 2025 N0, Inc.
@@ -2496,7 +2531,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - getrandom 0.4.3 <https://github.com/rust-random/getrandom>
+  - getrandom 0.4.4 <https://github.com/rust-random/getrandom>
 
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
@@ -2530,8 +2565,8 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - postcard-derive 0.2.2 <https://github.com/jamesmunns/postcard>
-  - postcard 1.1.3 <https://github.com/jamesmunns/postcard>
+  - postcard-derive 0.2.3 <https://github.com/jamesmunns/postcard>
+  - postcard 1.2.0 <https://github.com/jamesmunns/postcard>
 
 Copyright (c) 2019 Anthony James Munns
 
@@ -2597,109 +2632,9 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - ghash 0.5.1 <https://github.com/RustCrypto/universal-hashes>
-
-Copyright (c) 2019 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-MIT License (MIT)
---------------------------------------------------------------------------------
-
-Used by:
-  - aes-gcm 0.10.3 <https://github.com/RustCrypto/AEADs>
-
-Copyright (c) 2019 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-MIT License (MIT)
---------------------------------------------------------------------------------
-
-Used by:
-  - aead 0.5.2 <https://github.com/RustCrypto/traits>
-
-Copyright (c) 2019 The RustCrypto Project Developers
-Copyright (c) 2019 MobileCoin, LLC
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-MIT License (MIT)
---------------------------------------------------------------------------------
-
-Used by:
-  - tracing-attributes 0.1.31 <https://github.com/tokio-rs/tracing>
-  - tracing-core 0.1.36 <https://github.com/tokio-rs/tracing>
-  - tracing 0.1.44 <https://github.com/tokio-rs/tracing>
+  - tracing-attributes 0.1.32 <https://github.com/tokio-rs/tracing>
+  - tracing-core 0.1.37 <https://github.com/tokio-rs/tracing>
+  - tracing 0.1.45 <https://github.com/tokio-rs/tracing>
 
 Copyright (c) 2019 Tokio Contributors
 
@@ -2767,39 +2702,6 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - universal-hash 0.5.1 <https://github.com/RustCrypto/traits>
-
-Copyright (c) 2019-2020 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-MIT License (MIT)
---------------------------------------------------------------------------------
-
-Used by:
   - tower-http 0.6.11 <https://github.com/tower-rs/tower-http>
 
 Copyright (c) 2019-2021 Tower Contributors
@@ -2833,9 +2735,9 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - polyval 0.6.2 <https://github.com/RustCrypto/universal-hashes>
+  - universal-hash 0.6.1 <https://github.com/RustCrypto/traits>
 
-Copyright (c) 2019-2023 RustCrypto Developers
+Copyright (c) 2019-2025 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2900,10 +2802,47 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
+  - aes-gcm 0.11.1 <https://github.com/RustCrypto/AEADs>
   - chacha20 0.10.2 <https://github.com/RustCrypto/stream-ciphers>
+  - ghash 0.6.0 <https://github.com/RustCrypto/universal-hashes>
+  - polyval 0.7.3 <https://github.com/RustCrypto/universal-hashes>
   - zeroize_derive 1.5.0 <https://github.com/RustCrypto/utils>
 
 Copyright (c) 2019-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - aead 0.6.1 <https://github.com/RustCrypto/traits>
+
+Copyright (c) 2019-2026 The RustCrypto Project Developers
+Copyright (c) 2019 MobileCoin, LLC
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2968,7 +2907,7 @@ MIT License (MIT)
 
 Used by:
   - const-oid 0.10.3 <https://github.com/RustCrypto/formats>
-  - cpufeatures 0.3.1 <https://github.com/RustCrypto/utils>
+  - cpufeatures 0.3.2 <https://github.com/RustCrypto/utils>
   - der 0.8.3 <https://github.com/RustCrypto/formats>
   - pkcs8 0.11.0 <https://github.com/RustCrypto/formats>
 
@@ -3003,7 +2942,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - tokio-websockets 0.13.3 <https://github.com/Gelbpunkt/tokio-websockets/>
+  - tokio-websockets 0.13.4 <https://github.com/Gelbpunkt/tokio-websockets/>
 
 Copyright (c) 2021 Jens Reidel
 
@@ -3162,9 +3101,9 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - inout 0.1.4 <https://github.com/RustCrypto/utils>
+  - inout 0.2.6 <https://github.com/RustCrypto/utils>
 
-Copyright (c) 2022 The RustCrypto Project Developers
+Copyright (c) 2022-2025 The RustCrypto Project Developers
 Copyright (c) 2022 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
@@ -3197,7 +3136,7 @@ MIT License (MIT)
 
 Used by:
   - cmov 0.5.4 <https://github.com/RustCrypto/utils>
-  - hybrid-array 0.4.15 <https://github.com/RustCrypto/hybrid-array>
+  - hybrid-array 0.4.16 <https://github.com/RustCrypto/hybrid-array>
 
 Copyright (c) 2022-2026 The RustCrypto Project Developers
 
@@ -3290,7 +3229,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - hyper-util 0.1.21 <https://github.com/hyperium/hyper-util>
+  - hyper-util 0.1.22 <https://github.com/hyperium/hyper-util>
 
 Copyright (c) 2023-2025 Sean McArthur
 
@@ -3311,6 +3250,39 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - cpubits 0.1.1 <https://github.com/RustCrypto/utils>
+
+Copyright (c) 2023-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 
 MIT License (MIT)
@@ -3359,7 +3331,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - ctutils 0.4.8 <https://github.com/RustCrypto/utils>
+  - ctutils 0.4.9 <https://github.com/RustCrypto/utils>
 
 Copyright (c) 2025-2026 The RustCrypto Project Developers
 
@@ -3393,8 +3365,8 @@ MIT License (MIT)
 
 Used by:
   - toml_datetime 1.1.3+spec-1.1.0 <https://github.com/toml-rs/toml>
-  - toml_edit 0.25.19+spec-1.1.0 <https://github.com/toml-rs/toml>
-  - toml_parser 1.1.5+spec-1.1.0 <https://github.com/toml-rs/toml>
+  - toml_edit 0.25.22+spec-1.1.0 <https://github.com/toml-rs/toml>
+  - toml_parser 1.1.7+spec-1.1.0 <https://github.com/toml-rs/toml>
 
 Copyright (c) Individual contributors
 
@@ -3542,7 +3514,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - arrayvec 0.7.8 <https://github.com/bluss/arrayvec>
+  - arrayvec 0.7.9 <https://github.com/bluss/arrayvec>
 
 Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
 
@@ -3590,7 +3562,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - ipnet 2.12.2 <https://github.com/krisprice/ipnet>
+  - ipnet 2.12.3 <https://github.com/krisprice/ipnet>
 
 Copyright 2017 Juniper Networks, Inc.
 
@@ -3605,7 +3577,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - rand 0.10.4 <https://github.com/rust-random/rand>
+  - rand 0.10.5 <https://github.com/rust-random/rand>
 
 Copyright 2018 Developers of the Rand project
 Copyright (c) 2014 The Rust Project Developers
@@ -3699,8 +3671,8 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - zerocopy-derive 0.8.63 <https://github.com/google/zerocopy>
-  - zerocopy 0.8.63 <https://github.com/google/zerocopy>
+  - zerocopy-derive 0.8.66 <https://github.com/google/zerocopy>
+  - zerocopy 0.8.66 <https://github.com/google/zerocopy>
 
 Copyright 2023 The Fuchsia Authors
 
@@ -3734,8 +3706,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - n0-dns-resolver 0.1.0 <https://github.com/n0-computer/iroh>
-  - sorted-index-buffer 0.2.1 <https://github.com/n0-computer/iroh>
+  - n0-dns-resolver 0.1.2 <https://github.com/n0-computer/iroh>
 
 Copyright 2025 N0, INC.
 
@@ -3838,6 +3809,7 @@ MIT License (MIT)
 
 Used by:
   - lru 0.18.5 <https://github.com/jeromefroe/lru-rs.git>
+  - lru 0.19.2 <https://github.com/jeromefroe/lru-rs.git>
 
 MIT License
 
@@ -3942,7 +3914,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - simple-dns 0.12.0 <https://github.com/balliegojr/simple-dns>
+  - simple-dns 0.13.1 <https://github.com/balliegojr/simple-dns>
 
 MIT License
 
@@ -3972,6 +3944,7 @@ MIT License (MIT)
 
 Used by:
   - netdev 0.46.3 <https://github.com/shellrow/netdev>
+  - netdev 0.48.1 <https://github.com/shellrow/netdev>
 
 MIT License
 
@@ -4087,11 +4060,70 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
+  - manyhow-macros 0.14.1 <https://github.com/ModProg/manyhow>
+
+MIT License
+
+Copyright (c) 2022 Roland Fredenhagen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
   - serdect 0.4.3 <https://github.com/RustCrypto/formats>
 
 MIT License
 
 Copyright (c) 2022-2025 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - manyhow 0.14.1 <https://github.com/ModProg/manyhow>
+  - proc-macro-utils 0.10.0 <https://github.com/ModProg/proc-macro-utils>
+
+MIT License
+
+Copyright (c) 2023 Roland Fredenhagen
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -4175,24 +4207,26 @@ MIT License (MIT)
 Used by:
   - cesu8 1.1.0 <https://github.com/emk/cesu8-rs>
   - dlopen2 0.8.2 <https://github.com/OpenByteDev/dlopen2>
-  - enum-assoc 1.4.2 <https://github.com/Eolu/enum-assoc>
-  - iroh-base 1.4.1 <https://github.com/n0-computer/iroh>
-  - iroh-dns 1.4.1 <https://github.com/n0-computer/iroh>
+  - enum-assoc 1.5.0 <https://github.com/Eolu/enum-assoc>
+  - iroh-base 1.7.0 <https://github.com/n0-computer/iroh>
+  - iroh-dns 1.7.0 <https://github.com/n0-computer/iroh>
   - iroh-metrics-derive 1.0.1 <https://github.com/n0-computer/iroh-metrics>
-  - iroh-relay 1.4.1 <https://github.com/n0-computer/iroh>
-  - iroh 1.4.1 <https://github.com/n0-computer/iroh>
-  - jni-macros 0.22.4 <https://github.com/jni-rs/jni-rs>
+  - iroh-relay 1.7.0 <https://github.com/n0-computer/iroh>
+  - iroh 1.7.0 <https://github.com/n0-computer/iroh>
+  - jni-macros 0.22.5 <https://github.com/jni-rs/jni-rs>
   - jni-sys-macros 0.4.1 <https://github.com/jni-rs/jni-sys>
-  - jni 0.22.4 <https://github.com/jni-rs/jni-rs>
+  - jni 0.22.5 <https://github.com/jni-rs/jni-rs>
   - n0-error-macros 1.0.3 <https://github.com/n0-computer/n0-error>
   - ndk-context 0.1.1 <https://github.com/rust-windowing/android-ndk-rs>
   - netlink-packet-core 0.8.2 <https://github.com/rust-netlink/netlink-packet-core>
   - netlink-packet-core 0.9.0 <https://github.com/rust-netlink/netlink-packet-core>
   - netlink-proto 0.12.2 <https://github.com/rust-netlink/netlink-proto>
+  - netlink-proto 0.13.0 <https://github.com/rust-netlink/netlink-proto>
   - netlink-sys 0.8.8 <https://github.com/rust-netlink/netlink-sys>
   - netlink-sys 0.9.0 <https://github.com/rust-netlink/netlink-sys>
   - netwatch 0.19.3 <https://github.com/n0-computer/net-tools>
-  - rcgen 0.14.10 <https://github.com/rustls/rcgen>
+  - netwatch 0.20.3 <https://github.com/n0-computer/net-tools>
+  - rcgen 0.14.12 <https://github.com/rustls/rcgen>
   - rustls-platform-verifier-android 0.2.0 <https://github.com/rustls/rustls-platform-verifier>
   - unicode-casefold 0.2.0 <https://github.com/lfairy/unicode-casefold>
 
@@ -4222,7 +4256,7 @@ MIT License (MIT)
 Used by:
   - tokio-stream 0.1.19 <https://github.com/tokio-rs/tokio>
   - tokio-util 0.7.20 <https://github.com/tokio-rs/tokio>
-  - tokio 1.54.1 <https://github.com/tokio-rs/tokio>
+  - tokio 1.54.2 <https://github.com/tokio-rs/tokio>
 
 MIT License
 
@@ -4304,7 +4338,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - rustc-hash 2.1.3 <https://github.com/rust-lang/rustc-hash>
+  - rustc-hash 2.1.5 <https://github.com/rust-lang/rustc-hash>
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -4338,7 +4372,7 @@ Used by:
   - curve25519-dalek-derive 0.1.1 <https://github.com/dalek-cryptography/curve25519-dalek>
   - displaydoc 0.2.7 <https://github.com/yaahc/displaydoc>
   - fastrand 2.5.0 <https://github.com/smol-rs/fastrand>
-  - futures-lite 2.6.1 <https://github.com/smol-rs/futures-lite>
+  - futures-lite 2.7.0 <https://github.com/smol-rs/futures-lite>
   - itoa 1.0.19 <https://github.com/dtolnay/itoa>
   - linux-raw-sys 0.12.1 <https://github.com/sunfishcode/linux-raw-sys>
   - num_enum 0.7.6 <https://github.com/illicitonion/num_enum>
@@ -4346,9 +4380,9 @@ Used by:
   - once_cell 1.21.4 <https://github.com/matklad/once_cell>
   - parking 2.2.1 <https://github.com/smol-rs/parking>
   - paste 1.0.15 <https://github.com/dtolnay/paste>
-  - pin-project-internal 1.1.13 <https://github.com/taiki-e/pin-project>
-  - pin-project-lite 0.2.17 <https://github.com/taiki-e/pin-project-lite>
-  - pin-project 1.1.13 <https://github.com/taiki-e/pin-project>
+  - pin-project-internal 1.2.0 <https://github.com/taiki-e/pin-project>
+  - pin-project-lite 0.2.19 <https://github.com/taiki-e/pin-project-lite>
+  - pin-project 1.2.0 <https://github.com/taiki-e/pin-project>
   - portable-atomic 1.15.0 <https://github.com/taiki-e/portable-atomic>
   - proc-macro-crate 3.5.0 <https://github.com/bkchr/proc-macro-crate>
   - proc-macro2 1.0.107 <https://github.com/dtolnay/proc-macro2>
@@ -4356,12 +4390,12 @@ Used by:
   - rustix 1.1.6 <https://github.com/bytecodealliance/rustix>
   - rustversion 1.0.23 <https://github.com/dtolnay/rustversion>
   - semver 1.0.28 <https://github.com/dtolnay/semver>
-  - serde 1.0.229 <https://github.com/serde-rs/serde>
+  - serde 1.0.230 <https://github.com/serde-rs/serde>
   - serde_bytes 0.11.19 <https://github.com/serde-rs/bytes>
-  - serde_core 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_derive 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_json 1.0.154 <https://github.com/serde-rs/json>
-  - simd_cesu8 1.2.0 <https://github.com/seancroach/simd_cesu8>
+  - serde_core 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_derive 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_json 1.0.157 <https://github.com/serde-rs/json>
+  - simd_cesu8 1.2.1 <https://github.com/seancroach/simd_cesu8>
   - syn 2.0.119 <https://github.com/dtolnay/syn>
   - syn 3.0.10 <https://github.com/dtolnay/syn>
   - thiserror-impl 1.0.69 <https://github.com/dtolnay/thiserror>
@@ -4465,6 +4499,34 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
+  - android_system_properties 0.1.7 <https://github.com/nical/android_system_properties>
+
+The MIT License (MIT)
+
+Copyright (c) 2013 Nicolas Silva
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
   - spin 0.10.1 <https://github.com/mvdnes/spin-rs.git>
 
 The MIT License (MIT)
@@ -4551,8 +4613,8 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - memchr 2.8.3 <https://github.com/BurntSushi/memchr>
-  - walkdir 2.5.0 <https://github.com/BurntSushi/walkdir>
+  - memchr 2.8.4 <https://github.com/BurntSushi/memchr>
+  - walkdir 2.5.1 <https://github.com/BurntSushi/walkdir>
 
 The MIT License (MIT)
 
@@ -4581,7 +4643,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - combine 4.6.9 <https://github.com/Marwes/combine>
+  - combine 4.6.10 <https://github.com/Marwes/combine>
 
 The MIT License (MIT)
 
@@ -4903,7 +4965,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - hashlink 0.12.2 <https://github.com/djc/hashlink>
+  - hashlink 0.12.3 <https://github.com/djc/hashlink>
 
 This work is derived in part from the `linked-hash-map` crate, Copyright (c)
 2015 The Rust Project Developers
@@ -5461,7 +5523,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - form_urlencoded 1.2.2 <https://github.com/servo/rust-url>
+  - form_urlencoded 1.2.3 <https://github.com/servo/rust-url>
 
 Copyright (c) 2013-2016 The rust-url developers
 
@@ -5496,7 +5558,7 @@ MIT License (MIT)
 Used by:
   - idna 1.1.0 <https://github.com/servo/rust-url/>
   - percent-encoding 2.3.2 <https://github.com/servo/rust-url/>
-  - url 2.5.8 <https://github.com/servo/rust-url>
+  - url 2.5.9 <https://github.com/servo/rust-url>
 
 Copyright (c) 2013-2025 The rust-url developers
 
@@ -5529,10 +5591,10 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - cc 1.11.2 <https://github.com/rust-lang/cc-rs>
+  - cc 1.15.0 <https://github.com/rust-lang/cc-rs>
   - cfg-if 1.0.5 <https://github.com/rust-lang/cfg-if>
-  - find-msvc-tools 0.1.15 <https://github.com/rust-lang/cc-rs>
-  - socket2 0.6.5 <https://github.com/rust-lang/socket2>
+  - find-msvc-tools 0.1.18 <https://github.com/rust-lang/cc-rs>
+  - socket2 0.6.7 <https://github.com/rust-lang/socket2>
 
 Copyright (c) 2014 Alex Crichton
 
@@ -5565,7 +5627,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - mio 1.2.5 <https://github.com/tokio-rs/mio>
+  - mio 1.2.6 <https://github.com/tokio-rs/mio>
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 
@@ -5659,7 +5721,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - hyper 1.12.0 <https://github.com/hyperium/hyper>
+  - hyper 1.13.1 <https://github.com/hyperium/hyper>
 
 Copyright (c) 2014-2026 Sean McArthur
 
@@ -5775,7 +5837,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - hashbrown 0.17.1 <https://github.com/rust-lang/hashbrown>
+  - hashbrown 0.17.2 <https://github.com/rust-lang/hashbrown>
 
 Copyright (c) 2016 Amanieu d'Antras
 
@@ -5808,7 +5870,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - rustls 0.23.46 <https://github.com/rustls/rustls>
+  - rustls 0.23.49 <https://github.com/rustls/rustls>
 
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -5975,7 +6037,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - http 1.5.0 <https://github.com/hyperium/http>
+  - http 1.6.0 <https://github.com/hyperium/http>
 
 Copyright (c) 2017 http-rs authors
 
@@ -6265,7 +6327,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - block-buffer 0.12.1 <https://github.com/RustCrypto/utils>
+  - block-buffer 0.12.3 <https://github.com/RustCrypto/utils>
 
 Copyright (c) 2018-2025 The RustCrypto Project Developers
 
@@ -6433,7 +6495,7 @@ MIT License (MIT)
 
 Used by:
   - const-oid 0.10.3 <https://github.com/RustCrypto/formats>
-  - cpufeatures 0.3.1 <https://github.com/RustCrypto/utils>
+  - cpufeatures 0.3.2 <https://github.com/RustCrypto/utils>
 
 Copyright (c) 2020-2026 The RustCrypto Project Developers
 
@@ -6532,7 +6594,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - hybrid-array 0.4.15 <https://github.com/RustCrypto/hybrid-array>
+  - hybrid-array 0.4.16 <https://github.com/RustCrypto/hybrid-array>
 
 Copyright (c) 2022-2026 The RustCrypto Project Developers
 
@@ -6598,7 +6660,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - hyper-util 0.1.21 <https://github.com/hyperium/hyper-util>
+  - hyper-util 0.1.22 <https://github.com/hyperium/hyper-util>
 
 Copyright (c) 2023-2025 Sean McArthur
 
@@ -6770,9 +6832,9 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - jni-macros 0.22.4 <https://github.com/jni-rs/jni-rs>
+  - jni-macros 0.22.5 <https://github.com/jni-rs/jni-rs>
   - jni-sys-macros 0.4.1 <https://github.com/jni-rs/jni-sys>
-  - jni 0.22.4 <https://github.com/jni-rs/jni-rs>
+  - jni 0.22.5 <https://github.com/jni-rs/jni-rs>
 
 MIT License
 
@@ -6798,7 +6860,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - tokio 1.54.1 <https://github.com/tokio-rs/tokio>
+  - tokio 1.54.2 <https://github.com/tokio-rs/tokio>
 
 MIT License
 
@@ -6859,16 +6921,16 @@ Used by:
   - itoa 1.0.19 <https://github.com/dtolnay/itoa>
   - linux-raw-sys 0.12.1 <https://github.com/sunfishcode/linux-raw-sys>
   - once_cell 1.21.4 <https://github.com/matklad/once_cell>
-  - pin-project-lite 0.2.17 <https://github.com/taiki-e/pin-project-lite>
+  - pin-project-lite 0.2.19 <https://github.com/taiki-e/pin-project-lite>
   - proc-macro2 1.0.107 <https://github.com/dtolnay/proc-macro2>
   - quote 1.0.47 <https://github.com/dtolnay/quote>
   - rustix 1.1.6 <https://github.com/bytecodealliance/rustix>
   - semver 1.0.28 <https://github.com/dtolnay/semver>
-  - serde 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_core 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_derive 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_json 1.0.154 <https://github.com/serde-rs/json>
-  - simd_cesu8 1.2.0 <https://github.com/seancroach/simd_cesu8>
+  - serde 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_core 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_derive 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_json 1.0.157 <https://github.com/serde-rs/json>
+  - simd_cesu8 1.2.1 <https://github.com/seancroach/simd_cesu8>
   - syn 2.0.119 <https://github.com/dtolnay/syn>
   - syn 3.0.10 <https://github.com/dtolnay/syn>
   - thiserror-impl 2.0.21 <https://github.com/dtolnay/thiserror>
@@ -6899,6 +6961,34 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - android_system_properties 0.1.7 <https://github.com/nical/android_system_properties>
+
+The MIT License (MIT)
+
+Copyright (c) 2013 Nicolas Silva
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 MIT License (MIT)
@@ -6963,8 +7053,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - memchr 2.8.3 <https://github.com/BurntSushi/memchr>
-  - walkdir 2.5.0 <https://github.com/BurntSushi/walkdir>
+  - memchr 2.8.4 <https://github.com/BurntSushi/memchr>
 
 The MIT License (MIT)
 
@@ -6993,70 +7082,11 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - combine 4.6.9 <https://github.com/Marwes/combine>
-
-The MIT License (MIT)
-
-Copyright (c) 2015 Markus Westerlind
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-
-
-MIT License (MIT)
---------------------------------------------------------------------------------
-
-Used by:
   - shlex 2.0.1 <https://github.com/comex/rust-shlex>
 
 The MIT License (MIT)
 
 Copyright (c) 2015 Nicholas Allegra (comex).
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-
-MIT License (MIT)
---------------------------------------------------------------------------------
-
-Used by:
-  - same-file 1.0.6 <https://github.com/BurntSushi/same-file>
-
-The MIT License (MIT)
-
-Copyright (c) 2017 Andrew Gallant
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -7793,7 +7823,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - form_urlencoded 1.2.2 <https://github.com/servo/rust-url>
+  - form_urlencoded 1.2.3 <https://github.com/servo/rust-url>
 
 Copyright (c) 2013-2016 The rust-url developers
 
@@ -7829,7 +7859,7 @@ Used by:
   - data-url 0.3.2 <https://github.com/servo/rust-url>
   - idna 1.1.0 <https://github.com/servo/rust-url/>
   - percent-encoding 2.3.2 <https://github.com/servo/rust-url/>
-  - url 2.5.8 <https://github.com/servo/rust-url>
+  - url 2.5.9 <https://github.com/servo/rust-url>
 
 Copyright (c) 2013-2025 The rust-url developers
 
@@ -8153,7 +8183,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - hashbrown 0.17.1 <https://github.com/rust-lang/hashbrown>
+  - hashbrown 0.17.2 <https://github.com/rust-lang/hashbrown>
 
 Copyright (c) 2016 Amanieu d'Antras
 
@@ -8186,7 +8216,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - indexmap 2.14.2 <https://github.com/indexmap-rs/indexmap>
+  - indexmap 2.15.0 <https://github.com/indexmap-rs/indexmap>
 
 Copyright (c) 2016--2017
 
@@ -8386,7 +8416,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - autocfg 1.5.1 <https://github.com/cuviper/autocfg>
+  - autocfg 1.5.2 <https://github.com/cuviper/autocfg>
 
 Copyright (c) 2018 Josh Stone
 
@@ -8419,7 +8449,8 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - kurbo 0.13.1 <https://github.com/linebender/kurbo>
+  - fearless_simd 1.3.0 <https://github.com/linebender/fearless_simd>
+  - kurbo 0.13.2 <https://github.com/linebender/kurbo>
   - polycool 0.4.0 <https://github.com/linebender/kurbo>
 
 Copyright (c) 2018 Raph Levien
@@ -8514,7 +8545,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - getrandom 0.4.3 <https://github.com/rust-random/getrandom>
+  - getrandom 0.4.4 <https://github.com/rust-random/getrandom>
 
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
@@ -8549,8 +8580,8 @@ MIT License (MIT)
 
 Used by:
   - font-types 0.12.7 <https://github.com/googlefonts/fontations>
-  - read-fonts 0.41.0 <https://github.com/googlefonts/fontations>
-  - skrifa 0.44.0 <https://github.com/googlefonts/fontations>
+  - read-fonts 0.47.0 <https://github.com/googlefonts/fontations>
+  - skrifa 0.50.0 <https://github.com/googlefonts/fontations>
 
 Copyright (c) 2019 Fontations Developers
 
@@ -8672,15 +8703,15 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - anstyle 1.0.14 <https://github.com/rust-cli/anstyle.git>
-  - clap 4.6.8 <https://github.com/clap-rs/clap>
-  - clap_builder 4.6.7 <https://github.com/clap-rs/clap>
-  - clap_derive 4.6.8 <https://github.com/clap-rs/clap>
+  - anstyle 1.0.15 <https://github.com/rust-cli/anstyle.git>
+  - clap 4.6.10 <https://github.com/clap-rs/clap>
+  - clap_builder 4.6.10 <https://github.com/clap-rs/clap>
+  - clap_derive 4.6.9 <https://github.com/clap-rs/clap>
   - clap_lex 1.1.2 <https://github.com/clap-rs/clap>
   - serde_spanned 1.1.3 <https://github.com/toml-rs/toml>
-  - toml 1.2.1+spec-1.1.0 <https://github.com/toml-rs/toml>
+  - toml 1.2.3+spec-1.1.0 <https://github.com/toml-rs/toml>
   - toml_datetime 1.1.3+spec-1.1.0 <https://github.com/toml-rs/toml>
-  - toml_parser 1.1.5+spec-1.1.0 <https://github.com/toml-rs/toml>
+  - toml_parser 1.1.7+spec-1.1.0 <https://github.com/toml-rs/toml>
   - toml_writer 1.2.0+spec-1.1.0 <https://github.com/toml-rs/toml>
 
 Copyright (c) Individual contributors
@@ -8774,7 +8805,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - arrayvec 0.7.8 <https://github.com/bluss/arrayvec>
+  - arrayvec 0.7.9 <https://github.com/bluss/arrayvec>
 
 Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
 
@@ -8822,8 +8853,8 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - resvg 0.49.0 <https://github.com/linebender/resvg>
-  - usvg 0.49.0 <https://github.com/linebender/resvg>
+  - resvg 0.51.0 <https://github.com/linebender/resvg>
+  - usvg 0.51.0 <https://github.com/linebender/resvg>
 
 Copyright 2017 the Resvg Authors
 
@@ -8873,6 +8904,42 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
 THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
 CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - filtra 0.1.1 <https://github.com/LaurenzV/filtra>
+  - filtra_core 0.1.1 <https://github.com/LaurenzV/filtra>
+  - filtra_kernels 0.1.1 <https://github.com/LaurenzV/filtra>
+  - filtra_types 0.1.1 <https://github.com/LaurenzV/filtra>
+
+Copyright 2026 the filtra Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
@@ -9059,7 +9126,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - crc32fast 1.5.5 <https://github.com/srijs/rust-crc32fast>
+  - crc32fast 1.5.6 <https://github.com/srijs/rust-crc32fast>
 
 MIT License
 
@@ -9111,6 +9178,35 @@ Used by:
 MIT License
 
 Copyright (c) 2019 Kornel
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - fontconfig-parser 0.5.9 <https://github.com/Riey/fontconfig-parser>
+
+MIT License
+
+Copyright (c) 2021 Riey
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -9266,36 +9362,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - fontconfig-parser 0.5.8 <https://github.com/Riey/fontconfig-parser>
-
-MIT License
-
-Copyright (c) 2021 Riey
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-MIT License (MIT)
---------------------------------------------------------------------------------
-
-Used by:
-  - rustc-hash 2.1.3 <https://github.com/rust-lang/rustc-hash>
+  - rustc-hash 2.1.5 <https://github.com/rust-lang/rustc-hash>
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -9342,10 +9409,10 @@ Used by:
   - quote 1.0.47 <https://github.com/dtolnay/quote>
   - rustix 1.1.6 <https://github.com/bytecodealliance/rustix>
   - semver 1.0.28 <https://github.com/dtolnay/semver>
-  - serde 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_core 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_derive 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_json 1.0.154 <https://github.com/serde-rs/json>
+  - serde 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_core 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_derive 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_json 1.0.157 <https://github.com/serde-rs/json>
   - syn 2.0.119 <https://github.com/dtolnay/syn>
   - syn 3.0.10 <https://github.com/dtolnay/syn>
   - thiserror-impl 2.0.21 <https://github.com/dtolnay/thiserror>
@@ -9439,7 +9506,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - siphasher 1.0.4 <https://github.com/jedisct1/rust-siphash>
+  - siphasher 1.0.5 <https://github.com/jedisct1/rust-siphash>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -9477,7 +9544,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - memchr 2.8.3 <https://github.com/BurntSushi/memchr>
+  - memchr 2.8.4 <https://github.com/BurntSushi/memchr>
   - termcolor 1.4.1 <https://github.com/BurntSushi/termcolor>
 
 The MIT License (MIT)
@@ -9568,8 +9635,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - roxmltree 0.20.0 <https://github.com/RazrFalcon/roxmltree>
-  - roxmltree 0.21.2 <https://github.com/RazrFalcon/roxmltree>
+  - roxmltree 0.21.3 <https://github.com/RazrFalcon/roxmltree>
 
 The MIT License (MIT)
 
@@ -9685,7 +9751,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - harfrust 0.12.0 <https://github.com/harfbuzz/harfrust>
+  - harfrust 0.16.2 <https://github.com/harfbuzz/harfrust>
 
 The MIT License (MIT)
 
@@ -10329,3 +10395,30 @@ the following restrictions:
     misrepresented as being the original software.
 
  3. This notice may not be removed or altered from any source distribution.
+
+
+zlib License (Zlib)
+--------------------------------------------------------------------------------
+
+Used by:
+  - foldhash 0.2.0 <https://github.com/orlp/foldhash>
+
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+    that you wrote the original software. If you use this software in a product,
+    an acknowledgment in the product documentation would be appreciated but is
+    not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.

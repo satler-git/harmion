@@ -35,7 +35,6 @@ permissions:
 env:
   NIX_CONFIG: |
     experimental-features = nix-command flakes
-    accept-flake-config = true
 
 jobs:
   release:
@@ -47,14 +46,15 @@ jobs:
       TAG: ${{ inputs.nightly_tag || inputs.tag || github.ref_name }}
       HARMION_OFFICIAL_RELEASE: "true"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ inputs.nightly_tag && github.sha || inputs.tag || github.ref }}
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: ${{ env.NIX_CONFIG }}
-      - uses: cachix/cachix-action@v17
+      - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
           name: satler
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}

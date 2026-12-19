@@ -123,11 +123,11 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons)
     implementation(libs.aboutlibraries.compose.m3)
-    implementation("net.java.dev.jna:jna:5.17.0")
+    implementation("net.java.dev.jna:jna:5.19.1")
     implementation(libs.highlights)
     implementation(libs.kotlinx.coroutines.android)
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20180813")
+    testImplementation("org.json:json:20261213")
 }
 
 tasks.named("preBuild") {
@@ -141,7 +141,7 @@ val jnaAndroid = configurations.create("jnaAndroid") {
     isCanBeResolved = true
 }
 dependencies {
-    jnaAndroid("net.java.dev.jna:jna:5.17.0@aar")
+    jnaAndroid("net.java.dev.jna:jna:5.19.1@aar")
 }
 val extractJnaAndroid = tasks.register<Copy>("extractJnaAndroid") {
     doFirst { layout.buildDirectory.dir("generated/jna-jni").get().asFile.deleteRecursively() }

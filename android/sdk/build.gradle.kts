@@ -44,7 +44,7 @@ dependencies {
     implementation(libs.okhttp)
     testImplementation(kotlin("test"))
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20180813")
+    testImplementation("org.json:json:20261213")
 }
 
 gradle.taskGraph.whenReady {

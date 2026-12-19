@@ -90,6 +90,8 @@
               pkgs.python3
               # scripts/generate-third-party-notices.sh
               pkgs.cargo-about
+              # CI の依存脆弱性チェック用。
+              pkgs.cargo-audit
               # Inspecting node DBs during operation/recovery.
               pkgs.sqlite
               # AntiWebUI (Wiki M0): pkg-config metadata, fonts and Wayland.
@@ -187,7 +189,7 @@
             pname = "harmion-admin-ui";
             version = workspaceVersion;
             src = ./apps/admin/ui;
-            npmDepsHash = "sha256-1nM8RFpbtsW/hNJdHosZr0Kl9dhG3o9PmLafy5Bh/x0=";
+            npmDepsHash = "sha256-29UcJ5Ke057WbB1jbzeCNz5SohTfA9+SfiYfeuvhVco=";
             npmBuildScript = "build";
             installPhase = ''
               runHook preInstall
