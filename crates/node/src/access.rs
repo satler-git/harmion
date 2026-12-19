@@ -157,9 +157,23 @@ pub(crate) fn authenticate(
     credential: &Credential,
     now: i64,
 ) -> Result<Principal, Error> {
+    authenticate_with_expiry(tx, credential, now).map(|(principal, _)| principal)
+}
+
+/// Authenticate and report when the presented credential itself expires.
+/// Application credentials use the app's deadline; OAuth access tokens also
+/// end at their own (shorter) deadline.
+pub(crate) fn authenticate_with_expiry(
+    tx: &mut dyn Transaction,
+    credential: &Credential,
+    now: i64,
+) -> Result<(Principal, i64), Error> {
     let verifier = credential.verifier();
-    let app = match tx.app_by_verifier(verifier)? {
-        Some(app) => app,
+    let (app, expires_at) = match tx.app_by_verifier(verifier)? {
+        Some(app) => {
+            let expires_at = app.expires_at;
+            (app, expires_at)
+        }
         None => {
             let access = tx
                 .oauth_access(verifier)?
@@ -169,13 +183,14 @@ pub(crate) fn authenticate(
             if app.grants.manage_apps || app.grants.manage_nodes {
                 return Err(Error::Unauthenticated);
             }
-            app
+            let expires_at = access.expires_at.min(app.expires_at);
+            (app, expires_at)
         }
     };
     if app.revoked || now >= app.expires_at {
         return Err(Error::Unauthenticated);
     }
-    Ok(Principal { app })
+    Ok((Principal { app }, expires_at))
 }
 
 pub fn permissions(

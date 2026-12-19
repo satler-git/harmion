@@ -305,6 +305,7 @@ pub(crate) async fn handle_admin<S: Store + Send + 'static>(
             }
             if let (Some(app), Some(grants)) = (result.app, result.grants.clone()) {
                 store.notify_app_changed(app, &grants, false).await?;
+                store.changes.send_replace(());
             }
             let provider_ids = result
                 .providers

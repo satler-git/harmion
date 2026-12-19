@@ -88,6 +88,8 @@ pub fn risk(operation: &str) -> Risk {
         "owner-recover"
         | "metrics"
         | "sync-status"
+        | "frontier"
+        | "frontier-wait"
         | "members"
         | "original-open"
         | "get"

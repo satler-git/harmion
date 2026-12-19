@@ -2,6 +2,7 @@
 pub mod app;
 mod connect;
 mod export;
+mod frontier;
 mod interpreter;
 pub mod iroh_peer;
 mod membership_sync;

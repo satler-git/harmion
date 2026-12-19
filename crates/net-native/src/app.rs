@@ -38,6 +38,7 @@ struct RequestContext<S> {
     subscriptions: Arc<crate::subscriptions::Service>,
     searches: Arc<harmion_node::search::Sessions>,
     interpreter: Arc<Service>,
+    frontier: Arc<crate::frontier::Service>,
     export_slot: Arc<Semaphore>,
     /// Bounds request processing, not idle connections: a client that opens a
     /// TLS connection and sends nothing must not consume a request slot.
@@ -86,6 +87,7 @@ pub async fn serve_with_transport<S: Store + Send + 'static>(
         subscriptions: Arc::new(crate::subscriptions::Service::new()),
         searches: Arc::new(harmion_node::search::Sessions::default()),
         interpreter,
+        frontier: crate::frontier::Service::new(),
         export_slot: Arc::new(Semaphore::new(1)),
         request_slots: Arc::new(Semaphore::new(REQUEST_LIMIT)),
     });
@@ -264,6 +266,8 @@ fn failure(error: Error) -> Response<Body> {
         Error::Node(N::ConnectionCapacity) => {
             (StatusCode::TOO_MANY_REQUESTS, "connection_capacity")
         }
+        Error::Node(N::FrontierEpochMismatch) => (StatusCode::CONFLICT, "frontier_epoch_mismatch"),
+        Error::Node(N::FrontierCapacity) => (StatusCode::TOO_MANY_REQUESTS, "frontier_capacity"),
         Error::Node(N::Storage(_) | N::CorruptLog | N::Entropy(_)) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         }
@@ -515,6 +519,27 @@ async fn respond<S: Store + Send + 'static>(
     let Some(credential) = credential else {
         return Ok(failure(harmion_node::Error::Unauthenticated.into()));
     };
+    if operation == "frontier" {
+        let outcome = crate::frontier::current(&context.store, credential, &body).await;
+        return Ok(match outcome {
+            Ok(value) => response(StatusCode::OK, value),
+            Err(error) => failure(error),
+        });
+    }
+    if operation == "frontier-wait" {
+        let outcome = crate::frontier::wait(
+            &context.store,
+            context.frontier.clone(),
+            credential,
+            &body,
+            _request_permit,
+        )
+        .await;
+        return Ok(match outcome {
+            Ok(value) => response(StatusCode::OK, value),
+            Err(error) => failure(error),
+        });
+    }
     if harmion_protocol::owner::requires_assertion(&operation) {
         let store = context.store.clone();
         let owner_credential = credential.clone();
@@ -1196,12 +1221,14 @@ async fn dispatch<S: Store + Send + 'static>(
                 if let Some(signer) = signer {
                     harmion_node::membership_state::retire(s, host.now_micros(), &credential, &signer, node, host.random_bytes()?)?;
                 } else { membership::retire(s, host.now_micros(), &credential, node)?; }
+                changes.send_replace(());
                 Ok(json!({"retired":true}))
             },
             "dismiss-retirement" | "confirm-retirement" => {
                 let signer = signer.ok_or_else(invalid)?;
                 let confirm = operation == "confirm-retirement";
                 harmion_node::membership_state::resolve_retirement(s, host.now_micros(), &credential, &signer, id(&body)?, confirm, host.random_bytes()?)?;
+                changes.send_replace(());
                 Ok(json!({"resolved":true,"retired":confirm}))
             },
             "issue-app" => {
@@ -1237,7 +1264,7 @@ async fn dispatch<S: Store + Send + 'static>(
                     },
                     "permissions" => json!(GrantSpec::from(permissions)),
                     _ => {
-                        let mut methods = vec!["save-batch","original-open","original-prepare","original-commit","get","query","search","apps","subscribe","resume","unsubscribe","export","conflicts","inspect","merge-input","save","identity","permissions","capabilities","members","approve","provision-manifest","join","join-recovery","retire","confirm-retirement","dismiss-retirement","trust-recovery-peer","sync","issue-app","change-grants","revoke-self","interpreter-list","interpreter-describe","interpreter-register","interpreter-approve","interpreter-call","interpreter-call-stream","interpreter-cancel"];
+                        let mut methods = vec!["save-batch","original-open","original-prepare","original-commit","get","query","search","apps","subscribe","resume","unsubscribe","export","conflicts","inspect","merge-input","save","identity","permissions","capabilities","members","approve","provision-manifest","join","join-recovery","retire","confirm-retirement","dismiss-retirement","trust-recovery-peer","sync","issue-app","change-grants","revoke-self","frontier","frontier-wait","interpreter-list","interpreter-describe","interpreter-register","interpreter-approve","interpreter-call","interpreter-call-stream","interpreter-cancel"];
                         methods.extend(["metrics", "sync-status", "owner-status", "owner-challenge", "owner-enroll", "owner-revoke", "owner-recover", "owner-rotate-recovery", "owner-enforce"]);
                         if oauth.is_some() { methods.extend(["oauth-register","oauth-consent","oauth-preview"]); }
                         json!({"version":1,"save_batch_v1":true,"oauth":oauth.is_some(),"query":true,"search":true,"subscriptions":true,

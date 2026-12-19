@@ -148,7 +148,10 @@ pub async fn serve<S: Store + Send + 'static>(
                 let synced = crate::peer::is_sync_command(&request.command);
                 let handled = store
                     .run_notifying(
-                        matches!(&request.command, PeerCommand::Accept(_)),
+                        matches!(
+                            &request.command,
+                            PeerCommand::Accept(_) | PeerCommand::MembershipAccept(_)
+                        ),
                         move |s| membership::handle(s, &key, &request),
                     )
                     .await;

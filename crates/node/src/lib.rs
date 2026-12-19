@@ -6,6 +6,7 @@ pub mod attachments;
 pub mod connect;
 pub(crate) mod edit_token;
 pub mod export;
+pub mod frontier;
 pub mod https_peer;
 pub mod identity;
 pub mod interpreter;
@@ -122,4 +123,8 @@ pub enum Error {
     ConnectionDenied,
     /// Too many pending connection requests on this node.
     ConnectionCapacity,
+    /// The local node no longer has the requested own log epoch.
+    FrontierEpochMismatch,
+    /// The node-wide or per-app frontier wait limit is full.
+    FrontierCapacity,
 }

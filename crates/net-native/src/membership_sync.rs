@@ -128,7 +128,7 @@ pub async fn exchange<S: Store + Send + 'static>(
             crate::peer::validate_membership_page(&page)?;
             let expected = peer.clone();
             match store
-                .run(move |s| {
+                .run_notifying(true, move |s| {
                     s.transaction(|tx| {
                         let current = tx.peer(node)?.ok_or(harmion_node::Error::Unauthenticated)?;
                         if current.key != expected.key {

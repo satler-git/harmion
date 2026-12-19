@@ -228,6 +228,10 @@ capabilitiesはAPI版・対応操作・上限、permissionsは自分のgrantを�
 
 Rust SDK は型付き `Client::sync_status(Option<UpdateId>)`、CLI は `sync-status [--update UPDATE_ID]` を提供する。ローカル保存成功のreceiptとは独立した照会とする。
 
+### 同期フロンティア
+
+`POST /app/v1/frontier` は現時点のコミット済み受理ログ位置を不透明な144桁16進トークンで返し、`POST /app/v1/frontier-wait` はその位置までローカルが追いつくまで最大30秒待つ。いずれも Read を1つ以上持つアプリ資格情報で利用でき、新しい権限は追加しない。自ノードの旧 epoch は HTTP 409 `frontier_epoch_mismatch`、未知・退役 Peer は HTTP 404 `not_found`、待機上限超過は HTTP 429 `frontier_capacity` を返す。応答と詳細な受理条件は [frontier-api.md](frontier-api.md) を参照。
+
 ネイティブの管理者は `POST /app/v1/export` で固定時点の本文、属性・kind、競合候補、削除記録を取得できる。転送形式とCLI出力は [Export v1](../../contracts/export-v1.md) を参照。
 
 ## 5. Interpreter

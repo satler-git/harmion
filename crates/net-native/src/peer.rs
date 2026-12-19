@@ -201,7 +201,10 @@ async fn respond<S: Store + Send + 'static>(
     let synced = is_sync_command(&request.command);
     let handled = store
         .run_notifying(
-            matches!(&request.command, PeerCommand::Accept(_)),
+            matches!(
+                &request.command,
+                PeerCommand::Accept(_) | PeerCommand::MembershipAccept(_)
+            ),
             move |s| {
                 membership::handle(
                     s,

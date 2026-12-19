@@ -25,6 +25,7 @@
 | [architecture.md](core/architecture.md) | パッケージ構成と責務 | 設計 |
 | [domain.md](core/domain.md) | 内部表現・同期・競合の初期設計 | 設計 |
 | [app-api.md](core/app-api.md) | 取得・編集・購読・OAuth の契約 | 実装済み |
+| [frontier-api.md](core/frontier-api.md) | 同期フロンティアの取得と待機の契約 | 実装済み |
 | [membership.md](core/membership.md) | 参加・退役の設計判断 | 実装済み |
 | [owner-auth.md](core/owner-auth.md) | 所有者認証と R2 承認 | 実装済み（パスキー以降は設計） |
 | [owner-auth-memo.md](core/owner-auth-memo.md) | 所有者鍵・OS 鍵保管の将来案 | 記録（未実装の検討） |
