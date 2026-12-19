@@ -9,15 +9,15 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
-jni = "0.22.4"
-harmion-protocol = { path = "../protocol" }
-harmion-runtime = { path = "../runtime" }
-harmion-node = { path = "../node" }
-harmion-net-native = { path = "../net-native" }
-harmion-store-sqlite = { path = "../store-sqlite" }
+harmion-net-native.workspace = true
+harmion-node.workspace = true
+harmion-protocol.workspace = true
+harmion-runtime.workspace = true
+harmion-store-sqlite.workspace = true
+jni.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 
 # The JNI boundary is the only unsafe code in this crate: raw pointers and
 # exported symbols. Everything else stays safe.

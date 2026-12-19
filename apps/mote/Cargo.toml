@@ -6,17 +6,17 @@ license.workspace = true
 publish = false
 
 [dependencies]
-base64 = "0.22.1"
+base64.workspace = true
 clap.workspace = true
-harmion-client = { path = "../../crates/client" }
-harmion-local = { path = "../../crates/local" }
-mote-core = { path = "../../crates/mote-core" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
+harmion-client.workspace = true
+harmion-local.workspace = true
+mote-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
-time = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+time = { workspace = true, features = ["formatting", "local-offset", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 [lints]
 workspace = true

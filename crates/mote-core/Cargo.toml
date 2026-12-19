@@ -6,9 +6,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
-harmion-protocol = { path = "../protocol" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+harmion-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [lints]

@@ -10,11 +10,11 @@ name = "folio_core"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-uniffi = { version = "0.33", features = ["cli"] }
-harmion-wiki-core = { path = "../wiki-core" }
+harmion-wiki-core.workspace = true
+resvg.workspace = true
 thiserror.workspace = true
-resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
-tiny-skia = { version = "0.12.0", features = ["png-format"] }
+tiny-skia.workspace = true
+uniffi.workspace = true
 
 [[bin]]
 name = "uniffi-bindgen"

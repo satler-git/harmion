@@ -11,12 +11,12 @@ name = "wiki-gui"
 path = "src/main.rs"
 
 [dependencies]
-anti-webui = { git = "https://github.com/bea4dev/AntiWebUI", rev = "6908e3119db4ecf7080f57de59870e083f2cbc98", default-features = false, features = ["wayland", "x11", "svg", "svg-text", "code"] }
-anti-webui-symbols-outlined = { git = "https://github.com/bea4dev/AntiWebUI", rev = "6908e3119db4ecf7080f57de59870e083f2cbc98" }
-anti-webui-markdown = { git = "https://github.com/bea4dev/AntiWebUI", rev = "6908e3119db4ecf7080f57de59870e083f2cbc98", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-harmion-wiki-core = { path = "../../crates/wiki-core" }
+anti-webui = { workspace = true, features = ["wayland", "x11", "svg", "svg-text", "code"] }
+anti-webui-markdown.workspace = true
+anti-webui-symbols-outlined.workspace = true
+harmion-wiki-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

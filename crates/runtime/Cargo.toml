@@ -6,21 +6,21 @@ license.workspace = true
 publish = false
 
 [dependencies]
+futures-util.workspace = true
+harmion-domain.workspace = true
+harmion-local.workspace = true
+harmion-net-native.workspace = true
+harmion-node.workspace = true
+harmion-protocol.workspace = true
+harmion-store-sqlite.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tracing.workspace = true
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-harmion-domain = { path = "../domain" }
-harmion-protocol = { path = "../protocol" }
-harmion-node = { path = "../node" }
-harmion-store-sqlite = { path = "../store-sqlite" }
-harmion-net-native = { path = "../net-native" }
-harmion-local = { path = "../local" }
 
 [dev-dependencies]
-harmion-client = { path = "../client" }
+harmion-client.workspace = true
 
 [lints]
 workspace = true
