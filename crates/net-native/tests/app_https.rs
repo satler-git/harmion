@@ -63,11 +63,11 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     assert!(status.peers.is_empty());
     assert!(matches!(
         client.call("sync-status", &[0; 31]).await,
-        Err(harmion_client::Error::Http(400))
+        Err(error) if error.is_status(400)
     ));
     assert!(matches!(
         client.sync_status(Some(UpdateId([99; 32]))).await,
-        Err(harmion_client::Error::Http(404))
+        Err(error) if error.is_status(404)
     ));
     let content = ContentId([4; 32]);
     let request = SaveRequest {
@@ -103,21 +103,56 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     let tail = client.query_next(page.next.unwrap(), 1).await.unwrap();
     assert_eq!(tail.items[0]["content"]["id"], hex(&second.content_id.0));
     assert!(tail.next.is_none());
+    let typed_view = client.get_view(content).await.unwrap();
+    assert_eq!(typed_view.content.id, content);
+    assert_eq!(typed_view.content.body, "initial");
+    assert!(!typed_view.edit_token.is_none());
+    let display = client.get_view_read_only(content).await.unwrap();
+    assert_eq!(display.content.body, "initial");
+    assert!(display.edit_token.is_none());
+    let typed_receipt = client.save_result(&request).await.unwrap();
+    assert_eq!(
+        typed_receipt.update_id,
+        UpdateId(unhex(saved["update_id"].as_str().unwrap()).unwrap())
+    );
+    assert_eq!(typed_receipt.view.as_ref().unwrap().content.body, "initial");
+    let typed_page = client
+        .query_views(query::Condition::And(vec![]), 1)
+        .await
+        .unwrap();
+    assert_eq!(typed_page.items.len(), 1);
+    assert_eq!(typed_page.items[0].content.id, content);
+    let typed_tail = client
+        .query_views_next(typed_page.next.unwrap(), 1)
+        .await
+        .unwrap();
+    assert_eq!(typed_tail.items[0].content.id, second.content_id);
+    assert!(typed_tail.next.is_none());
+    let inspect = client.inspect(content).await.unwrap();
+    assert_eq!(inspect.view.content.id, content);
+    assert!(inspect.candidates.contains_key(&Field::Body));
+    assert!(!inspect.deleted);
+    let conflicts = client.conflicts(content).await.unwrap();
+    assert_eq!(conflicts.view.content.id, content);
     let changed = SaveRequest {
         command: Command::Create {
             fields: [(Field::Body, Value::Body("changed".into()))].into(),
         },
         ..request
     };
-    assert!(matches!(
-        client.save(&changed).await,
-        Err(harmion_client::Error::Http(409))
-    ));
+    let error = client.save(&changed).await.unwrap_err();
+    assert_eq!(error.status(), Some(409));
+    assert_eq!(
+        error.api_code(),
+        Some(&harmion_client::ApiErrorCode::RequestIdReuse)
+    );
     let wrong = Client::new(info.clone(), [99; 32]).unwrap();
-    assert!(matches!(
-        wrong.get(content).await,
-        Err(harmion_client::Error::Http(401))
-    ));
+    let error = wrong.get(content).await.unwrap_err();
+    assert_eq!(error.status(), Some(401));
+    assert_eq!(
+        error.api_code(),
+        Some(&harmion_client::ApiErrorCode::Unauthenticated)
+    );
     let mut wrong_pin = info.clone();
     wrong_pin.certificate = hex(TlsIdentity::generate().unwrap().certificate());
     assert!(matches!(
@@ -153,11 +188,11 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     .unwrap();
     assert!(matches!(
         reader.call("metrics", &[]).await,
-        Err(harmion_client::Error::Http(403))
+        Err(error) if error.is_status(403)
     ));
     assert!(matches!(
         reader.sync_status(None).await,
-        Err(harmion_client::Error::Http(403))
+        Err(error) if error.is_status(403)
     ));
     let saved_update = UpdateId(unhex(saved["update_id"].as_str().unwrap()).unwrap());
     let status = client.sync_status(Some(saved_update)).await.unwrap();
@@ -174,7 +209,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
             Ok(())
         })
         .await;
-    assert!(matches!(export, Err(harmion_client::Error::Http(403))));
+    assert!(matches!(export, Err(error) if error.is_status(403)));
     assert_eq!(export_records, 0);
     assert_eq!(
         reader.get(content).await.unwrap()["content"]["body"],
@@ -182,7 +217,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     );
     assert!(matches!(
         reader.save(&changed).await,
-        Err(harmion_client::Error::Http(403))
+        Err(error) if error.is_status(403)
     ));
     assert!(
         timeout(Duration::from_millis(50), store.local_save_notified())
@@ -192,7 +227,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     );
     assert!(matches!(
         reader.call("sync", &[7; 32]).await,
-        Err(harmion_client::Error::Http(403))
+        Err(error) if error.is_status(403)
     ));
     assert_eq!(capabilities["subscriptions"], true);
     let mut sub = reader
@@ -260,11 +295,11 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         .unwrap();
     assert!(matches!(
         reader.get(content).await,
-        Err(harmion_client::Error::Http(401))
+        Err(error) if error.is_status(401)
     ));
     assert!(matches!(
         reader.subscription_next(&mut sub).await,
-        Err(harmion_client::Error::Http(401))
+        Err(error) if error.is_status(401)
     ));
     assert!(sub.contents().is_none());
     let mut owner_sub = client
@@ -296,7 +331,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     for operation in ["conflicts", "inspect"] {
         assert!(matches!(
             client.call(operation, &oversized.0).await,
-            Err(harmion_client::Error::Http(413))
+            Err(error) if error.is_status(413)
         ));
     }
     let edit = SaveRequest {
@@ -323,7 +358,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         for operation in ["get", "conflicts", "inspect"] {
             assert!(matches!(
                 client.call(operation, &oversized.0).await,
-                Err(harmion_client::Error::Http(413))
+                Err(error) if error.is_status(413)
             ));
         }
     }
@@ -332,7 +367,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     assert_eq!(client.save(&edit).await.unwrap(), receipt);
     assert!(matches!(
         reader.get(oversized).await,
-        Err(harmion_client::Error::Http(401))
+        Err(error) if error.is_status(401)
     ));
     // The page edit and image creation share one receipt boundary. A rejected
     // descriptor must leave the previous body intact, and replay is harmless.
@@ -437,7 +472,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     );
     assert!(matches!(
         writer.call("original-commit", &missing_batch).await,
-        Err(harmion_client::Error::Http(409))
+        Err(error) if error.is_status(409)
     ));
     assert_eq!(writer.open_original(image).await.unwrap(), bytes);
     let mut create = decode_save_request(&descriptor).unwrap();
@@ -465,7 +500,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     writer.save(&copied).await.unwrap();
     assert!(matches!(
         writer.open_original(copied.content_id).await,
-        Err(harmion_client::Error::Http(404))
+        Err(error) if error.is_status(404)
     ));
     let mut original = None;
     client
@@ -518,7 +553,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     stale_batch.extend(encode_save_request(&stale).unwrap());
     assert!(matches!(
         writer.call("original-commit", &stale_batch).await,
-        Err(harmion_client::Error::Http(400))
+        Err(error) if error.is_status(400)
     ));
     assert_eq!(
         client.get(content).await.unwrap()["content"],
@@ -778,14 +813,14 @@ async fn exercise_save_batch(client: &Client, admin: &Client) {
     assert!(encode_save_batch(&oversized_record).unwrap().len() <= MAX_RECORD_BYTES);
     assert!(matches!(
         client.save_batch(&oversized_record).await,
-        Err(harmion_client::Error::Http(413))
+        Err(error) if error.is_status(413)
     ));
     let high = admin.sync_status(None).await.unwrap().local_high;
     assert!(matches!(
         client
             .call("save-batch", &encode_save_batch(&request).unwrap())
             .await,
-        Err(harmion_client::Error::Http(409))
+        Err(error) if error.is_status(409)
     ));
     assert!(admin.get(copy).await.is_err());
     assert_eq!(admin.sync_status(None).await.unwrap().local_high, high);
@@ -834,7 +869,7 @@ async fn exercise_save_batch(client: &Client, admin: &Client) {
         client
             .call("save-batch", &encode_save_batch(&request).unwrap())
             .await,
-        Err(harmion_client::Error::Http(409))
+        Err(error) if error.is_status(409)
     ));
     let delete = SaveBatch {
         request_id: RequestId([216; 32]),
@@ -1009,7 +1044,7 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
     assert_eq!(client.search_next(first_cursor, 10).await.unwrap(), tail);
     assert!(matches!(
         client.search_next(SearchCursor([9; 32]), 10).await,
-        Err(harmion_client::Error::Http(410))
+        Err(error) if error.is_status(410)
     ));
 
     // Case folding through the HTTP path.
@@ -1031,7 +1066,7 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
         wrong
             .search("alpha", None, query::Condition::And(vec![]), 10)
             .await,
-        Err(harmion_client::Error::Http(401))
+        Err(error) if error.is_status(401)
     ));
     let reader_issued = client
         .call(
@@ -1065,7 +1100,7 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
     assert_eq!(reader_page.items.len(), 2);
     let foreign = reader.search_next(first_cursor, 10).await;
     assert!(
-        matches!(foreign, Err(harmion_client::Error::Http(410))),
+        matches!(foreign, Err(ref error) if error.is_status(410)),
         "foreign cursor result: {foreign:?}"
     );
     let writer_issued = client
@@ -1096,43 +1131,43 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
         writer
             .search("alpha", None, query::Condition::And(vec![]), 10)
             .await,
-        Err(harmion_client::Error::Http(403))
+        Err(error) if error.is_status(403)
     ));
 
     // Request validation and malformed codec input.
     assert!(matches!(
         client.call("search", &[0]).await,
-        Err(harmion_client::Error::Http(400))
+        Err(error) if error.is_status(400)
     ));
     assert!(matches!(
         client
             .search("   ", None, query::Condition::And(vec![]), 10)
             .await,
-        Err(harmion_client::Error::Http(400))
+        Err(error) if error.is_status(400)
     ));
     assert!(matches!(
         client
             .search("alpha", Some(&[]), query::Condition::And(vec![]), 10)
             .await,
-        Err(harmion_client::Error::Http(400))
+        Err(error) if error.is_status(400)
     ));
     assert!(matches!(
         client
             .search("alpha", None, query::Condition::And(vec![]), 0)
             .await,
-        Err(harmion_client::Error::Http(400))
+        Err(error) if error.is_status(400)
     ));
     assert!(matches!(
         client
             .search("alpha", None, query::Condition::And(vec![]), 33)
             .await,
-        Err(harmion_client::Error::Http(400))
+        Err(error) if error.is_status(400)
     ));
     assert!(matches!(
         client
             .search(&"a".repeat(1025), None, query::Condition::And(vec![]), 10)
             .await,
-        Err(harmion_client::Error::Http(400))
+        Err(error) if error.is_status(400)
     ));
     assert!(matches!(
         client
@@ -1146,7 +1181,7 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
                 10
             )
             .await,
-        Err(harmion_client::Error::Http(400))
+        Err(error) if error.is_status(400)
     ));
     let mut unique_fields = Vec::new();
     for index in 0..=16 {
@@ -1164,7 +1199,7 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
                 10
             )
             .await,
-        Err(harmion_client::Error::Http(400))
+        Err(error) if error.is_status(400)
     ));
     for bad in [
         SearchField::Attribute {
@@ -1180,7 +1215,7 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
             client
                 .search("alpha", Some(&[bad]), query::Condition::And(vec![]), 10)
                 .await,
-            Err(harmion_client::Error::Http(400))
+            Err(error) if error.is_status(400)
         ));
     }
     // Duplicate fields are removed before the 16-field limit is checked.
@@ -1230,7 +1265,7 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
         client
             .search(&"ab".repeat(100), None, query::Condition::And(vec![]), 10)
             .await,
-        Err(harmion_client::Error::Http(429))
+        Err(error) if error.is_status(429)
     ));
 
     // Fixed-session capacity maps to 429 search_capacity.
@@ -1241,7 +1276,7 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
             .await
         {
             Ok(_) => {}
-            Err(harmion_client::Error::Http(429)) => {
+            Err(error) if error.is_status(429) => {
                 capacity_seen = true;
                 break;
             }

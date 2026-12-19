@@ -323,7 +323,9 @@ pub async fn send(
                 record(&journal, None)?;
                 return Ok(Some(0));
             }
-            Err(harmion_client::Error::Http(400 | 403 | 404 | 409 | 410 | 413)) => {
+            Err(harmion_client::Error::Api(api))
+                if matches!(api.status, 400 | 403 | 404 | 409 | 410 | 413) =>
+            {
                 record(&journal, None)?;
                 return Err("Wiki へ保存できませんでした。選択内容と権限を確認してください".into());
             }

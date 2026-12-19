@@ -1,4 +1,4 @@
-use harmion_client::{Client, Error, SshSigner};
+use harmion_client::{Client, SshSigner};
 use harmion_domain::*;
 use harmion_net_native::{SharedStore, SystemHost, app, tls::TlsIdentity};
 use harmion_node::{
@@ -79,7 +79,7 @@ async fn owner_enrollment_requires_a_node_verified_assertion() {
     let body = serde_json::to_vec(&json!({"public_key": backup, "label": "backup"})).unwrap();
     assert!(matches!(
         client.call("owner-enroll", &body).await,
-        Err(Error::Http(403))
+        Err(error) if error.is_status(403)
     ));
 
     let signer = SshSigner::new(keys.join("primary.pub"));
@@ -99,14 +99,14 @@ async fn owner_enrollment_requires_a_node_verified_assertion() {
         client
             .call_owner("owner-enroll", &body, None, None, &outsider)
             .await,
-        Err(Error::Http(403))
+        Err(error) if error.is_status(403)
     ));
 
     // Rotating the recovery code needs the owner assertion and invalidates the
     // code shown at enrollment.
     assert!(matches!(
         client.call("owner-rotate-recovery", &[]).await,
-        Err(Error::Http(403))
+        Err(error) if error.is_status(403)
     ));
     let rotated = client
         .call_owner("owner-rotate-recovery", &[], None, None, &signer)
@@ -120,7 +120,7 @@ async fn owner_enrollment_requires_a_node_verified_assertion() {
     .unwrap();
     assert!(matches!(
         client.call("owner-recover", &old_body).await,
-        Err(Error::Http(403))
+        Err(error) if error.is_status(403)
     ));
     let new_body = serde_json::to_vec(
         &json!({"recovery_code": new_code.clone(), "public_key": recovered_key}),

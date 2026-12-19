@@ -79,7 +79,7 @@ fn failure(error: &harmion_client::Error) -> String {
         E::InvalidResponse => "invalid_response".to_owned(),
         E::Transport => "transport".to_owned(),
         E::Timeout => "timeout".to_owned(),
-        E::Http(status) => format!("http_{status}"),
+        E::Api(api) => format!("http_{}", api.status),
         E::OAuth(code) => format!("oauth_{code}"),
         E::ProviderAttachRejected { code } => format!("provider_rejected_{code}"),
         E::Signer(_) => "signer".to_owned(),

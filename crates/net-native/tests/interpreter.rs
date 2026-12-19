@@ -430,7 +430,7 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
     };
     let invoke = provider.read_json().await;
     let timed_out = call_task.await.unwrap();
-    assert!(matches!(timed_out, Err(harmion_client::Error::Http(504))));
+    assert!(matches!(timed_out, Err(error) if error.is_status(504)));
     let cancel = provider.read_json().await;
     assert_eq!(cancel["method"], RPC_CANCEL);
     assert_eq!(cancel["params"]["invocation_id"], invoke["id"]);
@@ -449,7 +449,7 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
     assert_eq!(canceled["canceled"], true);
     assert!(matches!(
         call_task.await.unwrap(),
-        Err(harmion_client::Error::Http(409))
+        Err(error) if error.is_status(409)
     ));
     let cancel = provider.read_json().await;
     assert_eq!(cancel["method"], RPC_CANCEL);
@@ -486,14 +486,14 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
         .unwrap();
     assert!(matches!(
         call_task.await.unwrap(),
-        Err(harmion_client::Error::Http(503))
+        Err(error) if error.is_status(503)
     ));
     provider.read_close().await;
     drop(provider);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(matches!(
         caller_client.call("interpreter-call", &body).await,
-        Err(harmion_client::Error::Http(503))
+        Err(error) if error.is_status(503)
     ));
 
     let (provider, attached) = connect_provider(

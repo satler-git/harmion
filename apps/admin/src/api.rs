@@ -58,7 +58,7 @@ impl<'a> Caller<'a> {
                     status = 403,
                     "owner assertion required but no signer configured"
                 );
-                return Err(Error::Http(403));
+                return Err(Error::api_status(403));
             };
             self.client
                 .call_owner(operation, body, target, Some(self.session), signer)
@@ -77,7 +77,7 @@ impl<'a> Caller<'a> {
                     status = 403,
                     "owner assertion required but no signer configured"
                 );
-                return Err(Error::Http(403));
+                return Err(Error::api_status(403));
             };
             let challenge = self
                 .client
@@ -673,7 +673,7 @@ fn id(input: &str) -> Result<[u8; 32], StatusCode> {
 fn remote(error: Error) -> StatusCode {
     match error {
         Error::InvalidRequest => StatusCode::BAD_REQUEST,
-        Error::Http(status) => StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+        Error::Api(api) => StatusCode::from_u16(api.status).unwrap_or(StatusCode::BAD_GATEWAY),
         Error::Timeout => StatusCode::GATEWAY_TIMEOUT,
         Error::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             StatusCode::CONFLICT

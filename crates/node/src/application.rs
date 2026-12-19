@@ -518,6 +518,8 @@ fn save_response(
             .unwrap_or_default(),
         deletion_conflict: view.as_ref().is_some_and(|view| view.deletion_conflict),
         view,
+        view_error: None,
+        conflicts_omitted: false,
     })
 }
 

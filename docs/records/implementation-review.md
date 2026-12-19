@@ -787,3 +787,13 @@ HUD は詳細フッター・処理シート・コマンドメニューに「画�
 HUD の画像コピーが `image/jpeg` のまま `wl-copy` に渡していたため、Firefox の貼り付けでは画像が Web コンテンツに現れなかった。クリップボードへは PNG に変換して渡すようにした。PNG 以外は再エンコードし、HEIC / AVIF は ImageMagick、長辺は 4096 px に収める。ハッシュ検証は元の原本に対して続ける。[photos.rs](../../apps/mote-hud/src/photos.rs)・[hud.md](../apps/mote/hud.md#42-詳細720800)
 
 検証: `cargo test -p mote-hud`（27件）、`cargo clippy -p mote-hud --all-targets -- -D warnings`。写真付き Capture の詳細から `y` で `image/png` の 1080×2340（447,540 bytes）が取れ、Firefox の貼り付けテストページで `types: ["Files"]` / `file:image/png` として貼れることを確認した。
+
+## 2026-12-20 — harmion-client の App API 追従
+
+App API に追加された同期フロンティアと、クライアントのエラー・型付き結果をそろえた。
+
+- protocol に `frontier` の wire 型（`Frontier`、`FrontierWaitRequest`、`FrontierWait`）と厳密なJSON符号化・復号を追加し、node のフロンティア実装を protocol の型へ寄せた。Rust SDK に `Client::frontier()` と `Client::frontier_wait(&Frontier, Option<u64>)` を追加し、`FrontierWait::ACCEPTED` / `TIMED_OUT` を返す。[frontier.rs](../../crates/protocol/src/frontier.rs)・[frontier.rs](../../crates/client/src/frontier.rs)
+- `Error::Http(u16)` を `Error::Api(ApiError)` に置き換えた。`ApiError` は HTTP ステータス、本文の `error` コード（`ApiErrorCode`、未知コードは `Other`）、一括保存の `index`、応答本文を保持し、`Error::status()`・`Error::api_code()`・`ApiError::json()` で確認できる。失敗した App API 応答の本文を失わないよう呼び出し元を移行した。[error.rs](../../crates/client/src/error.rs)
+- `ReadView`・`SaveResult`・`ConflictView` にJSONからの復号を追加し、`Client::get_view`・`get_view_read_only`・`save_result`・`query_views*`・`conflicts`・`inspect` を追加した。旧ノードの欠落 `body_update_id` は `None`、表示専用ビューの欠落 `edit_token` は `EditToken::none()`、receipt の `view_error` / `conflicts_omitted` も保持する。既存の `call` / `get` / `save` / `query` は JSON 値を返す経路として残した。[app_view.rs](../../crates/protocol/src/app_view.rs)・[view.rs](../../crates/client/src/view.rs)
+- 監査: App API のうち `conflicts`・`inspect` はクライアントの型付きメソッドが無かったため追加した。`original-prepare` / `original-commit`、`identity` / `capabilities`、管理操作は引き続き汎用 `call` 経由で利用できる（Android FFI のエラーコード `http_<status>` は維持）。
+- 検証: `cargo fmt --all -- --check`、`cargo clippy -p harmion-protocol -p harmion-client -p harmion-node -p harmion-net-native -p harmion-sdk-native -p mote -p mote-hud -p harmion-wiki-server -p harmion-admin --all-targets --offline -- -D warnings -A deprecated`、`cargo test -p harmion-protocol -p harmion-client -p harmion-node -p harmion-net-native -p harmion-sdk-native -p mote -p mote-hud -p harmion-wiki-server -p harmion-admin --offline` が成功。frontier 統合テストで型付き取得・待機と `frontier_epoch_mismatch` / `not_found` / `frontier_capacity` などのコード保持を、App HTTPS テストで型付き get/save/query/conflicts/inspect を確認した。

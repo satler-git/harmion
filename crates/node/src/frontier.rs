@@ -8,55 +8,11 @@ use crate::{
     access::{Credential, authenticate_with_expiry},
     storage::{Store, Transaction},
 };
-use harmion_domain::NodeId;
-use harmion_protocol::{AppId, LogEpoch, hex, unhex};
-
-pub const TOKEN_BYTES: usize = 72;
-pub const TOKEN_HEX_BYTES: usize = TOKEN_BYTES * 2;
-pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
-pub const MAX_TIMEOUT_MS: u64 = 30_000;
-/// Process-wide concurrent waits. Waits hold no DB transaction or lock.
-pub const MAX_WAITERS: usize = 64;
-pub const MAX_WAITERS_PER_APP: usize = 8;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Frontier {
-    pub node: NodeId,
-    pub epoch: LogEpoch,
-    pub high: u64,
-}
-
-impl Frontier {
-    pub fn new(node: NodeId, epoch: LogEpoch, high: u64) -> Self {
-        Self { node, epoch, high }
-    }
-
-    pub fn encode_hex(&self) -> String {
-        let mut bytes = [0_u8; TOKEN_BYTES];
-        bytes[..32].copy_from_slice(&self.node.0);
-        bytes[32..64].copy_from_slice(&self.epoch.0);
-        bytes[64..].copy_from_slice(&self.high.to_be_bytes());
-        hex(&bytes)
-    }
-
-    /// Strictly accepts exactly 144 lowercase hexadecimal characters.
-    pub fn parse_hex(text: &str) -> Result<Self, Error> {
-        if text.len() != TOKEN_HEX_BYTES {
-            return Err(Error::InvalidRequest);
-        }
-        let bytes = unhex::<TOKEN_BYTES>(text).map_err(|_| Error::InvalidRequest)?;
-        let mut node = [0_u8; 32];
-        let mut epoch = [0_u8; 32];
-        node.copy_from_slice(&bytes[..32]);
-        epoch.copy_from_slice(&bytes[32..64]);
-        let high = u64::from_be_bytes(bytes[64..].try_into().map_err(|_| Error::InvalidRequest)?);
-        Ok(Self {
-            node: NodeId(node),
-            epoch: LogEpoch(epoch),
-            high,
-        })
-    }
-}
+use harmion_protocol::AppId;
+pub use harmion_protocol::frontier::{
+    DEFAULT_TIMEOUT_MS, Frontier, MAX_TIMEOUT_MS, MAX_WAITERS, MAX_WAITERS_PER_APP, TOKEN_BYTES,
+    TOKEN_HEX_BYTES,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -156,7 +112,7 @@ fn require_read(grants: &crate::access::Grants) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harmion_domain::NodeId;
+    use harmion_protocol::{LogEpoch, domain::NodeId};
 
     #[test]
     fn frontier_wire_format_is_exact_big_endian_lowercase_hex() {
@@ -183,7 +139,7 @@ mod tests {
         ] {
             assert!(matches!(
                 Frontier::parse_hex(&bad),
-                Err(Error::InvalidRequest)
+                Err(harmion_protocol::CodecError::InvalidHex)
             ));
         }
     }

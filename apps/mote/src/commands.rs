@@ -324,7 +324,7 @@ pub(super) async fn search_all_ids(
             match page.next {
                 Some(cursor) => match client.search_next(cursor, PAGE).await {
                     Ok(next) => page = next,
-                    Err(harmion_client::Error::Http(410)) if !restarted => {
+                    Err(harmion_client::Error::Api(api)) if api.status == 410 && !restarted => {
                         restarted = true;
                         continue 'search;
                     }
@@ -589,7 +589,7 @@ pub(super) async fn fetch_all(
                     Ok(next) => page = next,
                     // Query cursors live for five minutes. If a long scan
                     // outlives one, restart from a fresh fixed snapshot once.
-                    Err(harmion_client::Error::Http(410)) if !restarted => {
+                    Err(harmion_client::Error::Api(api)) if api.status == 410 && !restarted => {
                         restarted = true;
                         continue 'pages;
                     }

@@ -3,9 +3,9 @@ use crate::{Error, SharedStore, SystemHost};
 use harmion_node::{
     access::Credential,
     application::Host,
-    frontier::{self, Frontier, MAX_TIMEOUT_MS, MAX_WAITERS, MAX_WAITERS_PER_APP, Status},
+    frontier::{self, DEFAULT_TIMEOUT_MS, Frontier, MAX_WAITERS, MAX_WAITERS_PER_APP, Status},
 };
-use harmion_protocol::AppId;
+use harmion_protocol::{AppId, frontier::FrontierWaitRequest};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -67,18 +67,6 @@ impl Drop for Waiter {
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WaitRequest {
-    frontier: String,
-    #[serde(default = "default_timeout")]
-    timeout_ms: u64,
-}
-
-fn default_timeout() -> u64 {
-    frontier::DEFAULT_TIMEOUT_MS
-}
-
 fn invalid() -> Error {
     harmion_node::Error::InvalidRequest.into()
 }
@@ -107,12 +95,10 @@ pub(crate) async fn wait<S: harmion_node::storage::Store + Send + 'static>(
     body: &[u8],
     permit: OwnedSemaphorePermit,
 ) -> Result<Json, Error> {
-    let request: WaitRequest = serde_json::from_slice(body).map_err(|_| invalid())?;
-    if request.timeout_ms > MAX_TIMEOUT_MS {
-        return Err(invalid());
-    }
-    let target = Frontier::parse_hex(&request.frontier)?;
-    let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
+    let request = FrontierWaitRequest::decode_json(body).map_err(|_| invalid())?;
+    let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    let target = request.frontier;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     // Subscribe before sampling so a commit between check and sleep is observed.
     let mut changes = store.changes.subscribe();
     let first = {
@@ -124,7 +110,7 @@ pub(crate) async fn wait<S: harmion_node::storage::Store + Send + 'static>(
     if first.status == Status::Accepted {
         return Ok(accepted());
     }
-    if request.timeout_ms == 0 {
+    if timeout_ms == 0 {
         return Ok(timed_out());
     }
     let _slot = match service.acquire(first.app) {
@@ -146,7 +132,7 @@ pub(crate) async fn wait<S: harmion_node::storage::Store + Send + 'static>(
     let mut expires_at = first.expires_at;
     loop {
         if Instant::now() >= deadline {
-            return finish(&store, &credential, &target).await;
+            return finish(store, &credential, &target).await;
         }
         let wake = next_wake(expires_at, deadline);
         tokio::select! {
@@ -257,20 +243,24 @@ mod tests {
             harmion_protocol::LogEpoch([2; 32]),
             1,
         );
-        let valid = format!(r#"{{"frontier":"{}","timeout_ms":0}}"#, token.encode_hex());
-        assert!(serde_json::from_str::<WaitRequest>(&valid).is_ok());
+        let encoded = FrontierWaitRequest {
+            frontier: token,
+            timeout_ms: Some(0),
+        }
+        .encode_json()
+        .unwrap();
+        assert!(FrontierWaitRequest::decode_json(&encoded).is_ok());
         let unknown = format!(
             r#"{{"frontier":"{}","timeout_ms":0,"extra":1}}"#,
             token.encode_hex()
         );
-        assert!(serde_json::from_str::<WaitRequest>(&unknown).is_err());
+        assert!(FrontierWaitRequest::decode_json(unknown.as_bytes()).is_err());
         let negative = format!(r#"{{"frontier":"{}","timeout_ms":-1}}"#, token.encode_hex());
-        assert!(serde_json::from_str::<WaitRequest>(&negative).is_err());
+        assert!(FrontierWaitRequest::decode_json(negative.as_bytes()).is_err());
         let too_large = format!(
             r#"{{"frontier":"{}","timeout_ms":30001}}"#,
             token.encode_hex()
         );
-        let parsed = serde_json::from_str::<WaitRequest>(&too_large).unwrap();
-        assert!(parsed.timeout_ms > MAX_TIMEOUT_MS);
+        assert!(FrontierWaitRequest::decode_json(too_large.as_bytes()).is_err());
     }
 }

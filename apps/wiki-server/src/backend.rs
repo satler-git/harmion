@@ -453,7 +453,7 @@ impl NodeAdapter {
                 let code = if matches!(
                     error,
                     ClientError::OAuth(ref code) if code == "invalid_grant"
-                ) || matches!(error, ClientError::Http(400))
+                ) || error.is_status(400)
                 {
                     401
                 } else {
@@ -551,35 +551,37 @@ fn parse_32(value: &str) -> RpcResult<[u8; 32]> {
 
 fn map_client_error(error: ClientError, dir: &Path) -> RpcError {
     match error {
-        ClientError::Http(401) => RpcError::new(
+        ClientError::Api(api) if api.status == 401 => RpcError::new(
             401,
             format!(
                 "node credentials expired or were revoked; run `wiki-server connect --node {}` again",
                 dir.display()
             ),
         ),
-        ClientError::Http(403) => RpcError::new(
+        ClientError::Api(api) if api.status == 403 => RpcError::new(
             403,
             "the node denied this write; the app grant or kind Write permission is missing",
         ),
-        ClientError::Http(409) => RpcError::new(
+        ClientError::Api(api) if api.status == 409 => RpcError::new(
             409,
             "the node rejected the save (request_id reuse or a conflicting edit)",
         ),
-        ClientError::Http(410) => RpcError::new(
+        ClientError::Api(api) if api.status == 410 => RpcError::new(
             410,
             "the node edit token expired; reload the Content and retry",
         ),
-        ClientError::Http(413) => RpcError::new(
+        ClientError::Api(api) if api.status == 413 => RpcError::new(
             413,
             "the node rejected the Content: it exceeds the 1 MiB record limit",
         ),
-        ClientError::Http(429) => {
+        ClientError::Api(api) if api.status == 429 => {
             RpcError::new(429, "the node is at capacity; retry the operation shortly")
         }
-        ClientError::Http(404) => RpcError::new(404, "the node Content was not found"),
-        ClientError::Http(status) => {
-            RpcError::new(502, format!("node App API returned HTTP {status}"))
+        ClientError::Api(api) if api.status == 404 => {
+            RpcError::new(404, "the node Content was not found")
+        }
+        ClientError::Api(api) => {
+            RpcError::new(502, format!("node App API returned HTTP {}", api.status))
         }
         ClientError::Timeout | ClientError::Transport => {
             RpcError::new(503, "the node is unreachable")
@@ -744,11 +746,26 @@ mod tests {
     #[test]
     fn maps_explicit_http_failures_without_leaking_tokens() {
         let dir = Path::new("/tmp/node");
-        assert_eq!(map_client_error(ClientError::Http(403), dir).code, 403);
-        assert_eq!(map_client_error(ClientError::Http(410), dir).code, 410);
-        assert_eq!(map_client_error(ClientError::Http(413), dir).code, 413);
-        assert_eq!(map_client_error(ClientError::Http(429), dir).code, 429);
-        assert_eq!(map_client_error(ClientError::Http(401), dir).code, 401);
+        assert_eq!(
+            map_client_error(ClientError::api_status(403), dir).code,
+            403
+        );
+        assert_eq!(
+            map_client_error(ClientError::api_status(410), dir).code,
+            410
+        );
+        assert_eq!(
+            map_client_error(ClientError::api_status(413), dir).code,
+            413
+        );
+        assert_eq!(
+            map_client_error(ClientError::api_status(429), dir).code,
+            429
+        );
+        assert_eq!(
+            map_client_error(ClientError::api_status(401), dir).code,
+            401
+        );
         let error = map_client_error(ClientError::Transport, dir);
         assert_eq!(error.code, 503);
         assert!(!error.message.contains("1111"));

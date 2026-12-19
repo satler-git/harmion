@@ -241,7 +241,7 @@ async fn provider_sdk_attaches_invokes_and_observes_timeout_cancel() {
     ));
     assert!(matches!(
         task.await.unwrap(),
-        Err(harmion_client::Error::Http(504))
+        Err(error) if error.is_status(504)
     ));
     sdk.close().await.unwrap();
     stop.send(true).unwrap();

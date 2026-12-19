@@ -185,7 +185,7 @@ impl Client {
             .call("resume", &encode_resume(request.0.id, request.0.cursor))
             .await;
         let result = response.and_then(|value| request.0.apply(value));
-        if matches!(result, Err(Error::Http(401))) {
+        if matches!(&result, Err(error) if error.is_status(401)) {
             request.0.end();
         }
         if result.is_ok() {

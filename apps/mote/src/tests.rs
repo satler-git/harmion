@@ -47,14 +47,16 @@ fn token_validation_rejects_empty_and_short_values() {
 #[test]
 fn maps_http_failures_to_exit_codes() {
     assert_eq!(
-        exit_code(&Error::Client(harmion_client::Error::Http(404))),
+        exit_code(&Error::Client(harmion_client::Error::api_status(404))),
         3
     );
     assert_eq!(
-        exit_code(&Error::Client(harmion_client::Error::Http(401))),
+        exit_code(&Error::Client(harmion_client::Error::api_status(401))),
         5
     );
-    assert!(render_error(&Error::Client(harmion_client::Error::Http(410))).contains("expired"));
+    assert!(
+        render_error(&Error::Client(harmion_client::Error::api_status(410))).contains("expired")
+    );
 }
 
 #[test]

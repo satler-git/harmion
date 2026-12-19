@@ -13,9 +13,11 @@ pub mod websocket;
 pub use json::{decode_app_json, decode_app_json_strict};
 mod discovery;
 pub mod export;
+pub mod frontier;
 pub use app_view::{
-    ConflictView, ReadView, SaveResult, conflict_view_json, conflict_view_size, read_view_json,
-    read_view_size, save_result_json, snapshot_conflict_view_size, snapshot_read_view_size,
+    ConflictView, ReadView, SaveResult, conflict_view_json, conflict_view_size,
+    decode_conflict_view, decode_read_view, decode_save_result, read_view_json, read_view_size,
+    save_result_json, snapshot_conflict_view_size, snapshot_read_view_size,
 };
 pub use discovery::{
     ChangeGrantsRequest, ConnectionInfo, FilterSpec, GrantSpec, IssueAppRequest,

@@ -1,7 +1,7 @@
 # App APIの契約
 
 状態: 実装済み（契約）/ 対象: App API（native HTTPS）
-最終更新: 2026-12-19
+最終更新: 2026-12-20
 正となる実装: [crates/net-native/src/app.rs](../../crates/net-native/src/app.rs)、[crates/protocol](../../crates/protocol)
 
 現在のnative実装では、証明書を固定したloopback HTTPSの`POST /app/v1/{operation}`を使う。保存要求はHRQ-v1（32バイトトークン）またはHRQ-v2（可変長トークン）で、返却値は明示的なJSON view。App APIはHostを検査しOrigin付き要求を拒否する。ブラウザで行うOAuth認可には専用のHTTPS入口を使う。有効にしたノードのcapabilitiesは `oauth: true` と `oauth_origin` を返す。
@@ -233,6 +233,14 @@ Rust SDK は型付き `Client::sync_status(Option<UpdateId>)`、CLI は `sync-st
 ### 同期フロンティア
 
 `POST /app/v1/frontier` は現時点のコミット済み受理ログ位置を不透明な144桁16進トークンで返し、`POST /app/v1/frontier-wait` はその位置までローカルが追いつくまで最大30秒待つ。いずれも Read を1つ以上持つアプリ資格情報で利用でき、新しい権限は追加しない。自ノードの旧 epoch は HTTP 409 `frontier_epoch_mismatch`、未知・退役 Peer は HTTP 404 `not_found`、待機上限超過は HTTP 429 `frontier_capacity` を返す。応答と詳細な受理条件は [frontier-api.md](frontier-api.md) を参照。
+
+Rust SDK は `Client::frontier()` と `Client::frontier_wait(&Frontier, Option<u64>)` を提供する。待機の `timeout_ms` 省略は10秒、`Some(0)` は即時確認、上限は30秒。結果は `FrontierWait::ACCEPTED` または `FrontierWait::TIMED_OUT` で、トークンは `harmion_client::Frontier`（protocol の `frontier::Frontier`）として扱う。
+
+### Rust SDKのエラーと型付きビュー
+
+非200の App API 応答は `Error::Api(ApiError)` として保持する。`ApiError` は HTTP ステータス、本文の `error` コード（既知コードは `ApiErrorCode`、未知は `ApiErrorCode::Other(String)`）、一括保存の `index`、応答本文のバイト列を持つ。`Error::status()`・`Error::api_code()`・`ApiError::json()` で検査でき、`Error::Http(u16)` のように本文のコードを失わない。
+
+`Client::get_view` と `Client::get_view_read_only` は protocol の `ReadView`、`Client::save_result` は `SaveResult`、`Client::query_views*` は `ViewPage` を返す。`Client::conflicts` と `Client::inspect` は `ConflictView` を返す。`ReadView` で省略された `edit_token` は `EditToken::none()`、旧ノードが返さない `body_update_id` は `None` になり、保存 receipt の `view_error`・`conflicts_omitted` も保持する。既存の `call`・`get`・`save`・`query` は JSON をそのまま返す経路として残る。
 
 ネイティブの管理者は `POST /app/v1/export` で固定時点の本文、属性・kind、競合候補、削除記録を取得できる。転送形式とCLI出力は [Export v1](../../contracts/export-v1.md) を参照。
 

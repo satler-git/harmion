@@ -488,7 +488,7 @@ async fn streaming_input_is_ordered_bounded_and_compatible_with_legacy_calls() {
     assert_eq!(ended["error"]["code"], "stream_not_found");
     assert!(matches!(
         caller_client.call("interpreter-call-stream", b"{").await,
-        Err(harmion_client::Error::Http(400))
+        Err(error) if error.is_status(400)
     ));
 
     // Invocation timeout applies after the upload ends; the Provider receives
@@ -526,7 +526,7 @@ async fn streaming_input_is_ordered_bounded_and_compatible_with_legacy_calls() {
     assert_eq!(provider.read_json().await["method"], RPC_INVOKE_END);
     assert!(matches!(
         timeout_task.await.unwrap(),
-        Err(harmion_client::Error::Http(504))
+        Err(error) if error.is_status(504)
     ));
     let cancel = provider.read_json().await;
     assert_eq!(cancel["method"], RPC_CANCEL);

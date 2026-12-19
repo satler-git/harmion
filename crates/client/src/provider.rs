@@ -107,7 +107,7 @@ impl ProviderClient {
             .map_err(|_| Error::Timeout)?
             .map_err(|_| Error::Transport)?;
         if response.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
-            return Err(Error::Http(response.status().as_u16()));
+            return Err(crate::api_error(response).await);
         }
         if response
             .headers()
@@ -419,10 +419,10 @@ impl ProviderClient {
     }
 }
 fn retryable(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Transport | Error::Timeout | Error::Http(429 | 503)
-    )
+    matches!(error, Error::Transport | Error::Timeout)
+        || error
+            .status()
+            .is_some_and(|status| matches!(status, 429 | 503))
 }
 
 fn decode_invocation(id: &Json) -> Result<InvocationId, Error> {

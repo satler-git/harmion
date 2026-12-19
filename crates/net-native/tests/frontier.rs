@@ -1,4 +1,4 @@
-use harmion_client::{Client, Error as ClientError};
+use harmion_client::{ApiErrorCode, Client, FrontierWait};
 use harmion_domain::*;
 use harmion_net_native::{SharedStore, SystemHost, app, peer, tls::TlsIdentity};
 use harmion_node::{
@@ -279,17 +279,30 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
     assert_eq!(initial.node, node.identity.node);
     assert_eq!(initial.epoch, node.identity.epoch);
     assert_eq!(initial.high, 0);
+    assert_eq!(client.frontier().await.unwrap(), initial);
     // The body is not accepted for `/frontier`.
     assert!(matches!(
         client.call("frontier", b"{}").await,
-        Err(ClientError::Http(400))
+        Err(error) if error.is_status(400)
     ));
     // A zero-high frontier is immediately accepted even without a peer.
     let empty = Frontier::new(NodeId([9; 32]), LogEpoch([9; 32]), 0);
     assert_wait(&client, wait_body(&empty, None), true).await;
+    assert_eq!(
+        client.frontier_wait(&empty, None).await.unwrap(),
+        FrontierWait::ACCEPTED
+    );
     // Default timeout is 10000; timeout_ms 0 is an immediate check.
     let future = Frontier::new(initial.node, initial.epoch, 1);
     assert_wait(&client, wait_body(&future, Some(0)), false).await;
+    assert_eq!(
+        client.frontier_wait(&future, Some(0)).await.unwrap(),
+        FrontierWait::TIMED_OUT
+    );
+    assert!(matches!(
+        client.frontier_wait(&future, Some(30_001)).await,
+        Err(harmion_client::Error::InvalidRequest)
+    ));
     // Omitting timeout_ms defaults to 10000 and still works for an accepted target.
     assert_wait(&client, wait_body(&initial, None), true).await;
 
@@ -326,12 +339,13 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
     // Own old epoch cannot be reached; unknown peers are 404.
     let old_epoch = Frontier::new(after.node, LogEpoch([77; 32]), 1);
     let admin_bytes = *node.admin.expose_bytes();
-    assert!(matches!(
-        client
-            .call("frontier-wait", &wait_body(&old_epoch, Some(0)))
-            .await,
-        Err(ClientError::Http(409))
-    ));
+    let error = client.frontier_wait(&old_epoch, Some(0)).await.unwrap_err();
+    assert_eq!(error.status(), Some(409));
+    assert_eq!(error.api_code(), Some(&ApiErrorCode::FrontierEpochMismatch));
+    assert_eq!(
+        error.api().unwrap().json().unwrap()["error"],
+        "frontier_epoch_mismatch"
+    );
     raw_error(
         &server.info,
         &admin_bytes,
@@ -342,12 +356,9 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
     )
     .await;
     let unknown = Frontier::new(NodeId([78; 32]), LogEpoch([78; 32]), 1);
-    assert!(matches!(
-        client
-            .call("frontier-wait", &wait_body(&unknown, Some(0)))
-            .await,
-        Err(ClientError::Http(404))
-    ));
+    let error = client.frontier_wait(&unknown, Some(0)).await.unwrap_err();
+    assert_eq!(error.status(), Some(404));
+    assert_eq!(error.api_code(), Some(&ApiErrorCode::NotFound));
     raw_error(
         &server.info,
         &admin_bytes,
@@ -423,21 +434,20 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(outcome, Err(ClientError::Http(404))));
+    assert!(matches!(outcome, Err(error) if error.is_status(404)));
     assert!(matches!(
         client
             .call("frontier-wait", &wait_body(&remote, Some(0)))
             .await,
-        Err(ClientError::Http(404))
+        Err(error) if error.is_status(404)
     ));
 
     // A Read grant is required; write-only and revoked credentials fail.
     let (write_only_bytes, _) = server.issue_app(false, true).await;
     let write_only = server.client_with(&write_only_bytes);
-    assert!(matches!(
-        write_only.call("frontier", &[]).await,
-        Err(ClientError::Http(403))
-    ));
+    let error = write_only.frontier().await.unwrap_err();
+    assert_eq!(error.status(), Some(403));
+    assert_eq!(error.api_code(), Some(&ApiErrorCode::Forbidden));
     raw_error(
         &server.info,
         &write_only_bytes,
@@ -447,12 +457,9 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
         "forbidden",
     )
     .await;
-    assert!(matches!(
-        write_only
-            .call("frontier-wait", &wait_body(&after, Some(0)))
-            .await,
-        Err(ClientError::Http(403))
-    ));
+    let error = write_only.frontier_wait(&after, Some(0)).await.unwrap_err();
+    assert_eq!(error.status(), Some(403));
+    assert_eq!(error.api_code(), Some(&ApiErrorCode::Forbidden));
     let (reader_bytes, reader_id) = server.issue_app(true, false).await;
     let reader = server.client_with(&reader_bytes);
     let _ = current_frontier(&reader).await;
@@ -477,16 +484,12 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
         )
         .await
         .unwrap();
-    assert!(matches!(
-        reader.call("frontier", &[]).await,
-        Err(ClientError::Http(401))
-    ));
-    assert!(matches!(
-        reader
-            .call("frontier-wait", &wait_body(&after, Some(0)))
-            .await,
-        Err(ClientError::Http(401))
-    ));
+    let error = reader.frontier().await.unwrap_err();
+    assert_eq!(error.status(), Some(401));
+    assert_eq!(error.api_code(), Some(&ApiErrorCode::Unauthenticated));
+    let error = reader.frontier_wait(&after, Some(0)).await.unwrap_err();
+    assert_eq!(error.status(), Some(401));
+    assert_eq!(error.api_code(), Some(&ApiErrorCode::Unauthenticated));
     raw_error(
         &server.info,
         &reader_bytes,
@@ -530,7 +533,7 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(outcome, Err(ClientError::Http(401))));
+    assert!(matches!(outcome, Err(error) if error.is_status(401)));
 
     // Strict request validation.
     let valid = after.encode_hex();
@@ -549,7 +552,7 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
         format!(r#"{{"frontier":"{upper}"}}"#).into_bytes(),
     ] {
         let outcome = client.call("frontier-wait", &body).await;
-        let expected = matches!(&outcome, Err(ClientError::Http(400)));
+        let expected = matches!(&outcome, Err(error) if error.is_status(400));
         assert!(
             expected,
             "body {:?} -> {outcome:?}",
@@ -642,7 +645,7 @@ async fn frontier_wait_wakes_on_peer_page_commit_and_revocation() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(outcome, Err(ClientError::Http(401))));
+    assert!(matches!(outcome, Err(error) if error.is_status(401)));
 
     // Removing Read without revoking the credential also ends the wait, with 403.
     let (reader_bytes, reader_id) = b_server.issue_app(true, false).await;
@@ -675,7 +678,7 @@ async fn frontier_wait_wakes_on_peer_page_commit_and_revocation() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(outcome, Err(ClientError::Http(403))));
+    assert!(matches!(outcome, Err(error) if error.is_status(403)));
 
     b_server.finish().await;
     a_server.finish().await;
@@ -830,7 +833,7 @@ async fn frontier_wait_covers_batch_attributes_kinds_delete_and_conflicts() {
     );
     assert!(matches!(
         b_client.get(c2).await,
-        Err(ClientError::Http(404))
+        Err(error) if error.is_status(404)
     ));
     let a_c3 = a_client.get(c3).await.unwrap();
     let b_c3 = b_client.get(c3).await.unwrap();
@@ -864,7 +867,6 @@ async fn frontier_waits_release_request_slots_and_enforce_per_app_capacity() {
     let admin = server.client();
     let current = current_frontier(&admin).await;
     let future = Frontier::new(current.node, current.epoch, current.high + 1);
-    let body = wait_body(&future, Some(900));
     let (reader_bytes, _) = server.issue_app(true, false).await;
 
     // Nine calls per app: eight must occupy the per-app budget and wait, and
@@ -877,10 +879,9 @@ async fn frontier_waits_release_request_slots_and_enforce_per_app_capacity() {
             } else {
                 server.client_with(&reader_bytes)
             };
-            let body = body.clone();
             let sender = sender.clone();
             tokio::spawn(async move {
-                let result = client.call("frontier-wait", &body).await;
+                let result = client.frontier_wait(&future, Some(900)).await;
                 let _ = sender.send((tag, result));
             });
         }
@@ -893,7 +894,10 @@ async fn frontier_waits_release_request_slots_and_enforce_per_app_capacity() {
             .expect("waiters did not fill capacity")
             .unwrap();
         match result {
-            Err(ClientError::Http(429)) => rejected[usize::from(tag)] = true,
+            Err(error) if error.is_status(429) => {
+                assert_eq!(error.api_code(), Some(&ApiErrorCode::FrontierCapacity));
+                rejected[usize::from(tag)] = true;
+            }
             other => panic!("waiter ended before capacity was full: {other:?}"),
         }
     }
@@ -913,10 +917,7 @@ async fn frontier_waits_release_request_slots_and_enforce_per_app_capacity() {
             .unwrap()
             .unwrap();
         let value = result.unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({"accepted": false, "timed_out": true})
-        );
+        assert_eq!(value, FrontierWait::TIMED_OUT);
     }
 
     server.finish().await;

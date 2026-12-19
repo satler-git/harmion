@@ -434,7 +434,7 @@ impl ProviderLoop {
                 }
                 Err(error) => {
                     eprintln!("provider: attach failed: {error}");
-                    if matches!(error, ClientError::Http(401))
+                    if error.is_status(401)
                         && let Err(message) = self.refresh().await
                     {
                         eprintln!("provider: {message}");

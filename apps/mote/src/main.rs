@@ -45,21 +45,23 @@ async fn main() {
 
 fn render_error(error: &Error) -> String {
     match error {
-        Error::Client(harmion_client::Error::Http(401)) => {
+        Error::Client(harmion_client::Error::Api(api)) if api.status == 401 => {
             "authentication failed; refresh the Mote token or use --owner for local admin".into()
         }
-        Error::Client(harmion_client::Error::Http(403)) => {
+        Error::Client(harmion_client::Error::Api(api)) if api.status == 403 => {
             "permission denied for this capture operation".into()
         }
-        Error::Client(harmion_client::Error::Http(404)) => "capture not found".into(),
-        Error::Client(harmion_client::Error::Http(410)) => {
+        Error::Client(harmion_client::Error::Api(api)) if api.status == 404 => {
+            "capture not found".into()
+        }
+        Error::Client(harmion_client::Error::Api(api)) if api.status == 410 => {
             "query or edit token expired; retry the command".into()
         }
-        Error::Client(harmion_client::Error::Http(413)) => {
+        Error::Client(harmion_client::Error::Api(api)) if api.status == 413 => {
             "capture is too large for the node".into()
         }
-        Error::Client(harmion_client::Error::Http(code)) => {
-            format!("node returned HTTP {code}")
+        Error::Client(harmion_client::Error::Api(api)) => {
+            format!("node returned HTTP {}", api.status)
         }
         Error::Client(harmion_client::Error::Transport) => {
             "cannot reach the node; is harmiond running?".into()
@@ -88,9 +90,9 @@ fn render_error(error: &Error) -> String {
 
 fn exit_code(error: &Error) -> i32 {
     match error {
-        Error::Client(harmion_client::Error::Http(401 | 403)) => 5,
-        Error::Client(harmion_client::Error::Http(404)) => 3,
-        Error::Client(harmion_client::Error::Http(409)) => 7,
+        Error::Client(harmion_client::Error::Api(api)) if matches!(api.status, 401 | 403) => 5,
+        Error::Client(harmion_client::Error::Api(api)) if api.status == 404 => 3,
+        Error::Client(harmion_client::Error::Api(api)) if api.status == 409 => 7,
         Error::Client(harmion_client::Error::Transport | harmion_client::Error::Timeout) => 6,
         _ => 1,
     }

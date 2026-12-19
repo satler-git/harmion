@@ -135,7 +135,7 @@ async fn registration_v4_is_validated_signed_and_owner_pinned() {
                 client
                     .call("approve", &serde_json::to_vec(&document).unwrap())
                     .await,
-                Err(harmion_client::Error::Http(400))
+                Err(error) if error.is_status(400)
             ),
             "{document}"
         );

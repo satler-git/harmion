@@ -1,20 +1,27 @@
 //! Native App API client. Does not open node databases or execute node use cases.
 pub use harmion_local::ProtectedDir;
 pub use harmion_protocol as protocol;
+mod error;
 mod export;
 mod export_directory;
+mod frontier;
 mod oauth;
 mod provider;
 mod resolution;
 mod subscription;
 mod subscription_cache;
+mod view;
+pub use error::{ApiError, ApiErrorCode, Error};
+pub use frontier::FrontierWait;
 pub use oauth::{OAuthTokenClient, OAuthTokens};
+pub use protocol::frontier::Frontier;
 pub use provider::{ProviderClient, ProviderEvent};
 pub use subscription::{Subscription, SubscriptionCheckpoint, SubscriptionNotification};
 pub use subscription_cache::{
     CacheNotification, CachePrincipal, MAX_CACHE_BYTES, SubscriptionCache,
     SubscriptionCacheSnapshot, SubscriptionCacheState,
 };
+pub use view::ViewPage;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
@@ -57,24 +64,6 @@ pub fn random_id() -> Result<[u8; 32], Error> {
     Ok(bytes)
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("{self:?}")]
-pub enum Error {
-    Io(#[from] std::io::Error),
-    InvalidDiscovery,
-    InvalidRequest,
-    InvalidResponse,
-    Transport,
-    Timeout,
-    Http(u16),
-    /// OAuth token endpoint rejection code (for example `invalid_grant`).
-    OAuth(String),
-    ProviderAttachRejected {
-        code: i64,
-    },
-    Signer(String),
-}
-
 impl From<protocol::CodecError> for Error {
     fn from(_: protocol::CodecError) -> Self {
         Self::InvalidRequest
@@ -84,6 +73,16 @@ impl From<serde_json::Error> for Error {
     fn from(_: serde_json::Error) -> Self {
         Self::InvalidRequest
     }
+}
+
+pub(crate) async fn api_error(response: Response<Incoming>) -> Error {
+    let status = response.status().as_u16();
+    let body = Limited::new(response.into_body(), MAX_APP_RESPONSE_BYTES)
+        .collect()
+        .await
+        .map(|body| body.to_bytes().to_vec())
+        .unwrap_or_default();
+    error::parse_api_error(status, body)
 }
 
 /// No Debug implementation: the bearer credential must never enter diagnostics.
@@ -496,7 +495,7 @@ impl Client {
             .await
             .map_err(|_| Error::Transport)?;
         if response.status() != hyper::StatusCode::OK {
-            return Err(Error::Http(response.status().as_u16()));
+            return Err(api_error(response).await);
         }
         Ok((response, connection))
     }

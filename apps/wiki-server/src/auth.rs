@@ -348,7 +348,7 @@ pub fn load_oauth_root(dir: &Path) -> Result<Vec<u8>, String> {
 /// second 401 means the refreshed credential is also rejected (revoked app or
 /// grant change), so it must be surfaced as a re-connect error.
 pub fn retry_after_unauthorized(attempt: u32, error: &ClientError) -> bool {
-    attempt == 0 && matches!(error, ClientError::Http(401))
+    attempt == 0 && error.is_status(401)
 }
 
 /// Map a refresh failure to an actionable message. `invalid_grant` (and a bare
@@ -361,13 +361,14 @@ pub fn refresh_failure_message(dir: &Path, error: &ClientError) -> String {
     );
     match error {
         ClientError::OAuth(code) if code == "invalid_grant" => reconnect,
-        ClientError::Http(400) => reconnect,
+        ClientError::Api(api) if api.status == 400 => reconnect,
         ClientError::Transport | ClientError::Timeout => format!(
             "cannot reach the node OAuth endpoint ({}); the saved credentials were not changed",
             dir.display()
         ),
-        ClientError::Http(status) => format!(
-            "node OAuth endpoint returned HTTP {status}; the saved credentials were not changed"
+        ClientError::Api(api) => format!(
+            "node OAuth endpoint returned HTTP {}; the saved credentials were not changed",
+            api.status
         ),
         _ => format!("node OAuth refresh failed ({error}); the saved credentials were not changed"),
     }
@@ -587,11 +588,11 @@ mod tests {
 
     #[test]
     fn only_the_first_401_retries() {
-        assert!(retry_after_unauthorized(0, &ClientError::Http(401)));
-        assert!(!retry_after_unauthorized(1, &ClientError::Http(401)));
-        assert!(!retry_after_unauthorized(0, &ClientError::Http(403)));
-        assert!(!retry_after_unauthorized(0, &ClientError::Http(410)));
-        assert!(!retry_after_unauthorized(0, &ClientError::Http(429)));
+        assert!(retry_after_unauthorized(0, &ClientError::api_status(401)));
+        assert!(!retry_after_unauthorized(1, &ClientError::api_status(401)));
+        assert!(!retry_after_unauthorized(0, &ClientError::api_status(403)));
+        assert!(!retry_after_unauthorized(0, &ClientError::api_status(410)));
+        assert!(!retry_after_unauthorized(0, &ClientError::api_status(429)));
     }
 
     #[test]

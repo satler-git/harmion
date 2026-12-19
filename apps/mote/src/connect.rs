@@ -285,7 +285,7 @@ pub(super) async fn revoke_credentials(
         Ok(_) => Ok(()),
         // The family may already have been revoked or expired. Local cleanup is
         // still safe in that case.
-        Err(harmion_client::Error::Http(401)) => Ok(()),
+        Err(harmion_client::Error::Api(api)) if api.status == 401 => Ok(()),
         Err(error) => Err(Error::Message(format!(
             "node grant revocation failed: {}; local credential kept so logout can be retried",
             render_error(&Error::Client(error))

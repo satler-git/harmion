@@ -276,7 +276,7 @@ async fn search_capture_ids(client: &Client, query: &str) -> Result<Vec<String>,
             match page.next {
                 Some(cursor) => match client.search_next(cursor, PAGE).await {
                     Ok(next) => page = next,
-                    Err(harmion_client::Error::Http(410)) if !restarted => {
+                    Err(harmion_client::Error::Api(api)) if api.status == 410 && !restarted => {
                         restarted = true;
                         continue 'search;
                     }
@@ -721,7 +721,7 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
     };
     let grants = match client.permissions().await {
         Ok(grants) => grants,
-        Err(harmion_client::Error::Http(401 | 403)) => {
+        Err(harmion_client::Error::Api(api)) if matches!(api.status, 401 | 403) => {
             publish_error(model, Status::NoCredentials, "Mote の承認が必要です".into());
             return;
         }
@@ -842,7 +842,7 @@ async fn fetch_views(client: &Client) -> Result<Vec<Value>, String> {
             match page.next {
                 Some(cursor) => match client.query_next_read_only(cursor, PAGE).await {
                     Ok(next) => page = next,
-                    Err(harmion_client::Error::Http(410)) if !restarted => {
+                    Err(harmion_client::Error::Api(api)) if api.status == 410 && !restarted => {
                         restarted = true;
                         continue 'pages;
                     }

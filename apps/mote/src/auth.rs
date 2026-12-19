@@ -240,7 +240,7 @@ pub fn is_hex_64(value: &str) -> bool {
 fn friendly_client(error: &ClientError) -> String {
     match error {
         ClientError::OAuth(code) => format!("token endpoint rejected the request ({code})"),
-        ClientError::Http(400) => "token endpoint rejected the request".into(),
+        ClientError::Api(api) if api.status == 400 => "token endpoint rejected the request".into(),
         ClientError::Transport => "cannot reach the node OAuth endpoint".into(),
         ClientError::Timeout => "the node OAuth endpoint timed out".into(),
         _ => "token endpoint returned an error".into(),
