@@ -13,7 +13,7 @@ harmion-local-web = { path = "../../crates/local-web" }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 bytes = "1"
-base64 = "0.22.1"
+base64 = "0.23.1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
