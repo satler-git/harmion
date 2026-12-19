@@ -98,6 +98,7 @@ internal fun SearchField(
     value: String,
     onValueChange: (String) -> Unit,
     focusRequester: FocusRequester,
+    onFocusChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -111,6 +112,9 @@ internal fun SearchField(
     LaunchedEffect(imeVisible) {
         if (wasImeVisible && !imeVisible) focusManager.clearFocus()
         wasImeVisible = imeVisible
+    }
+    LaunchedEffect(focused) {
+        onFocusChanged(focused)
     }
     val stroke by animateColorAsState(
         if (focused) colors.primary.copy(alpha = .65f) else colors.outlineVariant,

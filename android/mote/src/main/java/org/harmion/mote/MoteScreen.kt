@@ -153,6 +153,7 @@ internal fun MoteScreen(
     val searchFocus = remember { FocusRequester() }
     val searchList = rememberLazyListState()
     var searchDockHeight by rememberSaveable { mutableStateOf(0) }
+    var searchFieldFocused by remember { mutableStateOf(false) }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteSnapshot by remember { mutableStateOf<Capture?>(null) }
     var confirmRelease by remember { mutableStateOf(false) }
@@ -273,7 +274,7 @@ internal fun MoteScreen(
         }
     }
 
-    fun dismissInput() {
+    fun hideInput() {
         focusManager.clearFocus()
         keyboard?.hide()
     }
@@ -284,6 +285,7 @@ internal fun MoteScreen(
         selectedIds.clear()
         searchPreView = archiveView
         searchPrePinned = pinnedOnly
+        searchFieldFocused = false
         searchActive = true
     }
 
@@ -291,8 +293,14 @@ internal fun MoteScreen(
         archiveView = searchPreView
         pinnedOnly = searchPrePinned
         searchQuery = ""
+        searchFieldFocused = false
         searchActive = false
-        dismissInput()
+        hideInput()
+    }
+
+    fun dismissInput() {
+        hideInput()
+        if (searchActive && searchQuery.isBlank()) closeSearch()
     }
 
     LaunchedEffect(searchActive) {
@@ -762,6 +770,16 @@ internal fun MoteScreen(
                         searchFocus = searchFocus,
                         onOpenSearch = { openSearch() },
                         onCloseSearch = { closeSearch() },
+                        onSearchFocusChanged = { focused ->
+                            if (focused) {
+                                searchFieldFocused = true
+                            } else {
+                                if (searchFieldFocused && searchActive && searchQuery.isBlank()) {
+                                    closeSearch()
+                                }
+                                searchFieldFocused = false
+                            }
+                        },
                         onSearchQuery = {
                             searchQuery = it
                             onSearch(it, archiveView, pinnedOnly)

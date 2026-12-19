@@ -1,6 +1,6 @@
 # Mote Android版のライブ検索（初期要件）
 
-状態: 実装済み / 対象: Mote Android / 最終更新: 2026-12-18
+状態: 実装済み / 対象: Mote Android / 最終更新: 2026-12-19
 正となる実装: [`MoteScreen.kt`](../../../android/mote/src/main/java/org/harmion/mote/MoteScreen.kt)・[`MoteViewModel.kt`](../../../android/mote/src/main/java/org/harmion/mote/MoteViewModel.kt)・[`MoteSearch.kt`](../../../android/mote/src/main/java/org/harmion/mote/MoteSearch.kt)・[`CaptureRepository.kt`](../../../android/mote/src/main/java/org/harmion/mote/CaptureRepository.kt)。検索は[標準検索](../../core/search.md) の v1 を使う（C-10）。
 
 ## 目的
@@ -15,6 +15,7 @@ Captureが一時的に増えたときや、過去のCaptureを見返したいと
 - 検索開始時は、現在表示しているSnoozed／Inbox／ArchivedとPinnedの状態を引き継ぐ。
 - 検索中もSnoozed／Inbox／ArchivedとPinnedを切り替えられる。切り替えても検索語は保持する。アーカイブ済みのCaptureはArchivedで検索できる。
 - 検索語を消すと、現在のフィルターに対応する通常の一覧に戻る。検索を閉じると、検索開始前の一覧に戻る。
+- 検索語が空のまま検索欄からフォーカスを外すと、検索を閉じて検索開始前の一覧に戻る。
 
 ## 一致判定と結果表示
 

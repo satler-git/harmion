@@ -45,7 +45,7 @@
 | [mote/voice.md](apps/mote/voice.md) | 音声入力の検証（モデル比較・録音） | 計画（保留。D-2） |
 | [mote/recovery.md](apps/mote/recovery.md) | 失敗時の振る舞い | 設計 |
 | [mote/cli.md](apps/mote/cli.md) | Mote CLI | 実装済み（V1） |
-| [mote/search.md](apps/mote/search.md) | Android のライブ検索 | 計画 |
+| [mote/search.md](apps/mote/search.md) | Android のライブ検索 | 実装済み |
 | [mote/desktop.md](apps/mote/desktop.md) | デスクトップ版 UX の草案 | 計画 |
 | [mote/hud.md](apps/mote/hud.md) | デスクトップ HUD の実装計画 | 実装済み |
 | [mote/hud-install.md](apps/mote/hud-install.md) | HUD の導入 | 手順 |
@@ -80,6 +80,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-19-mote-search-blank-dismiss.md](records/2026-12-19-mote-search-blank-dismiss.md) | Mote Android の空の検索欄からフォーカスを外したときの復帰（2026-12-19） |
 | [2026-12-19-mote-snooze-time-picker.md](records/2026-12-19-mote-snooze-time-picker.md) | Mote Android のスヌーズ時刻選択を標準 Material 3 の時刻ピッカーに変更（2026-12-19） |
 | [2026-12-19-mote-url-preview.md](records/2026-12-19-mote-url-preview.md) | Mote Android・HUD の URL リンク表示と OGP プレビューカード（2026-12-19） |
 | [implementation-review.md](records/implementation-review.md) | 実装レビューの台帳（`R` 番号の正本） |

@@ -55,6 +55,7 @@ internal fun HomeHeader(
     searchFocus: FocusRequester,
     onOpenSearch: () -> Unit,
     onCloseSearch: () -> Unit,
+    onSearchFocusChanged: (Boolean) -> Unit,
     onSearchQuery: (String) -> Unit,
     onConnect: () -> Unit,
     onAuthorize: () -> Unit,
@@ -87,6 +88,7 @@ internal fun HomeHeader(
                     value = searchQuery,
                     onValueChange = onSearchQuery,
                     focusRequester = searchFocus,
+                    onFocusChanged = onSearchFocusChanged,
                     modifier = Modifier.weight(1f),
                 )
                 HeaderStatus(state, ready, onConnect, onAuthorize, onOpenSettings)
