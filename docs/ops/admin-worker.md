@@ -1,6 +1,9 @@
 # Worker 管理画面の情報設計
 
-2026-11-27 / 状態: P0 + P1 実装済み（native は共通修正のみ）
+状態: 実装済み（P0 + P1。native は共通修正のみ）
+対象: Worker 配信の読み取り専用 harmion-admin
+最終更新: 2026-12-19
+正となる実装: [apps/admin/ui](../../apps/admin/ui)、[crates/worker/src/admin.rs](../../crates/worker/src/admin.rs)、[deploy/cloudflare](../../deploy/cloudflare)
 
 対象は同じ Svelte UI の 2 つの配信形態。
 

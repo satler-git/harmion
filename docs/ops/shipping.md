@@ -1,11 +1,12 @@
 # Harmion の出荷（CI/CD）設計
 
-状態: 設計 / 対象: このリポジトリ全体 / 最終更新: 2026-11-28
+状態: 設計（実装済み）/ 対象: このリポジトリ全体 / 最終更新: 2026-12-19
+正となる実装: [.github/workflows](../../.github/workflows)、[scripts/](../../scripts)、[android/release-apps.toml](../../android/release-apps.toml)
 
 この文書は「どう作るか」ではなく「どう署名し、どう配り、secret をどこに置くか」の設計です。
-実装状況は [ci-plan.md](ci-plan.md) を参照する。Android の署名リリース・native の Nix package・CI の段構成は実装済み。
+実装状況は [.github/workflows](../../.github/workflows) を参照する。Android の署名リリース・native の Nix package・CI の段構成は実装済み。
 
-> **2026-11-26 の決定**: Android は GitHub Releases + Obtainium。native は `harmion-update` が GitHub のタグから `nix build` し、`~/.local/bin` に symlink する。dotfiles / home-manager は介さない。musl static は作らない（非 Nix 環境向けに必要になったら追加）。Worker の staging は初期は常設しない。実行プランは [ci-plan.md](ci-plan.md) を優先する。以下のうち「dotfiles が消費する」「staging を常設する」を前提にした記述は、この決定で置き換える。
+> **2026-11-26 の決定**: Android は GitHub Releases + Obtainium。native は `harmion-update` が GitHub のタグから `nix build` し、`~/.local/bin` に symlink する。dotfiles / home-manager は介さない。musl static は作らない（非 Nix 環境向けに必要になったら追加）。Worker の staging は初期は常設しない。以下のうち「dotfiles が消費する」「staging を常設する」を前提にした記述は、この決定で置き換える。
 
 ## 0. 結論（要約）
 
@@ -21,13 +22,14 @@
 
 | 対象 | 今の作り | 出荷方法 | 状態 |
 |---|---|---|---|
-| native（`harmiond` / `harmion` / `harmion-admin` / `mote` / `mote-hud`） | Cargo workspace | flake の `packages` と `harmion-update` | 実装済み |
+| native（`harmiond` / `harmion` / `harmion-admin` / `mote` / `mote-hud` / `notes-import`） | Cargo workspace | flake の `packages` と `harmion-update` | 実装済み |
 | Android node app | Gradle + JNI cdylib | [release-apps.toml](../../android/release-apps.toml) → タグで Release | 実装済み |
 | Android mote | Gradle app | 同じ。版は `version.properties` が正 | 実装済み |
+| Android folio | Gradle app | 同じ。版は `version.properties` が正 | 実装済み |
 | Android SDK | Gradle library | リポジトリ内の `project(":sdk")` | AAR 配布なし |
 | Worker | `wrangler deploy` | [deploy-worker.yml](../../.github/workflows/deploy-worker.yml)（build → deploy → smoke） | 実装済み |
 | Nix | devShells + `packages` | `nix build` / flake | 実装済み |
-| CI | GitHub Actions | ci / cache-native / release-android / deploy-worker / third-party-notices | 実装済み |
+| CI | GitHub Actions | ci / cache-native / release-android / nightly-android / deploy-worker / third-party-notices | 実装済み |
 | 秘密 | 1Password（keystore）+ リポジトリ直下の平文 | CI から `OP_SERVICE_ACCOUNT_TOKEN` で参照 | 平文が残る |
 
 補足:
@@ -37,7 +39,7 @@
 - `deploy/cloudflare/build.sh` は `cargo build ... --offline` を使う。CI では事前に `cargo fetch` が必要。
 - `wiki-gui` はビルド時に `WIKI_SANS_FONT` / `WIKI_MONO_FONT` を `include_bytes!` する。Nix package ではこの env を必ず設定する（未設定だと空フォントで出荷される）。
 - Android の JNI ライブラリは [android/build.gradle.kts](../../android/build.gradle.kts) の `buildRust` が全モジュールの `preBuild` から走る。手順としての欠落はない。
-- `android/app` と `android/mote` は applicationId が別（`dev.satler.harmion` / `dev.satler.mote`）。署名鍵も分けられる。
+- `android/app`・`android/mote`・`android/folio` は applicationId が別（`dev.satler.harmion` / `dev.satler.mote` / `dev.satler.folio`）。署名鍵も分ける。
 - `android/testclient` は `org.harmion.testclient` でデバッグ専用。配布対象にしない。
 
 ## 2. 設計の柱
@@ -83,7 +85,7 @@ Rust の native と Worker は同じ workspace version に乗せる。Worker は
 
 ### 3.2 `versionCode`
 
-`versionCode` は **アプリごとの `version.properties` を正**にする。式で自動計算しない（RC や再アップロードで破綻しやすい）。
+`version.properties` の `versionCode` は **アプリごとの基準値**とする。Gradle は実際の `versionCode` を `基準値 + 2 × git のコミット数 + (nightly なら 0、それ以外は 1)` で決める。
 
 ```properties
 # android/mote/version.properties
@@ -91,13 +93,13 @@ versionCode=2
 versionName=0.2.0
 ```
 
-CI は次を検査する。
+`release-app.sh` は次を検査する。
 
 - 前回の `<app>-v*` タグの `version.properties` より `versionCode` が大きい
-- タグの `versionName` とファイルの `versionName` が一致する
+- タグの `versionName` とファイルの `versionName` が一致する（nightly は `versionName-nightly.<コミット数>`）
 - 同じ `versionCode` の Release が既に存在しない
 
-`assembleRelease` へは Gradle property で渡す（現在の `-PharmionVersionCode` / `-PharmionVersionName` の仕組みを全アプリで統一する）。
+この式により、nightly と正式版が同じコミットでも順序を保ち、別のアプリと独立した値になる。正式版・RC は `HARMION_OFFICIAL_RELEASE=true` の workflow で `versionName` を固定する。
 
 ### 3.3 リリースノート
 
@@ -241,7 +243,7 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 **前提（先に直すこと）**
 
 - **対応済み**: `android/build.gradle.kts` の `buildRust` タスクを各 module の `preBuild` に接続した。clean checkout からでも Gradle が `android/scripts/build-rust.sh` を呼び、`jniLibs/` を生成してから APK を組み立てる。
-- `versionCode` / `versionName` をアプリごとの `version.properties` に移す。mote は現在ハードコード。
+- **対応済み**: `versionCode` / `versionName` はアプリごとの `version.properties` から読み、Gradle が実際の `versionCode` を計算する。
 - `compileSdk 37.2` / build-tools `37.0.0` / NDK `30.0.16248370` はかなり新しい。CI は `nix develop .#android` で同じものを使う。emulator と system image は release job には不要なので、devShell を `android`（ビルド用）と `android-emu`（emulator 用）に分けると CI が軽くなる。
 
 **ビルド（node app の例）**
@@ -466,14 +468,14 @@ musl static が必要になるのは、GitHub Release のバイナリを Nix の
 
 ## 10. 実装順
 
-実行順・成果物・完了条件は [ci-plan.md](ci-plan.md) にまとめた。要約すると次の順序。
+実行内容の正は [.github/workflows](../../.github/workflows) とする。実装済みの段階は次の順序。
 
-1. **Phase 0**: 版の一元化、`version.properties`、`release-apps.toml`、JNI の Gradle 接続、admin UI の npm 分離、secret の移動
-2. **Phase 1**: flake に `packages` を追加（`default` は 3 つの buildEnv）
-3. **Phase 2**: PR CI（rust / nix / android / worker / secret scan）
-4. **Phase 3**: `harmion-update` を追加。タグから `nix build` して `~/.local/bin` に symlink。Cachix に push
-5. **Phase 4**: `node-v*` / `mote-v*` タグで Android の署名 APK を Release。Obtainium で更新確認
-6. **Phase 5**: `vX.Y.Z` タグ / 手動で Worker を prod へ deploy。smoke と rollback を確認
+1. **段階 0**: 版の一元化、`version.properties`、`release-apps.toml`、JNI の Gradle 接続、admin UI の npm 分離、secret の移動
+2. **段階 1**: flake に `packages` を追加（`default` は 3 つの buildEnv）
+3. **段階 2**: PR CI（rust / nix / android / worker / secret scan）
+4. **段階 3**: `harmion-update` を追加。タグから `nix build` して `~/.local/bin` に symlink。Cachix に push
+5. **段階 4**: `node-v*` / `mote-v*` / `folio-v*` タグで Android の署名 APK を Release。Obtainium で更新確認
+6. **段階 5**: `vX.Y.Z` タグ / 手動で Worker を prod へ deploy。smoke と rollback を確認
 
 ## 11. 決めること
 
@@ -545,7 +547,7 @@ jobs:
 name: release-android
 on:
   push:
-    tags: ["node-v*", "mote-v*"]
+    tags: ["node-v*", "mote-v*", "folio-v*"]
 permissions:
   contents: write
 

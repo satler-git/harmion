@@ -1,8 +1,14 @@
-# Cloudflareノード: 実装に向けた設計案
+# Cloudflareノード: 設計と現状
 
-> 2026-11-26: Worker/DO は `hub.satler.dev` へ初回デプロイ済み。本文中の「未配置」「未実装」は設計・検証当時の記録。
+状態: 設計 / 対象: Cloudflare Workers / Durable Objects レプリカ
+最終更新: 2026-12-19
+正となる実装: [crates/worker](../../crates/worker)、[deploy/cloudflare](../../deploy/cloudflare)、[contracts/https-peer-v2-draft.md](../../contracts/https-peer-v2-draft.md)
 
-状態: **高水準の方針は所有者確認済み、具体的なwire・実装詳細は設計中**。Cloudflare Workers／SQLite-backed Durable Objectsを常設レプリカとして優先し、端末OSはLinux → Android → Windowsとする。所有者は初版を基本的に同期専用とし、将来の管理操作を望むこと、HTTPSに加えノード鍵の署名で本人確認し、初期の鍵・クラスタ情報を所有者が明示的に渡す方向を承認した。個々の期限・予算・互換性・秘密保管方式をこの文書だけで確定仕様にしない。HarmionのWorkersノードは2026-11-21時点でローカルworkerdまで実装・検証済みで、実Cloudflareには未配置。ローカル実装・検証済み: 署名HTTPSのframe codec、既知署名identityのpin、HMC v2 `SignedHttps` bindingと登録v4、durable challenge store、nativeのPeer v2 URL transport（v2サーバーは未配線）、DOのhost境界とpeer-onlyのnode保存adapter、host専用で冪等なprovisioning、登録コード、読み取り専用のWorker管理API、既存Svelte管理画面のcapability対応、Worker発のoutbound同期とDO alarmスケジューラ、本番デプロイ資産（`harmion-worker`、wasm32 check通過）、nativeの`provision-manifest`と実harmiond↔workerd E2E（R49）。**workerd上**: wasm-bindgenのDO bridge（`transactionSync`＋`sql.exec`）、WorkerのPeer／管理API／provisioning／静的UI配線、workerd上でのprovision→署名付き同期→再起動保持。**未実装**: 実Cloudflareの配置・Accessポリシー・secret配布・TLS終端、DO起動時の全履歴検証、管理APIのrate limit、nativeのPeer v2入口配線。nativeはiroh/HTTPSのまま運用し、WorkerのoutboundはSignedHttpsピアだけを対象にする（R51）。App/Query/OAuth面はpeer-onlyとしてfail closed。詳細は[実装レビュー](../records/implementation-review.md) R33〜R51と[transportのdraft](../../contracts/https-peer-v2-draft.md)。
+Cloudflare Workers／SQLite-backed Durable Objectsを常設レプリカとして優先し、端末OSはLinux → Android → Windowsとする。所有者は初版を基本的に同期専用とし、将来の管理操作を望むこと、HTTPSに加えノード鍵の署名で本人確認し、初期の鍵・クラスタ情報を所有者が明示的に渡す方向を承認した。個々の期限・予算・互換性・秘密保管方式をこの文書だけで確定仕様にしない。
+
+2026-11-26 に Worker/DO は `hub.satler.dev` へデプロイ済み。署名HTTPS Peer v2、読み取り専用のWorker管理API、host専用のprovisioningを提供し、App/Query/OAuth面はpeer-onlyとしてfail closed。Cloudflare Accessは管理UIと公開面の一部の追加保護として有効。nativeはiroh/HTTPSのまま運用し、WorkerのoutboundはSignedHttpsピアだけを対象にする（R51）。設計・検証の経緯は[実装レビュー](../records/implementation-review.md) R33〜R51、運用と制約は [deploy/cloudflare/README.md](../../deploy/cloudflare/README.md)、wireの詳細は[transportのdraft](../../contracts/https-peer-v2-draft.md)を参照する。
+
+**現時点で残るもの:** DO起動時の全履歴検証、管理APIのrate limit、DOのタイムトラベル復元、nativeのPeer v2入口配線、Android/Windowsの対応。設計当時の記述は以下の節に残してある。
 
 ## 1. 変えない前提
 

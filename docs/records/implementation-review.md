@@ -10,7 +10,7 @@
 
 - §9.3 のローカル保存後の同期は R16、復帰・ネットワーク変化・iroh relay再接続の同期ヒントはR27に記録する。相手の更新通知は未実装。
 - §6.1 の Query は条件と参照評価器を R17、保存層の検索を R18、固定スナップショットと App API・SDK への接続を R19 に記録する。Subscribe は R20 に記録する。
-- §6 のnative OAuthはR22、§4.3・§5 の標準解決ツールとローカル管理 Web アプリはR24に記録する。§7 のInterpreterはnativeのv1初期スライスをR52に記録する。§9 のCloudflareノードは実装作業が残る。Cloudflareのノード認証と初期管理資格情報は設計が残る。[未解決の設計論点](review.md#4-残る境界注意点新たな確定仕様ではない)
+- §6 のnative OAuthはR22、§4.3・§5 の標準解決ツールとローカル管理 Web アプリはR24に記録する。§7 のInterpreterはnativeのv1初期スライスをR52に記録する。§9 のCloudflareノードは実装・デプロイ済み（R33〜R51。残りは[cloudflare.md](../core/cloudflare.md)）。[未解決の設計論点](review.md#4-残る境界注意点新たな確定仕様ではない)
 
 ## 確認範囲
 
@@ -33,7 +33,7 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 | §8 古いノードバックアップからの復元 | native 実装 | 新しい Node ID で Content 履歴を復元し、有効なノードから承認を受けて再参加する。R23参照 |
 | §9 端末間iroh・通信と意味の分離 | 実装、検証範囲限定 | `sync::PeerTransport`とHTTPS/iroh adapter。ローカルIP変更、リレーのみ、独立2プロセスを検証 |
 | §9 同期契機 | 部分実装 | 起動・周期・手動・ローカル保存（R16）に加え、Linuxの復帰推定、実行再開、ネットワーク構成変化、iroh relay接続を同期ヒントにする（R27）。相手の更新通知と全OSの復帰検知は残る |
-| §9 Cloudflare | ローカルworkerdまで実装、実配置なし | Worker/DO adapter、Peer v2、管理UI、provisioning、outboundをworkerdで検証（R33〜R51）。実CloudflareのAccess/TLS/secret/課金とDO起動時の全履歴検証は未実施 |
+| §9 Cloudflare | 実装・デプロイ済み（`hub.satler.dev`） | Worker/DO adapter、Peer v2、管理UI、provisioning、outbound（R33〜R51）。Cloudflare Access・TLS終端・secret配布は運用済み。DO起動時の全履歴検証、管理APIのrate limit、DOのタイムトラベル復元、nativeのPeer v2入口配線、課金・quotaの実測は未実施 |
 | §10 Export | ネイティブ App API・管理CLI実装 | R21参照。本文、通常値、競合候補、削除記録を固定時点で出力 |
 
 ## 指摘・暫定対応の台帳
@@ -195,7 +195,7 @@ domainの更新受理・projection・属性値、protocolのrecord/App/Peer code
 - App HTTPSで開始・再開・終了を実装する。待機中はローカル保存、Peerからの受信、grant変更で起こす。通知には購読内の順序を付け、再開時は最新の可視状態で作り直す。見えていた項目が権限外になった場合はIDだけを返す。
 - SDKは初回完了までキャッシュを仮状態にし、通知を適用してからカーソルを更新する。セルフレビューで、初回中に非同期要求がキャンセルされた場合も仮状態を破棄するよう修正した。古い通知による巻き戻しを回帰テストで確認する。
 - 期限・再起動・grantの変更・変更履歴の保持超過では `reset_required`。資格情報を失効させた場合は HTTP 401。Cloudflare側は別途保存・ホストアダプタを実装する。[ネイティブのSubscribe](../core/app-api.md#ネイティブの-subscribe)
-- 検証では、初回取得中の複数編集の集約、応答再取得、kind変更でのIDのみの削除通知、同じ値に戻したgrant変更、保持範囲超過、初回確定までのSDKの仮状態、順序の逆転、Peerのpushとpullによる待機解除、ノード再起動後のresetを確認した。[SQLiteの購読テスト](../../crates/store-sqlite/tests/application.rs) [HTTPSのPeer同期テスト](../../crates/net-native/tests/https_sync.rs)
+- 検証では、初回取得中の複数編集の集約、応答再取得、kind変更でのIDのみの削除通知、同じ値に戻したgrant変更、保持範囲超過、初回確定までのSDKの仮状態、順序の逆転、Peerのpushとpullによる待機解除、ノード再起動後のresetを確認した。[SQLiteの購読テスト](../../crates/store-sqlite/tests/application/subscription_query.rs) [HTTPSのPeer同期テスト](../../crates/net-native/tests/https_sync.rs)
 - 最終確認でRustテスト94件、Clippy、fmt、HTTPS・irohの実daemonの2プロセス同期検証が通過した。
 
 ### R21 — 所有者向けExport
@@ -772,7 +772,7 @@ Wayland 上で HUD の「処理」から対象の Capture を選択済みにし�
 
 ## 2026-12-07 — C-8 一括保存の受付ノード
 
-native HTTPS App API から、選択時の本文のコピー作成と、同時編集済みの元投稿のアーカイブ属性変更を一緒に受理した。同じ本文への並行編集は409で全却下し、同じ要求の同時送信では更新が一組だけ増える。SQLite のテストではコミット直前・直後に子プロセスを終了し、再オープン後に0件か全件と receipt が残ることを確認した。[API 契約](../core/app-api.md#一括保存)・[HTTPS テスト](../../crates/net-native/tests/app_https.rs)・[永続化テスト](../../crates/store-sqlite/tests/application.rs)
+native HTTPS App API から、選択時の本文のコピー作成と、同時編集済みの元投稿のアーカイブ属性変更を一緒に受理した。同じ本文への並行編集は409で全却下し、同じ要求の同時送信では更新が一組だけ増える。SQLite のテストではコミット直前・直後に子プロセスを終了し、再オープン後に0件か全件と receipt が残ることを確認した。[API 契約](../core/app-api.md#一括保存)・[HTTPS テスト](../../crates/net-native/tests/app_https.rs)・[永続化テスト](../../crates/store-sqlite/tests/application/tokens_batch.rs)
 
 ## 2026-12-09 — Mote の画像コピーと HUD 長文行
 

@@ -1,7 +1,7 @@
 # 参照表示と合成編集 — 現状の整理
 
 状態: 記録（現状の仕様・実装・決定の整理。設計の変更はしない）/ 対象: Folio
-最終更新: 2026-11-30
+最終更新: 2026-12-19
 正となる実装: [apps/wiki-server/src/transclude.rs](../../../apps/wiki-server/src/transclude.rs)、[crates/wiki-core/src/document.rs](../../../crates/wiki-core/src/document.rs)
 
 この文書は、Folio の「埋め込み」に関する**いまの仕様と実装と決定を1枚に集めたもの**。新しい設計はここに書かない。設計をやり直すときの出発点として使う。実装状況の全体は [status.md](status.md) を参照する。
@@ -112,7 +112,7 @@ Android は実装済み。取り込みの上キャップ（またはメニュー
 | kind の any-kind 認可 | アプリ側で kind ごとの Write を検査し、プラットフォームに制約を要望 | 回避中 |
 | 共通祖先の取得が所有者専用 | 3-way マージ不可。2-way diff＋手動マージ | 回避中 |
 | Query が32件/ページ・カーソル5分 | 購読キャッシュを主経路にする | 回避中 |
-| アプリ向け `Search` | 接続済み。wiki-server はノード接続時のみ Search API を使い、Android Folio も Search API を使う。ローカル全文検索は削除した（2026-12-18、C-10）。Mote Android の検索 UI は M-3 |
+| アプリ向け `Search` | 接続済み。wiki-server はノード接続時のみ Search API を使い、Android Folio も Search API を使う。ローカル全文検索は削除した（2026-12-18、C-10）。Mote Android の検索 UI も実装済み（2026-12-19、M-3） |
 | バイナリ保存がない | 外部 URL のみ。画像は C-9 で CAS へ | 回避中（C-9） |
 
 kind の any-kind 認可については、実装が**更新後の kind だけ**を検査している（[application.rs:629](../../../crates/node/src/application.rs#L629)）。仕様の「変更は変更前後」（[core の要件](../../core/requirements.md#62-権限)）と突き合わせると、前状態が Filter 外の Content を後状態で当てにいく経路が残る（C-7）。

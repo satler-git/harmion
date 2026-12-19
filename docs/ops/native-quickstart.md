@@ -1,5 +1,9 @@
 # native 複数ノード同期の実行
 
+状態: 手順 / 対象: native（harmiond・harmion・harmion-admin）
+最終更新: 2026-12-19
+正となる実装: [apps/daemon](../../apps/daemon)、[apps/cli](../../apps/cli)、[apps/admin](../../apps/admin)
+
 Unix用のnative管理CLIで、署名付き参加・退役・却下証明をノード間で伝播する。Query/Subscribeと、任意で有効化するブラウザOAuthを提供する。Interpreterはnativeで登録・承認・Provider WebSocket・呼び出し仲介を実装する。Worker/DOはローカルworkerdで実装・検証し、2026-11-26にhub.satler.devへ初回デプロイ済み。CLIは所有者限定ファイルから接続先と管理資格情報を読み、証明書を固定したloopback HTTPSで操作する。
 
 ## 起動と参加
@@ -43,7 +47,7 @@ target/debug/harmion --node ./node-a sync NODE_B_ID
 
 `admin.secret`・`private-key.der`・`iroh.secret`は交換しない。管理資格情報は所有者bootstrap用で、OAuth access tokenではない。
 
-起動時にSQLite DBをschema v17へ移行する。schema v17は所有者credential・challenge・監査テーブルを追加する。編集トークンとrequest receiptには作成時刻を付け、30日より古い行をdaemonが起動時と6時間ごとに回収する。方針導入前の行は削除しない。回収済みトークンでの保存はHTTP 410 `token_expired` を返すので、アプリは取得し直す。同期状態の新しい観測領域は空で作り、過去の同期成功を推測で補わない。既知署名identityのpinは、現に有効な参加者とtrust rootだけを移行時にseedし、鍵を検証できない旧 peer は unknown のまま残す。旧DBの検索索引と項目の版参照は保持している更新から作る。Subscribeの変更履歴には移行後の更新を記録する。schema v4以前から移行した旧クラスタでは、起点にする1台だけを所有者が選び、`run DIR --bootstrap-cluster-root true`で共通の初期信頼証明を作る。他ノードは新しいv3登録でapprove/joinし直す。無署名だった既存Peerを、署名検証鍵を確認せず自動的に他端末へ紹介しない。データ・アプリ資格情報・データcursorは維持する。署名HTTPS（登録v4）は[署名HTTPSのdraft](../../contracts/https-peer-v2-draft.md)を参照する。
+起動時にSQLite DBを最新のschema（現在 v25）へ移行する。schema v17は所有者credential・challenge・監査テーブルを追加した。v21は refresh の再送猶予、v22は原本、v23は自己記述編集トークン、v25は検索索引を導入する。編集トークンとrequest receiptには作成時刻を付け、30日より古い行をdaemonが起動時と6時間ごとに回収する。方針導入前の行は削除しない。回収済みトークンでの保存はHTTP 410 `token_expired` を返すので、アプリは取得し直す。同期状態の新しい観測領域は空で作り、過去の同期成功を推測で補わない。既知署名identityのpinは、現に有効な参加者とtrust rootだけを移行時にseedし、鍵を検証できない旧 peer は unknown のまま残す。旧DBの検索索引と項目の版参照は保持している更新から作る。Subscribeの変更履歴には移行後の更新を記録する。schema v4以前から移行した旧クラスタでは、起点にする1台だけを所有者が選び、`run DIR --bootstrap-cluster-root true`で共通の初期信頼証明を作る。他ノードは新しいv3登録でapprove/joinし直す。無署名だった既存Peerを、署名検証鍵を確認せず自動的に他端末へ紹介しない。データ・アプリ資格情報・データcursorは維持する。署名HTTPS（登録v4）は[署名HTTPSのdraft](../../contracts/https-peer-v2-draft.md)を参照する。
 
 ## Workerレプリカを追加する
 
@@ -281,7 +285,7 @@ target/debug/harmion-admin run ./node-a
 Content ID を指定する。所有者鍵は `--owner-key`、`HARMION_OWNER_SSH_KEY`、
 ssh-agent（`SSH_AUTH_SOCK` または `~/.ssh/config` の `IdentityAgent`）の順に自動検出する。公開 CA は `harmion-admin root` で再取得できる。OAuth の認可画面を開く場合は、[ノードの OAuth 専用 CA](#oauthを有効にする) も登録する。
 
-画面はダークテーマを標準とし、概要・コンテンツ・競合解決・Peer・アプリ・Interpreter 提供元・接続要求・エクスポートを分ける。コンテンツ画面で本文と属性を読み、競合解決画面で候補を比較・編集・選択する。画面の切替中も編集内容と保存の再試行要求を保持する。ノードの管理資格情報は管理アプリのプロセスが使用する。 [管理 Web アプリの契約](../core/requirements.md#64-ローカル管理-web-アプリ)
+画面はダークテーマを標準とし、概要・承認・ノード・アプリ・Content・Export に分ける。Content 画面で本文と属性を読み、競合を比較・編集・選択する。画面の切替中も編集内容と保存の再試行要求を保持する。ノードの管理資格情報は管理アプリのプロセスが使用する。 [管理 Web アプリの契約](../core/requirements.md#64-ローカル管理-web-アプリ)
 
 概要にはローカルの Content 数、受理更新数、レコードのバイト数、有効なアプリ登録数を表示する。「最新の状態に更新」で再取得する。参加状態の Active は到達可能性の表示とは分け、手動同期の結果に送受信件数と実行時刻を表示する。
 

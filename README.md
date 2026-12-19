@@ -2,7 +2,7 @@
 
 Harmion は、アプリから独立した個人データ基盤です。データと権限は自分のノードに置いたまま、Android アプリや Linux の CLI/管理 UI から同じデータを使います。ノード間は同期し、必要な場合だけ Cloudflare Worker を中継に使います。
 
-現在は Rust 実装です。Android ノード、Mote、Linux native、Cloudflare Worker/DO まで動作し、Worker は `hub.satler.dev` にデプロイ済みです。機能ごとの実装範囲は[実装全体レビュー](docs/records/implementation-review.md)を参照してください。
+現在は Rust 実装です。Android ノード、Mote、Folio、Linux native、Cloudflare Worker/DO まで動作し、Worker は `hub.satler.dev` にデプロイ済みです。機能ごとの実装範囲は [ドキュメント索引](docs/README.md) と [ロードマップ](docs/roadmap.md) を参照してください。
 
 ## 配布物
 
@@ -43,7 +43,7 @@ Harmion は、アプリから独立した個人データ基盤です。データ
 - Mote: `dev.satler.mote`
 - Folio: `dev.satler.folio`
 
-初回起動後のノード設定・参加は[Androidノードの要件定義](docs/apps/node/requirements.md)、Mote の使い方は[Mote の設計・起動手順](docs/apps/mote/design.md)を参照してください。新しい Release は `node-v*` / `mote-v*` タグで作られます。
+初回起動後のノード設定・参加は[Androidノードの要件定義](docs/apps/node/requirements.md)、Mote の使い方は[Mote の設計・起動手順](docs/apps/mote/design.md)を参照してください。新しい Release は `node-v*` / `mote-v*` / `folio-v*` タグで作られます。
 
 ## Linux native
 
@@ -111,7 +111,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets
 ```
 
-native は GitHub Release のバイナリを作らず、flake からビルドします。Android は `node-v*` / `mote-v*`、Worker は `v*` タグでリリースします。詳細は[CI/CD 計画](docs/ops/ci-plan.md)と[ship 戦略](docs/ops/shipping.md)を参照してください。
+native は GitHub Release のバイナリを作らず、flake からビルドします。Android は `node-v*` / `mote-v*` / `folio-v*`、Worker は `v*` タグでリリースします。詳細は[ship 戦略](docs/ops/shipping.md)と [.github/workflows/ci.yml](.github/workflows/ci.yml) を参照してください。
 
 ## ライセンス
 

@@ -2,7 +2,7 @@
 
 最終更新: 2026-12-19
 
-ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md#L79) は入口だけを持つ。
+ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md) は入口だけを持つ。
 
 ## 読み方
 
@@ -24,14 +24,13 @@
 | [requirements.md](core/requirements.md) | 仕様と設計方針（正本） | 要件 |
 | [architecture.md](core/architecture.md) | パッケージ構成と責務 | 設計 |
 | [domain.md](core/domain.md) | 内部表現・同期・競合の初期設計 | 設計 |
-| [app-api.md](core/app-api.md) | 取得・編集・購読・OAuth の契約 | 実装済み |
+| [app-api.md](core/app-api.md) | 取得・編集・購読・OAuth・同期フロンティアの契約 | 実装済み |
 | [frontier-api.md](core/frontier-api.md) | 同期フロンティアの取得と待機の契約 | 実装済み |
 | [membership.md](core/membership.md) | 参加・退役の設計判断 | 実装済み |
-| [owner-auth.md](core/owner-auth.md) | 所有者認証と R2 承認 | 実装済み（パスキー以降は設計） |
-| [owner-auth-memo.md](core/owner-auth-memo.md) | 所有者鍵・OS 鍵保管の将来案 | 記録（未実装の検討） |
+| [owner-auth.md](core/owner-auth.md) | 所有者認証と R2 承認 | 実装済み（SSH assertion。パスキー以降は設計） |
+| [owner-auth-memo.md](core/owner-auth-memo.md) | 所有者鍵・OS 鍵保管の旧メモ（未採用） | 記録 |
 | [search.md](core/search.md) | 標準検索の要件 | 要件 |
-| [notes.md](core/notes.md) | 実装寄りの詳細（契約ではない） | 記録 |
-| [cloudflare.md](core/cloudflare.md) | 中継（Workers/DO）の設計 | 設計（workerd まで実装） |
+| [cloudflare.md](core/cloudflare.md) | 中継（Workers/DO）の設計と現状 | 設計（実装・デプロイ済み） |
 | [attachments.md](core/attachments.md) | 添付（バイナリ）の要件 | 要件 |
 | [offline-cache.md](core/offline-cache.md) | SDK の購読キャッシュ・未送信操作・復旧の要件案 | 要件 |
 
@@ -43,12 +42,11 @@
 | [node/design.md](apps/node/design.md) | Android ノードの設計と実装状態 | 実装済み |
 | [mote/requirements.md](apps/mote/requirements.md) | Mote の要件 v0.2 | 要件 |
 | [mote/design.md](apps/mote/design.md) | Mote の設計と起動手順 | 実装済み |
-| [mote/voice.md](apps/mote/voice.md) | 音声入力の検証（モデル比較・録音） | 計画（保留。D-2） |
-| [mote/recovery.md](apps/mote/recovery.md) | 失敗時の振る舞い | 設計 |
+| [mote/voice.md](apps/mote/voice.md) | 音声入力の検証（モデル比較・録音） | 記録（保留。D-1・D-2） |
+| [mote/recovery.md](apps/mote/recovery.md) | 失敗時の振る舞い | 設計（テキスト部分は実装済み） |
 | [mote/cli.md](apps/mote/cli.md) | Mote CLI | 実装済み（V1） |
 | [mote/search.md](apps/mote/search.md) | Android のライブ検索 | 実装済み |
-| [mote/desktop.md](apps/mote/desktop.md) | デスクトップ版 UX の草案 | 計画 |
-| [mote/hud.md](apps/mote/hud.md) | デスクトップ HUD の実装計画 | 実装済み |
+| [mote/hud.md](apps/mote/hud.md) | デスクトップ HUD の設計と実装 | 実装済み |
 | [mote/hud-install.md](apps/mote/hud-install.md) | HUD の導入 | 手順 |
 | [folio/requirements.md](apps/folio/requirements.md) | Folio の要件（v1 草案） | 要件 |
 | [folio/design.md](apps/folio/design.md) | Desktop GUI の刷新とフレームワーク判断 | 実装済み |
@@ -66,8 +64,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 | 状態 |
 |---|---|---|
-| [shipping.md](ops/shipping.md) | 出荷（CI/CD・署名・secret）の設計 | 設計 |
-| [ci-plan.md](ops/ci-plan.md) | CI/CD の実行プラン | 実装済み（Android と Worker） |
+| [shipping.md](ops/shipping.md) | 出荷（CI/CD・署名・secret）の設計 | 設計（実装済み） |
 | [admin.md](ops/admin.md) | harmion-admin の再設計 | 実装済み（パスキーは設計） |
 | [admin-worker.md](ops/admin-worker.md) | Worker 管理画面の情報設計 | 実装済み（P0 + P1） |
 | [ui-copy.md](ops/ui-copy.md) | UI コピーの監査と方針 | 記録（P0 実装済み） |
@@ -143,3 +140,5 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | `docs/*.fig`, `docs/*.html` | `docs/assets/source/` |
 
 2026-11-30 に Folio の要件・設計・実装状況を突き合わせ、実装状況を [apps/folio/status.md](apps/folio/status.md) に集約した。要件の古い決定（GUI を編集面にしない、ローカル検索索引、タグ属性など）は roadmap の決定に合わせて改訂した。
+
+2026-12-19 に現状とのずれを整理した。実装計画に追い越された `apps/mote/desktop.md`、古い実装メモ `core/notes.md`、実行内容が workflow に移って古くなった `ops/ci-plan.md` を索引から外して削除した。Mote の検索 UI（M-3）、URL プレビュー、実スヌーズ、同期フロンティアなど直近の実装を各文書へ反映し、保留中の音声検証は記録として残した。

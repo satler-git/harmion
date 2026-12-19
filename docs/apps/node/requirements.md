@@ -1,5 +1,9 @@
 # Harmion for Android — 要件定義・実装指針
 
+状態: 要件 / 対象: Harmion for Android（ノードアプリ・管理画面・SDK）
+最終更新: 2026-12-19
+正となる実装: [android/app](../../../android/app)、[android/sdk](../../../android/sdk)、[crates/android](../../../crates/android)、[crates/runtime](../../../crates/runtime)
+
 ## 1. 目的
 
 HarmionのAndroid版ノードおよび付属管理アプリケーションを開発する。
@@ -574,7 +578,7 @@ Wasm Runnerを実装する場合も、Coreに特定の実行環境を直接組�
 - hledgerのWasmへの移植。
 - 独自の互換実装。
 
-現段階では方式を決定しない。hledgerの対応をAndroid版ノードの開発条件にしない。
+D-8 により、Interpreter の計算は自宅 PC に置かず、hledger ライブラリをビルドして Android アプリへリンクする方式に決定した（最初に通すのは GHC のクロスビルド、roadmap の S-2・L-1）。Interpreter の有無を Ledger の計算の前提にしない。
 
 ## 17. ストレージ・バックアップ
 
@@ -594,16 +598,16 @@ Wasm Runnerを実装する場合も、Coreに特定の実行環境を直接組�
 
 以下を推奨する。既存コードの依存関係や実装状況に応じて調整してよい。
 
-### Phase 0: 調査・設計
+### 0. 調査・設計
 
 - 既存の仕様書・ソースコード・実装進捗を確認する。
 - Rust CoreのAndroidへの移植可能性を確認する。
 - 既存Peer transport、ストレージ、暗号ライブラリ、所有者認証のAndroid互換性を確認する。
 - PC版管理ツールの機能を確認する。
 - 不足している共通APIや変更が必要な仕様を特定する。
-- Android固有の設計をandroid-design.mdなどに整理する。
+- Android固有の設計を [design.md](design.md) に整理する。
 
-### Phase 1: Androidノード
+### 1. Androidノード
 
 - Rust Coreの組み込み。
 - 永続ストレージ。
@@ -611,7 +615,7 @@ Wasm Runnerを実装する場合も、Coreに特定の実行環境を直接組�
 - Linux・Cloudflareとの同期。
 - バックグラウンド同期と同期ポリシー。
 
-### Phase 2: 管理アプリケーション
+### 2. 管理アプリケーション
 
 - Material 3 Expressiveによる基本UI。
 - Onboarding。
@@ -620,7 +624,7 @@ Wasm Runnerを実装する場合も、Coreに特定の実行環境を直接組�
 - 同期設定・状態表示。
 - 所有者認証。
 
-### Phase 3: 利用アプリとの接続
+### 3. 利用アプリとの接続
 
 - Bound Service / Binder。
 - ネイティブ認可Activity。
@@ -629,9 +633,9 @@ Wasm Runnerを実装する場合も、Coreに特定の実行環境を直接組�
 - 認可期限の選択・延長。
 - 外部アプリからの読み書き・Subscribe。
 
-Phase 3の成立後、Captureアプリの開発を開始できる状態を目指す。
+利用アプリとの接続が成立した後、Captureアプリの開発を開始できる状態を目指す。
 
-### Phase 4: 運用品質
+### 4. 運用品質
 
 - 競合解決UI。
 - 三者マージUI。
@@ -640,7 +644,7 @@ Phase 3の成立後、Captureアプリの開発を開始できる状態を目指
 - PC版管理機能との同等性の改善。
 - 実機での長期運用テスト。
 
-### Phase 5: 将来的な拡張
+### 5. 将来的な拡張
 
 - ウィジェット。
 - クイック設定タイル。
@@ -676,18 +680,15 @@ Phase 3の成立後、Captureアプリの開発を開始できる状態を目指
 
 まず以下の既存文書を確認すること。
 
-- specification.md
-- architecture.md
-- internal-design.md
-- app-api.md
-- app-save-v1.md
-- membership-v1.md
-- peer-v1.md
-- https-peer-v2-draft.md
-- interpreter-v1.md
-- export-v1.md
-- record-v1.md
-- その他、最新の実装進捗・レビュー・所有者認証・Cloudflare関連文書
+- [現時点の仕様](../../core/requirements.md)
+- [Architecture](../../core/architecture.md)
+- [内部設計](../../core/domain.md)
+- [App API](../../core/app-api.md) と [contracts/](../../../contracts/)
+- [標準検索](../../core/search.md)
+- [所有者認証](../../core/owner-auth.md)
+- [Cloudflare](../../core/cloudflare.md)
+- [実装全体レビュー](../../records/implementation-review.md)
+- その他、[ドキュメント索引](../../README.md) にある関連文書
 
 文書の記述だけで実装済みと判断せず、実際のソースコードとテストを確認すること。
 

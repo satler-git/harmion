@@ -1,5 +1,9 @@
 # Linux: user service と日常運用
 
+状態: 手順 / 対象: Linux native（harmiond）のユーザーサービスとバックアップ
+最終更新: 2026-12-19
+正となる実装: [deploy/systemd/harmion@.service](../../deploy/systemd/harmion@.service)、[deploy/backup/harmion-backup.sh](../../deploy/backup/harmion-backup.sh)
+
 Linux の systemd **ユーザー**サービス用の任意の導入手順。リポジトリの
 [unit template](../../deploy/systemd/harmion@.service) を使う。以下の導入・停止・起動コマンドは
 **所有者が内容を確認して自分で実行する手順**であり、ビルドや検証スクリプトは実行しない。

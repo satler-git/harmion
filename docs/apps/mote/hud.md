@@ -1,10 +1,12 @@
-# Mote デスクトップ HUD 実装計画
+# Mote デスクトップ HUD
+
+状態: 実装済み / 対象: Mote デスクトップ HUD（Linux: niri + Wayland）
+最終更新: 2026-12-19
+正となる実装: [apps/mote-hud](../../../apps/mote-hud)
 
 導入手順とキー一覧は [mote-hud-install.md](hud-install.md)。
 
-2026-12-13 / 状態: 計画（主要な決定済み）/ 対象: Linux (niri + Wayland)
-
-[UX 草案](desktop.md) の v2 Quick Panel を、既存の CLI と `mote-core` の上に実装する。画面の正は OpenPencil の `mote-desktop`（Page 2 `v2 — Quick Panel`）とし、v1 HUD の広い2ペインは今回の対象から外す。
+既存の CLI と `mote-core` の上に、v2 Quick Panel を実装した。画面の正は OpenPencil の `mote-desktop`（Page 2 `v2 — Quick Panel`）とし、v1 HUD の広い2ペインは対象外とする。
 
 ## 1. 要約
 
@@ -26,7 +28,7 @@
 | 合成 | niri 26.04、eDP-1 1723×1076（scale 1.3）。640×680 と 720×800 は余白込みで収まる |
 | フォント | IBM Plex Sans JP / JetBrains Mono が導入済み |
 | 既存 CLI | `q` / `list` / `show` / `search` / `archive` / `pin` / `pending` / `retry` / `forget` / `connect` / `auth`。編集トークン付きの read view を取得できる |
-| 未実装 | CLI に削除・長文の追記が無い。outbox にプロセス間ロックが無い |
+| 設計時点の未実装 | CLI に削除・長文の追記が無い。outbox にプロセス間ロックが無い（実装時に共有データ層へ追加した） |
 | デザイン | 一覧 640×680、詳細 720×800、Capture 600×420、処理 600×360、コマンド 560×520 |
 
 ## 3. アーキテクチャ
@@ -219,11 +221,11 @@ Mod+Shift+S { spawn "mote-hud" "capture"; }
 
 ### 状態
 
-| Phase | 状態 | 備考 |
+| 段階 | 状態 | 備考 |
 | --- | --- | --- |
-| P0 | 完了（IME の実機確認だけ残る） | 2026-11-28。layer surface、召喚、Esc、フォーカス復帰を niri で確認 |
+| P0 | 完了 | 2026-11-28。layer surface、召喚、Esc、フォーカス復帰を niri で確認。実キーボードでの IME preedit 目視だけ確認待ち |
 | P1 | 完了 | lib 化、credential / outbox のロック、Session actor、snapshot、実ノード接続まで |
-| P2 | 一部完了 | 実データ、検索、選択、スクロール、日付ヘッダ、フィルタ。仮想化・sticky は次 |
+| P2 | 完了 | 実データ、検索、選択、スクロール、日付ヘッダ、フィルタ。仮想化は P5 |
 | P3 | 完了 | 詳細、ピン、コピー、アーカイブ、削除（確認）、返信、処理シート、コマンドメニュー、ヘルプ |
 | P4 | 完了 | Capture、返信、spool 先行保存、非同期送信、未送信表示、オフラインの cached list と pending を確認 |
 | P5 | 完了 | 仮想化、全操作のキー、Nix パッケージ、動的インストール、niri キー、テスト、IME の text-input 確認 |
@@ -387,7 +389,7 @@ Mod+Shift+S { spawn "mote-hud" "capture"; }
 
 ## 6. 検証
 
-- `--snapshot` で一覧・詳細・Capture・コマンド・処理・空・切断を PNG にし、`docs/mote-v2-*.png` と並べて目視差分を取る。1x と 2x の両方。`--snapshot-filter snoozed|archived|pinned|snoozed-pinned|archived-pinned` でフィルタ状態のヘッダも出せる。
+- `--snapshot` で一覧・詳細・Capture・コマンド・処理・空・切断を PNG にし、`docs/assets/mote/mote-v2-*.png` と並べて目視差分を取る。1x と 2x の両方。`--snapshot-filter snoozed|archived|pinned|snoozed-pinned|archived-pinned` でフィルタ状態のヘッダも出せる。
 - `mote-hud` の単体テスト: 行高の見積もり（本文幅・折り返し・切り詰め・字数）、日付グルーピング、フィルタの組み合わせ、選択移動、スクロール、カーソルの鮮度、検索、undo。
 - actor のテスト: 楽観更新の巻き戻し、outbox の置き換え、refresh の読み直し。
 - IPC のテスト: stale socket、同時 toggle、デーモン不在時の起動待ち。
@@ -423,6 +425,6 @@ Mod+Shift+S { spawn "mote-hud" "capture"; }
 | 8 | 召喚キー | `Mod+S` で一覧、`Mod+Shift+S` で Capture。niri 設定ではこの2つを追加する。`Mod+Shift+C` は center-column が使用中 |
 | 9 | 召喚直後のフォーカス | 一覧に置く（`j/k` ですぐ処理できる）。検索は `/` かクリック。v2 の見た目に合わせて検索欄に置くなら、単キー操作の入口を別に決める |
 
-## 9. この計画で作らないもの
+## 9. 作らないもの
 
 音声入力・ASR、本文の編集（長文の追記を除く）、タグ・フォルダ・階層、Wiki への自動搬出、独自同期、トレイ常駐、アプリ内グローバルホットキー。

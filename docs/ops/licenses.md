@@ -1,5 +1,9 @@
 # サードパーティライセンス表記
 
+状態: 手順 / 対象: 全配布物のライセンス通知
+最終更新: 2026-12-19
+正となる実装: [scripts/generate-third-party-notices.sh](../../scripts/generate-third-party-notices.sh)、[about.toml](../../about.toml)
+
 依存 OSS のライセンス要件を満たすため、配布物ごとにサードパーティ通知を生成して同梱する。MIT / BSD / Apache-2.0 などの表示義務は、著作権表示とライセンス全文を配布物に含めることで満たす。画面がない配布物はテキストを同梱し、Android は同じデータをライセンス画面に表示する。
 
 ## 対象と同梱方法
@@ -9,12 +13,12 @@
 | `harmion` CLI | `apps/cli/Cargo.toml` | バイナリに埋め込み、`harmion licenses` で表示。Nix では `share/licenses/harmion/` にも配置 |
 | `harmiond` | `apps/daemon/Cargo.toml` | Nix の `share/licenses/harmiond/` |
 | `harmion-admin` | `apps/admin/Cargo.toml` | Nix の `share/licenses/harmion-admin/` |
-| `mote` CLI | `apps/mote/Cargo.toml` | Nix の `share/licenses/mote/` |
+| `mote` CLI / `mote-hud` | `apps/mote/Cargo.toml` / `apps/mote-hud/Cargo.toml` | Nix の `share/licenses/mote/` |
 | `wiki-gui`（デスクトップ） | `apps/wiki-gui/Cargo.toml` | バイナリに埋め込み、`wiki-gui --licenses` で表示 |
 | Harmion node APK | Gradle 依存 + Android ネイティブ Rust | このアプリについて → ライセンス |
 | Mote APK | Gradle 依存 + Android ネイティブ Rust | 設定 → Mote について → ライセンス |
 
-将来の `mote-desktop` も `wiki-gui` と同じ方法（cargo-about の出力を埋め込み、`--licenses` または About 画面から表示）を使う。CLI / デスクトップでライセンス画面を作る必要はない。標準出力に全文を出せれば、テキストを同梱する要件を満たせる。
+画面を持たない配布物は、cargo-about の出力を同梱し、必要なら `--licenses` などのテキスト出力で全文を読めるようにする。標準出力に全文を出せれば、テキストを同梱する要件を満たせる。
 
 ## 使う道具
 

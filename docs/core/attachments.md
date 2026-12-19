@@ -2,6 +2,8 @@
 
 状態: 要件 / 対象: 基盤（node・同期・Export）+ Wiki
 最終更新: 2026-12-02
+正となる実装: [crates/node/src/attachments.rs](../../crates/node/src/attachments.rs)、[crates/store-sqlite/src/attachments.rs](../../crates/store-sqlite/src/attachments.rs)、[android/folio](../../android/folio)
+
 実装状況: node のホスト向け Rust API で原本を登録・検証・取得できる。native SQLite はバックアップ復元に対応し、Worker の Durable Object SQL アダプターは原本を 256 KiB ごとの行に分けて一括保存する。native・Worker は一方が開始した通常同期で互いに不足する原本を送受信し、検証後に保存する。Folio Android は端末の画像を選択し、本文のカーソル位置に画像用 Content の参照を挿入する。所有者の Export は原本の有無を記録する。
 
 既存ノートと手元の画像を Harmion に取り込み、元の画像フォルダにアクセスできない Android 端末でも Folio の本文中で読めることを初版の目標とする。Web URL からの原本取り込みは将来の候補とする。今回の移行対象は**画像だけ**で、形式は `media_type` で任意に扱う（D-27）。PDF は今回の対象外。

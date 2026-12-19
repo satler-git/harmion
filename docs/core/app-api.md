@@ -1,6 +1,8 @@
 # App APIの契約
 
-更新日: 2026-12-18
+状態: 実装済み（契約）/ 対象: App API（native HTTPS）
+最終更新: 2026-12-19
+正となる実装: [crates/net-native/src/app.rs](../../crates/net-native/src/app.rs)、[crates/protocol](../../crates/protocol)
 
 現在のnative実装では、証明書を固定したloopback HTTPSの`POST /app/v1/{operation}`を使う。保存要求はHRQ-v1（32バイトトークン）またはHRQ-v2（可変長トークン）で、返却値は明示的なJSON view。App APIはHostを検査しOrigin付き要求を拒否する。ブラウザで行うOAuth認可には専用のHTTPS入口を使う。有効にしたノードのcapabilitiesは `oauth: true` と `oauth_origin` を返す。
 
@@ -13,7 +15,7 @@
 | Content | get、create、edit、get_conflicts、resolve、delete、keep、restore、save-batch |
 | 読み出し・購読 | query、search、subscribe、resume、unsubscribe |
 | Interpreter | list、describe、call、cancel、提供元の登録・接続 |
-| 接続状態 | capabilities、permissions、sync_status |
+| 接続・同期状態 | capabilities、permissions、sync_status、frontier、frontier-wait |
 | 管理 | アプリ認可・失効、ノード追加・退役、export |
 
 管理操作も共通App APIで必要な権限を検査する。OAuthの認可・トークンendpointはOAuthのHTTP契約を使う。利用アプリの入口とノード間Peer APIは区別する。

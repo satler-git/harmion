@@ -1,17 +1,24 @@
 # 所有者認証・承認の改善案
 
-状態: **Phase 1（R2端末承認・監査）とPhase 2（ノード検証SSH assertion）は実装済み（R56）。** WebAuthn/Passkey、OS鍵保管、Cluster Owner、thresholdは未実装。この文書は実装の根拠と残りの設計を記録する。
+状態: 実装済み（R2端末承認・監査とノード検証SSH assertion。WebAuthn/Passkey・OS鍵保管・Cluster Owner・thresholdは設計）
+対象: 所有者認証と管理操作の承認
+最終更新: 2026-12-19
+正となる実装: [crates/node/src/owner.rs](../../crates/node/src/owner.rs)、[crates/node/src/sshsig.rs](../../crates/node/src/sshsig.rs)、[apps/admin](../../apps/admin)
+
+この文書は実装の根拠と残りの設計を記録する。
 
 ## 1. 要約
 
 - メモのB（Owner Key + challenge署名）は方向として妥当。C（Cluster Ownerポリシー）とD（常駐Owner Agentを前提にする構成）は、現時点では採用しない。
 - 先に直すべきは認証要素の追加ではなく、**認証結果に与えている権限の広さ**。現在は管理セッションが全管理操作を実行でき、UIの確認画面はサーバー側で強制されていない。
 - **Owner Approval v1** は管理操作をR0/R1/R2に分類し、R2（権限・信頼・データ持ち出し）だけ起動端末での単回承認を必須にする。セッション窃取・XSS・CSRFだけではR2を完結できない。
-- **Phase 2** で、ノード自身が所有者assertionを検証する。OpenSSHのSSHSIG署名を使い、`ssh-agent`・macOS Keychain・FIDO2 `sk-ssh-ed25519`・PIVカードをそのまま使える。ノードは`ssh-keygen -Y verify`で公開鍵と署名だけを検証し、`admin.secret`やセッションを盗んだだけではR2を実行できない。同一OSユーザーの任意コード実行は、agentを操作できる場合には依然として止められないため、FIDO2/PIVのper-use presenceを推奨する。
+- **第2段階**で、ノード自身が所有者assertionを検証する。OpenSSHのSSHSIG署名を使い、`ssh-agent`・macOS Keychain・FIDO2 `sk-ssh-ed25519`・PIVカードをそのまま使える。ノードは`ssh-keygen -Y verify`で公開鍵と署名だけを検証し、`admin.secret`やセッションを盗んだだけではR2を実行できない。同一OSユーザーの任意コード実行は、agentを操作できる場合には依然として止められないため、FIDO2/PIVのper-use presenceを推奨する。
 - WebAuthn/PasskeyはブラウザUXの選択肢として残すが、現在の`127.0.0.1` originとCAでは動かないため、SSHの後のスパイクとする。GPG/OpenPGPは既存ユーザー向けの任意backend、Nostrは公開鍵+署名statement+remote signerという**パターンだけ**を借り、secp256k1や公開relayは採用しない。
 - クラスタ全体の所有者鍵は作らない。クラスタの変更は既存のmembership署名でノードを認証し、仕様6.3の「承認元ノードに委ねる」モデルを維持する。
 
 ## 2. 現状（コードで確認した範囲）
+
+以下は 2026-11-28 時点の調査結果。その後の実装状況は §5 を正とする。
 
 | 項目 | 現状 | 問題 |
 |---|---|---|
@@ -35,8 +42,8 @@
 | 別OSユーザー | 0600の所有者限定ファイル、証明書固定のloopback HTTPS | Owner Key | 維持 |
 | ネットワーク越しの攻撃者 | pinned TLS、Bearer、Host/Origin検査 | Owner Key | 維持 |
 | ブラウザセッションの窃取・XSS・CSRF | 30分の全権セッション。UIの確認は強制でない | WebAuthn assertion | R2を端末承認で強制 |
-| 同一OSユーザーの任意コード | 防げない（仕様6.3で保証外） | WebAuthnで防げるように読める | 防げないと明記。Phase 2は資格情報窃取だけを止める |
-| 端末盗難・バックアップ漏洩 | 平文のノードディレクトリ | OS鍵保管 | まずバックアップ暗号化。鍵保管はPhase 2以降 |
+| 同一OSユーザーの任意コード | 防げない（仕様6.3で保証外） | WebAuthnで防げるように読める | 防げないと明記。第2段階は資格情報窃取だけを止める |
+| 端末盗難・バックアップ漏洩 | 平文のノードディレクトリ | OS鍵保管 | まずバックアップ暗号化。鍵保管は第2段階以降 |
 | 複数端末・複数管理者 | ノード単位の承認 | Cluster Owner | 既存membershipのノード署名 |
 
 特に、WebAuthnは「ブラウザのページが正当な管理UIである」ことを前提にする。管理UIがXSSや拡張機能で乗っ取られていれば、任意のchallengeに署名させられる。パスキー自体がユーザーに表示するのは「localhostにサインイン」であり、操作内容の同意ではない。メモのBはこの点を書いていない。
@@ -67,7 +74,7 @@ membership v1はEd25519署名、root-firstのAdmission証明列、退役、未�
 - 現在の管理UIは`https://127.0.0.1:<ephemeral>`で、証明書のSANはIPアドレス。WebAuthnのRP IDはIPアドレスを受け付けない。
 - CAのNameConstraintsは`127.0.0.1`だけを許可し、DNS名を除外している。`https://localhost`へ変えるには、leafのDNS SAN、CAのNameConstraints、Hostヘッダー検査、既存CAの再発行・再信頼が必要。
 - ポートは毎回変わる。RP IDは`localhost`で固定できるが、originはポートを含むため、検証側は`https://localhost:*`を許可する設計になる。これは別のローカルサーバーが本物の管理UIを装える余地を作るため、セッションとの結び付けが必須になる。
-- これらはメモの「セキュリティ上の検討点」に一行も書かれていない。Phase 1の前提が未検証。
+- これらはメモの「セキュリティ上の検討点」に一行も書かれていない。第1段階の前提が未検証。
 
 ### 3.5 OS鍵保管とOwner Agentのコスト
 
@@ -117,7 +124,7 @@ Admin server: 要求をcanonical化し、要約とrequest hashを作る
 Admin server -> Node: owner-challenge（operation/target/args hash/session）
 Admin server -> 起動端末: 操作・対象・差分を表示し、[y/N]を待つ（最大120秒）
 Owner -> 起動端末: y
-Admin server -> SSH agent: statementへ署名（Phase 2。touch/PIN/確認）
+Admin server -> SSH agent: statementへ署名（SSH署名。touch/PIN/確認）
 Admin server -> Node: change-grants + assertion
 Node: challenge・署名・本文hashを検証し、同じtransactionで実行
 Admin server -> Browser: 成功
@@ -136,7 +143,7 @@ Admin server -> Browser: 成功
 
 - アイドル10分、絶対30分。`/session/end`で明示終了。同時に有効なセッションは1つ。
 - R2は既定ではセッションだけでは実行できない。セッションの新しさを理由に端末承認を省略しない。`--approval=session`はこの前提を明示的に外す opt-out である。
-- Phase 2bで、ブラウザが生成した鍵で各要求に署名するDPoP類似の束縛を検討する。ただしXSSでページ内の鍵を使われると防げないため、R2承認の代替にはしない。
+- 将来の拡張で、ブラウザが生成した鍵で各要求に署名するDPoP類似の束縛を検討する。ただしXSSでページ内の鍵を使われると防げないため、R2承認の代替にはしない。
 
 ### 4.5 管理資格情報
 
@@ -145,7 +152,7 @@ Admin server -> Browser: 成功
   `owner-rotate-recovery`で行う（実装済み）。
 - `admin.secret`の二段階ローテーションは未実装。実装する場合は、クライアントが新しい32バイトを生成し、そのverifierだけをノードへ送り、新しい`admin.secret`を書き込んだ後にcommitする。commit前に失敗した場合は旧資格情報が有効なままにする。
 - 短い有効期限を付けるだけの変更はしない。更新経路なしの期限切れはロックアウトになる。
-- OS鍵保管への移動、Unix socket + peer credentialによるローカルIPCはPhase 3以降の候補とする。管理APIを通常のApp APIに統一する現在の仕様を変えるため、単独では行わない。
+- OS鍵保管への移動、Unix socket + peer credentialによるローカルIPCは将来の候補とする。管理APIを通常のApp APIに統一する現在の仕様を変えるため、単独では行わない。
 
 ### 4.6 監査
 
@@ -163,7 +170,7 @@ Admin server -> Browser: 成功
 - 将来、遠隔管理や複数管理者が必要になった場合だけ、membershipのstatementに任意のowner attestation（ノード署名 + 所有者鍵署名）を追加する。所有者鍵はノード単位で登録し、クラスタ共通の単一ポリシーにしない。分断時の扱いは既存のmembership規則を再利用する。
 - CloudflareはCloudflare Access + デプロイ発行Bearerの別系統を維持する。OS鍵保管を前提にしない。
 
-### 4.8 ノード検証の所有者assertion（Phase 2の本命）
+### 4.8 ノード検証の所有者assertion（ノード検証の中核）
 
 目的は「`admin.secret`や管理セッションを盗んだだけではR2を実行できない」こと。管理サーバーやブラウザではなく、**ノードが署名を検証する**。管理サーバーだけが検証しても、`admin.secret`を持つプロセスは迂回できるため不十分である。
 
@@ -254,9 +261,9 @@ ssh-keygen -Y verify -f allowed_signers -I owner -n harmion-owner -s statement.s
 | GPG/OpenPGP | RSA/Ed25519/Cv25519、gpg-agent、OpenPGPカード | pinentry、PIN | `sequoia-openpgp`または`gpg` | Unix/Windows | 大 | 既存GPGユーザー向けの任意backend |
 | WebAuthn/Passkey | P-256/Ed25519、platform/security key | 生体/PIN、touch | `webauthn-rs` | ブラウザ | 中 | ブラウザUXは最良。origin/CAの変更が前提 |
 | FIDO2直接（CTAP2） | P-256/Ed25519 | touch/PIN | `ctap-hid`等 | USB/udev | 中 | SSHの`sk-*`で代替できるため不採用 |
-| macOS Keychain / Secure Enclave | P-256 | Touch ID/パスワード | native helper | macOSのみ | 大 | Phase 3 |
-| Windows Hello / CNG | P-256/RSA | 生体/PIN | native helper | Windowsのみ | 大 | Phase 3 |
-| Linux TPM2 | P-256/RSA | PIN | `tss-esapi`等 | TPM必須 | 大 | Phase 3 |
+| macOS Keychain / Secure Enclave | P-256 | Touch ID/パスワード | native helper | macOSのみ | 大 | 将来 |
+| Windows Hello / CNG | P-256/RSA | 生体/PIN | native helper | Windowsのみ | 大 | 将来 |
+| Linux TPM2 | P-256/RSA | PIN | `tss-esapi`等 | TPM必須 | 大 | 将来 |
 | Nostr（secp256k1 Schnorr） | secp256k1 | 生鍵はsoftware、NIP-46は端末 | `secp256k1` | relay依存 | 中 | パターンだけ採用 |
 | 生のEd25519鍵ファイル | Ed25519 | なし | `ed25519-dalek` | 全OS | なし | 緊急回復のみ |
 
@@ -299,7 +306,7 @@ ssh-keygen -Y verify -f allowed_signers -I owner -n harmion-owner -s statement.s
 - 2つ目以降のenrollmentはonlineの`owner-enroll`で行い、既存credentialのassertionを必須にする。盗まれた`admin.secret`だけでは攻撃者の鍵を追加できない。
 - 回復コードを最初のenrollmentで一度だけ表示し、hashだけをノードに保存する。`owner recover`はコード + TTYで全credentialを失効し、新しい鍵を登録する。コードはオフライン保管とする。
 - `owner revoke`は既存assertionを必要とする。最後のcredentialの失効は、回復コードがある場合だけ許可する。ロックアウトを避ける。
-- 複数credential（ノートPC、FIDO2、バックアップ）を許す。既定は1-of-N。thresholdはPhase 3。
+- 複数credential（ノートPC、FIDO2、バックアップ）を許す。既定は1-of-N。thresholdは将来。
 - `enforce=1`後の`admin.secret`はR0/R1とchallenge発行だけに使える。R2はassertion必須。`admin.secret`のOS鍵保管への移動は別の改善として扱う。
 - offline enrollmentはOSユーザーのローカルアクセスを信頼する。同一ユーザーのマルウェアは、この段階でも防がない。
 
@@ -318,7 +325,7 @@ ssh-keygen -Y verify -f allowed_signers -I owner -n harmion-owner -s statement.s
 - ノード自体の侵害。
 - パスフレーズをKeychainに入れただけでper-use確認がないソフトウェア鍵は、実質「持っているだけ」に近い。
 
-同一ユーザーのマルウェアまで考えるなら、別端末のremote signerで要約を表示し、その端末で承認するのが唯一筋の良い方向。ただしノードが署名した要約を送るWYSIWYS、認証済みの直接チャネル、端末紛失時の失効が必要で、Phase 3の課題とする。
+同一ユーザーのマルウェアまで考えるなら、別端末のremote signerで要約を表示し、その端末で承認するのが唯一筋の良い方向。ただしノードが署名した要約を送るWYSIWYS、認証済みの直接チャネル、端末紛失時の失効が必要で、将来の課題とする。
 
 #### 4.8.9 trusted display
 
@@ -349,10 +356,10 @@ ssh-keygen -Y verify -f allowed_signers -I owner -n harmion-owner -s statement.s
 - `export`のように複数transactionにまたがる操作は、最初の認可transactionで消費する。途中失敗でchallengeが消費されたままになるのは許容する。
 - SSHSIGはHTTPヘッダーに載せる（base64url）。WebAuthnを追加するときはassertionが大きくなるため、JSON本文のenvelopeを併用する。
 
-### 4.9 Phase 2b以降
+### 4.9 将来の拡張
 
-- Phase 2b候補: WebAuthn/PasskeyのブラウザUX。§3.4のorigin/CAの変更とスパイクが前提。
-- Phase 3: GPG/OpenPGP backend、OS鍵保管・TPM・Secure Enclave、複数所有者、threshold、鍵ローテーション、遠隔管理。
+- 将来の候補: WebAuthn/PasskeyのブラウザUX。§3.4のorigin/CAの変更とスパイクが前提。
+- 将来: GPG/OpenPGP backend、OS鍵保管・TPM・Secure Enclave、複数所有者、threshold、鍵ローテーション、遠隔管理。
 - ノードの秘密（`iroh.secret`、`private-key.der`）のOS鍵保管・暗号化バックアップ。
 - これらは実需要が確定してから設計する。Cluster Ownerを先に作らない。
 
@@ -395,7 +402,7 @@ ssh-keygen -Y verify -f allowed_signers -I owner -n harmion-owner -s statement.s
 - offlineの`owner-enroll`のUX（`harmiond owner-enroll`か`harmion owner enroll --offline`か）。
 - 全credentialと回復コードを失った場合のbreak-glass（バックアップ復元か、offline resetか）。
 - `admin.secret`のOS鍵保管への移動をどこまでやるか。
-- WebAuthn/PasskeyをPhase 2bに入れるか、SSHだけで足りるか。
+- WebAuthn/Passkeyを将来の段階に入れるか、SSHだけで足りるか。
 - ノード鍵とバックアップの暗号化を、所有者認証と同じ時期に扱うか。
 - Workerの遠隔管理を将来追加する場合の認証（今回の対象外）。
 
@@ -404,12 +411,12 @@ ssh-keygen -Y verify -f allowed_signers -I owner -n harmion-owner -s statement.s
 | メモの項目 | この提案 |
 |---|---|
 | A. Node OwnerとCluster Ownerを分ける | Node Ownerは維持。Cluster Ownerは作らない |
-| B. Owner Key + challenge署名 | 方向は維持。Phase 2でSSH SSHSIGのノード検証として具体化 |
+| B. Owner Key + challenge署名 | 方向は維持。第2段階でSSH SSHSIGのノード検証として具体化 |
 | C. Owner Policy | 採用しない。grantはノードローカル、クラスタ変更はmembership署名 |
 | D. Owner Agent / 端末統合 | 必須にしない。SSH agent/FIDO2/PIV/WebAuthnを署名backendとして選ぶ |
-| Phase 1（OS鍵保管→WebAuthn） | 順序を反転。先にセッション権限の縮小と端末承認、次にノード検証 |
-| Phase 2（Cluster Owner） | 採用しない。必要ならmembership上の任意attestationとして後付け |
-| Phase 3（threshold） | 実需要が出るまで保留 |
+| 段階1（OS鍵保管→WebAuthn） | 順序を反転。先にセッション権限の縮小と端末承認、次にノード検証 |
+| 段階2（Cluster Owner） | 採用しない。必要ならmembership上の任意attestationとして後付け |
+| 段階3（threshold） | 実需要が出るまで保留 |
 
 ## 参照
 

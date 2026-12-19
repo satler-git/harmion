@@ -1,5 +1,9 @@
 # Android エミュレータでの検証手順
 
+状態: 手順 / 対象: Android（Harmion node・Mote・Folio）のエミュレータ検証
+最終更新: 2026-12-19
+正となる実装: [android/](../../android)、[android/scripts/](../../android/scripts)
+
 Harmion AndroidのUI・承認・参加承認・release APKを、API 36のエミュレータで確認する
 手順をまとめる。実機の代わりに使うが、生体認証・Doze・着信は実機確認が必要。
 
@@ -260,7 +264,7 @@ HARMION_KEYSTORE=/path/to/test.jks \
 HARMION_KEYSTORE_PASSWORD=... \
 HARMION_KEY_ALIAS=harmion \
 HARMION_KEY_PASSWORD=... \
-./android/scripts/release-1password.sh
+./android/scripts/release-app.sh node-v0.2.2
 ```
 
 - debugとreleaseは同じ `dev.satler.harmion`。署名が違うため共存できない。

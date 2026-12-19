@@ -1,10 +1,12 @@
 # Architectureとパッケージ構成
 
-更新日: 2026-11-27
+状態: 設計 / 対象: リポジトリ全体（Rust workspace・Android・Cloudflare）
+最終更新: 2026-12-19
+正となる実装: [Cargo.toml](../../Cargo.toml)、[android/](../../android)、[flake.nix](../../flake.nix)
 
 native管理クライアントの入口は証明書を固定したloopback HTTPS。SDKはTLS検証とleaf完全一致を確認してからBearerを送る。`crates/local`はdaemonとSDKが共有するUnix所有者限定ファイル操作を持つ。ブラウザOAuthは所有者が専用CAを信頼する別のloopback HTTPSで提供する。Provider WebSocketはJSON-RPC 2.0でattach・invoke・cancelを実装し、ブラウザProviderはOAuth originの単回ticketで接続する。
 
-[仕様](requirements.md)と[内部設計](domain.md)を実装するための構成。ユーザーからの設計委任に基づく初期選定。現在の実装範囲は[進捗・レビュー記録](../records/implementation-progress.md)を参照。実装の細かな型・ライブラリバージョン・wire形式は実装時に確定する。
+[仕様](requirements.md)と[内部設計](domain.md)を実装するための構成。ユーザーからの設計委任に基づく初期選定。現在の実装範囲は [ドキュメント索引](../README.md) と [roadmap](../roadmap.md) を参照。実装の細かな型・ライブラリバージョン・wire形式は実装時に確定する。
 
 ## 1. Rustを中心にする
 
@@ -72,19 +74,27 @@ workspaceの主要なビルド・依存境界を示す。
 | crates/domain / harmion-domain | ID、Content、更新、項目・存在グラフ、純粋な検証 | なし |
 | crates/protocol / harmion-protocol | App/Provider/Peer APIとOAuthのDTO、codec、形式バージョン | domain |
 | crates/node / harmion-node | application、access、membership、interpreter、replication、storage port | domain、protocol |
-| crates/store-sqlite / harmion-store-sqlite | nativeのDB接続・transaction・migration | domain、node |
-| crates/net-native / harmion-net-native | nativeのHTTP/WS、iroh、bootstrap用OS接続 | node、protocol、domain、local-web |
-| crates/local-web / harmion-local-web | ブラウザ用loopback TLS証明書発行 | なし |
+| crates/store-sqlite / harmion-store-sqlite | nativeのDB接続・transaction・migration・FTS5検索索引 | domain、node |
+| crates/net-native / harmion-net-native | nativeのHTTP/WS、iroh、署名HTTPS Peer v2、App API、OAuth、InterpreterのProviderセッション | node、protocol、domain、local-web |
+| crates/local / harmion-local | daemon・SDKが共有するUnix所有者限定のファイル操作、ロック、snapshot補助 | なし |
+| crates/local-web / harmion-local-web | ブラウザOAuth・管理UI用のloopback TLS証明書発行 | なし |
 | crates/client / harmion-client | Rustのアプリ用SDK・Provider SDK・管理クライアント | protocol |
+| crates/runtime / harmion-runtime | ノードの初期化・起動・停止、同期スケジューラ、同期ポリシーゲート（daemonとAndroidで共有） | node、store-sqlite、net-native |
+| crates/android / harmion-android | Androidノード用のJNI cdylib。JSON APIとJNIの薄い層 | runtime |
 | crates/mote-core / mote-core | Moteのcapture投影、属性、並び順、フィルタ、保存field | protocol |
 | crates/wiki-core / harmion-wiki-core | 文書のブロック解析、リンク、フェンス、正規形 | なし |
 | crates/client-ffi / harmion-sdk-native | Android SDK の JNI データプレーン（App API・購読・キャッシュ）。文書解析は持たない | client、protocol |
 | crates/folio-ffi / harmion-folio-ffi | Folio の文書セマンティクスを UniFFI で公開（`libfolio_core`）。Folio だけが使う | wiki-core |
 | apps/daemon / harmiond | nativeノードの構成・起動・設定 | node、store-sqlite、net-native |
-| apps/admin / harmion-admin | 所有者セッション、標準競合解決UI、管理操作 | client、local-web |
+| apps/admin / harmion-admin | 所有者セッション、標準競合解決UI、管理操作、接続・承認の管理画面 | client、local-web |
 | apps/cli / harmion | 管理・診断・export等のCLI | client |
 | apps/mote / mote | Mote CaptureのLinux CLI | client、mote-core |
-| crates/worker / harmion-worker | 署名HTTPS Peer v2のDO host境界、SQL上のchallenge store、HTTP非依存のPeer入口、peer-onlyのnode Store（record/cursor/membership/pin）、host専用provisioning、読み取り専用のWorker管理API、wasm-bindgenのDO bridge。App/Query/OAuth面はfail closed。**実Cloudflare配置・Access・secret配布・TLS終端は未実装** | domain、node、protocol |
+| apps/mote-hud / mote-hud | MoteデスクトップHUD（AntiWebUI/Wayland、常駐デーモンとIPC） | client、mote-core、protocol |
+| apps/notes-import / harmion-notes-import | Scrapbox・Obsidianの一回限りの取込CLI | client、wiki-core |
+| apps/wiki-server / harmion-wiki-server | ローカルJSON-RPC、ノード接続、スニペット・取り込み・export、providerループ | client、wiki-core、protocol |
+| apps/wiki-gui / harmion-wiki-gui | FolioのDesktop GUI | wiki-core |
+| apps/wiki-lsp / harmion-wiki-lsp | Folioのstdio LSPサーバー | wiki-core |
+| crates/worker / harmion-worker | 署名HTTPS Peer v2のDO host境界、SQL上のchallenge store、HTTP非依存のPeer入口、peer-onlyのnode Store（record/cursor/membership/pin）、host専用provisioning、読み取り専用のWorker管理API、wasm-bindgenのDO bridge。App/Query/OAuth面はfail closed。`hub.satler.dev` へデプロイ済みでCloudflare Accessを追加保護に使う。DO起動時の全履歴検証・管理APIのrate limit・DOのタイムトラベル復元は未実装 | domain、node、protocol |
 
 nodeからstore-sqliteやnet-nativeへ依存しない。node側が必要なportを定義し、外側が実装して渡す。clientからnode・DB・irohへ依存しない。CLIもDBを直接開かず、管理権限を持つApp APIクライアントとして操作する。ノード未起動時の初回作成はharmiondの初期化経路に限定する。
 
@@ -92,13 +102,14 @@ protocolはwire契約の所有者。domainの内部構造をそのまま公開AP
 
 | Cargo以外の配置 | 内容 |
 |---|---|
-| packages/client-ts | アプリ用・Provider用TypeScript SDK。DB・CoreのWasmを内包しない |
-| platforms/android | Rustサービスを起動・停止するOS統合。実装段階で作成 |
-| contracts | APIスキーマ、バージョン、言語間のfixture、生成手順 |
-| tests/conformance | native・DOで同じ意味を満たすかの共通テスト |
-| design_checks | 現在のPython意味モデル |
+| android/ | Gradle multi-project（ノードアプリ、SDK、Mote、Folio、testclient）とJNIビルド |
+| contracts/ | API契約、形式バージョン、言語間のfixture |
+| deploy/ | Cloudflare Workerの配置資産、systemd unit、バックアップスクリプト |
+| design_checks/ | Pythonの意味モデル検査、workerd probe、実プロセス検証 |
+| docs/ | ドキュメント索引と各文書 |
+| licenses/ | サードパーティ通知の生成物と定義 |
 
-共通DTOからTS型を生成する場合も、contractsのfixtureでwire互換性を確認する。Rustのenum表現の変更をそのまま公開APIの破壊的変更にしない。管理UIを追加する場合はapps配下に置き、SDK経由でノードを操作する。
+共通DTOを複数言語から使う場合は contracts の fixture で wire 互換性を確認する。Rustのenum表現の変更をそのまま公開APIの破壊的変更にしない。管理UIはapps配下に置き、SDK経由でノードを操作する。
 
 ## 5. node crate内の構造
 
@@ -123,7 +134,7 @@ NodeServiceはApp、peer、Provider操作を区別する。一般アプリ操作
 | App API | Wiki等と付属管理ツール | 証明書固定のloopback HTTPS | アプリ資格情報、Read/Write/Call、管理操作には管理権限 |
 | OAuth | native/Webアプリの認可、トークン交換、統合接続 | 所有者が信頼する専用CAのloopback HTTPS | public clientの登録、所有者による承認、PKCE S256、単回接続要求 |
 | Provider API | Interpreter提供元 | 提供元発のloopback WS（ブラウザはOAuth originのticket WS） | アプリ資格情報、Provide、`provide_names`、承認済み名前 |
-| Peer API | 別ノード | native間iroh、HTTPノードへHTTPS | ノード本人確認＋クラスタ参加資格 |
+| Peer API | 別ノード | native間iroh、HTTPS（署名HTTPS v2を含む） | ノード本人確認＋クラスタ参加資格 |
 
 JSON-RPC 2.0をApp/Provider APIの初期候補とする。OAuthの認可・トークンエンドポイントはOAuthのHTTP契約に従い、独自RPCへ置き換えない。Peer APIは同期のページ・ACK等の専用メッセージ契約とし、RPC方式の統一は強制しない。論理プロトコルと通信のframingを分ける。
 

@@ -1,10 +1,9 @@
 # Signed HTTPS Peer v2 — design draft
 
-**Status: design proposal plus a locally tested implementation; not a deployed feature.**
-2026-11-20, updated 2026-11-21. All new wire tags, routes, budgets and interface
-names below remain proposed; freeze them only after the implementation gates
-below. Since the first draft, the following are implemented and tested locally
-(see [implementation review](../docs/records/implementation-review.md) R33–R41): the
+**Status: implementation deployed to `hub.satler.dev` (2026-11-26); the wire
+tags, routes, budgets and interface names below remain the documented contract.**
+2026-11-20, updated 2026-12-19. Since the first draft, the following are
+implemented and tested (see [implementation review](../docs/records/implementation-review.md) R33–R51): the
 canonical envelope codec with independent fixtures, durable signed-identity pins
 with provenance/migration and cut-excluded-issuer tests, HMC v2 `SignedHttps`
 binding with a dual reader and registration v4, a bounded durable challenge
@@ -14,10 +13,10 @@ compiles for `wasm32-unknown-unknown`, and a **peer-only** DO node `Store`
 (records, cursors, membership, peers, identity pins) over the synchronous SQL
 boundary, host-only provisioning, a read-only Worker admin API, the wasm-bindgen
 DO bridge over `transactionSync`/`sql.exec`, and the Worker fetch/assets/routing
-wiring (exercised in local workerd with a real Rust Peer client). **Still not
-implemented**: real Cloudflare deployment, Access policy, secret distribution,
-TLS termination, WebPKI/redirect/SSRF behavior against a real network, DO
-startup history verification, and Android/Windows. Passing local and memory-host tests is not a
+wiring, and deployment with Cloudflare Access protection. **Still not
+implemented or verified**: DO startup history verification, admin API rate
+limiting, DO time-travel restore, WebPKI/redirect/SSRF behavior against a
+hostile real network, and Android/Windows. Passing local and memory-host tests is not a
 production or availability claim.
 
 

@@ -2,7 +2,11 @@
 
 Mote の `capture` Content を Linux の端末から読む・書く・処理する CLI。Android 版と同じ Harmion の Content を扱う。
 
-状態: V1。短文 Capture、outbox、接続・credential更新、一覧、詳細、検索、アーカイブ、ピン留めまで。長文、削除、音声は未実装。HUD は別アプリ（[hud.md](hud.md)）。
+状態: 実装済み（V1）/ 対象: Mote CLI（Linux）
+最終更新: 2026-12-19
+正となる実装: [apps/mote](../../../apps/mote)、[crates/mote-core](../../../crates/mote-core)
+
+短文 Capture、outbox、接続・credential更新、一覧、詳細、検索、アーカイブ、ピン留めまで。長文、削除、音声は未実装。HUD は別アプリ（[hud.md](hud.md)）で、CLI の `hud` サブコマンドは無い。
 
 ## ビルド
 
@@ -204,7 +208,7 @@ id	created_at_micros	archived	archived_at_micros	pinned	session_open	reply_to	bo
 - 長文セッションが開いている Content のアーカイブは拒否する。一覧・詳細・ピン留めは扱えるが、完了操作はない。
 - `capture` 以外の Kind が共存する Content は、`capture` を含めば一覧に出す。アーカイブ・ピン留めは競合がなければ編集する。削除は行わない。
 - 音声入力は CLI に含めない。VoxType などの外部入力を `mote q` へ渡す。
-- HUD は未実装。CLI の `hud` コマンドもまだない。
+- HUD は別アプリ [hud.md](hud.md)。CLI の `hud` コマンドは無い。
 
 ## テスト
 

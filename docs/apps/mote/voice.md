@@ -1,4 +1,10 @@
-# Mote Phase 3 — 音声入力の検証
+# Mote — 音声入力の検証（保留・参考）
+
+状態: 記録（保留。実装しない）/ 対象: Mote の音声入力（D-1・D-2）
+最終更新: 2026-12-19
+正となる実装: なし（D-1 により Mote は自前の ASR を作らず、OS の音声入力を利用する）
+
+2026-11-26 時点の検証案を残す参考資料。D-1・D-2 により、Mote の音声は OS の音声入力に委ね、録音の背景継続・長時間録音・元音声保持は保留とした。ここに書く実装計画を現在の作業として読まない。
 
 [要件 v0.2 §§2.3–2.5、10.3、12.2](requirements.md) と [復旧設計 §3](recovery.md) を前提とする。最初の評価言語は日本語と仮定する。実機で録音・認識を確認し、短文、長文の順に Capture へ統合する。
 
@@ -11,7 +17,7 @@
 | sherpa-onnx / ReazonSpeech k2 | 日本語の精度比較と、録音済み区間の再認識候補。sherpa-onnx はこのモデルをオフライン認識モデルとして提供している。音声区間検出による疑似ストリーミングで、長く話し続けたときの表示遅延を比較できる。[公式モデル資料](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/offline-transducer/index.html) |
 | Android `SpeechRecognizer` | 標準 API の資料では連続認識を想定していない。アプリからの音声入力は API 33 以降で、対応は認識サービスに依存する。Mote は Android 10（API 29）から対応するため、標準の認識経路からは外す。[SpeechRecognizer](https://developer.android.com/reference/android/speech/SpeechRecognizer) · [EXTRA_AUDIO_SOURCE](https://developer.android.com/reference/android/speech/RecognizerIntent#EXTRA_AUDIO_SOURCE) |
 
-まず同じ WAV を候補に渡し、精度と発話区間を比較する。録音中の試験では `AudioRecord` を一つだけ開き、同じ PCM をアプリ専用ストレージと認識器へ渡す。モデル導入後は機内モードでも認識が成立することを確認する。Phase 3 の初回実装は端末内認識から進める。モデルの配布方法、採用モデル、データ量は端末測定後に決める。
+まず同じ WAV を候補に渡し、精度と発話区間を比較する。録音中の試験では `AudioRecord` を一つだけ開き、同じ PCM をアプリ専用ストレージと認識器へ渡す。モデル導入後は機内モードでも認識が成立することを確認する。再開する場合は端末内認識から進める。モデルの配布方法、採用モデル、データ量は端末測定後に決める。
 
 ## 日本語の使い心地と運用費を両立する構成
 
@@ -73,7 +79,7 @@ Moonshine の最初の文字は、Tiny・Small とも入力済み音声の中央
 
 クラウド送信は録音ごとの明示操作で有効にし、送信先を表示する。無料枠・予算の上限や通信断が来たらクラウド送信を止め、端末の録音を残す。長期キーは APK に含めず、登録済みサービスから短命の認証情報を取得する方式を検証する。Azure の短命トークンは 10 分で、長い録音では更新の確認が必要。Soniox は一時キーを使える。[復旧設計 §3](recovery.md#3-録音の寿命と復旧できる範囲) · [Azure の認証](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/troubleshooting#validate-an-authorization-token) · [Soniox の一時キー](https://docs.soniox.com/authentication/temporary-api-keys)
 
-## 次の実装で固定する境界
+## 再開する場合に固定する境界
 
 - 可視画面の明示操作で microphone 型 Foreground Service を開始する。録音中は通知に停止操作を出す。Android 13 以降では通知権限の拒否時に Foreground Service を起動できる場合でも、通知欄の停止操作を提供できないため Mote は開始前に通知設定を確認する。[マイク型サービス](https://developer.android.com/develop/background-work/services/fgs/service-types#microphone) · [通知権限](https://developer.android.com/develop/ui/compose/notifications/notification-permission)
 - 途中結果は画面に表示し、確定区間のみ録音 ID とサンプル範囲で永続化する。無音区間では発話を区切っても録音を続ける。録音停止時は最後のサンプルまで確定できた区間と未認識区間を区別する。
@@ -105,7 +111,7 @@ Android の別ユーザーで試す場合は、`run-as dev.satler.mote --user US
 
 2026-11-26 のエミュレーター試験では、ホスト音声を無効にし、ホームへ戻って画面を消灯している間も WAV が増えることを確認した。通知から停止した後、約 21 秒分の WAV 5 件を読み出し、形式と開始サンプルの連続性を確認した。
 
-## 実機での判定
+## 再開時の判定
 
 1. **録音経路。** 利用予定の Android 端末で 10 分間の試験を行い、画面回転、他アプリへの移動、ロックと復帰、通知停止を試す。WAV のサンプル範囲に加え、ロック中も一定間隔で流したテスト音が途切れずに入るかを確認する。停止後に通知が消え、権限拒否、強制停止、容量上限でも既存 WAV が残ることを確かめる。
 2. **日本語認識。** 同一の日本語メモ音声で、固有名詞、英数字、長い無音、言い直し、長い連続発話を比較する。文字誤り率（CER）と、発話開始から最初の途中結果、発話終了から確定までの時間を測る。暫定目安は 95 パーセンタイルでそれぞれ 2 秒、3 秒。途中・確定の重複、欠落、無音での誤認識を記録する。

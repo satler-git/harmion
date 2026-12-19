@@ -1,5 +1,9 @@
 # Mote HUD の導入
 
+状態: 手順 / 対象: Mote HUD（Linux: niri + Wayland）
+最終更新: 2026-12-19
+正となる実装: [scripts/install-mote-hud](../../../scripts/install-mote-hud)、[apps/mote-hud](../../../apps/mote-hud)
+
 ## 動的インストール
 
 他の Harmion アプリと同じく、`harmion-update` がタグからビルドし、`~/.local/bin` に symlink します。

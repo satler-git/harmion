@@ -2,7 +2,7 @@
 
 状態: 要件
 対象: Harmion 上で動く最初の実用アプリ「Folio」（Desktop と Android）
-最終更新: 2026-12-17
+最終更新: 2026-12-19
 正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)
 関連: [実装状況](status.md) / [現時点の仕様](../../core/requirements.md) / [App API](../../core/app-api.md) / [Interpreter v1](../../../contracts/interpreter-v1.md) / [標準検索](../../core/search.md) / [Architecture](../../core/architecture.md)
 
@@ -18,7 +18,7 @@
 - 解釈は Harmion の Interpreter を呼ぶ。Folio は他の provider を呼ぶだけでなく、**自身も `wiki/backlinks` などの Interpreter を提供する**（§5.5、§5.10）。
 - v1 は GUI シェル、Android アプリ（Compose）、Desktop と Android の本文編集、external Neovim（Neovide / terminal）の別 pane、編集可能な埋め込み、スニペット、解釈の呼び出しと提供、検索、デイリーノート、競合の検知、エクスポート。
 - v1 でやらない: 共同編集、公開サイト、WYSIWYG、過去版の閲覧UI、MCP の直接実装。
-- 最大の未決: Desktop の編集面（W-9）、デイリーのセクション合成、スナップショット（§5.7）、画像取り込みの実装（C-9）。
+- 最大の未決: Desktop の編集面（W-9）、スナップショット（§5.7）、3-way マージ（W-6）。
 
 ## 1. 目的と成功条件
 
@@ -630,7 +630,7 @@ flowchart LR
 - ノードが起動していない場合も、購読済みの Content と SDK 共通のオフラインキャッシュで読み書きを続ける（D-43）。保存はローカルに持ち、再試行できる。未保存の下書きは失わない。
 - 再開カーソルを永続化する。`reset_required` では初期取得をやり直す。資格情報の失効では購読を終了し、再認可を促す。
 - 保存は編集トークン + request_id。Content ごとに独立。デバウンス1.5秒、`:w` で即時。同じ request_id の再送は同じ結果になる。
-- ホストページと埋め込み先は別の Content として保存する。C-8 のバッチ受理が入るまでは1つの更新で原子的に保存せず、成功・失敗を Content 単位で表示し、失敗した編集を保持する。C-8 対応時は同じ保存操作に含まれる親と埋め込み先を一括で確定する。
+- ホストページと埋め込み先は別の Content として保存する。Folio Android は同じ保存操作に含まれる親と埋め込み先を一括保存（全却下）し、失敗した編集を保持する。Desktop の snippet 変換は W-10。
 - `410 token_expired` では本文を保持したまま get し直し、新しい編集元で再保存する。古いトークンへ差し替えない。
 - 保存応答が `view: null` と `view_error: "response_too_large"` でも、保存自体は成功として扱う（HTTP 200）。
 - 競合は Content と項目の単位で `get_conflicts` から取得して表示し、解決はノードアプリの競合画面で行う（D-42）。Folio はアプリ内に解決 UI を持たず、対象の Content を渡して開く（C-11）。3-way マージの共通祖先は一般アプリに公開されない。
@@ -654,7 +654,7 @@ flowchart LR
 - バックリンク、埋め込み元、スニペットの使用箇所の索引も同様に差分更新する。
 - セマンティック検索は v1 では扱わない（D-44）。Interpreter の埋め込み Provider として将来検討する。
 
-> **現状**: ノードの `search` API・SQLite FTS5 n-gram 索引・App HTTPS・Rust SDK・Android SDK は実装済み（2026-12-18、C-10）。Desktop は wiki-server のノードバックエンド（`serve --node`）で Search API を使い、JSON/メモリの開発用バックエンドでは検索しない（503）。Android Folio のページ検索とテンプレート選択も Search API を使い、購読済みページのローカル全文検索は削除した。Query 相当のフィルター編集 UI（§24）は未実装。Mote Android の検索 UI は M-3（[status.md](status.md#4-android)）。
+> **現状**: ノードの `search` API・SQLite FTS5 n-gram 索引・App HTTPS・Rust SDK・Android SDK は実装済み（2026-12-18、C-10）。Desktop は wiki-server のノードバックエンド（`serve --node`）で Search API を使い、JSON/メモリの開発用バックエンドでは検索しない（503）。Android Folio のページ検索とテンプレート選択も Search API を使い、購読済みページのローカル全文検索は削除した。Query 相当のフィルター編集 UI（§24）は未実装。Mote Android の検索 UI も実装済み（2026-12-19、M-3）。
 
 ## 13. エクスポート・インポート
 
@@ -728,8 +728,8 @@ wiki-export/
 
 | 不足 | 影響 | v1 の回避 |
 |---|---|---|
-| 複数 Content の原子的更新がない | ホストと埋め込み先を一度に保存できない | バッチ受理（全却下）を入れる（C-8、D-18）。それまでは Content 単位で保存し、部分失敗を表示する |
-| バイナリ保存がない | 画像・PDF を添付できない | 画像は C-9 で CAS に置く（D-20・D-22・D-27）。PDF は対象外。外部 URL も使える |
+| 複数 Content の原子的更新がない | ホストと埋め込み先を一度に保存できない | 実装済み（C-8、D-18）。受付ノード・SDK・Android Folio が一括保存を使う。Desktop の snippet 変換は W-10 |
+| バイナリ保存がない | 画像・PDF を添付できない | 実装済み（C-9、D-20・D-22・D-27）。画像は SQLite BLOB の CAS に置く。PDF は対象外。外部 URL も使える |
 | 共通祖先の取得が所有者専用 | 3-way マージができない | 2-way の差分を見せ、解決はノードアプリで行う（D-42） |
 | 過去版の取得 API がない | 履歴・タイムトラベルができない | ローカル下書きのみ。履歴は Could |
 | provider の service activation がない | 埋め込みのたびに手動起動が要る | unavailable 表示と起動案内。将来要望 |
@@ -768,7 +768,7 @@ wiki-export/
 | Q12 | ページ階層 | フラット。ツリーは Could。タグは持たない（D-38） | 決定 |
 | Q13 | リンクの正規形 | Content ID へ正規化 | 決定（実装済み） |
 | Q14 | 競合 UX | ノードアプリの競合画面で解決。アプリは解決 UI を持たない（D-42・C-11） | 決定 |
-| Q15 | 検索実装 | ノードの SQLite FTS5 bigram/unigram 転置索引と候補検証（索引は派生データ）。端末内の索引は持たない（D-25・D-48） | 決定（ノード実装済み、Folio 接続済み。Mote Android の検索 UI は M-3） |
+| Q15 | 検索実装 | ノードの SQLite FTS5 bigram/unigram 転置索引と候補検証（索引は派生データ）。端末内の索引は持たない（D-25・D-48） | 決定（ノード実装済み、Folio と Mote Android も接続済み） |
 | Q16 | 配布形態 | `wiki` バイナリ＋GUI＋Neovim プラグイン | 未決 |
 | Q17 | Android UI | Compose。Desktop と同じ文書モデルを Folio 専用の UniFFI（`crates/folio-ffi`）経由で使う | 決定（実装済み） |
 | Q18 | 複数 Folio | `wiki/workspace` 属性＋フィルタ（権限境界ではない） | 未決 |
@@ -795,7 +795,7 @@ wiki-export/
 | MS2.5 | LSP MVP: `wiki-lsp`、仮想 URI、diagnostics / definition / references / completion / hover | 済 |
 | MS3 | 編集可能な埋め込み、`!` フェンス、正規形、kinds | `!` フェンスと正規形は済。埋め込みのその場編集は Android 実装済み。Desktop は W-9 |
 | MS4 | Interpreter: ストリーミング入力、query 変換、call、表示、キャッシュ、Folio provider | 済（Android の結果表示を除く） |
-| MS5 | 検索・索引 | 済（ノードの `search` API・FTS5 n-gram 索引・Rust/Android SDK、Folio の接続。Mote Android の検索 UI は M-3） |
+| MS5 | 検索・索引 | 済（ノードの `search` API・FTS5 n-gram 索引・Rust/Android SDK、Folio と Mote Android の接続） |
 | MS6 | オフライン・エクスポート・インポート | 一部（エクスポートとキャッシュは済。ノード import は W-1a） |
 | MS7 | 仕上げ: スニペット一覧、使用箇所、設定、アクセシビリティ、UIの磨き込み | 一部（[status.md](status.md) の残り） |
 | MS8 | Android ノード＋Folio アプリ | 済（[android/folio](../../../android/folio)） |

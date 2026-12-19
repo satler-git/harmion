@@ -1,5 +1,9 @@
 # Harmion Android — リリースと署名
 
+状態: 手順 / 対象: Android アプリ（node・Mote・Folio）の署名リリース
+最終更新: 2026-12-19
+正となる実装: [android/scripts/release-app.sh](../../android/scripts/release-app.sh)、[android/release-apps.toml](../../android/release-apps.toml)、[.github/workflows/release-android.yml](../../.github/workflows/release-android.yml)
+
 ## 1. 識別子
 - applicationId: `dev.satler.harmion`
 - code namespace: `org.harmion.android`（サービス/AIDL/Activityのクラス名はこのまま。
@@ -30,9 +34,7 @@
 - `Folio release keystore` — Folio (`android/folio`)
 
 新しいリリースは `android/release-apps.toml` と `android/scripts/release-app.sh` を使う。
-`release-1password.sh` は node app 用の旧スクリプトとして残している。
-
-`release-1password.sh` は次の順で読み出す:
+新しいリリースは `android/scripts/release-app.sh` が manifest と 1Password から署名資材を読み出す。`release-1password.sh` は node app 用の旧スクリプトとして残している。読み出しは次の順:
 1. `op document get "Harmion release keystore" --vault harmion --out-file ...`
 2. `op item get ... --format=json` からラベルで `pass` / `key psas` / `alias` / `cert_sha256` を取得
 3. keystoreから証明書SHA-256を再計算し、`cert_sha256` と不一致ならビルドを中止
@@ -63,26 +65,23 @@ op item edit "Folio release keystore" --vault "harmion" \
 1Password CLIのデスクトップアプリ連携を有効にした状態で:
 ```bash
 nix develop .#android
-./android/scripts/release-1password.sh
+./android/scripts/release-app.sh node-v0.2.2
 ```
+- 第1引数は `android/release-apps.toml` の `tag_prefix` に一致するタグ（例: `node-v0.2.2` / `mote-v0.2.2` / `folio-v0.1.0`）。
+- `version.properties` とタグの `versionName` を照合し、前回タグより `versionCode` が大きいことを確認する。実際の `versionCode` は基準値にコミット数から決まる値を足して渡す。
 - 1Passwordからkeystoreを一時ディレクトリへ取得（0600、終了時に削除）
 - `cert_sha256` とkeystoreの証明書を照合
 - 証明書SHA-256を `-PharmionNodeCertSha256=<sha>` としてSDKのピンに注入
-- `:app:assembleRelease` を実行し、`apksigner verify --print-certs` で照合
-- 成果物: `target/release/harmion-release.apk`
+- 対象モジュールの `:assembleRelease` を実行し、`apksigner verify --print-certs` で照合
+- 成果物: `target/release/<artifact>-v<version>.apk`、mapping、`-cert-sha256.txt`、`-SHA256SUMS`
 
-バージョン:
-```bash
-HARMION_KEYSTORE=... HARMION_KEYSTORE_PASSWORD=... HARMION_KEY_ALIAS=harmion \
-HARMION_KEY_PASSWORD=... gradle -p android :app:assembleRelease \
-  -PharmionNodeCertSha256=<sha> -PharmionVersionCode=2 -PharmionVersionName=0.2.0
-```
+バージョンは `android/<app>/version.properties` が正。タグ付け時は workflow が `HARMION_OFFICIAL_RELEASE=true` で版名を固定し、ローカルの `release-app.sh` は開発版としてビルドする。
 
 ローカル鍵でのテスト（実鍵をコミットしない）:
 ```bash
 HARMION_KEYSTORE=/path/to/test.jks \
 HARMION_KEYSTORE_PASSWORD=... HARMION_KEY_ALIAS=harmion HARMION_KEY_PASSWORD=... \
-./android/scripts/release-1password.sh
+./android/scripts/release-app.sh node-v0.2.2
 ```
 `HARMION_KEYSTORE` が設定されていれば1Passwordは参照しない。
 

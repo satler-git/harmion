@@ -1,7 +1,7 @@
 # デイリーノート — 要件
 
 状態: 要件 / 対象: Folio（+ Mote, Ledger）
-最終更新: 2026-12-04
+最終更新: 2026-12-19
 正となる実装: [android/folio](../../../android/folio)（生成、前日/翌日移動、collection 表示）、[wiki-core](../../../crates/wiki-core)（collection の意味と順序）
 
 その日の断片を1枚に集め、あとから読める形にする。Harmion のアプリ横断の合成点。
@@ -13,9 +13,9 @@
 
 | 文書 | 箇所 | 内容 | 状態 |
 |---|---|---|---|
-| [Folio の要件](requirements.md#3-スコープ) | §3.1 v1 Must / FR-56・FR-57 | デイリーノートの生成とセクション合成 | 生成は実装済み。セクション合成は未実装 |
+| [Folio の要件](requirements.md#3-スコープ) | §3.1 v1 Must / FR-56・FR-57 | デイリーノートの生成とセクション合成 | 生成と M-4/W-3 の collection を含むセクション合成は実装済み |
 | [Folio の要件](requirements.md#52-取り込みtransclusion) | §5.2 | 参照表示 `![[id]]`。深さ3、購読範囲で解決 | 実装済み |
-| [Folio の要件](requirements.md#53-編集可能な取り込み) | §5.3 | 編集可能な取り込み | Android のページ編集は実装済み。埋め込みのその場編集は未実装 |
+| [Folio の要件](requirements.md#53-編集可能な取り込み) | §5.3 | 編集可能な取り込み | Android のページ編集と埋め込みのその場編集は実装済み |
 | [Folio の要件](requirements.md#54-埋め込みブロックとスニペット) | §5.4 | `!` フェンス → snippet | 実装済み |
 | [Folio の要件](requirements.md#55-解釈interpreter-call) | §5.5 | Interpreter の表示 | Desktop は実装済み。Android はマーカー表示のみ |
 | [core の要件](../../core/requirements.md#35-定期ノートデイリー週次年次) | §3.5 | `wiki.period` / `wiki.date` / `wiki.template`（テンプレートの Content ID）。定期ノートは `wiki` kind | 決定済み |

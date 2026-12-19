@@ -1,6 +1,6 @@
 # App保存要求とローカル状態 v1
 
-この段階はnode/applicationの論理契約と、再送要求の同一性を判定する形式。HTTPのendpoint・一般アプリ向けOAuthフローは未接続。
+この文書はnode/applicationの保存要求・再送要求の形式と、ローカル状態の契約。HTTPのendpointと一般アプリ向けOAuthフローは native App API で実装済み（[App API](../docs/core/app-api.md)）。
 
 ## 保存要求
 
@@ -38,7 +38,7 @@ Editの省略項目は未変更。Restoreの省略した既知属性は不存在
 
 - 認証は各use caseのSQLiteトランザクション内で行い、現在の失効・期限・grantを確認する。認証コンテキストを外部から組み立てる公開APIはない。
 - 初回のOS所有者向けbootstrapだけが最初の管理grantを発行する。既存の失効済みappがあっても再bootstrapは不可。通常のgrant発行・変更・失効はManageAppsを検査する。
-- 現段階のcredentialはhostが生成する32 bytesの不透明秘密。保存するのは用途分離したSHA-256 verifierのみ。Debug表示からcredentialと編集トークンを除外する。OAuthの短命access token/refresh rotationは次段階。
+- OS所有者向けbootstrapのcredentialはhostが生成する32 bytesの不透明秘密。保存するのは用途分離したSHA-256 verifierのみ。Debug表示からcredentialと編集トークンを除外する。通常のアプリ接続はOAuthの短命access tokenと回転するrefresh tokenを使う（[App API §6](../docs/core/app-api.md#6-oauthとローカル構成)）。
 - Read/Write FilterはAllまたはKinds（指定kindのいずれかに所属）。全Read/Writeだけでは管理権限にならない。
 - 編集トークンはcontent_id・固定basis・用途をDBに保存し、履歴から当時の候補を再構築する。使い捨てにせず、現在basisへ差し替えない。ReadなしのWriteへ別途トークンを渡せるが、トークン自体は権限を与えない。
 - 保存前後の通常kindsで現在のWriteを確認する。削除済みContentの古いlive basisからの編集も、保持された現在の項目で認可する。
@@ -51,7 +51,7 @@ Editの省略項目は未変更。Restoreの省略した既知属性は不存在
 
 v1の正本・ログ・Peerカーソルに、apps、app_kinds、edit_tokens、token_basis、request_resultsを追加。既存のnode/log epochは変えない。これらのローカル表はPeer転送の対象外。保存adapterは認可ルールを持たず、nodeのトランザクション内ユースケースが判断する。
 
-ネットワーク境界の認証・OS側credential保護・OAuth・購読失効は未実装。この契約だけでネットワーク公開可能とは扱わない。
+ネットワーク境界の認証・OS側credential保護・OAuth・購読失効は native で実装済み。この文書は保存要求の形式とローカル状態の契約を定める。
 
 ## 一括保存 HBS v1
 

@@ -1,7 +1,12 @@
 # Harmion for Android — 設計・実装状態
-本ドキュメントは [android-node.md](requirements.md) の要求に対するAndroid固有の設計判断と、
+
+状態: 実装済み / 対象: Harmion for Android（ノードアプリ・SDK・Android 統合）
+最終更新: 2026-12-19
+正となる実装: [android/app](../../../android/app)、[android/sdk](../../../android/sdk)、[crates/android](../../../crates/android)、[crates/runtime](../../../crates/runtime)、[crates/client-ffi](../../../crates/client-ffi)
+
+本ドキュメントは [Android ノードの要件](requirements.md) の要求に対するAndroid固有の設計判断と、
 現時点の実装範囲・既存仕様との差分をまとめる。要求文書を置き換えるものではない。
-最終更新: 2026-12-12。ノード本体・SDK・所有者承認・M3 Expressive UI・
+ノード本体・SDK・所有者承認・M3 Expressive UI・
 アプリ認可管理・競合解決・ウィジェット・通知・回復コード再登録/再発行・
 起動失敗の自動再試行と状態監視による再起動まで実装。
 バックグラウンド同期はピアごとの永続バックオフと短い自動タイムアウトを使い、

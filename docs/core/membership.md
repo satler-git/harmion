@@ -1,5 +1,9 @@
 # 複数ノードの参加・退役
 
+状態: 実装済み（設計の経緯）/ 対象: 複数ノードの参加・退役
+最終更新: 2026-12-19
+正となる実装: [contracts/membership-v1.md](../../contracts/membership-v1.md)、[crates/node/src/membership.rs](../../crates/node/src/membership.rs)
+
 現在の形式・判定規則・回復手順は[参加・退役証明v1](../../contracts/membership-v1.md)を正本とする。この文書は設計中に見つかった問題と採用した対処を記録する。
 
 ## ユーザーが決めた方針
