@@ -662,8 +662,13 @@ impl Service {
     fn complete(
         &self,
         id: InvocationId,
+        provider: ProviderId,
     ) -> Result<Option<(ActiveInvocation, oneshot::Sender<Outcome>)>, Error> {
         let mut inner = self.lock()?;
+        // Only the provider that owns the invocation may complete it (NN-6).
+        if inner.invocations.provider_of(id) != Some(provider) {
+            return Ok(None);
+        }
         let Some(active) = inner.invocations.finish(id) else {
             return Ok(None);
         };
@@ -806,69 +811,79 @@ impl Service {
             "name": registration.name,
             "contract_version": registration.contract_version,
         });
-        let sent = tokio::time::timeout(
-            PROVIDER_SEND_TIMEOUT,
-            tx.send(ProviderCommand::Send(wire::rpc_result(
-                &request_id,
-                attached,
-            ))),
-        )
-        .await;
-        if !matches!(sent, Ok(Ok(()))) {
-            return Err(harmion_node::Error::InterpreterUnavailable.into());
-        }
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        heartbeat.tick().await;
-        loop {
-            tokio::select! {
-                _ = heartbeat.tick() => {
-                    if ws.send_ping().await.is_err() {
-                        break;
+        let result: Result<(), Error> = async {
+            let sent = tokio::time::timeout(
+                PROVIDER_SEND_TIMEOUT,
+                tx.send(ProviderCommand::Send(wire::rpc_result(
+                    &request_id,
+                    attached.clone(),
+                ))),
+            )
+            .await;
+            if !matches!(sent, Ok(Ok(()))) {
+                return Err(harmion_node::Error::InterpreterUnavailable.into());
+            }
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            heartbeat.tick().await;
+            loop {
+                tokio::select! {
+                    _ = heartbeat.tick() => {
+                        if ws.send_ping().await.is_err() {
+                            break;
+                        }
                     }
-                }
-                incoming = ws.read_message() => {
-                    match incoming {
-                        Ok(WsMessage::Text(text)) => {
-                            if !self.handle_provider_text(&mut ws, &tx, &text).await? {
+                    incoming = ws.read_message() => {
+                        match incoming {
+                            Ok(WsMessage::Text(text)) => {
+                                if !self
+                                    .handle_provider_text(&mut ws, &tx, provider_id, &text)
+                                    .await?
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(WsMessage::Binary(_)) => {
+                                let _ = ws.send_close(1003, "text messages required").await;
                                 break;
                             }
-                        }
-                        Ok(WsMessage::Binary(_)) => {
-                            let _ = ws.send_close(1003, "text messages required").await;
-                            break;
-                        }
-                        Ok(WsMessage::Close(..)) => break,
-                        Err(WsError::TooLarge) => {
-                            let _ = ws.send_close(1009, "message too large").await;
-                            break;
-                        }
-                        Err(WsError::InvalidUtf8) => {
-                            let _ = ws.send_close(1007, "invalid UTF-8").await;
-                            break;
-                        }
-                        Err(WsError::Protocol(_)) => {
-                            let _ = ws.send_close(1002, "protocol error").await;
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                outgoing = rx.recv() => {
-                    match outgoing {
-                        Some(ProviderCommand::Send(value)) => {
-                            if send_json(&mut ws, &value).await.is_err() {
+                            Ok(WsMessage::Close(..)) => break,
+                            Err(WsError::TooLarge) => {
+                                let _ = ws.send_close(1009, "message too large").await;
                                 break;
                             }
+                            Err(WsError::InvalidUtf8) => {
+                                let _ = ws.send_close(1007, "invalid UTF-8").await;
+                                break;
+                            }
+                            Err(WsError::Protocol(_)) => {
+                                let _ = ws.send_close(1002, "protocol error").await;
+                                break;
+                            }
+                            Err(_) => break,
                         }
-                        Some(ProviderCommand::Close) | None => {
-                            let _ = ws.send_close(1000, "replaced").await;
-                            break;
+                    }
+                    outgoing = rx.recv() => {
+                        match outgoing {
+                            Some(ProviderCommand::Send(value)) => {
+                                if send_json(&mut ws, &value).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(ProviderCommand::Close) | None => {
+                                let _ = ws.send_close(1000, "replaced").await;
+                                break;
+                            }
                         }
                     }
                 }
             }
+            Ok(())
         }
+        .await;
+        // Detach on every exit path, including an early error, so a failed ack or
+        // handler cannot leave the provider marked as attached with no live
+        // connection (NN-4).
         let failed = {
             let mut inner = self.lock()?;
             if inner.sessions.detach(provider_id, generation) {
@@ -892,7 +907,7 @@ impl Service {
             let _ = waiter.send(Outcome::Unavailable);
         }
         let _ = ws.send_close(1000, "").await;
-        Ok(())
+        result
     }
 
     /// Returns false when the connection must close.
@@ -900,6 +915,7 @@ impl Service {
         &self,
         ws: &mut WsConnection,
         tx: &mpsc::Sender<ProviderCommand>,
+        provider_id: ProviderId,
         text: &str,
     ) -> Result<bool, Error> {
         let message = match wire::decode_rpc(text.as_bytes()) {
@@ -915,7 +931,7 @@ impl Service {
                     let _ = ws.send_close(1002, "invalid invocation id").await;
                     return Ok(false);
                 };
-                let Some((_, waiter)) = self.complete(id)? else {
+                let Some((_, waiter)) = self.complete(id, provider_id)? else {
                     // Late response after cancel, timeout, or replacement.
                     return Ok(true);
                 };

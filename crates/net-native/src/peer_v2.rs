@@ -167,8 +167,7 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
         || (path != CHALLENGE_PATH && path != EXCHANGE_PATH)
         || request.uri().query().is_some()
         || request.headers().contains_key("origin")
-        || request.headers().get("host").and_then(|h| h.to_str().ok())
-            != Some(accepted_host.as_str())
+        || !crate::peer::single_host(request.headers(), &accepted_host)
     {
         return Ok(generic(StatusCode::BAD_REQUEST));
     }

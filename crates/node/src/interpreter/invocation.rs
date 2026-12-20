@@ -311,6 +311,12 @@ impl InvocationTable {
         self.active.insert(invocation.id, invocation);
         Ok(())
     }
+    /// The provider that owns an active invocation, if any. A response may only
+    /// complete an invocation its own provider started.
+    pub fn provider_of(&self, id: InvocationId) -> Option<ProviderId> {
+        self.active.get(&id).map(|invocation| invocation.provider)
+    }
+
     /// Remove a completed invocation. Returns None when it was canceled or
     /// already finished; the caller must not deliver a second outcome.
     pub fn finish(&mut self, id: InvocationId) -> Option<ActiveInvocation> {

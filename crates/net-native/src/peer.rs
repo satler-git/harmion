@@ -164,6 +164,17 @@ fn response(status: StatusCode, bytes: impl Into<Bytes>) -> Response<Body> {
         .body(Full::new(bytes.into()))
         .expect("static headers")
 }
+
+/// Exactly one Host header with the accepted value. A duplicate Host is a
+/// routing ambiguity (a proxy may use a different one than `get` returns), so it
+/// is rejected like the App API does (NN-2).
+pub(crate) fn single_host(headers: &hyper::HeaderMap, expected: &str) -> bool {
+    let mut values = headers.get_all("host").iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok() == Some(expected),
+        _ => false,
+    }
+}
 async fn respond<S: Store + Send + 'static>(
     store: SharedStore<S>,
     certificate: Vec<u8>,
@@ -173,7 +184,7 @@ async fn respond<S: Store + Send + 'static>(
     if request.method() != hyper::Method::POST
         || request.uri().path() != "/peer/v1"
         || request.uri().query().is_some()
-        || request.headers().get("host").and_then(|h| h.to_str().ok()) != Some(SERVER_NAME)
+        || !single_host(request.headers(), SERVER_NAME)
         || request.headers().contains_key("origin")
     {
         return Ok(response(StatusCode::BAD_REQUEST, "invalid peer request"));

@@ -95,9 +95,9 @@ impl WsConnection {
     }
     pub async fn read_message(&mut self) -> Result<Message, WsError> {
         loop {
-            if let Some((frame, used)) =
-                parse_frame(&self.buffer, true).map_err(|_| WsError::Protocol("invalid frame"))?
-            {
+            let parsed =
+                parse_frame(&self.buffer, true).map_err(|_| WsError::Protocol("invalid frame"))?;
+            if let Some((frame, used)) = parsed {
                 self.buffer.drain(..used);
                 match frame.opcode {
                     Opcode::Ping => {
@@ -134,15 +134,19 @@ impl WsConnection {
                     }
                 }
             } else {
+                // No complete frame yet. Only now is an oversized buffer a
+                // protocol error: a max-size frame followed by another frame in
+                // the same read may exceed MAX_BUFFERED and still be parseable
+                // (NN-3).
+                if self.buffer.len() > MAX_BUFFERED {
+                    return Err(WsError::TooLarge);
+                }
                 let mut chunk = [0u8; 8192];
                 let read = self.io.read(&mut chunk).await?;
                 if read == 0 {
                     return Err(WsError::Closed);
                 }
                 self.buffer.extend_from_slice(&chunk[..read]);
-                if self.buffer.len() > MAX_BUFFERED {
-                    return Err(WsError::TooLarge);
-                }
             }
         }
     }

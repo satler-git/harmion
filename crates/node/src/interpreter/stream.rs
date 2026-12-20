@@ -9,6 +9,11 @@ use harmion_protocol::interpreter::{
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Aggregate cap on staged streaming input. The contract's logical per-stream
+/// limit is 128 MiB; without an aggregate bound, 32 open streams could pin
+/// several GiB in the node (NN-5).
+pub const MAX_TOTAL_STREAM_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+
 /// One open upload. `contents` preserves the caller's chunk and item order;
 /// `seen` only enforces the contract's no-duplicate Content rule.
 #[derive(Debug)]
@@ -73,6 +78,10 @@ pub struct StreamTable {
     max_node: usize,
     max_app: usize,
     limit_bytes: u64,
+    /// Aggregate staged bytes across every open stream. Per-stream limits alone
+    /// allow `max_node * limit_bytes` to be resident at once (NN-5).
+    max_total_bytes: u64,
+    total_bytes: u64,
     active: BTreeMap<StreamId, StagedStream>,
     per_app: BTreeMap<AppId, usize>,
 }
@@ -82,16 +91,20 @@ impl StreamTable {
             max_node,
             max_app,
             limit_bytes,
+            max_total_bytes: limit_bytes.saturating_mul(max_node as u64),
+            total_bytes: 0,
             active: BTreeMap::new(),
             per_app: BTreeMap::new(),
         }
     }
     pub fn default_limits() -> Self {
-        Self::new(
+        let mut table = Self::new(
             MAX_ACTIVE_INPUT_STREAMS,
             MAX_ACTIVE_INPUT_STREAMS_PER_APP,
             MAX_STREAM_INPUT_BYTES as u64,
-        )
+        );
+        table.max_total_bytes = MAX_TOTAL_STREAM_INPUT_BYTES;
+        table
     }
     pub fn open(&mut self, stream: StagedStream) -> Result<(), OpenError> {
         if self.active.contains_key(&stream.id) {
@@ -156,6 +169,13 @@ impl StreamTable {
                 limit_bytes: self.limit_bytes,
             });
         }
+        if self.total_bytes.saturating_add(chunk_bytes) > self.max_total_bytes {
+            return Err(ChunkError::Limit {
+                accepted_contents: stream.accepted_contents,
+                accepted_bytes: stream.accepted_bytes,
+                limit_bytes: self.max_total_bytes.saturating_sub(self.total_bytes),
+            });
+        }
         let stream = self.active.get_mut(&id).expect("checked present");
         for selection in contents {
             stream.seen.insert(selection.content);
@@ -164,6 +184,7 @@ impl StreamTable {
         stream.accepted_bytes = accepted_bytes;
         stream.accepted_contents = stream.contents.len() as u64;
         stream.next_seq = seq.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(chunk_bytes);
         Ok((
             stream.next_seq,
             stream.accepted_contents,
@@ -235,6 +256,7 @@ impl StreamTable {
     }
     fn remove(&mut self, id: StreamId) -> Option<StagedStream> {
         let stream = self.active.remove(&id)?;
+        self.total_bytes = self.total_bytes.saturating_sub(stream.accepted_bytes);
         if let Some(count) = self.per_app.get_mut(&stream.app) {
             *count -= 1;
             if *count == 0 {
