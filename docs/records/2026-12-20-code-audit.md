@@ -188,3 +188,7 @@
 - Android: `:app`・`:sdk`・`:mote`・`:folio` のコンパイルと単体テスト、`:app:lintDebug`、SDK の release 証明書ピン（欠落で失敗・大文字指定の正規化）を確認。
 - `design_checks`: `model_check.py`（492 順列）、`two_process_sync.py`・`recovery_process.py`・`multi_process_sync.py`・`membership_process_sync.py`（HTTPS と `--iroh`）、`restore_process.py`、`admin_process.py`、`connect_process.py`、`export_process.py`、`oauth_process.py`、`linux_service.py`、`worker_do/check.py`、`worker_sql/check.py` がすべて PASS。
 - `nix flake check --no-build --all-systems`、`nix build .#default`、`scripts/generate-third-party-notices.sh --check`、`perl scripts/check-doc-links.pl`（broken 0）が成功。
+
+### 追記（2026-12-20）
+
+AU-04 の残る 3 点は、所有者の判断で v1 では修正せず、信頼できるノードだけを参加させる運用で避けることにした（D-49、[membership.md](../core/membership.md#制限として残すもの)）。改造する場合はプロトコル v2 で、issuer 単位の署名付き系列番号と証明の畳み込み、飛ばした記録を伝える ACK を入れる。
