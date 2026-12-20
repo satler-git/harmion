@@ -16,8 +16,13 @@ use jni::{
     sys::{jboolean, jlong},
 };
 
-fn read(env: &mut Env, value: &JString) -> String {
-    value.mutf8_chars(env).map(String::from).unwrap_or_default()
+/// Read a Java string as UTF-8. A conversion failure is an error, not an empty
+/// string: an empty fallback would let `ownerSign` sign an empty statement (CF-4).
+fn read(env: &mut Env, value: &JString) -> Result<String, JniError> {
+    value
+        .mutf8_chars(env)
+        .map(String::from)
+        .map_err(|_| JniError::NullPtr("invalid Java string"))
 }
 
 fn call<'local>(
@@ -39,8 +44,8 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_initialize<'l
     options: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let root = read(env, &root);
-        let options = read(env, &options);
+        let root = read(env, &root)?;
+        let options = read(env, &options)?;
         Ok(api::initialize(&root, &options))
     })
 }
@@ -53,8 +58,8 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_start<'local>
     options: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let root = read(env, &root);
-        let options = read(env, &options);
+        let root = read(env, &root)?;
+        let options = read(env, &options)?;
         Ok(api::start(&root, &options))
     })
 }
@@ -104,7 +109,7 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_setSyncPolicy
     reason: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let reason = read(env, &reason);
+        let reason = read(env, &reason)?;
         Ok(api::set_sync_policy(handle as u64, permitted, &reason))
     })
 }
@@ -117,7 +122,7 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_requestSync<'
     trigger: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let trigger = read(env, &trigger);
+        let trigger = read(env, &trigger)?;
         Ok(api::request_sync(handle as u64, &trigger))
     })
 }
@@ -129,7 +134,7 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_identifiers<'
     root: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let root = read(env, &root);
+        let root = read(env, &root)?;
         Ok(api::identifiers(&root))
     })
 }
@@ -141,7 +146,7 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_connection<'l
     root: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let root = read(env, &root);
+        let root = read(env, &root)?;
         Ok(api::connection(&root))
     })
 }
@@ -153,7 +158,7 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_config<'local
     root: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let root = read(env, &root);
+        let root = read(env, &root)?;
         Ok(api::config(&root))
     })
 }
@@ -165,7 +170,7 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_oauthRoot<'lo
     root: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let root = read(env, &root);
+        let root = read(env, &root)?;
         Ok(api::oauth_root(&root))
     })
 }
@@ -177,7 +182,7 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_ownerPublicKe
     seed: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let seed = read(env, &seed);
+        let seed = read(env, &seed)?;
         Ok(api::owner_public_key(&seed))
     })
 }
@@ -190,8 +195,8 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_ownerSign<'lo
     statement: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let seed = read(env, &seed);
-        let statement = read(env, &statement);
+        let seed = read(env, &seed)?;
+        let statement = read(env, &statement)?;
         Ok(api::owner_sign(&seed, &statement))
     })
 }
@@ -205,8 +210,8 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_ownerEnroll<'
     label: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let public_key = read(env, &public_key);
-        let label = read(env, &label);
+        let public_key = read(env, &public_key)?;
+        let label = read(env, &label)?;
         Ok(api::owner_enroll(handle as u64, &public_key, &label))
     })
 }
