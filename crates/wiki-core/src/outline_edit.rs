@@ -14,13 +14,23 @@ pub struct OutlineEditItem {
     pub ordered: bool,
 }
 
+/// Clamp a byte offset to a character boundary. Callers convert UTF-16
+/// positions, so an offset can land inside a multi-byte character (AM-10).
+fn boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
 fn line_start_at(text: &str, offset: usize) -> usize {
-    let at = offset.min(text.len());
+    let at = boundary(text, offset);
     text[..at].rfind('\n').map_or(0, |index| index + 1)
 }
 
 fn line_end_at(text: &str, line_start: usize) -> usize {
-    let at = line_start.min(text.len());
+    let at = boundary(text, line_start);
     text[at..].find('\n').map_or(text.len(), |index| at + index)
 }
 
@@ -363,7 +373,7 @@ pub fn tap_on_outline_marker(text: &str, offset: usize) -> Option<OutlineEditIte
 
 /// Zero-based line index containing `offset`.
 pub fn line_index_of(text: &str, offset: usize) -> usize {
-    text[..offset.min(text.len())]
+    text[..boundary(text, offset)]
         .bytes()
         .filter(|byte| *byte == b'\n')
         .count()
