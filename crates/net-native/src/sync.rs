@@ -13,6 +13,12 @@ use std::{future::Future, time::Duration};
 /// A manual or owner-visible round keeps the historical 30-second budget.
 pub const DEFAULT_SYNC_DEADLINE: Duration = Duration::from_secs(30);
 
+/// Attachment inventory is exchanged in bounded pages, but a peer can always
+/// return a full page again. Cap the work one round may do so a peer cannot hold
+/// the round (and its scheduler slot) open indefinitely (NN-1).
+const MAX_ORIGINALS_PER_ROUND: usize = 256;
+const ORIGINAL_ROUND_BUDGET: Duration = Duration::from_secs(60);
+
 /// Bounds one exchange. Background rounds use a shorter budget than a manual
 /// round so an offline peer cannot hold a scheduled sync for the full 30s.
 pub(crate) async fn exchange_within<T: PeerTransport + ?Sized>(
@@ -313,7 +319,15 @@ async fn sync_round<S: Store + Send + 'static>(
         }
     }
     let mut after = None;
+    let original_deadline = std::time::Instant::now() + ORIGINAL_ROUND_BUDGET;
+    let mut originals_seen = 0usize;
     loop {
+        if originals_seen >= MAX_ORIGINALS_PER_ROUND
+            || std::time::Instant::now() >= original_deadline
+        {
+            // Partial progress is durable; the next round resumes from here.
+            break;
+        }
         let PeerReply::OriginalList(items) =
             original_exchange(transport, local, &peer, PeerCommand::OriginalList { after }).await?
         else {
@@ -327,6 +341,7 @@ async fn sync_round<S: Store + Send + 'static>(
                 return Err(Error::InvalidResponse);
             }
             after = Some(hash);
+            originals_seen += 1;
             if !store
                 .run(move |s| s.transaction(|tx| tx.has_original(&hash)))
                 .await?
@@ -339,7 +354,12 @@ async fn sync_round<S: Store + Send + 'static>(
         }
     }
     let mut after = None;
+    let mut offered_seen = 0usize;
     loop {
+        if offered_seen >= MAX_ORIGINALS_PER_ROUND || std::time::Instant::now() >= original_deadline
+        {
+            break;
+        }
         let offered = store
             .run(move |s| {
                 s.transaction(|tx| {
@@ -351,6 +371,7 @@ async fn sync_round<S: Store + Send + 'static>(
         if offered.is_empty() {
             break;
         }
+        offered_seen += offered.len();
         let PeerReply::OriginalNeeded(needed) = original_exchange(
             transport,
             local,
