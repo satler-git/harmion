@@ -311,7 +311,7 @@ nix develop --command bash -euo pipefail -c '
 
 - `wrangler deploy`（または `wrangler versions upload` + `wrangler versions deploy`）を CI から実行する。必要なのは `CLOUDFLARE_API_TOKEN` と `CLOUDFLARE_ACCOUNT_ID`。
 - token の scope は最小限: **Workers Scripts: Edit** + 対象 zone の **Workers Routes: Edit**（カスタムドメイン維持）。Access や DNS の変更はこの token に持たせない（別作業）。
-- `wrangler.toml` の `CLUSTER` / `NODE_ID` / `EPOCH` / `ORIGIN` は公開情報としてレビュー対象にする。**deploy で identity を変えない**。CI は `NODE_ID` が既存と一致することを確認する。
+- `wrangler.toml` の `CLUSTER` / `NODE_ID` / `EPOCH` / `ORIGIN` は公開情報としてレビュー対象にする。**deploy で identity を変えない**。CI は deploy 後の `/ready` smoke で、identity が変わっていれば 503（`identity_mismatch`）として検出する。
 - staging は初期は常設しない。DO migration を入れる回だけ、別 Worker 名・別 `NODE_ID` / `SEED` / domain・別 DO で一時構築する。`wrangler` の env（`[env.staging]`）か別 toml で分け、migration は env ごとに適用される点に注意。
 - prod は GitHub Environment（required reviewers）経由。`workflow_dispatch` でも同じ Environment を通す。
 

@@ -80,6 +80,10 @@ jobs:
     name: android build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      # Keep Gradle's home under the workspace so the cache path below matches
+      # what Gradle actually writes (HY-1).
+      GRADLE_USER_HOME: ${{ github.workspace }}/target/gradle-home
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

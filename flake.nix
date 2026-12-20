@@ -412,6 +412,7 @@
               mote-hud
               harmion-admin
               harmion-update
+              notes-import
             ];
           };
         }

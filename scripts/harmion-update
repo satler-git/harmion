@@ -218,7 +218,7 @@ if ((dry_run == 0)); then
         pointer "$previous" "$state/previous"
     fi
     pointer "$profile" "$state/current"
-    for name in harmiond harmion mote mote-hud harmion-admin harmion-update; do
+    for name in harmiond harmion mote mote-hud harmion-admin harmion-update notes-import; do
         target="$state/current/bin/$name"
         if [[ ! -e "$target" ]]; then
             if [[ -L "$bin/$name" ]]; then
