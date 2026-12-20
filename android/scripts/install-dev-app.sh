@@ -267,8 +267,8 @@ while IFS=$'\t' read -r module application_id op_item artifact; do
     [[ "$expected_cert" =~ ^[0-9a-f]{64}$ ]] ||
         die "missing or invalid cert_sha256 in $op_item"
 
-    keytool -exportcert -keystore "$keystore" -alias "$alias_name" \
-        -storepass "$store_pass" -file "$work/$module.der" >/dev/null
+    KEYTOOL_STORE_PASS="$store_pass" keytool -exportcert -keystore "$keystore" -alias "$alias_name" \
+        -storepass:env KEYTOOL_STORE_PASS -file "$work/$module.der" >/dev/null
     cert="$(norm_sha "$(sha256sum "$work/$module.der" | cut -d' ' -f1)")"
     [[ "$cert" == "$expected_cert" ]] ||
         die "certificate mismatch for $op_item ($cert != $expected_cert)"

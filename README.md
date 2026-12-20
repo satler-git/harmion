@@ -106,7 +106,7 @@ nix develop .#android
 
 ```sh
 npm ci --prefix apps/admin/ui
-cargo test --workspace
+cargo nextest run --workspace --locked
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```

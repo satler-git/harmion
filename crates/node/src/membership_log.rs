@@ -48,7 +48,7 @@ pub fn receive(
     sender: NodeId,
     page: &Page<Certificate>,
 ) -> Result<u64, Error> {
-    receive_bounded(
+    receive_bounded_inner(
         tx,
         sender,
         page,
@@ -61,7 +61,18 @@ pub fn receive(
 /// [`receive`]; a failed page leaves the log and cursor untouched so the ACK
 /// never claims a record was accepted when it was not.
 #[doc(hidden)]
+#[cfg(feature = "test-seam")]
 pub fn receive_bounded(
+    tx: &mut dyn Transaction,
+    sender: NodeId,
+    page: &Page<Certificate>,
+    max_effective: usize,
+    max_unrooted: usize,
+) -> Result<u64, Error> {
+    receive_bounded_inner(tx, sender, page, max_effective, max_unrooted)
+}
+
+fn receive_bounded_inner(
     tx: &mut dyn Transaction,
     sender: NodeId,
     page: &Page<Certificate>,
@@ -76,7 +87,7 @@ pub fn receive_bounded(
         return Err(Error::CursorMismatch { current });
     }
     replication::validate_page(page, Certificate::bytes)?;
-    membership_state::apply_bounded(
+    membership_state::apply_bounded_inner(
         tx,
         &page
             .entries

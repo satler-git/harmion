@@ -29,13 +29,13 @@
 | Android SDK | Gradle library | リポジトリ内の `project(":sdk")` | AAR 配布なし |
 | Worker | `wrangler deploy` | [deploy-worker.yml](../../.github/workflows/deploy-worker.yml)（build → deploy → smoke） | 実装済み |
 | Nix | devShells + `packages` | `nix build` / flake | 実装済み |
-| CI | GitHub Actions | ci / cache-native / release-android / nightly-android / deploy-worker / third-party-notices | 実装済み |
+| CI | GitHub Actions | ci / cache-native / release-android / nightly-android / nightly-deps / deploy-worker / third-party-notices | 実装済み |
 | 秘密 | 1Password（keystore）+ リポジトリ直下の平文 | CI から `OP_SERVICE_ACCOUNT_TOKEN` で参照 | 平文が残る |
 
 補足:
 
 - `harmion-admin-root.pem` と `.deploy-secrets/` は [`.gitignore`](../../.gitignore) 対象で、git 履歴にも入っていない。ただし平文でリポジトリ直下に置く必要はない。
-- `apps/admin/build.rs` は `apps/admin/ui/node_modules` の存在を assert し、`npm run build` を呼ぶ。つまり **`cargo test --workspace` にも npm が要る**。
+- `apps/admin/build.rs` は `apps/admin/ui/node_modules` の存在を assert し、`npm run build` を呼ぶ。つまり **`cargo nextest run --workspace` にも npm が要る**。
 - `deploy/cloudflare/build.sh` は `cargo build ... --offline` を使う。CI では事前に `cargo fetch` が必要。
 - `wiki-gui` はビルド時に `WIKI_SANS_FONT` / `WIKI_MONO_FONT` を `include_bytes!` する。Nix package ではこの env を必ず設定する（未設定だと空フォントで出荷される）。
 - Android の JNI ライブラリは [android/build.gradle.kts](../../android/build.gradle.kts) の `buildRust` が全モジュールの `preBuild` から走る。手順としての欠落はない。
@@ -157,13 +157,13 @@ scripts/release.sh android mote 0.2.1
 | PR | `pull_request` | 壊れたものを merge させない。署名・deploy はしない | 10〜20 分 |
 | main | `push: main` | 統合後のフル検証。Cachix へ push。Worker は build のみ | 20〜40 分 |
 | release | `push: tag` | 成果物の作成・署名・Release・prod deploy | 20〜40 分 |
-| nightly | `schedule` | nightly APK のビルドと prerelease 公開（emulator E2E 等は未実装） | 1 時間以内 |
+| nightly | `schedule` | nightly APK のビルドと prerelease 公開、依存スキャン、flake.lock 更新 PR（emulator E2E 等は未実装） | 1 時間以内 |
 
 ### 5.1 PR
 
 - `cargo fmt --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace --locked`（`npm ci --prefix apps/admin/ui` の後）
+- `cargo nextest run --workspace --locked --no-fail-fast`（`npm ci --prefix apps/admin/ui` の後）
 - `npm ci` + `npm run build`（admin UI 単体でも確認）
 - `cargo build -p harmion-worker --target wasm32-unknown-unknown --locked` + wasm-bindgen
 - Android: `gradle :app:assembleDebug :sdk:assembleDebug :mote:assembleDebug`（JNI は 1 ABI だけビルドして link を確認）
@@ -178,10 +178,10 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 
 - PR の全項目
 - `nix build` で `packages` を全部ビルドし、Cachix へ push
-- `design_checks/model_check.py`、`two_process_sync.py`、`multi_process_sync.py`、`membership_process_sync.py`（`cargo build --workspace` 後）
-- Worker の probe（`design_checks/worker_sql`、`worker_do`）
 - Worker の build を検証（deploy はタグ時 / 手動）
 - Android の unit test（`:app:testDebugUnitTest` など）
+
+`design_checks` のモデル検査・実プロセス・Worker probe は CI では実行しない。必要なときに手元または検証作業で実行する。
 
 ### 5.3 release（タグ）
 
@@ -194,18 +194,19 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 
 ### 5.4 nightly / weekly
 
-実装済み（[nightly-android.yml](../../.github/workflows/nightly-android.yml)）:
+実装済み:
 
-- main の最新 commit の `ci` が成功していれば、`android/scripts/nightly-plan.sh` の matrix で nightly APK をビルドし、prerelease として公開する。
+- [nightly-android.yml](../../.github/workflows/nightly-android.yml): main の最新 commit の `ci` が成功していれば、`android/scripts/nightly-plan.sh` の matrix で nightly APK をビルドし、prerelease として公開する。
+- [nightly-deps.yml](../../.github/workflows/nightly-deps.yml): 毎日 05:17 JST（20:17 UTC）に次を実行する。
+  - `osv-scanner`: `google/osv-scanner-action` の reusable workflow で既定の再帰スキャン（`-r ./`）を行い、SARIF を Code Scanning にアップロードする（このジョブだけに `actions: read` と `security-events: write` を与える）。対象は git に追跡された OSV 対応の lockfile（`Cargo.lock`、`apps/admin/ui/package-lock.json`、`design_checks/worker_sql/package-lock.json` など）。Android の Gradle 依存は `gradle.lockfile` / `gradle/verification-metadata.xml` / `pom.xml` が無く、`libs.versions.toml` は OSV-Scanner の対応外なので現時点ではスキャンされない（lockfile を追加すれば同じ再帰スキャンが拾う）。
+  - `flake.lock`: `DeterminateSystems/update-flake-lock` で `flake.lock` を更新し、`update_flake_lock_action` ブランチの PR を作る。既存の PR があれば同じブランチを更新する（このジョブだけに `contents: write` と `pull-requests: write` を与える）。`GITHUB_TOKEN` で作った PR は `pull_request` の workflow を起動しないので、CI を回すには close → reopen する（または PAT を `token` に渡す）。
+- [.github/dependabot.yml](../../.github/dependabot.yml): actions・Cargo・npm（`apps/admin/ui` / `design_checks/worker_sql`）・Gradle の更新 PR を週次で作る。
 
 未実装（設計のみ。以下は現時点でどの workflow からも実行されない）:
 
 - emulator での E2E（`owner-smoke.sh`、承認フロー）
 - 5 プロセス同期・membership の実プロセス試験
 - Worker の workerd probe
-- `osv-scanner` の定期実行（`cargo audit` は PR CI、`npm audit` は worker job で実行する）
-- flake.lock の更新 PR（Renovate か `update-flake-lock`）
-- Dependabot / Renovate で actions・Cargo・npm・Gradle の更新 PR
 
 ### 5.5 キャッシュ
 
@@ -533,7 +534,7 @@ jobs:
             npm ci --prefix apps/admin/ui
             cargo fmt --all -- --check
             cargo clippy --workspace --all-targets -- -D warnings
-            cargo test --workspace --locked
+            cargo nextest run --workspace --locked --no-fail-fast
           '
 
   worker-build:

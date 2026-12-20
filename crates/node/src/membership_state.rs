@@ -546,7 +546,7 @@ pub const MAX_UNROOTED_MEMBERSHIP_CERTIFICATES: usize = 16_384;
 
 /// The peer table is a routing projection; certificates remain the authority.
 pub fn apply(tx: &mut dyn Transaction, records: &[Certificate]) -> Result<Membership, Error> {
-    apply_bounded(
+    apply_bounded_inner(
         tx,
         records,
         MAX_MEMBERSHIP_CERTIFICATES,
@@ -572,7 +572,17 @@ pub fn apply(tx: &mut dyn Transaction, records: &[Certificate]) -> Result<Member
 /// state and a failed page commits neither certificates nor the other
 /// side-effects of its transaction (including the cursor and ACK position).
 #[doc(hidden)]
+#[cfg(feature = "test-seam")]
 pub fn apply_bounded(
+    tx: &mut dyn Transaction,
+    records: &[Certificate],
+    max_effective: usize,
+    max_unrooted: usize,
+) -> Result<Membership, Error> {
+    apply_bounded_inner(tx, records, max_effective, max_unrooted)
+}
+
+pub(crate) fn apply_bounded_inner(
     tx: &mut dyn Transaction,
     records: &[Certificate],
     max_effective: usize,

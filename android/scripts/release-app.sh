@@ -171,10 +171,10 @@ done
 chmod 600 "$HARMION_KEYSTORE"
 
 cert="$work/release-cert.der"
-keytool -exportcert \
+HARMION_KEYSTORE_PASSWORD="$HARMION_KEYSTORE_PASSWORD" keytool -exportcert \
     -keystore "$HARMION_KEYSTORE" \
     -alias "$alias_name" \
-    -storepass "$HARMION_KEYSTORE_PASSWORD" \
+    -storepass:env HARMION_KEYSTORE_PASSWORD \
     -file "$cert" >/dev/null
 cert_sha256="$(sha256sum "$cert" | awk '{print $1}')"
 

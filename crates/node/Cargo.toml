@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+test-seam = []
+
 [dependencies]
 base64.workspace = true
 ed25519-dalek.workspace = true

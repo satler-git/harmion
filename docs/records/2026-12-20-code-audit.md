@@ -192,3 +192,15 @@
 ### 追記（2026-12-20）
 
 AU-04 の残る 3 点は、所有者の判断で v1 では修正せず、信頼できるノードだけを参加させる運用で避けることにした（D-49、[membership.md](../core/membership.md#制限として残すもの)）。改造する場合はプロトコル v2 で、issuer 単位の署名付き系列番号と証明の畳み込み、飛ばした記録を伝える ACK を入れる。
+
+### 追加修正（2026-12-20）
+
+監査の残件のうち、次を追加で修正した。
+
+- CI の Rust テストを `cargo nextest run --workspace --locked --no-fail-fast` に変更し、README と [shipping.md](../ops/shipping.md) の `cargo test` 記載を揃えた。
+- [nightly-deps.yml](../../.github/workflows/nightly-deps.yml) を追加し、毎日 `google/osv-scanner-action`（reusable workflow、v2.8.0 を SHA pin）による OSV スキャンと、`DeterminateSystems/update-flake-lock`（v29 を SHA pin）による `flake.lock` 更新 PR を実行する。`design_checks` は CI に接続しない（所有者の判断）。shipping.md の main / nightly の記述も実装に合わせた。
+- `android/scripts/` の `keytool` 呼び出しを `-storepass:env` / `-keypass:env` に変更し、パスワードを argv に載せないようにした。
+- `android/app` の UI コピー方針違反を削除・短縮した（`ApprovalActivity` の重複説明と差分なし表示、`Settings` の「停止まで」）。
+- `harmion-node` に `test-seam` feature を追加し、`apply_bounded` / `receive_bounded` を feature 有効時だけ公開するようにした。`harmion-store-sqlite` のテスト用 dev-dependency でのみ有効になる。
+
+検証: `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo nextest run --workspace --locked --no-fail-fast`（764 passed、1 skipped）、`gradle -p android :app:compileDebugKotlin :app:testDebugUnitTest :app:lintDebug`（成功）、workflow の YAML パースとスクリプトの `bash -n`、doc link と notices の確認。GitHub Actions 上での実際の実行はしていない。

@@ -617,13 +617,7 @@ private fun PermissionsCard(request: JSONObject) {
                         contentDescription = null,
                         modifier = Modifier.size(20.dp),
                     )
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("強い権限を要求しています", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "アプリ認可とノード管理を操作できます。",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
+                    Text("強い権限を要求しています", style = MaterialTheme.typography.titleSmall)
                 }
             }
         }
@@ -646,22 +640,8 @@ private fun PermissionDeltaCard(
     val existing = grantSummary(previousGrants).toSet()
     val added = requested - existing
     val removed = existing - requested
+    if (added.isEmpty() && removed.isEmpty()) return
     HarmionCard(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-        SectionHeader("前回の認可からの変更")
-        if (added.isEmpty() && removed.isEmpty()) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    Icons.Rounded.CheckCircle,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Text("権限は前回と同じです。", style = MaterialTheme.typography.bodyMedium)
-            }
-        }
         if (added.isNotEmpty()) {
             Text(
                 "追加される権限",

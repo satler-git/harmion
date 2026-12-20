@@ -119,7 +119,7 @@ chmod 700 "$work"
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
 
-keytool -genkeypair \
+KEYTOOL_STORE_PASS="$password" KEYTOOL_KEY_PASS="$password" keytool -genkeypair \
     -keystore "$out" \
     -storetype PKCS12 \
     -alias "$alias" \
@@ -127,11 +127,11 @@ keytool -genkeypair \
     -keysize 4096 \
     -validity 10000 \
     -dname "$dname" \
-    -storepass "$password" \
-    -keypass "$password" >/dev/null
+    -storepass:env KEYTOOL_STORE_PASS \
+    -keypass:env KEYTOOL_KEY_PASS >/dev/null
 
-keytool -exportcert -keystore "$out" -alias "$alias" \
-    -storepass "$password" -file "$work/cert.der" >/dev/null
+KEYTOOL_STORE_PASS="$password" keytool -exportcert -keystore "$out" -alias "$alias" \
+    -storepass:env KEYTOOL_STORE_PASS -file "$work/cert.der" >/dev/null
 sha="$(sha256sum "$work/cert.der" | awk '{print $1}')"
 
 if $register; then
@@ -165,8 +165,8 @@ if $register; then
     [[ "$local_sha" == "$fetched_sha" ]] ||
         die "keystore bytes in 1Password do not match $out"
 
-    keytool -exportcert -keystore "$work/fetched.jks" -alias "$alias" \
-        -storepass "$password" -file "$work/fetched.der" >/dev/null
+    KEYTOOL_STORE_PASS="$password" keytool -exportcert -keystore "$work/fetched.jks" -alias "$alias" \
+        -storepass:env KEYTOOL_STORE_PASS -file "$work/fetched.der" >/dev/null
     fetched_cert="$(sha256sum "$work/fetched.der" | awk '{print $1}')"
     [[ "$fetched_cert" == "$sha" ]] ||
         die "certificate from the 1Password keystore does not match ($fetched_cert != $sha)"

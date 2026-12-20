@@ -241,7 +241,7 @@ fun SettingsScreen(controller: NodeRuntimeController, policy: PolicyEvaluator) {
                 )
                 Divider()
                 Text(
-                    "アプリを離れた後",
+                    "停止まで",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

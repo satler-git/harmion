@@ -46,7 +46,7 @@ jobs:
           nix develop --command bash -euo pipefail -c '
             cargo fmt --all -- --check
             cargo clippy --workspace --all-targets -- -D warnings
-            cargo test --workspace --locked
+            cargo nextest run --workspace --locked --no-fail-fast
           '
 
       - name: Check documentation links
