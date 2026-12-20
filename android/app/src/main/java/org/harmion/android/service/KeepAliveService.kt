@@ -62,11 +62,13 @@ class KeepAliveService : Service() {
             // and the stored opt-in would make the next start crash again, so turn
             // the mode off and stop.
             RuntimeSettings.setKeepAlive(this, false)
+            RuntimeSettings.setKeepAliveRunning(this, false)
             RuntimeSettings.writeWidgetState(this, "停止中", 0)
             releaseController()
             stopSelf()
             return
         }
+        RuntimeSettings.setKeepAliveRunning(this, true)
         scope.launch {
             if (!controller.ensureStarted()) {
                 stopSelf()
@@ -96,11 +98,13 @@ class KeepAliveService : Service() {
 
     private fun stopFromTimeout() {
         RuntimeSettings.setKeepAlive(this, false)
+        RuntimeSettings.setKeepAliveRunning(this, false)
         RuntimeSettings.writeWidgetState(this, "停止中", 0)
         stopSelf()
     }
 
     override fun onDestroy() {
+        RuntimeSettings.setKeepAliveRunning(this, false)
         scope.cancel()
         releaseController()
         super.onDestroy()

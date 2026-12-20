@@ -69,6 +69,15 @@ class MainActivity : FragmentActivity() {
         readConflictRequest(intent)?.let { conflictRequests.value = it }
     }
 
+    /**
+     * A foreground start is always allowed, so retry the opted-in always-on
+     * service here: a background process start may have been refused earlier.
+     */
+    override fun onStart() {
+        super.onStart()
+        RuntimeSettings.ensureKeepAlive(this)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

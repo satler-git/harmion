@@ -10,6 +10,8 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import java.security.MessageDigest
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -54,6 +56,30 @@ class HarmionNodeService : Service() {
     private val callerRegistrationThrottle = mutableMapOf<Int, Long>()
     private val startLock = Any()
     private var lastGlobalStart = 0L
+
+    /**
+     * Bound the binder threads a synchronous native or loopback-admin call may
+     * hold. The binder pool is small, so a stalled node must not let unapproved
+     * callers pin every thread (AA-3). At most [MAX_CONCURRENT_BINDER_CALLS]
+     * calls run at once and each is bounded by [BINDER_CALL_TIMEOUT_MILLIS]; a
+     * caller that cannot get a slot quickly fails instead of blocking.
+     */
+    private val binderSlots = Semaphore(MAX_CONCURRENT_BINDER_CALLS)
+
+    private fun <T> boundedBinderCall(block: suspend () -> T): T? {
+        if (!binderSlots.tryAcquire(BINDER_SLOT_WAIT_MILLIS, TimeUnit.MILLISECONDS)) {
+            return null
+        }
+        return try {
+            runBlocking { withTimeoutOrNull(BINDER_CALL_TIMEOUT_MILLIS) { block() } }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Throwable) {
+            null
+        } finally {
+            binderSlots.release()
+        }
+    }
 
     /**
      * The start currently being performed, shared by concurrent callers. Guarded
@@ -182,7 +208,10 @@ class HarmionNodeService : Service() {
             if (!admit(statusThrottle, uid, STATUS_THROTTLE_MILLIS)) {
                 throw SecurityException("status rate limit exceeded")
             }
-            return runBlocking { controller.statusJson() }.toString()
+            val result =
+                boundedBinderCall { controller.statusJson() }
+                    ?: JSONObject().put("ok", false).put("error", "timeout")
+            return result.toString()
         }
 
         override fun ensureRunning(): Boolean {
@@ -320,25 +349,23 @@ class HarmionNodeService : Service() {
             // The secret binds the approval token to the request that this app
             // created. A guessed connection id alone is not enough.
             val pending =
-                runCatching {
-                    runBlocking {
-                        val admin = controller.adminClient()
-                        try {
-                            admin
-                                .call(
-                                    "connect-status",
-                                    JSONObject()
-                                        .put("connection_id", connectionId)
-                                        .put("request_secret", requestSecret)
-                                        .toString()
-                                        .toByteArray(Charsets.UTF_8),
-                                )
-                                .optString("status") == "pending"
-                        } finally {
-                            admin.close()
-                        }
+                boundedBinderCall {
+                    val admin = controller.adminClient()
+                    try {
+                        admin
+                            .call(
+                                "connect-status",
+                                JSONObject()
+                                    .put("connection_id", connectionId)
+                                    .put("request_secret", requestSecret)
+                                    .toString()
+                                    .toByteArray(Charsets.UTF_8),
+                            )
+                            .optString("status") == "pending"
+                    } finally {
+                        admin.close()
                     }
-                }.getOrDefault(false)
+                } ?: false
             if (!pending) {
                 return failure("unknown_connection", "no such pending connection")
             }
@@ -365,35 +392,34 @@ class HarmionNodeService : Service() {
                 return false
             }
             val verified =
-                runCatching {
-                    runBlocking {
-                        val admin = controller.adminClient()
-                        try {
-                            val status =
-                                admin
-                                    .call(
-                                        "connect-status",
-                                        JSONObject()
-                                            .put("connection_id", connectionId)
-                                            .put("request_secret", requestSecret)
-                                            .toString()
-                                            .toByteArray(Charsets.UTF_8),
-                                    )
-                                    .optString("status")
-                            if (status != "completed") return@runBlocking null
-                            val appId =
-                                admin.connections()
-                                    .firstOrNull {
-                                        it.optString("connection_id") == connectionId
-                                    }
-                                    ?.optString("app_id")
-                                    .orEmpty()
-                            appId.ifEmpty { null }
-                        } finally {
-                            admin.close()
+                boundedBinderCall {
+                    val admin = controller.adminClient()
+                    try {
+                        val status =
+                            admin
+                                .call(
+                                    "connect-status",
+                                    JSONObject()
+                                        .put("connection_id", connectionId)
+                                        .put("request_secret", requestSecret)
+                                        .toString()
+                                        .toByteArray(Charsets.UTF_8),
+                                )
+                                .optString("status")
+                        if (status != "completed") {
+                            null
+                        } else {
+                            admin
+                                .connections()
+                                .firstOrNull { it.optString("connection_id") == connectionId }
+                                ?.optString("app_id")
+                                .orEmpty()
+                                .ifEmpty { null }
                         }
+                    } finally {
+                        admin.close()
                     }
-                }.getOrNull()
+                }
             if (verified == null) return false
             // Only the package the owner approved for this connection may be
             // recorded, even if another app learned the request secret.
@@ -418,7 +444,7 @@ class HarmionNodeService : Service() {
 
         override fun nodeSummary(): String {
             requireApproved()
-            val identifiers = runCatching { runBlocking { controller.identifiers() } }.getOrNull()
+            val identifiers = boundedBinderCall { controller.identifiers() }
             return JSONObject()
                 .put("ok", true)
                 .put("name", "Harmion")
@@ -501,10 +527,16 @@ class HarmionNodeService : Service() {
         const val BOOTSTRAP_HOLD_MILLIS = 15_000L
         const val FOREGROUND_LEASE_MILLIS = 90_000L
         const val START_WAIT_MILLIS = 10_000L
-        const val STRAY_START_NOTIFICATION_ID = 0x4842
+        // Distinct from KeepAliveService (0x4841), IssueNotifier's conflict and
+        // storage notifications (0x4842/0x4843): a stray start must not cancel
+        // an issue the owner still has to act on (AA-1).
+        const val STRAY_START_NOTIFICATION_ID = 0x4844
         const val DISCOVERY_THROTTLE_MILLIS = 500L
         const val STATUS_THROTTLE_MILLIS = 1_000L
         const val CALLER_REGISTRATION_THROTTLE_MILLIS = 1_000L
+        const val BINDER_CALL_TIMEOUT_MILLIS = 20_000L
+        const val BINDER_SLOT_WAIT_MILLIS = 250L
+        const val MAX_CONCURRENT_BINDER_CALLS = 4
         val CONNECTION_ID_PATTERN = Regex("^[0-9a-f]{64}$")
         val SECRET_PATTERN = Regex("^[0-9a-f]{64}$")
     }

@@ -9,6 +9,7 @@ import org.harmion.android.service.KeepAliveService
 object RuntimeSettings {
     private const val PREFS = "org.harmion.android.runtime"
     private const val KEY_KEEP_ALIVE = "keep_alive"
+    private const val KEY_KEEP_ALIVE_RUNNING = "keep_alive_running"
     private const val KEY_BACKGROUND_GRACE_MINUTES = "background_grace_minutes"
     private const val KEY_WIDGET_STATUS = "widget_status"
     private const val KEY_WIDGET_PEERS = "widget_peers"
@@ -47,11 +48,13 @@ object RuntimeSettings {
     /**
      * Start the optional always-on service.
      *
-     * Starting a `dataSync` foreground service can be refused: Android 15 throws
-     * `ForegroundServiceStartNotAllowedException` once the six-hour daily budget
-     * is exhausted, and background starts are restricted on newer releases. A
-     * refusal must not leave the preference claiming a mode that is not running,
-     * so the setting is reverted and the caller is told the start failed.
+     * A `dataSync` foreground service can be refused for two different reasons:
+     * the Android 15 six-hour daily budget is exhausted (reported from
+     * `startForeground` inside the service) or the process is in the background
+     * and a start is not allowed (API 31+). Only the budget is a reason to turn
+     * the opt-in off; a background-start refusal is temporary, so the preference
+     * is kept and [ensureKeepAlive] retries from the foreground. Returns whether
+     * the start request was accepted.
      */
     fun startKeepAlive(context: Context): Boolean =
         try {
@@ -63,10 +66,30 @@ object RuntimeSettings {
         } catch (_: IllegalStateException) {
             // ForegroundServiceStartNotAllowedException (API 31+) extends
             // IllegalStateException; catching the base type also covers API 29-30
-            // without naming a class that is absent there.
-            setKeepAlive(context, false)
+            // without naming a class that is absent there. The preference is left
+            // alone: a later foreground start can succeed.
             false
         }
+
+    /**
+     * Retry an opted-in always-on start. Called when the app reaches the
+     * foreground, where a start is always allowed.
+     */
+    fun ensureKeepAlive(context: Context) {
+        if (keepAlive(context)) startKeepAlive(context)
+    }
+
+    /** Whether the always-on service is currently running (best effort). */
+    fun keepAliveRunning(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_KEEP_ALIVE_RUNNING, false)
+
+    fun setKeepAliveRunning(context: Context, running: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_KEEP_ALIVE_RUNNING, running)
+            .apply()
+    }
 
     fun stopKeepAlive(context: Context) {
         context.stopService(Intent(context, KeepAliveService::class.java))
