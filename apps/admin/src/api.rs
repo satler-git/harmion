@@ -480,37 +480,42 @@ pub(crate) fn approval_summary(
             let grants = serde_json::to_string(&request.grants).ok()?;
             format!(
                 "アプリ {} のgrantを変更（revoked={}）\n{}",
-                request.app_id, request.revoked, grants
+                one_line(&request.app_id),
+                request.revoked,
+                one_line(&grants)
             )
         }
         "/node" => {
             let request: NodeOperation = serde_json::from_slice(body).ok()?;
             match request {
                 NodeOperation::Approve { registration } => {
-                    format!("ノード {} を承認", registration.node_id)
+                    format!("ノード {} を承認", one_line(&registration.node_id))
                 }
                 NodeOperation::Join { registration } => {
-                    format!("ノード {} をこのクラスタへ参加", registration.node_id)
+                    format!(
+                        "ノード {} をこのクラスタへ参加",
+                        one_line(&registration.node_id)
+                    )
                 }
                 NodeOperation::Sync { .. } => return None,
-                NodeOperation::Retire { node } => format!("ノード {node} を退役"),
+                NodeOperation::Retire { node } => format!("ノード {} を退役", one_line(&node)),
                 NodeOperation::ConfirmRetirement { certificate } => {
-                    format!("退役証明 {certificate} を確定")
+                    format!("退役証明 {} を確定", one_line(&certificate))
                 }
                 NodeOperation::DismissRetirement { certificate } => {
-                    format!("保留中の退役証明 {certificate} を却下")
+                    format!("保留中の退役証明 {} を却下", one_line(&certificate))
                 }
             }
         }
         "/peer-confirm" => {
             let request: Confirmation = serde_json::from_slice(body).ok()?;
-            confirmations.summary(&request.ticket)?
+            one_line(&confirmations.summary(&request.ticket)?)
         }
         "/connect-approve" => {
             let request: ConnectionApproval = serde_json::from_slice(body).ok()?;
             format!(
                 "接続要求 {} を{}",
-                request.connection_id,
+                one_line(&request.connection_id),
                 if request.allow { "承認" } else { "拒否" }
             )
         }
@@ -518,12 +523,16 @@ pub(crate) fn approval_summary(
             let request: ApproveProvider = serde_json::from_slice(body).ok()?;
             format!(
                 "Interpreter Provider {} を承認（replace={}）",
-                request.provider, request.replace
+                one_line(&request.provider),
+                request.replace
             )
         }
         "/oauth-consent" => {
             let request: ConsentRequest = serde_json::from_slice(body).ok()?;
-            format!("OAuth要求 {} の認可リンクを発行", request.request)
+            format!(
+                "OAuth要求 {} の認可リンクを発行",
+                one_line(&request.request)
+            )
         }
         "/export" => {
             let request: Export = serde_json::from_slice(body).ok()?;
@@ -571,18 +580,19 @@ pub(crate) async fn connection_approval_summary(client: &Client, body: &[u8]) ->
         })
         .filter(|names| !names.is_empty())
         .unwrap_or_else(|| "(なし)".to_owned());
-    let replace = connection["provider_replace"].as_bool().unwrap_or(false);
+    let requested_replace = connection["provider_replace"].as_bool().unwrap_or(false);
     Some(format!(
-        "接続要求を{}: アプリ {} / redirect {} / web_origin {} / client {} / providers {} / provider_replace {} / grants {}\nconnection_id={}",
+        "接続要求を{}: アプリ {} / redirect {} / web_origin {} / client {} / providers {} / replace {}（要求 {}） / grants {}\nconnection_id={}",
         if request.allow { "承認" } else { "拒否" },
         one_line(connection["name"].as_str().unwrap_or("-")),
         one_line(connection["redirect_uri"].as_str().unwrap_or("-")),
         one_line(connection["web_origin"].as_str().unwrap_or("(未指定)")),
         client_id,
         provider_names,
-        replace,
+        request.replace,
+        requested_replace,
         one_line(&grants),
-        request.connection_id,
+        one_line(&request.connection_id),
     ))
 }
 
@@ -679,5 +689,22 @@ fn remote(error: Error) -> StatusCode {
             StatusCode::CONFLICT
         }
         _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_approval_summary_strips_request_controlled_control_characters() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "type": "retire",
+            "node": "aa\nowner-enroll: /tmp/evil",
+        }))
+        .unwrap();
+        let summary = approval_summary("/node", &body, &Confirmations::default()).unwrap();
+        assert!(!summary.contains('\n'), "{summary}");
+        assert!(summary.contains("aa owner-enroll"), "{summary}");
     }
 }

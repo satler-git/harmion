@@ -158,6 +158,8 @@ fn owner_recover_summary(key: &str, public_key: &str, label: &str) -> String {
 }
 
 /// Show what an owner-required file operation will apply, not just its path.
+/// Request-controlled fields are collapsed to one line so a crafted
+/// registration cannot forge extra lines in the approval prompt (AC-1).
 fn file_approval_summary(command: &str, path: &str, body: &[u8]) -> String {
     let details = match command {
         "change-grants" => serde_json::from_slice::<ChangeGrantsRequest>(body)
@@ -165,10 +167,10 @@ fn file_approval_summary(command: &str, path: &str, body: &[u8]) -> String {
             .map(|request| {
                 format!(
                     "app_id={} revoked={} expires_at={} grants={}",
-                    request.app_id,
+                    one_line(&request.app_id),
                     request.revoked,
-                    request.expires_at.as_deref().unwrap_or("keep"),
-                    serde_json::to_string(&request.grants).unwrap_or_default()
+                    one_line(request.expires_at.as_deref().unwrap_or("keep")),
+                    one_line(&serde_json::to_string(&request.grants).unwrap_or_default())
                 )
             }),
         "approve" | "join" | "join-recovery" | "trust-recovery-peer" | "provision-manifest" => {
@@ -177,15 +179,17 @@ fn file_approval_summary(command: &str, path: &str, body: &[u8]) -> String {
                 .map(|request| {
                     format!(
                         "node_id={} cluster_id={} binding={:?}",
-                        request.node_id, request.cluster_id, request.binding
+                        one_line(&request.node_id),
+                        one_line(&request.cluster_id),
+                        one_line(&format!("{:?}", request.binding))
                     )
                 })
         }
         _ => None,
     };
     match details {
-        Some(details) => format!("{command}: {path} — {details}"),
-        None => format!("{command}: {path} ({} bytes)", body.len()),
+        Some(details) => format!("{command}: {} — {details}", one_line(path)),
+        None => format!("{command}: {} ({} bytes)", one_line(path), body.len()),
     }
 }
 /// Accept either a JSON file or the compressed `harmion-peer:v1:z:` code that
@@ -422,7 +426,11 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
                     "connect-approve",
                     &body,
                     None,
-                    &format!("接続要求 {id} を{}", if *deny { "拒否" } else { "承認" }),
+                    &format!(
+                        "接続要求 {} を{}",
+                        one_line(id),
+                        if *deny { "拒否" } else { "承認" }
+                    ),
                 )
                 .await
         }
@@ -778,6 +786,21 @@ mod tests {
         );
         assert!(!summary.contains('\n'));
         assert!(summary.contains("label=bad label"));
+    }
+
+    #[test]
+    fn file_approval_summaries_strip_request_controlled_control_characters() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "version": 4,
+            "cluster_id": hex(&[1; 32]),
+            "node_id": "aa\nowner-enroll: /tmp/evil.pub",
+            "binding": {"transport": "signed_https", "origin": "https://worker.example"},
+            "signing_key": hex(&[3; 32]),
+        }))
+        .unwrap();
+        let summary = file_approval_summary("approve", "/tmp/peer.json", &body);
+        assert!(!summary.contains('\n'), "{summary}");
+        assert!(summary.contains("node_id=aa owner-enroll"), "{summary}");
     }
 
     #[cfg(unix)]
