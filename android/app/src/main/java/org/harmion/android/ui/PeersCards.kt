@@ -58,15 +58,19 @@ internal fun PeersInviteCard(
             invite != null -> {
                 val code = invite
                 val bitmap = remember(code) { QrCode.render(code, 720) }
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = Color.White,
-                ) {
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "招待コード",
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                    )
+                if (bitmap == null) {
+                    Text("コードが長すぎて QR にできません", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = Color.White,
+                    ) {
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = "招待コード",
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        )
+                    }
                 }
                 FilledTonalButton(
                     onClick = {

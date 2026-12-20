@@ -63,6 +63,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.harmion.android.HarmionApplication
@@ -322,8 +323,12 @@ class ApprovalActivity : FragmentActivity() {
         // the request retryable instead of dead-ending on "expired".
         deciding = true
         lifecycleScope.launch {
+            // A rotation must not cancel the node round-trip once it started: the
+            // node may have recorded the approval, and the local caller binding
+            // (`rememberApproved`) has to be written too, or `registerCaller`
+            // fails afterwards (AA-8).
             val result =
-                withContext(Dispatchers.IO) {
+                withContext(NonCancellable + Dispatchers.IO) {
                     runCatchingCancellable {
                         val harmony = application as HarmionApplication
                         val admin = harmony.runtime.adminClient()

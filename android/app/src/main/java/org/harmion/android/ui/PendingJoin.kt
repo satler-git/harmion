@@ -153,15 +153,19 @@ fun PendingJoinCard(controller: NodeRuntimeController) {
             ) { Text("非表示") }
         }
         val bitmap = remember(current) { QrCode.render(current, 640) }
-        Surface(
-            shape = MaterialTheme.shapes.medium,
-            color = Color.White,
-        ) {
-            Image(
-                bitmap = bitmap.asImageBitmap(),
-                contentDescription = "参加要求コード",
-                modifier = Modifier.fillMaxWidth().padding(10.dp),
-            )
+        if (bitmap == null) {
+            Text("コードが長すぎて QR にできません", style = MaterialTheme.typography.bodySmall)
+        } else {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = Color.White,
+            ) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "参加要求コード",
+                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                )
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(

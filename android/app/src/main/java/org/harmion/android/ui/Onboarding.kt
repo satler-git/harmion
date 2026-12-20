@@ -132,15 +132,22 @@ fun OnboardingScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = androidx.compose.ui.graphics.Color.White,
-                        ) {
-                            Image(
-                                bitmap = bitmap.asImageBitmap(),
-                                contentDescription = "参加要求コード",
-                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        if (bitmap == null) {
+                            Text(
+                                "コードが長すぎて QR にできません",
+                                style = MaterialTheme.typography.bodySmall,
                             )
+                        } else {
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = androidx.compose.ui.graphics.Color.White,
+                            ) {
+                                Image(
+                                    bitmap = bitmap.asImageBitmap(),
+                                    contentDescription = "参加要求コード",
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                )
+                            }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             OutlinedButton(

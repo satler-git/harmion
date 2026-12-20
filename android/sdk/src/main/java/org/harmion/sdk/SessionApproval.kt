@@ -15,39 +15,41 @@ private const val APPROVAL_POLL_MILLIS = 1000L
 internal suspend fun HarmionSession.authorizeFlow(
     request: AuthorizationRequest,
     appName: String,
-): Authorization =
-    serialized {
-        require(
-            appName.isNotBlank() &&
-                appName.toByteArray(Charsets.UTF_8).size <= 128 &&
-                appName.none { it.isISOControl() },
-        ) { "appName must be 1-128 UTF-8 bytes without control characters" }
-        ensureRunning()
-        val connection = awaitConnection()
-        val anonymous =
-            nativeReply(HarmionNative.anonymous(connection.discoveryJson())) { it.getLong("handle") }
-        try {
-            val resumable =
-                store.loadPendingApproval()?.takeIf { pending ->
-                    pending.nodeId == connection.nodeId &&
-                        pending.clusterId == connection.clusterId &&
-                        System.currentTimeMillis() - pending.createdAtMillis <= PENDING_APPROVAL_TTL_MILLIS
-                }
-            val completed =
-                if (resumable != null) {
-                    // The approval may have finished while the app was gone or while a
-                    // previous authorize coroutine was cancelled. Reuse the same connection
-                    // request so the owner's approval is not stranded on an orphaned one.
-                    resumeApproval(anonymous, resumable)
-                        ?: startApproval(anonymous, connection, request, appName)
-                } else {
-                    startApproval(anonymous, connection, request, appName)
-                }
-            finishApproval(connection, completed)
-        } finally {
-            HarmionNative.close(anonymous)
-        }
+): Authorization {
+    require(
+        appName.isNotBlank() &&
+            appName.toByteArray(Charsets.UTF_8).size <= 128 &&
+            appName.none { it.isISOControl() },
+    ) { "appName must be 1-128 UTF-8 bytes without control characters" }
+    ensureRunning()
+    val connection = awaitConnection()
+    val anonymous =
+        nativeReply(HarmionNative.anonymous(connection.discoveryJson())) { it.getLong("handle") }
+    try {
+        val resumable =
+            store.loadPendingApproval()?.takeIf { pending ->
+                pending.nodeId == connection.nodeId &&
+                    pending.clusterId == connection.clusterId &&
+                    System.currentTimeMillis() - pending.createdAtMillis <= PENDING_APPROVAL_TTL_MILLIS
+            }
+        val completed =
+            if (resumable != null) {
+                // The approval may have finished while the app was gone or while a
+                // previous authorize coroutine was cancelled. Reuse the same connection
+                // request so the owner's approval is not stranded on an orphaned one.
+                resumeApproval(anonymous, resumable)
+                    ?: startApproval(anonymous, connection, request, appName)
+            } else {
+                startApproval(anonymous, connection, request, appName)
+            }
+        // Only the credential replacement needs the session lock. The owner
+        // approval wait (up to twelve minutes) must not block other calls that
+        // share the session (AA-7).
+        return serialized { finishApproval(connection, completed) }
+    } finally {
+        HarmionNative.close(anonymous)
     }
+}
 
 private suspend fun HarmionSession.startApproval(
     anonymous: Long,
@@ -165,7 +167,7 @@ private suspend fun HarmionSession.pollApproval(
     }
     // The decision can land just as the polling window closes. Check once more before
     // reporting a timeout; the node's connection request has a longer TTL on purpose.
-    when (runCatching { approvalStatus(anonymous, pending) }.getOrNull()) {
+    when (runCatchingCancellable { approvalStatus(anonymous, pending) }.getOrNull()) {
         "approved" -> return completeApproval(anonymous, pending)
         "denied" -> {
             store.clearPendingApproval()

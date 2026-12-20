@@ -64,15 +64,25 @@ object PeerCode {
 }
 
 object QrCode {
-    /** Renders a QR code for display in the management UI. */
-    fun render(text: String, size: Int = 768): Bitmap {
-        val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
-        val pixels = IntArray(size * size)
-        for (y in 0 until size) {
-            for (x in 0 until size) {
-                pixels[y * size + x] = if (matrix[x, y]) Color.BLACK else Color.WHITE
+    /**
+     * QR version 40 with low error correction holds 2953 bytes; leave a margin
+     * for the mode/encoding overhead. Anything longer makes `QRCodeWriter` throw
+     * `WriterException` on the main thread, so it is rejected up front (AA-4).
+     */
+    private const val MAX_QR_BYTES = 2900
+
+    /** Renders a QR code, or null when the text is too long to encode. */
+    fun render(text: String, size: Int = 768): Bitmap? {
+        if (text.toByteArray(Charsets.UTF_8).size > MAX_QR_BYTES) return null
+        return runCatching {
+            val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
+            val pixels = IntArray(size * size)
+            for (y in 0 until size) {
+                for (x in 0 until size) {
+                    pixels[y * size + x] = if (matrix[x, y]) Color.BLACK else Color.WHITE
+                }
             }
-        }
-        return Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
+            Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
+        }.getOrNull()
     }
 }
