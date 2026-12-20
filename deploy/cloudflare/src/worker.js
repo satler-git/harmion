@@ -148,6 +148,15 @@ function configurationProblem(env) {
   return missing.length || invalid.length ? { missing, invalid } : null;
 }
 
+/// The contract's generic 503 for an unconfigured replica. It names only the
+/// missing or invalid environment variable names and is never cached.
+function unconfigured(problem) {
+  return Response.json(
+    { ok: false, ...problem },
+    { status: 503, headers: { "cache-control": "no-store" } },
+  );
+}
+
 async function identityFingerprint(env) {
   const material = [env.CLUSTER, env.NODE_ID, env.EPOCH, env.SEED, env.ORIGIN].join("|");
   const digest = await crypto.subtle.digest(
@@ -169,6 +178,9 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === "GET" && DOCUMENT_PATHS.has(url.pathname)) {
+      // An unconfigured replica answers 503 on every route, including assets.
+      const problem = configurationProblem(env);
+      if (problem) return unconfigured(problem);
       return documentResponse(request, env);
     }
     // A changed NODE_ID intentionally gets a fresh Durable Object instead of
@@ -208,14 +220,14 @@ export class Node {
 
   async fetch(request) {
     const url = new URL(request.url);
+    // An unconfigured replica fails closed with the contract's generic 503 on
+    // every route, including liveness, before any handler runs (WD-4).
+    const problem = configurationProblem(this.env);
+    if (problem) return unconfigured(problem);
     // Liveness must not sit behind a long sync round.
     if (request.method === "GET" && url.pathname === "/state") {
-      return Response.json({ ok: true });
+      return Response.json({ ok: true }, { headers: { "cache-control": "no-store" } });
     }
-    // An unconfigured replica must fail closed with the contract's generic 503
-    // instead of an uncaught TypeError from a missing binding.
-    const problem = configurationProblem(this.env);
-    if (problem) return Response.json({ ok: false, ...problem }, { status: 503 });
     if (request.method === "GET" && url.pathname === "/ready") {
       const state = await this.storage.get("provisioned_state");
       if (!state || typeof state !== "object") {

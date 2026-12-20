@@ -494,20 +494,22 @@ mod fetch_transport {
     }
 
     fn validate_origin(peer: &Peer, allow_internal: bool) -> Result<(), OutboundError> {
-        let url =
-            url::Url::parse(&peer.endpoint).map_err(|_| invalid("peer origin is not a URL"))?;
-        match url.scheme() {
-            "https" => Ok(()),
-            "http"
-                if allow_internal
-                    && url
-                        .host_str()
-                        .is_some_and(|host| host.ends_with(".internal")) =>
-            {
-                Ok(())
-            }
-            _ => Err(invalid("peer origin must be https")),
+        // The production callers pass `allow_internal = false`; the local probe
+        // may reach a sibling worker over `http://*.internal`.
+        if allow_internal
+            && let Ok(url) = url::Url::parse(&peer.endpoint)
+            && url.scheme() == "http"
+            && url
+                .host_str()
+                .is_some_and(|host| host.ends_with(".internal"))
+        {
+            return Ok(());
         }
+        // Match native: exact canonical HTTPS origin, no IP literal, no path.
+        // A looser check here would let a peer endpoint become an SSRF or a
+        // signature/origin mismatch (WD-6).
+        harmion_protocol::https_peer::validate_origin(&peer.endpoint)
+            .map_err(|_| invalid("peer origin must be a canonical https origin"))
     }
 
     async fn fetch(url: &str, body: &[u8]) -> Result<(u16, Vec<u8>), OutboundError> {
