@@ -133,6 +133,16 @@ pub fn editor_segments(body: &str, blocks: &[EditorBlock]) -> Vec<EditorSegment>
     segments
 }
 
+/// A safe substring for layout: an invalid or non-boundary range yields "".
+/// Segment offsets arrive over FFI, so a malformed value must not panic (CF-5).
+fn slice(base: &str, start: usize, end: usize) -> &str {
+    if start <= end && base.is_char_boundary(start) && base.is_char_boundary(end) {
+        &base[start..end]
+    } else {
+        ""
+    }
+}
+
 /// Assemble the body from fixed widget slices and current text runs.
 pub fn layout_editor(
     base_body: &str,
@@ -153,30 +163,30 @@ pub fn layout_editor(
                 out.push_str(text);
             }
             SegmentKind::Widget => {
-                let separator_length = segment.start - segment.separator_start;
+                let separator_length = segment.start.saturating_sub(segment.separator_start);
                 if !out.is_empty() && !out.ends_with('\n') && separator_length == 0 {
                     out.push('\n');
                 }
                 widget_starts[index] = (out.len() + separator_length) as i32;
                 segment_starts[index] = widget_starts[index];
                 if separator_length > 0 {
-                    out.push_str(&base_body[segment.separator_start..segment.start]);
+                    out.push_str(slice(base_body, segment.separator_start, segment.start));
                 }
-                out.push_str(&base_body[segment.start..segment.end]);
+                out.push_str(slice(base_body, segment.start, segment.end));
             }
             SegmentKind::Code => {
-                let separator_length = segment.start - segment.separator_start;
+                let separator_length = segment.start.saturating_sub(segment.separator_start);
                 if !out.is_empty() && !out.ends_with('\n') && separator_length == 0 {
                     out.push('\n');
                 }
                 if separator_length > 0 {
-                    out.push_str(&base_body[segment.separator_start..segment.start]);
+                    out.push_str(slice(base_body, segment.separator_start, segment.start));
                 }
                 segment_starts[index] = out.len() as i32;
                 let text = texts
                     .get(index)
                     .cloned()
-                    .unwrap_or_else(|| base_body[segment.start..segment.end].to_owned());
+                    .unwrap_or_else(|| slice(base_body, segment.start, segment.end).to_owned());
                 out.push_str(&text);
             }
         }

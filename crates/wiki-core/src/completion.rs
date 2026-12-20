@@ -3,6 +3,17 @@
 
 use crate::Edit;
 
+/// Clamp a byte offset to a character boundary. FFI callers convert UTF-16
+/// positions, so an offset can land inside a multi-byte character; a raw slice
+/// would panic (CF-6).
+fn boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkCompletion {
     pub start: usize,
@@ -14,6 +25,7 @@ pub fn link_completion(text: &str, cursor: usize) -> Option<LinkCompletion> {
     if cursor == 0 || cursor > text.len() {
         return None;
     }
+    let cursor = boundary(text, cursor);
     let start = text[..cursor].rfind("[[")?;
     let between = &text[start + 2..cursor];
     if between.contains("]]") || between.contains('\n') {
@@ -27,8 +39,16 @@ pub fn link_completion(text: &str, cursor: usize) -> Option<LinkCompletion> {
 
 /// Replace `[[query` with `[[title]]`; do not duplicate a following `]]`.
 pub fn apply_link_completion(text: &str, start: usize, query: &str, title: &str) -> Edit {
+    let start = boundary(text, start);
+    let after_at = boundary(
+        text,
+        start
+            .saturating_add(2)
+            .saturating_add(query.len())
+            .min(text.len()),
+    );
     let before = &text[..start];
-    let mut after = &text[(start + 2 + query.len()).min(text.len())..];
+    let mut after = &text[after_at..];
     if let Some(rest) = after.strip_prefix("]]") {
         after = rest;
     }
@@ -43,8 +63,8 @@ pub fn apply_link_completion(text: &str, start: usize, query: &str, title: &str)
 
 /// Wrap the selection, or insert the pair at the cursor and keep it selected.
 pub fn wrap_selection(text: &str, start: usize, end: usize, prefix: &str, suffix: &str) -> Edit {
-    let start = start.min(text.len());
-    let end = end.min(text.len()).max(start);
+    let start = boundary(text, start);
+    let end = boundary(text, end).max(start);
     let selected = &text[start..end];
     let new_text = format!(
         "{}{prefix}{selected}{suffix}{}",
@@ -141,6 +161,17 @@ mod tests {
         let edit = wrap_selection("abc", 1, 2, "**", "**");
         assert_eq!(edit.text, "a**b**c");
         assert_eq!((edit.start, edit.end), (3, 4));
+    }
+
+    #[test]
+    fn non_boundary_offsets_do_not_panic() {
+        // Offsets from the FFI can land inside a multi-byte character (CF-6).
+        let text = "aé";
+        let edit = apply_link_completion(text, 1, "", "T");
+        assert!(edit.text.contains("[[T]]"), "{}", edit.text);
+        let edit = wrap_selection("aé", 1, 2, "**", "**");
+        assert!(!edit.text.is_empty());
+        assert!(link_completion("aé", 2).is_none());
     }
 
     #[test]
