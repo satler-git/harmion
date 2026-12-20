@@ -31,6 +31,15 @@ pub trait KvTransaction {
     fn delete(&mut self, key: &[u8]) -> Result<(), HostError>;
     /// Ordered (key, value) pairs sharing the prefix, bounded by `limit`.
     fn range(&mut self, prefix: &[u8], limit: usize) -> Result<Vec<Row>, HostError>;
+    /// Like [`Self::range`], but only keys strictly greater than `after`.
+    /// Callers page by passing the last key they saw; the plain range cannot
+    /// reach rows past its window.
+    fn range_from(
+        &mut self,
+        prefix: &[u8],
+        after: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Row>, HostError>;
 }
 
 /// In-process host used by tests and by a local non-deployed replica.
@@ -87,6 +96,21 @@ impl KvTransaction for MemoryTransaction<'_> {
         Ok(self
             .data
             .range(prefix.to_vec()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .take(limit)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect())
+    }
+    fn range_from(
+        &mut self,
+        prefix: &[u8],
+        after: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Row>, HostError> {
+        let start = after.to_vec();
+        Ok(self
+            .data
+            .range((std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded))
             .take_while(|(key, _)| key.starts_with(prefix))
             .take(limit)
             .map(|(key, value)| (key.clone(), value.clone()))

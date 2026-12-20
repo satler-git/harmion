@@ -28,6 +28,9 @@ const ADMIN_BODY_LIMIT = 64 * 1024;
 // Bodies are buffered before the serialization queue. Bound the queue itself so
 // unauthenticated 4 MiB peer frames cannot fill the isolate while they wait.
 const MAX_QUEUED_REQUESTS = 8;
+// A client that declares a body but never finishes it must not hold a slot
+// indefinitely. Matches the contract's request-processing deadline.
+const BODY_READ_DEADLINE_MS = 45_000;
 const ADMIN_PATHS = [
   "/capabilities",
   "/overview",
@@ -80,15 +83,29 @@ async function readBoundedBody(request, limit) {
   const reader = request.body.getReader();
   const chunks = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > limit) {
-      await reader.cancel().catch(() => {});
-      return null;
+  // Bound the time a client may hold a serialization slot by dribbling a body.
+  // Without this, eight slow requests occupy every slot and the whole DO answers
+  // 503 (WD-5). The contract requires a 45-second request-processing deadline.
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("body_read_timeout")), BODY_READ_DEADLINE_MS);
+  });
+  try {
+    for (;;) {
+      const { done, value } = await Promise.race([reader.read(), timeout]);
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
   const body = new Uint8Array(total);
   let offset = 0;
@@ -239,7 +256,15 @@ export class Node {
     }
     this.queueDepth += 1;
     try {
-      const body = await readBoundedBody(request, limit);
+      let body;
+      try {
+        body = await readBoundedBody(request, limit);
+      } catch (_) {
+        return new Response(JSON.stringify({ error: "timeout" }), {
+          status: 408,
+          headers: { "content-type": JSON_TYPE, "retry-after": "1" },
+        });
+      }
       if (body === null) {
         return new Response(JSON.stringify({ error: "payload_too_large" }), {
           status: 413,

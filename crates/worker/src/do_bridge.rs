@@ -231,16 +231,22 @@ impl KvTransaction for DoKvTransaction<'_> {
         .map_err(|error| HostError(error.0))?;
         Ok(())
     }
-    fn range(&mut self, prefix: &[u8], limit: usize) -> Result<Vec<Row>, HostError> {
+    fn range_from(
+        &mut self,
+        prefix: &[u8],
+        after: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Row>, HostError> {
         let mut tx = DoSqlTransaction {
             handle: self.handle,
         };
         let rows = tx
             .query(
-                "SELECT k, v FROM kv WHERE substr(k, 1, ?) = ? ORDER BY k LIMIT ?",
+                "SELECT k, v FROM kv WHERE substr(k, 1, ?) = ? AND k > ? ORDER BY k LIMIT ?",
                 &[
                     SqlValue::Int(prefix.len() as i64),
                     SqlValue::Blob(prefix.to_vec()),
+                    SqlValue::Blob(after.to_vec()),
                     SqlValue::Int(limit as i64),
                 ],
             )

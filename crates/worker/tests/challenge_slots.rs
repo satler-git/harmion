@@ -111,8 +111,8 @@ fn spent_slot_is_reused_in_place() {
     let after = ch.host().committed_writes();
     assert_eq!(
         after - before,
-        2,
-        "expected one state write and one slot write"
+        4,
+        "expected one state write, two rate writes and one slot write"
     );
     assert_eq!(count(&mut ch), 1);
     assert!(
@@ -128,7 +128,7 @@ fn spent_slot_is_reused_in_place() {
 }
 
 #[test]
-fn spaced_requests_skip_unchanged_rate_rows() {
+fn spaced_requests_refresh_the_rate_clock() {
     let mut ch = WorkerChallenges::new(MemoryKv::new());
     for i in 0..5u8 {
         let now = 1_000_000 + i64::from(i) * 1_000_000;
@@ -144,10 +144,11 @@ fn spaced_requests_skip_unchanged_rate_rows() {
         assert!(consume(&mut ch, i + 9, now + 500_000).unwrap());
     }
     let writes = ch.host().committed_writes() - before;
+    // Each rate row carries its own refill timestamp, so it is rewritten on
+    // every use; the bucket is full again after a second (WD-1).
     assert_eq!(
-        writes, 20,
-        "with one second between attempts the durable bucket is full again, so \
-         only the ten state writes and ten slot updates are needed"
+        writes, 30,
+        "ten state writes, ten rate writes and ten slot updates"
     );
 }
 
@@ -172,4 +173,107 @@ fn burst_round_still_writes_both_rate_buckets() {
         writes, 30,
         "a sub-refill burst changes the bucket each time: state (10) + rate (10) + slot (10)"
     );
+}
+
+fn slot_record(
+    requester: NodeId,
+    slot: u8,
+    generation: [u8; 32],
+    now: i64,
+    used: bool,
+) -> ChallengeRecord {
+    let mut nonce = [0u8; 32];
+    nonce[0] = slot;
+    ChallengeRecord {
+        requester,
+        client_nonce: nonce,
+        generation,
+        challenge_nonce: [slot.wrapping_add(1); 32],
+        challenge_request_hash: [slot.wrapping_add(2); 32],
+        challenge_hash: [slot.wrapping_add(3); 32],
+        commitment: Commitment {
+            class: PayloadClass::Data,
+            inner_length: 1,
+            inner_digest: [slot.wrapping_add(4); 32],
+        },
+        ttl_ms: 60_000,
+        expires_at: now + TTL_MICROS,
+        used,
+    }
+}
+
+#[test]
+fn a_requester_bucket_refills_from_its_own_clock() {
+    let mut ch = WorkerChallenges::new(MemoryKv::new());
+    let other = NodeId([9; 32]);
+    // Drain the requester's bucket at t=0 (burst 2, refill 1/s).
+    for _ in 0..2 {
+        assert!(
+            ch.challenge_transaction(|tx| tx.take_rate(REQUESTER, 0, 2, 1))
+                .unwrap()
+        );
+    }
+    assert!(
+        !ch.challenge_transaction(|tx| tx.take_rate(REQUESTER, 0, 2, 1))
+            .unwrap()
+    );
+    // Other scopes advance the shared authentication clock to t=900ms.
+    for i in 0..5i64 {
+        let at = 800_000 + i * 25_000;
+        ch.challenge_transaction(|tx| {
+            let mut random = || Ok([7u8; 32]);
+            let clock = tx.clock(at, &mut random)?;
+            assert!(tx.take_rate(other, clock.now, 16, 2)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+    // The requester refilled for the full two seconds since its own last use,
+    // not for the 1.1s since the shared clock last moved (WD-1). A drained
+    // bucket carries a one-token deficit, so it needs two refills to recover.
+    assert!(
+        ch.challenge_transaction(|tx| tx.take_rate(REQUESTER, 2_000_000, 2, 1))
+            .unwrap()
+    );
+    assert!(
+        !ch.challenge_transaction(|tx| tx.take_rate(REQUESTER, 2_000_000, 2, 1))
+            .unwrap()
+    );
+}
+
+#[test]
+fn store_live_count_pages_past_a_window_of_spent_rows() {
+    let mut ch = WorkerChallenges::new(MemoryKv::new());
+    ch.challenge_transaction(|tx| {
+        let mut random = || Ok([7u8; 32]);
+        let clock = tx.clock(0, &mut random)?;
+        // 64 requesters hold spent rows: 512 rows sort before any later
+        // requester, which is the window the old fixed range stopped at.
+        for byte in 1..=64u8 {
+            for slot in 0..8u8 {
+                tx.insert_challenge(&slot_record(
+                    NodeId([byte; 32]),
+                    slot,
+                    clock.generation,
+                    clock.now,
+                    true,
+                ))?;
+            }
+        }
+        // Eight more requesters hold live rows after that window.
+        for byte in 65..=72u8 {
+            for slot in 0..8u8 {
+                tx.insert_challenge(&slot_record(
+                    NodeId([byte; 32]),
+                    slot,
+                    clock.generation,
+                    clock.now,
+                    false,
+                ))?;
+            }
+        }
+        assert_eq!(tx.count_challenges(None)?, 64, "live rows past the window");
+        Ok(())
+    })
+    .unwrap();
 }

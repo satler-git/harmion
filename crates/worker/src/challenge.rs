@@ -364,13 +364,26 @@ impl ChallengeTransaction for WorkerState<'_> {
             prefix.extend_from_slice(&requester.0);
         }
         // Caps are at most 256 live rows. Spent rows do not count: they are
-        // reusable slots, not new allocations.
-        let rows = self.kv.range(&prefix, 512).map_err(host)?;
+        // reusable slots, not new allocations. Page through every row: a plain
+        // range window of 512 rows under-counts once more than 64 requesters
+        // hold slots (WD-2).
         let mut live = 0;
-        for (key, value) in rows {
-            let record = decode_slot_row(&key, &value)?;
-            if !record.used && record.expires_at > now {
-                live += 1;
+        let mut after = prefix.clone();
+        loop {
+            let rows = self.kv.range_from(&prefix, &after, 256).map_err(host)?;
+            if rows.is_empty() {
+                break;
+            }
+            after = rows[rows.len() - 1].0.clone();
+            let full = rows.len() == 256;
+            for (key, value) in rows {
+                let record = decode_slot_row(&key, &value)?;
+                if !record.used && record.expires_at > now {
+                    live += 1;
+                }
+            }
+            if !full {
+                break;
             }
         }
         Ok(live)
@@ -389,26 +402,28 @@ impl ChallengeTransaction for WorkerState<'_> {
         let key = rate_key(scope);
         let capacity = burst.saturating_mul(1_000_000);
         let stored = match self.kv.get(&key).map_err(host)? {
-            Some(bytes) if bytes.len() == 16 => {
-                Some(i64::from_be_bytes(bytes[..8].try_into().unwrap()))
-            }
+            Some(bytes) if bytes.len() == 16 => Some((
+                i64::from_be_bytes(bytes[..8].try_into().unwrap()),
+                i64::from_be_bytes(bytes[8..].try_into().unwrap()),
+            )),
             Some(_) => return Err(Error::CorruptLog),
             None => None,
         };
-        let elapsed = now.saturating_sub(self.previous_high_water).max(0);
+        // Refill from this scope's own last use. The shared authentication clock
+        // advances on every request from any scope, so using it here would shrink
+        // this bucket's refill as other peers get busier (WD-1). A clock that
+        // moved backwards grants no extra tokens.
+        let elapsed = stored
+            .map(|(_, at)| now.saturating_sub(at).max(0))
+            .unwrap_or(0);
         let tokens = stored
+            .map(|(tokens, _)| tokens)
             .unwrap_or(capacity)
             .saturating_add(refill_per_second.saturating_mul(elapsed))
             .min(capacity);
         let cost = 1_000_000;
         let allowed = tokens >= cost;
         let remaining = tokens.saturating_sub(cost);
-        if stored == Some(remaining) {
-            // The durable high-water is already the refill clock, so this row
-            // would be identical in effect. At a steady 30-second cadence the
-            // bucket refills to the same post-consumption value every time.
-            return Ok(allowed);
-        }
         let mut bytes = Vec::with_capacity(16);
         bytes.extend_from_slice(&remaining.to_be_bytes());
         bytes.extend_from_slice(&now.to_be_bytes());
@@ -432,6 +447,17 @@ impl ChallengeTransaction for WorkerState<'_> {
             }
         }
         let generation = random()?;
+        // Clear the rate rows too: they carry their own refill timestamp, so a
+        // stale row would restart the bucket from an old clock (WD-3).
+        loop {
+            let rows = self.kv.range(RATE_PREFIX, 128).map_err(host)?;
+            if rows.is_empty() {
+                break;
+            }
+            for (key, _) in rows {
+                self.kv.delete(&key).map_err(host)?;
+            }
+        }
         // Clear the clock high-water as part of the explicit recovery, matching
         // the native store. Keeping it would leave ClockReversal in place.
         self.write_state(generation, 0)?;
