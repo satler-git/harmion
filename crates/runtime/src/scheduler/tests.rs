@@ -96,6 +96,20 @@ fn schedule_backs_off_and_recovers() {
     );
 }
 
+#[test]
+fn aborting_inflight_rounds_releases_their_peers() {
+    let node = NodeId([1; 32]);
+    let now = Instant::now();
+    let peers = BTreeSet::from([node]);
+    let mut schedule = SyncSchedule::default();
+    assert_eq!(schedule.start_ready(peers.clone(), false, now), [node]);
+    // Without a completion the peer stays excluded, which is exactly what a
+    // policy abort used to leave behind for the life of the runtime.
+    assert!(schedule.start_ready(peers.clone(), false, now).is_empty());
+    schedule.abort_all();
+    assert_eq!(schedule.start_ready(peers, false, now), [node]);
+}
+
 // Ported from the daemon's previous in-process scheduler tests: ordering and
 // backoff semantics must not change when the daemon moves onto this loop.
 #[test]

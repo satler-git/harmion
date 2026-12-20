@@ -208,7 +208,9 @@ impl SyncSchedule {
             }
             self.ready.push_back(node);
         }
-        let count = (MAX_ROUNDS - self.inflight.len()).min(self.ready.len());
+        let count = MAX_ROUNDS
+            .saturating_sub(self.inflight.len())
+            .min(self.ready.len());
         let starting: Vec<_> = self.ready.drain(..count).collect();
         for node in &starting {
             self.inflight.insert(*node);
@@ -242,6 +244,15 @@ impl SyncSchedule {
                 next,
             },
         );
+    }
+
+    /// Release every round the scheduler believes is running. The caller has
+    /// aborted the tasks, so no [`Self::complete`] will arrive for them; a node
+    /// left in `inflight` would be excluded from every later round for the life
+    /// of the runtime (SR-1).
+    pub(super) fn abort_all(&mut self) {
+        self.inflight.clear();
+        self.ready.clear();
     }
 
     /// Peers that stayed unreachable for several consecutive rounds. Only the

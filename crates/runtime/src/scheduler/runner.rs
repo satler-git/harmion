@@ -117,6 +117,11 @@ impl Scheduler {
                             rounds.abort_all();
                         }
                         while rounds.join_next().await.is_some() {}
+                        // The aborted tasks never report through `complete`, so
+                        // release the schedule's own in-flight set too. Otherwise
+                        // the peer stays excluded from every later round until the
+                        // process restarts (SR-1).
+                        schedule.abort_all();
                         let mut state = state.lock().expect("scheduler state");
                         state.inflight.clear();
                         if let Some(trigger) = control.take().last() {
