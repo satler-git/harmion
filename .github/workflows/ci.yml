@@ -45,9 +45,12 @@ jobs:
           set -euo pipefail
           nix develop --command bash -euo pipefail -c '
             cargo fmt --all -- --check
-            cargo clippy --workspace --all-targets
+            cargo clippy --workspace --all-targets -- -D warnings
             cargo test --workspace --locked
           '
+
+      - name: Check documentation links
+        run: perl scripts/check-doc-links.pl
 
       - name: Audit Rust dependencies
         run: nix develop --command cargo audit
@@ -103,6 +106,29 @@ jobs:
               -PharmionRustAbis=arm64-v8a \
               :app:assembleDebug :sdk:assembleDebug :mote:assembleDebug \
               :folio:assembleDebug
+          '
+
+      # AU-15: build one release variant so the release-only path (R8/shrink,
+      # the SDK certificate pin and release signing) is exercised on every PR.
+      # A throwaway keystore stands in for the 1Password release key.
+      - name: Assemble a release variant (dry run)
+        run: |
+          set -euo pipefail
+          nix develop .#android --command bash -euo pipefail -c '
+            work="$(mktemp -d)"
+            trap "rm -rf \"$work\"" EXIT
+            keytool -genkeypair -keystore "$work/dry-run.jks" \
+              -storepass dry-run -keypass dry-run -alias harmion \
+              -keyalg RSA -keysize 2048 -validity 1 \
+              -dname "CN=Harmion release dry run" >/dev/null 2>&1
+            HARMION_KEYSTORE="$work/dry-run.jks" \
+              HARMION_KEYSTORE_PASSWORD=dry-run \
+              HARMION_KEY_ALIAS=harmion \
+              HARMION_KEY_PASSWORD=dry-run \
+              android/scripts/gradle-retry.sh \
+                -PharmionRustAbis=arm64-v8a \
+                -PharmionNodeCertSha256=0000000000000000000000000000000000000000000000000000000000000000 \
+                :app:assembleRelease
           '
 
       - name: Android unit tests
@@ -161,3 +187,37 @@ jobs:
             cd apps/admin/ui
             npm audit --audit-level=moderate
           '
+
+  # AU-13: the flake is the source of truth for the toolchain, so evaluate all
+  # of its outputs. A full `nix flake check` would build every package and
+  # exceed the PR budget; the `nix` job above does the real builds.
+  nix-check:
+    name: nix flake check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: ${{ env.NIX_CONFIG }}
+      - name: Evaluate the flake
+        run: |
+          set -euo pipefail
+          nix flake check --no-build --all-systems
+
+  # AU-13: scan the full history so a secret that was committed and removed is
+  # still caught. GITLEAKS_LICENSE is not needed for a personal account.
+  secret-scan:
+    name: secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

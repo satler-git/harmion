@@ -1,4 +1,6 @@
 /target/
+/result
+/result-*
 __pycache__/
 /node/
 /node-a/

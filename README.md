@@ -11,7 +11,7 @@ Harmion は、アプリから独立した個人データ基盤です。データ
 | Harmion node | Android 10+。ノード本体・管理UI・接続承認 | Obtainium / GitHub Releases |
 | Mote | Android 10+。Capture アプリ | Obtainium / GitHub Releases |
 | Folio | Android 10+。Wiki の閲覧と編集（0.0.x は開発中） | Obtainium / GitHub Releases |
-| native | Linux。`harmiond`、`harmion` CLI、`harmion-admin`、`mote` CLI | flake / `harmion-update` |
+| native | Linux。`harmiond`、`harmion` CLI、`harmion-admin`、`mote` CLI、`mote-hud` | flake / `harmion-update` |
 | Worker | Cloudflare Workers + Durable Objects。任意の中継 | [`deploy/cloudflare`](deploy/cloudflare/README.md) |
 
 ## Android（Obtainium）
@@ -108,7 +108,7 @@ nix develop .#android
 npm ci --prefix apps/admin/ui
 cargo test --workspace
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 native は GitHub Release のバイナリを作らず、flake からビルドします。Android は `node-v*` / `mote-v*` / `folio-v*`、Worker は `v*` タグでリリースします。詳細は[ship 戦略](docs/ops/shipping.md)と [.github/workflows/ci.yml](.github/workflows/ci.yml) を参照してください。

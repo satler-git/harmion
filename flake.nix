@@ -338,7 +338,7 @@
                   ]
                 } \
                 --suffix XDG_DATA_DIRS : ${hudFonts}/share
-              install -Dm644 ${./licenses/mote/THIRD-PARTY-NOTICES.txt} $out/share/licenses/mote-hud/THIRD-PARTY-NOTICES.txt
+              install -Dm644 ${./licenses/mote-hud/THIRD-PARTY-NOTICES.txt} $out/share/licenses/mote-hud/THIRD-PARTY-NOTICES.txt
             '';
           };
 

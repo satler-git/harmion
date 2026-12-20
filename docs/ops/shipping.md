@@ -157,7 +157,7 @@ scripts/release.sh android mote 0.2.1
 | PR | `pull_request` | 壊れたものを merge させない。署名・deploy はしない | 10〜20 分 |
 | main | `push: main` | 統合後のフル検証。Cachix へ push。Worker は build のみ | 20〜40 分 |
 | release | `push: tag` | 成果物の作成・署名・Release・prod deploy | 20〜40 分 |
-| nightly | `schedule` | emulator E2E、複数プロセス同期、Worker probe、依存監査 | 1 時間以内 |
+| nightly | `schedule` | nightly APK のビルドと prerelease 公開（emulator E2E 等は未実装） | 1 時間以内 |
 
 ### 5.1 PR
 
@@ -167,9 +167,10 @@ scripts/release.sh android mote 0.2.1
 - `npm ci` + `npm run build`（admin UI 単体でも確認）
 - `cargo build -p harmion-worker --target wasm32-unknown-unknown --locked` + wasm-bindgen
 - Android: `gradle :app:assembleDebug :sdk:assembleDebug :mote:assembleDebug`（JNI は 1 ABI だけビルドして link を確認）
-- `nix flake check`（評価。重ければ PR では `nix flake show --all-systems` に留める）
-- secret scan（GitHub の secret scanning + push protection、`gitleaks` か `osv-scanner`）
-- workflow の lint（`actionlint`、`zizmor`）
+- `nix flake check --no-build --all-systems`（評価のみ。重い実ビルドは main の `nix` job）
+- secret scan（`gitleaks`。allowlist は [.gitleaks.toml](../../.gitleaks.toml)。GitHub の secret scanning + push protection も有効にする）
+- `scripts/check-doc-links.pl`（相対リンクの存在確認。`#L` 行アンカーは未検証）
+- workflow の lint（`actionlint`、`zizmor`）は **未実装**
 
 PR では Cachix への **push をしない**（fork PR に token を渡さない）。読み取りは public cache から行う。
 
@@ -185,17 +186,24 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 ### 5.3 release（タグ）
 
 - タグの prefix でレーンを判定する。
-- native: `nix build` → tarball 化 → SHA-256 → `gh release create` → attestation
+- native: 成果物を GitHub Release に載せない。タグ時に `nix build .#default` を Cachix へ push し、利用者は `harmion-update` で flake から入れる（[cache-native.yml](../../.github/workflows/cache-native.yml)）
 - Android: manifest の matrix → JNI ビルド → Gradle → 署名 → `apksigner verify` → Release
 - Worker: build → prod 承認 → deploy → smoke → 必要なら前 version へ rollback
 - 同じタグの再実行は「成果物の再作成」まで。Release asset の上書きはしない。
+- attestation（`actions/attest-build-provenance` 等）は **未実装**。どの workflow も生成していない。
 
 ### 5.4 nightly / weekly
+
+実装済み（[nightly-android.yml](../../.github/workflows/nightly-android.yml)）:
+
+- main の最新 commit の `ci` が成功していれば、`android/scripts/nightly-plan.sh` の matrix で nightly APK をビルドし、prerelease として公開する。
+
+未実装（設計のみ。以下は現時点でどの workflow からも実行されない）:
 
 - emulator での E2E（`owner-smoke.sh`、承認フロー）
 - 5 プロセス同期・membership の実プロセス試験
 - Worker の workerd probe
-- `osv-scanner` / `cargo audit` / `npm audit`
+- `osv-scanner` の定期実行（`cargo audit` は PR CI、`npm audit` は worker job で実行する）
 - flake.lock の更新 PR（Renovate か `update-flake-lock`）
 - Dependabot / Renovate で actions・Cargo・npm・Gradle の更新 PR
 
@@ -231,7 +239,7 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 - `nix build .#default` の成果物を `harmion-update` が `~/.local/bin` に symlink する。GitHub Release の native バイナリは作らない。
 - `nix build .#harmiond` / `.#harmion` / `.#harmion-admin` を個別にも使える。
 - Release 用の静的バイナリが必要になったら、そのときだけ `harmion-static`（musl）を追加する。今は作らない。
-- native のタグは GitHub のタグ（`vX.Y.Z`）と Cachix のビルドキャッシュで表現する。attestation は Android の APK に付ける。
+- native のタグは GitHub のタグ（`vX.Y.Z`）と Cachix のビルドキャッシュで表現する。native の attestation は実装していない（配布が flake のみのため）。Android の APK の attestation も未実装。
 
 **systemd**
 

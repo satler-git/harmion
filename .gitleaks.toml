@@ -1,0 +1,17 @@
+# gitleaks configuration for Harmion.
+#
+# Extend the default rules; only allowlist what is a known false positive.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Durable Object namespace keys in the workerd test fixtures"
+# design_checks/worker_do/{config,prod-config}.capnp set
+# `uniqueKey = "harmion-do-..."`. That value names a Durable Object namespace
+# for the local workerd probe; it is not a credential. The surrounding
+# ADMIN_TOKEN / BOOTSTRAP_TOKEN / SEED values are deliberately fake test data.
+# The generic-api-key rule matches `uniqueKey`; allowlist just that value so a
+# real secret added to the same files is still reported.
+regexes = [
+  '''harmion-do-(leaf|prod-smoke)-v1''',
+]
