@@ -297,6 +297,8 @@
             bins = [ "harmiond" ];
             extraInstall = ''
               install -Dm644 ${./deploy/systemd}/harmion@.service $out/share/systemd/user/harmion@.service
+              install -Dm644 ${./deploy/systemd}/harmion-backup@.service $out/share/systemd/user/harmion-backup@.service
+              install -Dm644 ${./deploy/systemd}/harmion-backup@.timer $out/share/systemd/user/harmion-backup@.timer
               install -Dm755 ${./deploy/backup/harmion-backup.sh} $out/share/harmion/harmion-backup.sh
               install -Dm644 ${./licenses/harmiond/THIRD-PARTY-NOTICES.txt} $out/share/licenses/harmiond/THIRD-PARTY-NOTICES.txt
             '';

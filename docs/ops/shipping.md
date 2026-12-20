@@ -164,9 +164,10 @@ scripts/release.sh android mote 0.2.1
 - `cargo fmt --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo nextest run --workspace --locked --no-fail-fast`（`npm ci --prefix apps/admin/ui` の後）
-- `npm ci` + `npm run build`（admin UI 単体でも確認）
+- admin UI は `nix build .#admin-ui` でビルドする（`apps/admin/build.rs` が `apps/admin/ui/node_modules` を要求するため、手元では先に `npm ci --prefix apps/admin/ui`）
+- `cargo audit`（脆弱性と unmaintained の確認）
 - `cargo build -p harmion-worker --target wasm32-unknown-unknown --locked` + wasm-bindgen
-- Android: `gradle :app:assembleDebug :sdk:assembleDebug :mote:assembleDebug`（JNI は 1 ABI だけビルドして link を確認）
+- Android: `gradle :app:assembleDebug :sdk:assembleDebug :mote:assembleDebug :folio:assembleDebug` と、release 変種 1 本（証明書ピンと署名の経路。使い捨て keystore を使う）（JNI は 1 ABI だけビルドして link を確認）
 - `nix flake check --no-build --all-systems`（評価のみ。重い実ビルドは main の `nix` job）
 - secret scan（`gitleaks`。allowlist は [.gitleaks.toml](../../.gitleaks.toml)。GitHub の secret scanning + push protection も有効にする）
 - `scripts/check-doc-links.pl`（相対リンクの存在確認。`#L` 行アンカーは未検証）
@@ -210,10 +211,10 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 
 ### 5.5 キャッシュ
 
-- Nix: `nix-community/cache-nix-action`（ephemeral runner の store キャッシュ）+ Cachix（cross-run / 再ビルド用）
-- Cargo: `Swatinem/rust-cache`（`Cargo.lock` と target triple で key。Android/wasm の target dir も含める）
-- Gradle: `gradle/actions/setup-gradle`。wrapper は置かず Nix の `gradle` を使うので、キャッシュだけ使う
-- npm: `actions/setup-node` の cache（`apps/admin/ui/package-lock.json`）
+- Nix: `cachix/cachix-action`。PR では token を渡さず読み取りだけ、main の push だけ push する（`cache-nix-action` は使わない）
+- Cargo: `Swatinem/rust-cache`（`Cargo.lock` と target triple で key）
+- Gradle: `actions/cache` で `target/gradle-home` を保存する。`GRADLE_USER_HOME` を同じパスに設定し、wrapper は置かず Nix の `gradle` を使う（`gradle/actions/setup-gradle` は使わない）
+- npm: 専用キャッシュは無く、admin UI は `nix build .#admin-ui` が build script 経由で使う（手元では `npm ci --prefix apps/admin/ui`。`actions/setup-node` の cache は使わない）
 - 初回は devShell の closure 取得が重い。main で Cachix に devShell の closure も push しておくと 2 回目以降が速い（必須ではない）。
 
 ## 6. レーン別の実装形

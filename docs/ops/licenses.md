@@ -85,7 +85,7 @@ Gradle 依存は AboutLibraries が自動収集する。Rust のネイティブ�
 
 ## ライセンス方針
 
-許可する SPDX は `about.toml` の `accepted` に列挙する。現在は MIT、Apache-2.0（LLVM exception 含む）、BSD-1/2/3-Clause、0BSD、ISC、Zlib、Unicode-3.0、Unlicense、CC0-1.0、CDLA-Permissive-2.0。コピーレフト（GPL / LGPL / MPL / EPL）は許可しない。
+許可する SPDX は `about.toml` の `accepted` に列挙する。現在は MIT、Apache-2.0（LLVM exception 含む）、BSD-1/2/3-Clause、0BSD、ISC、Zlib、Unicode-3.0、Unlicense、CC0-1.0、CDLA-Permissive-2.0。コピーレフト（GPL / LGPL / EPL）は原則許可しない。例外は Folio が同梱する UniFFI の MPL-2.0 で、`about.toml` の uniffi 系クレートごとの `accepted` に限定して列挙する。
 
 新しい依存が未許可のライセンスを使う場合、生成は失敗する。ライセンスを確認してから `accepted` に追加するか、依存を差し替える。`OR` 表記の依存は許可済みの選択肢で足りるため、使わないライセンスを追加する必要はない。
 

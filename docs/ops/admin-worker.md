@@ -22,7 +22,7 @@ Worker mode では `capabilities.sections` により **概要** と **Peer** だ
 | `provisioned_state` と env の一致 | `/ready` が判定 | 出ない | env 変更後の再登録漏れに気づけない |
 | 初期設定日時・受付状態 | KV に `provisioned_at`、env に `ALLOW_PROVISION` | 「設定済み/未設定」だけ | いつ・何が設定済みか分からない |
 | 自分の参加状態 | `members.nodes` に含まれる | 一覧の中に混ざる | 未承認・退役・競合が目立たない |
-| 署名公開鍵 | `overview.identity.signing_key` | **出ない** | UI が `binding.signing_key` を参照しており、実際は top-level（[Overview.svelte:129](../../apps/admin/ui/src/pages/Overview.svelte#L129)、[admin.rs:224](../../crates/worker/src/admin.rs#L224)） |
+| 署名公開鍵 | `overview.identity.signing_key` | 出る | UI は top-level の `identity.signing_key` を参照する（[Overview.svelte:253](../../apps/admin/ui/src/pages/Overview.svelte#L253)、[admin.rs:224](../../crates/worker/src/admin.rs#L224)） |
 | Cluster Root / Epoch | `cluster_root` / `identity` | 出ない | 監査時に不足 |
 | メンバーの binding・公開鍵 | `members` は node/state のみ | 出ない | 誰がどの入口か分からない |
 | Peer の pin 状態 | `peers` にある | 出る | 良い |
