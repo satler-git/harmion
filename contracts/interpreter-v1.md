@@ -273,7 +273,7 @@ OAuth originでは、access tokenで同じticketを再発行できる。
 - `grants`に`manage_apps`/`manage_nodes`は指定できない。`call`/`provide`はRead/Writeを含意しない。`provide`をtrueにする場合は`provide_names`を1〜32個列挙する。`providers`は最大8件で、各名前が`provide_names`に含まれること。名前の重複は拒否する。旧クライアント用の単数`provider`も受け付けるが、`providers`とは同時に指定できない。
 - `provider_replace`はアプリからの置換希望であり、`providers`の全名前に適用される。所有者の承認時に明示的な`replace`がなければ置換しない。
 - `state`は1〜512バイト、制御文字なし。`challenge`は32バイトのS256。本文は192 KiB以下。未知フィールドは拒否する。
-- 応答は`connection_id`、`request_secret`（アプリだけが保持）、`expires_at`、任意で`verification_url`。要求は5分で失効し、同時に32件まで。`request_secret`はURL・ログへ出さない（`verification_url`はフラグメントに含める）。
+- 応答は`connection_id`、`request_secret`（アプリだけが保持）、`expires_at`、任意で`verification_url`。要求は15分で失効し、同時に32件まで。`request_secret`はURL・ログへ出さない（`verification_url`はフラグメントに含める）。
 - 既存`client_id`を指定した場合、登録済みの名前・redirectと一致しなければならない。未指定の場合、承認時にOAuthクライアントを作成する。
 
 ### 6.2 所有者の承認
