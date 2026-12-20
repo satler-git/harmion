@@ -56,6 +56,7 @@ fn error_code(error: &harmion_runtime::Error) -> &'static str {
         E::InvalidKeyLength(_) => "invalid_key",
         E::SnapshotDirectory => "snapshot_directory",
         E::InvalidTrustRoot => "invalid_trust_root",
+        E::InvalidSyncOptions => "invalid_sync_options",
         E::Stopped => "stopped",
         E::SyncBlocked(_) => "sync_blocked",
         E::Start(_) => "start_failed",
