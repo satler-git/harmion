@@ -221,6 +221,7 @@ pub struct CallRequest {
 /// Provider-visible Content. Only the normal value selected by the caller is
 /// sent; conflict details and edit tokens remain on the node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderContent {
     pub content: Json,
     pub conflict: bool,
@@ -258,6 +259,7 @@ pub struct AttachParams {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InvokeParams {
     pub invocation_id: InvocationId,
     pub provider: String,
