@@ -38,17 +38,35 @@ fn connect_inner(info: &str, credential_hex: &str, client_id: Option<&str>) -> S
         Err(message) => return error_reply("io", message),
     };
     let handle = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
-    CLIENTS.lock().expect("client registry").insert(
+    if !register_client(handle, tokio, client, principal) {
+        return error_reply("too_many_handles", "client handle limit reached");
+    }
+    ok(json!({"handle": handle}))
+}
+
+/// Insert a new handle unless the table is at its limit. The limit is a safety
+/// net against a host that never calls `close`, not a protocol limit.
+fn register_client(
+    handle: u64,
+    tokio: tokio::runtime::Runtime,
+    client: Client,
+    principal: Option<CachePrincipal>,
+) -> bool {
+    let mut clients = CLIENTS.lock().expect("client registry");
+    if at_client_capacity(clients.len()) {
+        return false;
+    }
+    clients.insert(
         handle,
         Arc::new(ClientHandle {
             tokio,
             client,
-            subscriptions: Mutex::new(BTreeMap::new()),
+            subscriptions: Mutex::new(SubscriptionRegistry::default()),
             next_subscription: AtomicU64::new(1),
             principal,
         }),
     );
-    ok(json!({"handle": handle}))
+    true
 }
 
 /// Unauthenticated client for connect-start/status/complete.
@@ -66,16 +84,9 @@ pub fn anonymous(info: &str) -> String {
         Err(message) => return error_reply("io", message),
     };
     let handle = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
-    CLIENTS.lock().expect("client registry").insert(
-        handle,
-        Arc::new(ClientHandle {
-            tokio,
-            client,
-            subscriptions: Mutex::new(BTreeMap::new()),
-            next_subscription: AtomicU64::new(1),
-            principal: None,
-        }),
-    );
+    if !register_client(handle, tokio, client, None) {
+        return error_reply("too_many_handles", "client handle limit reached");
+    }
     ok(json!({"handle": handle}))
 }
 

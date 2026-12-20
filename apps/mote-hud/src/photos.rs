@@ -258,7 +258,10 @@ pub struct Gallery {
     requested: Mutex<HashSet<String>>,
     // Only a node-confirmed, live attachment can reuse a previous preview.
     cache: Arc<Mutex<VecDeque<Cached>>>,
-    shown: Mutex<VecDeque<(String, Option<Photo>)>>,
+    shown: Mutex<VecDeque<(String, Photo)>>,
+    // Failures are remembered for one gallery generation so a broken preview is
+    // not requested again on every frame. A replacement gallery clears them.
+    failed: Mutex<HashSet<String>>,
 }
 
 impl Gallery {
@@ -279,16 +282,24 @@ impl Gallery {
             requested: Default::default(),
             cache,
             shown: Default::default(),
+            failed: Default::default(),
         })
     }
     pub fn preview(&self, id: &str) -> Option<Photo> {
         if let Some((_, photo)) = self.shown.lock().unwrap().iter().find(|(key, _)| key == id) {
-            return photo.clone();
+            return Some(photo.clone());
         }
-        if let Some(tx) = self.sender.upgrade()
-            && self.requested.lock().unwrap().insert(id.into())
-        {
-            let _ = tx.send(Command::Photo(id.into()));
+        if self.failed.lock().unwrap().contains(id) {
+            return None;
+        }
+        let tx = self.sender.upgrade()?;
+        if !self.requested.lock().unwrap().insert(id.into()) {
+            return None;
+        }
+        if tx.send(Command::Photo(id.into())).is_err() {
+            // The session is gone; release the reservation so a later gallery
+            // can ask again instead of leaving it stuck in flight.
+            self.requested.lock().unwrap().remove(id);
         }
         None
     }
@@ -297,12 +308,21 @@ impl Gallery {
             return;
         }
         let result = self.fetch(&id).await;
-        let mut shown = self.shown.lock().unwrap();
-        if shown.len() >= 40 {
-            shown.pop_front();
-        }
-        shown.push_back((id.clone(), result));
+        // The reservation is released whether or not the fetch worked, so a
+        // failure cannot keep the id reserved forever.
         self.requested.lock().unwrap().remove(&id);
+        match result {
+            Some(photo) => {
+                let mut shown = self.shown.lock().unwrap();
+                if shown.len() >= 40 {
+                    shown.pop_front();
+                }
+                shown.push_back((id, photo));
+            }
+            None => {
+                self.failed.lock().unwrap().insert(id);
+            }
+        }
     }
     /// Copy the attachment's original pixels (as PNG on the clipboard), not
     /// the 512 px preview.
@@ -310,7 +330,11 @@ impl Gallery {
         let Some(bytes) = self.fetch_original(id).await else {
             return false;
         };
-        copy_image(&bytes)
+        // Encoding to PNG and waiting for `wl-copy` must not block the
+        // single-threaded session runtime.
+        tokio::task::spawn_blocking(move || copy_image(&bytes))
+            .await
+            .unwrap_or(false)
     }
 
     async fn fetch_original(&self, id: &str) -> Option<Vec<u8>> {
@@ -355,7 +379,12 @@ impl Gallery {
         if harmion_client::protocol::hex(&Sha256::digest(&bytes)) != hash {
             return None;
         }
-        let photo = decode(&bytes)?;
+        // Decoding, and for HEIF originals the `magick` child process, must not
+        // block the single-threaded session runtime.
+        let photo = match tokio::task::spawn_blocking(move || decode(&bytes)).await {
+            Ok(Some(photo)) => photo,
+            Ok(None) | Err(_) => return None,
+        };
         let mut cache = self.cache.lock().unwrap();
         if cache.len() >= 40 {
             cache.pop_front();

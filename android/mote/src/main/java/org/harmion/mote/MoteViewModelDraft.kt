@@ -69,7 +69,7 @@ internal fun MoteViewModel.setPhoto(uri: android.net.Uri?, cameraFile: java.io.F
 
 internal fun MoteViewModel.setDraft(body: String) {
     if (!_state.value.draftAvailable || frozen != null || _state.value.busy) return
-    if (body.length > MAX_DRAFT_CHARS) {
+    if (draftTooLong(body)) {
         change { copy(message = "short capture が長すぎます。") }
         return
     }
@@ -133,7 +133,7 @@ internal fun MoteViewModel.submitEdit() {
         editBackupReplyTo = null
         editCapture = null
         change { copy(editingId = null, draft = backupDraft, replyTo = backupReplyTo, message = null) }
-        runCatching { persist(CaptureDraft(backupDraft, replyTo = backupReplyTo, photoId = state.photoId)) }
+        runCatchingCancellable { persist(CaptureDraft(backupDraft, replyTo = backupReplyTo, photoId = state.photoId)) }
     }
 }
 
@@ -193,7 +193,7 @@ internal fun MoteViewModel.submit() {
         try {
             persist(CaptureDraft())
         } catch (_: IOException) {
-            change { copy(message = "Harmion に保存済みですが、端末の保留記録を消せませんでした。") }
+            change { copy(message = "Harmion に保存済みですが、保留を解除できませんでした。") }
             return@mutate
         }
         frozen = null

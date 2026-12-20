@@ -28,6 +28,9 @@ pub enum Error {
     /// The peer's signed-HTTPS replica is at its provisional challenge/rate
     /// capacity; retrying after a delay is appropriate.
     Capacity,
+    /// The local `connect-start` rate budget is exhausted; retrying after a
+    /// delay is appropriate.
+    ConnectionCapacity,
     InvalidResponse,
     Timeout,
     RemoteRejected {
@@ -54,6 +57,15 @@ fn trace_connection(
 
 fn transport(error: impl std::fmt::Display) -> Error {
     Error::Transport(error.to_string())
+}
+
+/// The `ring` crypto backend is kept deliberately: rustls 0.23.48 deprecated
+/// `crypto::ring::default_provider` because `ring` has no post-quantum
+/// algorithms, and this backend exposes no other provider constructor.
+/// Switching to `aws-lc-rs` for post-quantum support is a separate decision.
+#[allow(deprecated)]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 impl<S: Store + harmion_node::https_peer::ChallengeStore + Send + 'static> SharedStore<S> {

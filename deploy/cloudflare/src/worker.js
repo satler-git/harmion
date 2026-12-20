@@ -167,12 +167,21 @@ export class Node {
     this.state = state;
     this.storage = state.storage;
     this.env = env;
-    // The Rust bridge reaches back into the active DO through
-    // globalThis.__harmionDo. Serialize handlers so an awaiting request cannot
-    // overwrite that context while another handler resumes after an await.
+    // Every wasm call receives this Durable Object handle explicitly, so
+    // handlers may interleave at awaits without swapping each other's storage.
+    // Serialization still bounds concurrent work on one DO.
     this.tail = Promise.resolve();
     this.queueDepth = 0;
     this.state.blockConcurrencyWhile(async () => {
+      if (configurationProblem(this.env) === null) {
+        // Reclaim attachment staging abandoned by a peer that never sent the
+        // final chunk. A failure must not block activation.
+        try {
+          rust.reclaim_staging(this, this.env.CLUSTER, this.env.NODE_ID, this.env.EPOCH);
+        } catch (error) {
+          console.error("staging reclaim failed", error);
+        }
+      }
       const interval = Number(this.env.SYNC_INTERVAL_MS ?? "0");
       if (interval > 0 && (await this.state.storage.getAlarm()) === null) {
         await this.state.storage.setAlarm(Date.now() + interval);
@@ -186,9 +195,11 @@ export class Node {
     if (request.method === "GET" && url.pathname === "/state") {
       return Response.json({ ok: true });
     }
+    // An unconfigured replica must fail closed with the contract's generic 503
+    // instead of an uncaught TypeError from a missing binding.
+    const problem = configurationProblem(this.env);
+    if (problem) return Response.json({ ok: false, ...problem }, { status: 503 });
     if (request.method === "GET" && url.pathname === "/ready") {
-      const problem = configurationProblem(this.env);
-      if (problem) return Response.json({ ok: false, ...problem }, { status: 503 });
       const state = await this.storage.get("provisioned_state");
       if (!state || typeof state !== "object") {
         return Response.json({ ok: false, provisioned: false }, { status: 503 });
@@ -251,22 +262,16 @@ export class Node {
   }
 
   async handle(request, url, body) {
-    const previous = globalThis.__harmionDo;
-    globalThis.__harmionDo = this;
-    try {
-      if (url.pathname === "/provision") return await this.provision(request, body);
-      if (url.pathname === "/internal/sync") return await this.sync(request, body);
-      if (url.pathname === "/internal/alarm") return await this.alarmNow(request);
-      if (url.pathname === "/peer/v2/challenge" || url.pathname === "/peer/v2/exchange") {
-        return await this.peer(request, url, body);
-      }
-      if (url.pathname.startsWith("/admin/")) {
-        return await this.admin(request, url.pathname.slice("/admin/".length));
-      }
-      return await this.admin(request, url.pathname.slice(1));
-    } finally {
-      globalThis.__harmionDo = previous;
+    if (url.pathname === "/provision") return await this.provision(request, body);
+    if (url.pathname === "/internal/sync") return await this.sync(request, body);
+    if (url.pathname === "/internal/alarm") return await this.alarmNow(request);
+    if (url.pathname === "/peer/v2/challenge" || url.pathname === "/peer/v2/exchange") {
+      return await this.peer(request, url, body);
     }
+    if (url.pathname.startsWith("/admin/")) {
+      return await this.admin(request, url.pathname.slice("/admin/".length));
+    }
+    return await this.admin(request, url.pathname.slice(1));
   }
 
   authorized(request) {
@@ -284,7 +289,8 @@ export class Node {
         headers: { "content-type": PEER, "cache-control": "no-store" },
       });
     }
-    const result = rust.peer_handle(
+    const result = rust.peer_begin(
+      this,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -296,9 +302,40 @@ export class Node {
       Date.now() * 1000,
       body,
     );
+    if (result.pending) {
+      // Contract §6.4: the challenge consumption must be physically durable
+      // before the node handler runs. On a flush failure the handler is never
+      // invoked; the exception becomes the response.
+      await this.storage.sync();
+      const dispatched = rust.peer_dispatch(
+        this,
+        this.env.CLUSTER,
+        this.env.NODE_ID,
+        this.env.EPOCH,
+        this.env.SEED,
+        this.env.ORIGIN,
+        url.pathname,
+        request.headers.get("host") ?? url.host,
+        request.headers.has("origin"),
+        Date.now() * 1000,
+        body,
+        result.signing_key,
+      );
+      if (url.pathname === "/peer/v2/exchange" && dispatched.status === 200 && dispatched.data) {
+        await this.recordInbound();
+      }
+      // The node transaction must be physically durable before the signed
+      // ACK leaves the isolate.
+      await this.storage.sync();
+      return new Response(dispatched.body, {
+        status: dispatched.status,
+        headers: { "content-type": PEER, "cache-control": "no-store" },
+      });
+    }
     if (url.pathname === "/peer/v2/exchange" && result.status === 200 && result.data) {
       await this.recordInbound();
     }
+    // A challenge row was committed (or nothing changed); flush before release.
     await this.storage.sync();
     return new Response(result.body, {
       status: result.status,
@@ -402,6 +439,7 @@ export class Node {
       return this.hostStatus();
     }
     const result = rust.admin_handle(
+      this,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -424,6 +462,7 @@ export class Node {
     }
     const peer = new TextDecoder().decode(body).trim();
     const result = await rust.outbound_sync(
+      this,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -455,14 +494,10 @@ export class Node {
 
   async alarm() {
     return this.runExclusive(async () => {
-      const previous = globalThis.__harmionDo;
-      globalThis.__harmionDo = this;
       try {
         await this.scheduledSync(Number(this.env.SYNC_INTERVAL_MS ?? "0") === 0);
       } catch (error) {
         console.error("scheduled sync failed", error);
-      } finally {
-        globalThis.__harmionDo = previous;
       }
       const interval = Number(this.env.SYNC_INTERVAL_MS ?? "0");
       if (interval > 0) {
@@ -479,6 +514,7 @@ export class Node {
         ? storedSchedule
         : {};
     const peers = await rust.outbound_peers(
+      this,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -493,6 +529,7 @@ export class Node {
     if (due.length === 0) return { results: [] };
     due.sort((a, b) => (schedule[a]?.last_at ?? 0) - (schedule[b]?.last_at ?? 0));
     const results = await rust.outbound_sync_list(
+      this,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -541,7 +578,14 @@ export class Node {
       return Response.json({ error: "already_provisioned" }, { status: 409 });
     }
     const manifest = new TextDecoder().decode(body);
-    rust.provision(this.env.CLUSTER, this.env.NODE_ID, this.env.EPOCH, this.env.SEED, manifest);
+    rust.provision(
+      this,
+      this.env.CLUSTER,
+      this.env.NODE_ID,
+      this.env.EPOCH,
+      this.env.SEED,
+      manifest,
+    );
     // One write makes the provisioned marker and its identity atomic.
     await this.storage.put("provisioned_state", {
       identity: await identityFingerprint(this.env),

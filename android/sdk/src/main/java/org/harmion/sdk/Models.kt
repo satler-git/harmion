@@ -54,7 +54,13 @@ data class NodeConnection(
             fun bytes(name: String): ByteArray? {
                 val value = json.optString(name)
                 if (value.isEmpty()) return null
-                return value.hexToBytes()
+                return try {
+                    value.hexToBytes()
+                } catch (_: IllegalArgumentException) {
+                    // Odd length or a non-hex digit: report it as a connection
+                    // failure instead of leaking NumberFormatException.
+                    throw HarmionException("invalid_connection", "malformed $name")
+                }
             }
             return NodeConnection(
                 endpoint = requireHex("endpoint"),

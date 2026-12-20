@@ -495,6 +495,86 @@ fn search_sessions_are_bounded_and_expired_sessions_are_reclaimed() {
 }
 
 #[test]
+fn active_search_budget_is_per_app() {
+    use harmion_node::search as node_search;
+    use harmion_protocol::search::SearchField;
+
+    let mut t = Test::new();
+    let sessions = node_search::Sessions::default();
+    let admin = t.admin.clone();
+    let grants = Grants {
+        read: Some(Filter::All),
+        ..Grants::default()
+    };
+    let issue = |t: &mut Test| {
+        app::issue_app(
+            &mut t.store,
+            &mut t.host,
+            &admin,
+            grants.clone(),
+            node_search::SEARCH_TTL_MICROS * 4,
+        )
+        .unwrap()
+        .1
+    };
+    let first = issue(&mut t);
+    let second = issue(&mut t);
+    let create = |t: &mut Test, id: u8, body: &str| {
+        let request = SaveRequest {
+            request_id: RequestId([id; 32]),
+            content_id: ContentId([id; 32]),
+            command: Command::Create {
+                fields: [(Field::Body, Value::Body(body.into()))].into(),
+            },
+        };
+        app::save(&mut t.store, &mut t.host, &admin, &request).unwrap();
+    };
+    create(&mut t, 1, "capacity one");
+    create(&mut t, 2, "capacity two");
+    let all = Condition::And(Vec::new());
+    let body = Some(&[SearchField::Body][..]);
+    for _ in 0..node_search::MAX_ACTIVE_SEARCHES {
+        node_search::start(
+            &sessions,
+            &mut t.store,
+            &mut t.host,
+            &first,
+            "capacity",
+            body,
+            &all,
+            1,
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        node_search::start(
+            &sessions,
+            &mut t.store,
+            &mut t.host,
+            &first,
+            "capacity",
+            body,
+            &all,
+            1,
+        ),
+        Err(Error::SearchCapacity)
+    ));
+    // Another App still gets its own fixed-result frame.
+    let page = node_search::start(
+        &sessions,
+        &mut t.store,
+        &mut t.host,
+        &second,
+        "capacity",
+        body,
+        &all,
+        1,
+    )
+    .unwrap();
+    assert!(page.next.is_some());
+}
+
+#[test]
 fn search_index_candidates_cover_typos_casefold_and_fields() {
     use harmion_node::search as node_search;
     use harmion_protocol::search::SearchField;

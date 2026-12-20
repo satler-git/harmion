@@ -63,7 +63,7 @@ impl Web {
             .add(rustls::pki_types::CertificateDer::from(self.root.clone()))
             .unwrap();
         let config = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            harmion_net_native::crypto_provider().into(),
         )
         .with_safe_default_protocol_versions()
         .unwrap()

@@ -79,6 +79,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-20-code-audit.md](records/2026-12-20-code-audit.md) | コード監査と健全性チェック（2026-12-20） |
 | [2026-12-20-release-0.3.0.md](records/2026-12-20-release-0.3.0.md) | 0.3.0 のリリース（2026-12-20） |
 | [2026-12-19-mote-search-blank-dismiss.md](records/2026-12-19-mote-search-blank-dismiss.md) | Mote Android の空の検索欄からフォーカスを外したときの復帰（2026-12-19） |
 | [2026-12-19-mote-snooze-time-picker.md](records/2026-12-19-mote-snooze-time-picker.md) | Mote Android のスヌーズ時刻選択を標準 Material 3 の時刻ピッカーに変更（2026-12-19） |

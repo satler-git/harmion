@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.harmion.android.core.NodeRuntimeController
+import org.harmion.android.core.runCatchingCancellable
 import org.harmion.sdk.HarmionAdminClient
 import org.harmion.sdk.HarmionException
 import org.json.JSONArray
@@ -130,7 +131,7 @@ internal class ConflictsViewModel(
             viewModelScope.launch {
                 list = list.copy(loading = true, error = null)
                 val result =
-                    runCatching {
+                    runCatchingCancellable {
                         withAdmin { admin -> loadAllConflicts(admin) }
                     }
                 result
@@ -156,7 +157,7 @@ internal class ConflictsViewModel(
         detail = state.copy(busy = true, error = null, feedback = null)
         viewModelScope.launch {
             val result =
-                runCatching {
+                runCatchingCancellable {
                     withAdmin { admin ->
                         val selections = JSONArray()
                         for ((fieldKey, index) in state.selected) {
@@ -244,7 +245,7 @@ internal class ConflictsViewModel(
         mergeJob?.cancel()
         mergeJob = viewModelScope.launch {
             val result =
-                runCatching {
+                runCatchingCancellable {
                     withAdmin { admin ->
                         admin.mergePlan(
                             state.contentId,
@@ -333,7 +334,7 @@ internal class ConflictsViewModel(
         merge = state.copy(loading = true, error = null)
         viewModelScope.launch {
             val result =
-                runCatching {
+                runCatchingCancellable {
                     withAdmin { admin ->
                         admin.resolve(
                             state.contentId,
@@ -411,7 +412,7 @@ internal class ConflictsViewModel(
         detail = detail?.copy(busy = true, error = null, feedback = null)
         viewModelScope.launch {
             val result =
-                runCatching {
+                runCatchingCancellable {
                     withAdmin { admin ->
                         val fields = JSONArray()
                         fields.put(JSONObject().put("field", "body").put("text", parsed.current.body))
@@ -439,7 +440,7 @@ internal class ConflictsViewModel(
         detail = detail?.copy(busy = true, error = null, feedback = null)
         viewModelScope.launch {
             val result =
-                runCatching {
+                runCatchingCancellable {
                     withAdmin { admin ->
                         admin.resolve(parsed.contentId, parsed.token, JSONArray().put(change))
                     }
@@ -459,7 +460,7 @@ internal class ConflictsViewModel(
     ) {
         detail = detail?.copy(busy = true, error = null, feedback = null)
         viewModelScope.launch {
-            val result = runCatching { withAdmin(operation) }
+            val result = runCatchingCancellable { withAdmin(operation) }
             result
                 .onSuccess {
                     if (closeList) openList() else loadDetail(parsed.contentId, closeIfResolved = true)
@@ -487,10 +488,10 @@ internal class ConflictsViewModel(
                 )
         detailJob =
             viewModelScope.launch {
-                val result = runCatching { withAdmin { admin -> admin.inspect(contentId) } }
+                val result = runCatchingCancellable { withAdmin { admin -> admin.inspect(contentId) } }
                 result
                     .onSuccess { json ->
-                        val parsed = runCatching { ConflictDetail.parse(json) }
+                        val parsed = runCatchingCancellable { ConflictDetail.parse(json) }
                         parsed
                             .onSuccess { value ->
                                 detail =

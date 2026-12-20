@@ -34,6 +34,9 @@ class HarmionViewfinderView(context: Context, attrs: AttributeSet?) :
             strokeJoin = Paint.Join.ROUND
             color = Color.WHITE
         }
+    // Reused across frames: onDraw runs continuously while the camera previews.
+    private val frame = RectF()
+    private val cornerPath = Path()
 
     init {
         setMaskColor(Color.argb(168, 0, 0, 0))
@@ -43,13 +46,12 @@ class HarmionViewfinderView(context: Context, attrs: AttributeSet?) :
         super.onDraw(canvas)
         val rect = framingRect ?: return
         val inset = density
-        val frame =
-            RectF(
-                rect.left + inset,
-                rect.top + inset,
-                rect.right - inset,
-                rect.bottom - inset,
-            )
+        frame.set(
+            rect.left + inset,
+            rect.top + inset,
+            rect.right - inset,
+            rect.bottom - inset,
+        )
         val radius = 20f * density
         canvas.drawRoundRect(frame, radius, radius, framePaint)
 
@@ -68,12 +70,10 @@ class HarmionViewfinderView(context: Context, attrs: AttributeSet?) :
         vertical: Float,
         length: Float,
     ) {
-        val path =
-            Path().apply {
-                moveTo(x + horizontal * length, y)
-                lineTo(x, y)
-                lineTo(x, y + vertical * length)
-            }
-        canvas.drawPath(path, cornerPaint)
+        cornerPath.rewind()
+        cornerPath.moveTo(x + horizontal * length, y)
+        cornerPath.lineTo(x, y)
+        cornerPath.lineTo(x, y + vertical * length)
+        canvas.drawPath(cornerPath, cornerPaint)
     }
 }

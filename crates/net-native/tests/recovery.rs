@@ -46,7 +46,7 @@ async fn local_relay_restart_emits_recovery_hint() {
     let address = server.http_addr().unwrap();
     let url: iroh::RelayUrl = format!("http://{address}").parse().unwrap();
     let endpoint = iroh::endpoint::Builder::empty()
-        .crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .crypto_provider(Arc::new(harmion_net_native::crypto_provider()))
         .clear_ip_transports()
         .relay_mode(iroh::RelayMode::custom([url]))
         .bind()

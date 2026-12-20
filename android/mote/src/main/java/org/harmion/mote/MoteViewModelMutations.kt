@@ -93,7 +93,7 @@ internal fun MoteViewModel.dismissArchive(notice: ArchiveNotice) {
 }
 
 internal fun MoteViewModel.editShort(capture: Capture, body: String) {
-    if (capture.isLong || body.isBlank() || body.length > MAX_DRAFT_CHARS || body == capture.body) return
+    if (capture.isLong || body.isBlank() || draftTooLong(body) || body == capture.body) return
     mutate(
         capture.id,
         onFailure = { error -> change { copy(message = mutationFailure(error, false)) } },

@@ -396,6 +396,223 @@ fn clock_reversal_fails_closed_with_503() {
 }
 
 #[test]
+fn exchange_consumption_commits_before_the_handler_runs() {
+    let mut t = Test::new();
+    let inner = hpq(3, PeerCommand::MembershipStatus);
+    let request = t.challenge_request(&inner, [4; 32]);
+    let (status, body) = t.call(
+        harmion_protocol::https_peer::CHALLENGE_PATH,
+        &request.encode().unwrap(),
+        Some(HOST),
+        false,
+        1_000_000,
+    );
+    assert_eq!(status, 200);
+    let challenge = Frame::decode(&body).unwrap();
+    let Body::Challenge {
+        challenge_request_hash,
+        client_nonce,
+        generation,
+        challenge_nonce,
+        ..
+    } = &challenge.body
+    else {
+        panic!("challenge")
+    };
+    let exchange = t
+        .client
+        .sign_exchange(
+            common(3, 2),
+            harmion_protocol::https_peer::ExchangeContext {
+                challenge_request_hash: *challenge_request_hash,
+                challenge_hash: challenge.hash().unwrap(),
+                client_nonce: *client_nonce,
+                generation: *generation,
+                challenge_nonce: *challenge_nonce,
+            },
+            harmion_protocol::https_peer::PayloadClass::Evidence,
+            inner.clone(),
+        )
+        .unwrap();
+    let bytes = exchange.encode().unwrap();
+
+    // Phase one consumes the challenge and stops. The host's durability gate
+    // runs here; the node handler has not run yet.
+    let signing_key = {
+        let config = config();
+        let context = entry::HostContext {
+            signer: &t.server,
+            config: &config,
+            local: t.identity,
+            now: 1_000_000,
+        };
+        match entry::begin(
+            &mut t.db,
+            &mut t.challenges,
+            &context,
+            Request {
+                method: "POST",
+                path: harmion_protocol::https_peer::EXCHANGE_PATH,
+                host: Some(HOST),
+                has_origin: false,
+                body: &bytes,
+            },
+            &mut entropy(),
+        ) {
+            entry::Outcome::Pending { signing_key } => signing_key,
+            entry::Outcome::Response(_) => panic!("the exchange should be pending dispatch"),
+        }
+    };
+    t.challenges.sync().unwrap();
+
+    // Consumption is already durable and independent of the handler: replaying
+    // the same exchange is rejected before dispatch runs.
+    let (replay_status, replay) = t.call(
+        harmion_protocol::https_peer::EXCHANGE_PATH,
+        &bytes,
+        Some(HOST),
+        false,
+        1_000_000,
+    );
+    assert_eq!(replay_status, 409);
+    assert_eq!(
+        is_signed_error(&replay),
+        Some(ErrorCode::ChallengeUnavailable)
+    );
+
+    // Phase two runs the handler for the winning attempt.
+    let response = {
+        let config = config();
+        let context = entry::HostContext {
+            signer: &t.server,
+            config: &config,
+            local: t.identity,
+            now: 1_000_000,
+        };
+        entry::dispatch(
+            &mut t.db,
+            &context,
+            Request {
+                method: "POST",
+                path: harmion_protocol::https_peer::EXCHANGE_PATH,
+                host: Some(HOST),
+                has_origin: false,
+                body: &bytes,
+            },
+            signing_key,
+        )
+    };
+    assert_eq!(response.status, 200);
+    let frame = Frame::decode(&response.body).unwrap();
+    harmion_node::https_peer::verify_frame(&frame, &t.server.public_key()).unwrap();
+    assert!(matches!(
+        frame.body,
+        Body::Response {
+            result: ResponseResult::Peer(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn dispatch_rejects_a_forged_pin_or_a_tampered_frame() {
+    let mut t = Test::new();
+    let inner = hpq(3, PeerCommand::MembershipStatus);
+    let request = t.challenge_request(&inner, [4; 32]);
+    let (status, body) = t.call(
+        harmion_protocol::https_peer::CHALLENGE_PATH,
+        &request.encode().unwrap(),
+        Some(HOST),
+        false,
+        1_000_000,
+    );
+    assert_eq!(status, 200);
+    let challenge = Frame::decode(&body).unwrap();
+    let Body::Challenge {
+        challenge_request_hash,
+        client_nonce,
+        generation,
+        challenge_nonce,
+        ..
+    } = &challenge.body
+    else {
+        panic!("challenge")
+    };
+    let exchange = t
+        .client
+        .sign_exchange(
+            common(3, 2),
+            harmion_protocol::https_peer::ExchangeContext {
+                challenge_request_hash: *challenge_request_hash,
+                challenge_hash: challenge.hash().unwrap(),
+                client_nonce: *client_nonce,
+                generation: *generation,
+                challenge_nonce: *challenge_nonce,
+            },
+            harmion_protocol::https_peer::PayloadClass::Evidence,
+            inner.clone(),
+        )
+        .unwrap();
+    let bytes = exchange.encode().unwrap();
+    let signing_key = {
+        let config = config();
+        let context = entry::HostContext {
+            signer: &t.server,
+            config: &config,
+            local: t.identity,
+            now: 1_000_000,
+        };
+        match entry::begin(
+            &mut t.db,
+            &mut t.challenges,
+            &context,
+            Request {
+                method: "POST",
+                path: harmion_protocol::https_peer::EXCHANGE_PATH,
+                host: Some(HOST),
+                has_origin: false,
+                body: &bytes,
+            },
+            &mut entropy(),
+        ) {
+            entry::Outcome::Pending { signing_key } => signing_key,
+            entry::Outcome::Response(_) => panic!("the exchange should be pending dispatch"),
+        }
+    };
+    let dispatch_with = |t: &mut Test, body: &[u8], key: [u8; 32]| {
+        let config = config();
+        let context = entry::HostContext {
+            signer: &t.server,
+            config: &config,
+            local: t.identity,
+            now: 1_000_000,
+        };
+        entry::dispatch(
+            &mut t.db,
+            &context,
+            Request {
+                method: "POST",
+                path: harmion_protocol::https_peer::EXCHANGE_PATH,
+                host: Some(HOST),
+                has_origin: false,
+                body,
+            },
+            key,
+        )
+        .status
+    };
+
+    // A different peer's pin cannot drive the consumed exchange.
+    assert_eq!(dispatch_with(&mut t, &bytes, signer(9).public_key()), 403);
+    // A tampered frame is rejected even with the correct pin.
+    let mut tampered = bytes.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert_eq!(dispatch_with(&mut t, &tampered, signing_key), 403);
+    // The authentic frame still dispatches after both rejections.
+    assert_eq!(dispatch_with(&mut t, &bytes, signing_key), 200);
+}
+
+#[test]
 fn retirement_keeps_pinned_evidence_and_denies_data() {
     let mut t = Test::new();
     membership_state::retire(&mut t.db, 0, &t.admin, &t.server, node(3), [7; 32]).unwrap();

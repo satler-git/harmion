@@ -144,8 +144,15 @@ def flow(node, directory):
     second = refresh(first["refresh_token"])
     assert second["refresh_token"] != first["refresh_token"]
     assert app_call("permissions", second["access_token"]) == desired_grants
-    assert refresh(first["refresh_token"], status=400)["error"] == "invalid_grant"
-    app_call("permissions", second["access_token"], status=401)
+    # D-45: a consumed refresh token replayed within 120 seconds is a retry
+    # after a lost response, not reuse. It issues a fresh pair and keeps the
+    # family; use after the window is covered by the Rust OAuth tests with a
+    # controlled clock (crates/store-sqlite/tests/application/main.rs).
+    retry = refresh(first["refresh_token"])
+    assert retry["access_token"] != second["access_token"]
+    assert retry["refresh_token"] not in {first["refresh_token"], second["refresh_token"]}
+    assert app_call("permissions", retry["access_token"]) == desired_grants
+    assert app_call("permissions", second["access_token"]) == desired_grants
     third = exchange(authorize()["code"][0])
     grants = {**desired_grants, "read": None}
     def change_grants(grants, revoked=False, ok=True):

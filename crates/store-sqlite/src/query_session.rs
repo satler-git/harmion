@@ -46,11 +46,21 @@ pub(super) fn freeze(
 ) -> Result<(), Error> {
     sql.execute("DELETE FROM query_sessions WHERE expires_at<=?1", [now])
         .map_err(db)?;
-    let (count, occupied): (u32, u32) = sql
+    // The active-query count is per App: one App must not consume the frames
+    // another App needs (AU-29). The basis-reference budget stays global because
+    // it bounds total memory across all Apps.
+    let count: u32 = sql
         .query_row(
-            "SELECT COUNT(*),COALESCE(SUM(version_refs),0) FROM query_sessions",
+            "SELECT COUNT(*) FROM query_sessions WHERE app=?1",
+            [app.0],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    let occupied: u32 = sql
+        .query_row(
+            "SELECT COALESCE(SUM(version_refs),0) FROM query_sessions",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .map_err(db)?;
     if count >= MAX_ACTIVE_QUERIES {

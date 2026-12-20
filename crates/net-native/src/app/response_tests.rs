@@ -80,6 +80,21 @@ async fn capacity_is_reported_as_a_retryable_peer_error() {
     assert_eq!(bytes.as_ref(), br#"{"error":"peer_capacity"}"#);
 }
 
+/// The local `connect-start` throttle and the node's pending-request capacity
+/// are the same client-facing condition on both entry points.
+#[tokio::test]
+async fn connect_start_capacity_is_reported_as_a_connection_capacity() {
+    for error in [
+        Error::ConnectionCapacity,
+        harmion_node::Error::ConnectionCapacity.into(),
+    ] {
+        let response = failure(error);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), br#"{"error":"connection_capacity"}"#);
+    }
+}
+
 #[test]
 fn oversized_write_does_not_extend_the_encoded_buffer() {
     let mut output = BoundedJson {

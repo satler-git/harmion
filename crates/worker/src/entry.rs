@@ -7,7 +7,7 @@
 
 use harmion_node::{
     Error as NodeError,
-    https_peer::{self, ChallengeStore, Config, ExchangeOutcome, request_class},
+    https_peer::{self, ChallengeStore, Config, ConsumedExchange, ExchangeOutcome, request_class},
     identity::KnownIdentity,
     membership::{self, PeerKey},
     membership_state::{self, MembershipSigner},
@@ -17,12 +17,13 @@ use harmion_protocol::{
     encode_peer_response,
     https_peer::{
         Body, CHALLENGE_PATH, EXCHANGE_PATH, ErrorCode, Frame, MAX_FRAME_BYTES, PayloadClass,
-        ResponseResult,
+        ResponseContext, ResponseResult,
     },
 };
 
 pub const CONTENT_TYPE: &str = "application/vnd.harmion.https-peer-v2";
 
+#[derive(Clone, Copy)]
 pub struct Request<'a> {
     pub method: &'a str,
     pub path: &'a str,
@@ -86,20 +87,34 @@ fn status_for(error: &harmion_node::Error) -> u16 {
     }
 }
 
-/// Decode, authenticate, authorize at the transport class level, then issue or
-/// exchange. Signed errors are bounded codes; unsigned errors carry no detail.
+/// The outcome of the authentication and authorization phase.
 ///
-/// Ordering gate: the host must complete its physical durability flush after the
-/// challenge-store transaction committed by `begin_exchange` and before running
-/// the node handler, and again after the node transaction commits and before
-/// releasing the returned response. This function cannot await that gate.
-pub fn handle<S: Store, C: ChallengeStore + ?Sized>(
+/// An exchange that consumed its challenge proof must not reach the node handler
+/// until the host has completed its physical durability flush, so `begin` returns
+/// the consumed proof's pin instead of dispatching. `handle` composes both phases
+/// for hosts that can await the gate inline.
+pub enum Outcome {
+    /// A complete response; nothing may be dispatched.
+    Response(Response),
+    /// The challenge was consumed. After the host's durability gate, call
+    /// `dispatch` with the same request and this authenticated pin.
+    Pending { signing_key: [u8; 32] },
+}
+
+/// Decode, authenticate, authorize at the transport class level, then issue a
+/// challenge or consume the exchange proof. Signed errors are bounded codes;
+/// unsigned errors carry no detail.
+///
+/// Ordering gate: when this returns `Pending`, the host must complete its
+/// physical durability flush after the challenge-store transaction committed and
+/// before calling `dispatch`. This function cannot await that gate.
+pub fn begin<S: Store, C: ChallengeStore + ?Sized>(
     node: &mut S,
     challenges: &mut C,
     host: &HostContext<'_>,
     request: Request<'_>,
     random: &mut dyn FnMut() -> Result<[u8; 32], NodeError>,
-) -> Response {
+) -> Outcome {
     let signer = host.signer;
     let config = host.config;
     let local = host.local;
@@ -109,7 +124,7 @@ pub fn handle<S: Store, C: ChallengeStore + ?Sized>(
         || request.has_origin
         || request.host != authority(&config.origin).as_deref()
     {
-        return Response::empty(400);
+        return Outcome::Response(Response::empty(400));
     }
     let limit = if request.path == CHALLENGE_PATH {
         harmion_protocol::https_peer::MAX_METADATA_BYTES
@@ -117,34 +132,34 @@ pub fn handle<S: Store, C: ChallengeStore + ?Sized>(
         MAX_FRAME_BYTES
     };
     if request.body.len() > limit {
-        return Response::empty(413);
+        return Outcome::Response(Response::empty(413));
     }
     let Ok(frame) = Frame::decode(request.body) else {
-        return Response::empty(400);
+        return Outcome::Response(Response::empty(400));
     };
     let is_data = matches!(request_class(&frame), Ok(PayloadClass::Data));
     if https_peer::check_common(&frame, local, &config.origin).is_err() {
-        return Response::empty(400);
+        return Outcome::Response(Response::empty(400));
     }
     let requester = frame.common.sender;
     let pin: Option<KnownIdentity> = match node.transaction(|tx| tx.known_peer_identity(requester))
     {
         Ok(pin) => pin,
-        Err(_) => return Response::empty(503),
+        Err(_) => return Outcome::Response(Response::empty(503)),
     };
     let Some(pin) = pin else {
-        return Response::empty(403);
+        return Outcome::Response(Response::empty(403));
     };
     if https_peer::verify_frame(&frame, &pin.signing_key).is_err() {
-        return Response::empty(403);
+        return Outcome::Response(Response::empty(403));
     }
     if is_data {
         match node.transaction(|tx| membership_state::active_member(tx, requester).map(|_| ())) {
             Ok(()) => {}
             Err(harmion_node::Error::Storage(_) | harmion_node::Error::CorruptLog) => {
-                return Response::empty(503);
+                return Outcome::Response(Response::empty(503));
             }
-            Err(_) => return Response::empty(403),
+            Err(_) => return Outcome::Response(Response::empty(403)),
         }
     }
     let session = https_peer::Session {
@@ -155,24 +170,110 @@ pub fn handle<S: Store, C: ChallengeStore + ?Sized>(
         now,
     };
     if request.path == CHALLENGE_PATH {
-        return match https_peer::issue_challenge(challenges, &session, &frame, random) {
-            Ok(outcome) => Response::frame(&outcome, false),
-            Err(error) => Response::empty(status_for(&error)),
-        };
+        return Outcome::Response(
+            match https_peer::issue_challenge(challenges, &session, &frame, random) {
+                Ok(outcome) => Response::frame(&outcome, false),
+                Err(error) => Response::empty(status_for(&error)),
+            },
+        );
     }
-    let consumed = match https_peer::begin_exchange(challenges, &session, &frame, random) {
-        Ok(ExchangeOutcome::Consumed(consumed)) => consumed,
-        Ok(ExchangeOutcome::Rejected(rejected)) => return Response::frame(&rejected, false),
-        Err(error) => return Response::empty(status_for(&error)),
+    match https_peer::begin_exchange(challenges, &session, &frame, random) {
+        Ok(ExchangeOutcome::Consumed(_)) => Outcome::Pending {
+            signing_key: pin.signing_key,
+        },
+        Ok(ExchangeOutcome::Rejected(rejected)) => {
+            Outcome::Response(Response::frame(&rejected, false))
+        }
+        Err(error) => Outcome::Response(Response::empty(status_for(&error))),
+    }
+}
+
+/// Run the node handler for an exchange whose challenge `begin` consumed, then
+/// sign the response bound to that exact exchange. The request and pin are
+/// re-validated so this cannot be driven by an unauthenticated frame.
+pub fn dispatch<S: Store>(
+    node: &mut S,
+    host: &HostContext<'_>,
+    request: Request<'_>,
+    signing_key: [u8; 32],
+) -> Response {
+    let config = host.config;
+    let local = host.local;
+    if request.method != "POST"
+        || request.path != EXCHANGE_PATH
+        || request.has_origin
+        || request.host != authority(&config.origin).as_deref()
+    {
+        return Response::empty(400);
+    }
+    if request.body.len() > MAX_FRAME_BYTES {
+        return Response::empty(413);
+    }
+    let Ok(frame) = Frame::decode(request.body) else {
+        return Response::empty(400);
     };
-    let key = PeerKey::SignedHttps(pin.signing_key);
-    // `handle` owns its own node transaction; the challenge was already consumed.
+    if https_peer::check_common(&frame, local, &config.origin).is_err() {
+        return Response::empty(400);
+    }
+    if https_peer::verify_frame(&frame, &signing_key).is_err() {
+        return Response::empty(403);
+    }
+    let Body::Exchange {
+        context,
+        request: inner_bytes,
+        ..
+    } = &frame.body
+    else {
+        return Response::empty(400);
+    };
+    let Ok(exchange_hash) = frame.hash() else {
+        return Response::empty(500);
+    };
+    let Ok(inner) = harmion_protocol::decode_peer_request(inner_bytes) else {
+        return Response::empty(400);
+    };
+    let consumed = ConsumedExchange {
+        context: ResponseContext {
+            exchange_hash,
+            challenge_hash: context.challenge_hash,
+            client_nonce: context.client_nonce,
+            generation: context.generation,
+            challenge_nonce: context.challenge_nonce,
+        },
+        exchange_hash,
+        request: inner,
+    };
+    let is_data = matches!(request_class(&frame), Ok(PayloadClass::Data));
+    let session = https_peer::Session {
+        signer: host.signer,
+        config,
+        local,
+        requester: frame.common.sender,
+        now: host.now,
+    };
+    let key = PeerKey::SignedHttps(signing_key);
+    // The node handler owns its own transaction; the challenge was already consumed.
     let dispatched = membership::handle(node, &key, &consumed.request)
         .and_then(|reply| Ok(encode_peer_response(&reply)?));
     let data = is_data && dispatched.is_ok();
     match https_peer::complete_exchange(&session, &consumed, dispatched) {
         Ok(outcome) => Response::frame(&outcome, data),
         Err(_) => Response::empty(500),
+    }
+}
+
+/// Convenience composition for hosts that can await the durability gate inline
+/// (and for the in-process tests): consume, then dispatch immediately.
+pub fn handle<S: Store, C: ChallengeStore + ?Sized>(
+    node: &mut S,
+    challenges: &mut C,
+    host: &HostContext<'_>,
+    request: Request<'_>,
+    random: &mut dyn FnMut() -> Result<[u8; 32], NodeError>,
+) -> Response {
+    match begin(node, challenges, host, request, random) {
+        Outcome::Response(response) => response,
+        Outcome::Pending { signing_key } => dispatch(node, host, request, signing_key),
     }
 }
 

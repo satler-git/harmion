@@ -3,6 +3,7 @@ package org.harmion.android.approval
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -65,6 +66,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.harmion.android.HarmionApplication
+import org.harmion.android.core.runCatchingCancellable
 import org.harmion.android.ui.HarmionCard
 import org.harmion.android.ui.SectionHeader
 import org.harmion.android.ui.absoluteMicros
@@ -155,7 +157,7 @@ class ApprovalActivity : FragmentActivity() {
                         actionError = actionError,
                         loaded = loaded,
                         deciding = deciding,
-                        onAllow = { days -> decide(true, days) },
+                        onAllow = { days -> approve(days) },
                         onDeny = { closeRequest() },
                         onClose = { closeRequest() },
                         modifier = Modifier.padding(padding),
@@ -183,13 +185,13 @@ class ApprovalActivity : FragmentActivity() {
         lifecycleScope.launch {
             val result =
                 withContext(Dispatchers.IO) {
-                    runCatching {
+                    runCatchingCancellable {
                         val admin = (application as HarmionApplication).runtime.adminClient()
                         try {
                             val request =
                                 admin.connections().firstOrNull {
                                     it.optString("connection_id") == id
-                                } ?: return@runCatching null
+                                } ?: return@runCatchingCancellable null
                             val label =
                                 runCatching {
                                     val info =
@@ -249,18 +251,50 @@ class ApprovalActivity : FragmentActivity() {
      * Closing the approval screen is a decision, not a silent dismissal. Leaving
      * the request pending would make the requesting app reopen the screen as
      * soon as it returns to the foreground.
+     *
+     * The owner must be able to leave immediately. The signature re-check never
+     * blocks closing, and the node round-trip is not awaited: the native call has
+     * a ~60s client deadline and kotlinx.coroutines cancellation cannot interrupt
+     * it, so the screen is finished first and the denial is sent afterwards on a
+     * scope that outlives this activity.
      */
     private fun closeRequest() {
+        if (deciding) return
+        deciding = true
         val current = token
-        if (tokenValid && current != null && ApprovalRegistry.peek(current) != null) {
-            decide(false)
-        } else {
-            setResult(RESULT_CANCELED)
-            finishAndRemoveTask()
+        val pending = current?.let { ApprovalRegistry.peek(it) }
+        if (current != null) ApprovalRegistry.consume(current)
+        setResult(RESULT_CANCELED)
+        finishAndRemoveTask()
+        if (pending == null) return
+        val app = application as HarmionApplication
+        app.appScope.launch {
+            runCatchingCancellable {
+                val admin = app.runtime.adminClient()
+                try {
+                    // A null activity is intentional: this runs after the screen
+                    // is gone. On an owner-enforced node the denial cannot be
+                    // signed without the biometric prompt, so it is dropped.
+                    app.ownerAdmin.decideConnection(
+                        admin,
+                        null,
+                        pending.connectionId,
+                        false,
+                    )
+                } finally {
+                    admin.close()
+                }
+            }.onFailure {
+                // Best effort: the owner has already left the screen. On an
+                // owner-enforced node the denial cannot be signed without the
+                // biometric prompt, so it is dropped and the request expires on
+                // the node's five-minute TTL. Never silent.
+                Log.w("Harmion", "could not tell the node about the denied connection", it)
+            }
         }
     }
 
-    private fun decide(allow: Boolean, expiryDays: Int = 30) {
+    private fun approve(expiryDays: Int = 30) {
         if (deciding) return
         actionError = null
         val currentToken =
@@ -275,9 +309,10 @@ class ApprovalActivity : FragmentActivity() {
                     error = "承認の有効期限が切れました。"
                     return
                 }
-        // Re-check the signing certificate at the moment of approval: the
+        // Re-check the signing certificate at the moment of approval only: the
         // token carries the certificate the service verified, and a package
-        // update must not silently change the app behind the approval.
+        // update must not silently change the app behind the approval. Denying
+        // or closing stays available even when the signature changed.
         if (certificateSha256(pending.packageName) != pending.certificateSha256) {
             error = "要求元アプリの署名が承認要求と一致しません。"
             return
@@ -285,44 +320,33 @@ class ApprovalActivity : FragmentActivity() {
         // Keep the one-time token until the node confirms the decision. A
         // transient transport error or a cancelled biometric prompt must leave
         // the request retryable instead of dead-ending on "expired".
-        val grant = pending
         deciding = true
         lifecycleScope.launch {
             val result =
                 withContext(Dispatchers.IO) {
-                    runCatching {
-                        val admin = (application as HarmionApplication).runtime.adminClient()
+                    runCatchingCancellable {
+                        val harmony = application as HarmionApplication
+                        val admin = harmony.runtime.adminClient()
                         try {
-                            val harmony = application as HarmionApplication
                             val expiresAt =
-                                if (allow) {
-                                    ((System.currentTimeMillis() + expiryDays * 86_400_000L) * 1000).toString()
-                                } else {
-                                    null
-                                }
+                                ((System.currentTimeMillis() + expiryDays * 86_400_000L) * 1000).toString()
                             val result =
                                 harmony.ownerAdmin.decideConnection(
                                     admin,
                                     this@ApprovalActivity,
-                                    grant.connectionId,
-                                    allow,
+                                    pending.connectionId,
+                                    true,
                                     expiresAt,
                                 )
-                            val status = result.optString("status")
-                            if (allow && status != "approved") {
+                            if (result.optString("status") != "approved") {
                                 throw IllegalStateException("承認を完了できませんでした。")
                             }
-                            if (!allow && status != "denied") {
-                                throw IllegalStateException("拒否を完了できませんでした。")
-                            }
-                            if (allow) {
-                                ApprovalRegistry.rememberApproved(
-                                    pending.connectionId,
-                                    pending.uid,
-                                    pending.packageName,
-                                    pending.certificateSha256,
-                                )
-                            }
+                            ApprovalRegistry.rememberApproved(
+                                pending.connectionId,
+                                pending.uid,
+                                pending.packageName,
+                                pending.certificateSha256,
+                            )
                             result
                         } finally {
                             admin.close()
@@ -332,7 +356,7 @@ class ApprovalActivity : FragmentActivity() {
             result
                 .onSuccess {
                     ApprovalRegistry.consume(currentToken)
-                    setResult(if (allow) RESULT_OK else RESULT_CANCELED)
+                    setResult(RESULT_OK)
                     // The approval runs in its own task (taskAffinity="") so the
                     // requesting app returns to the foreground instead of the
                     // node app's main screen.
@@ -344,6 +368,7 @@ class ApprovalActivity : FragmentActivity() {
                 }
         }
     }
+
 }
 
 private data class LoadedApproval(

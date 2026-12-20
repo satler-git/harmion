@@ -112,7 +112,7 @@ pub(crate) async fn handle_public<S: Store + Send + 'static>(
     match operation {
         "connect-start" => {
             if !allow_connect_start(SystemHost.now_micros()) {
-                return Err(Error::Capacity);
+                return Err(Error::ConnectionCapacity);
             }
             let offer = decode_offer(&body)?;
             let state = offer.state.clone();

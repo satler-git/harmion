@@ -231,6 +231,14 @@ async fn run(path: &str, options: RunOptions) -> Result<()> {
         signal = shutdown_signal() => signal.map_err(Into::into),
         failure = runtime.failure() => Err(failure.into()),
     };
+    // Tokio keeps a signal handler installed after its `Signal` is dropped, so a
+    // second Ctrl-C during shutdown would otherwise be ignored. Exit on it.
+    tokio::spawn(async move {
+        if shutdown_signal().await.is_ok() {
+            eprintln!("harmiond: second shutdown signal; exiting");
+            std::process::exit(130);
+        }
+    });
     let shutdown = runtime.shutdown().await;
     match outcome {
         Err(error) => Err(error),

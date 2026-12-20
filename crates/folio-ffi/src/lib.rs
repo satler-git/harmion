@@ -348,11 +348,24 @@ fn outline_item_json(offsets: &Utf16Offsets, item: core::OutlineEditItem) -> Out
     }
 }
 
-fn outline_item_core(offsets: &Utf16Offsets, item: &OutlineItem) -> core::OutlineEditItem {
+/// The byte offset of the end of the line containing `byte` (the `\n` itself,
+/// or the end of the text). `byte` must be a character boundary.
+fn line_end_byte(text: &str, byte: usize) -> usize {
+    let at = byte.min(text.len());
+    text[at..].find('\n').map_or(text.len(), |index| at + index)
+}
+
+fn outline_item_core(
+    offsets: &Utf16Offsets,
+    text: &str,
+    item: &OutlineItem,
+) -> core::OutlineEditItem {
     core::OutlineEditItem {
         start: offsets.byte_at(item.start),
-        end: offsets.byte_at(item.end),
-        indent: item.indent as usize,
+        // The outline walk resumes on the next line, so `end` must land on a
+        // line end; a mid-line offset would slice inside a character.
+        end: line_end_byte(text, offsets.byte_at(item.end)),
+        indent: item.indent.max(0) as usize,
         marker_start: offsets.byte_at(item.marker_start),
         content_start: offsets.byte_at(item.content_start),
         ordered: item.ordered,
@@ -369,22 +382,24 @@ pub fn outline_item_at(text: String, offset: i32) -> Option<OutlineItem> {
 #[uniffi::export]
 pub fn outline_has_children(text: String, item: OutlineItem) -> bool {
     let offsets = Utf16Offsets::new(&text);
-    core::outline_has_children(&text, &outline_item_core(&offsets, &item))
+    core::outline_has_children(&text, &outline_item_core(&offsets, &text, &item))
 }
 
 #[uniffi::export]
 pub fn outline_subtree_end(text: String, item: OutlineItem) -> i32 {
     let offsets = Utf16Offsets::new(&text);
-    let end = core::outline_subtree_end(&text, &outline_item_core(&offsets, &item));
+    let end = core::outline_subtree_end(&text, &outline_item_core(&offsets, &text, &item));
     offsets.at(end)
 }
 
 #[uniffi::export]
 pub fn fold_range(text: String, item: OutlineItem) -> Option<OutlineRange> {
     let offsets = Utf16Offsets::new(&text);
-    core::fold_range(&text, &outline_item_core(&offsets, &item)).map(|(start, end)| OutlineRange {
-        start: offsets.at(start),
-        end: offsets.at(end),
+    core::fold_range(&text, &outline_item_core(&offsets, &text, &item)).map(|(start, end)| {
+        OutlineRange {
+            start: offsets.at(start),
+            end: offsets.at(end),
+        }
     })
 }
 

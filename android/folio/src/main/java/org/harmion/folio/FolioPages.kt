@@ -119,10 +119,14 @@ internal fun FolioViewModel.createSaving(
 internal fun FolioViewModel.recordRecent(id: String) {
     val state = _state.value
     val ids = updatedRecents(state.recentIds, id)
+    val now = nowMicros()
     val visits =
-        state.frecency.toMutableMap().apply {
-            this[id] = Visit((this[id]?.count ?: 0) + 1, nowMicros())
-        }
+        prunedVisits(
+            state.frecency.toMutableMap().apply {
+                this[id] = Visit((this[id]?.count ?: 0) + 1, now)
+            },
+            now,
+        )
     _state.value = state.copy(recentIds = ids, frecency = visits)
     recents.save(ids)
     recents.saveVisits(visits)
@@ -316,7 +320,7 @@ internal fun FolioViewModel.overwriteLocal() {
         // Take a fresh basis so this write replaces the remote body instead of
         // becoming a sibling candidate of it.
         val fresh =
-            runCatching {
+            runCatchingCancellable {
                 withContext(Dispatchers.IO) { live.get(page.id) }
             }.getOrNull()?.let(::pageFrom)
         val writeToken = fresh?.token?.takeIf { it.isNotEmpty() }
@@ -593,7 +597,7 @@ internal fun FolioViewModel.delete() {
                         val before = _state.value
                         val currentToken = before.editToken ?: token
                         val fresh =
-                            runCatching {
+                            runCatchingCancellable {
                                 withContext(Dispatchers.IO) { live.get(page.id) }
                             }.getOrNull()?.let(::pageFrom)
                         if (fresh == null) return@withLock false
@@ -656,7 +660,7 @@ internal suspend fun FolioViewModel.deletePage(live: HarmionSession, id: String,
     repeat(2) { attempt ->
         if (attempt == 0 && current.isEmpty()) {
             val fresh =
-                runCatching {
+                runCatchingCancellable {
                     withContext(Dispatchers.IO) { live.get(id) }
                 }.getOrNull()?.let(::pageFrom)
             if (fresh == null || fresh.token.isEmpty()) return false
@@ -671,7 +675,7 @@ internal suspend fun FolioViewModel.deletePage(live: HarmionSession, id: String,
             // A token from the offline cache may predate another device's write.
             if (attempt == 0 && failure.code in TOKEN_RETRY_CODES) {
                 val fresh =
-                    runCatching {
+                    runCatchingCancellable {
                         withContext(Dispatchers.IO) { live.get(id) }
                     }.getOrNull()?.let(::pageFrom)
                 if (fresh != null && fresh.token.isNotEmpty() && fresh.token != current) {

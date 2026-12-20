@@ -349,12 +349,11 @@ impl SignedHttpsClient {
                 .add(CertificateDer::from(der.clone()))
                 .map_err(transport)?;
         }
-        let config =
-            ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-                .with_safe_default_protocol_versions()
-                .map_err(transport)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let config = ClientConfig::builder_with_provider(crate::crypto_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(transport)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let server_name = host.clone().try_into().map_err(transport)?;
         Ok(Self {
             authority: authority(&origin)?,

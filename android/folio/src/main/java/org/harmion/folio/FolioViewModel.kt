@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -111,6 +112,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val settings: Boolean = false,
         val creating: Boolean = false,
         val createFailed: Boolean = false,
+        /** The persisted drafts could not be read; their pages must not be saved. */
+        val draftLoadFailed: Boolean = false,
         val recentIds: List<String> = emptyList(),
         val frecency: Map<String, Visit> = emptyMap(),
         val allPages: Boolean = false,
@@ -142,17 +145,12 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     internal val recents = RecentStore(app)
     internal val settingsStore = SettingsStore(app)
-    internal val _state =
-        MutableStateFlow(
-            State(
-                recentIds = recents.load(),
-                frecency = recents.loadVisits(),
-                dailyTemplateId = settingsStore.dailyTemplate(),
-                listContinuation = settingsStore.listContinuation(),
-                textSize = settingsStore.textSize(),
-                linkTrace = settingsStore.linkTrace(),
-            ),
-        )
+    /**
+     * Starts empty; [loadPersistedState] fills the persisted values on IO before
+     * the first session starts. Reading them in the constructor blocked the main
+     * thread on drafts, staged images, recents and settings.
+     */
+    internal val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
     internal var job: Job? = null
@@ -172,24 +170,27 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     /** Identity of the preloaded cache; the bound node must match it. */
     internal var cachedIdentity: AuthorizationIdentity? = null
 
+    internal val pendingImages = PendingImages(java.io.File(app.noBackupFilesDir, "pending-images"))
     /**
      * Unpublished drafts, one per page. A draft for a page the user is not
      * editing must survive edits on another page; the single-slot store used to
-     * drop it.
+     * drop it. Filled by [loadPersistedState] on IO before the first session
+     * starts; a draft loaded after an autosave could otherwise be overwritten by
+     * the body on screen.
      */
-    internal val pendingImages = PendingImages(java.io.File(app.noBackupFilesDir, "pending-images")).apply { restore() }
-    internal val pendingDrafts = drafts.loadAll().mapValues { (_, draft) ->
-        // Discover originals from versions that kept only a page body in the draft.
-        draft.copy(images = pendingImages.references(draft.body, draft.images))
-    }.toMutableMap()
-    internal var draftSeq: Long = pendingDrafts.values.maxOfOrNull { it.seq } ?: 0L
+    internal val pendingDrafts = mutableMapOf<String, Draft>()
+    internal var draftSeq: Long = 0L
     internal var retryJob: Job? = null
     /**
      * Bodies and body versions this device wrote, so neither a subscription
      * echo nor this device's own earlier save after a restart is a remote edit.
      */
     internal val writeLogStore = WriteLogStore(app)
-    internal val localWrites = WriteLog(onChanged = writeLogStore::save).also(writeLogStore::loadInto)
+    internal val localWrites = WriteLog(onChanged = { scheduleWriteLogSave() })
+    /** The pending debounced write-log save; [onCleared] flushes it once. */
+    internal var writeLogJob: Job? = null
+    /** Whether the persisted write log is in memory; never overwrite it before then. */
+    internal var writeLogLoaded = false
     /** Serializes page-set changes with subscription snapshots. */
     internal val pageSetMutex = Mutex()
     /** Pages created here that the next subscription snapshot must confirm. */
@@ -206,15 +207,108 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     internal var resyncWhenLive = false
     /** A visible approval owns the connection; returning to the app must not start another. */
     internal var approvalInFlight = false
+    /** Whether [loadPersistedState] finished; a session must not start before it. */
+    internal var persistedStateLoaded = false
 
     init {
         viewModelScope.launch {
-            // Restore the last complete subscription snapshot before connecting, so a
-            // cold start with the node unreachable still opens the pages on this device.
-            pruneImages(null)
+            var loaded = false
+            for (attempt in 0 until LOAD_ATTEMPTS) {
+                try {
+                    loadPersistedState()
+                    loaded = true
+                    break
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Log.w("Folio", "cannot load persisted state (attempt ${attempt + 1})", failure)
+                    if (attempt < LOAD_ATTEMPTS - 1) delay(LOAD_RETRY_MS)
+                }
+            }
+            persistedStateLoaded = true
+            if (loaded) {
+                // Restore the last complete subscription snapshot before connecting, so a
+                // cold start with the node unreachable still opens the pages on this device.
+                pruneImages(null)
+            } else {
+                // The store refuses to replace a draft it never read, so an edit to
+                // such a page stays in memory instead of overwriting the file. Keep
+                // connecting: offline viewing must still work.
+                _state.update { it.copy(draftLoadFailed = true) }
+            }
             preloadCache()
             start()
         }
+    }
+
+    /** The persisted state read on IO, applied on Main once the load finishes. */
+    private class LoadedState(
+        val drafts: Map<String, Draft>,
+        val recentIds: List<String>,
+        val frecency: Map<String, Visit>,
+        val dailyTemplateId: String?,
+        val listContinuation: Boolean,
+        val textSize: BodyTextSize,
+        val linkTrace: Boolean,
+    )
+
+    /**
+     * Reads what the constructor used to load on the main thread: drafts, staged
+     * images, recents/frecency, settings and the write log. It runs on IO and
+     * must finish before [start] so no session replays or overwrites a draft
+     * that is not in memory yet.
+     */
+    private suspend fun loadPersistedState() {
+        val loaded =
+            withContext(Dispatchers.IO) {
+                pendingImages.restore()
+                val loadedDrafts =
+                    drafts.loadAll().mapValues { (_, draft) ->
+                        // Discover originals from versions that kept only a page body in the draft.
+                        draft.copy(images = pendingImages.references(draft.body, draft.images))
+                    }
+                writeLogStore.loadInto(localWrites)
+                LoadedState(
+                    drafts = loadedDrafts,
+                    recentIds = recents.load(),
+                    frecency = recents.loadVisits(),
+                    dailyTemplateId = settingsStore.dailyTemplate(),
+                    listContinuation = settingsStore.listContinuation(),
+                    textSize = settingsStore.textSize(),
+                    linkTrace = settingsStore.linkTrace(),
+                )
+            }
+        // Apply on Main with an atomic update: a plain read-modify-write from IO
+        // could drop a setting the user changed while the load was running.
+        writeLogLoaded = true
+        pendingDrafts.putAll(loaded.drafts)
+        draftSeq = pendingDrafts.values.maxOfOrNull { it.seq } ?: 0L
+        _state.update { current ->
+            current.copy(
+                recentIds = loaded.recentIds,
+                frecency = loaded.frecency,
+                // Fill a setting only while it still holds its default; a change
+                // made during the load must win over the persisted value.
+                dailyTemplateId = if (dailyTemplateDirty) current.dailyTemplateId else loaded.dailyTemplateId,
+                listContinuation = if (current.listContinuation) loaded.listContinuation else current.listContinuation,
+                textSize = if (current.textSize == BodyTextSize.Medium) loaded.textSize else current.textSize,
+                linkTrace = if (!current.linkTrace) loaded.linkTrace else current.linkTrace,
+            )
+        }
+    }
+
+    /**
+     * Persists the write log off the main thread. The log is a heuristic for
+     * recognizing this device's own echoes, so a short debounce coalesces one
+     * save burst; [onCleared] flushes the last snapshot.
+     */
+    private fun scheduleWriteLogSave() {
+        writeLogJob?.cancel()
+        writeLogJob =
+            viewModelScope.launch {
+                delay(WRITE_LOG_DEBOUNCE_MS)
+                withContext(Dispatchers.IO) { writeLogStore.save(localWrites) }
+            }
     }
     internal data class CollectionKey(val session: HarmionSession, val identity: AuthorizationIdentity, val query: String)
     internal class CollectionRead {
@@ -232,15 +326,20 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         job?.cancel()
+        // The debounced write-log save lives in viewModelScope, which dies with
+        // this ViewModel; write the last snapshot once on the flush thread.
+        writeLogJob?.cancel()
         val current = session
         session = null
         val pending = _state.value
         val durableDraft = pending.open?.let(pendingDrafts::get)
         // The debounce can be cancelled with this ViewModel, even offline.
         // A draft with staged images is replayed through the atomic save path.
-        if (durableDraft == null && current == null) return
         Thread {
             try {
+                // Never write the log before it was read, or an early clear would
+                // replace the persisted log with an empty one.
+                if (writeLogLoaded) runCatching { writeLogStore.save(localWrites) }
                 durableDraft?.let(drafts::save)
                 if (current != null && durableDraft != null && durableDraft.images.isEmpty() &&
                     pending.live && pending.editing && !pending.externalChange &&
@@ -256,7 +355,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                                 }
                                 val page = _state.value.current ?: return@withLock
                                 val fresh =
-                                    runCatching {
+                                    runCatchingCancellable {
                                         withContext(Dispatchers.IO) {
                                             current.get(durableDraft.pageId)
                                         }

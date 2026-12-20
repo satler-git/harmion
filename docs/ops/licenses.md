@@ -15,6 +15,7 @@
 | `harmion-admin` | `apps/admin/Cargo.toml` | Nix の `share/licenses/harmion-admin/` |
 | `mote` CLI | `apps/mote/Cargo.toml` | Nix の `share/licenses/mote/` |
 | `mote-hud` | `apps/mote-hud/Cargo.toml` | Nix の `share/licenses/mote-hud/` |
+| `notes-import` | `apps/notes-import/Cargo.toml` | Nix の `share/licenses/notes-import/` |
 | `wiki-gui`（デスクトップ） | `apps/wiki-gui/Cargo.toml` | バイナリに埋め込み、`wiki-gui --licenses` で表示 |
 | Harmion node APK | Gradle 依存 + Android ネイティブ Rust | このアプリについて → ライセンス |
 | Mote APK | Gradle 依存 + Android ネイティブ Rust | 設定 → Mote について → ライセンス |
@@ -49,6 +50,7 @@ licenses/harmion-admin/THIRD-PARTY-NOTICES.txt
 licenses/wiki-gui/THIRD-PARTY-NOTICES.txt
 licenses/mote/THIRD-PARTY-NOTICES.txt
 licenses/mote-hud/THIRD-PARTY-NOTICES.txt
+licenses/notes-import/THIRD-PARTY-NOTICES.txt
 licenses/android-native/THIRD-PARTY-NOTICES.txt
 android/licenses/libraries/harmion-native.json
 android/licenses/licenses/harmion-native.json

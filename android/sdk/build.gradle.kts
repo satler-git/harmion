@@ -2,8 +2,16 @@ plugins {
     alias(libs.plugins.android.library)
 }
 
-// Release builds must pin the real node signing certificate.
-val releaseNodeCertSha256 = project.findProperty("harmionNodeCertSha256") as String?
+// Release builds must pin the real node signing certificate. A blank or
+// malformed value counts as missing so the release guard below still fires
+// instead of baking an empty pin into the build.
+val releaseNodeCertSha256 =
+    (project.findProperty("harmionNodeCertSha256") as String?)
+        ?.trim()
+        ?.takeIf { it.matches(Regex("^[0-9a-fA-F]{64}$")) }
+        // The runtime pin compares against lowercase hex from Hex.encode, so
+        // normalise here instead of failing at runtime with node_untrusted.
+        ?.lowercase()
 
 android {
     namespace = "org.harmion.sdk"

@@ -179,6 +179,9 @@ internal fun decideBodySnapshot(
     )
 }
 
+/** One recorded value and the page it belongs to. */
+internal data class WriteLogEntry(val pageId: String, val value: String)
+
 /**
  * Body versions and bodies this process has sent to the node, per page.
  *
@@ -197,18 +200,36 @@ internal fun decideBodySnapshot(
 internal data class WriteLogSnapshot(
     val bodies: Map<String, List<String>>,
     val versions: Map<String, List<String>>,
+    /**
+     * Global oldest-to-newest order. A Map has no order across pages, so without
+     * it a restore that has to trim would drop arbitrary (possibly newest)
+     * entries. Empty for a log written before this field existed.
+     */
+    val bodyOrder: List<WriteLogEntry> = emptyList(),
+    val versionOrder: List<WriteLogEntry> = emptyList(),
 )
 
 internal class WriteLog(
     private val perPage: Int = 8,
+    /**
+     * The whole log is bounded as well as each page's window. Without this a
+     * long-lived install keeps one entry per page it ever wrote, and the
+     * persisted JSON grows with the page count forever.
+     */
+    private val maxBodies: Int = 512,
+    private val maxVersions: Int = 512,
     private val onChanged: (WriteLog) -> Unit = {},
 ) {
     private val bodies = mutableMapOf<String, ArrayDeque<String>>()
     private val versions = mutableMapOf<String, ArrayDeque<String>>()
+    // Global insertion order per window, so the oldest entry can be dropped
+    // when the whole log is over its bound.
+    private val bodyOrder = LinkedHashSet<Pair<String, String>>()
+    private val versionOrder = LinkedHashSet<Pair<String, String>>()
 
     @Synchronized
     fun recordBody(pageId: String, body: String) {
-        record(bodies, pageId, fingerprint(body))
+        insert(bodies, bodyOrder, maxBodies, pageId, fingerprint(body))
         onChanged(this)
     }
 
@@ -223,7 +244,7 @@ internal class WriteLog(
     @Synchronized
     fun recordVersion(pageId: String, version: String) {
         if (version.isEmpty()) return
-        record(versions, pageId, version)
+        insert(versions, versionOrder, maxVersions, pageId, version)
         onChanged(this)
     }
 
@@ -237,8 +258,8 @@ internal class WriteLog(
 
     @Synchronized
     fun clear(pageId: String) {
-        bodies.remove(pageId)
-        versions.remove(pageId)
+        bodies.remove(pageId)?.forEach { bodyOrder.remove(pageId to it) }
+        versions.remove(pageId)?.forEach { versionOrder.remove(pageId to it) }
         onChanged(this)
     }
 
@@ -248,29 +269,77 @@ internal class WriteLog(
         WriteLogSnapshot(
             bodies = bodies.mapValues { (_, values) -> values.toList() },
             versions = versions.mapValues { (_, values) -> values.toList() },
+            bodyOrder = bodyOrder.map { (pageId, value) -> WriteLogEntry(pageId, value) },
+            versionOrder = versionOrder.map { (pageId, value) -> WriteLogEntry(pageId, value) },
         )
 
     @Synchronized
     fun restore(snapshot: WriteLogSnapshot) {
         bodies.clear()
         versions.clear()
-        snapshot.bodies.forEach { (pageId, values) ->
-            bodies[pageId] = ArrayDeque(values.takeLast(perPage))
-        }
-        snapshot.versions.forEach { (pageId, values) ->
-            versions[pageId] = ArrayDeque(values.takeLast(perPage))
-        }
+        bodyOrder.clear()
+        versionOrder.clear()
+        // A log written before the order was persisted has none; fall back to the
+        // per-page lists, which are still ordered within each page.
+        restoreWindow(bodies, bodyOrder, maxBodies, snapshot.bodyOrder.ifEmpty { entriesOf(snapshot.bodies) })
+        restoreWindow(versions, versionOrder, maxVersions, snapshot.versionOrder.ifEmpty { entriesOf(snapshot.versions) })
     }
 
-    private fun record(
+    /**
+     * Rebuilds one window in global order. The per-page window is applied as the
+     * entries are added so a legacy log cannot build an unbounded queue; the
+     * whole-log bound is applied once at the end.
+     */
+    private fun restoreWindow(
         window: MutableMap<String, ArrayDeque<String>>,
+        order: LinkedHashSet<Pair<String, String>>,
+        limit: Int,
+        entries: List<WriteLogEntry>,
+    ) {
+        for (entry in entries) {
+            val queue = window.getOrPut(entry.pageId) { ArrayDeque() }
+            if (queue.remove(entry.value)) order.remove(entry.pageId to entry.value)
+            queue.addLast(entry.value)
+            order.add(entry.pageId to entry.value)
+            while (queue.size > perPage) order.remove(entry.pageId to queue.removeFirst())
+        }
+        trim(window, order, limit)
+    }
+
+    private fun entriesOf(map: Map<String, List<String>>): List<WriteLogEntry> =
+        map.flatMap { (pageId, values) -> values.map { WriteLogEntry(pageId, it) } }
+
+    private fun insert(
+        window: MutableMap<String, ArrayDeque<String>>,
+        order: LinkedHashSet<Pair<String, String>>,
+        limit: Int,
         pageId: String,
         value: String,
     ) {
+        val entry = pageId to value
         val queue = window.getOrPut(pageId) { ArrayDeque() }
         queue.remove(value)
         queue.addLast(value)
-        while (queue.size > perPage) queue.removeFirst()
+        order.remove(entry)
+        order.addLast(entry)
+        while (queue.size > perPage) order.remove(pageId to queue.removeFirst())
+        trim(window, order, limit)
+    }
+
+    /** Drops the globally oldest entries until [order] fits within [limit]. */
+    private fun trim(
+        window: MutableMap<String, ArrayDeque<String>>,
+        order: LinkedHashSet<Pair<String, String>>,
+        limit: Int,
+    ) {
+        while (order.size > limit) {
+            val oldest = order.iterator().next()
+            order.remove(oldest)
+            val (pageId, value) = oldest
+            val queue = window[pageId] ?: continue
+            queue.remove(value)
+            if (queue.isEmpty()) window.remove(pageId)
+        }
     }
 
     private fun fingerprint(body: String): String =

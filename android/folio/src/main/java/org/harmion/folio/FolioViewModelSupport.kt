@@ -50,6 +50,11 @@ internal const val SNAPSHOT_TIMEOUT_MS = 35_000L
 internal const val STATUS_TIMEOUT_MS = 5_000L
 internal const val DEBOUNCE_MS = 700L
 internal const val SEARCH_DEBOUNCE_MS = 150L
+/** Coalesces write-log records so one save burst serializes the log once. */
+internal const val WRITE_LOG_DEBOUNCE_MS = 500L
+/** Bounded retries for the persisted-state read before the app runs without it. */
+internal const val LOAD_ATTEMPTS = 3
+internal const val LOAD_RETRY_MS = 250L
 internal const val SEARCH_PAGE = 32
 internal const val SEARCH_LIMIT = 50
 

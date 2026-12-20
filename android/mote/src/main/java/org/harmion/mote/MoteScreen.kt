@@ -523,7 +523,7 @@ internal fun MoteScreen(
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
         ) {
             val startupMessage = state.message?.takeUnless { it in quietSuccessMessages }
-                ?: if (state.longCaptureStorageFailed) "端末の long capture 記録を読み込めません。long capture 入力は停止しています。" else null
+                ?: if (state.longCaptureStorageFailed) "端末の long capture 記録を読み込めないため、入力を停止しています。" else null
             if (startupMessage != null) {
                 MessageBanner(
                     startupMessage,
@@ -932,7 +932,7 @@ internal fun MoteScreen(
                 }
             } else if (state.longCaptureStorageFailed) {
                 MessageBanner(
-                    "端末の long capture 記録を読み込めません。long capture 入力は停止しています。",
+                    "端末の long capture 記録を読み込めないため、入力を停止しています。",
                     Modifier.padding(horizontal = 16.dp),
                     onDismiss = null,
                 )

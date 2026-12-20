@@ -27,7 +27,7 @@ async fn sync_works_through_a_custom_relay_with_no_direct_ip_transport() {
         .unwrap();
     async fn relay_endpoint(n: u8, url: iroh::RelayUrl) -> Endpoint {
         iroh::endpoint::Builder::empty()
-            .crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .crypto_provider(std::sync::Arc::new(harmion_net_native::crypto_provider()))
             .secret_key(SecretKey::from_bytes(&[n; 32]))
             .alpns(vec![iroh_peer::ALPN.to_vec()])
             .clear_ip_transports()
@@ -119,7 +119,7 @@ async fn sync_works_through_a_custom_relay_with_no_direct_ip_transport() {
 
 async fn endpoint(key: u8, ip: &str, lookup: MemoryLookup) -> Endpoint {
     iroh::endpoint::Builder::empty()
-        .crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .crypto_provider(std::sync::Arc::new(harmion_net_native::crypto_provider()))
         .secret_key(SecretKey::from_bytes(&[key; 32]))
         .alpns(vec![iroh_peer::ALPN.to_vec()])
         .clear_ip_transports()

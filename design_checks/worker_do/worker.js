@@ -67,6 +67,13 @@ export class Node {
     this.storage = state.storage;
     this.env = env;
     this.state.blockConcurrencyWhile(async () => {
+      if (configurationProblem(this.env) === null) {
+        try {
+          rust.reclaim_staging(this, this.env.CLUSTER, this.env.NODE_ID, this.env.EPOCH);
+        } catch (error) {
+          console.error("staging reclaim failed", error);
+        }
+      }
       const interval = Number(this.env.SYNC_INTERVAL_MS ?? "0");
       if (interval > 0 && (await this.state.storage.getAlarm()) === null) {
         await this.state.storage.setAlarm(Date.now() + interval);
@@ -94,6 +101,7 @@ export class Node {
         ? storedSchedule
         : {};
     const peers = await rust.outbound_peers(
+      this,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -105,6 +113,7 @@ export class Node {
     }
     if (due.length === 0) return { results: [] };
     const results = await rust.outbound_sync_list(
+      this,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -135,46 +144,44 @@ export class Node {
     if (request.method === "GET" && url.pathname === "/state") {
       return Response.json({ ok: true });
     }
+    const problem = configurationProblem(this.env);
+    if (problem) return Response.json({ ok: false, ...problem }, { status: 503 });
     if (request.method !== "POST") {
       return new Response("method not allowed", { status: 405 });
     }
     const body = new Uint8Array(await request.arrayBuffer());
-    globalThis.__harmionDo = this;
-    try {
-      if (url.pathname === "/provision") return await this.provision(request, body);
-      if (url.pathname === "/internal/sync") return await this.sync(request, body);
-      if (url.pathname === "/internal/alarm") {
-        const authorization = request.headers.get("authorization") ?? "";
-        if (
-          !this.env.ADMIN_TOKEN ||
-          authorization !== `Bearer ${this.env.ADMIN_TOKEN}`
-        ) {
-          return Response.json({ error: "unauthorized" }, { status: 401 });
-        }
-        return Response.json(await this.scheduledSync());
+    if (url.pathname === "/provision") return await this.provision(request, body);
+    if (url.pathname === "/internal/sync") return await this.sync(request, body);
+    if (url.pathname === "/internal/alarm") {
+      const authorization = request.headers.get("authorization") ?? "";
+      if (
+        !this.env.ADMIN_TOKEN ||
+        authorization !== `Bearer ${this.env.ADMIN_TOKEN}`
+      ) {
+        return Response.json({ error: "unauthorized" }, { status: 401 });
       }
-      if (url.pathname.startsWith("/leaf/")) {
-        const headers = new Headers(request.headers);
-        headers.delete("host");
-        const target =
-          "https://leaf.internal" + url.pathname.slice("/leaf".length) + url.search;
-        return this.env.LEAF.fetch(
-          new Request(target, { method: request.method, headers, body }),
-        );
-      }
-      if (url.pathname === "/peer/v2/challenge" || url.pathname === "/peer/v2/exchange") {
-        return await this.peer(request, url, body);
-      }
-      if (url.pathname.startsWith("/admin/")) return await this.admin(request, url.pathname.slice(7));
-      if (ADMIN_PATHS.includes(url.pathname)) return await this.admin(request, url.pathname.slice(1));
-      return new Response("not found", { status: 404 });
-    } finally {
-      globalThis.__harmionDo = undefined;
+      return Response.json(await this.scheduledSync());
     }
+    if (url.pathname.startsWith("/leaf/")) {
+      const headers = new Headers(request.headers);
+      headers.delete("host");
+      const target =
+        "https://leaf.internal" + url.pathname.slice("/leaf".length) + url.search;
+      return this.env.LEAF.fetch(
+        new Request(target, { method: request.method, headers, body }),
+      );
+    }
+    if (url.pathname === "/peer/v2/challenge" || url.pathname === "/peer/v2/exchange") {
+      return await this.peer(request, url, body);
+    }
+    if (url.pathname.startsWith("/admin/")) return await this.admin(request, url.pathname.slice(7));
+    if (ADMIN_PATHS.includes(url.pathname)) return await this.admin(request, url.pathname.slice(1));
+    return new Response("not found", { status: 404 });
   }
 
   async peer(request, url, body) {
-    const result = rust.peer_handle(
+    const result = rust.peer_begin(
+      this,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -186,6 +193,31 @@ export class Node {
       Date.now() * 1000,
       body,
     );
+    if (result.pending) {
+      await this.storage.sync();
+      const dispatched = rust.peer_dispatch(
+        this,
+        this.env.CLUSTER,
+        this.env.NODE_ID,
+        this.env.EPOCH,
+        this.env.SEED,
+        this.env.ORIGIN,
+        url.pathname,
+        request.headers.get("host") ?? url.host,
+        request.headers.has("origin"),
+        Date.now() * 1000,
+        body,
+        result.signing_key,
+      );
+      if (url.pathname === "/peer/v2/exchange" && dispatched.status === 200 && dispatched.data) {
+        await this.recordInbound();
+      }
+      await this.storage.sync();
+      return new Response(dispatched.body, {
+        status: dispatched.status,
+        headers: { "content-type": PEER },
+      });
+    }
     if (url.pathname === "/peer/v2/exchange" && result.status === 200 && result.data) {
       await this.recordInbound();
     }
@@ -299,6 +331,7 @@ export class Node {
       return this.hostStatus();
     }
     const result = rust.admin_handle(
+      this,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -322,6 +355,7 @@ export class Node {
     }
     const peer = new TextDecoder().decode(body).trim();
     const result = await rust.outbound_sync(
+      this,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -346,6 +380,7 @@ export class Node {
     }
     const manifest = new TextDecoder().decode(body);
     rust.provision(
+      this,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,

@@ -50,6 +50,15 @@ use tokio_rustls::TlsConnector;
 
 const DEADLINE: Duration = Duration::from_secs(60);
 
+/// The `ring` crypto backend is kept deliberately: rustls 0.23.48 deprecated
+/// `crypto::ring::default_provider` because `ring` has no post-quantum
+/// algorithms, and this backend exposes no other provider constructor.
+/// Switching to `aws-lc-rs` for post-quantum support is a separate decision.
+#[allow(deprecated)]
+pub(crate) fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Abort the transport when the request or its response consumer is dropped.
 struct Connection(tokio::task::JoinHandle<()>);
 impl Drop for Connection {
@@ -800,12 +809,11 @@ impl PinnedEndpoint {
         roots
             .add(CertificateDer::from(certificate.clone()))
             .map_err(|_| Error::InvalidDiscovery)?;
-        let tls =
-            ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-                .with_safe_default_protocol_versions()
-                .map_err(|_| Error::InvalidDiscovery)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let tls = ClientConfig::builder_with_provider(crypto_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Error::InvalidDiscovery)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         Ok(Self {
             endpoint,
             certificate,

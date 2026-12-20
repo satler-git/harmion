@@ -83,6 +83,7 @@ generate_artifact harmion-admin apps/admin/Cargo.toml
 generate_artifact wiki-gui apps/wiki-gui/Cargo.toml
 generate_artifact mote apps/mote/Cargo.toml
 generate_artifact mote-hud apps/mote-hud/Cargo.toml
+generate_artifact notes-import apps/notes-import/Cargo.toml
 
 # Collect the node, SDK and Folio renderer in the shared Android notices.
 generate crates/android/Cargo.toml "$stage/android-node.txt" about-component.hbs

@@ -54,6 +54,21 @@ fun RecentStore.saveVisits(visits: Map<String, Visit>) {
 }
 
 /**
+ * Bounds the persisted visit map. A page that is never opened again must not
+ * keep its entry (and its JSON) forever, so only the most valuable [limit]
+ * entries by frecency are kept.
+ */
+fun prunedVisits(visits: Map<String, Visit>, now: Long, limit: Int = 200): Map<String, Visit> =
+    if (visits.size <= limit) {
+        visits
+    } else {
+        visits.entries
+            .sortedByDescending { frecencyScore(it.value, now) }
+            .take(limit)
+            .associateTo(LinkedHashMap()) { it.key to it.value }
+    }
+
+/**
  * Firefox-style frecency: frequency weighted by how recently the page was
  * opened. Ties fall back to the title so the list is stable.
  */

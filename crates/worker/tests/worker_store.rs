@@ -9,7 +9,7 @@ use harmion_node::{
     https_peer::Config,
     identity::Provenance,
     membership_state::{self, MembershipSigner},
-    storage::{Identity, Store},
+    storage::{Identity, OriginalStream, Store},
 };
 use harmion_protocol::{
     LogEntry, LogEpoch, Page, PeerCommand, PeerReply, PeerRequest, Record, encode_peer_request,
@@ -69,6 +69,8 @@ fn common(sender: u8, audience: u8) -> Common {
 struct RusqliteHost {
     connection: Connection,
     syncs: usize,
+    /// Counts schema DDL statements, so a reopen can prove it runs none.
+    ddl: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl RusqliteHost {
@@ -80,12 +82,18 @@ impl RusqliteHost {
         Self {
             connection,
             syncs: 0,
+            ddl: std::rc::Rc::new(std::cell::Cell::new(0)),
         }
+    }
+
+    fn ddl_counter(&self) -> std::rc::Rc<std::cell::Cell<usize>> {
+        self.ddl.clone()
     }
 }
 
 struct RusqliteTransaction<'a> {
     transaction: &'a rusqlite::Transaction<'a>,
+    ddl: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 fn to_sqlite(value: &SqlValue) -> SqliteValue {
@@ -104,9 +112,14 @@ impl SqlTransaction for RusqliteTransaction<'_> {
         params: &[SqlValue],
     ) -> Result<usize, harmion_worker::HostError> {
         let params: Vec<SqliteValue> = params.iter().map(to_sqlite).collect();
-        self.transaction
+        if sql.trim_start().starts_with("CREATE") {
+            self.ddl.set(self.ddl.get() + 1);
+        }
+        let changed = self
+            .transaction
             .execute(sql, rusqlite::params_from_iter(params))
-            .map_err(|error| harmion_worker::HostError(error.to_string()))
+            .map_err(|error| harmion_worker::HostError(error.to_string()))?;
+        Ok(changed)
     }
 
     fn query(
@@ -161,6 +174,7 @@ impl SqlHost for RusqliteHost {
         let value = {
             let mut sql = RusqliteTransaction {
                 transaction: &transaction,
+                ddl: self.ddl.clone(),
             };
             f(&mut sql)?
         };
@@ -842,4 +856,212 @@ fn worker_receives_a_multi_chunk_original_and_skips_it_on_next_offer() {
         test.exchange(offer, 110),
         PeerReply::OriginalNeeded(Vec::new())
     );
+}
+
+#[test]
+fn reopening_the_store_runs_no_schema_ddl() {
+    let path = std::env::temp_dir().join(format!(
+        "harmion-worker-open-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    let db = path.join("do.db");
+
+    // The first open creates the schema, so it runs DDL.
+    let first = RusqliteHost::open(&db);
+    let first_ddl = first.ddl_counter();
+    let store = WorkerStore::open(first, identity()).unwrap();
+    assert!(first_ddl.get() > 0, "the first open creates the schema");
+    drop(store);
+
+    // A steady-state open only reads the durable identity: an unauthenticated
+    // peer must not make the DO pay for schema creation on every request.
+    let second = RusqliteHost::open(&db);
+    let second_ddl = second.ddl_counter();
+    let store = WorkerStore::open(second, identity()).unwrap();
+    assert_eq!(second_ddl.get(), 0, "a reopen runs no DDL");
+    drop(store);
+
+    // The read-only probe still fails closed for a different identity.
+    let other = Identity {
+        cluster: CLUSTER,
+        node: node(9),
+        epoch: LogEpoch([9; 32]),
+    };
+    assert!(WorkerStore::open(RusqliteHost::open(&db), other).is_err());
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn an_outdated_or_incomplete_schema_is_repaired() {
+    let path = std::env::temp_dir().join(format!(
+        "harmion-worker-migrate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    let db = path.join("do.db");
+    let store = WorkerStore::open(RusqliteHost::open(&db), identity()).unwrap();
+    drop(store);
+
+    // A DO deployed before the schema carried a version: the marker is present
+    // but `schema_version` is missing and a later table was never created.
+    {
+        let connection = Connection::open(&db).unwrap();
+        connection.execute("DROP TABLE kv", []).unwrap();
+        connection
+            .execute("DELETE FROM meta WHERE key='schema_version'", [])
+            .unwrap();
+    }
+    let host = RusqliteHost::open(&db);
+    let ddl = host.ddl_counter();
+    let store = WorkerStore::open(host, identity()).unwrap();
+    assert!(ddl.get() > 0, "an outdated schema is re-initialized");
+    drop(store);
+    {
+        let connection = Connection::open(&db).unwrap();
+        let present: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='kv'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(present, 1, "the missing table was repaired");
+        let version: Vec<u8> = connection
+            .query_row(
+                "SELECT value FROM meta WHERE key='schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 1i64.to_be_bytes().to_vec());
+    }
+
+    // A marker with no `meta` table (a crash during the old two-transaction
+    // open) is repaired instead of being reported Ready forever.
+    {
+        let connection = Connection::open(&db).unwrap();
+        connection.execute("DROP TABLE meta", []).unwrap();
+    }
+    let host = RusqliteHost::open(&db);
+    let ddl = host.ddl_counter();
+    let store = WorkerStore::open(host, identity()).unwrap();
+    assert!(ddl.get() > 0, "a marker without meta is re-initialized");
+    drop(store);
+
+    // The repaired store is current: a following open runs no DDL.
+    let host = RusqliteHost::open(&db);
+    let ddl = host.ddl_counter();
+    let store = WorkerStore::open(host, identity()).unwrap();
+    assert_eq!(ddl.get(), 0, "a current schema runs no DDL");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn abandoned_attachment_staging_is_reclaimed_after_its_ttl() {
+    let mut test = Test::new();
+    let db = test.path.join("do.db");
+    // Senders whose hex spelling contains a-f: the stamp key and the
+    // reclamation join must agree on the casing SQLite's `hex()` produces.
+    let stale = OriginalStream {
+        peer: NodeId([0xab; 32]),
+        pulling: true,
+    };
+    let fresh = OriginalStream {
+        peer: NodeId([0xcd; 32]),
+        pulling: true,
+    };
+    let orphan = OriginalStream {
+        peer: NodeId([0xef; 32]),
+        pulling: true,
+    };
+    let stale_hash = [0x01; 32];
+    let fresh_hash = [0x02; 32];
+    let orphan_hash = [0x03; 32];
+    for (stream, hash) in [(stale, stale_hash), (fresh, fresh_hash)] {
+        test.store
+            .transaction(|tx| tx.stage_original_chunk(stream, &hash, 0, &[1, 2, 3], false))
+            .unwrap();
+    }
+    // An orphan staging row with no stamp at all (a crash before the stamp).
+    {
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute(
+                "INSERT INTO original_incoming(sender,hash,part,bytes) VALUES (?,?,0,x'00')",
+                rusqlite::params![orphan.storage_key(), orphan_hash.to_vec()],
+            )
+            .unwrap();
+    }
+    let now_seconds = || -> i64 {
+        Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT CAST(strftime('%s','now') AS INTEGER)", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let set_stamp = |stream: OriginalStream, value: i64| {
+        Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value=? WHERE key = 'original_incoming/' || hex(?)",
+                rusqlite::params![value, stream.storage_key()],
+            )
+            .unwrap();
+    };
+    let staged =
+        |store: &mut WorkerStore<RusqliteHost>, stream: OriginalStream, hash: &[u8; 32]| {
+            store
+                .transaction(|tx| tx.original_next_part(stream, hash))
+                .unwrap()
+        };
+
+    // Exactly the TTL boundary is still fresh (the check is `>= now - TTL`). The
+    // assertion is skipped if the wall clock ticks across the reclaim.
+    let before = now_seconds();
+    set_stamp(stale, before - 900);
+    test.store.reclaim_staging().unwrap();
+    if now_seconds() == before {
+        assert_eq!(
+            staged(&mut test.store, stale, &stale_hash),
+            1,
+            "exactly the TTL boundary is still fresh"
+        );
+    }
+
+    // One second past the TTL is reclaimed, and so is an unstamped orphan.
+    set_stamp(stale, before - 901);
+    test.store.reclaim_staging().unwrap();
+    assert_eq!(staged(&mut test.store, stale, &stale_hash), 0);
+    assert_eq!(staged(&mut test.store, orphan, &orphan_hash), 0);
+    // Another sender's fresh staging is untouched.
+    assert_eq!(staged(&mut test.store, fresh, &fresh_hash), 1);
+
+    // Finishing the transfer clears the sender's stamp row.
+    test.store
+        .transaction(|tx| tx.stage_original_chunk(fresh, &fresh_hash, 1, &[4, 5], true))
+        .unwrap();
+    assert_eq!(staged(&mut test.store, fresh, &fresh_hash), 0);
+    let stamps: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM meta WHERE key GLOB 'original_incoming/*'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamps, 0, "completing the transfer clears its stamp");
+    let _ = std::fs::remove_dir_all(&test.path);
 }

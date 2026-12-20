@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.harmion.android.core.NodeRuntimeController
+import org.harmion.android.core.runCatchingCancellable
 import org.json.JSONObject
 
 @Composable
@@ -71,7 +72,7 @@ fun OnboardingScreen(
             busy = true
             error = null
             message = null
-            runCatching { joinCluster(controller, value) }
+            runCatchingCancellable { joinCluster(controller, value) }
                 .onSuccess {
                     val code = PeerCode.encode(it)
                     PendingJoin.save(context, code)
@@ -173,7 +174,7 @@ fun OnboardingScreen(
                             busy = true
                             error = null
                             scope.launch {
-                                runCatching { controller.initialize() }
+                                runCatchingCancellable { controller.initialize() }
                                     .onSuccess { onInitialized() }
                                     .onFailure { error = it.message ?: "初期化できませんでした" }
                                 busy = false

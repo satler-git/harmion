@@ -774,7 +774,7 @@ class NodeRuntimeController(
         recoveryJob?.cancel()
         recoveryJob = null
         scope.launch {
-            runCatching {
+            runCatchingCancellable {
                 syncMutex.withLock { startMutex.withLock { stopLocked() } }
             }
         }.join()
@@ -791,7 +791,7 @@ class NodeRuntimeController(
         pollJob =
             scope.launch {
                 while (isActive && handle != 0L) {
-                    runCatching { refreshStatus() }
+                    runCatchingCancellable { refreshStatus() }
                     delay(POLL_INTERVAL_MILLIS)
                 }
             }

@@ -678,11 +678,12 @@ mod fetch_transport {
 
     #[wasm_bindgen]
     pub fn outbound_peers(
+        handle: JsValue,
         cluster: String,
         node: String,
         epoch: String,
     ) -> Result<JsValue, JsValue> {
-        let (mut store, _) = crate::do_bridge::open(&cluster, &node, &epoch)?;
+        let (mut store, _) = crate::do_bridge::open(&handle, &cluster, &node, &epoch)?;
         let peers = store
             .transaction(|tx| {
                 let mut result = Vec::new();
@@ -709,6 +710,7 @@ mod fetch_transport {
 
     #[wasm_bindgen]
     pub async fn outbound_sync_list(
+        handle: JsValue,
         cluster: String,
         node: String,
         epoch: String,
@@ -716,7 +718,7 @@ mod fetch_transport {
         allow_internal: bool,
         peers: String,
     ) -> Result<JsValue, JsValue> {
-        let (mut store, local) = crate::do_bridge::open(&cluster, &node, &epoch)?;
+        let (mut store, local) = crate::do_bridge::open(&handle, &cluster, &node, &epoch)?;
         let signer = MembershipSigner::from_bytes(
             &harmion_protocol::unhex::<32>(&seed)
                 .map_err(|error| JsValue::from_str(&error.to_string()))?,
@@ -763,6 +765,7 @@ mod fetch_transport {
 
     #[wasm_bindgen]
     pub async fn outbound_sync(
+        handle: JsValue,
         cluster: String,
         node: String,
         epoch: String,
@@ -770,7 +773,7 @@ mod fetch_transport {
         peer: String,
         allow_internal: bool,
     ) -> Result<JsValue, JsValue> {
-        let (mut store, local) = crate::do_bridge::open(&cluster, &node, &epoch)?;
+        let (mut store, local) = crate::do_bridge::open(&handle, &cluster, &node, &epoch)?;
         let signer = MembershipSigner::from_bytes(
             &harmion_protocol::unhex::<32>(&seed).map_err(|e| JsValue::from_str(&e.to_string()))?,
         );

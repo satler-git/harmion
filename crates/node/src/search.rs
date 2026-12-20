@@ -48,7 +48,6 @@ pub struct Sessions {
 struct State {
     sessions: HashMap<[u8; 32], Session>,
     cursors: HashMap<[u8; 32], ([u8; 32], u32)>,
-    total_results: usize,
 }
 
 struct Session {
@@ -70,13 +69,23 @@ impl State {
             .collect();
         for id in expired {
             if let Some(session) = self.sessions.remove(&id) {
-                self.total_results = self.total_results.saturating_sub(session.results.len());
                 for cursor in session.cursors.values() {
                     self.cursors.remove(&cursor.0);
                 }
             }
         }
     }
+}
+
+/// Both search budgets are per App (AU-29): one App's fixed-result sets cannot
+/// consume the sessions or result slots another App needs. Memory therefore
+/// scales with the number of owner-managed Apps, not with one App's usage.
+fn has_capacity(state: &State, app: AppId, new_results: usize) -> bool {
+    let sessions = state.sessions.values().filter(|session| session.app == app);
+    let count = sessions.clone().count();
+    let results: usize = sessions.map(|session| session.results.len()).sum();
+    count < MAX_ACTIVE_SEARCHES as usize
+        && results.saturating_add(new_results) <= MAX_SEARCH_RESULTS as usize
 }
 
 impl Sessions {
@@ -834,14 +843,11 @@ pub fn start(
     };
     let mut state = sessions.lock()?;
     state.purge(host.now_micros());
-    if state.sessions.len() >= MAX_ACTIVE_SEARCHES as usize
-        || state.total_results.saturating_add(results.len()) > MAX_SEARCH_RESULTS as usize
-    {
+    if !has_capacity(&state, app_id, results.len()) {
         return Err(Error::SearchCapacity);
     }
     let session_id = host.random_bytes()?;
     let cursor = SearchCursor(host.random_bytes()?);
-    state.total_results = state.total_results.saturating_add(results.len());
     let mut cursors = BTreeMap::new();
     cursors.insert(next_after, cursor);
     state.sessions.insert(
@@ -871,6 +877,10 @@ pub fn next(
     limit: u32,
 ) -> Result<SearchPage, Error> {
     validate_limit(limit)?;
+    // Lock order contract: the sessions mutex is always taken before a store
+    // transaction and never while one is held (`start` releases it before its
+    // transaction). Keeping this order everywhere prevents an ABBA cycle; the
+    // page below needs the frozen result set, so the lock spans the transaction.
     let mut state = sessions.lock()?;
     let (session_id, outcome) = store.transaction(|tx| {
         let now = host.now_micros();

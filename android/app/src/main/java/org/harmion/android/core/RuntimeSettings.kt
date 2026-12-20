@@ -44,12 +44,29 @@ object RuntimeSettings {
 
     fun backgroundGraceMillis(context: Context): Long = backgroundGraceMinutes(context) * 60_000L
 
-    fun startKeepAlive(context: Context) {
-        ContextCompat.startForegroundService(
-            context,
-            Intent(context, KeepAliveService::class.java),
-        )
-    }
+    /**
+     * Start the optional always-on service.
+     *
+     * Starting a `dataSync` foreground service can be refused: Android 15 throws
+     * `ForegroundServiceStartNotAllowedException` once the six-hour daily budget
+     * is exhausted, and background starts are restricted on newer releases. A
+     * refusal must not leave the preference claiming a mode that is not running,
+     * so the setting is reverted and the caller is told the start failed.
+     */
+    fun startKeepAlive(context: Context): Boolean =
+        try {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, KeepAliveService::class.java),
+            )
+            true
+        } catch (_: IllegalStateException) {
+            // ForegroundServiceStartNotAllowedException (API 31+) extends
+            // IllegalStateException; catching the base type also covers API 29-30
+            // without naming a class that is absent there.
+            setKeepAlive(context, false)
+            false
+        }
 
     fun stopKeepAlive(context: Context) {
         context.stopService(Intent(context, KeepAliveService::class.java))

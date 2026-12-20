@@ -40,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.harmion.android.HarmionApplication
 import org.harmion.android.core.NodeRuntimeController
+import org.harmion.android.core.runCatchingCancellable
 import org.json.JSONObject
 
 @Composable
@@ -65,7 +66,7 @@ fun AppsScreen(controller: NodeRuntimeController) {
             // Fetch independently: a failure in one list must not hide data from
             // the other, and an empty node still shows its empty state.
             val nextConnections =
-                runCatching {
+                runCatchingCancellable {
                     withContext(Dispatchers.IO) {
                         val admin = controller.adminClient()
                         try {
@@ -77,7 +78,7 @@ fun AppsScreen(controller: NodeRuntimeController) {
                 }.onFailure { failures += "接続アプリ: ${errorLabel(it)}" }
                     .getOrDefault(emptyList())
             val nextApps =
-                runCatching {
+                runCatchingCancellable {
                     withContext(Dispatchers.IO) {
                         val admin = controller.adminClient()
                         try {
@@ -121,7 +122,7 @@ fun AppsScreen(controller: NodeRuntimeController) {
 
     fun updateGrants(app: JSONObject, grants: JSONObject, revoked: Boolean, expiresAt: String?) {
         scope.launch {
-            runCatching {
+            runCatchingCancellable {
                 withContext(Dispatchers.IO) {
                     val admin = controller.adminClient()
                     try {
@@ -188,7 +189,7 @@ fun AppsScreen(controller: NodeRuntimeController) {
                         if (busy) return@PendingCard
                         busy = true
                         scope.launch {
-                            runCatching {
+                            runCatchingCancellable {
                                 withContext(Dispatchers.IO) {
                                     val admin = controller.adminClient()
                                     try {

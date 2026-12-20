@@ -297,7 +297,7 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
             if (generation == connectionGeneration) {
                 updateConnection(
                     MoteConnection.Failed,
-                    "この端末で Harmion SDK を起動できませんでした。",
+                    "この端末で Harmion を起動できませんでした。",
                     preserveTransient = quiet,
                 )
             }
@@ -442,7 +442,7 @@ internal fun MoteViewModel.startSyncPolling(captures: CaptureRepository) {
     syncPollJob?.cancel()
     syncPollJob = viewModelScope.launch {
         while (repository === captures) {
-            runCatching { captures.syncStatus() }
+            runCatchingCancellable { captures.syncStatus() }
                 .onSuccess { status -> change { copy(sync = status.toSyncUi()) } }
             delay(5_000L)
         }
@@ -458,7 +458,7 @@ internal fun MoteViewModel.requestSync() {
             captures.requestSync()
             // Keep the control visibly spinning even when the node coalesces the request.
             delay(900L)
-            runCatching { captures.syncStatus() }
+            runCatchingCancellable { captures.syncStatus() }
                 .onSuccess { status -> change { copy(sync = status.toSyncUi()) } }
         } catch (error: CancellationException) {
             throw error

@@ -1,19 +1,28 @@
 package org.harmion.android.service
 
+import android.app.Notification
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.os.Binder
 import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import java.security.MessageDigest
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.harmion.android.HarmionApplication
+import org.harmion.android.R
 import org.harmion.android.approval.ApprovalRegistry
 import org.harmion.android.core.NodeRuntimeController
 import org.harmion.android.core.RuntimeSettings
@@ -43,9 +52,14 @@ class HarmionNodeService : Service() {
     private val discoveryThrottle = mutableMapOf<Int, Long>()
     private val statusThrottle = mutableMapOf<Int, Long>()
     private val callerRegistrationThrottle = mutableMapOf<Int, Long>()
-    private val startGate = Any()
-    private val ensureGate = Any()
+    private val startLock = Any()
     private var lastGlobalStart = 0L
+
+    /**
+     * The start currently being performed, shared by concurrent callers. Guarded
+     * by [startLock].
+     */
+    private var startInFlight: CompletableDeferred<Boolean>? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -55,8 +69,61 @@ class HarmionNodeService : Service() {
     override fun onDestroy() {
         // Cancelling a pending bootstrap hold releases its runtime reference.
         serviceScope.cancel()
+        // The scope is already cancelled, so a start coroutine may never reach its
+        // finally; clear and complete the shared start here or every later
+        // ensureRunning would time out against a stale deferred.
+        val pending =
+            synchronized(startLock) {
+                val current = startInFlight
+                startInFlight = null
+                current
+            }
+        pending?.complete(false)
         super.onDestroy()
     }
+
+    /**
+     * Binding-only service: nothing in this app starts it with
+     * `startService`/`startForegroundService`. A start request from another app
+     * still arrives here, and a service started that way must post its
+     * foreground notification within five seconds.
+     *
+     * `stopSelf()` alone does not satisfy that: AOSP's
+     * `ActiveServices.bringDownServiceLocked()` crashes the process whenever a
+     * service is brought down while `fgRequired` is still set ("started as
+     * foreground, but being brought down before actually showing a
+     * notification"), and only `startForeground()` clears that flag. Post a
+     * throwaway notification first, then remove it and stop, so an unapproved
+     * caller cannot take the node down.
+     */
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
+            ServiceCompat.startForeground(
+                this,
+                STRAY_START_NOTIFICATION_ID,
+                strayNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } catch (_: IllegalStateException) {
+            // ForegroundServiceStartNotAllowedException (an IllegalStateException)
+            // is thrown after the framework has already cleared fgRequired, so
+            // swallowing it here leaves nothing for the crash check to find.
+        }
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+        return START_NOT_STICKY
+    }
+
+    private fun strayNotification(): Notification =
+        NotificationCompat.Builder(this, HarmionApplication.CHANNEL_RUNTIME)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Harmion")
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            // Keep the throwaway notification out of the shade where the device
+            // supports FGS notification deferral.
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
+            .build()
 
     // Binding no longer keeps the runtime alive: any app can bind, so a held
     // binding must not defeat the idle stop. The UI, keep-alive service and
@@ -118,7 +185,7 @@ class HarmionNodeService : Service() {
             return runBlocking { controller.statusJson() }.toString()
         }
 
-        override fun ensureRunning(): Boolean = synchronized(ensureGate) {
+        override fun ensureRunning(): Boolean {
             val uid = Binder.getCallingUid()
             val identity = callerIdentity(uid)
             val approved =
@@ -140,36 +207,91 @@ class HarmionNodeService : Service() {
                         ),
                 )
             }
+            if (controller.running) return true
+            if (!controller.isInitialized) return false
             // A called start can take a while. Answer a concurrent caller with the
-            // same running runtime instead of failing its start throttle; the SDK's
+            // same in-flight start instead of failing its start throttle; the SDK's
             // foreground heartbeat and the subscription both ask for the node.
-            if (controller.running) return@synchronized true
-            if (!controller.isInitialized) return@synchronized false
+            inFlightStart()?.let { return awaitStart(it) }
             // Re-evaluate Wi-Fi/battery policy before the runtime starts, so the
             // scheduler never opens with a stale "permitted" gate.
             controller.refreshPolicy()
             val window = if (approved) START_THROTTLE_MILLIS else BOOTSTRAP_START_THROTTLE_MILLIS
-            if (!admit(startThrottle, uid, window)) return@synchronized false
-            synchronized(startGate) {
-                val now = System.currentTimeMillis()
-                if (now - lastGlobalStart < GLOBAL_START_GATE_MILLIS) return@synchronized false
-                lastGlobalStart = now
+            if (!admit(startThrottle, uid, window)) return false
+            val pending = claimStart(approved)
+            if (pending == null) {
+                // The gate is closed because another caller started moments ago.
+                // It claims the gate and registers its start under the same lock,
+                // so join that start while it runs; otherwise report the state now.
+                inFlightStart()?.let { return awaitStart(it) }
+                return controller.running
             }
-            val started = runBlocking { controller.ensureStarted() }
-            if (started && !approved) {
-                // A bootstrap start must not leave the node resident forever.
-                // Hold it for a short window, then let the normal idle stop run.
-                controller.acquire()
-                serviceScope.launch {
-                    try {
-                        delay(BOOTSTRAP_HOLD_MILLIS)
-                    } finally {
-                        controller.release()
+            return awaitStart(pending)
+        }
+
+        private fun inFlightStart(): Deferred<Boolean>? =
+            synchronized(startLock) { startInFlight }
+
+        /**
+         * Register a start and claim the global start gate atomically, so a caller
+         * that loses the gate joins the same start instead of getting false.
+         * Returns the shared completion, or null while the gate is still closed.
+         */
+        private fun claimStart(approved: Boolean): Deferred<Boolean>? =
+            synchronized(startLock) {
+                startInFlight?.let { return@synchronized it }
+                val now = System.currentTimeMillis()
+                if (now - lastGlobalStart < GLOBAL_START_GATE_MILLIS) {
+                    return@synchronized null
+                }
+                lastGlobalStart = now
+                CompletableDeferred<Boolean>().also { deferred ->
+                    startInFlight = deferred
+                    serviceScope.launch {
+                        try {
+                            val started =
+                                try {
+                                    controller.ensureStarted()
+                                } catch (cancellation: CancellationException) {
+                                    throw cancellation
+                                } catch (_: Throwable) {
+                                    false
+                                }
+                            if (started && !approved) {
+                                // A bootstrap start must not leave the node
+                                // resident forever. Hold it for a short window,
+                                // then let the normal idle stop run.
+                                controller.acquire()
+                                serviceScope.launch {
+                                    try {
+                                        delay(BOOTSTRAP_HOLD_MILLIS)
+                                    } finally {
+                                        controller.release()
+                                    }
+                                }
+                            }
+                            deferred.complete(started)
+                        } finally {
+                            synchronized(startLock) {
+                                if (startInFlight === deferred) startInFlight = null
+                            }
+                            deferred.complete(false)
+                        }
                     }
                 }
             }
-            started
-        }
+
+        /**
+         * Wait for the shared start. The binder method is synchronous, so the
+         * calling binder thread is still occupied for up to [START_WAIT_MILLIS]:
+         * cancellation cannot interrupt a blocking `runBlocking`. The wait is
+         * bounded and every concurrent caller shares one start, which is the
+         * mitigation; removing the residual wait would need an asynchronous
+         * service API. On timeout, report the runtime state observed now.
+         */
+        private fun awaitStart(pending: Deferred<Boolean>): Boolean =
+            runBlocking { withTimeoutOrNull(START_WAIT_MILLIS) { pending.await() } }
+                ?: controller.running
 
         override fun releaseNode() {
             val identity = requireApproved()
@@ -378,6 +500,8 @@ class HarmionNodeService : Service() {
         const val SYNC_THROTTLE_MILLIS = 60_000L
         const val BOOTSTRAP_HOLD_MILLIS = 15_000L
         const val FOREGROUND_LEASE_MILLIS = 90_000L
+        const val START_WAIT_MILLIS = 10_000L
+        const val STRAY_START_NOTIFICATION_ID = 0x4842
         const val DISCOVERY_THROTTLE_MILLIS = 500L
         const val STATUS_THROTTLE_MILLIS = 1_000L
         const val CALLER_REGISTRATION_THROTTLE_MILLIS = 1_000L

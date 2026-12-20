@@ -18,7 +18,7 @@ daemonは署名付き参加・退役・却下証明を第三ノードへ転送�
 
 `POST /peer/v1`。Hostは`harmion.local`、Origin付き要求とquery stringは拒否する。Content-Typeは`application/vnd.harmion.peer-v1`。本文は下記のバイナリ形式。responseはno-store。
 
-接続数16、ヘッダー数32、HTTPヘッダーバッファ16 KiB、接続処理期限15秒。本文は最大4 MiB＋8 KiB。長い接続は再接続・カーソル照会で続行する。接続終了時にACKが失われても、commit済みカーソルで再開できる。
+接続数128、ヘッダー数32、HTTPヘッダーバッファ16 KiB、接続処理期限15秒。本文は最大4 MiB＋8 KiB。長い接続は再接続・カーソル照会で続行する。接続終了時にACKが失われても、commit済みカーソルで再開できる。
 
 ## メッセージ
 

@@ -468,7 +468,7 @@ internal suspend fun FolioViewModel.saveAttempt(
                 unresolvedBodyWrites.remove(pageId)
             }
             if (!forceOverwrite && !current()) return false
-            val fresh = runCatching { live.get(pageId) }.getOrNull()?.let(::pageFrom)
+            val fresh = runCatchingCancellable { live.get(pageId) }.getOrNull()?.let(::pageFrom)
             if (fresh != null) {
                 // The get can race a remote event; re-check before using it or resending.
                 if (!forceOverwrite && !current()) return false

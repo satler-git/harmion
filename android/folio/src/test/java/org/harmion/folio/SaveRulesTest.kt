@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.json.JSONObject
 
 /** Rules that keep a body save from being repeated when the page is left. */
 class SaveRulesTest {
@@ -81,6 +82,82 @@ class SaveRulesTest {
         assertTrue(writes.isLatestVersion("a", "v3"))
         writes.clear("a")
         assertFalse(writes.containsVersion("a", "v3"))
+    }
+
+    @Test
+    fun `the write log is bounded across pages, oldest first`() {
+        val writes = WriteLog(perPage = 2, maxBodies = 3, maxVersions = 3)
+        writes.recordBody("a", "one\n")
+        writes.recordBody("b", "two\n")
+        writes.recordBody("c", "three\n")
+        writes.recordBody("d", "four\n")
+        assertFalse(writes.containsBody("a", "one\n"))
+        assertTrue(writes.containsBody("b", "two\n"))
+        assertTrue(writes.containsBody("d", "four\n"))
+        writes.recordVersion("a", "v1")
+        writes.recordVersion("b", "v2")
+        writes.recordVersion("c", "v3")
+        writes.recordVersion("d", "v4")
+        assertFalse(writes.containsVersion("a", "v1"))
+        assertTrue(writes.isLatestVersion("d", "v4"))
+    }
+
+    @Test
+    fun `a restored write log keeps the newest body of each page`() {
+        val source = WriteLog(perPage = 8)
+        source.recordBody("a", "one\n")
+        source.recordBody("a", "two\n")
+        source.recordBody("a", "three\n")
+        // A restore window narrower than the source drops the oldest per page.
+        val restored = WriteLog(perPage = 2).apply { restore(source.snapshot()) }
+        assertFalse(restored.containsBody("a", "one\n"))
+        assertTrue(restored.containsBody("a", "two\n"))
+        assertTrue(restored.isLatestBody("a", "three\n"))
+    }
+
+    @Test
+    fun `a re-saved log trims by true age, not map order`() {
+        val first = WriteLog(perPage = 8, maxBodies = 2)
+        first.recordBody("a", "one\n")
+        first.recordBody("b", "two\n")
+        first.recordBody("a", "three\n")
+        // The global bound dropped "a"'s oldest body, so "a" is the newest page.
+        // A restore that trusted the map order would treat "a" as the oldest.
+        val second = WriteLog(perPage = 8, maxBodies = 2).apply { restore(first.snapshot()) }
+        assertTrue(second.containsBody("b", "two\n"))
+        assertTrue(second.isLatestBody("a", "three\n"))
+        second.recordBody("c", "four\n")
+        assertFalse(second.containsBody("b", "two\n"))
+        assertTrue(second.containsBody("a", "three\n"))
+    }
+
+    @Test
+    fun `the persisted write log keeps its global age order`() {
+        val source = WriteLog(perPage = 8)
+        source.recordBody("a", "one\n")
+        source.recordBody("b", "two\n")
+        source.recordBody("a", "three\n")
+        source.recordVersion("a", "v1")
+        source.recordVersion("b", "v2")
+        source.recordVersion("a", "v3")
+        val snapshot = readWriteLog(writeLogJson(source.snapshot()))!!
+        assertEquals(listOf("a", "b", "a"), snapshot.bodyOrder.map { it.pageId })
+        assertEquals(listOf("a", "b", "a"), snapshot.versionOrder.map { it.pageId })
+    }
+
+    @Test
+    fun `a legacy log without a persisted order still restores`() {
+        val source = WriteLog(perPage = 8)
+        source.recordBody("a", "one\n")
+        source.recordBody("b", "two\n")
+        val legacy =
+            JSONObject(writeLogJson(source.snapshot())).apply {
+                remove("bodyOrder")
+                remove("versionOrder")
+            }
+        val restored = WriteLog(perPage = 8).apply { restore(readWriteLog(legacy.toString())!!) }
+        assertTrue(restored.containsBody("a", "one\n"))
+        assertTrue(restored.containsBody("b", "two\n"))
     }
 
     @Test

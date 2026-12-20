@@ -6,10 +6,12 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.edit
+import java.security.MessageDigest
 
 internal const val EXTRA_CAPTURE_ID = "org.harmion.mote.extra.CAPTURE_ID"
 internal const val EXTRA_SNOOZE_UNTIL = "org.harmion.mote.extra.SNOOZE_UNTIL"
@@ -106,6 +108,7 @@ internal object MoteSnoozes {
         if (key in announced) return
         ensureChannel(context)
         val open = Intent(context, MainActivity::class.java)
+            .setData(snoozeUri(id))
             .putExtra(EXTRA_CAPTURE_ID, id)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         val content = PendingIntent.getActivity(
@@ -127,7 +130,9 @@ internal object MoteSnoozes {
             .build()
         if (NotificationManagerCompat.from(context).areNotificationsEnabled()) {
             try {
-                NotificationManagerCompat.from(context).notify(requestCode(id), notification)
+                // The capture id tags the notification, so two ids can never
+                // collide through the folded request code.
+                NotificationManagerCompat.from(context).notify(id, requestCode(id), notification)
             } catch (_: SecurityException) {
                 // The permission can be revoked between the check and the call.
             }
@@ -177,11 +182,24 @@ internal object MoteSnoozes {
     private fun alarmIntent(context: Context, id: String, untilMicros: Long, preview: String): Intent =
         Intent(context, MoteAlarmReceiver::class.java)
             .setAction(ALARM_ACTION)
+            .setData(snoozeUri(id))
             .putExtra(EXTRA_CAPTURE_ID, id)
             .putExtra(EXTRA_SNOOZE_UNTIL, untilMicros)
             .putExtra(EXTRA_SNOOZE_PREVIEW, preview)
 
-    private fun requestCode(id: String): Int = id.hashCode()
+    /**
+     * Two captures must never share one PendingIntent or notification. The data
+     * URI makes the Intents distinct per id, and the request code is a stable
+     * 64-bit SHA-256 derivation rather than the collision-prone String.hashCode.
+     */
+    private fun snoozeUri(id: String): Uri = Uri.parse("mote-snooze://$id")
+
+    private fun requestCode(id: String): Int {
+        val digest = MessageDigest.getInstance("SHA-256").digest(id.toByteArray(Charsets.UTF_8))
+        var hash = 0L
+        for (index in 0 until 8) hash = (hash shl 8) or (digest[index].toLong() and 0xff)
+        return (hash xor (hash ushr 32)).toInt()
+    }
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

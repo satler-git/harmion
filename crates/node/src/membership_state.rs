@@ -8,7 +8,7 @@ use crate::{
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use harmion_domain::{ClusterId, NodeId};
 use harmion_protocol::membership::{Action, Certificate, CertificateId, Member, Statement};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Host-owned secret. Debug intentionally omitted. It is not a transport address.
 pub struct MembershipSigner(SigningKey);
@@ -68,14 +68,16 @@ type Principal = (NodeId, [u8; 32]);
 
 /// Find the least rooted admission closure under a fixed set of cuts.
 /// Unknown self-signed cycles cannot create an authority.
+///
+/// Each record is examined once, when its issuing principal becomes admitted, so
+/// the result does not depend on iteration order and a long admission chain is
+/// linear instead of the previous repeated full re-scan (AU-30).
 fn closure(
     roots: &[Member],
     records: &BTreeMap<CertificateId, &Certificate>,
     assumed: &BTreeSet<CertificateId>,
     dismissed: &BTreeSet<CertificateId>,
 ) -> (BTreeSet<CertificateId>, BTreeSet<Principal>) {
-    let mut admitted: BTreeSet<_> = roots.iter().map(|m| (m.node, m.signing_key)).collect();
-    let mut valid = BTreeSet::new();
     let cuts: Vec<_> = assumed
         .iter()
         .filter_map(|id| match &records[id].statement().action {
@@ -83,28 +85,41 @@ fn closure(
             _ => None,
         })
         .collect();
-    loop {
-        let before = valid.len();
-        for (id, record) in records {
-            if dismissed.contains(id) {
+    let mut issued: BTreeMap<Principal, Vec<CertificateId>> = BTreeMap::new();
+    for (id, record) in records {
+        let statement = record.statement();
+        issued
+            .entry((statement.issuer, statement.signing_key))
+            .or_default()
+            .push(*id);
+    }
+    let mut admitted: BTreeSet<Principal> = roots.iter().map(|m| (m.node, m.signing_key)).collect();
+    let mut queue: VecDeque<Principal> = admitted.iter().copied().collect();
+    let mut valid = BTreeSet::new();
+    while let Some(principal) = queue.pop_front() {
+        let Some(ids) = issued.get(&principal) else {
+            continue;
+        };
+        for id in ids {
+            if dismissed.contains(id) || valid.contains(id) {
                 continue;
             }
-            let statement = record.statement();
-            if admitted.contains(&(statement.issuer, statement.signing_key))
-                && cuts
-                    .iter()
-                    .all(|(target, retained)| *target != statement.issuer || retained.contains(id))
+            let statement = records[id].statement();
+            if cuts
+                .iter()
+                .any(|(target, retained)| *target == statement.issuer && !retained.contains(id))
             {
-                valid.insert(*id);
-                if let Action::Admit(member) = &statement.action {
-                    admitted.insert((member.node, member.signing_key));
-                }
+                continue;
+            }
+            valid.insert(*id);
+            if let Action::Admit(member) = &statement.action
+                && admitted.insert((member.node, member.signing_key))
+            {
+                queue.push_back((member.node, member.signing_key));
             }
         }
-        if valid.len() == before {
-            return (valid, admitted);
-        }
     }
+    (valid, admitted)
 }
 
 /// A rooted but unauthorized retirement stays a barrier until an independent
@@ -233,8 +248,26 @@ pub fn evaluate(
 }
 
 pub fn state(tx: &mut dyn Transaction) -> Result<Option<Membership>, Error> {
+    let records: Vec<Certificate> = tx
+        .membership_entries()?
+        .into_iter()
+        .map(|entry| entry.record)
+        .collect();
+    evaluate_log(tx, &records)
+}
+
+/// Evaluate a prospective log: the durable entries a caller read, or those
+/// entries plus candidate records in the same transaction. `apply` uses the
+/// latter to decide capacity before anything is appended, so a rejected record
+/// never leaves a partial log. When `apply` drops an over-budget non-evidence
+/// record it re-evaluates the records actually kept, so this state never
+/// reflects a record that was not appended.
+fn evaluate_log(
+    tx: &mut dyn Transaction,
+    records: &[Certificate],
+) -> Result<Option<Membership>, Error> {
     let Some(local) = tx.membership_identity()? else {
-        if !tx.membership_entries()?.is_empty()
+        if !records.is_empty()
             || tx.membership_root()?.is_some()
             || !tx.recovery_roots()?.is_empty()
         {
@@ -253,8 +286,8 @@ pub fn state(tx: &mut dyn Transaction) -> Result<Option<Membership>, Error> {
         return Err(Error::CorruptLog);
     }
     let Some(root) = tx.membership_root()? else {
-        for entry in tx.membership_entries()? {
-            verify(tx.identity().cluster, &entry.record)?;
+        for record in records {
+            verify(tx.identity().cluster, record)?;
         }
         return Ok(Some(Membership {
             nodes: [(own_member.node, Status::Unconfirmed)].into(),
@@ -272,11 +305,6 @@ pub fn state(tx: &mut dyn Transaction) -> Result<Option<Membership>, Error> {
     {
         return Err(Error::CorruptLog);
     }
-    let records: Vec<_> = tx
-        .membership_entries()?
-        .into_iter()
-        .map(|entry| entry.record)
-        .collect();
     let mut roots = vec![member.clone()];
     for recovery in tx.recovery_roots()? {
         verify(tx.identity().cluster, &recovery)?;
@@ -290,8 +318,8 @@ pub fn state(tx: &mut dyn Transaction) -> Result<Option<Membership>, Error> {
         };
         roots.push(recovery_member.clone());
     }
-    let mut result = evaluate(tx.identity().cluster, &roots, &records)?;
-    for record in &records {
+    let mut result = evaluate(tx.identity().cluster, &roots, records)?;
+    for record in records {
         if result.rooted.contains(&record.id())
             && let Action::Admit(candidate) = &record.statement().action
             && candidate.node == own_member.node
@@ -423,28 +451,244 @@ fn anchor_matches(certificate: Option<&Certificate>, member: &Member) -> bool {
     })
 }
 
-/// Bounds durable membership-log growth from a pinned but hostile peer.
+/// Distinct member identities admitted by confirmed Admit certificates that are
+/// not retired in the evaluated state.
+fn live_member_nodes(result: &Membership, certificates: &[Certificate]) -> BTreeSet<NodeId> {
+    certificates
+        .iter()
+        .filter(|certificate| result.confirmed.contains(&certificate.id()))
+        .filter_map(|certificate| match &certificate.statement().action {
+            Action::Admit(member)
+                if !matches!(result.nodes.get(&member.node), Some(Status::Retired)) =>
+            {
+                Some(member.node)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Live member identities grouped by the principal whose confirmed Admit
+/// certificate names them.
+fn live_members_by_issuer(
+    result: &Membership,
+    certificates: &[Certificate],
+) -> BTreeMap<Principal, BTreeSet<NodeId>> {
+    let mut issuers: BTreeMap<Principal, BTreeSet<NodeId>> = BTreeMap::new();
+    for certificate in certificates {
+        if !result.confirmed.contains(&certificate.id()) {
+            continue;
+        }
+        let statement = certificate.statement();
+        let Action::Admit(member) = &statement.action else {
+            continue;
+        };
+        if matches!(result.nodes.get(&member.node), Some(Status::Retired)) {
+            continue;
+        }
+        issuers
+            .entry((statement.issuer, statement.signing_key))
+            .or_default()
+            .insert(member.node);
+    }
+    issuers
+}
+
+/// Number of confirmed certificates contributed by each issuer principal, split
+/// into `(admit, control)` where control is Retire/Dismiss. Keeping the two
+/// quotas separate means an issuer that filled its admission quota can still
+/// retire or dismiss (revocation stays available).
+fn confirmed_by_issuer(
+    confirmed: &BTreeSet<CertificateId>,
+    certificates: &[Certificate],
+) -> BTreeMap<Principal, (usize, usize)> {
+    let mut counts: BTreeMap<Principal, (usize, usize)> = BTreeMap::new();
+    for certificate in certificates {
+        if confirmed.contains(&certificate.id()) {
+            let statement = certificate.statement();
+            let entry = counts
+                .entry((statement.issuer, statement.signing_key))
+                .or_default();
+            match &statement.action {
+                Action::Admit(_) => entry.0 += 1,
+                Action::Retire { .. } | Action::Dismiss { .. } => entry.1 += 1,
+            }
+        }
+    }
+    counts
+}
+
+/// Bounds durable membership effective state from hostile peers (AU-04).
+///
+/// Effective members are the distinct non-retired member identities admitted by
+/// confirmed Admit certificates. Counting identities rather than raw
+/// certificates means a peer cannot consume this budget with fresh nonces for
+/// the same member, and retiring a member frees its slot.
+///
+/// Retire and Dismiss never add a member identity, so they are not rejected when
+/// this budget is full. Revocation is the safety valve: a full budget must never
+/// stop an authorized issuer from retiring a compromised node.
 pub const MAX_MEMBERSHIP_CERTIFICATES: usize = 16_384;
+
+/// Upper bound on confirmed certificates one issuer principal may contribute per
+/// action class (Admit vs Retire/Dismiss). It caps log growth from duplicate
+/// nonces and self-issued records; the separate live-member quota below keeps
+/// one peer from exhausting the shared member budget.
+pub const MAX_CERTIFICATES_PER_ISSUER: usize = 4_096;
+
+/// Records that are not currently effective are retained because a dismissal or
+/// a late admission proof can make them effective, but they are not evidence.
+/// They get their own budget; overflow rejects the whole page (the contract
+/// forbids partial page acceptance) instead of silently dropping records, so
+/// receipt order cannot change state and an ACK never advances over a record
+/// that was not accepted.
+pub const MAX_UNROOTED_MEMBERSHIP_CERTIFICATES: usize = 16_384;
 
 /// The peer table is a routing projection; certificates remain the authority.
 pub fn apply(tx: &mut dyn Transaction, records: &[Certificate]) -> Result<Membership, Error> {
-    let mut known: BTreeSet<CertificateId> = tx
-        .membership_entries()?
-        .into_iter()
-        .map(|entry| entry.record.id())
+    apply_bounded(
+        tx,
+        records,
+        MAX_MEMBERSHIP_CERTIFICATES,
+        MAX_UNROOTED_MEMBERSHIP_CERTIFICATES,
+    )
+}
+
+/// Capacity policy for [`apply`]. The budgets are parameters only so a regression
+/// test can exercise the bound without a 16,384-certificate log; every production
+/// caller uses the constants above.
+///
+/// Checks:
+/// * distinct non-retired members stay within `max_effective`;
+/// * each issuer principal contributes at most `min(2 * max_effective,
+///   MAX_CERTIFICATES_PER_ISSUER)` confirmed Admit certificates and the same
+///   number of confirmed Retire/Dismiss certificates (the two quotas are
+///   separate, so a full admission quota never blocks revocation), and admits
+///   at most `max_effective / 2` live members;
+/// * non-effective records (existing plus new) stay within `max_unrooted`.
+///
+/// A page that exceeds any bound is rejected as a whole. Nothing is ever
+/// silently dropped, so all permutations of the same record set reach the same
+/// state and a failed page commits neither certificates nor the other
+/// side-effects of its transaction (including the cursor and ACK position).
+#[doc(hidden)]
+pub fn apply_bounded(
+    tx: &mut dyn Transaction,
+    records: &[Certificate],
+    max_effective: usize,
+    max_unrooted: usize,
+) -> Result<Membership, Error> {
+    let entries = tx.membership_entries()?;
+    let existing: Vec<Certificate> = entries.into_iter().map(|entry| entry.record).collect();
+    let mut known: BTreeSet<CertificateId> = existing
+        .iter()
+        .map(|certificate| certificate.id())
         .collect();
+    let mut candidates: Vec<Certificate> = Vec::new();
     for certificate in records {
         verify(tx.identity().cluster, certificate)?;
-        let id = certificate.id();
-        if !known.contains(&id) {
-            if known.len() >= MAX_MEMBERSHIP_CERTIFICATES {
-                return Err(Error::InvalidRequest);
-            }
-            known.insert(id);
+        if known.insert(certificate.id()) {
+            candidates.push(certificate.clone());
         }
+    }
+    let existing_state = evaluate_log(tx, &existing)?;
+    if candidates.is_empty() {
+        return existing_state.ok_or(Error::InvalidRequest);
+    }
+    let existing_state = existing_state.ok_or(Error::InvalidRequest)?;
+    let mut prospective = existing.clone();
+    prospective.extend(candidates.iter().cloned());
+    let prospect = evaluate_log(tx, &prospective)?.ok_or(Error::InvalidRequest)?;
+
+    let existing_live = live_member_nodes(&existing_state, &existing);
+    let prospect_live = live_member_nodes(&prospect, &prospective);
+    let existing_live_by_issuer = live_members_by_issuer(&existing_state, &existing);
+
+    // A candidate admission only counts against the member budget when it
+    // actually adds a live member. A Dismiss can unlock already-stored admission
+    // proofs (existing records, not candidates); excluding those keeps Dismiss
+    // accepted even at the member limit.
+    let mut new_live_candidates: BTreeSet<NodeId> = BTreeSet::new();
+    let mut new_live_by_issuer: BTreeMap<Principal, BTreeSet<NodeId>> = BTreeMap::new();
+    for certificate in &candidates {
+        if !prospect.confirmed.contains(&certificate.id()) {
+            continue;
+        }
+        let statement = certificate.statement();
+        let Action::Admit(member) = &statement.action else {
+            continue;
+        };
+        if matches!(prospect.nodes.get(&member.node), Some(Status::Retired)) {
+            continue;
+        }
+        if !existing_live.contains(&member.node) {
+            new_live_candidates.insert(member.node);
+        }
+        let issuer = (statement.issuer, statement.signing_key);
+        if !existing_live_by_issuer
+            .get(&issuer)
+            .is_some_and(|members| members.contains(&member.node))
+        {
+            new_live_by_issuer
+                .entry(issuer)
+                .or_default()
+                .insert(member.node);
+        }
+    }
+    let counted_members: BTreeSet<NodeId> = prospect_live
+        .iter()
+        .filter(|node| existing_live.contains(node) || new_live_candidates.contains(node))
+        .copied()
+        .collect();
+    if counted_members.len() > max_effective.max(existing_live.len()) {
+        return Err(Error::InvalidRequest);
+    }
+
+    let per_issuer_live = (max_effective / 2).clamp(1, MAX_CERTIFICATES_PER_ISSUER);
+    for (issuer, additions) in &new_live_by_issuer {
+        let existing_for_issuer = existing_live_by_issuer.get(issuer);
+        let kept_existing = existing_for_issuer.map_or(0, |members| {
+            members
+                .iter()
+                .filter(|node| prospect_live.contains(node))
+                .count()
+        });
+        let allowed = per_issuer_live.max(existing_for_issuer.map_or(0, BTreeSet::len));
+        if kept_existing + additions.len() > allowed {
+            return Err(Error::InvalidRequest);
+        }
+    }
+
+    let per_issuer_certificates = max_effective
+        .saturating_mul(2)
+        .clamp(1, MAX_CERTIFICATES_PER_ISSUER);
+    let existing_by_issuer = confirmed_by_issuer(&existing_state.confirmed, &existing);
+    let prospect_by_issuer = confirmed_by_issuer(&prospect.confirmed, &prospective);
+    for (issuer, &(admits, controls)) in &prospect_by_issuer {
+        let existing = existing_by_issuer.get(issuer).copied().unwrap_or((0, 0));
+        let allowed_admits = per_issuer_certificates.max(existing.0);
+        let allowed_controls = per_issuer_certificates.max(existing.1);
+        if admits > allowed_admits || controls > allowed_controls {
+            return Err(Error::InvalidRequest);
+        }
+    }
+
+    let existing_non_effective = existing
+        .iter()
+        .filter(|certificate| !prospect.confirmed.contains(&certificate.id()))
+        .count();
+    let new_non_effective = candidates
+        .iter()
+        .filter(|certificate| !prospect.confirmed.contains(&certificate.id()))
+        .count();
+    if existing_non_effective + new_non_effective > max_unrooted.max(existing_non_effective) {
+        return Err(Error::InvalidRequest);
+    }
+
+    for certificate in &candidates {
         tx.append_membership(certificate)?;
     }
-    let result = state(tx)?.ok_or(Error::InvalidRequest)?;
+    let result = prospect;
     pin_active_identities(tx, &result)?;
     for status in result.nodes.values() {
         if let Status::Active(member) = status {

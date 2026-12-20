@@ -35,22 +35,38 @@ import org.harmion.android.widget.HarmionWidget
 class KeepAliveService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var controller: NodeRuntimeController
+    private var acquired = false
 
     override fun onCreate() {
         super.onCreate()
         controller = (application as HarmionApplication).runtime
         controller.acquire()
+        acquired = true
         val notification = notification("ノードを起動しています…")
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            notification,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            } else {
-                0
-            },
-        )
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else {
+                    0
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Android 15 refuses a dataSync foreground service once the six-hour
+            // daily budget is exhausted, and throws
+            // ForegroundServiceStartNotAllowedException (an IllegalStateException)
+            // from startForeground itself. Letting it escape crashes the process,
+            // and the stored opt-in would make the next start crash again, so turn
+            // the mode off and stop.
+            RuntimeSettings.setKeepAlive(this, false)
+            RuntimeSettings.writeWidgetState(this, "停止中", 0)
+            releaseController()
+            stopSelf()
+            return
+        }
         scope.launch {
             if (!controller.ensureStarted()) {
                 stopSelf()
@@ -62,10 +78,39 @@ class KeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
+    /**
+     * Android 15 caps a `dataSync` foreground service at six hours per 24 hours.
+     * When the limit is reached the system calls this and kills the process with
+     * `RemoteServiceException` unless the service calls `stopSelf()` within a few
+     * seconds. Stop here and turn the opt-in off so Settings no longer claims an
+     * always-on mode the platform refuses to run.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopFromTimeout()
+    }
+
+    /** The API 34 `shortService` timeout uses the single-argument callback. */
+    override fun onTimeout(startId: Int) {
+        stopFromTimeout()
+    }
+
+    private fun stopFromTimeout() {
+        RuntimeSettings.setKeepAlive(this, false)
+        RuntimeSettings.writeWidgetState(this, "停止中", 0)
+        stopSelf()
+    }
+
     override fun onDestroy() {
         scope.cancel()
-        controller.release()
+        releaseController()
         super.onDestroy()
+    }
+
+    /** Release the runtime reference at most once, on either failure or destroy. */
+    private fun releaseController() {
+        if (!acquired) return
+        acquired = false
+        controller.release()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

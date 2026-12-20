@@ -128,6 +128,10 @@ pub struct SubscriptionCache {
     condition_key: [u8; 32],
     saved: Option<SavedSnapshot>,
     subscription: Option<Subscription>,
+    /// A `reset_required` notification whose replacement subscription could not
+    /// be created. The next call retries the subscription instead of treating
+    /// the empty slot as a usage error.
+    resubscribe: bool,
     /// A resumed checkpoint becomes a live snapshot once the node answers,
     /// even when the answer is `idle` (there are no changes to deliver).
     needs_publish: bool,
@@ -158,6 +162,7 @@ impl SubscriptionCache {
             condition_key,
             saved,
             subscription: None,
+            resubscribe: false,
             needs_publish: false,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
         })
@@ -208,14 +213,43 @@ impl SubscriptionCache {
     /// Applies one notification. Complete snapshots are persisted before they
     /// are returned to the caller. A reset starts a fresh subscription and
     /// leaves the previous stored snapshot untouched until its snapshot_end.
+    /// When that replacement subscription cannot be created, the cache stays
+    /// waiting for re-subscription and the next call retries it.
     pub async fn next(&mut self, client: &Client) -> Result<CacheNotification, Error> {
-        let mut subscription = self.subscription.take().ok_or(Error::InvalidRequest)?;
+        let Some(mut subscription) = self.subscription.take() else {
+            if !self.resubscribe {
+                return Err(Error::InvalidRequest);
+            }
+            // Retry the replacement subscription a previous reset could not
+            // create. The stored complete snapshot is still untouched.
+            return match client.subscribe(self.condition.clone()).await {
+                Ok(subscription) => {
+                    self.resubscribe = false;
+                    self.subscription = Some(subscription);
+                    self.needs_publish = false;
+                    Ok(CacheNotification::ResetRequired)
+                }
+                Err(error) => Err(error),
+            };
+        };
         let result = client.subscription_next(&mut subscription).await;
         match result {
             Ok(SubscriptionNotification::ResetRequired) => {
                 self.needs_publish = false;
-                self.subscription = Some(client.subscribe(self.condition.clone()).await?);
-                Ok(CacheNotification::ResetRequired)
+                match client.subscribe(self.condition.clone()).await {
+                    Ok(subscription) => {
+                        self.resubscribe = false;
+                        self.subscription = Some(subscription);
+                        Ok(CacheNotification::ResetRequired)
+                    }
+                    Err(error) => {
+                        // The reset already ended the old subscription. Keep the
+                        // stored snapshot and retry on the next call rather than
+                        // requiring an explicit subscribe() to recover.
+                        self.resubscribe = true;
+                        Err(error)
+                    }
+                }
             }
             Ok(SubscriptionNotification::SnapshotChunk) => {
                 self.needs_publish = false;
@@ -296,6 +330,7 @@ impl SubscriptionCache {
             let _ = client.unsubscribe(&mut subscription).await;
         }
         self.subscription = None;
+        self.resubscribe = false;
         self.needs_publish = false;
         let _guard = CACHE_WRITES.lock().expect("cache write lock");
         let mut active = ACTIVE_SCOPES.lock().expect("active cache scopes");
@@ -597,7 +632,7 @@ mod tests {
     use super::*;
     use crate::protocol::query::Condition;
     use serde_json::json;
-    use std::path::PathBuf;
+    use std::{path::PathBuf, sync::Arc};
 
     fn temp_dir() -> PathBuf {
         let nanos = SystemTime::now()
@@ -618,6 +653,22 @@ mod tests {
 
     fn condition() -> Condition {
         Condition::Kind("capture".to_owned())
+    }
+
+    /// A client whose transport never connects, so `subscribe` always fails.
+    fn failing_client() -> Client {
+        let tls = rustls::ClientConfig::builder_with_provider(crate::crypto_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        Client {
+            endpoint: "127.0.0.1:0".parse().unwrap(),
+            certificate: Vec::new(),
+            credential: [0; 32],
+            tls: Arc::new(tls),
+            token_format: protocol::TokenFormat::V1,
+        }
     }
 
     fn view(body: &str) -> Value {
@@ -897,6 +948,50 @@ mod tests {
         .unwrap();
         assert_ne!(first.path, second.path);
         assert_ne!(first.path, third.path);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    /// A reset whose replacement subscription cannot be created must stay
+    /// recoverable: the next call retries the subscription instead of failing
+    /// as a usage error, and the last complete snapshot is kept.
+    #[tokio::test]
+    async fn failed_resubscribe_is_retried_instead_of_becoming_a_usage_error() {
+        let directory = temp_dir();
+        let cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: checkpoint([(ContentId([7; 32]), view("one"))].into()),
+        };
+        write_snapshot(
+            &cache.directory,
+            &cache.path,
+            &cache.principal,
+            cache.condition_key,
+            &saved,
+        )
+        .unwrap();
+        let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        // An already reset subscription makes `subscription_next` report
+        // `ResetRequired` without a round trip; the replacement `subscribe`
+        // then fails against the dead endpoint.
+        cache.subscription = Some(Subscription::reset_for_test());
+        let client = failing_client();
+        assert!(cache.next(&client).await.is_err());
+        assert!(cache.resubscribe);
+        assert!(cache.subscription.is_none());
+
+        // Without the retry state this second call would return
+        // `Error::InvalidRequest`, which reads as a usage error and is
+        // unrecoverable without an explicit `subscribe()`.
+        let error = match cache.next(&client).await {
+            Err(error) => error,
+            Ok(_) => panic!("the retry must report the subscribe failure"),
+        };
+        assert!(!matches!(error, Error::InvalidRequest));
+
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.state, SubscriptionCacheState::Ready);
+        assert_eq!(snapshot.contents[&ContentId([7; 32])], view("one"));
         let _ = fs::remove_dir_all(directory);
     }
 }

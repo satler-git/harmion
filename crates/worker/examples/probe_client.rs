@@ -13,6 +13,7 @@ use harmion_protocol::{
 use std::{
     io::{Read, Write},
     net::TcpStream,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 const CLUSTER: ClusterId = ClusterId([1; 32]);
@@ -31,6 +32,26 @@ fn signer(n: u8) -> MembershipSigner {
 }
 fn node(n: u8) -> NodeId {
     NodeId([n; 32])
+}
+/// The v2 freshness rule requires a fresh client nonce per attempt. The DO
+/// challenge store keeps a consumed row as a reusable slot, so reusing one is
+/// answered with ChallengeUnavailable instead of a new challenge. The process
+/// random state keeps nonces unique across probe restarts too.
+fn next_nonce() -> [u8; 32] {
+    use std::hash::{BuildHasher, Hasher};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static STATE: std::sync::OnceLock<std::collections::hash_map::RandomState> =
+        std::sync::OnceLock::new();
+    let state = STATE.get_or_init(std::collections::hash_map::RandomState::new);
+    let index = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut nonce = [0u8; 32];
+    for (chunk, slot) in nonce.chunks_mut(8).enumerate() {
+        let mut hasher = state.build_hasher();
+        hasher.write_u64(index);
+        hasher.write_usize(chunk);
+        slot.copy_from_slice(&hasher.finish().to_be_bytes());
+    }
+    nonce
 }
 fn member(n: u8) -> Member {
     Member {
@@ -189,7 +210,7 @@ fn exchange(
     };
     let commitment = Commitment::from_request(&inner).unwrap();
     let request = client
-        .sign_challenge_request(common.clone(), [4; 32], commitment.clone())
+        .sign_challenge_request(common.clone(), next_nonce(), commitment.clone())
         .unwrap_or_else(|error| {
             panic!(
                 "sign challenge failed: inner_len={} class={:?} error={error:?} command={command_debug}",

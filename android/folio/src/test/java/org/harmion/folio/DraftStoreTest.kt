@@ -2,6 +2,7 @@ package org.harmion.folio
 
 import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -90,10 +91,22 @@ class DraftStoreTest {
     @Test
     fun `an older write cannot replace a newer body`() {
         val store = store()
+        // A store that has read its directory applies the seq guard.
+        store.loadAll()
         store.save(draft("a", "new", seq = 2))
         store.save(draft("a", "old", seq = 1))
 
         assertEquals("new", store.loadAll()["a"]?.body)
+    }
+
+    @Test
+    fun `a store that has not loaded never replaces an existing draft`() {
+        store().apply { loadAll() }.save(draft("a", "disk", seq = 1))
+        // A fresh store that has not read the directory must keep the on-disk
+        // draft, even for a body with a higher seq.
+        val unloaded = store()
+        assertFalse(unloaded.save(draft("a", "memory", seq = 5)))
+        assertEquals("disk", unloaded.loadAll()["a"]?.body)
     }
 
     @Test

@@ -57,6 +57,34 @@ pub(crate) fn retry_due_micros(
     Some(due.min(now_micros.saturating_add(MAX_BACKOFF_MICROS)))
 }
 
+/// Earliest time a peer restored from persistence is worth attempting, in Unix
+/// microseconds, or `None` when it is due at once.
+///
+/// A cold start has no in-memory schedule, so a restart may have left unsynced
+/// local changes with nothing to pace them. Only a persisted reachability
+/// failure earns a restored backoff: a peer that just failed must not be retried
+/// on every restart. A peer whose last round completed, or failed for a reason
+/// that is not reachability, is due immediately so the startup round can carry
+/// those local changes. Unlike [`retry_due_micros`], a successful observation
+/// never delays the first attempt.
+pub(crate) fn restore_due_micros(
+    failure: Option<&harmion_node::sync_status::Failure>,
+    interval_micros: i64,
+    now_micros: i64,
+) -> Option<i64> {
+    let failure = failure.filter(|failure| is_reachability(&failure.code))?;
+    let cooldown = interval_micros.saturating_mul(2).min(MAX_BACKOFF_MICROS);
+    // A clock that moved backwards can leave a timestamp in the future. Never
+    // skip a peer for longer than the backoff cap, and never build an `Instant`
+    // far enough ahead to overflow.
+    Some(
+        failure
+            .attempted_at
+            .saturating_add(cooldown)
+            .min(now_micros.saturating_add(MAX_BACKOFF_MICROS)),
+    )
+}
+
 /// Whether an automatic round may attempt this peer now.
 pub(crate) fn peer_is_due(
     tx: &mut dyn Transaction,
@@ -97,7 +125,13 @@ impl SyncSchedule {
     }
 
     /// Restores persisted retry state after a cold start. Without this a new
-    /// runtime immediately retries every peer, including one that just failed.
+    /// runtime immediately retries a peer that just failed.
+    ///
+    /// A `due_at` in the future is a restored backoff and is honoured. `None`,
+    /// or a time already past, means the peer is due at once: a cold start must
+    /// be able to carry unsynced local changes even when the last round
+    /// completed recently. See [`restore_due_micros`] for which peers get a
+    /// backoff.
     pub(super) fn seed(
         &mut self,
         entries: impl IntoIterator<Item = (NodeId, Option<i64>, bool)>,

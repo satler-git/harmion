@@ -1,11 +1,67 @@
 use super::codec::{fixed, host_error, nonnegative, small, value};
 use super::transaction::WorkerTransaction;
-use crate::sql::SqlValue;
+use crate::sql::{SqlTransaction, SqlValue};
 use harmion_domain::NodeId;
 use harmion_node::{
     Error,
     storage::{OriginalScan, OriginalStream},
 };
+
+/// Staging rows a peer abandons by never sending the final chunk are reclaimed
+/// after this many seconds. A live transfer refreshes the stamp on every part.
+const STAGING_TTL_SECONDS: i64 = 15 * 60;
+/// `meta` key prefix for the per-sender staging stamp. The sender bytes are
+/// hex-encoded by SQLite's `hex()` so the key stays a text key and the
+/// reclamation join matches the same spelling.
+const STAGING_KEY_PREFIX: &str = "original_incoming/";
+
+/// Reclaims abandoned `original_incoming` staging rows: those whose sender has
+/// no fresh stamp, including orphans left by a crash before the stamp was
+/// written. Runs inside a transaction, so a peer cannot hold bytes forever.
+pub(super) fn reclaim_staging(sql: &mut dyn SqlTransaction) -> Result<(), Error> {
+    let prefix = SqlValue::Text(STAGING_KEY_PREFIX.to_owned());
+    sql.execute(
+        "DELETE FROM original_incoming WHERE NOT EXISTS (
+             SELECT 1 FROM meta
+             WHERE meta.key = ? || hex(original_incoming.sender)
+               AND CAST(meta.value AS INTEGER) >= CAST(strftime('%s','now') AS INTEGER) - ?
+         )",
+        &[prefix.clone(), SqlValue::Int(STAGING_TTL_SECONDS)],
+    )
+    .map_err(host_error)?;
+    sql.execute(
+        "DELETE FROM meta WHERE key GLOB ? || '*'
+           AND CAST(value AS INTEGER) < CAST(strftime('%s','now') AS INTEGER) - ?",
+        &[prefix, SqlValue::Int(STAGING_TTL_SECONDS)],
+    )
+    .map_err(host_error)?;
+    Ok(())
+}
+
+fn mark_staging(sql: &mut dyn SqlTransaction, sender: &[u8]) -> Result<(), Error> {
+    sql.execute(
+        "INSERT OR REPLACE INTO meta(key,value)
+         VALUES (? || hex(?), CAST(strftime('%s','now') AS INTEGER))",
+        &[
+            SqlValue::Text(STAGING_KEY_PREFIX.to_owned()),
+            SqlValue::Blob(sender.to_vec()),
+        ],
+    )
+    .map_err(host_error)?;
+    Ok(())
+}
+
+fn clear_staging(sql: &mut dyn SqlTransaction, sender: &[u8]) -> Result<(), Error> {
+    sql.execute(
+        "DELETE FROM meta WHERE key = ? || hex(?)",
+        &[
+            SqlValue::Text(STAGING_KEY_PREFIX.to_owned()),
+            SqlValue::Blob(sender.to_vec()),
+        ],
+    )
+    .map_err(host_error)?;
+    Ok(())
+}
 
 impl WorkerTransaction<'_> {
     pub(super) fn original_scan(&mut self, peer: NodeId) -> Result<OriginalScan, Error> {
@@ -75,6 +131,9 @@ impl WorkerTransaction<'_> {
     ) -> Result<Option<Vec<u8>>, Error> {
         let sender = SqlValue::Blob(stream.storage_key());
         let hash = SqlValue::Blob(hash.to_vec());
+        // Opportunistic reclamation: repeated or abandoned staging attempts
+        // cannot grow the staging set without bound.
+        reclaim_staging(self.sql)?;
         if part == 0 {
             self.sql
                 .execute(
@@ -94,6 +153,7 @@ impl WorkerTransaction<'_> {
                 ],
             )
             .map_err(host_error)?;
+        mark_staging(self.sql, &stream.storage_key())?;
         if !last {
             return Ok(None);
         }
@@ -111,6 +171,7 @@ impl WorkerTransaction<'_> {
         self.sql
             .execute("DELETE FROM original_incoming WHERE sender=?", &[sender])
             .map_err(host_error)?;
+        clear_staging(self.sql, &stream.storage_key())?;
         Ok(Some(original))
     }
     pub(super) fn has_original(&mut self, hash: &[u8; 32]) -> Result<bool, Error> {

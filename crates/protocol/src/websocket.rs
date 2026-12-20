@@ -150,7 +150,12 @@ pub fn parse_frame(
             if buffer.len() < 4 {
                 return Ok(None);
             }
-            (u16::from_be_bytes([buffer[2], buffer[3]]) as usize, 4)
+            let length = u16::from_be_bytes([buffer[2], buffer[3]]);
+            // RFC 6455 §5.2: a 16-bit length is only allowed from 126 up.
+            if length < 126 {
+                return Err(CodecError::InvalidFieldValue);
+            }
+            (length as usize, 4)
         }
         _ => {
             if buffer.len() < 10 {
@@ -161,6 +166,10 @@ pub fn parse_frame(
                     .try_into()
                     .map_err(|_| CodecError::InvalidFieldValue)?,
             );
+            // RFC 6455 §5.2: a 64-bit length is only allowed from 65536 up.
+            if length < 65_536 {
+                return Err(CodecError::InvalidFieldValue);
+            }
             if length > MAX_FRAME_PAYLOAD as u64 {
                 return Err(CodecError::TooLarge);
             }
@@ -284,6 +293,47 @@ mod tests {
         assert_eq!(
             parse_frame(&[0x01, 0x00], false).unwrap(),
             Some((Frame::new(false, Opcode::Text, Vec::new()), 2))
+        );
+    }
+
+    #[test]
+    fn non_minimal_length_encodings_are_rejected() {
+        // RFC 6455 §5.2 requires the shortest encoding of the payload length.
+        let mut short_u16 = vec![0x82, 0x7e, 0x00, 0x7d];
+        short_u16.extend_from_slice(&[0; 125]);
+        assert_eq!(
+            parse_frame(&short_u16, false),
+            Err(CodecError::InvalidFieldValue)
+        );
+
+        let mut short_u64 = vec![0x82, 0x7f];
+        short_u64.extend_from_slice(&(u16::MAX as u64).to_be_bytes());
+        short_u64.extend_from_slice(&[0; u16::MAX as usize]);
+        assert_eq!(
+            parse_frame(&short_u64, false),
+            Err(CodecError::InvalidFieldValue)
+        );
+
+        // The shortest encodings of the same lengths still parse.
+        let mut min_u16 = vec![0x82, 0x7e, 0x00, 0x7e];
+        min_u16.extend_from_slice(&[0; 126]);
+        assert_eq!(
+            parse_frame(&min_u16, false).unwrap(),
+            Some((
+                Frame::new(true, Opcode::Binary, vec![0; 126]),
+                min_u16.len()
+            ))
+        );
+
+        let mut min_u64 = vec![0x82, 0x7f];
+        min_u64.extend_from_slice(&65_536u64.to_be_bytes());
+        min_u64.extend_from_slice(&[0; 65_536]);
+        assert_eq!(
+            parse_frame(&min_u64, false).unwrap(),
+            Some((
+                Frame::new(true, Opcode::Binary, vec![0; 65_536]),
+                min_u64.len()
+            ))
         );
     }
 

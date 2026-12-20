@@ -59,10 +59,9 @@ impl Notified {
         let Ok(bytes) = serde_json::to_vec(self) else {
             return;
         };
-        let temporary = path.with_extension("tmp");
-        if std::fs::write(&temporary, bytes).is_ok() {
-            let _ = std::fs::rename(&temporary, &path);
-        }
+        // A unique, private temporary plus rename, so a crash cannot leave half
+        // a file and two writers cannot share a temporary name.
+        let _ = crate::persistence::write_private_file(&path, &bytes);
     }
 }
 

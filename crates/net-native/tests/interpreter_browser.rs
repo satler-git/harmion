@@ -10,7 +10,7 @@ use harmion_protocol::websocket::{Frame, Opcode, encode_frame, parse_frame};
 use harmion_protocol::{self as protocol, *};
 use harmion_store_sqlite::SqliteStore;
 use http_body_util::Full;
-use hyper::{Request, header, upgrade::Upgraded};
+use hyper::{Request, StatusCode, header, upgrade::Upgraded};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde_json::{Value as Json, json};
@@ -47,7 +47,7 @@ impl BrowserProvider {
             .add(rustls::pki_types::CertificateDer::from(root.to_vec()))
             .unwrap();
         let config = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            harmion_net_native::crypto_provider().into(),
         )
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -68,6 +68,9 @@ impl BrowserProvider {
             .method(hyper::Method::GET)
             .uri(path)
             .header(header::HOST, format!("{host}:{port}"))
+            // A browser always sends the Origin of the page that opened the
+            // socket; the OAuth origin must accept its own loopback origin.
+            .header(header::ORIGIN, format!("https://{host}:{port}"))
             .header(header::UPGRADE, "websocket")
             .header(header::CONNECTION, "Upgrade")
             .header(header::SEC_WEBSOCKET_VERSION, "13")
@@ -128,6 +131,54 @@ impl BrowserProvider {
         .await
         .unwrap()
     }
+}
+
+/// Send a raw Provider WebSocket handshake and return the response status.
+async fn provider_handshake_status(url: &str, root: &[u8], origin: Option<&str>) -> StatusCode {
+    let parsed = url::Url::parse(url).unwrap();
+    let host = parsed.host_str().unwrap().to_owned();
+    let port = parsed.port().unwrap();
+    let path = format!("{}?{}", parsed.path(), parsed.query().unwrap_or(""));
+    let tcp = TcpStream::connect((host.as_str(), port)).await.unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(root.to_vec()))
+        .unwrap();
+    let config =
+        rustls::ClientConfig::builder_with_provider(harmion_net_native::crypto_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    let tls = TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from(host.clone()).unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    let connection = tokio::spawn(async move {
+        let _ = connection.with_upgrades().await;
+    });
+    let key = base64::engine::general_purpose::STANDARD.encode([7u8; 16]);
+    let mut builder = Request::builder()
+        .method(hyper::Method::GET)
+        .uri(path)
+        .header(header::HOST, format!("{host}:{port}"))
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, key);
+    if let Some(origin) = origin {
+        builder = builder.header(header::ORIGIN, origin);
+    }
+    let response = sender
+        .send_request(builder.body(Full::new(Bytes::new())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    connection.abort();
+    status
 }
 
 #[tokio::test]
@@ -239,6 +290,12 @@ async fn browser_ticket_connects_provider_over_oauth_origin() {
         .await
         .unwrap();
     let url = ticket["websocket_url"].as_str().unwrap().to_owned();
+    // AU-34: a WebSocket is not subject to CORS, so a non-loopback web origin
+    // must be refused before the single-use ticket is spent.
+    assert_eq!(
+        provider_handshake_status(&url, &browser_root, Some("http://example.com")).await,
+        StatusCode::BAD_REQUEST
+    );
     let mut provider = BrowserProvider::connect(&url, &browser_root, &provider_id).await;
     let attached = provider.read_json().await;
     assert_eq!(attached["result"]["ok"], true);

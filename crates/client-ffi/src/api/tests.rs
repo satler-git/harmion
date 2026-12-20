@@ -1,5 +1,38 @@
 use super::*;
 
+fn test_subscription() -> Subscription {
+    Subscription::from_checkpoint(harmion_client::SubscriptionCheckpoint {
+        id: harmion_protocol::subscription::SubscriptionId([0; 32]),
+        cursor: harmion_protocol::subscription::ResumeCursor([0; 32]),
+        sequence: 0,
+        contents: BTreeMap::new(),
+    })
+    .expect("an empty checkpoint is a valid subscription")
+}
+
+#[test]
+fn unsubscribe_during_a_blocking_next_is_not_resurrected() {
+    let mut registry = SubscriptionRegistry::default();
+    registry.subscriptions.insert(1, test_subscription());
+    // `subscription_next` takes the state before it blocks.
+    let state = registry.take(1).expect("subscription is live");
+    // `unsubscribe` runs while the native call is still blocked.
+    assert!(registry.take(1).is_none());
+    registry.cancelled.insert(1);
+    // The call returns: the tombstone wins and the state is handed back so the
+    // caller can unsubscribe it instead of reinserting it.
+    assert!(registry.put_back(1, state).is_some());
+    assert!(registry.subscriptions.is_empty());
+    assert!(registry.cancelled.is_empty());
+}
+
+#[test]
+fn client_handle_table_has_a_limit() {
+    assert!(!at_client_capacity(0));
+    assert!(!at_client_capacity(MAX_CLIENTS - 1));
+    assert!(at_client_capacity(MAX_CLIENTS));
+}
+
 #[test]
 fn unknown_handles_and_bad_inputs_are_json_errors() {
     assert_eq!(

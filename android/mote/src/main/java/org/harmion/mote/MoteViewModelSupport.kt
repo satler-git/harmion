@@ -61,5 +61,38 @@ internal fun mutationFailure(error: Exception, create: Boolean): String = when {
 }
 
 internal const val MAX_DRAFT_CHARS = 1024 * 1024
+
+/**
+ * A draft is embedded in the encoded save request, which [boundedRequest] caps
+ * at [MAX_REQUEST_BYTES]. Cap the body's UTF-8 bytes below that so the composer
+ * rejects text the node would refuse; the difference leaves room for the JSON
+ * keys, token and string escaping around the body.
+ */
+internal const val MAX_DRAFT_BYTES = MAX_REQUEST_BYTES - 16 * 1024
+
+/** Whether the composer must refuse [body]: too many characters or too many bytes. */
+internal fun draftTooLong(body: String): Boolean {
+    if (body.length > MAX_DRAFT_CHARS) return true
+    // A UTF-8 character is at most 6 escaped bytes, so a shorter body cannot
+    // exceed the byte cap; the encoding stays off the keystroke path for normal
+    // text. The encoded length is measured, not the raw one, so it matches the
+    // encoded request that boundedRequest checks.
+    if (body.length <= MAX_DRAFT_BYTES / 6) return false
+    return org.json.JSONObject.quote(body).toByteArray(Charsets.UTF_8).size > MAX_DRAFT_BYTES
+}
+
+/**
+ * Whether [MoteViewModel.onCleared] must write the short draft. The draft has to
+ * have been read from the journal first ([available]); otherwise the empty
+ * in-memory draft would replace a journal that was never loaded. A frozen
+ * request is already durable and must not be overwritten by the body on screen.
+ */
+internal fun draftFlushNeeded(
+    available: Boolean,
+    frozen: Boolean,
+    draft: CaptureDraft,
+    onDisk: CaptureDraft?,
+): Boolean = available && !frozen && draft != onDisk
+
 internal const val SEARCH_DEBOUNCE_MS = 120L
 internal val connectionErrorCodes = setOf("not_authorized", "http_401", "oauth_invalid_grant", "node_unavailable", "reauthorize")

@@ -44,6 +44,7 @@ import com.journeyapps.barcodescanner.ScanContract
 import kotlinx.coroutines.launch
 import org.harmion.android.HarmionApplication
 import org.harmion.android.core.NodeRuntimeController
+import org.harmion.android.core.runCatchingCancellable
 import org.harmion.android.ui.theme.HarmionSuccess
 import org.harmion.sdk.Hex
 import org.json.JSONObject
@@ -104,7 +105,7 @@ fun PeersScreen(controller: NodeRuntimeController) {
     fun reload() {
         loading = true
         scope.launch {
-            runCatching {
+            runCatchingCancellable {
                 loadPeersData(controller)
             }.onSuccess { data ->
                 members = data.members
@@ -136,7 +137,7 @@ fun PeersScreen(controller: NodeRuntimeController) {
         retireError = null
         scope.launch {
             val result =
-                runCatching {
+                runCatchingCancellable {
                     callOwnerOperation(controller, application, currentActivity, "retire", body)
                 }
             busy = false
@@ -162,7 +163,7 @@ fun PeersScreen(controller: NodeRuntimeController) {
         resolveError = null
         scope.launch {
             val result =
-                runCatching {
+                runCatchingCancellable {
                     callOwnerOperation(
                         controller,
                         application,
@@ -431,7 +432,7 @@ fun PeersScreen(controller: NodeRuntimeController) {
                 approvalBusy = true
                 approvalError = null
                 scope.launch {
-                    runCatching {
+                    runCatchingCancellable {
                         approveNodeRequest(controller, application, activity, bytes)
                     }.onSuccess {
                         approvalOpen = false

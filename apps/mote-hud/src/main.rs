@@ -161,7 +161,9 @@ fn main() {
                 if !connect_or_start() {
                     std::process::exit(1);
                 }
-                send(&format!("open {id}"));
+                if !send(&format!("open {id}")) {
+                    std::process::exit(1);
+                }
                 return;
             }
             "open"
@@ -177,5 +179,7 @@ fn main() {
     if !connect_or_start() {
         std::process::exit(1);
     }
-    send(command);
+    if !send(command) {
+        std::process::exit(1);
+    }
 }

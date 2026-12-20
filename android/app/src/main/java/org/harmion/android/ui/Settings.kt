@@ -77,6 +77,7 @@ import org.harmion.android.core.NetworkRule
 import org.harmion.android.core.NodeRuntimeController
 import org.harmion.android.core.PolicyEvaluator
 import org.harmion.android.core.RuntimeSettings
+import org.harmion.android.core.runCatchingCancellable
 import org.harmion.android.core.SyncBlockCode
 import org.harmion.android.core.SyncScheduler
 import org.harmion.android.core.SyncSettings
@@ -113,12 +114,16 @@ fun SettingsScreen(controller: NodeRuntimeController, policy: PolicyEvaluator) {
     LaunchedEffect(settings) {
         while (true) {
             evaluation = policy.evaluate()
+            // The platform can stop always-on mode on its own (dataSync
+            // timeout); re-read the stored opt-in so the switch cannot claim a
+            // mode that is no longer running.
+            keepAlive = RuntimeSettings.keepAlive(context)
             kotlinx.coroutines.delay(30_000)
         }
     }
 
     LaunchedEffect(Unit) {
-        identifiers = runCatching { controller.identifiers() }.getOrNull()
+        identifiers = runCatchingCancellable { controller.identifiers() }.getOrNull()
     }
 
     LazyColumn(
@@ -221,11 +226,15 @@ fun SettingsScreen(controller: NodeRuntimeController, policy: PolicyEvaluator) {
                     subtitle = "通知に状態を表示",
                     checked = keepAlive,
                     onCheckedChange = { enabled ->
-                        keepAlive = enabled
-                        RuntimeSettings.setKeepAlive(context, enabled)
                         if (enabled) {
-                            RuntimeSettings.startKeepAlive(context)
+                            // The platform can refuse a dataSync foreground
+                            // service (Android 15 budget); reflect that instead
+                            // of showing the switch as on.
+                            RuntimeSettings.setKeepAlive(context, true)
+                            keepAlive = RuntimeSettings.startKeepAlive(context)
                         } else {
+                            RuntimeSettings.setKeepAlive(context, false)
+                            keepAlive = false
                             RuntimeSettings.stopKeepAlive(context)
                         }
                     },
@@ -315,7 +324,7 @@ private fun OwnerSection(controller: NodeRuntimeController) {
 
     LaunchedEffect(ownerEnrolled) {
         val status =
-            runCatching {
+            runCatchingCancellable {
                 withContext(Dispatchers.IO) {
                     val admin = controller.adminClient()
                     try {
@@ -475,7 +484,7 @@ private fun OwnerSection(controller: NodeRuntimeController) {
                             ownerBusy = true
                             ownerError = null
                             scope.launch {
-                                runCatching {
+                                runCatchingCancellable {
                                     val seed = Hex.encode(ByteArray(32).also { SecureRandom().nextBytes(it) })
                                     val key = controller.ownerPublicKey(seed)
                                     val publicKey = key.getString("public_key")
@@ -541,7 +550,7 @@ private fun OwnerSection(controller: NodeRuntimeController) {
                         recoverError = null
                         scope.launch {
                             var serverRotated = false
-                            runCatching {
+                            runCatchingCancellable {
                                 val seed = Hex.encode(ByteArray(32).also { SecureRandom().nextBytes(it) })
                                 val key = controller.ownerPublicKey(seed)
                                 val publicKey = key.getString("public_key")
@@ -610,7 +619,7 @@ private fun OwnerSection(controller: NodeRuntimeController) {
                         reissueBusy = true
                         reissueError = null
                         scope.launch {
-                            runCatching {
+                            runCatchingCancellable {
                                 withContext(Dispatchers.IO) {
                                     val admin = controller.adminClient()
                                     try {

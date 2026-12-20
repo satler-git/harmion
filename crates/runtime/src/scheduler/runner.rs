@@ -1,7 +1,7 @@
 use super::{
     failures::{failure_code, is_reachability, retrying_of},
     policy::{SyncControl, SyncGate, SyncTrigger},
-    schedule::{AUTO_SYNC_DEADLINE, SyncSchedule, retry_due_micros},
+    schedule::{AUTO_SYNC_DEADLINE, SyncSchedule, restore_due_micros},
     state::SchedulerState,
 };
 use harmion_net_native::{SharedStore, SystemHost, sync};
@@ -49,23 +49,20 @@ impl Scheduler {
         let seed_now = SystemHost.now_micros();
         // A cold start must not retry a peer that just failed. The runtime is
         // stopped between background wakes, so the in-memory schedule alone is
-        // reset every thirty minutes.
+        // reset every thirty minutes. Only a persisted reachability failure
+        // restores a backoff; a peer whose last round completed (or failed for a
+        // reason other than reachability) is due at once, because the restart
+        // may have left unsynced local changes with no schedule to pace them.
         let seed = store
             .run(move |s| {
                 s.transaction(|tx| {
                     let mut entries = Vec::new();
                     for peer in tx.peers()? {
                         let failure = tx.sync_failure(peer.node)?;
-                        let observation = tx.sync_observation(peer.node)?;
                         let failed = failure
                             .as_ref()
                             .is_some_and(|failure| is_reachability(&failure.code));
-                        let due = retry_due_micros(
-                            failure.as_ref(),
-                            observation.as_ref(),
-                            interval_micros,
-                            seed_now,
-                        );
+                        let due = restore_due_micros(failure.as_ref(), interval_micros, seed_now);
                         entries.push((peer.node, due, failed));
                     }
                     Ok(entries)

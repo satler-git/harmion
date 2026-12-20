@@ -2,6 +2,7 @@
 //! FFI converts them to UTF-16 for Kotlin.
 
 use crate::Edit;
+use crate::document::indent_columns;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineEditItem {
@@ -23,16 +24,24 @@ fn line_end_at(text: &str, line_start: usize) -> usize {
     text[at..].find('\n').map_or(text.len(), |index| at + index)
 }
 
+/// Leading indentation width in columns. Shares the tab width with the block
+/// parser so the outline and the renderer agree on nesting.
 fn leading_width(line: &str) -> usize {
-    let mut width = 0;
-    for ch in line.chars() {
-        match ch {
-            ' ' => width += 1,
-            '\t' => width += 4,
-            _ => return width,
-        }
+    indent_columns(line)
+}
+
+/// The span of the line after `at`, or `None` when `at` or the next line's
+/// start is not a character boundary. Callers may pass an arbitrary byte
+/// offset, so the slice must never split a character.
+fn next_line_span(text: &str, at: usize) -> Option<(usize, usize)> {
+    if !text.is_char_boundary(at) {
+        return None;
     }
-    width
+    let next_start = at.checked_add(1)?;
+    if !text.is_char_boundary(next_start) {
+        return None;
+    }
+    Some((next_start, line_end_at(text, next_start)))
 }
 
 fn outline_prefix(line: &str) -> Option<(usize, usize, bool)> {
@@ -86,8 +95,9 @@ pub fn outline_subtree_end(text: &str, item: &OutlineEditItem) -> usize {
     let mut at = item.end;
     let mut subtree_end = item.end;
     while at < text.len() {
-        let next_start = at + 1;
-        let next_end = line_end_at(text, next_start);
+        let Some((next_start, next_end)) = next_line_span(text, at) else {
+            break;
+        };
         let line = &text[next_start..next_end];
         if line.trim().is_empty() {
             at = next_end;
@@ -106,8 +116,9 @@ pub fn outline_subtree_end(text: &str, item: &OutlineEditItem) -> usize {
 pub fn outline_has_children(text: &str, item: &OutlineEditItem) -> bool {
     let mut at = item.end;
     while at < text.len() {
-        let next_start = at + 1;
-        let next_end = line_end_at(text, next_start);
+        let Some((next_start, next_end)) = next_line_span(text, at) else {
+            return false;
+        };
         let line = &text[next_start..next_end];
         if !line.trim().is_empty() {
             return leading_width(line) > item.indent;
@@ -408,5 +419,32 @@ mod tests {
         assert!(tap_on_outline_marker(text, 0).is_some());
         assert!(tap_on_outline_marker(text, 2).is_none());
         assert_eq!(line_index_of("a\nb\nc", 4), 2);
+    }
+
+    #[test]
+    fn an_offset_that_splits_a_character_does_not_panic() {
+        // `end` points at the start of `é`, so `end + 1` is inside it. The
+        // walk must stop instead of slicing the text there.
+        let text = "aé\n";
+        let item = OutlineEditItem {
+            start: 0,
+            end: 1,
+            indent: 0,
+            marker_start: 0,
+            content_start: 0,
+            ordered: false,
+        };
+        assert!(!outline_has_children(text, &item));
+        assert_eq!(outline_subtree_end(text, &item), 1);
+        assert!(fold_range(text, &item).is_none());
+    }
+
+    #[test]
+    fn tabs_use_the_block_parser_width() {
+        // A tab is two columns, the same unit as the two-space list indent.
+        let text = "\t- a\n  - b";
+        let item = outline_item_at(text, 0).unwrap();
+        assert_eq!(item.indent, 2);
+        assert!(!outline_has_children(text, &item));
     }
 }

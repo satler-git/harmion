@@ -99,7 +99,14 @@ impl Subscriptions {
         let (id, session, cursor) = store.transaction(|tx| {
             let app = authenticate(tx, credential, now)?.app;
             let read = app.grants.read.as_ref().ok_or(Error::Forbidden)?;
-            if self.sessions.len() >= MAX_SUBSCRIPTIONS {
+            // The subscription budget is per App: one App must not consume the
+            // sessions another App needs (AU-29).
+            let app_sessions = self
+                .sessions
+                .values()
+                .filter(|session| session.app == app.id)
+                .count();
+            if app_sessions >= MAX_SUBSCRIPTIONS {
                 return Err(Error::SubscriptionCapacity);
             }
             let id = SubscriptionId(host.random_bytes()?);

@@ -356,26 +356,26 @@ internal fun FolioViewModel.scheduleSearch(query: String) {
 
 internal fun FolioViewModel.setDailyTemplate(id: String?) {
     settingsStore.setDailyTemplate(id)
-    _state.value = _state.value.copy(dailyTemplateId = id)
     dailyTemplateDirty = true
     pendingDailyTemplate = id
+    _state.getAndUpdate { it.copy(dailyTemplateId = id) }
     syncDailyTemplateToCluster(id)
 }
 
 internal fun FolioViewModel.setListContinuation(enabled: Boolean) {
     settingsStore.setListContinuation(enabled)
-    _state.value = _state.value.copy(listContinuation = enabled)
+    _state.getAndUpdate { it.copy(listContinuation = enabled) }
 }
 
 internal fun FolioViewModel.setTextSize(size: BodyTextSize) {
     settingsStore.setTextSize(size)
-    _state.value = _state.value.copy(textSize = size)
+    _state.getAndUpdate { it.copy(textSize = size) }
 }
 
 /** Debug-only link-resolution tracing; the setting persists across launches. */
 internal fun FolioViewModel.setLinkTrace(enabled: Boolean) {
     settingsStore.setLinkTrace(enabled)
-    _state.value = _state.value.copy(linkTrace = enabled)
+    _state.getAndUpdate { it.copy(linkTrace = enabled) }
 }
 
 /**
@@ -624,7 +624,7 @@ internal fun FolioViewModel.setTemplate(template: Boolean) {
                     if (writeToken.isEmpty()) return@withLock null
                     if (!before.live) {
                         val fresh =
-                            runCatching {
+                            runCatchingCancellable {
                                 withContext(Dispatchers.IO) { live.get(page.id) }
                             }.getOrNull()?.let(::pageFrom) ?: return@withLock null
                         val decision =
@@ -669,7 +669,7 @@ internal fun FolioViewModel.setTemplate(template: Boolean) {
                         }
                     result.view?.let(::pageFrom)
                         ?: withContext(Dispatchers.IO) {
-                            runCatching { live.get(page.id) }.getOrNull()?.let { raw ->
+                            runCatchingCancellable { live.get(page.id) }.getOrNull()?.let { raw ->
                                 pageFrom(raw.optJSONObject("view") ?: raw)
                             }
                         }

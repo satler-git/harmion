@@ -76,7 +76,7 @@ internal fun FolioViewModel.start(forceAuthorize: Boolean = false) {
 internal suspend fun FolioViewModel.preloadCache() {
     val saved =
         withContext(Dispatchers.IO) {
-            runCatching { Harmion.loadSaved(getApplication(), wikiCondition()) }.getOrNull()
+            runCatchingCancellable { Harmion.loadSaved(getApplication(), wikiCondition()) }.getOrNull()
         } ?: return
     if (saved.items.isEmpty()) return
     cachedIdentity = saved.identity
@@ -134,11 +134,15 @@ internal suspend fun FolioViewModel.runSession(forceAuthorize: Boolean) {
         _state.value = _state.value.copy(status = Status.Connecting)
         // Cover the whole connection attempt, not only the subscription:
         // a blocked binder call for node start can outlive withTimeout and
-        // otherwise leave the status spinner up indefinitely.
+        // otherwise leave the status spinner up indefinitely. The loop checks
+        // that this session's job is still current, so an orphaned watchdog
+        // cannot publish a false "timeout" for a newer session while the old
+        // runSession unwinds.
         watchdog = viewModelScope.launch {
             var connecting = 0L
             while (isActive) {
                 delay(500)
+                if (self?.isActive == false) return@launch
                 when (_state.value.status) {
                     Status.Ready, Status.Denied, Status.Failed -> return@launch
                     Status.AwaitingApproval -> connecting = 0L
@@ -238,7 +242,10 @@ internal fun FolioViewModel.onForeground() {
     session?.setForeground(true)
     if (approvalInFlight || !reconnectOnReturn(_state.value.status)) return
     resyncWhenLive = true
-    start()
+    // The init loader calls start() once drafts and recents are in memory; a
+    // foreground that lands before it must not open a session against an empty
+    // draft set, which would miss the pending replay.
+    if (persistedStateLoaded) start()
 }
 
 internal suspend fun FolioViewModel.observeCached(initial: HarmionSession) {

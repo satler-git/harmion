@@ -87,6 +87,10 @@ Android固有設定（同期ポリシー等）はSharedPreferences側に置き�
   UIは30秒、Workerは5秒で停止する。ユーザーが設定で「常時稼働」を有効にした場合のみ
   `KeepAliveService`（foregroundServiceType=dataSync）が参照を持ち続け、
   低優先度の継続通知に状態とピア数を表示する。通知権限が無くても常駐自体は動く。
+- Android 15 以降、dataSync 型のフォアグラウンドサービスは24時間あたり累計6時間で
+  打ち切られる。`KeepAliveService` は `Service.onTimeout` で停止し、設定の「常時稼働」を
+  戻す。`startForeground` が起動制限で拒否された場合も設定を戻して `stopSelf` し、
+  次回起動で同じ失敗を繰り返さない。
 - ロック画面（Direct Boot）中はCEデータを持つアプリのActivityが解決されないため、
   端末の初回アンロックまでアプリを起動できない（Androidの仕様）。ノードの自動起動はしない。
 
@@ -165,10 +169,13 @@ Android固有設定（同期ポリシー等）はSharedPreferences側に置き�
 - WorkManager（`SyncWorker`）は起動契機の供給のみを担う。実行時にもポリシーを再評価し、
   ポリシーを無視するのは「ユーザーが確認した手動同期」だけ（`sync_now`）。
   バックグラウンドは `sync_gated` を使い、ゲートを迂回できない。
-- 自動ラウンドは起動時に `sync_failures` / `sync_observations` からピアごとの次回時刻を
-  復元する。間隔内に成功したピア、到達不能のバックオフ中のピアは試さない。到達不能の
-  バックオフは最大1時間で、認証済みの受信同期（`Status` / `Cursor` / `Page` / `Accept`）で
-  解除する。これにより、停止したピアへの待ち時間を30分ごとの起床ごとに払わない。
+- 自動ラウンドは起動時に `sync_failures` からピアごとの次回時刻を復元する。到達不能の
+  バックオフ中のピアは試さない。到達不能のバックオフは最大1時間で、認証済みの受信同期
+  （`Status` / `Cursor` / `Page` / `Accept`）で解除する。これにより、停止したピアへの
+  待ち時間を30分ごとの起床ごとに払わない。
+- 到達不能で失敗していないピアは、前回の成功が間隔内でも起動時に試す。停止中に作られた
+  ローカル変更を送り、相手が持つ新しい更新を受け取るため。間隔によるペーシングは起動後の
+  ラウンドにだけ適用する（`sync_gated` の `peer_is_due` は従来どおり観測時刻で判定する）。
 - 交換のタイムアウトは自動15秒、手動30秒。手動同期はバックオフと間隔を無視して全ピアを試す。
 - トリガ: 定期、ローカル保存（`SharedStore`の通知）、アプリ接続、ネットワーク復帰、
   手動、Peerの着信（着信はサーバー側で処理され、次のラウンドで結果が反映される）。
@@ -178,6 +185,10 @@ Android固有設定（同期ポリシー等）はSharedPreferences側に置き�
 ## 7. 外部アプリとの接続
 ### Bound Service（制御プレーン）
 `org.harmion.android.service.HarmionNodeService`（exported、明示コンポーネントbind）。
+bind 専用で、`android:permission` は bind にも掛かるため使わない。別アプリの明示的な
+start 要求は `onStartCommand` で受け、Android が要求する5秒以内の `startForeground` を
+一時通知で満たしてから `stopSelf` する（既に bind が無い状態で `fgRequired` のまま
+サービスを落とすとプロセスがクラッシュするため）。
 AIDL `IHarmionNodeService`:
 | メソッド | 内容 |
 |---|---|
@@ -206,7 +217,10 @@ AIDL `IHarmionNodeService`:
 5. 承認ActivityをIntentで起動する。Intentに載るのは `connection_id` と短命トークンだけ。
 6. 承認Activityは「起動元パッケージ」とトークンの束縛（UID・パッケージ・署名・
    connection_id）を照合し、要求内容を表示する。
-7. 許可すると、アプリ内のNode管理資格情報で `connect-approve` を呼ぶ。
+7. 許可すると、アプリ内のNode管理資格情報で `connect-approve` を呼ぶ。署名照合は許可の
+   ときだけ適用する。「拒否」「閉じる」は署名再検査や応答待ちに依存せず画面を閉じる。
+   閉じた後の拒否通知は best-effort で、失敗はログに残す。enforce ノードでは端末の
+   所有者確認を要求できずノードに届かないことがある（pending は5分で消える）。
 8. 利用アプリは `connect-status` をポーリングし、`connect-complete` でトークンを得る。
 9. 以後は既存App API（`save`/`get`/`query`/`subscribe`）を利用する。
 長期資格情報（request secret、refresh token、管理資格情報）はIntentやActivity結果に

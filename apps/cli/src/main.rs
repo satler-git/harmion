@@ -20,6 +20,14 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+// O_NOFOLLOW on the platforms this CLI ships for. Without it an opened path may
+// silently be a symlink to another file.
+#[cfg(all(unix, target_os = "linux"))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NOFOLLOW: i32 = 0x0100;
+
 fn read(path: &str, max: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
@@ -32,19 +40,121 @@ fn read(path: &str, max: usize) -> Result<Vec<u8>> {
 }
 
 /// The recovery code is a break-glass secret; never require it on argv and do
-/// not read it from a group/other-accessible or symlinked file.
+/// not read it from a group/other-accessible or symlinked file. The permission
+/// check runs on the opened descriptor, so a swap between the check and the
+/// read cannot substitute another file.
 #[cfg(unix)]
-fn require_owner_only_file(path: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() || metadata.permissions().mode() & 0o077 != 0 {
+fn read_owner_only_file(path: &str, max: usize) -> Result<Vec<u8>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file()
+        || metadata.permissions().mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
         return Err("recovery code file must be a 0600 regular file".into());
     }
-    Ok(())
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err("recovery code file exceeds limit".into());
+    }
+    Ok(bytes)
 }
 #[cfg(not(unix))]
-fn require_owner_only_file(_: &str) -> Result<()> {
-    Ok(())
+fn read_owner_only_file(path: &str, max: usize) -> Result<Vec<u8>> {
+    read(path, max)
+}
+
+/// Write a non-secret output file (a provisioning manifest). A symlink is
+/// refused, the file is created `0600` explicitly instead of inheriting the
+/// process umask, and an existing file is replaced so the command can be rerun.
+/// The directory itself is not required to be owner-only: the manifest is not
+/// a secret.
+fn write_output(path: &str, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+}
+
+/// Strip control characters so an attacker-supplied path, label or comment
+/// cannot rewrite the approval prompt the user reads on the terminal.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// SHA-256 of arbitrary bytes. The protocol crate exposes the digest it uses
+/// for canonical owner statements; the CLI has no other SHA-256 dependency.
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    harmion_client::protocol::owner::args_hash(bytes)
+}
+
+/// `SHA256:` fingerprint of an OpenSSH public key, the same string
+/// `ssh-keygen -l` prints. The key blob is the base64 field of the key line.
+fn ssh_key_fingerprint(public_key: &str) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut parts = public_key.split_whitespace();
+    parts.next()?;
+    let blob = STANDARD.decode(parts.next()?).ok()?;
+    Some(format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha256(&blob))
+    ))
+}
+
+/// Approve the exact key or credential, not just the path or the operation.
+fn owner_enroll_summary(key: &str, public_key: &str, label: &str) -> String {
+    let fingerprint = ssh_key_fingerprint(public_key).unwrap_or_else(|| "unavailable".to_owned());
+    format!(
+        "owner-enroll: {} — fingerprint={} label={}",
+        one_line(key),
+        fingerprint,
+        one_line(label)
+    )
+}
+
+fn owner_revoke_summary(credential: &[u8; 32]) -> String {
+    let id = hex(credential);
+    format!("owner-revoke: credential={}…", &id[..16])
+}
+
+fn owner_recover_summary(key: &str, public_key: &str, label: &str) -> String {
+    let fingerprint = ssh_key_fingerprint(public_key).unwrap_or_else(|| "unavailable".to_owned());
+    format!(
+        "owner-recover: {} — fingerprint={} label={} (replaces all owner credentials)",
+        one_line(key),
+        fingerprint,
+        one_line(label)
+    )
 }
 
 /// Show what an owner-required file operation will apply, not just its path.
@@ -360,7 +470,7 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
                 Some(path) => {
                     let mut text = serde_json::to_string_pretty(&manifest)?;
                     text.push('\n');
-                    std::fs::write(path, text)?;
+                    write_output(path, text.as_bytes())?;
                     Ok(serde_json::json!({"written":path}))
                 }
                 None => Ok(manifest),
@@ -369,18 +479,13 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
         CliCommand::OwnerStatus => Ok(client.owner_status().await?),
         CliCommand::OwnerEnroll { key, label } => {
             let public_key = String::from_utf8(read(key, 16 * 1024)?)?;
+            let summary = owner_enroll_summary(key, &public_key, label);
             let body = serde_json::to_vec(&serde_json::json!({
                 "public_key": public_key,
                 "label": label,
             }))?;
             owner
-                .call(
-                    &client,
-                    "owner-enroll",
-                    &body,
-                    None,
-                    "所有者のバックアップ鍵を追加します",
-                )
+                .call(&client, "owner-enroll", &body, None, &summary)
                 .await
         }
         CliCommand::OwnerRevoke { credential } => {
@@ -388,14 +493,9 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
             let body = serde_json::to_vec(&serde_json::json!({
                 "credential": hex(&credential),
             }))?;
+            let summary = owner_revoke_summary(&credential);
             owner
-                .call(
-                    &client,
-                    "owner-revoke",
-                    &body,
-                    Some(credential),
-                    "所有者credentialを失効します",
-                )
+                .call(&client, "owner-revoke", &body, Some(credential), &summary)
                 .await
         }
         CliCommand::OwnerRecover {
@@ -403,19 +503,19 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
             key,
             label,
         } => {
-            require_owner_only_file(recovery_code_file)?;
-            let code = String::from_utf8(read(recovery_code_file, 128)?)?;
+            let code = String::from_utf8(read_owner_only_file(recovery_code_file, 128)?)?;
             let code = code.trim();
             if code.is_empty() {
                 return Err("recovery code file is empty".into());
             }
             let public_key = String::from_utf8(read(key, 16 * 1024)?)?;
+            let summary = owner_recover_summary(key, &public_key, label);
             let body = serde_json::to_vec(&serde_json::json!({
                 "recovery_code": code,
                 "public_key": public_key,
                 "label": label,
             }))?;
-            confirm("回復コードで全所有者credentialを置き換えます")?;
+            confirm(&summary)?;
             Ok(client.call("owner-recover", &body).await?)
         }
         CliCommand::OwnerEnforce { enable } => {
@@ -642,5 +742,92 @@ mod tests {
         let result = peer_registration(path.to_str().unwrap());
         let _ = std::fs::remove_file(&path);
         assert!(result.is_err());
+    }
+
+    const TEST_PUBLIC_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL6e2F0kQ0X4i0v5g8Kk2c4m9q0n owner@example";
+
+    #[test]
+    fn owner_approval_summaries_name_the_key_and_credential() {
+        assert_eq!(
+            owner_enroll_summary("/tmp/owner.pub", TEST_PUBLIC_KEY, "backup"),
+            "owner-enroll: /tmp/owner.pub — fingerprint=SHA256:oo9ZIfLfmv95zjGUgwO3Hhc1gua7kb+aclQB0kE3rEI label=backup"
+        );
+        let recover = owner_recover_summary("/tmp/new.pub", TEST_PUBLIC_KEY, "recovered");
+        assert_eq!(
+            recover,
+            "owner-recover: /tmp/new.pub — fingerprint=SHA256:oo9ZIfLfmv95zjGUgwO3Hhc1gua7kb+aclQB0kE3rEI label=recovered (replaces all owner credentials)"
+        );
+        assert_eq!(
+            owner_revoke_summary(&[0xab; 32]),
+            "owner-revoke: credential=abababababababab…"
+        );
+        assert_eq!(
+            ssh_key_fingerprint("not a key").as_deref(),
+            None,
+            "an unparsable key has no fingerprint"
+        );
+    }
+
+    #[test]
+    fn owner_approval_summaries_strip_control_characters() {
+        let summary = owner_enroll_summary(
+            "/tmp/ok.pub\nowner-enroll: /tmp/evil.pub",
+            TEST_PUBLIC_KEY,
+            "bad\nlabel",
+        );
+        assert!(!summary.contains('\n'));
+        assert!(summary.contains("label=bad label"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_code_file_is_checked_through_the_opened_descriptor() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let directory = std::env::temp_dir().join(format!("harmion-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("recovery");
+        std::fs::write(&path, b"code").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_owner_only_file(path.to_str().unwrap(), 128).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_owner_only_file(path.to_str().unwrap(), 128).unwrap(),
+            b"code"
+        );
+        let link = directory.join("link");
+        symlink(&path, &link).unwrap();
+        assert!(read_owner_only_file(link.to_str().unwrap(), 128).is_err());
+        let hard_link = directory.join("hard-link");
+        std::fs::hard_link(&path, &hard_link).unwrap();
+        assert!(
+            read_owner_only_file(hard_link.to_str().unwrap(), 128).is_err(),
+            "a second link to the file is refused"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_output_replaces_and_refuses_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let directory = std::env::temp_dir().join(format!("harmion-out-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        // The documented `--out manifest.json` runs in an ordinary working
+        // directory, not an owner-only one.
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = directory.join("manifest.json");
+        write_output(path.to_str().unwrap(), b"first").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A rerun must replace the file, not fail.
+        write_output(path.to_str().unwrap(), b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let link = directory.join("link.json");
+        symlink(&path, &link).unwrap();
+        assert!(write_output(link.to_str().unwrap(), b"third").is_err());
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

@@ -285,6 +285,386 @@ fn corrupted_membership_signature_is_rejected_on_reopen() {
 }
 
 #[test]
+fn a_retired_pinned_peer_cannot_block_later_admit_and_retire() {
+    let mut t = Test::new();
+    let max_effective = 8;
+    let max_unrooted = 4;
+    // Retire peer 3 first, as the audit's scenario does: a pinned peer keeps its
+    // identity but loses authority, and may still exchange membership evidence.
+    let retire_3 = certificate(
+        2,
+        Action::Retire {
+            target: member(3).node,
+            retained: Default::default(),
+        },
+    );
+    t.db.transaction(|tx| {
+        membership_state::apply_bounded(tx, &[retire_3], max_effective, max_unrooted)
+    })
+    .unwrap();
+    t.db.transaction(|tx| {
+        assert_eq!(
+            membership_state::state(tx)?.unwrap().nodes[&member(3).node],
+            Status::Retired
+        );
+        Ok(())
+    })
+    .unwrap();
+    let before =
+        t.db.transaction(|tx| Ok(tx.membership_entries()?.len()))
+            .unwrap();
+    // The retired peer signs self-issued records with fresh nonces. None of them
+    // is effective evidence; they are bounded by the non-effective budget.
+    let attacker = signer(3);
+    let records: Vec<Certificate> = (0..2 * max_unrooted as u64)
+        .map(|i| {
+            let mut nonce = [0; 32];
+            nonce[..8].copy_from_slice(&i.to_be_bytes());
+            attacker
+                .sign(Statement {
+                    cluster: CLUSTER,
+                    issuer: member(3).node,
+                    signing_key: attacker.public_key(),
+                    nonce,
+                    action: Action::Admit(member(3)),
+                })
+                .unwrap()
+        })
+        .collect();
+    // A page over the non-effective budget is rejected whole: nothing is
+    // silently dropped, no partial append is committed, and the state is
+    // unchanged.
+    assert!(matches!(
+        t.db.transaction(|tx| {
+            membership_state::apply_bounded(tx, &records, max_effective, max_unrooted)
+        }),
+        Err(Error::InvalidRequest)
+    ));
+    let entries =
+        t.db.transaction(|tx| Ok(tx.membership_entries()?.len()))
+            .unwrap();
+    assert_eq!(entries, before);
+    // Within the non-effective budget they are retained (they could become
+    // effective after a dismissal or late admission proof).
+    t.db.transaction(|tx| {
+        membership_state::apply_bounded(tx, &records[..max_unrooted], max_effective, max_unrooted)
+    })
+    .unwrap();
+    let entries =
+        t.db.transaction(|tx| Ok(tx.membership_entries()?.len()))
+            .unwrap();
+    assert_eq!(entries, before + max_unrooted);
+    // The effective budget is untouched, so admission and retirement still commit.
+    let admit_4 = certificate(2, Action::Admit(member(4)));
+    let retire_4 = certificate(
+        2,
+        Action::Retire {
+            target: member(4).node,
+            retained: Default::default(),
+        },
+    );
+    let state =
+        t.db.transaction(|tx| {
+            membership_state::apply_bounded(tx, &[admit_4, retire_4], max_effective, max_unrooted)
+        })
+        .unwrap();
+    assert_eq!(state.nodes[&member(4).node], Status::Retired);
+}
+
+#[test]
+fn an_active_peer_cannot_fill_the_member_budget_or_block_retirement() {
+    let mut t = Test::new();
+    let max_effective = 8;
+    let max_unrooted = 8;
+    let attacker = signer(3);
+    let self_admits = |from: u64, to: u64| -> Vec<Certificate> {
+        (from..to)
+            .map(|i| {
+                let mut nonce = [0; 32];
+                nonce[..8].copy_from_slice(&i.to_be_bytes());
+                attacker
+                    .sign(Statement {
+                        cluster: CLUSTER,
+                        issuer: member(3).node,
+                        signing_key: attacker.public_key(),
+                        nonce,
+                        action: Action::Admit(member(3)),
+                    })
+                    .unwrap()
+            })
+            .collect()
+    };
+    // An active peer contributes at most the per-issuer certificate quota (here
+    // `max_effective`), so one peer cannot fill the shared member budget.
+    let first = self_admits(0, max_effective as u64);
+    t.db.transaction(|tx| membership_state::apply_bounded(tx, &first, max_effective, max_unrooted))
+        .unwrap();
+    let entries =
+        t.db.transaction(|tx| Ok(tx.membership_entries()?.len()))
+            .unwrap();
+    assert_eq!(entries, 2 + max_effective);
+    // Additional records from the same issuer exceed its quota and reject whole.
+    let extra = self_admits(max_effective as u64, 3 * max_effective as u64);
+    assert!(matches!(
+        t.db.transaction(|tx| {
+            membership_state::apply_bounded(tx, &extra, max_effective, max_unrooted)
+        }),
+        Err(Error::InvalidRequest)
+    ));
+    assert_eq!(
+        t.db.transaction(|tx| Ok(tx.membership_entries()?.len()))
+            .unwrap(),
+        2 + max_effective
+    );
+    // The owner can still retire the active abuser and then admit a new node.
+    let retire_3 = certificate(
+        2,
+        Action::Retire {
+            target: member(3).node,
+            retained: Default::default(),
+        },
+    );
+    let state =
+        t.db.transaction(|tx| {
+            membership_state::apply_bounded(tx, &[retire_3], max_effective, max_unrooted)
+        })
+        .unwrap();
+    assert_eq!(state.nodes[&member(3).node], Status::Retired);
+    let admit_4 = certificate(2, Action::Admit(member(4)));
+    let state =
+        t.db.transaction(|tx| {
+            membership_state::apply_bounded(tx, &[admit_4], max_effective, max_unrooted)
+        })
+        .unwrap();
+    assert!(matches!(state.nodes[&member(4).node], Status::Active(_)));
+}
+
+#[test]
+fn retirement_is_accepted_when_the_member_budget_is_full() {
+    let mut t = Test::new();
+    let max_effective = 8;
+    let max_unrooted = 8;
+    // Fill the live member budget to its cap: node 3 admits 4..=7 and node 4
+    // admits 8 and 9. Each issuer stays within its own quota.
+    let mut records = Vec::new();
+    for n in 4..=7u8 {
+        records.push(certificate(3, Action::Admit(member(n))));
+    }
+    for n in 8..=9u8 {
+        records.push(certificate(4, Action::Admit(member(n))));
+    }
+    let state =
+        t.db.transaction(|tx| {
+            membership_state::apply_bounded(tx, &records, max_effective, max_unrooted)
+        })
+        .unwrap();
+    let live = state
+        .nodes
+        .values()
+        .filter(|status| matches!(status, Status::Active(_)))
+        .count();
+    assert_eq!(live, max_effective);
+    // Retiring node 3 while the budget is full must succeed. Retain the
+    // admissions it issued so nodes 4..=7 stay active.
+    let retained: std::collections::BTreeSet<_> = records[..4].iter().map(|c| c.id()).collect();
+    let retire_3 = certificate(
+        2,
+        Action::Retire {
+            target: member(3).node,
+            retained,
+        },
+    );
+    let state =
+        t.db.transaction(|tx| {
+            membership_state::apply_bounded(tx, &[retire_3], max_effective, max_unrooted)
+        })
+        .unwrap();
+    assert_eq!(state.nodes[&member(3).node], Status::Retired);
+    // The retirement freed one slot, so a legitimate admission succeeds after it.
+    let admit_10 = certificate(2, Action::Admit(member(10)));
+    let state =
+        t.db.transaction(|tx| {
+            membership_state::apply_bounded(tx, &[admit_10], max_effective, max_unrooted)
+        })
+        .unwrap();
+    assert!(matches!(state.nodes[&member(10).node], Status::Active(_)));
+}
+
+#[test]
+fn applying_the_same_records_in_any_order_reaches_the_same_state() {
+    let max_effective = 8;
+    let max_unrooted = 8;
+    let admit_4 = certificate(3, Action::Admit(member(4)));
+    let admit_5 = certificate(3, Action::Admit(member(5)));
+    let retire_4 = certificate(
+        3,
+        Action::Retire {
+            target: member(4).node,
+            retained: Default::default(),
+        },
+    );
+    let forward = vec![admit_4.clone(), admit_5.clone(), retire_4.clone()];
+    let reverse = vec![retire_4.clone(), admit_5.clone(), admit_4.clone()];
+    let duplicated = vec![admit_4.clone(), admit_5.clone(), admit_4, retire_4, admit_5];
+    let mut results = Vec::new();
+    for records in [forward, reverse, duplicated] {
+        let mut t = Test::new();
+        let state =
+            t.db.transaction(|tx| {
+                membership_state::apply_bounded(tx, &records, max_effective, max_unrooted)
+            })
+            .unwrap();
+        let entries =
+            t.db.transaction(|tx| Ok(tx.membership_entries()?.len()))
+                .unwrap();
+        results.push((state, entries));
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[2]);
+    assert_eq!(results[0].0.nodes[&member(4).node], Status::Retired);
+    assert!(matches!(
+        results[0].0.nodes[&member(5).node],
+        Status::Active(_)
+    ));
+    assert_eq!(results[0].1, 5);
+}
+
+#[test]
+fn dismissal_is_accepted_when_the_member_budget_is_full() {
+    let mut t = Test::new();
+    let max_effective = 8;
+    let max_unrooted = 8;
+    let apply = |t: &mut Test, records: &[Certificate]| {
+        t.db.transaction(|tx| {
+            membership_state::apply_bounded(tx, records, max_effective, max_unrooted)
+        })
+        .unwrap()
+    };
+    // Create a pending retirement that an independent active node can dismiss.
+    // admit 4, have 3 retire 4, then have the owner retire 3 without retaining
+    // 3's retirement: 4 becomes conflicted and 3's retirement stays pending.
+    let admit_4 = certificate(2, Action::Admit(member(4)));
+    apply(&mut t, &[admit_4]);
+    let retire_4 = certificate(
+        3,
+        Action::Retire {
+            target: member(4).node,
+            retained: Default::default(),
+        },
+    );
+    apply(&mut t, std::slice::from_ref(&retire_4));
+    let retire_3 = certificate(
+        2,
+        Action::Retire {
+            target: member(3).node,
+            retained: Default::default(),
+        },
+    );
+    let state = apply(&mut t, std::slice::from_ref(&retire_3));
+    assert_eq!(state.nodes[&member(4).node], Status::Conflict);
+    assert!(state.pending_retirements.contains_key(&retire_4.id()));
+    // Admit an independent active node (5), then fill the live member budget to
+    // 8 using two issuers within their quotas.
+    let admit_5 = certificate(2, Action::Admit(member(5)));
+    apply(&mut t, std::slice::from_ref(&admit_5));
+    let mut fill = Vec::new();
+    for n in 6..=9u8 {
+        fill.push(certificate(5, Action::Admit(member(n))));
+    }
+    apply(&mut t, &fill);
+    let admit_11 = certificate(6, Action::Admit(member(11)));
+    let state = apply(&mut t, std::slice::from_ref(&admit_11));
+    let live = state
+        .nodes
+        .values()
+        .filter(|status| matches!(status, Status::Active(_) | Status::Conflict))
+        .count();
+    assert_eq!(live, max_effective);
+    // Node 5 dismisses node 3's pending retirement while the budget is full.
+    let dismiss = certificate(
+        5,
+        Action::Dismiss {
+            retirements: [retire_4.id()].into(),
+        },
+    );
+    let state = apply(&mut t, std::slice::from_ref(&dismiss));
+    assert!(matches!(state.nodes[&member(4).node], Status::Active(_)));
+    assert!(state.dismissed.contains(&retire_4.id()));
+}
+
+#[test]
+fn an_over_budget_membership_page_does_not_advance_the_ack_cursor() {
+    let mut t = Test::new();
+    let epoch = LogEpoch([3; 32]);
+    let sender = member(5).node;
+    let retire_3 = certificate(
+        2,
+        Action::Retire {
+            target: member(3).node,
+            retained: Default::default(),
+        },
+    );
+    t.db.transaction(|tx| membership_state::apply_bounded(tx, &[retire_3], 8, 8))
+        .unwrap();
+    let before =
+        t.db.transaction(|tx| Ok(tx.membership_entries()?.len()))
+            .unwrap();
+    // Retired peer 3 signs non-effective records with fresh nonces.
+    let attacker = signer(3);
+    let records: Vec<Certificate> = (0..5u64)
+        .map(|i| {
+            let mut nonce = [0; 32];
+            nonce[..8].copy_from_slice(&i.to_be_bytes());
+            attacker
+                .sign(Statement {
+                    cluster: CLUSTER,
+                    issuer: member(3).node,
+                    signing_key: attacker.public_key(),
+                    nonce,
+                    action: Action::Admit(member(3)),
+                })
+                .unwrap()
+        })
+        .collect();
+    let page = Page {
+        epoch,
+        after: 0,
+        through: 5,
+        high: 5,
+        entries: records
+            .iter()
+            .enumerate()
+            .map(|(i, record)| LogEntry {
+                seq: i as u64 + 1,
+                record: record.clone(),
+            })
+            .collect(),
+    };
+    // The non-effective budget is 2, so the page of 5 must fail as a whole.
+    assert!(matches!(
+        t.db.transaction(|tx| membership_log::receive_bounded(tx, sender, &page, 8, 2)),
+        Err(Error::InvalidRequest)
+    ));
+    t.db.transaction(|tx| {
+        assert_eq!(tx.membership_cursor(sender, epoch)?, 0);
+        assert_eq!(tx.membership_entries()?.len(), before);
+        Ok(())
+    })
+    .unwrap();
+    // Within budget the same page applies and only then advances the cursor.
+    let through =
+        t.db.transaction(|tx| membership_log::receive_bounded(tx, sender, &page, 8, 5))
+            .unwrap();
+    assert_eq!(through, 5);
+    t.db.transaction(|tx| {
+        assert_eq!(tx.membership_cursor(sender, epoch)?, 5);
+        assert_eq!(tx.membership_entries()?.len(), before + 5);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn a_joined_node_cannot_use_its_local_identity_as_cluster_authority() {
     let mut a = Test::new();
     let identity = Identity {

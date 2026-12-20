@@ -485,6 +485,13 @@ impl Frame {
         };
         let signature = d.fixed()?;
         d.finish()?;
+        // Unlike `record` and `membership`, no `encode() != bytes` re-encoding
+        // check is needed: every wire field is fixed-width or validated against
+        // an exact expected length (routes, the six-byte error body), `d.finish`
+        // already rejects trailing bytes, and decoding preserves all of them.
+        // A valid frame therefore re-encodes identically by construction, so a
+        // non-canonical alias cannot exist; the check would only re-run
+        // `validate()` and copy up to MAX_FRAME_BYTES on the peer hot path.
         Self::new(common, body, signature)
     }
 }

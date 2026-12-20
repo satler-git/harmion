@@ -408,7 +408,9 @@ fn parse_fence(
     Ok((kind, end_i))
 }
 
-fn heading(content: &str) -> Option<(u8, String)> {
+/// The heading on one line: a 1-6 `#` marker, whitespace, then non-empty text.
+/// Shared with `outline()` so the outline and the rendered blocks agree.
+pub(crate) fn heading(content: &str) -> Option<(u8, String)> {
     let trimmed = content.trim_start();
     let level = trimmed.bytes().take_while(|b| *b == b'#').count();
     if !(1..=6).contains(&level) {
@@ -419,7 +421,8 @@ fn heading(content: &str) -> Option<(u8, String)> {
         return None;
     }
     let text = rest.trim().trim_end_matches('#').trim().to_owned();
-    Some((level as u8, text))
+    // A bare marker run (`###`) is not a heading: `outline()` skips it too.
+    (!text.is_empty()).then_some((level as u8, text))
 }
 
 fn bullet(content: &str) -> Option<(ListMarker, usize, String)> {
@@ -459,8 +462,19 @@ fn bullet(content: &str) -> Option<(ListMarker, usize, String)> {
     None
 }
 
-fn indent_columns(prefix: &str) -> usize {
-    prefix.chars().map(|c| if c == '\t' { 2 } else { 1 }).sum()
+/// Columns of a leading-whitespace run. A tab counts as two columns, the same
+/// unit as the two-space list indent used for `depth`. This is the single
+/// definition shared with the outline editor.
+pub(crate) fn indent_columns(line: &str) -> usize {
+    let mut width = 0;
+    for ch in line.chars() {
+        match ch {
+            ' ' => width += 1,
+            '\t' => width += 2,
+            _ => break,
+        }
+    }
+    width
 }
 
 fn quote_line(content: &str) -> Option<String> {
@@ -599,6 +613,8 @@ fn parse_table(lines: &[Line<'_>], i: usize) -> (TableBlock, usize) {
             || query_embed(content).is_some()
             || interpreter_embed(content).is_some()
             || heading(content).is_some()
+            || bullet(content).is_some()
+            || quote_line(content).is_some()
         {
             break;
         }
@@ -826,6 +842,53 @@ mod tests {
             &unclosed.blocks[0].kind,
             BlockKind::Code(code) if !code.closed && code.text == "x"
         ));
+    }
+
+    #[test]
+    fn a_tilde_embed_fence_is_an_embed() {
+        // The renderer treats `!~~~` like `!````; `scan_embedded_blocks` now
+        // agrees.
+        let doc = parse_document("!~~~rust\nfn x() {}\n~~~\n").unwrap();
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(matches!(
+            &doc.blocks[0].kind,
+            BlockKind::Embed(Embed::Fence { .. })
+        ));
+    }
+
+    #[test]
+    fn a_bare_heading_marker_is_a_paragraph() {
+        // `outline()` skips empty titles, so the block parser must not make an
+        // empty heading out of `###`.
+        let doc = parse_document("###\n#\n# x\n").unwrap();
+        assert!(matches!(
+            &doc.blocks[0].kind,
+            BlockKind::Paragraph { text } if text == "###\n#"
+        ));
+        assert_eq!(
+            doc.blocks[1].kind,
+            BlockKind::Heading {
+                level: 1,
+                text: "x".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_list_item_after_a_table_is_not_a_table_row() {
+        let doc = parse_document("| a | b |\n|---|---|\n| c | d |\n- item | x\n").unwrap();
+        let BlockKind::Table(table) = &doc.blocks[0].kind else {
+            panic!("expected table");
+        };
+        assert_eq!(table.rows.len(), 2);
+        assert!(matches!(doc.blocks[1].kind, BlockKind::Bullet { .. }));
+
+        let doc = parse_document("| a | b |\n|---|---|\n| c | d |\n> item | x\n").unwrap();
+        let BlockKind::Table(table) = &doc.blocks[0].kind else {
+            panic!("expected table");
+        };
+        assert_eq!(table.rows.len(), 2);
+        assert!(matches!(doc.blocks[1].kind, BlockKind::Quote { .. }));
     }
 
     #[test]

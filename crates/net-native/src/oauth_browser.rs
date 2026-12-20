@@ -750,6 +750,10 @@ async fn provider_connect<S: Store + Send + 'static>(
     if request.uri().path() != "/provider/connect" {
         return Err(invalid().into());
     }
+    // A WebSocket handshake is not subject to CORS, so a leaked ticket would
+    // otherwise be usable from any web origin. Apply the same loopback Origin
+    // check as the App API before upgrading or spending the ticket.
+    cors_origin(request)?;
     let mut form = Form::parse(request.uri().query().unwrap_or("").as_bytes())?;
     let ticket = form.take("ticket")?;
     form.finish()?;
@@ -788,6 +792,7 @@ fn connect_failure(error: Error) -> Response<Body> {
         Error::Node(N::ConnectionCapacity) => {
             (StatusCode::TOO_MANY_REQUESTS, "connection_capacity")
         }
+        Error::ConnectionCapacity => (StatusCode::TOO_MANY_REQUESTS, "connection_capacity"),
         Error::Node(N::InterpreterNameConflict) => {
             (StatusCode::CONFLICT, "interpreter_name_conflict")
         }
@@ -963,6 +968,24 @@ mod tests {
             .is_err()
         );
         assert!(parse_scope(&format!("provide:{}", URL_SAFE_NO_PAD.encode("bad name"))).is_err());
+    }
+
+    /// AU-33: the OAuth origin must answer the `connect-start` throttle exactly
+    /// as the App API does, rather than folding it into `invalid_request`.
+    #[tokio::test]
+    async fn connect_start_capacity_is_reported_as_a_connection_capacity() {
+        for error in [
+            Error::ConnectionCapacity,
+            harmion_node::Error::ConnectionCapacity.into(),
+        ] {
+            let response = connect_failure(error);
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"error": "connection_capacity"})
+            );
+        }
     }
 }
 

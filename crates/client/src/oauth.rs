@@ -76,12 +76,11 @@ impl OAuthTokenClient {
         roots
             .add(CertificateDer::from(root_der.to_vec()))
             .map_err(|_| Error::InvalidDiscovery)?;
-        let tls =
-            ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-                .with_safe_default_protocol_versions()
-                .map_err(|_| Error::InvalidDiscovery)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let tls = ClientConfig::builder_with_provider(crate::crypto_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Error::InvalidDiscovery)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         Ok(Self {
             endpoint,
             host: authority.to_owned(),

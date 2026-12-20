@@ -124,14 +124,23 @@ pub(super) fn request_link_preview(url: &str) {
     });
 }
 
+/// Installs the process-wide rustls crypto provider for the preview client.
+///
+/// `ring` is kept on purpose: the only non-deprecated alternative is moving the
+/// whole build to `aws-lc-rs`, and post-quantum support is a separate decision.
+/// While the dependency stays on `ring`, this deprecated entry point is the
+/// only provider that can be installed. The allow is scoped to this function.
+#[allow(deprecated)]
+fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 fn http_client() -> Option<&'static Client> {
     static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
             static PROVIDER: OnceLock<()> = OnceLock::new();
-            PROVIDER.get_or_init(|| {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-            });
+            PROVIDER.get_or_init(install_crypto_provider);
             Client::builder()
                 .timeout(Duration::from_secs(8))
                 .connect_timeout(Duration::from_secs(4))

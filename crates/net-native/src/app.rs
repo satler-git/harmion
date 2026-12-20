@@ -266,6 +266,7 @@ fn failure(error: Error) -> Response<Body> {
         Error::Node(N::ConnectionCapacity) => {
             (StatusCode::TOO_MANY_REQUESTS, "connection_capacity")
         }
+        Error::ConnectionCapacity => (StatusCode::TOO_MANY_REQUESTS, "connection_capacity"),
         Error::Node(N::FrontierEpochMismatch) => (StatusCode::CONFLICT, "frontier_epoch_mismatch"),
         Error::Node(N::FrontierCapacity) => (StatusCode::TOO_MANY_REQUESTS, "frontier_capacity"),
         Error::Node(N::Storage(_) | N::CorruptLog | N::Entropy(_)) => {

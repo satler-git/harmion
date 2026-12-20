@@ -887,3 +887,99 @@ fn change_grants_can_extend_expiry_within_bounds() {
         .is_err()
     );
 }
+
+#[test]
+fn active_query_budget_is_per_app() {
+    use harmion_node::query;
+
+    let mut t = Test::new();
+    let (_, first) = t.issue(read_write());
+    let (_, second) = t.issue(read_write());
+    t.create();
+    let mut other = create_request(2);
+    other.content_id = ContentId([2; 32]);
+    app::save(&mut t.store, &mut t.host, &t.admin, &other).unwrap();
+    let condition = Condition::And(Vec::new());
+    for _ in 0..query::MAX_ACTIVE_QUERIES {
+        let page = query::start(
+            &mut t.store,
+            &mut t.host,
+            &first,
+            &condition,
+            1,
+            true,
+            TokenFormat::V1,
+        )
+        .unwrap();
+        assert!(page.next.is_some());
+    }
+    assert!(matches!(
+        query::start(
+            &mut t.store,
+            &mut t.host,
+            &first,
+            &condition,
+            1,
+            true,
+            TokenFormat::V1,
+        ),
+        Err(Error::QueryCapacity)
+    ));
+    // Another App still gets its own query frame.
+    let page = query::start(
+        &mut t.store,
+        &mut t.host,
+        &second,
+        &condition,
+        1,
+        true,
+        TokenFormat::V1,
+    )
+    .unwrap();
+    assert!(page.next.is_some());
+}
+
+#[test]
+fn active_subscription_budget_is_per_app() {
+    use harmion_node::subscription::{self, Subscriptions};
+    use harmion_protocol::subscription::Event;
+
+    let mut t = Test::new();
+    let (_, first) = t.issue(read_write());
+    let (_, second) = t.issue(read_write());
+    let mut subscriptions = Subscriptions::default();
+    for _ in 0..subscription::MAX_SUBSCRIPTIONS {
+        assert!(matches!(
+            subscriptions
+                .start(
+                    &mut t.store,
+                    &mut t.host,
+                    &first,
+                    Condition::And(Vec::new()),
+                    TokenFormat::V1,
+                )
+                .unwrap(),
+            Event::SnapshotBegin { .. }
+        ));
+    }
+    assert!(matches!(
+        subscriptions.start(
+            &mut t.store,
+            &mut t.host,
+            &first,
+            Condition::And(Vec::new()),
+            TokenFormat::V1,
+        ),
+        Err(Error::SubscriptionCapacity)
+    ));
+    // Another App still gets its own subscription frame.
+    subscriptions
+        .start(
+            &mut t.store,
+            &mut t.host,
+            &second,
+            Condition::And(Vec::new()),
+            TokenFormat::V1,
+        )
+        .unwrap();
+}

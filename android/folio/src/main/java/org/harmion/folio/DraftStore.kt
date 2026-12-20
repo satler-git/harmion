@@ -53,6 +53,13 @@ class DraftStore internal constructor(
     private val directory: File,
     private val legacy: File?,
 ) {
+    /**
+     * Set once [loadAll] has read the directory. Until then [save] must not
+     * replace a draft that is already on disk: after a failed read the in-memory
+     * map is empty, and an empty basis would otherwise overwrite the real draft.
+     */
+    private var loaded = false
+
     constructor(context: Context) : this(
         directory = File(context.filesDir, "drafts"),
         legacy = File(context.filesDir, "draft.json"),
@@ -75,6 +82,7 @@ class DraftStore internal constructor(
             val current = drafts[old.pageId]
             if (current == null || old.seq > current.seq) drafts[old.pageId] = old
         }
+        loaded = true
         return drafts
     }
 
@@ -84,6 +92,10 @@ class DraftStore internal constructor(
         try {
             directory.mkdirs()
             val target = fileFor(draft.pageId)
+            // A draft we have not read may hold the user's only copy; never
+            // replace it with the body this process happens to have. The caller
+            // surfaces the refused save, so this stays silent.
+            if (!loaded && (target.isFile || legacy?.isFile == true)) return false
             if (draftOf(target)?.let { it.seq > draft.seq } == true) return false
             val file = File(directory, "${target.name}.${System.nanoTime()}.tmp")
             temp = file

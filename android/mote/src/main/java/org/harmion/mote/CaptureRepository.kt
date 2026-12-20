@@ -337,8 +337,10 @@ internal class CaptureRepository(
 }
 
 // Bound the encoded request before it is journaled; the node enforces its own binary limits.
+internal const val MAX_REQUEST_BYTES = 1024 * 1024
+
 internal fun boundedRequest(request: String): String {
-    if (request.toByteArray(Charsets.UTF_8).size > 1024 * 1024) {
+    if (request.toByteArray(Charsets.UTF_8).size > MAX_REQUEST_BYTES) {
         throw HarmionException("capture_too_large", "encoded capture is too large")
     }
     return request

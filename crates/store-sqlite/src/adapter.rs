@@ -1,4 +1,10 @@
 use super::*;
+use rusqlite::{params_from_iter, types::Value};
+
+/// A resumable attachment transfer that has been idle this long is abandoned and
+/// its staged chunks are reclaimed (AU-36). Active transfers refresh the row on
+/// every part, so only a stalled peer loses its staging slot.
+const ORIGINAL_STAGING_RETENTION_MICROS: i64 = 24 * 60 * 60 * 1_000_000;
 
 impl Transaction for SqlTransaction<'_> {
     fn original_scan(&mut self, peer: NodeId) -> Result<OriginalScan, Error> {
@@ -65,8 +71,8 @@ impl Transaction for SqlTransaction<'_> {
         }
         self.sql
             .execute(
-                "INSERT OR REPLACE INTO original_incoming(sender,hash,part,bytes) VALUES (?,?,?,?)",
-                params![sender, hash, part, bytes],
+                "INSERT OR REPLACE INTO original_incoming(sender,hash,part,bytes,updated_at) VALUES (?,?,?,?,?)",
+                params![sender, hash, part, bytes, wall_micros()],
             )
             .map_err(db)?;
         if !last {
@@ -1462,12 +1468,24 @@ impl Transaction for SqlTransaction<'_> {
                 ],
             )
             .map_err(db)?;
-        for id in &state.basis {
+        // One statement per bounded chunk instead of a round trip per basis
+        // version. A V1 stored token can carry a long basis, so keep the bind
+        // count under SQLite's variable limit.
+        let token = token.as_bytes().to_vec();
+        let basis: Vec<[u8; 32]> = state.basis.iter().map(|id| id.0).collect();
+        for chunk in basis.chunks(500) {
+            let mut sql = String::from("INSERT INTO token_basis VALUES");
+            let mut values = Vec::with_capacity(chunk.len() * 2);
+            for (index, id) in chunk.iter().enumerate() {
+                if index > 0 {
+                    sql.push(',');
+                }
+                sql.push_str("(?,?)");
+                values.push(Value::Blob(token.clone()));
+                values.push(Value::Blob(id.to_vec()));
+            }
             self.sql
-                .execute(
-                    "INSERT INTO token_basis VALUES(?1,?2)",
-                    params![token.as_bytes(), id.0],
-                )
+                .execute(&sql, params_from_iter(values))
                 .map_err(db)?;
         }
         Ok(())
@@ -1506,11 +1524,14 @@ impl Transaction for SqlTransaction<'_> {
                 ],
             )
             .map_err(db)?;
+        // The receipt budget is per App: reclaiming another App's live receipt
+        // would let a retry of the same request_id commit a new update and break
+        // idempotency (Low).
         let total: i64 = self
             .sql
             .query_row(
-                "SELECT COALESCE(SUM(length(request)),0) FROM request_results",
-                [],
+                "SELECT COALESCE(SUM(length(request)),0) FROM request_results WHERE app_id=?1",
+                [app.0],
                 |row| row.get(0),
             )
             .map_err(db)?;
@@ -1522,7 +1543,7 @@ impl Transaction for SqlTransaction<'_> {
                     .sql
                     .prepare(
                         "SELECT rowid,length(request) FROM request_results
-                         WHERE created_at > 0 AND NOT (app_id=?1 AND request_id=?2)
+                         WHERE app_id=?1 AND created_at > 0 AND request_id<>?2
                          ORDER BY created_at,rowid",
                     )
                     .map_err(db)?;
@@ -1553,6 +1574,20 @@ impl Transaction for SqlTransaction<'_> {
             .execute(
                 "DELETE FROM request_results WHERE created_at > 0 AND created_at < ?1",
                 [cutoff],
+            )
+            .map_err(db)?;
+        // A peer that started a resumable transfer and vanished leaves its staged
+        // chunks behind; reclaim them once they are past the staging deadline.
+        // This deliberately uses its own 24h deadline rather than `cutoff`: the
+        // caller's cutoff governs 30-day token/receipt retention, and an abandoned
+        // upload should not hold space for that long. `gc_tokens` is the shared
+        // periodic maintenance hook. Rows from before the retention column are
+        // backfilled with the migration time when the database is opened, so only
+        // rows with a real timestamp are considered here.
+        self.sql
+            .execute(
+                "DELETE FROM original_incoming WHERE updated_at > 0 AND updated_at < ?1",
+                [wall_micros() - ORIGINAL_STAGING_RETENTION_MICROS],
             )
             .map_err(db)?;
         self.sql

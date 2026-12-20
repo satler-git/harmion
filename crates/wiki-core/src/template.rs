@@ -17,11 +17,16 @@ fn split_frontmatter(body: &str) -> Option<(&str, &str)> {
     let after_open = body
         .strip_prefix("---\n")
         .or_else(|| body.strip_prefix("---\r\n"))?;
-    let close = after_open
+    let (close, close_len) = after_open
         .find("\n---\n")
-        .or_else(|| after_open.find("\n---\r\n"))?;
+        .map(|index| (index, "\n---\n".len()))
+        .or_else(|| {
+            after_open
+                .find("\n---\r\n")
+                .map(|index| (index, "\n---\r\n".len()))
+        })?;
     let frontmatter = &after_open[..close];
-    let rest_start = close + "\n---\n".len();
+    let rest_start = close + close_len;
     let rest = after_open.get(rest_start..).unwrap_or("");
     Some((frontmatter, rest))
 }
@@ -94,5 +99,18 @@ mod tests {
         let content = parse_template("body");
         assert_eq!(content.body, "body");
         assert!(content.attributes.is_empty());
+    }
+
+    #[test]
+    fn crlf_frontmatter_keeps_the_body_start() {
+        let content = parse_template("---\r\nuser.status: active\r\n---\r\nbody\r\n");
+        assert_eq!(content.body, "body\r\n");
+        assert_eq!(
+            content.attributes,
+            vec![TemplateAttribute {
+                key: "status".to_owned(),
+                value: "active".to_owned(),
+            }]
+        );
     }
 }

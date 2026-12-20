@@ -217,11 +217,13 @@ private fun FolioContent(viewModel: FolioViewModel) {
     }
     val saveFailedText = stringResource(R.string.state_save_failed)
     val createFailedText = stringResource(R.string.state_create_failed)
+    val draftsUnavailableText = stringResource(R.string.state_drafts_unavailable)
     val newPageTitle = stringResource(R.string.action_new_page)
     var shownOutsideError by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(state.saveFailed, state.createFailed, state.current) {
+    LaunchedEffect(state.draftLoadFailed, state.saveFailed, state.createFailed, state.current) {
         val message =
             when {
+                state.draftLoadFailed -> draftsUnavailableText
                 state.current != null -> null
                 state.createFailed -> createFailedText
                 state.saveFailed -> saveFailedText

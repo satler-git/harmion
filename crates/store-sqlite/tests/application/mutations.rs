@@ -857,3 +857,42 @@ fn synchronized_content_does_not_transfer_credentials_tokens_or_request_results(
     .unwrap();
     assert_eq!(t.snapshot().fields[&Field::Body].candidates.len(), 2);
 }
+
+#[test]
+fn delete_requires_an_edit_or_manage_token() {
+    let mut t = Test::new();
+    let admin = t.admin.clone();
+    let token = t.create().view.unwrap().edit_token;
+    // Two edits from one basis leave a body conflict, so `get_conflicts` hands
+    // out a Resolve-purpose token.
+    t.save(
+        &admin,
+        2,
+        Command::Edit {
+            token: token.clone(),
+            fields: body("A"),
+        },
+    )
+    .unwrap();
+    t.save(
+        &admin,
+        3,
+        Command::Edit {
+            token,
+            fields: body("B"),
+        },
+    )
+    .unwrap();
+    let resolve = app::get_conflicts(&mut t.store, &mut t.host, &admin, content())
+        .unwrap()
+        .view
+        .edit_token;
+    assert!(matches!(
+        t.save(&admin, 4, Command::Delete { token: resolve }),
+        Err(Error::InvalidToken)
+    ));
+    // An ordinary Edit token still deletes.
+    let edit = t.get(&admin).edit_token;
+    t.save(&admin, 5, Command::Delete { token: edit }).unwrap();
+    assert!(t.snapshot().life == Life::Deleted);
+}

@@ -172,6 +172,30 @@ fn all_kinds_match_independent_python_bytes_signing_inputs_and_hashes() {
     }
 }
 #[test]
+fn every_kind_reencodes_canonically_and_structural_byte_changes_are_rejected() {
+    for frame in fixtures() {
+        let bytes = frame.encode().unwrap();
+        let decoded = Frame::decode(&bytes).unwrap();
+        assert_eq!(decoded, frame);
+        // Decoding re-encodes to exactly the same bytes: no alias exists.
+        assert_eq!(decoded.encode().unwrap(), bytes);
+        // Magic, version, kind and the origin length field are structural; a
+        // single byte change there must fail closed, never decode to an alias.
+        let origin_length = 9 + 32 * 3;
+        for index in [0, 1, 2, 3, 7, origin_length, origin_length + 3] {
+            let mut changed = bytes.clone();
+            changed[index] ^= 0x01;
+            assert!(
+                Frame::decode(&changed).is_err(),
+                "accepted mutation at byte {index}"
+            );
+        }
+        let mut unknown_kind = bytes;
+        unknown_kind[8] = 0xff;
+        assert_eq!(Frame::decode(&unknown_kind), Err(CodecError::InvalidTag));
+    }
+}
+#[test]
 fn origin_is_exact_standard_url_canonical_dns_origin_not_webpki_or_egress_approval() {
     for valid in [
         "https://replica.example",

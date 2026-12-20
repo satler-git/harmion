@@ -768,7 +768,12 @@ fn write_new(
             update.changes = changes;
         }
         Command::Delete { .. } => {
-            let (_, snapshot) = fixed.as_ref().ok_or(Error::InvalidToken)?;
+            let (purpose, snapshot) = fixed.as_ref().ok_or(Error::InvalidToken)?;
+            // Delete is an ordinary content mutation, so it needs the same token
+            // purpose as Edit; a Resolve token must not delete (Low: consistency).
+            if !matches!(purpose, TokenPurpose::Edit | TokenPurpose::Manage) {
+                return Err(Error::InvalidToken);
+            }
             if !grants.is_administrator()
                 && (snapshot.life == Life::Conflict
                     || before.as_ref().is_some_and(|s| s.life == Life::Conflict))

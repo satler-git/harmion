@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) fn socket_path() -> PathBuf {
     if let Some(path) = std::env::var_os("MOTE_HUD_SOCKET") {
@@ -10,9 +11,36 @@ pub(super) fn socket_path() -> PathBuf {
     dir.join("mote-hud.sock")
 }
 
+/// The longest request the daemon reads. Commands are a word plus, at most, one
+/// 64-byte capture ID, so anything longer is not a command.
+pub(super) const MAX_REQUEST_BYTES: u64 = 4 * 1024;
+/// A client writes its command at once. Waiting longer only lets a connection
+/// that will never send a newline hold a handler.
+const READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a caller waits for the daemon's answer to `ping`.
+const PING_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Whether a process behind the socket is answering, not merely accepting
+/// connections. A daemon whose IPC is wedged still accepts, and a command sent
+/// there would be lost, so liveness is the `pong`, not the connect.
+fn reachable(path: &std::path::Path) -> bool {
+    let Ok(mut stream) = UnixStream::connect(path) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(PING_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PING_TIMEOUT));
+    if stream.write_all(b"ping\n").is_err() {
+        return false;
+    }
+    let mut response = String::new();
+    BufReader::new(&mut stream)
+        .read_line(&mut response)
+        .is_ok_and(|read| read > 0 && response.trim() == "pong")
+}
+
 pub(super) fn connect_or_start() -> bool {
     let path = socket_path();
-    if UnixStream::connect(&path).is_ok() {
+    if reachable(&path) {
         return true;
     }
     let exe = std::env::current_exe().expect("the current binary");
@@ -24,7 +52,7 @@ pub(super) fn connect_or_start() -> bool {
         .spawn();
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(2) {
-        if UnixStream::connect(&path).is_ok() {
+        if reachable(&path) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -33,14 +61,21 @@ pub(super) fn connect_or_start() -> bool {
     false
 }
 
-pub(super) fn send(command: &str) {
+pub(super) fn send(command: &str) -> bool {
     let path = socket_path();
     match UnixStream::connect(&path) {
         Ok(mut stream) => {
-            let _ = stream.write_all(command.as_bytes());
-            let _ = stream.write_all(b"\n");
+            let sent =
+                stream.write_all(command.as_bytes()).is_ok() && stream.write_all(b"\n").is_ok();
+            if !sent {
+                eprintln!("mote-hud: cannot send `{command}` to the daemon");
+            }
+            sent
         }
-        Err(error) => eprintln!("mote-hud: cannot reach the daemon: {error}"),
+        Err(error) => {
+            eprintln!("mote-hud: cannot reach the daemon: {error}");
+            false
+        }
     }
 }
 
@@ -163,28 +198,8 @@ pub(super) fn daemon() {
             });
             *layer_for_channel.borrow_mut() = Some(handle);
         });
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut line = String::new();
-                let _ = BufReader::new(&mut stream).read_line(&mut line);
-                let message = match line.trim() {
-                    "capture" => Some(Message::Capture),
-                    "open" => Some(Message::Open),
-                    "close" => Some(Message::Close),
-                    "quit" => Some(Message::Quit),
-                    "toggle" => Some(Message::Toggle),
-                    other => other
-                        .strip_prefix("open ")
-                        .map(str::trim)
-                        .filter(|id| is_hex_id(id))
-                        .map(|id| Message::OpenCapture(id.to_owned())),
-                };
-                if let Some(message) = message {
-                    sender.send(message);
-                }
-            }
-        });
+        let dispatch = move |message: Message| sender.send(message);
+        std::thread::spawn(move || serve(listener, dispatch));
     });
     // The layer surface is gone. Remove the endpoint so the next `mote-hud
     // toggle` starts a fresh daemon instead of finding this dead one.
@@ -192,5 +207,83 @@ pub(super) fn daemon() {
     if let Err(error) = result {
         eprintln!("mote-hud: {error}");
         std::process::exit(1);
+    }
+}
+
+/// How many connections can be handled at once. The socket is private to the
+/// user, so this only bounds a runaway client: past the limit a connection is
+/// closed without being read, and the accept loop keeps serving.
+pub(super) const MAX_CONNECTIONS: usize = 16;
+
+/// Accepts connections forever, handing each one its own thread, up to
+/// `MAX_CONNECTIONS` at a time. A single client that never sends a newline must
+/// not stop the next `toggle` from arriving, so the accept loop never reads
+/// from a connection itself.
+pub(super) fn serve<S>(listener: UnixListener, dispatch: S)
+where
+    S: Fn(Message) + Clone + Send + 'static,
+{
+    let active = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        if active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < MAX_CONNECTIONS).then_some(active + 1)
+            })
+            .is_err()
+        {
+            // Over the limit: drop the connection without reading it. The
+            // accept loop keeps running, and a handler that finishes releases
+            // its slot.
+            continue;
+        }
+        let guard = ConnectionGuard(active.clone());
+        let dispatch = dispatch.clone();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            handle_connection(stream, &dispatch);
+        });
+    }
+}
+
+/// Releases one connection slot when its handler ends, a panic included.
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Reads one bounded command from one connection. `ping` is answered here, on
+/// this connection's thread, so liveness does not depend on the UI thread.
+pub(super) fn handle_connection<S>(mut stream: UnixStream, dispatch: &S)
+where
+    S: Fn(Message),
+{
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let mut line = String::new();
+    // `take` stops at the limit, so a client that sends no newline cannot grow
+    // the buffer past `MAX_REQUEST_BYTES`, nor hold the connection open.
+    let _ = BufReader::new((&stream).take(MAX_REQUEST_BYTES)).read_line(&mut line);
+    let command = line.trim();
+    if command == "ping" {
+        let _ = stream.write_all(b"pong\n");
+        return;
+    }
+    let message = match command {
+        "capture" => Some(Message::Capture),
+        "open" => Some(Message::Open),
+        "close" => Some(Message::Close),
+        "quit" => Some(Message::Quit),
+        "toggle" => Some(Message::Toggle),
+        other => other
+            .strip_prefix("open ")
+            .map(str::trim)
+            .filter(|id| is_hex_id(id))
+            .map(|id| Message::OpenCapture(id.to_owned())),
+    };
+    if let Some(message) = message {
+        dispatch(message);
     }
 }

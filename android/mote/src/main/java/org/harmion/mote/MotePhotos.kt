@@ -40,6 +40,13 @@ internal class StagedPhoto(val id: String, val media: String, val bytes: ByteArr
 }
 
 internal class MotePhotos(private val context: Context) {
+    /**
+     * The cache file this instance put on the clipboard last time. Only that one
+     * is retired on the next copy: another file in the directory may still be
+     * read by a paste target or the system clipboard history.
+     */
+    private var lastClipboard: File? = null
+
     private fun file(id: String): File {
         require(id.matches(Regex("[0-9a-f]{64}")))
         return File(context.noBackupFilesDir, "mote-photo-$id")
@@ -95,7 +102,11 @@ internal class MotePhotos(private val context: Context) {
         val uri = FileProvider.getUriForFile(context, context.packageName + ".camera", file)
         val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return false
         clipboard.setPrimaryClip(ClipData.newUri(context.contentResolver, "Mote", uri))
-        dir.listFiles()?.filter { it != file }?.forEach { it.delete() }
+        // Retire only the previous copy this instance made; do not sweep the
+        // directory, which can hold files a paste target still reads.
+        val previous = lastClipboard
+        lastClipboard = file
+        if (previous != null && previous != file) previous.delete()
         return true
     }
 }

@@ -73,7 +73,12 @@
 
         <!--
           Node service. Exported so client apps can bind; the node starts on
-          demand and only the approval flow grants data access.
+          demand and only the approval flow grants data access. It is
+          binding-only for legitimate use, but an explicit start request from
+          another app still reaches onStartCommand. dataSync is declared so that
+          callback can satisfy the foreground-start obligation with
+          startForeground() before stopping; a start request without a declared
+          type would instead crash with MissingForegroundServiceTypeException.
         -->
         <service
             android:name=".service.HarmionNodeService"

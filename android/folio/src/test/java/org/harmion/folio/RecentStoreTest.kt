@@ -32,4 +32,27 @@ class RecentStoreTest {
         assertEquals(10, order.size)
     }
 
+    @Test
+    fun `the persisted visit map is pruned to its most valuable entries`() {
+        val now = 1_000_000_000_000L
+        val hour = 3_600_000_000L
+        val visits =
+            mapOf(
+                "hot" to Visit(50, now - hour),
+                "warm" to Visit(5, now - hour),
+                "cold" to Visit(1, now - 40L * 24 * hour),
+            )
+        val pruned = prunedVisits(visits, now, limit = 2)
+        assertEquals(setOf("hot", "warm"), pruned.keys)
+        // Under the limit the map is returned unchanged.
+        assertEquals(visits, prunedVisits(visits, now, limit = 10))
+    }
+
+    @Test
+    fun `pruning at exactly the limit keeps every entry`() {
+        val now = 1_000_000_000_000L
+        val visits = (1..3).associate { "p$it" to Visit(it, now) }
+        assertEquals(visits, prunedVisits(visits, now, limit = 3))
+        assertEquals(2, prunedVisits(visits, now, limit = 2).size)
+    }
 }

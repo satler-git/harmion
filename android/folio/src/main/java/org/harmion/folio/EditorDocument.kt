@@ -76,20 +76,36 @@ fun editorSegments(document: Document, body: String): List<EditorSegment> {
     return coreEditorSegments(body, blocks).map { segment ->
         when (segment.kind) {
             CoreSegmentKind.TEXT -> TextSegment(segment.start, segment.end)
-            CoreSegmentKind.WIDGET ->
-                WidgetSegment(
-                    start = segment.start,
-                    end = segment.end,
-                    block = document.blocks[segment.blockIndex!!],
-                    separatorStart = segment.separatorStart,
-                )
-            CoreSegmentKind.CODE ->
-                CodeSegment(
-                    start = segment.start,
-                    end = segment.end,
-                    block = document.blocks[segment.blockIndex!!] as Block.Code,
-                    separatorStart = segment.separatorStart,
-                )
+            CoreSegmentKind.WIDGET -> {
+                // The FFI block index is not trusted: a stale or out-of-range
+                // value must fall back to an editable text run, not crash.
+                val block = segment.blockIndex?.let(document.blocks::getOrNull)
+                if (block is Block.Table || block is Block.Embed) {
+                    WidgetSegment(
+                        start = segment.start,
+                        end = segment.end,
+                        block = block,
+                        separatorStart = segment.separatorStart,
+                    )
+                } else {
+                    // Keep the widget's line break inside the fallback text run so
+                    // the assembled body stays contiguous.
+                    TextSegment(segment.separatorStart, segment.end)
+                }
+            }
+            CoreSegmentKind.CODE -> {
+                val block = segment.blockIndex?.let(document.blocks::getOrNull)
+                if (block is Block.Code) {
+                    CodeSegment(
+                        start = segment.start,
+                        end = segment.end,
+                        block = block,
+                        separatorStart = segment.separatorStart,
+                    )
+                } else {
+                    TextSegment(segment.separatorStart, segment.end)
+                }
+            }
         }
     }
 }

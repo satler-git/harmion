@@ -454,3 +454,139 @@ fn a_draft_file_round_trips_and_drops_stale_entries() {
     assert!(stale.is_empty());
     assert_eq!(stale.resume(), None);
 }
+
+// ---------------------------------------------------------------------------
+// IPC (AU-23)
+// ---------------------------------------------------------------------------
+
+/// A listening socket in a fresh path, so these tests do not touch the daemon
+/// of the running desktop.
+fn test_listener() -> (UnixListener, PathBuf) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "mote-hud-test-{}-{}.sock",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).expect("a test listener");
+    (listener, path)
+}
+
+fn serve_into_channel(listener: UnixListener) -> std::sync::mpsc::Receiver<Message> {
+    let (dispatch, messages) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        serve(listener, move |message| {
+            let _ = dispatch.send(message);
+        });
+    });
+    messages
+}
+
+#[test]
+fn a_client_that_never_sends_a_newline_does_not_hold_up_others() {
+    let (listener, path) = test_listener();
+    let messages = serve_into_channel(listener);
+
+    // A client that connects and then says nothing at all.
+    let _quiet = UnixStream::connect(&path).expect("a silent connection");
+
+    let mut command = UnixStream::connect(&path).expect("a second connection");
+    command.write_all(b"toggle\n").expect("the command");
+
+    match messages.recv_timeout(Duration::from_secs(2)) {
+        Ok(message) => assert!(matches!(message, Message::Toggle), "unexpected {message:?}"),
+        Err(error) => panic!("the second client was held up: {error}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn an_oversized_request_is_capped_and_ignored() {
+    let (listener, path) = test_listener();
+    let messages = serve_into_channel(listener);
+
+    // More than the limit, and no newline: the handler must stop reading and
+    // release the connection instead of growing the buffer forever.
+    let mut flood = UnixStream::connect(&path).expect("a connection");
+    let junk = vec![b'a'; (MAX_REQUEST_BYTES + 4096) as usize];
+    flood.write_all(&junk).expect("the oversized request");
+
+    let mut command = UnixStream::connect(&path).expect("a second connection");
+    command.write_all(b"toggle\n").expect("the command");
+
+    match messages.recv_timeout(Duration::from_secs(2)) {
+        Ok(message) => assert!(matches!(message, Message::Toggle), "unexpected {message:?}"),
+        Err(error) => panic!("no command arrived after the oversized request: {error}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn connections_over_the_limit_are_closed_without_reading() {
+    let (listener, path) = test_listener();
+    let (messages, receiver) = std::sync::mpsc::channel();
+    // A gate that keeps every handler alive, so the connection slots stay
+    // occupied for as long as this test needs them.
+    let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gate = release.clone();
+    std::thread::spawn(move || {
+        serve(listener, move |message| {
+            let _ = messages.send(message);
+            let (lock, condvar) = &*gate;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = condvar.wait(released).unwrap();
+            }
+        });
+    });
+
+    // Fill every slot with a client that has sent a complete command.
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        let mut stream = UnixStream::connect(&path).expect("a connection");
+        stream.write_all(b"close\n").expect("the command");
+        held.push(stream);
+    }
+    for _ in 0..MAX_CONNECTIONS {
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(2)),
+            Ok(Message::Close)
+        ));
+    }
+
+    // The connection past the limit is closed without being read: its command
+    // never arrives, and the handlers already running are not disturbed.
+    let mut over = UnixStream::connect(&path).expect("a connection");
+    let _ = over.write_all(b"toggle\n");
+    assert!(
+        receiver.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a connection past the limit was served"
+    );
+
+    // Ending the handlers releases the slots again.
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+
+    let mut command = UnixStream::connect(&path).expect("a connection");
+    command.write_all(b"toggle\n").expect("the command");
+    match receiver.recv_timeout(Duration::from_secs(2)) {
+        Ok(message) => assert!(matches!(message, Message::Toggle), "unexpected {message:?}"),
+        Err(error) => panic!("the slot was not released: {error}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn ping_is_answered_on_the_connection_thread() {
+    let (server, mut client) = UnixStream::pair().expect("a socket pair");
+    std::thread::spawn(move || handle_connection(server, &|_message: Message| {}));
+    client.write_all(b"ping\n").expect("the ping");
+    let mut response = String::new();
+    BufReader::new(&mut client)
+        .read_line(&mut response)
+        .expect("the answer");
+    assert_eq!(response.trim(), "pong");
+}

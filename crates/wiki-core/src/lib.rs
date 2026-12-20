@@ -57,7 +57,7 @@ pub struct EmbeddedBlock {
     pub start: usize,
     /// Byte offset just after the closing fence.
     pub end: usize,
-    /// Number of backticks in the opening fence.
+    /// Number of fence characters (backticks or tildes) in the opening fence.
     pub fence_len: usize,
 }
 
@@ -183,27 +183,27 @@ pub fn scan_embedded_blocks(doc: &str) -> Result<Vec<EmbeddedBlock>, ParseError>
     let mut blocks = Vec::new();
     let mut offset = 0usize;
     let mut line_no = 1usize;
-    let mut plain_fence_len = None::<usize>;
+    let mut plain_fence_len = None::<(char, usize)>;
     let mut lines = doc.split_inclusive('\n').peekable();
 
     while let Some(line) = lines.next() {
         let line_start = offset;
         offset += line.len();
 
-        if let Some(fence_len) = plain_fence_len {
-            if is_closing_fence(line, fence_len) {
+        if let Some((ch, fence_len)) = plain_fence_len {
+            if is_closing_fence(line, ch, fence_len) {
                 plain_fence_len = None;
             }
             line_no += 1;
             continue;
         }
-        if let Some((fence_len, _)) = plain_fence(line) {
-            plain_fence_len = Some(fence_len);
+        if let Some((ch, fence_len, _)) = plain_fence(line) {
+            plain_fence_len = Some((ch, fence_len));
             line_no += 1;
             continue;
         }
 
-        let Some((fence_len, info)) = prefixed_fence(line) else {
+        let Some((ch, fence_len, info)) = prefixed_fence(line) else {
             line_no += 1;
             continue;
         };
@@ -217,7 +217,7 @@ pub fn scan_embedded_blocks(doc: &str) -> Result<Vec<EmbeddedBlock>, ParseError>
             let this_start = offset;
             offset += body_line.len();
             line_no += 1;
-            if is_closing_fence(body_line, fence_len) {
+            if is_closing_fence(body_line, ch, fence_len) {
                 body_end = Some(this_start);
                 end = offset;
                 break;
@@ -252,23 +252,25 @@ pub fn scan_embedded_blocks(doc: &str) -> Result<Vec<EmbeddedBlock>, ParseError>
     Ok(blocks)
 }
 
-fn prefixed_fence(line: &str) -> Option<(usize, &str)> {
+fn prefixed_fence(line: &str) -> Option<(char, usize, &str)> {
     let trimmed = line.trim_start_matches([' ', '\t']);
     let rest = trimmed.strip_prefix('!')?;
-    let backticks = rest.bytes().take_while(|b| *b == b'`').count();
-    if backticks < 3 {
+    let ch = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = rest.chars().take_while(|c| *c == ch).count();
+    if len < 3 {
         return None;
     }
-    let info = rest[backticks..].trim();
-    Some((backticks, info))
+    // Fence characters are ASCII, so the char count is the byte index.
+    let info = rest[len..].trim();
+    Some((ch, len, info))
 }
 
-fn is_closing_fence(line: &str, fence_len: usize) -> bool {
+fn is_closing_fence(line: &str, ch: char, fence_len: usize) -> bool {
     let trimmed = line
         .trim_start_matches([' ', '\t'])
         .trim_end_matches(['\r', '\n']);
-    let backticks = trimmed.bytes().take_while(|b| *b == b'`').count();
-    backticks >= fence_len && trimmed[backticks..].trim().is_empty()
+    let count = trimmed.chars().take_while(|c| *c == ch).count();
+    count >= fence_len && trimmed[count..].trim().is_empty()
 }
 
 #[cfg(test)]
@@ -355,6 +357,46 @@ mod tests {
     }
 
     #[test]
+    fn scans_prefixed_tilde_fences() {
+        let doc = "!~~~rust\nfn x() {}\n~~~\n";
+        let blocks = scan_embedded_blocks(doc).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].body, "fn x() {}\n");
+        // The outline must hide headings inside the tilde fence.
+        assert!(outline("!~~~\n# not a heading\n~~~\n").is_empty());
+        assert!(outline("~~~\n# not a heading\n~~~\n").is_empty());
+    }
+
+    #[test]
+    fn outline_uses_the_block_parser_heading_rule() {
+        // `#nope`, `##x`, `#` and `## ` are not headings; a tab after the
+        // marker is. The block parser and the outline must agree on all of them.
+        let doc = "#nope\n##x\n# ok\n#\n## \n#\tx\n# real #\n";
+        let parsed: Vec<(u8, String)> = parse_document(doc)
+            .unwrap()
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockKind::Heading { level, text } => Some((*level, text.clone())),
+                _ => None,
+            })
+            .collect();
+        let outlined: Vec<(u8, String)> = outline(doc)
+            .into_iter()
+            .map(|item| (item.level, item.title))
+            .collect();
+        assert_eq!(
+            outlined,
+            vec![
+                (1, "ok".to_owned()),
+                (1, "x".to_owned()),
+                (1, "real".to_owned())
+            ]
+        );
+        assert_eq!(parsed, outlined);
+    }
+
+    #[test]
     fn scans_multiple_blocks_and_keeps_offsets() {
         let doc = "a\n!```ledger\none\n```\nb\n!```rust|code\nfn x() {}\n```\nc\n";
         let blocks = scan_embedded_blocks(doc).unwrap();
@@ -420,20 +462,20 @@ pub struct OutlineItem {
 /// links, and ordinary code fences are literal text, so both are skipped.
 pub fn parse_links(doc: &str) -> Vec<WikiLink> {
     let mut links = Vec::new();
-    let mut in_fence = None::<usize>;
+    let mut in_fence = None::<(char, usize)>;
     let mut offset = 0usize;
 
     for (line_index, line) in doc.split_inclusive('\n').enumerate() {
         let line_no = line_index + 1;
-        if let Some(fence_len) = in_fence {
-            if is_closing_fence(line, fence_len) {
+        if let Some((ch, fence_len)) = in_fence {
+            if is_closing_fence(line, ch, fence_len) {
                 in_fence = None;
             }
             offset += line.len();
             continue;
         }
-        if let Some((fence_len, _)) = prefixed_fence(line).or_else(|| plain_fence(line)) {
-            in_fence = Some(fence_len);
+        if let Some((ch, fence_len, _)) = prefixed_fence(line).or_else(|| plain_fence(line)) {
+            in_fence = Some((ch, fence_len));
             offset += line.len();
             continue;
         }
@@ -490,20 +532,20 @@ pub fn parse_links(doc: &str) -> Vec<WikiLink> {
 /// Interpreter calls outside fenced and inline code.
 pub fn parse_interpreter_calls(doc: &str) -> Vec<InterpreterCall> {
     let mut calls = Vec::new();
-    let mut in_fence = None::<usize>;
+    let mut in_fence = None::<(char, usize)>;
     let mut offset = 0usize;
 
     for (line_index, line) in doc.split_inclusive('\n').enumerate() {
         let line_no = line_index + 1;
-        if let Some(fence_len) = in_fence {
-            if is_closing_fence(line, fence_len) {
+        if let Some((ch, fence_len)) = in_fence {
+            if is_closing_fence(line, ch, fence_len) {
                 in_fence = None;
             }
             offset += line.len();
             continue;
         }
-        if let Some((fence_len, _)) = prefixed_fence(line).or_else(|| plain_fence(line)) {
-            in_fence = Some(fence_len);
+        if let Some((ch, fence_len, _)) = prefixed_fence(line).or_else(|| plain_fence(line)) {
+            in_fence = Some((ch, fence_len));
             offset += line.len();
             continue;
         }
@@ -555,32 +597,27 @@ pub fn parse_interpreter_calls(doc: &str) -> Vec<InterpreterCall> {
 /// Markdown headings outside code fences.
 pub fn outline(doc: &str) -> Vec<OutlineItem> {
     let mut items = Vec::new();
-    let mut in_fence = None::<usize>;
+    let mut in_fence = None::<(char, usize)>;
 
     for (line_index, line) in doc.split_inclusive('\n').enumerate() {
-        if let Some(fence_len) = in_fence {
-            if is_closing_fence(line, fence_len) {
+        if let Some((ch, fence_len)) = in_fence {
+            if is_closing_fence(line, ch, fence_len) {
                 in_fence = None;
             }
             continue;
         }
-        if let Some((fence_len, _)) = prefixed_fence(line).or_else(|| plain_fence(line)) {
-            in_fence = Some(fence_len);
+        if let Some((ch, fence_len, _)) = prefixed_fence(line).or_else(|| plain_fence(line)) {
+            in_fence = Some((ch, fence_len));
             continue;
         }
-        let trimmed = line.trim_start();
-        let level = trimmed.bytes().take_while(|b| *b == b'#').count();
-        if !(1..=6).contains(&level) {
+        let Some((level, title)) = crate::document::heading(line) else {
             continue;
-        }
-        let title = trimmed[level..].trim().trim_end_matches('#').trim();
-        if !title.is_empty() {
-            items.push(OutlineItem {
-                level: level as u8,
-                title: title.to_owned(),
-                line: line_index + 1,
-            });
-        }
+        };
+        items.push(OutlineItem {
+            level,
+            title,
+            line: line_index + 1,
+        });
     }
     items
 }
@@ -666,13 +703,14 @@ impl LinkIndex {
     }
 }
 
-fn plain_fence(line: &str) -> Option<(usize, &str)> {
+fn plain_fence(line: &str) -> Option<(char, usize, &str)> {
     let trimmed = line.trim_start_matches([' ', '\t']);
-    let backticks = trimmed.bytes().take_while(|b| *b == b'`').count();
-    if backticks < 3 {
+    let ch = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = trimmed.chars().take_while(|c| *c == ch).count();
+    if len < 3 {
         return None;
     }
-    Some((backticks, trimmed[backticks..].trim()))
+    Some((ch, len, trimmed[len..].trim()))
 }
 
 #[cfg(test)]

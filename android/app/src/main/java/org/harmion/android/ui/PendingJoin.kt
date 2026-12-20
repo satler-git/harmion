@@ -40,6 +40,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.harmion.android.core.NodeRuntimeController
+import org.harmion.android.core.runCatchingCancellable
 
 /** Join request code kept until the existing node approves this device. */
 object PendingJoin {
@@ -73,7 +74,7 @@ object PendingJoin {
     suspend fun refresh(context: Context, controller: NodeRuntimeController): String? {
         val stored = code(context) ?: return null
         val registration =
-            runCatching {
+            runCatchingCancellable {
                 withContext(Dispatchers.IO) {
                     if (!controller.ensureStarted()) return@withContext null
                     val admin = controller.adminClient()
@@ -181,7 +182,7 @@ fun PendingJoinCard(controller: NodeRuntimeController) {
                     syncing = true
                     message = null
                     scope.launch {
-                        runCatching { controller.syncNow(force = true) }
+                        runCatchingCancellable { controller.syncNow(force = true) }
                             .onSuccess { message = "同期しました" }
                             .onFailure { message = it.message ?: "同期できませんでした" }
                         syncing = false

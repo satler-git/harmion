@@ -26,6 +26,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -131,7 +132,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 }
             } catch (_: IOException) {
                 // Do not overwrite a journal we could not recover.
-                change { copy(message = "端末の下書きを読み込めません。記録を上書きしないため入力を停止しました。") }
+                change { copy(message = "端末の下書きを読み込めないため入力を停止しました。") }
             }
             draftLoaded.complete(Unit)
             try {
@@ -144,7 +145,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                 sharedOnDisk = withContext(Dispatchers.IO) { shareJournal.load() }
                 change { copy(sharedAvailable = true, sharedDraft = sharedOnDisk.body, sharedPending = sharedOnDisk.pending != null) }
             } catch (_: IOException) {
-                change { copy(sharedMessage = "前の共有メモを読み込めません。上書きしないよう保存を停止しています。") }
+                change { copy(sharedMessage = "前の共有メモを読み込めないため保存を停止しています。") }
             } finally {
                 shareLoaded.complete(Unit)
             }
@@ -163,6 +164,46 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
 
     val photos = MotePhotos(getApplication())
     suspend fun readPhoto(id: String): ByteArray? = repository?.photo(id)
+
+    /**
+     * The draft writers run in [viewModelScope], which dies with this ViewModel.
+     * A draft typed just before the process goes must still reach its journal, so
+     * flush each pending draft once, synchronously and non-cancellable. A frozen
+     * request is already durable and must not be overwritten by the body on
+     * screen.
+     */
+    override fun onCleared() {
+        val state = _state.value
+        val draft = CaptureDraft(state.draft, replyTo = state.replyTo, photoId = state.photoId)
+        val flushDraft = draftFlushNeeded(state.draftAvailable, frozen != null, draft, draftOnDisk)
+        val shared = CaptureDraft(state.sharedDraft)
+        val flushShared = state.sharedAvailable && !state.sharedPending && shared != sharedOnDisk
+        val longToFlush =
+            longRecord?.let { record ->
+                state.longCapture?.draft?.takeIf { it != record.draft && record.pending == null }?.let { record to it }
+            }
+        if (!flushDraft && !flushShared && longToFlush == null) return
+        Thread {
+            try {
+                runBlocking {
+                    // The writers may be inside a blocking journal write; wait for
+                    // them so the flush cannot race their staging file.
+                    draftWriter?.cancelAndJoin()
+                    shareWriter?.cancelAndJoin()
+                    longDraftWriter?.cancelAndJoin()
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        if (flushDraft) runCatching { journal.write(draft) }
+                        if (flushShared) runCatching { shareJournal.write(shared) }
+                        if (longToFlush != null) {
+                            runCatching { longJournal.write(longToFlush.first.copy(draft = longToFlush.second)) }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Best effort; each journal keeps its last durable state.
+            }
+        }.start()
+    }
 
     internal fun requestLinkPreview(url: String) {
         linkPreviews.ensure(url, viewModelScope)

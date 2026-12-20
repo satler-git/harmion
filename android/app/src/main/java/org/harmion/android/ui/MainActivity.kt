@@ -52,6 +52,7 @@ import org.harmion.android.core.NodeRuntimeController
 import org.harmion.android.core.PolicyEvaluator
 import org.harmion.android.core.RuntimeSettings
 import org.harmion.android.core.RuntimeSnapshot
+import org.harmion.android.core.runCatchingCancellable
 import androidx.glance.appwidget.updateAll
 import org.harmion.android.widget.HarmionWidget
 import org.harmion.android.ui.theme.HarmionTheme
@@ -218,7 +219,7 @@ private fun MainScaffold(
     val context = androidx.compose.ui.platform.LocalContext.current
     val syncCount by syncRequests.collectAsStateWithLifecycle()
     LaunchedEffect(syncCount) {
-        if (syncCount > 0) runCatching { controller.syncNow(force = true) }
+        if (syncCount > 0) runCatchingCancellable { controller.syncNow(force = true) }
     }
     LaunchedEffect(snapshot) {
         val running = snapshot?.running == true
@@ -230,7 +231,7 @@ private fun MainScaffold(
                 else -> "稼働中"
             }
         RuntimeSettings.writeWidgetState(context, status, snapshot?.peers ?: 0)
-        runCatching { HarmionWidget().updateAll(context) }
+        runCatchingCancellable { HarmionWidget().updateAll(context) }
     }
 
     if (conflicts.route != null) {

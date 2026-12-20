@@ -21,6 +21,7 @@
 ```sh
 nix develop              # rustc/cargo/clippy/rustfmt (wasm32 std), node/npm, python3, C toolchain
 nix develop .#android    # JDK, NDK, Gradle
+nix develop .#cranelift  # nightly + rustc_codegen_cranelift (faster debug test runs)
 nix build .#harmiond .#harmion .#harmion-admin .#mote .#mote-hud
 ```
 
@@ -28,6 +29,39 @@ nix build .#harmiond .#harmion .#harmion-admin .#mote .#mote-hud
 - native ships only through the flake. Do not attach binaries to GitHub Releases.
 - To install from a working tree, use `--from-local .`; only git-tracked files are built.
 - `wiki-gui` needs `WIKI_SANS_FONT` / `WIKI_MONO_FONT` at build time. Always set them in the Nix package.
+
+## Tests
+
+Run Rust tests with `cargo nextest run`, not `cargo test`. Both dev shells carry
+`cargo-nextest`; it gives every test its own process and runs the test binaries
+in parallel, so a test that aborts cannot take its neighbours down with it.
+
+```sh
+cargo nextest run --workspace --locked
+cargo nextest run -p harmion-node --locked
+cargo nextest run --workspace --locked -E 'test(sigterm)'
+```
+
+- nextest stops at the first failure like `cargo test`; add `--no-fail-fast` to
+  run the rest and see every failure.
+- Test binaries run concurrently, so a timing-sensitive test can fail only in a
+  workspace run. Re-check it with `cargo nextest run -p <crate> --test <binary>`
+  before treating it as a real failure.
+- `apps/admin/build.rs` asserts `apps/admin/ui/node_modules`, so
+  `npm ci --prefix apps/admin/ui` has to run before a workspace run — the same
+  requirement as `cargo test --workspace`.
+
+`nix develop .#cranelift` swaps the stable toolchain for a nightly one with the
+`rustc_codegen_cranelift` backend, which compiles debug builds faster:
+
+```sh
+nix develop .#cranelift --command cargo nextest run -p harmion-domain
+```
+
+That shell exports `RUSTFLAGS=-Zcodegen-backend=cranelift` and keeps its
+artifacts in `target/cranelift`, so it never invalidates the default `target/`.
+The backend does not support every crate; when a build fails there, retry it in
+the default shell before investigating.
 
 ## UI Copy Policy
 

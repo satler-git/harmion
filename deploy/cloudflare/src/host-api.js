@@ -1,13 +1,8 @@
-// Host boundary exposed to the Rust/Wasm bridge. The Worker sets
-// globalThis.__harmionDo for the duration of one request.
-function host() {
-  const value = globalThis.__harmionDo;
-  if (!value) throw new Error("no active Durable Object host");
-  return value;
-}
-
-export function sqlExec(sql, params) {
-  const storage = host().storage;
+// Host boundary exposed to the Rust/Wasm bridge. Every call carries the
+// Durable Object handle explicitly; nothing lives on globalThis, so concurrent
+// handlers on different DOs sharing one isolate can never swap storage.
+export function sqlExec(handle, sql, params) {
+  const storage = handle.storage;
   const rows = [];
   for (const row of storage.sql.exec(sql, ...(params ?? []))) {
     const values = Array.isArray(row)
@@ -22,8 +17,8 @@ export function sqlExec(sql, params) {
   return rows;
 }
 
-export function transaction(callback) {
-  return host().storage.transactionSync(() => callback());
+export function transaction(handle, callback) {
+  return handle.storage.transactionSync(() => callback());
 }
 
 export function randomBytes() {

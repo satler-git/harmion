@@ -15,7 +15,7 @@ use crate::{
 use harmion_domain::{ClusterId, NodeId};
 use harmion_node::{
     Error as NodeError,
-    https_peer::{ChallengeStore, Config},
+    https_peer::{self, ChallengeStore, Config},
     membership_state::MembershipSigner,
     provisioning::{self, Manifest},
     storage::{Identity, Store},
@@ -28,13 +28,15 @@ use wasm_bindgen::{JsCast, JsValue, prelude::*};
 
 #[wasm_bindgen(module = "host-api")]
 extern "C" {
-    /// Runs `callback` inside the host's synchronous durable transaction.
+    /// Runs `callback` inside `handle`'s synchronous durable transaction. The
+    /// Durable Object handle is passed explicitly per call so concurrent
+    /// handlers on different DOs sharing one isolate can never swap storage.
     #[wasm_bindgen(catch)]
-    fn transaction(callback: &JsValue) -> Result<JsValue, JsValue>;
+    fn transaction(handle: &JsValue, callback: &JsValue) -> Result<JsValue, JsValue>;
     /// Executes one SQL statement with positional parameters inside the current
     /// transaction and returns an array of row arrays.
     #[wasm_bindgen(js_name = sqlExec, catch)]
-    fn sql_exec(sql: &str, params: JsValue) -> Result<JsValue, JsValue>;
+    fn sql_exec(handle: &JsValue, sql: &str, params: JsValue) -> Result<JsValue, JsValue>;
     /// 32 cryptographically random bytes from the runtime.
     #[wasm_bindgen(js_name = randomBytes, catch)]
     fn random_bytes() -> Result<Uint8Array, JsValue>;
@@ -63,7 +65,10 @@ fn describe(error: JsValue) -> String {
 
 /// Runs one host transaction. Returning `Err` makes the callback throw, which
 /// rolls back; the original Rust error is retained and returned afterwards.
-fn host_transaction<T>(mut run: impl FnMut() -> Result<T, HostError>) -> Result<T, HostError> {
+fn host_transaction<T>(
+    handle: &JsValue,
+    mut run: impl FnMut() -> Result<T, HostError>,
+) -> Result<T, HostError> {
     let mut outcome: Option<Result<T, HostError>> = None;
     {
         let mut callback = || -> Result<JsValue, JsValue> {
@@ -77,7 +82,7 @@ fn host_transaction<T>(mut run: impl FnMut() -> Result<T, HostError>) -> Result<
             }
         };
         let callback = ScopedClosure::borrow_mut_assert_unwind_safe(&mut callback);
-        let committed = transaction(callback.as_ref()).is_ok();
+        let committed = transaction(handle, callback.as_ref()).is_ok();
         drop(callback);
         match outcome {
             Some(Ok(value)) if committed => Ok(value),
@@ -121,15 +126,19 @@ fn from_js(value: &JsValue) -> Result<SqlValue, HostError> {
     Err(HostError("unsupported SQL value type".into()))
 }
 
-struct DoSqlTransaction;
+struct DoSqlTransaction<'a> {
+    handle: &'a JsValue,
+}
 
-impl SqlTransaction for DoSqlTransaction {
+impl SqlTransaction for DoSqlTransaction<'_> {
     fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<usize, HostError> {
-        sql_exec(sql, params_js(params)).map_err(|error| HostError(describe(error)))?;
+        sql_exec(self.handle, sql, params_js(params))
+            .map_err(|error| HostError(describe(error)))?;
         Ok(0)
     }
     fn query(&mut self, sql: &str, params: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, HostError> {
-        let rows = sql_exec(sql, params_js(params)).map_err(|error| HostError(describe(error)))?;
+        let rows = sql_exec(self.handle, sql, params_js(params))
+            .map_err(|error| HostError(describe(error)))?;
         let rows: Array = rows
             .dyn_into()
             .map_err(|_| HostError("SQL rows are not an array".into()))?;
@@ -150,17 +159,26 @@ impl SqlTransaction for DoSqlTransaction {
 }
 
 /// The peer-only node store's SQL host over `transactionSync`.
-pub(crate) struct DoSqlHost;
+pub(crate) struct DoSqlHost {
+    handle: JsValue,
+}
+
+impl DoSqlHost {
+    pub(crate) fn new(handle: JsValue) -> Self {
+        Self { handle }
+    }
+}
 
 impl SqlHost for DoSqlHost {
     fn transaction<T>(
         &mut self,
         f: impl FnOnce(&mut dyn SqlTransaction) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
+        let handle = &self.handle;
         let mut f = Some(f);
-        host_transaction(move || {
+        host_transaction(handle, move || {
             let f = f.take().ok_or_else(|| HostError("repeated call".into()))?;
-            f(&mut DoSqlTransaction)
+            f(&mut DoSqlTransaction { handle })
         })
     }
     fn sync(&mut self) -> Result<(), HostError> {
@@ -170,11 +188,15 @@ impl SqlHost for DoSqlHost {
     }
 }
 
-struct DoKvTransaction;
+struct DoKvTransaction<'a> {
+    handle: &'a JsValue,
+}
 
-impl KvTransaction for DoKvTransaction {
+impl KvTransaction for DoKvTransaction<'_> {
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
-        let mut tx = DoSqlTransaction;
+        let mut tx = DoSqlTransaction {
+            handle: self.handle,
+        };
         let rows = tx
             .query(
                 "SELECT v FROM kv WHERE k = ?",
@@ -188,7 +210,9 @@ impl KvTransaction for DoKvTransaction {
         }))
     }
     fn put(&mut self, key: &[u8], value: Vec<u8>) -> Result<(), HostError> {
-        let mut tx = DoSqlTransaction;
+        let mut tx = DoSqlTransaction {
+            handle: self.handle,
+        };
         tx.execute(
             "INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
             &[SqlValue::Blob(key.to_vec()), SqlValue::Blob(value)],
@@ -197,7 +221,9 @@ impl KvTransaction for DoKvTransaction {
         Ok(())
     }
     fn delete(&mut self, key: &[u8]) -> Result<(), HostError> {
-        let mut tx = DoSqlTransaction;
+        let mut tx = DoSqlTransaction {
+            handle: self.handle,
+        };
         tx.execute(
             "DELETE FROM kv WHERE k = ?",
             &[SqlValue::Blob(key.to_vec())],
@@ -206,7 +232,9 @@ impl KvTransaction for DoKvTransaction {
         Ok(())
     }
     fn range(&mut self, prefix: &[u8], limit: usize) -> Result<Vec<Row>, HostError> {
-        let mut tx = DoSqlTransaction;
+        let mut tx = DoSqlTransaction {
+            handle: self.handle,
+        };
         let rows = tx
             .query(
                 "SELECT k, v FROM kv WHERE substr(k, 1, ?) = ? ORDER BY k LIMIT ?",
@@ -230,17 +258,20 @@ impl KvTransaction for DoKvTransaction {
 
 /// Challenge KV over the same SQL transaction boundary. This avoids the
 /// asynchronous Durable Object KV API, which cannot join a synchronous CAS.
-struct DoKv;
+struct DoKv {
+    handle: JsValue,
+}
 
 impl KvHost for DoKv {
     fn transaction<T>(
         &mut self,
         f: impl FnOnce(&mut dyn KvTransaction) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
+        let handle = &self.handle;
         let mut f = Some(f);
-        host_transaction(move || {
+        host_transaction(handle, move || {
             let f = f.take().ok_or_else(|| HostError("repeated call".into()))?;
-            f(&mut DoKvTransaction)
+            f(&mut DoKvTransaction { handle })
         })
     }
     fn sync(&mut self) -> Result<(), HostError> {
@@ -279,25 +310,36 @@ fn response(status: u16, body: Vec<u8>) -> Result<JsValue, JsValue> {
 }
 
 pub(crate) fn open(
+    handle: &JsValue,
     cluster: &str,
     node: &str,
     epoch: &str,
 ) -> Result<(WorkerStore<DoSqlHost>, Identity), JsValue> {
     let identity = identity(cluster, node, epoch)?;
-    let store = WorkerStore::open(DoSqlHost, identity)
+    let store = WorkerStore::open(DoSqlHost::new(handle.clone()), identity)
         .map_err(|error| JsValue::from_str(&format!("open node store: {error}")))?;
-    // Challenge rows live in SQL so the CAS transaction is synchronous.
-    sql_exec(
-        "CREATE TABLE IF NOT EXISTS kv (k BLOB PRIMARY KEY, v BLOB NOT NULL)",
-        params_js(&[]),
-    )
-    .map_err(|error| JsValue::from_str(&format!("prepare challenge table: {}", describe(error))))?;
     Ok((store, identity))
 }
 
+/// Entropy from the runtime, adapted to the node error type.
+fn entropy() -> Result<[u8; 32], NodeError> {
+    let bytes = random_bytes().map_err(|_| NodeError::Entropy("host randomness".into()))?;
+    if bytes.length() < 32 {
+        return Err(NodeError::Entropy("short host randomness".into()));
+    }
+    let mut out = [0u8; 32];
+    bytes.slice(0, 32).copy_to(&mut out);
+    Ok(out)
+}
+
+/// Phase one of the exchange: authenticate, authorize, then issue a challenge or
+/// consume the exchange proof. A consumed proof returns `{ pending: true,
+/// signing_key }`; the host must complete its durability flush and then call
+/// `peer_dispatch` with the same request.
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)] // flat wasm boundary; each argument is a host-supplied scalar
-pub fn peer_handle(
+pub fn peer_begin(
+    handle: JsValue,
     cluster: &str,
     node: &str,
     epoch: &str,
@@ -310,27 +352,35 @@ pub fn peer_handle(
     body: &[u8],
 ) -> Result<JsValue, JsValue> {
     if path != CHALLENGE_PATH && path != EXCHANGE_PATH {
-        return response(400, Vec::new());
+        return peer_response(400, Vec::new(), false);
     }
     if body.len() > MAX_FRAME_BYTES {
-        return response(413, Vec::new());
+        return peer_response(413, Vec::new(), false);
     }
-    if Frame::decode(body).is_err() {
-        return response(400, Vec::new());
-    }
-    let (mut store, identity) = open(cluster, node, epoch)?;
-    let signer = signer(seed)?;
+    let Ok(frame) = Frame::decode(body) else {
+        return peer_response(400, Vec::new(), false);
+    };
+    // Cheap cluster/audience/origin checks before touching storage, so an
+    // unauthenticated flood never opens the node store.
+    let local = identity(cluster, node, epoch)?;
     let config = Config {
         origin: origin.to_owned(),
     };
+    if https_peer::check_common(&frame, local, &config.origin).is_err() {
+        return peer_response(400, Vec::new(), false);
+    }
+    let (mut store, identity) = open(&handle, cluster, node, epoch)?;
+    let signer = signer(seed)?;
     let context = HostContext {
         signer: &signer,
         config: &config,
         local: identity,
         now: now_micros as i64,
     };
-    let mut challenges = WorkerChallenges::new(DoKv);
-    let result = entry::handle(
+    let mut challenges = WorkerChallenges::new(DoKv {
+        handle: handle.clone(),
+    });
+    let outcome = entry::begin(
         &mut store,
         &mut challenges,
         &context,
@@ -341,21 +391,75 @@ pub fn peer_handle(
             has_origin,
             body,
         },
-        &mut || {
-            let bytes = random_bytes().map_err(|_| NodeError::Entropy("host randomness".into()))?;
-            if bytes.length() < 32 {
-                return Err(NodeError::Entropy("short host randomness".into()));
-            }
-            let mut out = [0u8; 32];
-            bytes.slice(0, 32).copy_to(&mut out);
-            Ok(out)
+        &mut entropy,
+    );
+    match outcome {
+        entry::Outcome::Response(result) => peer_response(result.status, result.body, result.data),
+        entry::Outcome::Pending { signing_key } => {
+            let object = Object::new();
+            Reflect::set(&object, &JsValue::from_str("pending"), &JsValue::TRUE)?;
+            Reflect::set(
+                &object,
+                &JsValue::from_str("signing_key"),
+                &JsValue::from_str(&hex(&signing_key)),
+            )?;
+            Ok(object.into())
+        }
+    }
+}
+
+/// Phase two of the exchange: run the node handler whose challenge `peer_begin`
+/// consumed, and sign the response. Called only after the host's durability gate.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)] // flat wasm boundary; each argument is a host-supplied scalar
+pub fn peer_dispatch(
+    handle: JsValue,
+    cluster: &str,
+    node: &str,
+    epoch: &str,
+    seed: &str,
+    origin: &str,
+    path: &str,
+    host: &str,
+    has_origin: bool,
+    now_micros: f64,
+    body: &[u8],
+    signing_key: &str,
+) -> Result<JsValue, JsValue> {
+    if path != EXCHANGE_PATH {
+        return peer_response(400, Vec::new(), false);
+    }
+    let (mut store, identity) = open(&handle, cluster, node, epoch)?;
+    let signer = signer(seed)?;
+    let config = Config {
+        origin: origin.to_owned(),
+    };
+    let context = HostContext {
+        signer: &signer,
+        config: &config,
+        local: identity,
+        now: now_micros as i64,
+    };
+    let signing_key =
+        unhex::<32>(signing_key).map_err(|error| JsValue::from_str(&error.to_string()))?;
+    let result = entry::dispatch(
+        &mut store,
+        &context,
+        Request {
+            method: "POST",
+            path,
+            host: Some(host),
+            has_origin,
+            body,
         },
+        signing_key,
     );
     peer_response(result.status, result.body, result.data)
 }
 
 fn peer_response(status: u16, body: Vec<u8>, data: bool) -> Result<JsValue, JsValue> {
     let object = response(status, body)?;
+    Reflect::set(&object, &JsValue::from_str("pending"), &JsValue::FALSE)?;
     Reflect::set(
         &object,
         &JsValue::from_str("data"),
@@ -364,9 +468,26 @@ fn peer_response(status: u16, body: Vec<u8>, data: bool) -> Result<JsValue, JsVa
     Ok(object)
 }
 
+/// Reclaims attachment staging rows abandoned by a peer that never sent the
+/// final chunk. Called by the host once per Durable Object activation.
+#[wasm_bindgen]
+pub fn reclaim_staging(
+    handle: JsValue,
+    cluster: &str,
+    node: &str,
+    epoch: &str,
+) -> Result<JsValue, JsValue> {
+    let (mut store, _) = open(&handle, cluster, node, epoch)?;
+    store
+        .reclaim_staging()
+        .map_err(|error| JsValue::from_str(&format!("reclaim staging: {error}")))?;
+    Ok(JsValue::UNDEFINED)
+}
+
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)] // flat wasm boundary; tokens are passed explicitly
 pub fn admin_handle(
+    handle: JsValue,
     cluster: &str,
     node: &str,
     epoch: &str,
@@ -390,7 +511,7 @@ pub fn admin_handle(
     }
     // Authenticate before opening the store: an unauthenticated request must not
     // create the schema or advance the durable identity.
-    let (mut store, _) = open(cluster, node, epoch)?;
+    let (mut store, _) = open(&handle, cluster, node, epoch)?;
     if operation == "registration-code" {
         let signer = signer(seed)?;
         let value = store
@@ -403,16 +524,10 @@ pub fn admin_handle(
     if operation == "reset-transport" {
         // The only recovery path for a durable clock high-water that is ahead of
         // the platform clock. Fences every outstanding challenge.
-        let mut challenges = WorkerChallenges::new(DoKv);
-        let mut random = || {
-            let bytes = random_bytes().map_err(|_| NodeError::Entropy("host randomness".into()))?;
-            if bytes.length() < 32 {
-                return Err(NodeError::Entropy("short host randomness".into()));
-            }
-            let mut out = [0u8; 32];
-            bytes.slice(0, 32).copy_to(&mut out);
-            Ok(out)
-        };
+        let mut challenges = WorkerChallenges::new(DoKv {
+            handle: handle.clone(),
+        });
+        let mut random = || entropy();
         let generation = challenges
             .challenge_transaction(|tx| tx.reset_generation(&mut random))
             .map_err(|error| JsValue::from_str(&format!("reset transport: {error}")))?;
@@ -454,7 +569,8 @@ struct ManifestJson {
 fn member(json: &MemberJson) -> Result<harmion_protocol::membership::Member, JsValue> {
     let binding = match &json.binding {
         BindingJson::Https { certificate } => harmion_protocol::membership::Binding::Https(
-            unhex_bytes(certificate, 4096)
+            // The HMC binding codec and native provisioning bound this at 64 KiB.
+            unhex_bytes(certificate, harmion_node::membership::MAX_CERTIFICATE_BYTES)
                 .map_err(|error| JsValue::from_str(&error.to_string()))?,
         ),
         BindingJson::Iroh { endpoint_id } => harmion_protocol::membership::Binding::Iroh(
@@ -476,7 +592,10 @@ fn member(json: &MemberJson) -> Result<harmion_protocol::membership::Member, JsV
 }
 
 fn certificate(hex: &str) -> Result<Certificate, JsValue> {
-    let bytes = unhex_bytes(hex, 4096).map_err(|error| JsValue::from_str(&error.to_string()))?;
+    // Matches `Certificate::from_bytes`, so a manifest native accepts is parsed
+    // here too; the shared provisioning validation still applies its own bounds.
+    let bytes = unhex_bytes(hex, harmion_protocol::membership::MAX_CERTIFICATE_BYTES)
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
     Certificate::from_bytes(&bytes).map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
@@ -484,13 +603,14 @@ fn certificate(hex: &str) -> Result<Certificate, JsValue> {
 /// public network, and must call it at most once with a bootstrap credential.
 #[wasm_bindgen]
 pub fn provision(
+    handle: JsValue,
     cluster: &str,
     node: &str,
     epoch: &str,
     seed: &str,
     manifest_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let (mut store, _) = open(cluster, node, epoch)?;
+    let (mut store, _) = open(&handle, cluster, node, epoch)?;
     let signer = signer(seed)?;
     let manifest: ManifestJson = serde_json::from_str(manifest_json)
         .map_err(|error| JsValue::from_str(&format!("manifest: {error}")))?;

@@ -34,8 +34,7 @@ pub async fn bind(
     let builder = if public_lookup {
         Endpoint::builder(iroh::endpoint::presets::N0)
     } else {
-        iroh::endpoint::Builder::empty()
-            .crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        iroh::endpoint::Builder::empty().crypto_provider(Arc::new(crate::crypto_provider()))
     };
     builder
         .secret_key(iroh::SecretKey::from_bytes(&secret))

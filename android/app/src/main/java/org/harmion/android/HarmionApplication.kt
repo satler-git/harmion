@@ -11,6 +11,9 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.BatteryManager
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import org.harmion.android.core.NodeRuntimeController
 import org.harmion.android.core.PolicyEvaluator
 import org.harmion.android.core.SyncPolicyStore
@@ -38,6 +41,12 @@ class HarmionApplication : Application() {
 
     lateinit var ownerAdmin: OwnerAdmin
         private set
+
+    /**
+     * Process-lifetime scope for work that must outlive an Activity, such as
+     * telling the node about an approval the owner already dismissed.
+     */
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var batteryReceiver: BroadcastReceiver? = null

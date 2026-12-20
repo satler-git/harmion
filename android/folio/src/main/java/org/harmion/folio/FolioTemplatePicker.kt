@@ -63,7 +63,7 @@ internal fun TemplatePickerScreen(
             return@LaunchedEffect
         }
         delay(150)
-        results = runCatching { onSearch(query) }.getOrDefault(emptyList())
+        results = runCatchingCancellable { onSearch(query) }.getOrDefault(emptyList())
     }
     val visible = if (query.isBlank()) templates else results.orEmpty()
     BackHandler(onBack = onDismiss)

@@ -240,6 +240,21 @@ fn signed_proofs_cannot_replace_a_node_key_or_alias_another_identity() {
     ));
 }
 
+#[test]
+fn a_long_admission_chain_is_rooted() {
+    // 2 admits 3, 3 admits 4, ... Each proof depends on the one before it, so the
+    // closure must reach every member. The order-independence regression lives
+    // with `apply_bounded` (store-sqlite tests), where a drop used to exist.
+    let records: Vec<_> = (2..40u8).map(|n| admit(n, n + 1)).collect();
+    let expected = evaluate(&records);
+    for n in 3..=40u8 {
+        assert!(
+            matches!(expected.nodes[&member(n).node], Status::Active(_)),
+            "node {n} was not rooted"
+        );
+    }
+}
+
 fn signed_https_member(n: u8) -> Member {
     let key = MembershipSigner::from_bytes(&[n; 32]).public_key();
     Member {

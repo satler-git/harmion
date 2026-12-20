@@ -1,6 +1,6 @@
 use super::is_reachability;
 use super::policy::{BlockReason, PolicyGate, SyncControl, SyncGate, SyncTrigger};
-use super::schedule::{MAX_BACKOFF_MICROS, SyncSchedule, retry_due_micros};
+use super::schedule::{MAX_BACKOFF_MICROS, SyncSchedule, restore_due_micros, retry_due_micros};
 use harmion_domain::NodeId;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -228,7 +228,7 @@ fn recovery_preserves_four_slot_limit_and_existing_wait_order() {
 }
 
 #[test]
-fn cold_start_restores_success_and_failure_windows() {
+fn cold_start_restores_only_a_failure_window() {
     let now = Instant::now();
     let now_micros = 10_000_000i64;
     let interval = 30 * 60 * 1_000_000i64;
@@ -246,17 +246,21 @@ fn cold_start_restores_success_and_failure_windows() {
         received_through: 0,
         succeeded_at: now_micros - 5 * 60 * 1_000_000,
     };
+    // A recent success would defer the peer under `retry_due_micros`, but the
+    // startup decision ignores it: the peer is still due at once.
+    assert!(retry_due_micros(None, Some(&observation), interval, now_micros) > Some(now_micros));
+    assert_eq!(restore_due_micros(None, interval, now_micros), None);
     let mut schedule = SyncSchedule::default();
     schedule.seed(
         [
             (
                 failed,
-                retry_due_micros(Some(&failure), None, interval, now_micros),
+                restore_due_micros(Some(&failure), interval, now_micros),
                 true,
             ),
             (
                 succeeded,
-                retry_due_micros(None, Some(&observation), interval, now_micros),
+                restore_due_micros(None, interval, now_micros),
                 false,
             ),
         ],
@@ -264,17 +268,19 @@ fn cold_start_restores_success_and_failure_windows() {
         now,
     );
     let peers = BTreeSet::from([failed, succeeded]);
-    // The offline peer waits out its one-hour cooldown; the online peer waits
-    // out the configured interval. Neither is attempted on a cold start.
-    assert!(schedule.start_ready(peers.clone(), false, now).is_empty());
+    // A peer whose last round completed is due at once: the restart may have
+    // left unsynced local changes and the in-memory schedule that paced them is
+    // gone. A recent observation must not delay the startup round.
+    assert_eq!(schedule.start_ready(peers.clone(), false, now), [succeeded]);
+    // The peer that just failed waits out its one-hour cooldown.
     assert!(
         schedule
-            .start_ready(peers.clone(), false, now + Duration::from_secs(24 * 60))
+            .start_ready(peers.clone(), false, now + Duration::from_secs(54 * 60))
             .is_empty()
     );
     assert_eq!(
-        schedule.start_ready(peers, false, now + Duration::from_secs(25 * 60)),
-        [succeeded]
+        schedule.start_ready(peers, false, now + Duration::from_secs(55 * 60)),
+        [failed]
     );
 }
 

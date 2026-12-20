@@ -34,6 +34,41 @@ static CLIENTS: LazyLock<Mutex<BTreeMap<u64, Arc<ClientHandle>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 static NEXT_CACHE: AtomicU64 = AtomicU64::new(1);
 
+/// Upper bound on live client handles. The host must call `close`, but a host
+/// that leaks handles must not grow this table without limit.
+const MAX_CLIENTS: usize = 256;
+
+fn at_client_capacity(count: usize) -> bool {
+    count >= MAX_CLIENTS
+}
+
+/// Live subscriptions plus the cancel tombstones for handles that are inside a
+/// blocking `subscription_next` call. A tombstone makes that call drop the
+/// state instead of reinserting it, so `unsubscribe` cannot be undone.
+#[derive(Default)]
+struct SubscriptionRegistry {
+    subscriptions: BTreeMap<u64, Subscription>,
+    cancelled: BTreeSet<u64>,
+}
+
+impl SubscriptionRegistry {
+    /// Take the state for an in-flight `subscription_next`.
+    fn take(&mut self, id: u64) -> Option<Subscription> {
+        self.subscriptions.remove(&id)
+    }
+    /// Reinsert the state taken by `take`. A cancel that arrived while the call
+    /// was blocked wins: the state is returned so the caller unsubscribes it
+    /// instead of resurrecting the subscription.
+    fn put_back(&mut self, id: u64, state: Subscription) -> Option<Subscription> {
+        if self.cancelled.remove(&id) {
+            Some(state)
+        } else {
+            self.subscriptions.insert(id, state);
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 struct CacheRegistry {
     caches: BTreeMap<u64, SubscriptionCache>,
@@ -46,7 +81,7 @@ static CACHES: LazyLock<Mutex<CacheRegistry>> =
 struct ClientHandle {
     tokio: tokio::runtime::Runtime,
     client: Client,
-    subscriptions: Mutex<BTreeMap<u64, Subscription>>,
+    subscriptions: Mutex<SubscriptionRegistry>,
     next_subscription: AtomicU64,
     /// Present for authorized app sessions; cache handles may only be used
     /// with the client that authorized the same principal.

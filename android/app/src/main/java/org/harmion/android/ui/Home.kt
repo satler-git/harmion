@@ -57,6 +57,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.harmion.android.core.NodePhase
 import org.harmion.android.core.NodeRuntimeController
+import org.harmion.android.core.runCatchingCancellable
 import org.harmion.android.core.SyncBlockCode
 import org.harmion.android.core.RuntimeSnapshot
 import org.harmion.android.core.readSyncOutcome
@@ -81,7 +82,7 @@ fun HomeScreen(
         if (recovering) return
         recovering = true
         scope.launch {
-            runCatching { controller.restart() }
+            runCatchingCancellable { controller.restart() }
             recovering = false
         }
     }
@@ -121,7 +122,7 @@ fun HomeScreen(
         feedback = null
         feedbackIsError = false
         scope.launch {
-            val result = runCatching { controller.syncNow(force = true) }
+            val result = runCatchingCancellable { controller.syncNow(force = true) }
             if (current != attempt) return@launch
             result
                 .onSuccess { reply ->

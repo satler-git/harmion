@@ -9,6 +9,15 @@ fn transport(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     io::Error::other(error)
 }
 
+/// The `ring` crypto backend is kept deliberately: rustls 0.23.48 deprecated
+/// `crypto::ring::default_provider` because `ring` has no post-quantum
+/// algorithms, and this backend exposes no other provider constructor.
+/// Switching to `aws-lc-rs` for post-quantum support is a separate decision.
+#[allow(deprecated)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Separate browser trust root and loopback-only server identity.
 /// The issuing key is discarded after provisioning.
 pub struct BrowserTls {
@@ -73,7 +82,7 @@ impl BrowserTls {
             .map_err(transport)?;
         let leaf = CertificateDer::from(self.leaf_der.clone());
         let key = PrivatePkcs8KeyDer::from(self.private_key_der.clone());
-        ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ServerConfig::builder_with_provider(crypto_provider().into())
             .with_safe_default_protocol_versions()
             .map_err(transport)?
             .with_no_client_auth()

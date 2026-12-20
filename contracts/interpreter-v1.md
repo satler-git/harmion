@@ -106,8 +106,8 @@ grantはアプリ単位の`call`と`provide`、および`provide`時の任意の
 ```
 
 - `input`は呼び出し元が送ったJSON。null、真偽値、数値、文字列、配列、オブジェクト。深さ128・要素合計32,768・符号化後128 KiB以下。数値はJSONの10進表記を保持する。
-- `contents`は呼び出し元が選んだスナップショット。件数上限はない。各Contentは通常値だけで、編集トークン・basis・競合候補・履歴を含まない。`conflict`はその固定basisで通常値が競合しているかを示す。
-- この非ストリーミング形式では、本文全体は2 MiB以下（`MAX_PROVIDER_MESSAGE_BYTES`からinvocation envelope分を引いた上限）。ノードは上限超過を呼び出し元へ413で返し、Providerへ送らない。64件を超える入力も、このフレーム上限に収まる限り同じ1回の`interpreter.invoke`で送る。より大きい入力は§4.3のストリーミングを使う。
+- `contents`は呼び出し元が選んだスナップショット。件数上限は256（`MAX_CALL_CONTENTS`）。各Contentは通常値だけで、編集トークン・basis・競合候補・履歴を含まない。`conflict`はその固定basisで通常値が競合しているかを示す。
+- この非ストリーミング形式では、本文全体は2 MiB以下（`MAX_PROVIDER_MESSAGE_BYTES`からinvocation envelope分を引いた上限）。ノードは上限超過を呼び出し元へ413で返し、Providerへ送らない。件数上限256とこのフレーム上限の両方に収まる範囲で、同じ1回の`interpreter.invoke`で送る。より大きい入力は§4.3のストリーミングを使う。
 - ProviderはContent IDから最新値を取り直す契約を持たない。ノードは呼び出し中にQueryやSubscribeを暗黙に実行しない。
 
 成功応答:
@@ -216,7 +216,7 @@ OAuth originでは、access tokenで同じticketを再発行できる。
 }
 ```
 
-- `contents[].token`は`get`/`query`等で得た編集トークン。ノードはトークンが固定したbasisのスナップショットをProviderへ渡す。トークン自体はProviderへ渡さない。同じContentを重複して指定できない。件数上限はなく、1 MiBの本文とProviderの2 MiBフレームに収まる範囲で64件超も指定できる。
+- `contents[].token`は`get`/`query`等で得た編集トークン。ノードはトークンが固定したbasisのスナップショットをProviderへ渡す。トークン自体はProviderへ渡さない。同じContentを重複して指定できない。件数上限は256（`MAX_CALL_CONTENTS`）で、1 MiBの本文とProviderの2 MiBフレームの範囲内でも256件を超える指定は拒否する。
 - Contentは呼び出し元の現在のRead権限で可視でなければ404。トークン不明・回収済みは410 `token_expired`、Content不一致は400。
 - `timeout_ms`は省略時10000、100〜30000。範囲外は400。
 - 成功はHTTP 200で`{"invocation_id":"hex","status":"ok","data":...,"display":...}`。

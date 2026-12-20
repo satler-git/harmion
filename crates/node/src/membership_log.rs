@@ -48,6 +48,26 @@ pub fn receive(
     sender: NodeId,
     page: &Page<Certificate>,
 ) -> Result<u64, Error> {
+    receive_bounded(
+        tx,
+        sender,
+        page,
+        membership_state::MAX_MEMBERSHIP_CERTIFICATES,
+        membership_state::MAX_UNROOTED_MEMBERSHIP_CERTIFICATES,
+    )
+}
+
+/// Test seam for [`receive`] with small capacity budgets. Production callers use
+/// [`receive`]; a failed page leaves the log and cursor untouched so the ACK
+/// never claims a record was accepted when it was not.
+#[doc(hidden)]
+pub fn receive_bounded(
+    tx: &mut dyn Transaction,
+    sender: NodeId,
+    page: &Page<Certificate>,
+    max_effective: usize,
+    max_unrooted: usize,
+) -> Result<u64, Error> {
     if sender == tx.identity().node {
         return Err(Error::IdentityMismatch);
     }
@@ -56,13 +76,15 @@ pub fn receive(
         return Err(Error::CursorMismatch { current });
     }
     replication::validate_page(page, Certificate::bytes)?;
-    membership_state::apply(
+    membership_state::apply_bounded(
         tx,
         &page
             .entries
             .iter()
             .map(|entry| entry.record.clone())
             .collect::<Vec<_>>(),
+        max_effective,
+        max_unrooted,
     )?;
     tx.set_membership_cursor(sender, page.epoch, page.through)?;
     Ok(page.through)

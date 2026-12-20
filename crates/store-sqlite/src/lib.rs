@@ -707,7 +707,23 @@ impl SqliteStore {
             tx.pragma_update(None, "user_version", 21).map_err(db)?;
         }
         tx.execute_batch("CREATE TABLE IF NOT EXISTS original_scans(peer BLOB PRIMARY KEY, pushing INTEGER NOT NULL, after_hash BLOB NOT NULL) WITHOUT ROWID").map_err(db)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS original_incoming(sender BLOB NOT NULL, hash BLOB NOT NULL, part INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(sender,part)) WITHOUT ROWID").map_err(db)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS original_incoming(sender BLOB NOT NULL, hash BLOB NOT NULL, part INTEGER NOT NULL, bytes BLOB NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(sender,part)) WITHOUT ROWID").map_err(db)?;
+        // Rows staged before the retention column existed are backfilled with the
+        // migration time, not 0, so GC reclaims abandoned staging once the
+        // deadline passes instead of keeping it forever (AU-36). The UPDATE also
+        // runs when the column already exists so an interrupted earlier migration
+        // (ALTER committed, UPDATE not) cannot leave rows at 0 permanently.
+        if !has_column(&tx, "original_incoming", "updated_at")? {
+            tx.execute_batch(
+                "ALTER TABLE original_incoming ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(db)?;
+        }
+        tx.execute(
+            "UPDATE original_incoming SET updated_at=?1 WHERE updated_at=0",
+            [wall_micros()],
+        )
+        .map_err(db)?;
         if version < 22 {
             attachments::initialize(&tx)?;
             tx.pragma_update(None, "user_version", 22).map_err(db)?;

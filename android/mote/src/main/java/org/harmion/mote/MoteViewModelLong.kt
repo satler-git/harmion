@@ -52,7 +52,7 @@ internal fun MoteViewModel.openLong() {
         if (movedDraft != null) {
             // Continue the short draft in the long capture instead of leaving a duplicate.
             change { copy(draft = "", replyTo = null) }
-            runCatching { persist(CaptureDraft("", replyTo = null)) }
+            runCatchingCancellable { persist(CaptureDraft("", replyTo = null)) }
         }
         change { copy(longCaptureVisible = true, longCapture = longCapture?.copy(message = null)) }
     }
@@ -65,7 +65,7 @@ internal fun MoteViewModel.leaveLong() = change {
 internal fun MoteViewModel.setLongDraft(body: String) {
     val current = longRecord ?: return
     if (!_state.value.longCaptureVisible || _state.value.busy || current.pending != null) return
-    if (body.length > MAX_DRAFT_CHARS) {
+    if (draftTooLong(body)) {
         longMessage("追記の下書きが長すぎます。")
         return
     }

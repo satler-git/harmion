@@ -122,11 +122,11 @@ internal suspend fun FolioViewModel.saveEmbedded(
         // check is the node's current basis. Verify both pages even while
         // live: a lost receipt or delayed notification can leave both stale.
         val freshHost =
-            runCatching {
+            runCatchingCancellable {
                 withContext(Dispatchers.IO) { live.get(host.id, principal) }
             }.getOrNull()?.let(::pageFrom) ?: return@withLock null
         val freshChild =
-            runCatching {
+            runCatchingCancellable {
                 withContext(Dispatchers.IO) { live.get(page.id, principal) }
             }.getOrNull()?.let(::pageFrom) ?: return@withLock null
         targetBase = freshChild.body
@@ -428,7 +428,7 @@ internal suspend fun FolioViewModel.saveEmbeddedOnly(
     val live = session ?: return null
     if (page.id == _state.value.open) return null
     val fresh =
-        runCatching {
+        runCatchingCancellable {
             withContext(Dispatchers.IO) { live.get(page.id) }
         }.getOrNull()?.let(::pageFrom) ?: return null
     val decision =
@@ -473,7 +473,7 @@ internal suspend fun FolioViewModel.saveEmbeddedOnly(
             val saved =
                 result.view?.let(::pageFrom) ?: run {
                     val fresh =
-                        runCatching {
+                        runCatchingCancellable {
                             withContext(Dispatchers.IO) { live.get(page.id) }
                         }.getOrNull()?.let(::pageFrom)
                     fresh?.copy(
@@ -495,7 +495,7 @@ internal suspend fun FolioViewModel.saveEmbeddedOnly(
                 (failure.code == "http_410" || failure.code == "token_expired")
             ) {
                 val fresh =
-                    runCatching {
+                    runCatchingCancellable {
                         withContext(Dispatchers.IO) { live.get(page.id) }
                     }.getOrNull()?.let(::pageFrom)
                 if (fresh != null) {

@@ -50,7 +50,7 @@ jobs:
           '
 
       - name: Check documentation links
-        run: perl scripts/check-doc-links.pl
+        run: nix develop --command perl scripts/check-doc-links.pl
 
       - name: Audit Rust dependencies
         run: nix develop --command cargo audit

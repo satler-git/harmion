@@ -39,7 +39,7 @@ import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.Requests
 
 internal fun MoteViewModel.acceptShare(body: String) {
-    if (body.isBlank() || body.length > MAX_DRAFT_CHARS) return
+    if (body.isBlank() || draftTooLong(body)) return
     returnFromShare = true
     change { copy(sharedVisible = true) }
     viewModelScope.launch {
@@ -70,7 +70,7 @@ internal fun MoteViewModel.openShared() {
 
 internal fun MoteViewModel.setSharedDraft(body: String) {
     val state = _state.value
-    if (!state.sharedVisible || !state.sharedAvailable || state.sharedPending || state.busy || body.length > MAX_DRAFT_CHARS) return
+    if (!state.sharedVisible || !state.sharedAvailable || state.sharedPending || state.busy || draftTooLong(body)) return
     change { copy(sharedDraft = body, sharedMessage = null) }
     if (shareWriter?.isActive == true) return
     shareWriter = viewModelScope.launch {
@@ -103,7 +103,7 @@ internal fun MoteViewModel.sendShared() {
             try {
                 persistShared(CaptureDraft())
             } catch (_: IOException) {
-                change { copy(sharedMessage = "Harmion に保存しましたが、端末の保留記録を消去できませんでした。") }
+                change { copy(sharedMessage = "Harmion に保存しましたが、保留を解除できませんでした。") }
                 return@withLock
             }
             closeShared(clear = true)

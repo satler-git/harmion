@@ -171,9 +171,10 @@ ambiguous Host/authority, duplicate Host or conflicting proxy routing. Sign the
 configured public origin, not attacker-supplied forwarded headers. Exact canonical
 origin equality and exact ASCII route equality are required at both endpoints.
 Changes of origin require explicit local owner route configuration; they do not
-rotate Node ID/key or silently rewrite historical membership evidence. Send a
-bounded descriptive non-secret User-Agent such as `harmion/0.1` for edge
-interoperability; it is not an authentication input. Edge blocking, including an
+rotate Node ID/key or silently rewrite historical membership evidence. A bounded
+descriptive non-secret User-Agent such as `harmion/0.1` would help edge
+interoperability and is not an authentication input; the current implementation
+does not send one. Edge blocking, including an
 HTML challenge/error, is a transport failure, never a reason to follow redirects,
 disable WebPKI or leak credentials. Verify workers.dev versus custom-domain edge
 behavior and origin configuration during deployment; this draft does not claim
@@ -267,10 +268,12 @@ The server challenge proves the expected server key, but not data acceptance.
    atomic node transaction: current membership checks, complete page validation,
    all records/projection/log entries and cursor together. No network await is
    introduced inside it. After commit, the host must complete its physical
-   flush/output durability gate before signing or releasing an ACK/response;
-   two `transactionSync` callbacks without yielding are not proof of independent
-   durable commits. Sign only after that gate (or rollback for a rejection),
-   bound to the exact exchange. A failed handler still consumes the
+   flush/output durability gate before releasing an ACK/response; two
+   `transactionSync` callbacks without yielding are not proof of independent
+   durable commits. Sign the outcome after the node commit and bound to the exact
+   exchange (or rollback for a rejection), and release it only once that gate has
+   completed: if the gate fails, discard the signed frame rather than returning
+   it. A failed handler still consumes the
    challenge. No cached replay ACK is needed or proposed.
 
 This intentionally gives **at most one dispatch per challenge, not exactly-once
@@ -311,8 +314,8 @@ quota; per-peer/global limits are required and this availability risk is explici
 | Challenge rows, unused + used + dedup combined | 8 per known requester, 256 per DO |
 | Logical challenge-row storage budget | 1 MiB total; bounded row serialization, no inner bodies |
 | New challenges | Workload-sized bounded token buckets; illustrative 120/minute per requester (burst 16), 480/minute per DO (burst 64), subject to multi-page tests |
-| In-flight uploads / handlers | 2 per requester, 8 per DO; no unbounded queue |
-| Request processing deadline | 15 seconds excluding client retry/backoff |
+| In-flight uploads / handlers | Native: 16 concurrent requests per node; a per-requester in-flight slot is **not implemented**. DO replica: handlers are serialized (`runExclusive`) with a bounded queue of 8; no unbounded queue |
+| Request processing deadline | 45 seconds excluding client retry/backoff |
 | HTTP headers | 32 headers, 16 KiB aggregate; bounded body even without length |
 
 Reject at capacity, never evict a live unused row to admit an attacker. Expired
@@ -372,6 +375,9 @@ Before a trusted requester signature is verified, use a generic bounded unsigned
 400/403/413/415/429/503 as appropriate, with no membership/key diagnostics or
 challenge allocation. A malformed/unauthenticated error is never trusted as a
 remote state transition. Unconfigured nodes return generic 503, never bootstrap.
+An unconfigured replica answers 503 before authentication on every route,
+including `/provision`; the body names only the missing or invalid environment
+variable names, never their values.
 
 After valid exchange authentication, return a signed kind-3 error whenever safe,
 binding H(exchange) even when the challenge cannot be used. Error result bytes:

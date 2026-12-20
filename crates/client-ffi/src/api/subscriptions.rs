@@ -15,6 +15,7 @@ pub fn subscribe(handle: u64, condition_json: &str) -> String {
             .subscriptions
             .lock()
             .expect("subscriptions")
+            .subscriptions
             .insert(id, subscription);
         Ok(id)
     }) {
@@ -46,7 +47,7 @@ pub fn subscription_next(handle: u64, subscription: u64) -> String {
             .subscriptions
             .lock()
             .expect("subscriptions")
-            .remove(&subscription)
+            .take(subscription)
             .ok_or_else(|| error_reply("unknown_subscription", "no such subscription"))
     }) {
         Ok(subscription) => subscription,
@@ -74,11 +75,16 @@ pub fn subscription_next(handle: u64, subscription: u64) -> String {
             Ok(SubscriptionNotification::ResetRequired) => ok(json!({"kind": "reset_required"})),
             Err(reply) => reply.clone(),
         };
-        client
-            .subscriptions
-            .lock()
-            .expect("subscriptions")
-            .insert(subscription, state);
+        // `unsubscribe` may have run while this call was blocked. Its tombstone
+        // means the caller no longer wants the subscription: drop the state and
+        // unsubscribe on the wire instead of resurrecting it.
+        let dropped = {
+            let mut registry = client.subscriptions.lock().expect("subscriptions");
+            registry.put_back(subscription, state)
+        };
+        if let Some(mut state) = dropped {
+            let _ = client.tokio.block_on(client.client.unsubscribe(&mut state));
+        }
         Ok(reply)
     });
     match result {
@@ -89,11 +95,22 @@ pub fn subscription_next(handle: u64, subscription: u64) -> String {
 
 pub fn unsubscribe(handle: u64, subscription: u64) -> String {
     let taken = match with_client(handle, |client| {
-        Ok(client
-            .subscriptions
-            .lock()
-            .expect("subscriptions")
-            .remove(&subscription))
+        let mut registry = client.subscriptions.lock().expect("subscriptions");
+        match registry.take(subscription) {
+            Some(subscription) => Ok(Some(subscription)),
+            None => {
+                // The handle may be inside a blocking `subscription_next` call.
+                // Remember the unsubscribe so that call drops the state instead
+                // of reinserting it. Only real ids are remembered, so a bogus id
+                // cannot grow the tombstone set.
+                if subscription != 0
+                    && subscription < client.next_subscription.load(Ordering::Relaxed)
+                {
+                    registry.cancelled.insert(subscription);
+                }
+                Ok(None)
+            }
+        }
     }) {
         Ok(subscription) => subscription,
         Err(reply) => return reply,

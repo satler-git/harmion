@@ -11,8 +11,10 @@ use jni::{
     sys::{jint, jlong},
 };
 
-fn read(env: &mut Env, value: &JString) -> String {
-    value.mutf8_chars(env).map(String::from).unwrap_or_default()
+/// Decode a JNI string. A failure must not fall back to an empty string: an
+/// empty `callRaw` body would run the operation against the wrong bytes.
+fn read(env: &mut Env, value: &JString) -> Result<String, JniError> {
+    value.mutf8_chars(env).map(String::from)
 }
 
 fn call<'local>(
@@ -20,7 +22,10 @@ fn call<'local>(
     operation: impl FnOnce(&mut Env<'local>) -> Result<String, JniError>,
 ) -> JString<'local> {
     let outcome = env.with_env(|env| -> Result<JString<'local>, JniError> {
-        let output = operation(env)?;
+        let output = match operation(env) {
+            Ok(output) => output,
+            Err(error) => api::error_reply("jni", error.to_string()),
+        };
         JString::from_str(env, output)
     });
     outcome.resolve::<ThrowRuntimeExAndDefault>()
@@ -34,8 +39,8 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_connect<'local>(
     credential: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let info = read(env, &info);
-        let credential = read(env, &credential);
+        let info = read(env, &info)?;
+        let credential = read(env, &credential)?;
         Ok(api::connect(&info, &credential))
     })
 }
@@ -49,9 +54,9 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_connectWithClient
     client_id: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let info = read(env, &info);
-        let credential = read(env, &credential);
-        let client_id = read(env, &client_id);
+        let info = read(env, &info)?;
+        let credential = read(env, &credential)?;
+        let client_id = read(env, &client_id)?;
         Ok(api::connect_with_client(&info, &credential, &client_id))
     })
 }
@@ -63,7 +68,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_anonymous<'local>
     info: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let info = read(env, &info);
+        let info = read(env, &info)?;
         Ok(api::anonymous(&info))
     })
 }
@@ -86,8 +91,8 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_callRaw<'local>(
     body: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let operation = read(env, &operation);
-        let body = read(env, &body);
+        let operation = read(env, &operation)?;
+        let body = read(env, &body)?;
         Ok(api::call_raw(handle as u64, &operation, &body))
     })
 }
@@ -98,7 +103,9 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_encodeBatch<'loca
     _this: JObject<'local>,
     requests: JString<'local>,
 ) -> JString<'local> {
-    call(&mut env, |env| Ok(api::encode_batch(&read(env, &requests))))
+    call(&mut env, |env| {
+        Ok(api::encode_batch(&read(env, &requests)?))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -109,7 +116,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_save<'local>(
     request: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let request = read(env, &request);
+        let request = read(env, &request)?;
         Ok(api::save(handle as u64, &request))
     })
 }
@@ -122,7 +129,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_get<'local>(
     content: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let content = read(env, &content);
+        let content = read(env, &content)?;
         Ok(api::get(handle as u64, &content))
     })
 }
@@ -136,7 +143,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_query<'local>(
     limit: jint,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let condition = read(env, &condition);
+        let condition = read(env, &condition)?;
         Ok(api::query(handle as u64, &condition, limit.max(0) as u32))
     })
 }
@@ -150,7 +157,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_queryNext<'local>
     limit: jint,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let cursor = read(env, &cursor);
+        let cursor = read(env, &cursor)?;
         Ok(api::query_next(handle as u64, &cursor, limit.max(0) as u32))
     })
 }
@@ -166,9 +173,9 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_search<'local>(
     limit: jint,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let text = read(env, &text);
-        let fields = read(env, &fields);
-        let condition = read(env, &condition);
+        let text = read(env, &text)?;
+        let fields = read(env, &fields)?;
+        let condition = read(env, &condition)?;
         Ok(api::search(
             handle as u64,
             &text,
@@ -188,7 +195,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_searchNext<'local
     limit: jint,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let cursor = read(env, &cursor);
+        let cursor = read(env, &cursor)?;
         Ok(api::search_next(
             handle as u64,
             &cursor,
@@ -205,7 +212,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_subscribe<'local>
     condition: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let condition = read(env, &condition);
+        let condition = read(env, &condition)?;
         Ok(api::subscribe(handle as u64, &condition))
     })
 }
@@ -243,9 +250,9 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_cacheOpen<'local>
     condition: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let directory = read(env, &directory);
-        let principal = read(env, &principal);
-        let condition = read(env, &condition);
+        let directory = read(env, &directory)?;
+        let principal = read(env, &principal)?;
+        let condition = read(env, &condition)?;
         Ok(api::cache_open(&directory, &principal, &condition))
     })
 }
@@ -294,7 +301,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_connectStart<'loc
     offer: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let offer = read(env, &offer);
+        let offer = read(env, &offer)?;
         Ok(api::connect_start(handle as u64, &offer))
     })
 }
@@ -307,7 +314,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_connectStatus<'lo
     request: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let request = read(env, &request);
+        let request = read(env, &request)?;
         Ok(api::connect_status(handle as u64, &request))
     })
 }
@@ -320,7 +327,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_connectComplete<'
     request: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let request = read(env, &request);
+        let request = read(env, &request)?;
         Ok(api::connect_complete(handle as u64, &request))
     })
 }
@@ -342,7 +349,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_connectApprove<'l
     approval: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let approval = read(env, &approval);
+        let approval = read(env, &approval)?;
         Ok(api::connect_approve(handle as u64, &approval))
     })
 }
@@ -355,7 +362,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_syncStatus<'local
     update: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let update = read(env, &update);
+        let update = read(env, &update)?;
         Ok(api::sync_status(handle as u64, &update))
     })
 }
@@ -370,10 +377,10 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_oauthRefresh<'loc
     refresh_token: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let origin = read(env, &origin);
-        let root = read(env, &root);
-        let client_id = read(env, &client_id);
-        let refresh_token = read(env, &refresh_token);
+        let origin = read(env, &origin)?;
+        let root = read(env, &root)?;
+        let client_id = read(env, &client_id)?;
+        let refresh_token = read(env, &refresh_token)?;
         Ok(api::oauth_refresh(
             &origin,
             &root,
@@ -403,10 +410,10 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_ownerChallenge<'l
     session: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let operation = read(env, &operation);
-        let target = read(env, &target);
-        let body = read(env, &body);
-        let session = read(env, &session);
+        let operation = read(env, &operation)?;
+        let target = read(env, &target)?;
+        let body = read(env, &body)?;
+        let session = read(env, &session)?;
         Ok(api::owner_challenge(
             handle as u64,
             &operation,
@@ -428,10 +435,10 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_callWithOwner<'lo
     signature: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let operation = read(env, &operation);
-        let body = read(env, &body);
-        let challenge = read(env, &challenge);
-        let signature = read(env, &signature);
+        let operation = read(env, &operation)?;
+        let body = read(env, &body)?;
+        let challenge = read(env, &challenge)?;
+        let signature = read(env, &signature)?;
         Ok(api::call_with_owner(
             handle as u64,
             &operation,
@@ -450,7 +457,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_conflicts<'local>
     content: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let content = read(env, &content);
+        let content = read(env, &content)?;
         Ok(api::conflicts(handle as u64, &content))
     })
 }
@@ -467,11 +474,11 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_mergeInput<'local
     base: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let content = read(env, &content);
-        let token = read(env, &token);
-        let left = read(env, &left);
-        let right = read(env, &right);
-        let base = read(env, &base);
+        let content = read(env, &content)?;
+        let token = read(env, &token)?;
+        let left = read(env, &left)?;
+        let right = read(env, &right)?;
+        let base = read(env, &base)?;
         Ok(api::merge_input(
             handle as u64,
             &content,
@@ -495,11 +502,11 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_mergePlan<'local>
     base: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let content = read(env, &content);
-        let token = read(env, &token);
-        let left = read(env, &left);
-        let right = read(env, &right);
-        let base = read(env, &base);
+        let content = read(env, &content)?;
+        let token = read(env, &token)?;
+        let left = read(env, &left)?;
+        let right = read(env, &right)?;
+        let base = read(env, &base)?;
         Ok(api::merge_plan(
             handle as u64,
             &content,
@@ -519,7 +526,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_inspect<'local>(
     content: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let content = read(env, &content);
+        let content = read(env, &content)?;
         Ok(api::inspect(handle as u64, &content))
     })
 }
@@ -540,9 +547,9 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_prepareOriginal<'
         }
         Ok(api::prepare_original(
             handle as u64,
-            &read(env, &id),
-            &read(env, &name),
-            &read(env, &media),
+            &read(env, &id)?,
+            &read(env, &name)?,
+            &read(env, &media)?,
             &env.convert_byte_array(&data)?,
         ))
     })
@@ -557,7 +564,7 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_readOriginal<'loc
     output: jni::objects::JByteArray<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        match api::read_original(handle as u64, &read(env, &id)) {
+        match api::read_original(handle as u64, &read(env, &id)?) {
             Ok(data) if data.len() == output.len(env)? => {
                 for (i, part) in data.chunks(65536).enumerate() {
                     let signed: Vec<i8> = part.iter().map(|&b| b as i8).collect();
@@ -585,8 +592,8 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_saveOriginals<'lo
     call(&mut env, |env| {
         Ok(api::save_originals(
             handle as u64,
-            &read(env, &request),
-            &read(env, &descriptors),
+            &read(env, &request)?,
+            &read(env, &descriptors)?,
         ))
     })
 }

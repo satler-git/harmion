@@ -40,6 +40,16 @@
             # --target wasm32-unknown-unknown` needs this target's std.
             fenixPkgs.targets.wasm32-unknown-unknown.stable.rust-std
           ];
+          # rustc_codegen_cranelift（cg_clif）は nightly 専用の codegen backend。
+          # 既定 shell に混ぜると stable の rustc を隠してしまうので、
+          # `nix develop .#cranelift` からのみ使う。
+          craneliftRust = fenixPkgs.combine [
+            (fenixPkgs.latest.withComponents [
+              "cargo"
+              "rustc"
+            ])
+            fenixPkgs.latest.rustc-codegen-cranelift
+          ];
           # Androidノードのビルド用。SDK/NDKのライセンスはNix式で明示的に受理する。
           # `nix develop .#android` からのみ評価される（既定シェルには含めない）。
           androidPkgs = import nixpkgs {
@@ -70,69 +80,89 @@
             fenixPkgs.targets.armv7-linux-androideabi.stable.rust-std
             fenixPkgs.targets.x86_64-linux-android.stable.rust-std
           ];
+          # 既定 shell のツール群。cranelift shell も同じものを使う。
+          devPackages = [
+            rust
+            # ring / libsqlite3-sys ("bundled") need a C toolchain in build scripts.
+            pkgs.stdenv.cc
+            # deploy/cloudflare/build.sh post-processes the wasm bridge.
+            pkgs.wasm-bindgen-cli
+            # ring's wasm C sources need an unwrapped clang; the wrapped
+            # compiler injects x86 hardening flags that wasm rejects.
+            pkgs.llvmPackages.clang-unwrapped
+            # apps/admin/build.rs shells out to npm to build the Svelte UI.
+            pkgs.nodejs
+            # Cloudflare Workers/DO の OAuth ログインと deploy。
+            pkgs.wrangler
+            # design_checks/*.py
+            pkgs.python3
+            # scripts/check-doc-links.pl
+            pkgs.perl
+            # scripts/generate-third-party-notices.sh
+            pkgs.cargo-about
+            # CI の依存脆弱性チェック用。
+            pkgs.cargo-audit
+            # Inspecting node DBs during operation/recovery.
+            pkgs.sqlite
+            # AntiWebUI (Wiki M0): pkg-config metadata, fonts and Wayland.
+            pkgs.pkg-config
+            pkgs.fontconfig
+            pkgs.freetype
+            pkgs.noto-fonts-cjk-sans
+            pkgs.jetbrains-mono
+            pkgs.wayland
+            pkgs.libxkbcommon
+            pkgs.vulkan-loader
+            pkgs.mesa
+            pkgs.libglvnd
+            # X11 backend (Xvfb screenshots) and the XCB libraries it links.
+            pkgs.libxcb
+            pkgs.xcbutil
+            pkgs.xcbutilcursor
+            pkgs.xcbutilimage
+            pkgs.xcbutilkeysyms
+            pkgs.xcbutilrenderutil
+            pkgs.xcbutilwm
+            pkgs.xcbutilxrm
+            pkgs.libx11
+            pkgs.xkeyboardconfig
+          ];
+          devShellHook = label: ''
+            echo "${label}: $(rustc --version), node $(node --version), $(python3 --version)"
+            # The cc-wrapper supplies the crt search paths. A user-level cargo
+            # config that sets linker = "clang" cannot link build scripts here.
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc"
+            export HARMION_WASM_CC="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
+            # wgpu and AntiWebUI load Vulkan/EGL at runtime. NixOS puts the
+            # drivers in /run/opengl-driver, outside the default loader
+            # search path of a dev shell.
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.libglvnd pkgs.mesa ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            export XDG_DATA_DIRS="/run/opengl-driver/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+            if [ -f /run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json ]; then
+              export __EGL_VENDOR_LIBRARY_FILENAMES="/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json''${__EGL_VENDOR_LIBRARY_FILENAMES:+:$__EGL_VENDOR_LIBRARY_FILENAMES}"
+            fi
+            export WIKI_SANS_FONT="${pkgs.noto-fonts-cjk-sans}/share/fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc"
+            export WIKI_MONO_FONT="${pkgs.jetbrains-mono}/share/fonts/opentype/JetBrainsMono-Regular.otf"
+          '';
         in
         {
           default = pkgs.mkShell {
-            packages = [
-              rust
-              # ring / libsqlite3-sys ("bundled") need a C toolchain in build scripts.
-              pkgs.stdenv.cc
-              # deploy/cloudflare/build.sh post-processes the wasm bridge.
-              pkgs.wasm-bindgen-cli
-              # ring's wasm C sources need an unwrapped clang; the wrapped
-              # compiler injects x86 hardening flags that wasm rejects.
-              pkgs.llvmPackages.clang-unwrapped
-              # apps/admin/build.rs shells out to npm to build the Svelte UI.
-              pkgs.nodejs
-              # Cloudflare Workers/DO の OAuth ログインと deploy。
-              pkgs.wrangler
-              # design_checks/*.py
-              pkgs.python3
-              # scripts/generate-third-party-notices.sh
-              pkgs.cargo-about
-              # CI の依存脆弱性チェック用。
-              pkgs.cargo-audit
-              # Inspecting node DBs during operation/recovery.
-              pkgs.sqlite
-              # AntiWebUI (Wiki M0): pkg-config metadata, fonts and Wayland.
-              pkgs.pkg-config
-              pkgs.fontconfig
-              pkgs.freetype
-              pkgs.noto-fonts-cjk-sans
-              pkgs.jetbrains-mono
-              pkgs.wayland
-              pkgs.libxkbcommon
-              pkgs.vulkan-loader
-              pkgs.mesa
-              pkgs.libglvnd
-              # X11 backend (Xvfb screenshots) and the XCB libraries it links.
-              pkgs.libxcb
-              pkgs.xcbutil
-              pkgs.xcbutilcursor
-              pkgs.xcbutilimage
-              pkgs.xcbutilkeysyms
-              pkgs.xcbutilrenderutil
-              pkgs.xcbutilwm
-              pkgs.xcbutilxrm
-              pkgs.libx11
-              pkgs.xkeyboardconfig
+            packages = devPackages ++ [
+              # Rust のテストは `cargo test` ではなく `cargo nextest run` を使う。
+              pkgs.cargo-nextest
             ];
-            shellHook = ''
-              echo "harmion dev shell: $(rustc --version), node $(node --version), $(python3 --version)"
-              # The cc-wrapper supplies the crt search paths. A user-level cargo
-              # config that sets linker = "clang" cannot link build scripts here.
-              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc"
-              export HARMION_WASM_CC="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
-              # wgpu and AntiWebUI load Vulkan/EGL at runtime. NixOS puts the
-              # drivers in /run/opengl-driver, outside the default loader
-              # search path of a dev shell.
-              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.libglvnd pkgs.mesa ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-              export XDG_DATA_DIRS="/run/opengl-driver/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
-              if [ -f /run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json ]; then
-                export __EGL_VENDOR_LIBRARY_FILENAMES="/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json''${__EGL_VENDOR_LIBRARY_FILENAMES:+:$__EGL_VENDOR_LIBRARY_FILENAMES}"
-              fi
-              export WIKI_SANS_FONT="${pkgs.noto-fonts-cjk-sans}/share/fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc"
-              export WIKI_MONO_FONT="${pkgs.jetbrains-mono}/share/fonts/opentype/JetBrainsMono-Regular.otf"
+            shellHook = devShellHook "harmion dev shell";
+          };
+          # cg_clif でビルドとテストを回すための shell。既定 shell と違い、
+          # 成果物は target/cranelift に置いて stable の target/ と混ぜない。
+          cranelift = pkgs.mkShell {
+            packages = builtins.filter (p: p != rust) devPackages ++ [
+              craneliftRust
+              pkgs.cargo-nextest
+            ];
+            shellHook = devShellHook "harmion cranelift shell" + ''
+              export RUSTFLAGS="-Zcodegen-backend=cranelift''${RUSTFLAGS:+ $RUSTFLAGS}"
+              export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-target/cranelift}"
             '';
           };
           android = androidPkgs.mkShell {
@@ -276,6 +306,9 @@
             pname = "notes-import";
             package = "harmion-notes-import";
             bins = [ "notes-import" ];
+            extraInstall = ''
+              install -Dm644 ${./licenses/notes-import/THIRD-PARTY-NOTICES.txt} $out/share/licenses/notes-import/THIRD-PARTY-NOTICES.txt
+            '';
           };
 
           harmion = mkHarmion {

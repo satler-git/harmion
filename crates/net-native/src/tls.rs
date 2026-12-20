@@ -53,7 +53,7 @@ impl TlsIdentity {
     }
 
     pub fn app_server_config(&self) -> Result<ServerConfig, Error> {
-        ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ServerConfig::builder_with_provider(crate::crypto_provider().into())
             .with_safe_default_protocol_versions()
             .map_err(transport)?
             .with_no_client_auth()
@@ -72,11 +72,11 @@ impl TlsIdentity {
         }
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
-            rustls::crypto::ring::default_provider().into(),
+            crate::crypto_provider().into(),
         )
         .build()
         .map_err(transport)?;
-        ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ServerConfig::builder_with_provider(crate::crypto_provider().into())
             .with_safe_default_protocol_versions()
             .map_err(transport)?
             .with_client_cert_verifier(verifier)
@@ -107,7 +107,7 @@ fn client_builder(
         .add(CertificateDer::from(certificate.to_vec()))
         .map_err(transport)?;
     Ok(
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ClientConfig::builder_with_provider(crate::crypto_provider().into())
             .with_safe_default_protocol_versions()
             .map_err(transport)?
             .with_root_certificates(roots),

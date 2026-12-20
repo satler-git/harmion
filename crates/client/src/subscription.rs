@@ -77,6 +77,21 @@ impl Subscription {
         })
     }
 
+    /// A subscription the node has already reset, so `subscription_next`
+    /// reports `ResetRequired` without a round trip. Test-only.
+    #[cfg(test)]
+    pub(crate) fn reset_for_test() -> Self {
+        let mut subscription = Self {
+            id: SubscriptionId([0; 32]),
+            cursor: ResumeCursor([0; 32]),
+            sequence: 0,
+            contents: BTreeMap::new(),
+            state: State::Initial,
+        };
+        subscription.end();
+        subscription
+    }
+
     fn end(&mut self) {
         self.contents.clear();
         self.state = State::Ended;

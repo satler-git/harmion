@@ -299,3 +299,38 @@ fn osa_example_from_contract_does_not_match() {
     let value: Vec<char> = "abcexdfg".chars().collect();
     assert!(!typo_matches(&term, &value, 2));
 }
+
+#[test]
+fn search_capacity_is_per_app_for_sessions_and_result_slots() {
+    let first = AppId([1; 32]);
+    let second = AppId([2; 32]);
+    let session = |app: AppId, results: usize| Session {
+        app,
+        expires_at: i64::MAX,
+        terms: Vec::new(),
+        fields: Vec::new(),
+        results: vec![ContentId([0; 32]); results],
+        cursors: BTreeMap::new(),
+    };
+    // Result slots are per App: one App at MAX_SEARCH_RESULTS does not block
+    // another App.
+    let mut state = State::default();
+    state
+        .sessions
+        .insert([1; 32], session(first, MAX_SEARCH_RESULTS as usize));
+    assert!(has_capacity(&state, first, 0));
+    assert!(!has_capacity(&state, first, 1));
+    assert!(has_capacity(&state, second, MAX_SEARCH_RESULTS as usize));
+    assert!(!has_capacity(
+        &state,
+        second,
+        MAX_SEARCH_RESULTS as usize + 1
+    ));
+    // Session count is per App too.
+    let mut state = State::default();
+    for i in 0..MAX_ACTIVE_SEARCHES {
+        state.sessions.insert([i as u8; 32], session(first, 0));
+    }
+    assert!(!has_capacity(&state, first, 0));
+    assert!(has_capacity(&state, second, 0));
+}
