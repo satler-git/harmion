@@ -664,7 +664,7 @@ fn call_rejects_content_that_lost_its_current_read_visibility() {
     let provider = t.issue(provide_only());
     let caller = t.issue(Grants {
         read: Some(Filter::Kinds(std::collections::BTreeSet::from([
-            "ledger".to_owned(),
+            "ledger".to_owned()
         ]))),
         call: true,
         ..Grants::default()
