@@ -134,6 +134,11 @@ impl NodeRuntime {
     /// maintenance loop. The runtime takes the directory lock: a second start
     /// on the same directory fails instead of opening a second writer.
     pub async fn start(root: impl AsRef<Path>, options: RuntimeOptions) -> Result<Self> {
+        // A custom gate replaces the policy gate, so `sync_blocked` would be
+        // silently ignored. Refuse the combination instead (SR-6).
+        if options.sync_gate.is_some() && options.sync_blocked.is_some() {
+            return Err(Error::InvalidSyncOptions);
+        }
         let directory = storage::open_node(root)?;
         let lock = directory.lock()?;
         let mut config = storage::read_config(&directory)?;

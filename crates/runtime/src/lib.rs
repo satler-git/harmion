@@ -38,6 +38,8 @@ pub enum Error {
     SnapshotDirectory,
     #[error("invalid signed-HTTPS trust root")]
     InvalidTrustRoot,
+    #[error("sync_blocked cannot be combined with a custom sync_gate")]
+    InvalidSyncOptions,
     #[error("node runtime is already shut down")]
     Stopped,
     /// The host sync policy currently blocks syncing (`code` names the reason).

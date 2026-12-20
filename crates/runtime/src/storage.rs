@@ -94,9 +94,22 @@ pub fn oauth_tls(directory: &ProtectedDir) -> Result<(BrowserTls, String)> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // Keep the daemon's historical label: the first four node-id bytes.
+            // The config's `node_id` is a hex string, but this helper must not
+            // panic on a hand-edited file: take only leading ASCII hex and stay
+            // on a character boundary (SR-5).
             let label = match read_config(directory) {
                 Ok(config) if config.node_id.len() >= 8 => {
-                    format!("OAuth {}", &config.node_id[..8])
+                    let prefix: String = config
+                        .node_id
+                        .chars()
+                        .take_while(|character| character.is_ascii_hexdigit())
+                        .take(8)
+                        .collect();
+                    if prefix.len() == 8 {
+                        format!("OAuth {prefix}")
+                    } else {
+                        "OAuth harmion".to_owned()
+                    }
                 }
                 _ => "OAuth harmion".to_owned(),
             };
