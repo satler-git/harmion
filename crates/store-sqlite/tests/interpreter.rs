@@ -657,3 +657,67 @@ fn stream_prepare_accounts_exact_content_bytes_and_reports_limits() {
     assert!(prepared.contents.is_empty());
     assert_eq!(prepared.content_bytes, 0);
 }
+
+#[test]
+fn call_rejects_content_that_lost_its_current_read_visibility() {
+    let mut t = Test::new();
+    let provider = t.issue(provide_only());
+    let caller = t.issue(Grants {
+        read: Some(Filter::Kinds(std::collections::BTreeSet::from([
+            "ledger".to_owned(),
+        ]))),
+        call: true,
+        ..Grants::default()
+    });
+    let registration = registry::register(
+        &mut t.store,
+        &mut t.host,
+        &provider,
+        manifest("ledger/balance"),
+    )
+    .unwrap();
+    registry::approve(
+        &mut t.store,
+        &mut t.host,
+        &t.admin.clone(),
+        registration.provider,
+        false,
+    )
+    .unwrap();
+    let content = t.create();
+    let view = app::get(&mut t.store, &mut t.host, &caller, content).unwrap();
+    let pinned = view.edit_token.clone();
+    // The owner moves the Content out of the caller's Read filter after the
+    // token was minted. The fixed basis is still readable, but the current
+    // Content is not, so the call must be refused (ND-2).
+    app::save(
+        &mut t.store,
+        &mut t.host,
+        &t.admin.clone(),
+        &SaveRequest {
+            request_id: RequestId([3; 32]),
+            content_id: content,
+            command: Command::Edit {
+                token: pinned.clone(),
+                fields: BTreeMap::from([
+                    (Field::Kind("ledger".into()), Value::Kind(false)),
+                    (Field::Kind("secret".into()), Value::Kind(true)),
+                ]),
+            },
+        },
+    )
+    .unwrap();
+    let request = CallRequest {
+        provider: "ledger/balance".into(),
+        input: json!({}),
+        contents: vec![ContentSelection {
+            content,
+            token: pinned,
+        }],
+        timeout_ms: 5_000,
+    };
+    assert!(matches!(
+        invocation::prepare_call(&mut t.store, &mut t.host, &caller, &request),
+        Err(Error::NotFound)
+    ));
+}

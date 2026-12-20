@@ -174,8 +174,17 @@ fn prepare_call_in_tx(
         if content != selection.content {
             return Err(PrepareCallError::Call(Error::InvalidToken));
         }
-        let snapshot = read_content_graph(tx, selection.content)
-            .map_err(PrepareCallError::Call)?
+        let graph = read_content_graph(tx, selection.content).map_err(PrepareCallError::Call)?;
+        // The contract requires the Content to be visible under the caller's
+        // *current* Read grant, not only under the token's fixed basis (ND-2). A
+        // kind change or deletion after the token was minted must stop the call.
+        let current = graph
+            .snapshot(selection.content)
+            .ok_or(PrepareCallError::Call(Error::NotFound))?;
+        if !principal.app.grants.can_read_snapshot(&current) {
+            return Err(PrepareCallError::Call(Error::NotFound));
+        }
+        let snapshot = graph
             .snapshot_at(selection.content, &basis)
             .map_err(|_| PrepareCallError::Call(Error::InvalidToken))?;
         let visible = snapshot
