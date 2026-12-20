@@ -216,7 +216,7 @@ issued_at=<i64>\n
 expires_at=<i64>\n
 ```
 
-`target`は操作対象（grant変更ならapp ID、退役ならnode ID）。対象がない操作は`-`。`session`はWebなら管理UIセッション、CLIならadmin app ID。署名後に本文や対象を差し替えると、`args_sha256`と`target`の検査で落ちる。`session`は監査と相関のための値であり、認可の根拠ではない。認可は署名と、challengeを発行したadmin appの同一性で決まる。
+`target`は操作対象（grant変更ならapp ID、退役ならnode ID）。対象がない操作は`-`。`session`はWebなら管理UIセッション、CLIならadmin app ID。署名後に本文を差し替えると、`args_sha256`の再計算で落ちる。ノードは`target`・`session`を本文から再導出しないので、両者は監査と表示のための値であり、認可の根拠ではない（NA-4）。認可は署名と、challengeを発行したadmin appの同一性で決まる。
 
 #### 4.8.2 第一候補: SSH署名（SSHSIG）
 
