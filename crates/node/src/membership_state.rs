@@ -601,11 +601,14 @@ pub(crate) fn apply_bounded_inner(
             candidates.push(certificate.clone());
         }
     }
-    let existing_state = evaluate_log(tx, &existing)?;
+    let existing_state = evaluate_log(tx, &existing)?.ok_or(Error::InvalidRequest)?;
     if candidates.is_empty() {
-        return existing_state.ok_or(Error::InvalidRequest);
+        // Nothing new to append, but the projection still has to converge: a
+        // join or a restart can add a pin or a peer without a candidate record,
+        // and a re-sent page must keep `peer.retired` in step with the state.
+        project(tx, &existing_state)?;
+        return Ok(existing_state);
     }
-    let existing_state = existing_state.ok_or(Error::InvalidRequest)?;
     let mut prospective = existing.clone();
     prospective.extend(candidates.iter().cloned());
     let prospect = evaluate_log(tx, &prospective)?.ok_or(Error::InvalidRequest)?;
@@ -613,58 +616,20 @@ pub(crate) fn apply_bounded_inner(
     let existing_live = live_member_nodes(&existing_state, &existing);
     let prospect_live = live_member_nodes(&prospect, &prospective);
     let existing_live_by_issuer = live_members_by_issuer(&existing_state, &existing);
+    let prospect_live_by_issuer = live_members_by_issuer(&prospect, &prospective);
 
-    // A candidate admission only counts against the member budget when it
-    // actually adds a live member. A Dismiss can unlock already-stored admission
-    // proofs (existing records, not candidates); excluding those keeps Dismiss
-    // accepted even at the member limit.
-    let mut new_live_candidates: BTreeSet<NodeId> = BTreeSet::new();
-    let mut new_live_by_issuer: BTreeMap<Principal, BTreeSet<NodeId>> = BTreeMap::new();
-    for certificate in &candidates {
-        if !prospect.confirmed.contains(&certificate.id()) {
-            continue;
-        }
-        let statement = certificate.statement();
-        let Action::Admit(member) = &statement.action else {
-            continue;
-        };
-        if matches!(prospect.nodes.get(&member.node), Some(Status::Retired)) {
-            continue;
-        }
-        if !existing_live.contains(&member.node) {
-            new_live_candidates.insert(member.node);
-        }
-        let issuer = (statement.issuer, statement.signing_key);
-        if !existing_live_by_issuer
-            .get(&issuer)
-            .is_some_and(|members| members.contains(&member.node))
-        {
-            new_live_by_issuer
-                .entry(issuer)
-                .or_default()
-                .insert(member.node);
-        }
-    }
-    let counted_members: BTreeSet<NodeId> = prospect_live
-        .iter()
-        .filter(|node| existing_live.contains(node) || new_live_candidates.contains(node))
-        .copied()
-        .collect();
-    if counted_members.len() > max_effective.max(existing_live.len()) {
+    // A Dismiss can unlock already-stored admission proofs, so the effective
+    // bound is checked on the prospective live set rather than only on the
+    // candidate admits. Otherwise a peer could hide admissions in the
+    // non-effective budget and release them all with one dismissal.
+    if prospect_live.len() > max_effective.max(existing_live.len()) {
         return Err(Error::InvalidRequest);
     }
 
     let per_issuer_live = (max_effective / 2).clamp(1, MAX_CERTIFICATES_PER_ISSUER);
-    for (issuer, additions) in &new_live_by_issuer {
-        let existing_for_issuer = existing_live_by_issuer.get(issuer);
-        let kept_existing = existing_for_issuer.map_or(0, |members| {
-            members
-                .iter()
-                .filter(|node| prospect_live.contains(node))
-                .count()
-        });
-        let allowed = per_issuer_live.max(existing_for_issuer.map_or(0, BTreeSet::len));
-        if kept_existing + additions.len() > allowed {
+    for (issuer, members) in &prospect_live_by_issuer {
+        let existing_for_issuer = existing_live_by_issuer.get(issuer).map_or(0, BTreeSet::len);
+        if members.len() > per_issuer_live.max(existing_for_issuer) {
             return Err(Error::InvalidRequest);
         }
     }
@@ -698,8 +663,16 @@ pub(crate) fn apply_bounded_inner(
     for certificate in &candidates {
         tx.append_membership(certificate)?;
     }
-    let result = prospect;
-    pin_active_identities(tx, &result)?;
+    project(tx, &prospect)?;
+    Ok(prospect)
+}
+
+/// Converge the durable routing projection (identity pins and the peer table)
+/// with an evaluated membership state. Runs in the same transaction as the
+/// records it reflects, and is idempotent, so it also runs when no record was
+/// appended.
+fn project(tx: &mut dyn Transaction, result: &Membership) -> Result<(), Error> {
+    pin_active_identities(tx, result)?;
     for status in result.nodes.values() {
         if let Status::Active(member) = status {
             if member.node == tx.identity().node {
@@ -727,7 +700,7 @@ pub(crate) fn apply_bounded_inner(
         peer.retired = matches!(result.nodes.get(&peer.node), Some(Status::Retired));
         tx.put_peer(&peer)?;
     }
-    Ok(result)
+    Ok(())
 }
 
 pub fn initialize(

@@ -741,3 +741,104 @@ fn a_joined_node_cannot_use_its_local_identity_as_cluster_authority() {
         Status::Unconfirmed
     );
 }
+
+#[test]
+fn a_dismissal_cannot_release_hidden_admissions_past_the_member_budget() {
+    let mut t = Test::new();
+    let max_effective = 8;
+    let max_unrooted = 16;
+    let apply = |t: &mut Test, records: &[Certificate]| {
+        t.db.transaction(|tx| {
+            membership_state::apply_bounded(tx, records, max_effective, max_unrooted)
+        })
+    };
+    // Nodes 3 and 4 retire each other, so their later records stay ineffective.
+    let retire_4 = certificate(
+        3,
+        Action::Retire {
+            target: member(4).node,
+            retained: Default::default(),
+        },
+    );
+    let retire_3 = certificate(
+        4,
+        Action::Retire {
+            target: member(3).node,
+            retained: Default::default(),
+        },
+    );
+    apply(
+        &mut t,
+        &[
+            certificate(2, Action::Admit(member(4))),
+            retire_4,
+            retire_3.clone(),
+        ],
+    )
+    .unwrap();
+    // While conflicted, node 3 admits 5..=8. They stay hidden in the
+    // non-effective budget, ready to be released by a dismissal.
+    let hidden: Vec<Certificate> = (5..=8u8)
+        .map(|n| certificate(3, Action::Admit(member(n))))
+        .collect();
+    apply(&mut t, &hidden).unwrap();
+    // Fill the live budget to 8: 2, 3, 4 (conflict), 9, then 10..=13 by 9.
+    apply(&mut t, &[certificate(2, Action::Admit(member(9)))]).unwrap();
+    let fill: Vec<Certificate> = (10..=13u8)
+        .map(|n| certificate(9, Action::Admit(member(n))))
+        .collect();
+    let state = apply(&mut t, &fill).unwrap();
+    let live = state
+        .nodes
+        .values()
+        .filter(|status| matches!(status, Status::Active(_) | Status::Conflict))
+        .count();
+    assert_eq!(live, max_effective);
+    // Dismissing 4's retirement would revive node 3 and its hidden admissions.
+    // The whole page must be rejected instead of exceeding the budget.
+    let dismiss = certificate(
+        9,
+        Action::Dismiss {
+            retirements: [retire_3.id()].into(),
+        },
+    );
+    assert!(matches!(
+        apply(&mut t, &[dismiss]),
+        Err(Error::InvalidRequest)
+    ));
+    let live = membership_state::inspect(&mut t.db, &t.admin, 0)
+        .unwrap()
+        .nodes
+        .values()
+        .filter(|status| matches!(status, Status::Active(_) | Status::Conflict))
+        .count();
+    assert!(live <= max_effective);
+}
+
+#[test]
+fn a_join_with_a_distinct_anchor_projects_the_anchor_into_the_peer_table() {
+    let mut a = Test::new();
+    let identity = Identity {
+        cluster: CLUSTER,
+        node: member(5).node,
+        epoch: LogEpoch([5; 32]),
+    };
+    let mut b = SqliteStore::open(":memory:", identity).unwrap();
+    let (_, admin) = application::bootstrap_admin(&mut b, &mut Entropy(30), i64::MAX).unwrap();
+    membership_state::initialize(&mut b, &signer(5), member(5), false).unwrap();
+    let root =
+        a.db.transaction(|tx| tx.membership_root())
+            .unwrap()
+            .unwrap();
+    // contact is member 3; the root certificate admits anchor member 2.
+    membership_state::join(&mut b, 0, &admin, CLUSTER, member(3), root, false).unwrap();
+    b.transaction(|tx| {
+        assert!(tx.peer(member(3).node)?.is_some(), "contact is projected");
+        assert!(
+            tx.peer(member(2).node)?.is_some(),
+            "the active trust anchor must be projected too"
+        );
+        Ok(())
+    })
+    .unwrap();
+}
