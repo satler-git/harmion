@@ -17,10 +17,17 @@ pub struct AttachOutcome {
     pub replaced: Option<u64>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SessionTable {
     next_generation: u64,
     sessions: BTreeMap<ProviderId, Session>,
+}
+impl Default for SessionTable {
+    fn default() -> Self {
+        // `Default` must match `new`; a bare derive would start generations at
+        // 0 while `new` starts at 1 (ND-3).
+        Self::new()
+    }
 }
 impl SessionTable {
     pub fn new() -> Self {
