@@ -19,6 +19,8 @@ const PREVIEW_CACHE_VERSION: u8 = 1;
 const PREVIEW_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_HTML_BYTES: usize = 512 * 1024;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on decoded pixels for a preview image.
+const MAX_IMAGE_PIXELS: u64 = 48_000_000;
 const MAX_IN_FLIGHT: usize = 8;
 const PREVIEW_DIR: &str = "link-previews";
 
@@ -325,9 +327,11 @@ fn valid_image(bytes: &[u8]) -> bool {
     ) {
         return false;
     }
-    reader
-        .into_dimensions()
-        .is_ok_and(|(width, height)| width > 0 && height > 0)
+    // The byte limit does not bound the decoded size: a small highly compressed
+    // image can expand to a huge pixel buffer. Match the photo path's cap (AM-4).
+    reader.into_dimensions().is_ok_and(|(width, height)| {
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS
+    })
 }
 
 fn fetch_image(client: &Client, url: &str) -> Option<Vec<u8>> {
@@ -539,9 +543,25 @@ pub(super) fn is_http_url(value: &str) -> bool {
 }
 
 fn is_preview_url(value: &str) -> bool {
-    Url::parse(value)
-        .map(|url| url.scheme() == "https" && url.host_str().is_some())
-        .unwrap_or(false)
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    // An OGP fetch must not become an SSRF probe into the loopback or a private
+    // network (AM-5). IP literals and localhost names are rejected outright.
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let domain = domain.to_ascii_lowercase();
+            domain != "localhost" && !domain.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(v4)) => {
+            !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified())
+        }
+        Some(url::Host::Ipv6(v6)) => !(v6.is_loopback() || v6.is_unspecified()),
+        None => false,
+    }
 }
 
 pub(super) fn host_of(url: &str) -> Option<String> {
@@ -940,6 +960,16 @@ pub(super) fn link_preview_card(preview: &LinkPreview, large: bool) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_urls_exclude_loopback_and_private_hosts() {
+        assert!(is_preview_url("https://example.org/a"));
+        assert!(!is_preview_url("http://example.org/a"));
+        assert!(!is_preview_url("https://localhost/a"));
+        assert!(!is_preview_url("https://127.0.0.1/a"));
+        assert!(!is_preview_url("https://192.168.0.8/a"));
+        assert!(!is_preview_url("https://[::1]/a"));
+    }
 
     #[test]
     fn finds_urls_and_leaves_sentence_punctuation_out() {
