@@ -7,7 +7,8 @@ use harmion_node::{
 };
 use harmion_protocol::*;
 use harmion_runtime::{
-    ConfigOverrides, InitializeOptions, NodeRuntime, RuntimeOptions, initialize, is_initialized,
+    BlockReason, ConfigOverrides, InitializeOptions, NodeRuntime, RuntimeOptions, initialize,
+    is_initialized,
 };
 use harmion_store_sqlite::SqliteStore;
 use std::{
@@ -246,4 +247,56 @@ async fn startup_repairs_a_host_admin_credential_without_management_grants() {
     let connections = client.connect_list().await.unwrap();
     assert!(connections["connections"].as_array().unwrap().is_empty());
     runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_sync_ignores_the_host_policy_but_gated_sync_obeys_it() {
+    let base = Base::new();
+    let a_root = base.node("a");
+    let b_root = base.node("b");
+    let a = initialize(&a_root, &InitializeOptions::default()).unwrap();
+    let join = InitializeOptions {
+        cluster_id: Some(a.config.cluster_id.clone()),
+        ..InitializeOptions::default()
+    };
+    initialize(&b_root, &join).unwrap();
+
+    // A starts with the host policy already blocked, as on a metered network.
+    let a_runtime = NodeRuntime::start(
+        &a_root,
+        RuntimeOptions {
+            sync_blocked: Some(BlockReason::new("wifi_only")),
+            ..options()
+        },
+    )
+    .await
+    .unwrap();
+    let b_runtime = NodeRuntime::start(&b_root, options()).await.unwrap();
+
+    let a_client = client(&a_root);
+    let b_client = client(&b_root);
+    let a_registration = std::fs::read(a_root.join("peer.json")).unwrap();
+    let b_directory = ProtectedDir::open(&b_root).unwrap();
+    b_client
+        .join_directory(&b_directory, &a_registration, false)
+        .await
+        .unwrap();
+    let b_registration: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(b_root.join("peer.json")).unwrap()).unwrap();
+    a_client
+        .call("approve", &serde_json::to_vec(&b_registration).unwrap())
+        .await
+        .unwrap();
+
+    // The policy-obeying path is refused before any peer is contacted (SR-2).
+    assert!(a_runtime.sync_gated().await.is_err());
+    // The owner-confirmed manual path ignores the host policy and reaches B.
+    let report = a_runtime.sync_now().await.unwrap();
+    assert!(
+        report.peers.iter().all(|peer| peer.error.is_none()),
+        "{report:?}"
+    );
+
+    a_runtime.shutdown().await.unwrap();
+    b_runtime.shutdown().await.unwrap();
 }

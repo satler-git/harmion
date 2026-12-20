@@ -478,7 +478,10 @@ impl NodeRuntime {
         };
         let mut summary = SyncReportSummary::default();
         for node in peers {
-            if let Err(reason) = self.gate.permit() {
+            // A manual round is the owner-confirmed path that ignores the host
+            // policy (docs/apps/node/design.md). Background rounds re-check the
+            // gate for every peer so a policy change stops the sweep (SR-2).
+            if !manual && let Err(reason) = self.gate.permit() {
                 return Err(Error::SyncBlocked(reason.code));
             }
             let result =
