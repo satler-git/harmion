@@ -13,6 +13,7 @@
     <string name="action_prev_day">前日</string>
     <string name="action_next_day">翌日</string>
     <string name="state_save_failed">保存できません</string>
+    <string name="state_save_too_large">大きすぎて保存できません（上限 1 MiB）</string>
     <string name="state_drafts_unavailable">編集内容を読み込めません。保存できないページがあります。</string>
     <string name="embedded_discard_warning">保存できていません。閉じると編集内容は失われます。</string>
     <string name="action_keep_editing">編集を続ける</string>

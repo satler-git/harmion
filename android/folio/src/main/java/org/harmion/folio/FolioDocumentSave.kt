@@ -218,6 +218,9 @@ internal suspend fun FolioViewModel.saveEmbedded(
     }
 }
 
+/** The node rejects a save request larger than 1 MiB (body plus attributes). */
+internal const val SAVE_REQUEST_MAX_BYTES = 1024 * 1024
+
 internal fun FolioViewModel.batchRejected(failure: Exception): Boolean =
     failure is HarmionException &&
         failure.code in setOf(
@@ -385,6 +388,15 @@ internal suspend fun FolioViewModel.submitDocumentBatch(draft: Draft): Page? {
             )
         val childRequest = Requests.edit(batch.target, targetDecision.token, childFields)
         val encoded = live.prepareBatch(listOf(hostRequest, childRequest))
+        // Block the send before the node rejects it, and tell the user why
+        // (AA-5). The JSON length bounds the encoded record.
+        if (encoded.toByteArray(Charsets.UTF_8).size > SAVE_REQUEST_MAX_BYTES) {
+            if (_state.value.open == draft.pageId) {
+                _state.value =
+                    _state.value.copy(saveTooLarge = true, saving = false, saveFailed = false)
+            }
+            return null
+        }
         val prepared =
             batch.copy(
                 encoded = encoded,
@@ -559,6 +571,17 @@ internal fun FolioViewModel.updateBody(text: String) {
     _state.value = state.copy(draft = text)
     val page = state.current ?: return
     val token = state.editToken ?: return
+    // Show the limit while typing instead of only after the node rejects the
+    // save (AA-5). Attributes count too, so this is a lower bound.
+    val tooLarge = text.toByteArray(Charsets.UTF_8).size > SAVE_REQUEST_MAX_BYTES
+    if (tooLarge != state.saveTooLarge) {
+        _state.value = _state.value.copy(saveTooLarge = tooLarge)
+    }
+    if (tooLarge) {
+        debounceJob?.cancel()
+        _state.value = _state.value.copy(saving = false)
+        return
+    }
     val draft =
         Draft(
             pageId = page.id,

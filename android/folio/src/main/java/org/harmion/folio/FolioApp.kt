@@ -216,14 +216,24 @@ private fun FolioContent(viewModel: FolioViewModel) {
         }
     }
     val saveFailedText = stringResource(R.string.state_save_failed)
+    val saveTooLargeText = stringResource(R.string.state_save_too_large)
     val createFailedText = stringResource(R.string.state_create_failed)
     val draftsUnavailableText = stringResource(R.string.state_drafts_unavailable)
     val newPageTitle = stringResource(R.string.action_new_page)
     var shownOutsideError by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(state.draftLoadFailed, state.saveFailed, state.createFailed, state.current) {
+    LaunchedEffect(
+        state.draftLoadFailed,
+        state.saveTooLarge,
+        state.saveFailed,
+        state.createFailed,
+        state.current,
+    ) {
         val message =
             when {
                 state.draftLoadFailed -> draftsUnavailableText
+                // Reported even while the page is open: the draft is not being
+                // sent, and the user must learn why (AA-5).
+                state.saveTooLarge -> saveTooLargeText
                 state.current != null -> null
                 state.createFailed -> createFailedText
                 state.saveFailed -> saveFailedText

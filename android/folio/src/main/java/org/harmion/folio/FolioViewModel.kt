@@ -100,6 +100,8 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val finishing: Boolean = false,
         val titleSaving: Boolean = false,
         val saveFailed: Boolean = false,
+        /** The draft is over the 1 MiB save request limit and is not being sent. */
+        val saveTooLarge: Boolean = false,
         val deleting: Boolean = false,
         val editToken: String? = null,
         val editSession: Int = 0,
