@@ -129,6 +129,11 @@ pub fn decode_request(bytes: &[u8]) -> Result<SearchRequest, CodecError> {
         _ => return Err(CodecError::InvalidTag),
     };
     decoder.finish()?;
+    // Reject a non-canonical encoding of the same value, matching record and
+    // query (PD-3).
+    if encode_request(&request)? != bytes {
+        return Err(CodecError::NonCanonical);
+    }
     Ok(request)
 }
 

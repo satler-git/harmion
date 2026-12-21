@@ -112,6 +112,12 @@ pub fn decode_request(bytes: &[u8]) -> Result<QueryRequest, CodecError> {
         _ => return Err(CodecError::InvalidTag),
     };
     decoder.finish()?;
+    // Reject a non-canonical encoding of the same value: record, membership and
+    // app requests all enforce this, and the number reader normalizes `1.0` to
+    // `1` (PD-3).
+    if encode_request(&request)? != bytes {
+        return Err(CodecError::NonCanonical);
+    }
     Ok(request)
 }
 
@@ -358,5 +364,32 @@ mod tests {
             decode_request(&encode_request(&next).unwrap()).unwrap(),
             next
         );
+    }
+
+    #[test]
+    fn a_non_canonical_number_encoding_is_rejected() {
+        let request = QueryRequest::Start {
+            condition: Condition::Attribute {
+                key: AttributeKey {
+                    namespace: "app/a".into(),
+                    key: "n".into(),
+                },
+                predicate: AttributePredicate::Compare {
+                    operator: OrderOperator::Less,
+                    value: OrderedValue::Number("1".parse().unwrap()),
+                },
+            },
+            limit: 1,
+        };
+        let bytes = encode_request(&request).unwrap();
+        let at = bytes
+            .windows(5)
+            .position(|window| window == [0, 0, 0, 1, b'1'])
+            .expect("the canonical number string");
+        let mut altered = Vec::new();
+        altered.extend_from_slice(&bytes[..at]);
+        altered.extend_from_slice(&[0, 0, 0, 3, b'1', b'.', b'0']);
+        altered.extend_from_slice(&bytes[at + 5..]);
+        assert_eq!(decode_request(&altered), Err(CodecError::NonCanonical));
     }
 }

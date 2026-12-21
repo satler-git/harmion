@@ -2,7 +2,6 @@
 //! arbitrary-precision number marker. Inspect raw token kinds before conversion.
 use crate::{CodecError, MAX_APP_RESPONSE_BYTES};
 use serde_json::{Value, value::RawValue};
-use std::collections::BTreeMap;
 
 pub fn decode_app_json(bytes: &[u8]) -> Result<Value, CodecError> {
     if bytes.len() > MAX_APP_RESPONSE_BYTES {
@@ -47,6 +46,37 @@ fn reject_reserved_markers(value: &Value) -> Result<(), CodecError> {
     }
     Ok(())
 }
+/// Object entries with duplicate keys rejected. `BTreeMap` would silently keep
+/// the last value, which is not the canonical reading every other parser agrees
+/// on (PD-4).
+struct Fields<'de>(Vec<(String, &'de RawValue)>);
+
+impl<'de> serde::de::Deserialize<'de> for Fields<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldsVisitor;
+        impl<'de> serde::de::Visitor<'de> for FieldsVisitor {
+            type Value = Fields<'de>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut fields: Vec<(String, &'de RawValue)> = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
+                    if fields.iter().any(|(existing, _)| *existing == key) {
+                        return Err(serde::de::Error::custom("duplicate object key"));
+                    }
+                    fields.push((key, value));
+                }
+                Ok(Fields(fields))
+            }
+        }
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
 fn convert(raw: &RawValue, depth: usize) -> Result<Value, CodecError> {
     if depth > 128 {
         return Err(CodecError::TooDeep);
@@ -54,10 +84,10 @@ fn convert(raw: &RawValue, depth: usize) -> Result<Value, CodecError> {
     let text = raw.get();
     Ok(match text.as_bytes().first() {
         Some(b'{') => {
-            let fields: BTreeMap<String, &RawValue> =
-                serde_json::from_str(text).map_err(|_| CodecError::InvalidJson)?;
+            let fields: Fields = serde_json::from_str(text).map_err(|_| CodecError::InvalidJson)?;
             Value::Object(
                 fields
+                    .0
                     .into_iter()
                     .map(|(k, v)| Ok((k, convert(v, depth + 1)?)))
                     .collect::<Result<_, CodecError>>()?,
@@ -75,4 +105,23 @@ fn convert(raw: &RawValue, depth: usize) -> Result<Value, CodecError> {
         }
         _ => serde_json::from_str(text).map_err(|_| CodecError::InvalidJson)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_object_keys_are_rejected() {
+        // A `BTreeMap` would keep the last value and silently change the body.
+        assert_eq!(
+            decode_app_json(br#"{"a":1,"a":2}"#),
+            Err(CodecError::InvalidJson)
+        );
+        assert_eq!(
+            decode_app_json(br#"{"a":1,"b":{"c":1,"c":2}}"#),
+            Err(CodecError::InvalidJson)
+        );
+        assert!(decode_app_json(br#"{"a":1,"b":2}"#).is_ok());
+    }
 }

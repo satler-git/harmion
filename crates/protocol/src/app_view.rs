@@ -167,7 +167,12 @@ struct ReadViewRef<'a, C> {
 fn read_view_ref(view: &ReadView, include_token: bool) -> impl Serialize + '_ {
     ReadViewRef {
         content: ContentRef::from(&view.content),
-        edit_token: include_token.then(|| hex(&view.edit_token.0)),
+        // An absent token and an empty one must round-trip the same way: the
+        // decoder maps a missing token to `EditToken::none()` but rejects the
+        // empty string (PD-9).
+        edit_token: include_token
+            .then(|| hex(&view.edit_token.0))
+            .filter(|token| !token.is_empty()),
         created_at: view.created_at.to_string(),
         updated_at: view.updated_at.to_string(),
         body_update_id: view.body_update_id.as_ref().map(|id| hex(&id.0)),
@@ -712,5 +717,26 @@ mod tests {
         visited.set(0);
         assert_eq!(encoded_size(&sequence, 0), None);
         assert_eq!(visited.get(), 0);
+    }
+
+    #[test]
+    fn an_absent_edit_token_round_trips() {
+        let view = super::ReadView {
+            content: harmion_domain::Content {
+                id: harmion_domain::ContentId([1; 32]),
+                body: String::new(),
+                attributes: Default::default(),
+                kinds: Default::default(),
+            },
+            edit_token: super::EditToken::none(),
+            created_at: 0,
+            updated_at: 0,
+            body_update_id: None,
+            conflicts: Default::default(),
+            deletion_conflict: false,
+        };
+        let json = super::read_view_json(&view, true);
+        assert!(json.get("edit_token").is_none(), "{json}");
+        assert_eq!(super::decode_read_view(&json).unwrap(), view);
     }
 }

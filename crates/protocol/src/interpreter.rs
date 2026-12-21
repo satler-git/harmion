@@ -344,7 +344,9 @@ pub fn validate_invoke_stream(stream: &InvokeStream) -> Result<(), CodecError> {
     if stream.chunks > MAX_STREAM_CHUNKS {
         return Err(CodecError::TooManyItems);
     }
-    if stream.total_bytes as usize > MAX_STREAM_INPUT_BYTES {
+    // Compare as u64: on a 32-bit target `total_bytes as usize` would truncate
+    // and let a large stream past the 128 MiB limit (PD-5).
+    if stream.total_bytes > MAX_STREAM_INPUT_BYTES as u64 {
         return Err(CodecError::TooLarge);
     }
     Ok(())
