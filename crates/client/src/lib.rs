@@ -227,8 +227,20 @@ pub fn ssh_agent_signer() -> Option<SshSigner> {
     let home = std::env::var_os("HOME")?;
     let directory = PathBuf::from(home).join(".local/share/harmion");
     fs::create_dir_all(&directory).ok()?;
+    // The public key is not secret, but another local user must not be able to
+    // swap it and change which agent key signs (CF-9).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700));
+    }
     let path = directory.join("owner-agent.pub");
     fs::write(&path, format!("{line}\n")).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
     Some(match socket {
         Some(socket) => SshSigner::with_agent_socket(path, socket),
         None => SshSigner::new(path),
