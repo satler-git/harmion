@@ -247,3 +247,14 @@
 - リポジトリ全体（保留中の wiki-desktop と未検証の Android/mote-hud UI を含む）: **およそ 10〜20%**。
 
 確率を最も下げる作業は、実機での Android スモーク（Folio の保存/読み出し、Mote の行列送信、承認フロー）、SR-1 配線と CF-4・AM-4 のテスト、そして今回の差分全体に対する2回目の敵対的レビューである。
+
+## 13. CI 回帰の修正（2026-12-21）
+
+このバッチを push したあと main の CI が赤になった。原因はいずれも同じバッチの副作用で、4件を直した。
+
+- **worker build（wasm32 のコンパイル失敗）**: `1a0277b` が `DoKvTransaction` の `range` を `range_from` に改名したため、trait の `range` が未実装になった（E0046）。`do_bridge` は `#[cfg(target_arch = "wasm32")]` なのでホストの clippy・nextest では検出できず、`deploy/cloudflare/build.sh` だけが落ちていた。`range` を実装し直した。
+- **folio のリンク系テスト15件**: `d6e389c`（CF-7）がハンドル表を8個で打ち切り、超過時に `-1` を返していた。Kotlin 側は `finalize()` が走るまでハンドルを解放しないため、9個目以降の `LinkIndex` はすべて空の結果を返す。肯定的な assert を持つテストだけが落ち、`assertNull` のように空でも通るテストは素通りしていた。上限はそのままに、**最後に使われた時刻が最も古い**グラフを退避する方式へ変え、回帰テスト `link_graph_registry_evicts_instead_of_refusing` を追加した。
+- **android lint**: `5ab4956` の `SaveRules` が `LinkedHashSet#addLast`（API 35）を使っており、minSdk 29 で NewApi エラーになった。`LinkedHashSet#add` も末尾に追加するため置き換えた。
+- **third-party-notices**: Cargo.lock の更新で X.509 パース系（`x509-parser`・`asn1-rs`・`der-parser`・`nom` ほか）の依存が増え、notices が stale になっていた。再生成した。
+
+検証: `cargo build -p harmion-worker --target wasm32-unknown-unknown --release`、`cargo nextest run -p harmion-folio-ffi`（15 passed）、`:folio:testDebugUnitTest`（314 passed）、`:app:lintDebug :sdk:lintDebug :mote:lintDebug :folio:lintDebug`、`generate-third-party-notices.sh --check`、`npm audit --audit-level=moderate`（0 vulnerabilities）。
