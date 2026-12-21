@@ -321,7 +321,8 @@ internal class WriteLog(
         queue.remove(value)
         queue.addLast(value)
         order.remove(entry)
-        order.addLast(entry)
+        // LinkedHashSet#add appends, and unlike addLast it exists below API 35.
+        order.add(entry)
         while (queue.size > perPage) order.remove(pageId to queue.removeFirst())
         trim(window, order, limit)
     }
