@@ -525,9 +525,11 @@ fn confirmed_by_issuer(
 /// certificates means a peer cannot consume this budget with fresh nonces for
 /// the same member, and retiring a member frees its slot.
 ///
-/// Retire and Dismiss never add a member identity, so they are not rejected when
-/// this budget is full. Revocation is the safety valve: a full budget must never
-/// stop an authorized issuer from retiring a compromised node.
+/// Retire never adds a member identity, so it is not rejected when this budget is
+/// full. Revocation is the safety valve: a full budget must never stop an
+/// authorized issuer from retiring a compromised node. A Dismiss is different: it
+/// can release already-stored admissions, so a dismissal that would push the
+/// prospective live set over the bound is rejected (NA-1).
 pub const MAX_MEMBERSHIP_CERTIFICATES: usize = 16_384;
 
 /// Upper bound on confirmed certificates one issuer principal may contribute per
