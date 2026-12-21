@@ -62,6 +62,7 @@
 | D-47 | リンクの表示（Android） | 本文末尾のインライン一覧をやめ、直リンクと 2 hop を1本のリンクパネルに統合する。入口は下部ナビの「リンク」と本文末尾の上スワイプ。リンク元/リンク先の区別をなくし、相互は1行。0件はパネルを出さない | D-40 の「本文の下に置く」を Android では置き換える。2 hop の件数制限と重み付けはそのまま（[android-design.md](apps/folio/android-design.md#5-リンクパネルv5)） |
 | D-48 | 標準検索 v1 の一致規則 | 空白区切りの複数語は AND。完全な部分一致と文字レベルの typo を長さに応じた上限で許容し、1〜2文字語は部分一致のみ。読み・同音異義に基づく読み替えと意味検索は対象外 | 検索対象は API の `fields` で本文または属性キーを指定し、指定順を優先する。`wiki.title` などの属性を特別扱いしない。`filter` と `Read<Filter>` を候補選択に適用し、アプリは索引を持たない（[search.md](core/search.md)、2026-12-17） |
 | D-49 | 参加証明 v1 の証拠ログ上限の残件 | v1 では修正しない。信頼できるノードだけを参加させる運用で避け、改造する場合は v2 で証明の畳み込みと飛ばし ACK を入れる | 非実効記録の予算枯渇でページ拒否が続く、issuer の生涯クォータ、sub-issuer の木で member 予算を埋められる、の 3 点は証拠の圧縮・GC が v1 の範囲外であることに由来する（[membership.md](core/membership.md#制限として残すもの)、[監査記録](records/2026-12-20-code-audit.md)、2026-12-20） |
+| D-50 | 監査指摘のうち wiki-desktop 専用のものの扱い | 保留する。Folio Android の安定化を優先し、`apps/wiki-gui`・`apps/wiki-server`・`apps/wiki-lsp` だけに依存する指摘はまとめて後回しにする | 同時に Folio Desktop も安定化させる余力がないため。対象は第2回の AM-1・AM-2・AM-3・AM-7〜AM-9・AM-11 と第1回の AU-08・AU-16・AU-21・AU-22・AU-24・AU-25・wiki 系 UI コピー。`crates/wiki-core` と `crates/folio-ffi` は Folio Android も使うので含めない（[監査記録](records/2026-12-21-code-audit.md)、2026-12-21） |
 
 ## 2. 現状（事実）
 
