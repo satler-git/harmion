@@ -1584,9 +1584,17 @@ impl Transaction for SqlTransaction<'_> {
         // periodic maintenance hook. Rows from before the retention column are
         // backfilled with the migration time when the database is opened, so only
         // rows with a real timestamp are considered here.
+        //
+        // Reclaim a whole (sender, hash) transfer at once. `original_next_part` is
+        // `count(*)`, which assumes parts 0..k are contiguous; deleting single
+        // parts would leave a gap and wedge the resume for up to 24h (SR-4).
         self.sql
             .execute(
-                "DELETE FROM original_incoming WHERE updated_at > 0 AND updated_at < ?1",
+                "DELETE FROM original_incoming WHERE (sender, hash) IN (
+                    SELECT sender, hash FROM original_incoming
+                    GROUP BY sender, hash
+                    HAVING MAX(updated_at) > 0 AND MAX(updated_at) < ?1
+                )",
                 [wall_micros() - ORIGINAL_STAGING_RETENTION_MICROS],
             )
             .map_err(db)?;

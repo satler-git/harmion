@@ -151,3 +151,43 @@ fn a_zero_stamped_staging_row_is_backfilled_on_reopen() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&path);
 }
+
+#[test]
+fn a_stale_transfer_is_reclaimed_as_a_whole() {
+    let path = path("original-staging-group");
+    let mut store = store(&path);
+    let stream = OriginalStream {
+        peer: NodeId([2; 32]),
+        pulling: false,
+    };
+    let hash = [7; 32];
+    store
+        .transaction(|tx| {
+            for part in 0..3u32 {
+                tx.stage_original_chunk(stream, &hash, part, &[9; 16], false)?;
+            }
+            assert_eq!(tx.original_next_part(stream, &hash)?, 3);
+            Ok(())
+        })
+        .unwrap();
+    // Half the parts look stale, half fresh. A row-wise GC would delete the stale
+    // prefix and leave `original_next_part` = 1, a gap that wedges the resume
+    // (SR-4); the whole (sender, hash) transfer must be kept or reclaimed.
+    let db = rusqlite::Connection::open(path.join("db")).unwrap();
+    db.execute("UPDATE original_incoming SET updated_at=1 WHERE part < 2", [])
+        .unwrap();
+    db.execute(
+        "UPDATE original_incoming SET updated_at=9999999999999999 WHERE part >= 2",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    store.gc_tokens(0).unwrap();
+    store
+        .transaction(|tx| {
+            assert_eq!(tx.original_next_part(stream, &hash)?, 3);
+            Ok(())
+        })
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&path);
+}
