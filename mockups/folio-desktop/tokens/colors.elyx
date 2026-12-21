@@ -1,0 +1,46 @@
+// Folio Desktop の配色（OKLCH ベース、低彩度ダーク）。
+//
+// 方針:
+// - 純黒・純白は使わない。
+// - 無彩色にも極わずかな色味を載せ、色相 H を統一して調和させる（既定 H=282 の紫寄り）。
+// - 階層は枠線ではなく L（明度）の段差で作る。canvas < bg < code-bg < surface < surface-raised = elevated < hover。
+// - 有彩色はリンク・チェック・一致・ガイド・フォーカス・異常時だけに絞る。
+// - 本文・主要 UI は AA 4.5:1 以上（実測: text 14.5 / text-muted 7.3 on bg）。
+//
+// 色相の比較用に hue=slate（H=258 の青み寄りスレート）を登録している。
+// `elyx render <file> --context hue=slate` で切り替わる。
+import "./colors-slate.elyx" as slate
+
+@variants(slate.slate-colors)
+export colors = tokens {
+  // --- 面 ---
+  canvas: oklch(13.5%, 0.006, 282deg), // #08080A ボードの背景
+  bg: oklch(15.5%, 0.007, 282deg), // #0C0C0F ウィンドウ背景・本文面
+  code-bg: oklch(19.5%, 0.009, 282deg), // #141419 コード・埋め込みの本体
+  surface: oklch(21.5%, 0.011, 282deg), // #18191F カード・埋め込み・表
+  surface-raised: oklch(24.5%, 0.014, 282deg), // #1F2027 チップ・アイコンボタン・ヘッダー
+  elevated: oklch(24.5%, 0.014, 282deg), // #1F2027 パレット・ダイアログ・ポップオーバー
+  surface-hover: oklch(28.5%, 0.020, 282deg), // #282934 ホバー・選択行
+  selection: oklch(34%, 0.040, 282deg), // #34354C テキスト選択の面（行のホバーより明るくする）
+
+  // --- 区切り ---
+  hairline: oklch(27%, 0.010, 282deg), // #25262B 区切り線（最小限）
+  hairline-strong: oklch(32%, 0.013, 282deg), // #323239 インデントガイド・閉じ線
+
+  // --- 文字 ---
+  text: oklch(90%, 0.006, 282deg), // #DDDDE2 タイトル・本文・太字
+  text-muted: oklch(70%, 0.010, 282deg), // #9D9EA5 抜粋・補足・非選択タブ
+  text-faint: oklch(55%, 0.009, 282deg), // #707177 構文記号・控えめなアイコン
+
+  // --- アクセント・状態 ---
+  accent: oklch(74%, 0.075, 282deg), // #A3A6DA リンク・チェック・一致・フォーカス
+  accent-quiet: oklch(24.5%, 0.030, 282deg), // #1E1F2F アクセントの薄い面
+  missing: oklch(63%, 0.015, 282deg), // #878892 未作成リンク（通常リンクより控えめ）
+  danger: oklch(70%, 0.105, 20deg), // #D88383 削除・異常時のみ
+
+  // --- コード ---
+  syntax-key: oklch(78%, 0.090, 300deg), // #C0ABE9
+  syntax-string: oklch(80%, 0.090, 150deg), // #94CF9F
+  syntax-number: oklch(82%, 0.090, 75deg), // #E7BC81
+  syntax-comment: oklch(55%, 0.020, 282deg) // #6F707D
+}

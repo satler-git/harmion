@@ -1,0 +1,2809 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/plus.svg" as iconPlus
+import "../assets/icons/search.svg" as iconSearch
+import "../assets/icons/settings.svg" as iconSettings
+import "../assets/icons/calendar.svg" as iconCalendar
+import "../assets/icons/heading.svg" as iconHeading
+
+palette = frame {
+  doc: "Ctrl+K のパレット。「固定費」を入力した状態。検索順位どおりの1本のリストで、タイトルは常に明るく、抜粋は一段落とし、一致箇所だけアクセントにする。入力中は固定アクションを下に残さず、結果だけを見せる。検索結果の専用画面は持たず、結果はこのパネル内で完結する。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document, scrim, panel],
+
+  // ---- 上端: 高さの予約だけ。タブバーも戻る/進むも + も描かない ----
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 44px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  // ---- 中: パレットの下に残る本文 ----
+  document = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 856px,
+      layout: {stack: {direction: .column, item-gap: 16px}},
+      padding: [56px, 0px, 0px],
+      children: [title, paragraph, headingLine, listBlock, tableBlock],
+
+      title = text {
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        subrange: [
+          {
+            range: [7, 14],
+            font-size: 14,
+            font-family: "Monaspace Argon",
+            fill: colorTokens.colors.text-muted
+          },
+          {range: [29, 39], font-style: "SemiBold"}
+        ],
+        contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      headingLine = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [headingCaret, headingText],
+
+        headingCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        headingText = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+          contents: "## 固定費の見直し",
+          font-size: typeScale.typeScale.h2,
+          font-style: "SemiBold"
+        }
+      }
+
+      listBlock = frame {
+        width: 100%,
+        height: 92px,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        children: [guideA, listItem1, listItem2, listItem3],
+
+        guideA = frame {
+          left: 30px,
+          top: 2px,
+          width: 1px,
+          height: 88px,
+          ignore-stack: .true,
+          fill: colorTokens.colors.hairline-strong
+        }
+
+        listItem1 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot1, text1],
+
+          dot1 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot1Mark,
+
+            dot1Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text1 = text {
+            fill: colorTokens.colors.text,
+            contents: "家賃は毎月27日に引き落とされる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem2 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot2, text2],
+
+          dot2 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot2Mark,
+
+            dot2Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text2 = text {
+            fill: colorTokens.colors.text,
+            contents: "クレジットカードの締め日は月末",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem3 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          padding: [0px, 0px, 0px, 30px],
+          children: [dot3, text3],
+
+          dot3 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot3Mark,
+
+            dot3Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text3 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "引き落とし口座は三井住友",
+            font-size: typeScale.typeScale.body
+          }
+        }
+      }
+
+      // 表。外枠を持たず、ヘッダーの面と行のヘアラインだけで示す。
+      tableBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        children: [tableHead, tableRow1, tableRow2],
+
+        tableHead = frame {
+          width: 100%,
+          height: 36px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.surface-raised,
+          corner-radius: 6px,
+          children: [headCell1, headCell2],
+
+          headCell1 = frame {
+            width: 45%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell1Text,
+
+            headCell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "要素",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+
+          headCell2 = frame {
+            width: 55%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell2Text,
+
+            headCell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "状態",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+        }
+
+        tableRow1 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row1Cell1, row1Cell2],
+
+          row1Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell1Text,
+
+            row1Cell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "hledger",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row1Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell2Text,
+
+            row1Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "稼働",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+
+        tableRow2 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row2Cell1, row2Cell2],
+
+          row2Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row2Cell1Text,
+
+            row2Cell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "レシート取込",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row2Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row2Cell2Text,
+
+            row2Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "保留",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 本文を沈める。パレットだけが手前に残る。
+  scrim = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
+  }
+
+  // ---- 中央: パレット ----
+  panel = frame {
+    left: 380px,
+    top: 160px,
+    width: 680px,
+    height: 372px,
+    layout: {stack: {direction: .column}},
+    fill: colorTokens.colors.elevated,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 62.7451%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    overflow: .clip,
+    children: [inputRow, results],
+
+    inputRow = frame {
+      width: 100%,
+      height: 56px,
+      layout: {stack: {align-items: .center, item-gap: 10px}},
+      border: {color: colorTokens.colors.hairline, sides: .bottom},
+      padding: [0px, 16px],
+      children: [inputIcon, inputField],
+
+      inputIcon = asset {
+        width: 16px,
+        height: 16px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconSearch
+      }
+
+      inputField = frame {
+        layout: {stack: {align-items: .center, item-gap: 1px}},
+        children: [inputText, inputCaret],
+
+        inputText = text {
+          fill: colorTokens.colors.text,
+          contents: "固定費",
+          font-size: typeScale.typeScale.body
+        }
+
+        inputCaret = frame {
+          width: 2px,
+          height: 20px,
+          fill: colorTokens.colors.accent
+        }
+      }
+    }
+
+    // ページ名の一致も本文の一致も同じ順位付けの1本に並べる。固定の行は続けない。
+    results = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      padding: [8px, 8px, 10px],
+      children: hits,
+
+      hits = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 2px}},
+        children: [hit1, hit2, hit3, hit4],
+
+        hit1 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          fill: colorTokens.colors.surface-hover,
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit1Title, hit1Excerpt],
+
+          hit1Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費の見直し",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit1Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "家賃・通信・保険の3つを対象にする。乗り換えの手続きは春まで待つ。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        hit2 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit2Title, hit2Excerpt],
+
+          hit2Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費を下げる手順",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit2Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "手数料と違約金の有無を先に確かめる。切り替えは春の一度だけ。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        hit3 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit3Title, hit3Excerpt],
+
+          hit3Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [1, 4], fill: colorTokens.colors.accent},
+            contents: "家計の記録",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit3Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "…固定費は先に把握してから、変動費の見直しに移る。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        hit4 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit4Title, hit4Excerpt],
+
+          hit4Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [1, 4], fill: colorTokens.colors.accent},
+            contents: "月次レビュー",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit4Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "…固定費の内訳を月ごとに並べる。異常がなければ何も書かない。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+      }
+    }
+  }
+}
+
+paletteNoExact = frame {
+  doc: "「固定費」と完全一致するページが無い状態。候補の末尾に『固定費』を作る行が出て、Ctrl+Enter で作れる。一致するページが現れればこの行は消える。",
+  left: 1800px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document, scrim, panel],
+
+  // ---- 上端: 高さの予約だけ。タブバーも戻る/進むも + も描かない ----
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 44px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  // ---- 中: パレットの下に残る本文 ----
+  document = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 856px,
+      layout: {stack: {direction: .column, item-gap: 16px}},
+      padding: [56px, 0px, 0px],
+      children: [title, paragraph, headingLine, listBlock, tableBlock],
+
+      title = text {
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        subrange: [
+          {
+            range: [7, 14],
+            font-size: 14,
+            font-family: "Monaspace Argon",
+            fill: colorTokens.colors.text-muted
+          },
+          {range: [29, 39], font-style: "SemiBold"}
+        ],
+        contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      headingLine = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [headingCaret, headingText],
+
+        headingCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        headingText = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+          contents: "## 固定費の見直し",
+          font-size: typeScale.typeScale.h2,
+          font-style: "SemiBold"
+        }
+      }
+
+      listBlock = frame {
+        width: 100%,
+        height: 92px,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        children: [guideA, listItem1, listItem2, listItem3],
+
+        guideA = frame {
+          left: 30px,
+          top: 2px,
+          width: 1px,
+          height: 88px,
+          ignore-stack: .true,
+          fill: colorTokens.colors.hairline-strong
+        }
+
+        listItem1 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot1, text1],
+
+          dot1 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot1Mark,
+
+            dot1Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text1 = text {
+            fill: colorTokens.colors.text,
+            contents: "家賃は毎月27日に引き落とされる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem2 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot2, text2],
+
+          dot2 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot2Mark,
+
+            dot2Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text2 = text {
+            fill: colorTokens.colors.text,
+            contents: "クレジットカードの締め日は月末",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem3 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          padding: [0px, 0px, 0px, 30px],
+          children: [dot3, text3],
+
+          dot3 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot3Mark,
+
+            dot3Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text3 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "引き落とし口座は三井住友",
+            font-size: typeScale.typeScale.body
+          }
+        }
+      }
+
+      // 表。外枠を持たず、ヘッダーの面と行のヘアラインだけで示す。
+      tableBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        children: [tableHead, tableRow1, tableRow2],
+
+        tableHead = frame {
+          width: 100%,
+          height: 36px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.surface-raised,
+          corner-radius: 6px,
+          children: [headCell1, headCell2],
+
+          headCell1 = frame {
+            width: 45%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell1Text,
+
+            headCell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "要素",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+
+          headCell2 = frame {
+            width: 55%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell2Text,
+
+            headCell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "状態",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+        }
+
+        tableRow1 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row1Cell1, row1Cell2],
+
+          row1Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell1Text,
+
+            row1Cell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "hledger",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row1Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell2Text,
+
+            row1Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "稼働",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+
+        tableRow2 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row2Cell1, row2Cell2],
+
+          row2Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row2Cell1Text,
+
+            row2Cell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "レシート取込",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row2Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row2Cell2Text,
+
+            row2Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "保留",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 本文を沈める。パレットだけが手前に残る。
+  scrim = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
+  }
+
+  // ---- 中央: パレット ----
+  panel = frame {
+    left: 380px,
+    top: 160px,
+    width: 680px,
+    height: 418px,
+    layout: {stack: {direction: .column}},
+    fill: colorTokens.colors.elevated,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 62.7451%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    overflow: .clip,
+    children: [inputRow, results],
+
+    inputRow = frame {
+      width: 100%,
+      height: 56px,
+      layout: {stack: {align-items: .center, item-gap: 10px}},
+      border: {color: colorTokens.colors.hairline, sides: .bottom},
+      padding: [0px, 16px],
+      children: [inputIcon, inputField],
+
+      inputIcon = asset {
+        width: 16px,
+        height: 16px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconSearch
+      }
+
+      inputField = frame {
+        layout: {stack: {align-items: .center, item-gap: 1px}},
+        children: [inputText, inputCaret],
+
+        inputText = text {
+          fill: colorTokens.colors.text,
+          contents: "固定費",
+          font-size: typeScale.typeScale.body
+        }
+
+        inputCaret = frame {
+          width: 2px,
+          height: 20px,
+          fill: colorTokens.colors.accent
+        }
+      }
+    }
+
+    results = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 12px}},
+      padding: [8px, 8px, 10px],
+      children: [hits, createRow],
+
+      hits = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 2px}},
+        children: [hit1, hit2, hit3, hit4],
+
+        hit1 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          fill: colorTokens.colors.surface-hover,
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit1Title, hit1Excerpt],
+
+          hit1Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費の見直し",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit1Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "家賃・通信・保険の3つを対象にする。乗り換えの手続きは春まで待つ。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        hit2 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit2Title, hit2Excerpt],
+
+          hit2Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費を下げる手順",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit2Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "手数料と違約金の有無を先に確かめる。切り替えは春の一度だけ。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        hit3 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit3Title, hit3Excerpt],
+
+          hit3Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [1, 4], fill: colorTokens.colors.accent},
+            contents: "家計の記録",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit3Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "…固定費は先に把握してから、変動費の見直しに移る。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        hit4 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit4Title, hit4Excerpt],
+
+          hit4Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [1, 4], fill: colorTokens.colors.accent},
+            contents: "月次レビュー",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit4Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "…固定費の内訳を月ごとに並べる。異常がなければ何も書かない。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+      }
+
+      // 完全一致するページがないときだけ出る。リストの先頭に居たままでも作れることをキーで示す。
+      createRow = frame {
+        width: 100%,
+        height: 34px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        corner-radius: 8px,
+        padding: [0px, 10px],
+        children: [createLeft, createShortcut],
+
+        createLeft = frame {
+          layout: {stack: {align-items: .center, item-gap: 10px}},
+          children: [createIcon, createLabel],
+
+          createIcon = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.accent,
+            contents: iconPlus
+          }
+
+          createLabel = text {
+            fill: colorTokens.colors.accent,
+            contents: "『固定費』を作る",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        createShortcut = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "Ctrl+Enter",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+    }
+  }
+}
+
+paletteExact = frame {
+  doc: "「固定費」と完全一致するページが在る状態。完全一致のページが先頭に立ち、作る行は出ない。入力語が既存のページ名と一致するかどうかだけが両者を分ける。",
+  left: 3600px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document, scrim, panel],
+
+  // ---- 上端: 高さの予約だけ。タブバーも戻る/進むも + も描かない ----
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 44px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  // ---- 中: パレットの下に残る本文 ----
+  document = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 856px,
+      layout: {stack: {direction: .column, item-gap: 16px}},
+      padding: [56px, 0px, 0px],
+      children: [title, paragraph, headingLine, listBlock, tableBlock],
+
+      title = text {
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        subrange: [
+          {
+            range: [7, 14],
+            font-size: 14,
+            font-family: "Monaspace Argon",
+            fill: colorTokens.colors.text-muted
+          },
+          {range: [29, 39], font-style: "SemiBold"}
+        ],
+        contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      headingLine = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [headingCaret, headingText],
+
+        headingCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        headingText = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+          contents: "## 固定費の見直し",
+          font-size: typeScale.typeScale.h2,
+          font-style: "SemiBold"
+        }
+      }
+
+      listBlock = frame {
+        width: 100%,
+        height: 92px,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        children: [guideA, listItem1, listItem2, listItem3],
+
+        guideA = frame {
+          left: 30px,
+          top: 2px,
+          width: 1px,
+          height: 88px,
+          ignore-stack: .true,
+          fill: colorTokens.colors.hairline-strong
+        }
+
+        listItem1 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot1, text1],
+
+          dot1 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot1Mark,
+
+            dot1Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text1 = text {
+            fill: colorTokens.colors.text,
+            contents: "家賃は毎月27日に引き落とされる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem2 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot2, text2],
+
+          dot2 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot2Mark,
+
+            dot2Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text2 = text {
+            fill: colorTokens.colors.text,
+            contents: "クレジットカードの締め日は月末",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem3 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          padding: [0px, 0px, 0px, 30px],
+          children: [dot3, text3],
+
+          dot3 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot3Mark,
+
+            dot3Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text3 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "引き落とし口座は三井住友",
+            font-size: typeScale.typeScale.body
+          }
+        }
+      }
+
+      // 表。外枠を持たず、ヘッダーの面と行のヘアラインだけで示す。
+      tableBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        children: [tableHead, tableRow1, tableRow2],
+
+        tableHead = frame {
+          width: 100%,
+          height: 36px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.surface-raised,
+          corner-radius: 6px,
+          children: [headCell1, headCell2],
+
+          headCell1 = frame {
+            width: 45%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell1Text,
+
+            headCell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "要素",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+
+          headCell2 = frame {
+            width: 55%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell2Text,
+
+            headCell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "状態",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+        }
+
+        tableRow1 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row1Cell1, row1Cell2],
+
+          row1Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell1Text,
+
+            row1Cell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "hledger",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row1Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell2Text,
+
+            row1Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "稼働",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+
+        tableRow2 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row2Cell1, row2Cell2],
+
+          row2Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row2Cell1Text,
+
+            row2Cell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "レシート取込",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row2Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row2Cell2Text,
+
+            row2Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "保留",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 本文を沈める。パレットだけが手前に残る。
+  scrim = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
+  }
+
+  // ---- 中央: パレット ----
+  panel = frame {
+    left: 380px,
+    top: 160px,
+    width: 680px,
+    height: 372px,
+    layout: {stack: {direction: .column}},
+    fill: colorTokens.colors.elevated,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 62.7451%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    overflow: .clip,
+    children: [inputRow, results],
+
+    inputRow = frame {
+      width: 100%,
+      height: 56px,
+      layout: {stack: {align-items: .center, item-gap: 10px}},
+      border: {color: colorTokens.colors.hairline, sides: .bottom},
+      padding: [0px, 16px],
+      children: [inputIcon, inputField],
+
+      inputIcon = asset {
+        width: 16px,
+        height: 16px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconSearch
+      }
+
+      inputField = frame {
+        layout: {stack: {align-items: .center, item-gap: 1px}},
+        children: [inputText, inputCaret],
+
+        inputText = text {
+          fill: colorTokens.colors.text,
+          contents: "固定費",
+          font-size: typeScale.typeScale.body
+        }
+
+        inputCaret = frame {
+          width: 2px,
+          height: 20px,
+          fill: colorTokens.colors.accent
+        }
+      }
+    }
+
+    results = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      padding: [8px, 8px, 10px],
+      children: hits,
+
+      hits = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 2px}},
+        children: [hit1, hit2, hit3, hit4],
+
+        hit1 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          fill: colorTokens.colors.surface-hover,
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit1Title, hit1Excerpt],
+
+          hit1Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit1Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "家賃・通信・保険をひとつにまとめたページ。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        hit2 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit2Title, hit2Excerpt],
+
+          hit2Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費の見直し",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit2Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "家賃・通信・保険の3つを対象にする。乗り換えの手続きは春まで待つ。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        hit3 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit3Title, hit3Excerpt],
+
+          hit3Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費を下げる手順",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit3Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "手数料と違約金の有無を先に確かめる。切り替えは春の一度だけ。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        hit4 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit4Title, hit4Excerpt],
+
+          hit4Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [1, 4], fill: colorTokens.colors.accent},
+            contents: "家計の記録",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit4Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "…固定費は先に把握してから、変動費の見直しに移る。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+      }
+    }
+  }
+}
+
+paletteCommand = frame {
+  doc: "「設定」を検索した状態。設定は常設の行ではなく、検索語に一致したときだけ現れるコマンド候補として、ページの候補と同じ列に並ぶ。",
+  left: 5400px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document, scrim, panel],
+
+  // ---- 上端: 高さの予約だけ。タブバーも戻る/進むも + も描かない ----
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 44px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  // ---- 中: パレットの下に残る本文 ----
+  document = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 856px,
+      layout: {stack: {direction: .column, item-gap: 16px}},
+      padding: [56px, 0px, 0px],
+      children: [title, paragraph, headingLine, listBlock, tableBlock],
+
+      title = text {
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        subrange: [
+          {
+            range: [7, 14],
+            font-size: 14,
+            font-family: "Monaspace Argon",
+            fill: colorTokens.colors.text-muted
+          },
+          {range: [29, 39], font-style: "SemiBold"}
+        ],
+        contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      headingLine = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [headingCaret, headingText],
+
+        headingCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        headingText = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+          contents: "## 固定費の見直し",
+          font-size: typeScale.typeScale.h2,
+          font-style: "SemiBold"
+        }
+      }
+
+      listBlock = frame {
+        width: 100%,
+        height: 92px,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        children: [guideA, listItem1, listItem2, listItem3],
+
+        guideA = frame {
+          left: 30px,
+          top: 2px,
+          width: 1px,
+          height: 88px,
+          ignore-stack: .true,
+          fill: colorTokens.colors.hairline-strong
+        }
+
+        listItem1 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot1, text1],
+
+          dot1 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot1Mark,
+
+            dot1Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text1 = text {
+            fill: colorTokens.colors.text,
+            contents: "家賃は毎月27日に引き落とされる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem2 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot2, text2],
+
+          dot2 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot2Mark,
+
+            dot2Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text2 = text {
+            fill: colorTokens.colors.text,
+            contents: "クレジットカードの締め日は月末",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem3 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          padding: [0px, 0px, 0px, 30px],
+          children: [dot3, text3],
+
+          dot3 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot3Mark,
+
+            dot3Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text3 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "引き落とし口座は三井住友",
+            font-size: typeScale.typeScale.body
+          }
+        }
+      }
+
+      // 表。外枠を持たず、ヘッダーの面と行のヘアラインだけで示す。
+      tableBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        children: [tableHead, tableRow1, tableRow2],
+
+        tableHead = frame {
+          width: 100%,
+          height: 36px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.surface-raised,
+          corner-radius: 6px,
+          children: [headCell1, headCell2],
+
+          headCell1 = frame {
+            width: 45%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell1Text,
+
+            headCell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "要素",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+
+          headCell2 = frame {
+            width: 55%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell2Text,
+
+            headCell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "状態",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+        }
+
+        tableRow1 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row1Cell1, row1Cell2],
+
+          row1Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell1Text,
+
+            row1Cell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "hledger",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row1Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell2Text,
+
+            row1Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "稼働",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+
+        tableRow2 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row2Cell1, row2Cell2],
+
+          row2Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row2Cell1Text,
+
+            row2Cell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "レシート取込",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row2Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row2Cell2Text,
+
+            row2Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "保留",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 本文を沈める。パレットだけが手前に残る。
+  scrim = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
+  }
+
+  // ---- 中央: パレット ----
+  panel = frame {
+    left: 380px,
+    top: 160px,
+    width: 680px,
+    height: 193px,
+    layout: {stack: {direction: .column}},
+    fill: colorTokens.colors.elevated,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 62.7451%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    overflow: .clip,
+    children: [inputRow, results],
+
+    inputRow = frame {
+      width: 100%,
+      height: 56px,
+      layout: {stack: {align-items: .center, item-gap: 10px}},
+      border: {color: colorTokens.colors.hairline, sides: .bottom},
+      padding: [0px, 16px],
+      children: [inputIcon, inputField],
+
+      inputIcon = asset {
+        width: 16px,
+        height: 16px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconSearch
+      }
+
+      inputField = frame {
+        layout: {stack: {align-items: .center, item-gap: 1px}},
+        children: [inputText, inputCaret],
+
+        inputText = text {
+          fill: colorTokens.colors.text,
+          contents: "設定",
+          font-size: typeScale.typeScale.body
+        }
+
+        inputCaret = frame {
+          width: 2px,
+          height: 20px,
+          fill: colorTokens.colors.accent
+        }
+      }
+    }
+
+    results = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 12px}},
+      padding: [8px, 8px, 10px],
+      children: [commands, hits],
+
+      // コマンドは検索語に一致したときだけ候補に混ざる。常設の行は持たない。
+      commands = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 2px}},
+        children: commandSettings,
+
+        commandSettings = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center, item-gap: 10px}},
+          fill: colorTokens.colors.surface-hover,
+          corner-radius: 8px,
+          padding: [0px, 10px],
+          children: [commandSettingsIcon, commandSettingsLabel],
+
+          commandSettingsIcon = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconSettings
+          }
+
+          commandSettingsLabel = text {
+            fill: colorTokens.colors.text,
+            contents: "設定",
+            font-size: typeScale.typeScale.small
+          }
+        }
+      }
+
+      hits = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 2px}},
+        children: hit1,
+
+        hit1 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [hit1Title, hit1Excerpt],
+
+          hit1Title = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [3, 5], fill: colorTokens.colors.accent},
+            contents: "テーマの設定",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          hit1Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "配色は端末の設定に従う。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+      }
+    }
+  }
+}
+
+paletteRecent = frame {
+  doc: "Ctrl+K を開いた直後、入力が空のときの初期候補。現在のページに依存せず、Frecency（頻度×直近）順に全ページから並べる。1行目がキーボードで選ばれている。末尾の1行は今日のデイリーで、ラベルではなく日付そのものをタイトルにし、専用の Ctrl+D を添える。",
+  left: 7200px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document, scrim, panel],
+
+  // ---- 上端: 高さの予約だけ。タブバーも戻る/進むも + も描かない ----
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 44px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  // ---- 中: パレットの下に残る本文 ----
+  document = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 856px,
+      layout: {stack: {direction: .column, item-gap: 16px}},
+      padding: [56px, 0px, 0px],
+      children: [title, paragraph, headingLine, listBlock, tableBlock],
+
+      title = text {
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        subrange: [
+          {
+            range: [7, 14],
+            font-size: 14,
+            font-family: "Monaspace Argon",
+            fill: colorTokens.colors.text-muted
+          },
+          {range: [29, 39], font-style: "SemiBold"}
+        ],
+        contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      headingLine = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [headingCaret, headingText],
+
+        headingCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        headingText = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+          contents: "## 固定費の見直し",
+          font-size: typeScale.typeScale.h2,
+          font-style: "SemiBold"
+        }
+      }
+
+      listBlock = frame {
+        width: 100%,
+        height: 92px,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        children: [guideA, listItem1, listItem2, listItem3],
+
+        guideA = frame {
+          left: 30px,
+          top: 2px,
+          width: 1px,
+          height: 88px,
+          ignore-stack: .true,
+          fill: colorTokens.colors.hairline-strong
+        }
+
+        listItem1 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot1, text1],
+
+          dot1 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot1Mark,
+
+            dot1Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text1 = text {
+            fill: colorTokens.colors.text,
+            contents: "家賃は毎月27日に引き落とされる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem2 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot2, text2],
+
+          dot2 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot2Mark,
+
+            dot2Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text2 = text {
+            fill: colorTokens.colors.text,
+            contents: "クレジットカードの締め日は月末",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem3 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          padding: [0px, 0px, 0px, 30px],
+          children: [dot3, text3],
+
+          dot3 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot3Mark,
+
+            dot3Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text3 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "引き落とし口座は三井住友",
+            font-size: typeScale.typeScale.body
+          }
+        }
+      }
+
+      // 表。外枠を持たず、ヘッダーの面と行のヘアラインだけで示す。
+      tableBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        children: [tableHead, tableRow1, tableRow2],
+
+        tableHead = frame {
+          width: 100%,
+          height: 36px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.surface-raised,
+          corner-radius: 6px,
+          children: [headCell1, headCell2],
+
+          headCell1 = frame {
+            width: 45%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell1Text,
+
+            headCell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "要素",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+
+          headCell2 = frame {
+            width: 55%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell2Text,
+
+            headCell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "状態",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+        }
+
+        tableRow1 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row1Cell1, row1Cell2],
+
+          row1Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell1Text,
+
+            row1Cell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "hledger",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row1Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell2Text,
+
+            row1Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "稼働",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+
+        tableRow2 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row2Cell1, row2Cell2],
+
+          row2Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row2Cell1Text,
+
+            row2Cell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "レシート取込",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row2Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row2Cell2Text,
+
+            row2Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "保留",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 本文を沈める。パレットだけが手前に残る。
+  scrim = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
+  }
+
+  // ---- 中央: パレット ----
+  panel = frame {
+    left: 380px,
+    top: 160px,
+    width: 680px,
+    height: 568px,
+    layout: {stack: {direction: .column}},
+    fill: colorTokens.colors.elevated,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 62.7451%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    overflow: .clip,
+    children: [inputRow, recentList],
+
+    inputRow = frame {
+      width: 100%,
+      height: 56px,
+      layout: {stack: {align-items: .center, item-gap: 10px}},
+      border: {color: colorTokens.colors.hairline, sides: .bottom},
+      padding: [0px, 16px],
+      children: [inputIcon, inputCaret],
+
+      inputIcon = asset {
+        width: 16px,
+        height: 16px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconSearch
+      }
+
+      inputCaret = frame {
+        width: 2px,
+        height: 20px,
+        fill: colorTokens.colors.accent
+      }
+    }
+
+    recentList = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 12px}},
+      padding: [8px, 8px, 10px],
+      children: [recentGroup, dailyRow],
+
+      recentGroup = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 2px}},
+        children: [recent1, recent2, recent3, recent4, recent5, recent6],
+
+        recent1 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          fill: colorTokens.colors.surface-hover,
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [recent1Title, recent1Excerpt],
+
+          recent1Title = text {
+            fill: colorTokens.colors.text,
+            contents: "週次のデイリー",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          recent1Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "毎週日曜に一週間を畳む。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        recent2 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [recent2Title, recent2Excerpt],
+
+          recent2Title = text {
+            fill: colorTokens.colors.text,
+            contents: "読み書ノート",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          recent2Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "『ダンジョン飯』を読み終えた。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        recent3 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [recent3Title, recent3Excerpt],
+
+          recent3Title = text {
+            fill: colorTokens.colors.text,
+            contents: "2026年の目標",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          recent3Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "読書は24冊、運動は週に3回。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        recent4 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [recent4Title, recent4Excerpt],
+
+          recent4Title = text {
+            fill: colorTokens.colors.text,
+            contents: "レシート処理",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          recent4Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "撮ったレシートは週末にまとめて仕分ける。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        recent5 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [recent5Title, recent5Excerpt],
+
+          recent5Title = text {
+            fill: colorTokens.colors.text,
+            contents: "料理の記録",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          recent5Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "出汁は前日に取る。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        recent6 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          corner-radius: 8px,
+          padding: [8px, 10px],
+          children: [recent6Title, recent6Excerpt],
+
+          recent6Title = text {
+            fill: colorTokens.colors.text,
+            contents: "旅行の計画",
+            font-size: 15,
+            font-style: "SemiBold"
+          }
+
+          recent6Excerpt = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "12月は静かな海沿いに行く。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+      }
+
+      // 今日のデイリーはページそのもの。ラベルではなく実際のタイトル（日付）で出し、
+      // 専用のショートカットを右端に添える。空入力か、入力が日付に一致するときだけ出る。
+      dailyRow = frame {
+        width: 100%,
+        height: 34px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        corner-radius: 8px,
+        padding: [0px, 10px],
+        children: [dailyLeft, dailyShortcut],
+
+        dailyLeft = frame {
+          layout: {stack: {align-items: .center, item-gap: 10px}},
+          children: [dailyIcon, dailyLabel],
+
+          dailyIcon = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconCalendar
+          }
+
+          dailyLabel = text {
+            fill: colorTokens.colors.text,
+            contents: "2026-12-21",
+            font-size: typeScale.typeScale.small,
+            font-family: "Monaspace Argon"
+          }
+        }
+
+        dailyShortcut = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "Ctrl+D",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+    }
+  }
+}
+
+// 見出しジャンプ。常設の目次を置かない代わりに、パレットから現在のページの
+// 見出しへ飛ぶ。階層は字下げだけで示し、レベル記号は出さない。
+paletteHeadings = frame {
+  doc: "Ctrl+K で # を入力したときの見出しジャンプ。現在のページの見出しだけを階層の字下げ付きで並べ、選ぶとその見出しへ移る。常設の目次を置かない代わりに、パレットから見出しへ飛ぶ。",
+  left: 9000px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document, scrim, panel],
+
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 44px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  document = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 856px,
+      layout: {stack: {direction: .column, item-gap: 16px}},
+      padding: [56px, 0px, 0px],
+      children: [title, paragraph, headingLine, listBlock],
+
+      title = text {
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        subrange: [
+          {
+            range: [7, 14],
+            font-size: 14,
+            font-family: "Monaspace Argon",
+            fill: colorTokens.colors.text-muted
+          },
+          {range: [29, 39], font-style: "SemiBold"}
+        ],
+        contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      headingLine = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [headingCaret, headingText],
+
+        headingCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        headingText = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+          contents: "## 固定費の見直し",
+          font-size: typeScale.typeScale.h2,
+          font-style: "SemiBold"
+        }
+      }
+
+      listBlock = frame {
+        width: 100%,
+        height: 92px,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        children: [guideA, listItem1, listItem2, listItem3],
+
+        guideA = frame {
+          left: 30px,
+          top: 2px,
+          width: 1px,
+          height: 88px,
+          ignore-stack: .true,
+          fill: colorTokens.colors.hairline-strong
+        }
+
+        listItem1 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot1, text1],
+
+          dot1 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot1Mark,
+
+            dot1Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text1 = text {
+            fill: colorTokens.colors.text,
+            contents: "家賃は毎月27日に引き落とされる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem2 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot2, text2],
+
+          dot2 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot2Mark,
+
+            dot2Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text2 = text {
+            fill: colorTokens.colors.text,
+            contents: "クレジットカードの締め日は月末",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem3 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          padding: [0px, 0px, 0px, 30px],
+          children: [dot3, text3],
+
+          dot3 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot3Mark,
+
+            dot3Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text3 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "引き落とし口座は三井住友",
+            font-size: typeScale.typeScale.body
+          }
+        }
+      }
+    }
+  }
+
+  scrim = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
+  }
+
+  panel = frame {
+    left: 380px,
+    top: 160px,
+    width: 680px,
+    height: 324px,
+    layout: {stack: {direction: .column}},
+    fill: colorTokens.colors.elevated,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 62.7451%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    overflow: .clip,
+    children: [inputRow, headingList],
+
+    // # を入力した時点で候補が検索から見出しへ切り替わる。その意味はアイコンでも示す。
+    inputRow = frame {
+      width: 100%,
+      height: 56px,
+      layout: {stack: {align-items: .center, item-gap: 10px}},
+      border: {color: colorTokens.colors.hairline, sides: .bottom},
+      padding: [0px, 16px],
+      children: [inputIcon, inputField],
+
+      inputIcon = asset {
+        width: 16px,
+        height: 16px,
+        fill: colorTokens.colors.accent,
+        contents: iconHeading
+      }
+
+      inputField = frame {
+        layout: {stack: {align-items: .center, item-gap: 1px}},
+        children: [inputText, inputCaret],
+
+        inputText = text {
+          fill: colorTokens.colors.text,
+          contents: "#",
+          font-size: typeScale.typeScale.body
+        }
+
+        inputCaret = frame {
+          width: 2px,
+          height: 20px,
+          fill: colorTokens.colors.accent
+        }
+      }
+    }
+
+    // 現在のページの見出しだけを、字下げで階層を示して並べる。
+    headingList = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 2px}},
+      padding: [8px, 8px, 10px],
+      children: [head1, head2, head3, head4, head5, head6],
+
+      // キーボードで選ばれている見出し。面の差だけで示す。
+      head1 = frame {
+        width: 100%,
+        height: 40px,
+        layout: {stack: {align-items: .center}},
+        fill: colorTokens.colors.surface-hover,
+        corner-radius: 8px,
+        padding: [0px, 10px],
+        children: head1Label,
+
+        head1Label = text {
+          fill: colorTokens.colors.text,
+          contents: "固定費の見直し",
+          font-size: 15,
+          font-style: "SemiBold"
+        }
+      }
+
+      head2 = frame {
+        width: 100%,
+        height: 40px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 8px,
+        padding: [0px, 10px, 0px, 36px],
+        children: head2Label,
+
+        head2Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "引き落としの確認",
+          font-size: 14
+        }
+      }
+
+      head3 = frame {
+        width: 100%,
+        height: 40px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 8px,
+        padding: [0px, 10px, 0px, 36px],
+        children: head3Label,
+
+        head3Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "クレジットカードの締め日",
+          font-size: 14
+        }
+      }
+
+      head4 = frame {
+        width: 100%,
+        height: 40px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 8px,
+        padding: [0px, 10px],
+        children: head4Label,
+
+        head4Label = text {
+          fill: colorTokens.colors.text,
+          contents: "変動費の見直し",
+          font-size: 15,
+          font-style: "SemiBold"
+        }
+      }
+
+      head5 = frame {
+        width: 100%,
+        height: 40px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 8px,
+        padding: [0px, 10px, 0px, 36px],
+        children: head5Label,
+
+        head5Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "食費の記録",
+          font-size: 14
+        }
+      }
+
+      head6 = frame {
+        width: 100%,
+        height: 40px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 8px,
+        padding: [0px, 10px],
+        children: head6Label,
+
+        head6Label = text {
+          fill: colorTokens.colors.text,
+          contents: "月次のまとめ",
+          font-size: 15,
+          font-style: "SemiBold"
+        }
+      }
+    }
+  }
+}

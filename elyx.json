@@ -5,6 +5,32 @@
   "files": {
     "include": [
       "."
+    ],
+    "exclude": [
+      ".elyx-render-tmp",
+      ".render-tmp",
+      ".elyx-tmp",
+      ".elyx-check",
+      ".elyx-untitled"
     ]
+  },
+  "assets": {
+    "include": [
+      "mockups/folio-desktop/assets"
+    ]
+  },
+  "baseAppearance": "dark",
+  "defaults": {
+    "text": {
+      "font": {
+        "family": "IBM Plex Sans JP",
+        "style": "Regular"
+      },
+      "fontSize": 15
+    }
+  },
+  "canvasColor": {
+    "file": "mockups/folio-desktop/tokens/colors.elyx",
+    "token": "colors.canvas"
   }
 }

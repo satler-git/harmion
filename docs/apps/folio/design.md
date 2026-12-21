@@ -1,175 +1,220 @@
-# Folio GUI refresh
+# Folio Desktop の設計
 
-状態: 実装済み / 対象: Folio Desktop GUI
-最終更新: 2026-11-30
-正となる実装: [apps/wiki-gui](../../../apps/wiki-gui)
+状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-21
+正となる実装: [mockups/folio-desktop](../../../mockups/folio-desktop)（Elyx の設計。実装後は [apps/wiki-gui](../../../apps/wiki-gui)）
 
-The previous v5 mockup ([HTML](../../assets/source/wiki-ui-design.html) / [PNG](../../assets/wiki/wiki-ui-design.png)) was serviceable but not good: four
-permanent columns at 11–13 px, a bottom shelf that covered the article, and an inspector
-that squeezed the reading width. This pass replaces the shell's visual system and reading
-layout rather than adding more chrome on top of it. A second pass added Material Symbols,
-tooltips, context menus, tree-sitter code colouring, an inspector that reflows the article,
-and a cleaner result/status region.
+この文書は、現行の `apps/wiki-gui`（閲覧と外部 Neovim での編集）を**作り直す**設計である。画面の正本は Elyx のモック（[mockups/folio-desktop](../../../mockups/folio-desktop)）とし、この文書は判断と規則を持つ。本文テキストの正本をどこに置くかは [text-buffer.md](text-buffer.md) を正とする。
 
-![Home](../../assets/wiki/wiki-gui-home.png)
-![Search](../../assets/wiki/wiki-gui-search.png)
-![Inspector](../../assets/wiki/wiki-gui-info.png)
-![2-hop shelf](../../assets/wiki/wiki-gui-shelf.png)
-![Markdown](../../assets/wiki/wiki-gui-markdown.png)
-![Outline](../../assets/wiki/wiki-gui-outline.png)
-![Shortcuts](../../assets/wiki/wiki-gui-shortcuts.png)
-![Tab switch](../../assets/wiki/wiki-gui-tab2.png)
+## 1. 決定の要約
 
-## Framework decision
+| ID | 決定 |
+|---|---|
+| D-51 | 読み書きは「**開いたら編集状態**」。読み面と編集ボタンを持たない。常設のクローム（左サイドバー・常設目次・右インスペクタ・下部ステータスバー）を置かない。外部 Neovim は**任意の副経路**とし、niri のウィンドウグループ・レイアウトプリセット・双方向フォーカス同期を要件から外す |
+| D-52 | **1プロセス複数ウィンドウ**。開き方はブラウザ準拠の3系統（そのまま＝現在のタブ、`Ctrl`＋クリック／中クリック＝裏タブ、`Shift`＋クリック＝新しいウィンドウ）。タブが1枚のときはタブバー・戻る/進む・`+` を出さず高さだけ予約する。起動時は最後のウィンドウを復元し、`Ctrl+Shift+T` の履歴を永続化する |
+| D-53 | 本文の正本は **`ContentId` ごとに1つの `DocumentBuffer`**、表示は `ViewState`。詳細は [text-buffer.md](text-buffer.md) |
+| D-54 | `Ctrl+K` は**1本のリスト**（セクション分けをしない）。空入力は Frecency 順＋日付のデイリー行（`Ctrl+D`）、作成は完全一致がないときだけ（`Ctrl+Enter`）、設定は「設定」検索時のみ、見出しジャンプは `#` または `Ctrl+Shift+O`。検索結果の専用画面は作らない |
+| D-55 | ホーム（`Ctrl+T` の一時タブ）と本文下のリンク・2-hop 領域は、**同じ全幅6列の正方形寄りカードグリッド**を使う。リンクは直リンクとバックリンクをフラットに混在させ、2-hop は1列目をタイトル専用のアンカーカードにする |
+| D-56 | 埋め込みの下端は**1px の閉じ線**（空帯を作らない）。折りたたみは上キャップ左端のトグルに一本化。ラベルは snippet の形式・言語のみ。**深さ上限は警告をやめ、通常のリンクへフォールバック**する |
+| D-57 | 添付画像は本文に**インライン**（幅広はブレイクアウト、クリックで全画面拡大、挿入は `Ctrl+V` とドラッグ＆ドロップ）。Interpreter の結果は埋め込みと同系統の静かな枠とし、**エラーも強調しない** |
+| D-58 | 書式は**ツールバーを持たず auto-surround**（選択中に `*` `` ` `` `[` を入力すると記号で囲む）。同名リンクの候補はページ名を出さず、**作成が古い順**（同時刻は Content ID 昇順）に並べる |
+| D-59 | 配色は **OKLCH ベースの低彩度ダーク**（21トークン、本文と主要 UI は AA 4.5:1 以上）。フォントは本文が IBM Plex Sans JP、コードが Monaspace Argon |
+| D-60 | アクセシビリティ（AT-SPI ブリッジ）は当面対象外。`wiki/workspace`（要件 §16 の Q18）は採らない |
 
-**Stay on AntiWebUI.** Two independent audits of the pinned framework
-(`6908e311…`) found no capability that blocks the Folio UI:
+## 2. フレームワーク
 
-- `rich_text` / `span` gives inline bold, italic, strike, code and clickable links.
-- Document-wide selection, copy, primary selection and Japanese IME are implemented.
-- `markdown_view`, `text_editor`, `code` (tree-sitter), SVG, popups, transitions and
-  accessibility roles exist in the same revision. The app enables `code`; `markdown_view`
-  is pulled in directly with `default-features = false`, so Mermaid and math stay out.
-- Heading anchors are still private, so the article keeps its own heading/code/embed
-  nodes and only sends prose, lists, tables and quotes through `markdown_view`.
-- The missing polish was app-side: a hand-written Markdown renderer, no link routing,
-  an inspector that was always open, and a hover-only shelf.
+**AntiWebUI を継続する。** 実機（niri + fcitx5）で同梱の `markdown_editor` を動かし、Live Preview の描画と日本語 IME に問題が無いことを確認した。エディタの土台が既にあり、表のセル編集と wiki 記法の decorate を自前で足すだけで済む。
 
-The genuine framework gaps are narrow: no AT-SPI bridge on Linux, no HTTP image fetch,
-and no CSS media queries. None require a rewrite. Alternatives were evaluated and
-rejected for this app: iced/egui lack document-wide selectable rich text, Slint's
-`StyledText` omits headings/tables/images and is GPL-or-paid, Tauri adds a Linux WebKitGTK
-runtime and a socket bridge, GTK4 is the credible long-term fallback but needs all
-Markdown/table/code rendering rebuilt. The maintenance risk of a git-only framework
-remains, so the pin should be vendored and upgraded deliberately.
+検討した代替と不採用の理由:
 
-## What changed
+- **gpui**（Zed）: 供給と AT-SPI は優れるが、Live Preview のエディタが再利用可能な形で存在せず、バッファ・行マップ・装飾をゼロから書くことになる（1〜数人月）。本アプリの中心が編集である以上、この差は大きい。
+- **Tauri**: CodeMirror 6 は Live Preview の実績があるが、**WebKitGTK の IME に未修正の上流バグ**が残る（変換ウィンドウの位置 `tauri#11412`、変換中の削除 `WebKit#82675` など）。こちらが直せないリスクを抱える。
 
-### A quieter, more editorial reading surface
+既知の穴（作り直しでも残る）:
 
-- IBM Plex Sans JP for chrome and Noto Serif CJK JP for page titles and H2/H3.
-- 33 px serif title, wider 800 px article, 1.78 body line height, calmer graphite palette.
-- The article ends with **このページを参照** (backlinks) so the graph is visible without
-  opening a panel.
-- Inline Markdown is rendered with `rich_text`: `**bold**`, `*italic*`, `~~strike~~`,
-  `` `code` ``, `[[wiki links]]` (clickable, resolved by title or Content ID), and
-  `[label](../../url)`.
-- Tables gained a header surface and roomier cells; quotes became a tinted card; fenced
-  code has a header with a copy button.
+- AT-SPI ブリッジが無い（D-60 で当面対象外）。
+- 見出しアンカーが private。目次や見出し連動は自前で分割する。
+- メディアクエリと Grid レイアウトが無い（幅の分岐は `on_resized` と signal、格子は flex の入れ子で組む）。
+- テーマの一括トークンが無く、視覚言語は部品単位で作る。
 
-### The inspector is an on-demand column
+## 3. ウィンドウとタブ
 
-Ctrl+I / Ctrl+1 / Ctrl+2 opens a 360 px inspector for links and page properties. It is part
-of the layout, so opening it reflows the article instead of cutting a card in half. The
-default view is content-first; closing it restores the full reading width. The segmented
-control is only `リンク` / `ページ情報`; the outline never lives here. The 2-hop shelf no longer
-opens on hover (it was easy to trigger while scrolling) and sits above the status bar with
-only its 36 px handle visible until clicked or `Ctrl+Alt+L`.
+- 単一プロセスで複数ウィンドウを管理する。同じ `ContentId` を複数の面で開ける（[text-buffer.md](text-buffer.md)）。
+- ページを開く操作は3系統。そのままクリック／`Enter` は現在のタブ、`Ctrl`＋クリック／中クリックは現在のウィンドウの裏タブ、`Shift`＋クリックは新しいウィンドウ。「既に開いている別ウィンドウへタブを積む」操作は持たない。
+- タブが1枚のときは**タブバー・戻る/進む・`+` を描かない**。高さ（44px）は予約し、レイアウトシフトを起こさない。上端の予約領域にポインタが乗ったときだけ戻る/進むを出し、外れてから 0.5 秒は残す。
+- 同じウィンドウで既に開いているページを開いた場合は既存タブへフォーカスを移す。
+- 起動時は最後のウィンドウを復元する。閉じたタブとウィンドウの履歴（`Ctrl+Shift+T`）は永続化し、順に閉じた場合でも戻せる。
+- 画面分割はアプリ内に持たず、タイル型 WM（niri）に委ねる。
 
-### A real icon set, tooltips and context menus
+## 4. 画面骨格
 
-- Material Symbols Outlined, one small font per used glyph, replaces the text-glyph
-  stand-ins (`▤`, `◈`, `×`, `◎`, …). Icons are 14–18 px and inherit the surrounding colour.
-- Every icon button and truncated page row has a tooltip with its shortcut.
-- Right-click menus cover tabs (close, close others, close right, copy link), page and
-  snippet rows (open, copy link, rename, tags, delete), links and 2-hop rows, and the
-  article (copy page link, inspector, Neovide).
-- Copy actions confirm with a short toast instead of failing silently.
+常設のクロームを持たない。画面にあるのは本文・タブ・左下の日付オーバーレイだけである。
 
-### 目次 and ページ情報 are separate surfaces
+- 本文は**中央カラム（800px）**。幅が要る要素（表・コード・幅広の画像・`!{{ }}` の合成ブロック）だけ左右へ広げる。
+- **常設の目次を置かない**。長いページの移動は `Ctrl+K` の見出しジャンプ（D-54）で行う。
+- **下部ステータスバーを置かない**。接続状態は右上の小さな点（異常時のみ赤）で示す。保存は自動で、失敗だけ知らせる。
+- タイトル下の更新日・作成日を常時表示しない。メタ情報とプロパティは `Ctrl+I` のポップアップで見る。
+- 左下に**日付のオーバーレイ**を置く（全幅のバーにしない）。クリックでカレンダーを開き、デイリーノートへ移動する。
 
-The outline is a 176 px borderless rail inside the reading block; the block itself is
-`article (≤800) + 目次 (176)` and is centred as a unit. ページ情報 is a separate 360 px
-inspector outside that block. They never share a header or a segmented control.
+## 5. 読み書きの体験
 
-At 1600 the sizes are exact: `264 + 800 + 176 = 1240` with the inspector closed, and
-`264 + 800 + 176 + 360 = 1600` with it open. The rail hides only when the remaining reading
-block would be narrower than 900 px (for example 1440 with the inspector open); at that
-point `Ctrl+3` or the toolbar TOC button opens a 280 px floating 目次 panel.
+### 5.1 開いたら編集
 
-- Clicking an entry scrolls the heading to 24 px below the top edge; it no longer uses
-  `scroll_into_view`'s bottom-aligned minimal scroll.
-- Scrolling the article updates the active entry (scroll spy on `on_scrolled`), so the rail
-  tracks the section the reader is actually in.
-- Rows show H3 indentation, truncate at 26 characters, and carry the full heading in a
-  tooltip.
+ページは開いた時点で編集状態にある。読み面と編集ボタンを持たない（Android と同じ規則。[android-design.md](android-design.md) §10–§13 が共通規則の正本）。
 
-### Markdown: `markdown_view` for prose, custom nodes where they matter
+- 編集単位は文書1本。見出し・箇条書き・表・コードフェンスは `wiki-core` の派生解析であり、ブロック単位で本文を分けない。
+- カーソルのある行は記号を淡色で出し、他の行は記号を隠して描画する。IME 変換中は再解析も装飾の切り替えもしない。
+- 表はセルを直接編集し、コードフェンスは言語ラベル・行番号・コピー（アイコン、ホバー時のみ）を持つ。
+- 保存は自動。失敗だけ知らせる。
 
-The article is rendered in segments:
+### 5.2 書式（auto-surround）
 
-- headings, fenced code, embeds, transclusions and interpreter panels stay app-rendered;
-- prose, lists, tables, quotes and rules go through `anti-webui-markdown`'s
-  `markdown_view` with a theme matched to the app.
+書式のツールバーを**持たない**。テキストを選択した状態で記号を入力すると、選択文字を上書きせず**記号で囲む**（`*` で強調、`` ` `` でインラインコード、`[` で `[[リンク]]`）。囲んだあとのカーソルは**閉じ記号の内側**に置く。キー操作（`Ctrl+B` など）も同じ結果にする。
 
-This keeps the outline anchors and the code copy button while gaining GFM tables, task
-lists, escaped tables and the upstream parser. `[[wiki links]]` are rewritten to
-`[label](wiki:target)` and routed back through the same target resolver; external links
-copy their URL with a toast. Fenced code uses `anti-webui-code` (tree-sitter); ledger keeps
-its app-specific highlighter.
+### 5.3 埋め込み（`![[...]]` と `!` フェンス）
 
-### Shortcuts are visible
+- 区切りは**上下のキャップ**（面の明度差で示し、枠線を使わない）。**下端は 1px の閉じ線だけ**とし、ボタン用の行を足さない。ネストしても空帯が積み上がらない。
+- 操作は**上キャップに集める**（折りたたみトグル・ページで開く・`⋯` メニュー）。折りたたむと**タイトル行の1行だけ**になり、右端に「開く」と `⋯` の両方を残す。
+- ラベルは**snippet の形式・言語のみ**（`ledger` など）。ページの埋め込みにはラベルを出さない。
+- 中身は参照先の `ContentId` に直接バインドし、ホストの本文を変えない（D-19）。
+- **深さ**: 2まで編集可、3は読み取り専用で展開、**4以上は警告を出さず通常のリンクへフォールバック**する（埋め込み由来が分かる控えめなアイコンだけを添える）。
+- 参照が解決できない場合は削除と断定せず、淡い面と短い語で示す。
 
-- `?` opens a keyboard cheat sheet; the toolbar also has a `?` button.
-- Every icon-only control has a tooltip with its chord; the inspector segments show their
-  chords in tooltips rather than inline text.
-- The `+` in the tab strip is now a magnifier with `Ctrl+P`; the sidebar has exactly one
-  new-page action (the header `+` with `Ctrl+N`).
-- `Ctrl+\` toggles the library; `Ctrl+3` opens the outline pane.
-- The palette no longer advertises shortcuts that cannot fire while it owns the keyboard.
+### 5.4 添付
 
-### Search and the editor loop
+- 画像は本文に**インライン**で置く（キャップや枠を付けない）。幅広のものは中央カラムから左右に広げてよい。
+- クリックで**全画面拡大**（`Esc` で閉じる）。
+- 挿入は **`Ctrl+V` の貼り付け**と**ドラッグ＆ドロップ**を主導線とする。
+- **ファイル名は平常時は出さない**。画像にホバーしたときだけ、画像の内側（左下）に控えめにオーバーレイする。
+- 原本が未到着のときは、ファイル名と再読み込みのアイコンだけを静かに出す。
 
-- Search highlights the matched bytes in result titles and excerpts; the query stays in the
-  input and `--query` makes this reproducible in snapshots.
-- While Neovide is attached, a 2s watcher compares the active page revision and refreshes
-  the workspace in place without resetting the reader.s scroll. Failures do not overwrite
-  the page; closing the editor stops the watcher.
+### 5.5 Interpreter（`![provider(...)]`）
 
-### Navigation and command surfaces
+- 埋め込みと同系統の**静かな枠**にする。上にプロバイダ名と種別、本体に結果、操作は**再実行とメニューのアイコンのみ**。下端は閉じ線だけ。
+- エラーと未接続も**強調色を使わず静かに1行**で示し、再実行のアイコンだけを置く。
 
-- Toolbar: breadcrumb, centred search field, Neovide status, inspector and outline toggles,
-  shortcut help.
-- Sidebar: pinned header, no footer; the page list scrolls the full height, tags are capped
-  at six, and the duplicate "recent" section is gone. There is one new-page action.
-- Tab clicks, wiki links to an already-open page and back/forward now actually switch the
-  article. The bug was that the article read `active` untracked while only `tabs` was
-  reactive.
-- Each tab keeps its own scroll offset and active heading, and the tab list/active tab is
-  restored from the cache on the next launch. Switching, closing, deleting or refreshing
-  restores that reading position; tab clicks no longer pollute back/forward history.
-- `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle tabs and draw a focus ring on the active tab. `Ctrl+3`
-  focuses the outline rail; arrows move the active heading and Enter jumps. Space /
-  PageUp / PageDown / arrows scroll the article without a pointer.
-- Tabs are quieter pills; the "Ctrl+W 閉じる" hint is removed and the tab-strip button is
-  a quick-open magnifier with a tooltip.
-- Palette: 640 px, 14 px input, selected row uses the muted accent, results show excerpts,
-  and the list scrolls instead of growing past the window.
-- The status bar has one source statement on the left and one clickable Neovide state on
-  the right; it no longer claims "read-only" and "not connected" at the same time.
-- The header drops the decorative eyebrow, word count and comma-separated tag run.
-- Empty pages show a `Neovide で書き始める` card instead of a blank article; a wiki with no
-  pages gets a real welcome state instead of fixtures or an impossible placeholder. Loose
-  `!` fences remain visible as code until converted; `id:` and `#fragment` wiki links
-  resolve; aliases and a clickable backlink count are surfaced in the property panel.
+## 6. ホーム（`Ctrl+T` の一時タブ）
 
-## Snapshot commands
+固定のホームタブを置かない。`Ctrl+T` で一時的に開き、ページを開くとそのタブごと上書きされる。
 
-`wiki-gui` renders any of these states offscreen for documentation and review:
+- **全幅6列の正方形寄りカード**（220×176、列間16px、行間12px、左右20px）。幅が狭いときは列数が減る。
+- カードの規則: **タイトルを最上部**に置き、SemiBold ＋ `colors.text`。本文の抜粋は 11.5px で4〜5行、**下端はカード面の色へ自然にフェード**する（4行は無傷、5行目だけが消える）。画像を持つページは**タイトル → 画像 → 抜粋**の順でサムネイルを出す。空ページはタイトルのみ。長いタイトルは2行まで。
+- 並び替えは**アイコンのみの3ボタン**（更新順・リンクが多い順・孤立ページ）。ラベルは出さず、選択中のものだけ面で示す。
+- 定期ノートへの入口・新規作成・`Ctrl+K` はアイコンで置く。件数は出さない。
+
+## 7. コマンドパレット（`Ctrl+K`）
+
+- 幅 680px の中央パネル。**1本のリスト**にし、「ページ」「本文」のようなセクション分けをしない。
+- **タイトルは常に SemiBold ＋ `colors.text`**、抜粋は一段落とした `colors.text-muted`。一致箇所だけ `colors.accent` にする（一致の位置でタイトルの明暗が反転しない）。
+- 空入力のときは **Frecency 順**（頻度×直近、現在のページに依存しない）。末尾に**日付タイトルのデイリー行**（例 `2026-12-21`）と `Ctrl+D` を置く。
+- 作成の行（`『X』を作る`、`Ctrl+Enter`）は、**入力語と完全一致するページが無いときだけ**出す。
+- **設定は常時表示しない**。「設定」と検索したときだけコマンドとして現れる。
+- 見出しジャンプ: `#` を入力する（または `Ctrl+Shift+O`）と現在のページの見出しが候補に出て、選ぶとその見出しへ移動する。**常設の目次を置かない代わり**の移動手段である。
+- 検索結果の専用画面は作らない。このパネル内で完結させる。
+
+## 8. 本文下のリンク・2-hop 領域
+
+リンク・バックリンク・2-hop の居場所は**本文の直下に一本化**する。右のインスペクタや下部シェルフには分けない。
+
+- ホームと同じ**全幅6列のカードグリッド**にする。
+- **直リンクとバックリンクを区別せずフラットに並べる**（矢印も見出しも付けない）。相互リンクは1枚のカードに統合する。
+- **2-hop は経由元ごとに1行**とし、**1列目をタイトル専用のアンカーカード**にする。アンカーは抜粋も画像も出さず、タイトルをカード内の中央に置き、`colors.accent-quiet` の面と左端の細い `colors.accent` ガイドで通常カードと区別する。アンカー自体もクリックで経由元へ移動できる。
+- 子が6枚以上ある場合は**2行目以降へ折り返し、1列目は空ける**。
+- **重複を排除する**: 経由元として出したページは上段に出さず、上段に出したページは子に出さない。
+- 上段と 2-hop のあいだに見出しも不自然な空白も入れない。カード間のギャップはホームと同じリズムにする。
+- 本文の最終行とこの領域のあいだに**クッション**（無地の余白）を置き、その直前に 1px の区切り線を引く。執筆中の視界を妨げない。
+
+## 9. ダイアログ
+
+- **同名リンクの選択**: 候補行は**ページ名を繰り返さず**、本文の先頭で見分ける。行のクリック／`Enter` でそのまま開く（ラジオ＋確定ボタンの2段にしない）。「今後もこのページを開く」はチェックボックス1つに逃がす。並び順は**作成が古い順**（同時刻は Content ID 昇順）で、メタ情報を出さないぶん**この順序が唯一の手がかり**になる。
+- **削除の確認**: 警告アイコンは1つ。コピーは「アプリ内では復元できません」のように、削除が管理ツールへ遷移すると誤読されない文にする。対象ページ名は入力欄に見える面に入れず、素のタイトルとして出す。
+
+## 10. 視覚言語
+
+### 10.1 配色（OKLCH）
+
+設計の正本は `oklch(L% C H)` とし、Elyx ではそのまま解釈される。純黒・純白は使わない。無彩色にも極わずかな色味を載せ、色相 H を統一して調和させる（既定 H=282 の紫寄り。比較用に `hue=slate`（H=258）も登録してある）。**階層は枠線ではなく L の段差で作る。**
+
+| トークン | oklch | sRGB | 用途 |
+|---|---|---|---|
+| `canvas` | `oklch(13.5% 0.006 282)` | `#08080A` | ボードの背景 |
+| `bg` | `oklch(15.5% 0.007 282)` | `#0C0C0F` | ウィンドウ背景・本文面 |
+| `code-bg` | `oklch(19.5% 0.009 282)` | `#141419` | コード・埋め込みの本体 |
+| `surface` | `oklch(21.5% 0.011 282)` | `#18191F` | カード・表 |
+| `surface-raised` | `oklch(24.5% 0.014 282)` | `#1F2027` | チップ・アイコンボタン・ヘッダー |
+| `elevated` | `oklch(24.5% 0.014 282)` | `#1F2027` | パレット・ダイアログ・ポップオーバー |
+| `surface-hover` | `oklch(28.5% 0.020 282)` | `#282934` | ホバー・選択行 |
+| `selection` | `oklch(34% 0.040 282)` | `#34354C` | テキスト選択の面 |
+| `hairline` | `oklch(27% 0.010 282)` | `#25262B` | 区切り線 |
+| `hairline-strong` | `oklch(32% 0.013 282)` | `#323239` | インデントガイド・閉じ線 |
+| `text` | `oklch(90% 0.006 282)` | `#DDDDE2` | タイトル・本文 |
+| `text-muted` | `oklch(70% 0.010 282)` | `#9D9EA5` | 抜粋・補足 |
+| `text-faint` | `oklch(55% 0.009 282)` | `#707177` | 構文記号・控えめなアイコン |
+| `accent` | `oklch(74% 0.075 282)` | `#A3A6DA` | リンク・チェック・一致・フォーカス |
+| `accent-quiet` | `oklch(24.5% 0.030 282)` | `#1E1F2F` | アクセントの薄い面 |
+| `missing` | `oklch(63% 0.015 282)` | `#878892` | 未作成リンク |
+| `danger` | `oklch(70% 0.105 20)` | `#D88383` | 削除・異常時のみ |
+| `syntax-key` | `oklch(78% 0.090 300)` | `#C0ABE9` | コード |
+| `syntax-string` | `oklch(80% 0.090 150)` | `#94CF9F` | コード |
+| `syntax-number` | `oklch(82% 0.090 75)` | `#E7BC81` | コード |
+| `syntax-comment` | `oklch(55% 0.020 282)` | `#6F707D` | コード |
+
+コントラスト比（`bg` 上）: `text` 14.5、`text-muted` 7.3、`accent` 8.4、`danger` 7.0、`missing` 5.6、`text-faint` 4.0。本文と主要 UI は AA 4.5:1 以上。`text-faint` は構文記号と控えめなアイコン用で、本文には使わない。
+
+### 10.2 フォント
+
+- 本文・UI: **IBM Plex Sans JP**。スタイルは実在する名前だけを使う（Thin / ExtraLight / Light / Regular / Text / Medium / SemiBold / Bold）。
+- コード・等幅: **Monaspace Argon**。日付や数値は等幅にしない。
+
+### 10.3 階層の作り方
+
+- 主役（タイトル・見出し）は `colors.text` ＋ SemiBold。補足（抜粋）は `colors.text-muted` で一段小さく。三次情報は `colors.text-faint`。
+- **枠線で囲わない**。面の明度差（`bg` → `surface` → `surface-raised`）と余白で分ける。境界が要る場所だけ `hairline` を 1px。
+- 余白のリズム: セクション間は広く（24〜32px）、要素内は狭く（6〜10px）。
+- 件数・バッジ・内部用語を画面に出さない。操作はアイコンにし、**ヒットエリアは 28px 以上**（見た目は 14〜17px）。
+
+## 11. 実装の順序
+
+1. 環境: `flake.nix` の `LD_LIBRARY_PATH` に wayland を足す（現状は X11 にフォールバックしており、ネイティブ Wayland が起動しない）。
+2. 実証: `text_editor` の `LineLook` で wiki 記法の decorate と表のセル編集を動かす（W-9 の前提）。
+3. 土台: `WikiSource` の境界を切ってデータ層を移し、シェルとタブを新しい骨格で作る。
+4. 編集面: 単一ページの Live Preview と自動保存 → 表・コード → 埋め込み → 競合の取り込み。
+5. 周辺: ホーム・`Ctrl+K`・リンク領域・添付・Interpreter・ダイアログ。
+6. ギャップ: W-4（Subscribe）・W-5（添付）・W-10（1回保存）。
+
+作業項目の ID と完了条件は [roadmap.md](../../roadmap.md) を正とする。
+
+## 12. モック
+
+画面の正本は Elyx のファイルである。プロジェクトのルートはリポジトリ直下（`elyx.json`）。
 
 ```sh
-target/debug/wiki-gui --snapshot docs/assets/wiki/wiki-gui-home.png
-target/debug/wiki-gui --search --query 記録 --snapshot docs/assets/wiki/wiki-gui-search.png
-target/debug/wiki-gui --shelf --snapshot docs/assets/wiki/wiki-gui-shelf.png
-target/debug/wiki-gui --info --snapshot docs/assets/wiki/wiki-gui-info.png
-target/debug/wiki-gui --outline --snapshot docs/assets/wiki/wiki-gui-outline.png
-target/debug/wiki-gui --shortcuts --snapshot docs/assets/wiki/wiki-gui-shortcuts.png
-target/debug/wiki-gui --tab 1 --snapshot docs/assets/wiki/wiki-gui-tab2.png
-target/debug/wiki-gui --empty --snapshot docs/assets/wiki/wiki-gui-empty.png
-target/debug/wiki-gui --page "Markdown 見本" --snapshot docs/assets/wiki/wiki-gui-markdown.png
-target/debug/wiki-gui --width 1280 --height 800 --snapshot docs/assets/wiki/wiki-gui-1280.png
+elyx diagnostics                       # 全ファイルの検査
+elyx render mockups/folio-desktop/screens/editor.elyx --ref editor -o /tmp/editor.png
+elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tmp/editor-slate.png
 ```
 
-## Remaining work
+| ファイル | 内容 |
+|---|---|
+| `tokens/colors.elyx` / `tokens/colors-slate.elyx` | 配色（既定 H=282 と比較用 H=258） |
+| `tokens/type.elyx` | 文字サイズ |
+| `screens/editor.elyx` | 本文の編集面と、上端の帯の出し分け |
+| `screens/home.elyx` | `Ctrl+T` の一時ホーム |
+| `screens/palette.elyx` | `Ctrl+K`（検索・空入力・完全一致あり／なし・設定・見出しジャンプ） |
+| `screens/calendar.elyx` | 日付オーバーレイのカレンダー |
+| `screens/links.elyx` | 本文下のリンク・2-hop 領域 |
+| `screens/embed.elyx` | 埋め込みの各状態（通常・メニュー・折りたたみ・フォーカス・深さ2〜4・snippet・参照不可） |
+| `screens/attachments.elyx` | 添付（インライン・ブレイクアウト・拡大・ドロップ・未到着） |
+| `screens/interpreter.elyx` | Interpreter の結果・エラー・未接続 |
+| `screens/inspector.elyx` | `Ctrl+I` のポップアップ |
+| `screens/dialogs.elyx` | 同名リンクの選択・削除の確認 |
+| `screens/selection.elyx` | auto-surround の before/after |
+| `assets/icons/*.svg` | アイコン（`asset` の `fill` で着色する） |
 
-Implementation gaps and known limits are in [status.md](status.md#3-desktop-gui).
+## 13. 参照
+
+- 要件: [requirements.md](requirements.md) §8・§9
+- 本文バッファ: [text-buffer.md](text-buffer.md)
+- 合成編集の現状整理: [composition.md](composition.md)
+- Android の共通規則: [android-design.md](android-design.md) §10–§13
+- 実装状況: [status.md](status.md)
+- 計画と決定: [roadmap.md](../../roadmap.md)

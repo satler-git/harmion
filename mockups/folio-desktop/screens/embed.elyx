@@ -1,0 +1,1873 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/chevron-down.svg" as iconChevronDown
+import "../assets/icons/copy.svg" as iconCopy
+import "../assets/icons/fold.svg" as iconFold
+import "../assets/icons/external.svg" as iconExternal
+import "../assets/icons/dots.svg" as iconDots
+import "../assets/icons/pencil.svg" as iconPencil
+import "../assets/icons/unlink.svg" as iconUnlink
+import "../assets/icons/link.svg" as iconLink
+import "../assets/icons/alert.svg" as iconAlert
+import "../assets/icons/check.svg" as iconCheck
+
+// 埋め込み（![[...]] と ! フェンス）の各状態。各面は 1440px 幅のウィンドウ断片で、本文カラムは editor.elyx と同じ中央 800px に置く。
+// 種類の見分け: 埋め込みは上キャップ（surface-raised の面）と下端の閉じ線で挟む。コード（! フェンス）はキャップも閉じ線も持たず、code-bg の面に言語ラベルと行番号だけを置く。
+// 下端はキャップにしない。囲みの終端は 1px の閉じ線（hairline-strong）だけで示し、ボタンの行を置かない。折りたたみは上キャップ左端のトグルに一本化する。
+// ラベルはスニペットの形式・言語（ledger / rust）だけ。通常のページ埋め込みにはラベルを出さない。
+stateNormal = frame {
+  doc: "通常: 上キャップ（開閉・タイトル・種類・開く・メニュー）＋本体＋下端の閉じ線。折りたたみは上キャップ左端のトグルだけ。操作はアイコンで、ヒットエリアは 28px。",
+  left: 280px,
+  top: 0px,
+  width: 1440px,
+  height: 240px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: normalEmbed,
+
+  normalEmbed = frame {
+    left: 320px,
+    top: 40px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    corner-radius: 10px,
+    overflow: .clip,
+    children: [normalTop, normalBody, normalBottomLine],
+
+    normalTop = frame {
+      width: 100%,
+      height: 40px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      padding: [0px, 8px],
+      children: [normalTopLeft, normalTopRight],
+
+      normalTopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [normalFoldButton, normalTitle, normalKind],
+
+        normalFoldButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: normalFoldIcon,
+
+          normalFoldIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconChevronDown
+          }
+        }
+
+        normalTitle = text {
+          fill: colorTokens.colors.text,
+          contents: "買い物ジャーナル",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold",
+          line-height: 1.4
+        }
+
+        normalKind = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "ledger",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      normalTopRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [normalOpenButton, normalMoreButton],
+
+        normalOpenButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: normalOpenIcon,
+
+          normalOpenIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconExternal
+          }
+        }
+
+        normalMoreButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: normalMoreIcon,
+
+          normalMoreIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconDots
+          }
+        }
+      }
+    }
+
+    normalBody = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 6px}},
+      fill: colorTokens.colors.surface,
+      padding: [12px, 14px],
+      children: [normalLine1, normalLine2, normalLine3],
+
+      normalLine1 = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "2026-11-16 * 買い物    支出:食費    1,200 JPY",
+        font-size: 12,
+        font-family: "Monaspace Argon"
+      }
+
+      normalLine2 = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "2026-11-17 * 電車      支出:交通      420 JPY",
+        font-size: 12,
+        font-family: "Monaspace Argon"
+      }
+
+      normalLine3 = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "2026-11-20 * 家賃      支出:住居   98,000 JPY",
+        font-size: 12,
+        font-family: "Monaspace Argon"
+      }
+    }
+
+    // 下端は囲みの終端を示す閉じ線だけ。ボタンの行は置かない。
+    normalBottomLine = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline-strong
+    }
+  }
+}
+
+stateMenu = frame {
+  doc: "上キャップの「…」を開いた状態。項目は編集・ページで開く・リンク解除。折りたたみは上キャップ左端のトグルに一本化する。",
+  left: 2020px,
+  top: 0px,
+  width: 1440px,
+  height: 250px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [menuEmbed, capMenu],
+
+  menuEmbed = frame {
+    left: 320px,
+    top: 40px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    corner-radius: 10px,
+    overflow: .clip,
+    children: [menuTop, menuBody, menuBottomLine],
+
+    menuTop = frame {
+      width: 100%,
+      height: 40px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      padding: [0px, 8px],
+      children: [menuTopLeft, menuTopRight],
+
+      menuTopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [menuFoldButton, menuTitle, menuKind],
+
+        menuFoldButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: menuFoldIcon,
+
+          menuFoldIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconChevronDown
+          }
+        }
+
+        menuTitle = text {
+          fill: colorTokens.colors.text,
+          contents: "買い物ジャーナル",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold",
+          line-height: 1.4
+        }
+
+        menuKind = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "ledger",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      menuTopRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [menuOpenButton, menuMoreButton],
+
+        menuOpenButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: menuOpenIcon,
+
+          menuOpenIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconExternal
+          }
+        }
+
+        // メニューを開いているボタン。押下中の面を出す。
+        menuMoreButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          fill: colorTokens.colors.surface-hover,
+          corner-radius: 6px,
+          children: menuMoreIcon,
+
+          menuMoreIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text,
+            contents: iconDots
+          }
+        }
+      }
+    }
+
+    menuBody = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 6px}},
+      fill: colorTokens.colors.surface,
+      padding: [12px, 14px],
+      children: [menuLine1, menuLine2, menuLine3],
+
+      menuLine1 = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "2026-11-16 * 買い物    支出:食費    1,200 JPY",
+        font-size: 12,
+        font-family: "Monaspace Argon"
+      }
+
+      menuLine2 = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "2026-11-17 * 電車      支出:交通      420 JPY",
+        font-size: 12,
+        font-family: "Monaspace Argon"
+      }
+
+      menuLine3 = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "2026-11-20 * 家賃      支出:住居   98,000 JPY",
+        font-size: 12,
+        font-family: "Monaspace Argon"
+      }
+    }
+
+    menuBottomLine = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline-strong
+    }
+  }
+
+  // 上キャップの「…」から開く操作。ソースを開くは無い。
+  capMenu = frame {
+    left: 930px,
+    top: 74px,
+    width: 184px,
+    layout: {stack: {direction: .column}},
+    fill: colorTokens.colors.surface-raised,
+    border: colorTokens.colors.hairline,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 50.1961%),
+        offset: point(0px, 8px),
+        blur-radius: 16px
+      }
+    },
+    corner-radius: 8px,
+    padding: 4px,
+    children: [menuEdit, menuOpenItem, menuUnlinkItem],
+
+    menuEdit = frame {
+      width: 100%,
+      height: 32px,
+      layout: {stack: {align-items: .center, item-gap: 8px}},
+      fill: colorTokens.colors.surface-hover,
+      corner-radius: 6px,
+      padding: [0px, 8px],
+      children: [menuEditIcon, menuEditLabel],
+
+      menuEditIcon = asset {
+        width: 14px,
+        height: 14px,
+        fill: colorTokens.colors.text-muted,
+        contents: iconPencil
+      }
+
+      menuEditLabel = text {
+        fill: colorTokens.colors.text,
+        contents: "編集",
+        font-size: typeScale.typeScale.small
+      }
+    }
+
+    menuOpenItem = frame {
+      width: 100%,
+      height: 32px,
+      layout: {stack: {align-items: .center, item-gap: 8px}},
+      corner-radius: 6px,
+      padding: [0px, 8px],
+      children: [menuOpenItemIcon, menuOpenItemLabel],
+
+      menuOpenItemIcon = asset {
+        width: 14px,
+        height: 14px,
+        fill: colorTokens.colors.text-muted,
+        contents: iconExternal
+      }
+
+      menuOpenItemLabel = text {
+        fill: colorTokens.colors.text,
+        contents: "ページで開く",
+        font-size: typeScale.typeScale.small
+      }
+    }
+
+    menuUnlinkItem = frame {
+      width: 100%,
+      height: 32px,
+      layout: {stack: {align-items: .center, item-gap: 8px}},
+      corner-radius: 6px,
+      padding: [0px, 8px],
+      children: [menuUnlinkIcon, menuUnlinkLabel],
+
+      menuUnlinkIcon = asset {
+        width: 14px,
+        height: 14px,
+        fill: colorTokens.colors.text-muted,
+        contents: iconUnlink
+      }
+
+      menuUnlinkLabel = text {
+        fill: colorTokens.colors.text,
+        contents: "リンク解除",
+        font-size: typeScale.typeScale.small
+      }
+    }
+  }
+}
+
+stateCollapsed = frame {
+  doc: "折りたたみ: タイトル行の1行だけ。左端のトグルで開き、右端に開くアイコンとメニューの両方を残す。プレビューの行は置かない。",
+  left: 280px,
+  top: 320px,
+  width: 1440px,
+  height: 120px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: collapsedEmbed,
+
+  collapsedEmbed = frame {
+    left: 320px,
+    top: 40px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    corner-radius: 10px,
+    overflow: .clip,
+    children: collapsedTop,
+
+    collapsedTop = frame {
+      width: 100%,
+      height: 40px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      padding: [0px, 8px],
+      children: [collapsedTopLeft, collapsedTopRight],
+
+      collapsedTopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [collapsedFoldButton, collapsedTitle, collapsedKind],
+
+        collapsedFoldButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: collapsedFoldIcon,
+
+          collapsedFoldIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconFold
+          }
+        }
+
+        collapsedTitle = text {
+          fill: colorTokens.colors.text,
+          contents: "買い物ジャーナル",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold",
+          line-height: 1.4
+        }
+
+        collapsedKind = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "ledger",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      collapsedTopRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [collapsedOpenButton, collapsedMoreButton],
+
+        collapsedOpenButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: collapsedOpenIcon,
+
+          collapsedOpenIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconExternal
+          }
+        }
+
+        collapsedMoreButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: collapsedMoreIcon,
+
+          collapsedMoreIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconDots
+          }
+        }
+      }
+    }
+  }
+}
+
+stateFocus = frame {
+  doc: "フォーカス中: 取り込み先をその場のページエディタで編集する。上キャップにフォーカス枠が出て、開くボタンにショートカットのヒントを添える。",
+  left: 2020px,
+  top: 330px,
+  width: 1440px,
+  height: 340px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: focusEmbed,
+
+  focusEmbed = frame {
+    left: 320px,
+    top: 40px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    corner-radius: 10px,
+    overflow: .clip,
+    children: [focusTop, focusBody, focusBottomLine],
+
+    // フォーカスは上キャップの枠で示す。埋め込み全体は囲わない。
+    focusTop = frame {
+      width: 100%,
+      height: 40px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      border: {color: colorTokens.colors.accent, width: 1.5px},
+      padding: [0px, 8px],
+      children: [focusTopLeft, focusTopRight],
+
+      focusTopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [focusFoldButton, focusTitle, focusKind],
+
+        focusFoldButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: focusFoldIcon,
+
+          focusFoldIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconChevronDown
+          }
+        }
+
+        focusTitle = text {
+          fill: colorTokens.colors.text,
+          contents: "買い物ジャーナル",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold",
+          line-height: 1.4
+        }
+
+        focusKind = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "ledger",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      focusTopRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [
+          focusOpenKey,
+          focusOpenButton,
+          focusDoneKey,
+          focusDoneButton,
+          focusMoreButton
+        ],
+
+        // 開くボタンの隣に、効くキーを添える。
+        focusOpenKey = frame {
+          height: 20px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          fill: colorTokens.colors.surface-hover,
+          border: colorTokens.colors.hairline-strong,
+          corner-radius: 4px,
+          padding: [0px, 6px],
+          children: focusOpenKeyText,
+
+          focusOpenKeyText = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "Ctrl+E",
+            font-size: 11,
+            font-family: "Monaspace Argon"
+          }
+        }
+
+        focusOpenButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: focusOpenIcon,
+
+          focusOpenIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconExternal
+          }
+        }
+
+        // 編集を終える。下端にボタンの行を置かないため、上キャップに集める。
+        focusDoneKey = frame {
+          height: 20px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          fill: colorTokens.colors.surface-hover,
+          border: colorTokens.colors.hairline-strong,
+          corner-radius: 4px,
+          padding: [0px, 6px],
+          children: focusDoneKeyText,
+
+          focusDoneKeyText = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "Esc",
+            font-size: 11,
+            font-family: "Monaspace Argon"
+          }
+        }
+
+        focusDoneButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          fill: colorTokens.colors.accent-quiet,
+          corner-radius: 6px,
+          children: focusDoneIcon,
+
+          focusDoneIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.accent,
+            contents: iconCheck
+          }
+        }
+
+        focusMoreButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: focusMoreIcon,
+
+          focusMoreIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconDots
+          }
+        }
+      }
+    }
+
+    // 取り込み先を通常のエディタで編集している面。カーソルは見出し行にある。
+    focusBody = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 10px}},
+      fill: colorTokens.colors.surface,
+      padding: 14px,
+      children: [focusHeadingLine, focusParagraph, focusNested],
+
+      focusHeadingLine = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [focusCaret, focusHeadingText],
+
+        focusCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        focusHeadingText = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+          contents: "## 今月の買い物",
+          font-size: typeScale.typeScale.h2
+        }
+      }
+
+      focusParagraph = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "レシートはその日のうちに記録する。",
+        font-size: typeScale.typeScale.body
+      }
+
+      focusNested = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        corner-radius: 8px,
+        overflow: .clip,
+        children: [focusNestedTop, focusNestedBody, focusNestedBottomLine],
+
+        focusNestedTop = frame {
+          width: 100%,
+          height: 28px,
+          layout: {
+            stack: {justify-content: .space-between, align-items: .center}
+          },
+          fill: colorTokens.colors.surface-raised,
+          padding: [0px, 8px],
+          children: [focusNestedTopLeft, focusNestedTopRight],
+
+          focusNestedTopLeft = frame {
+            height: 28px,
+            layout: {stack: {align-items: .center, item-gap: 6px}},
+            children: [focusNestedFoldButton, focusNestedTitle],
+
+            focusNestedFoldButton = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: focusNestedFoldIcon,
+
+              focusNestedFoldIcon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconChevronDown
+              }
+            }
+
+            focusNestedTitle = text {
+              fill: colorTokens.colors.text,
+              contents: "持ち物リスト",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          focusNestedTopRight = frame {
+            height: 28px,
+            layout: {stack: {align-items: .center, item-gap: 2px}},
+            children: [focusNestedOpenButton, focusNestedMoreButton],
+
+            focusNestedOpenButton = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: focusNestedOpenIcon,
+
+              focusNestedOpenIcon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconExternal
+              }
+            }
+
+            focusNestedMoreButton = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: focusNestedMoreIcon,
+
+              focusNestedMoreIcon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconDots
+              }
+            }
+          }
+        }
+
+        focusNestedBody = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 4px}},
+          fill: colorTokens.colors.surface,
+          padding: [10px, 12px],
+          children: [focusNestedLine1, focusNestedLine2],
+
+          focusNestedLine1 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "歯ブラシ / 洗顔 / タオル",
+            font-size: typeScale.typeScale.small
+          }
+
+          focusNestedLine2 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "充電器と予備の電池",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        focusNestedBottomLine = frame {
+          width: 100%,
+          height: 1px,
+          fill: colorTokens.colors.hairline-strong
+        }
+      }
+    }
+
+    focusBottomLine = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline-strong
+    }
+  }
+}
+
+stateDepth2 = frame {
+  doc: "深さ2の入れ子: 本体の中にもう1段キャップが出る。",
+  left: 280px,
+  top: 550px,
+  width: 1440px,
+  height: 300px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: nestedEmbed,
+
+  nestedEmbed = frame {
+    left: 320px,
+    top: 40px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    corner-radius: 10px,
+    overflow: .clip,
+    children: [nestedTop, nestedBody, nestedBottomLine],
+
+    nestedTop = frame {
+      width: 100%,
+      height: 40px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      padding: [0px, 8px],
+      children: [nestedTopLeft, nestedTopRight],
+
+      nestedTopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [nestedFoldButton, nestedTitle],
+
+        nestedFoldButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: nestedFoldIcon,
+
+          nestedFoldIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconChevronDown
+          }
+        }
+
+        nestedTitle = text {
+          fill: colorTokens.colors.text,
+          contents: "旅行の記録",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold",
+          line-height: 1.4
+        }
+      }
+
+      nestedTopRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [nestedOpenButton, nestedMoreButton],
+
+        nestedOpenButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: nestedOpenIcon,
+
+          nestedOpenIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconExternal
+          }
+        }
+
+        nestedMoreButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: nestedMoreIcon,
+
+          nestedMoreIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconDots
+          }
+        }
+      }
+    }
+
+    nestedBody = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 10px}},
+      fill: colorTokens.colors.surface,
+      padding: 12px,
+      children: [nestedIntro, innerEmbed],
+
+      nestedIntro = text {
+        width: 100%,
+        fill: colorTokens.colors.text-muted,
+        contents: "持ち物は別のページにまとめてある。",
+        font-size: typeScale.typeScale.small
+      }
+
+      innerEmbed = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        corner-radius: 8px,
+        overflow: .clip,
+        children: [innerTop, innerBody, innerBottomLine],
+
+        innerTop = frame {
+          width: 100%,
+          height: 28px,
+          layout: {
+            stack: {justify-content: .space-between, align-items: .center}
+          },
+          fill: colorTokens.colors.surface-raised,
+          padding: [0px, 8px],
+          children: [innerTopLeft, innerTopRight],
+
+          innerTopLeft = frame {
+            height: 28px,
+            layout: {stack: {align-items: .center, item-gap: 6px}},
+            children: [innerFoldButton, innerTitle],
+
+            innerFoldButton = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: innerFoldIcon,
+
+              innerFoldIcon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconChevronDown
+              }
+            }
+
+            innerTitle = text {
+              fill: colorTokens.colors.text,
+              contents: "持ち物リスト",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          innerTopRight = frame {
+            height: 28px,
+            layout: {stack: {align-items: .center, item-gap: 2px}},
+            children: [innerOpenButton, innerMoreButton],
+
+            innerOpenButton = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: innerOpenIcon,
+
+              innerOpenIcon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconExternal
+              }
+            }
+
+            innerMoreButton = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: innerMoreIcon,
+
+              innerMoreIcon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconDots
+              }
+            }
+          }
+        }
+
+        innerBody = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 4px}},
+          fill: colorTokens.colors.surface,
+          padding: [10px, 12px],
+          children: [innerLine1, innerLine2],
+
+          innerLine1 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "歯ブラシ / 洗顔 / タオル",
+            font-size: typeScale.typeScale.small
+          }
+
+          innerLine2 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "充電器と予備の電池",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        innerBottomLine = frame {
+          width: 100%,
+          height: 1px,
+          fill: colorTokens.colors.hairline-strong
+        }
+      }
+    }
+
+    nestedBottomLine = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline-strong
+    }
+  }
+}
+
+stateSnippet = frame {
+  doc: "! フェンス: キャップを持たないコード面。言語ラベル・行番号・コピーだけを置き、埋め込みとは見た目を分ける。",
+  left: 2020px,
+  top: 750px,
+  width: 1440px,
+  height: 210px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: snippetEmbed,
+
+  snippetEmbed = frame {
+    left: 320px,
+    top: 40px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    fill: colorTokens.colors.code-bg,
+    corner-radius: 10px,
+    overflow: .clip,
+    children: [snippetHead, snippetBody],
+
+    snippetHead = frame {
+      width: 100%,
+      height: 30px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      padding: [0px, 8px],
+      children: [snippetHeadLeft, snippetHeadRight],
+
+      snippetHeadLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [snippetFoldButton, snippetLang],
+
+        snippetFoldButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: snippetFoldIcon,
+
+          snippetFoldIcon = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconChevronDown
+          }
+        }
+
+        snippetLang = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "rust",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      snippetHeadRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [snippetCopyButton, snippetMoreButton],
+
+        snippetCopyButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: snippetCopyIcon,
+
+          snippetCopyIcon = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconCopy
+          }
+        }
+
+        snippetMoreButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: snippetMoreIcon,
+
+          snippetMoreIcon = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconDots
+          }
+        }
+      }
+    }
+
+    snippetBody = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 3px}},
+      padding: [0px, 14px, 14px],
+      children: [snippetLine1, snippetLine2, snippetLine3],
+
+      snippetLine1 = frame {
+        width: 100%,
+        height: 18px,
+        layout: {stack: {align-items: .center, item-gap: 14px}},
+        children: [snippetNum1, snippetText1],
+
+        snippetNum1 = text {
+          width: 12px,
+          fill: colorTokens.colors.text-faint,
+          contents: "1",
+          font-size: 12,
+          font-family: "Monaspace Argon"
+        }
+
+        snippetText1 = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "fn total(journal: &str) -> i64 {",
+          font-size: 12.5,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      snippetLine2 = frame {
+        width: 100%,
+        height: 18px,
+        layout: {stack: {align-items: .center, item-gap: 14px}},
+        children: [snippetNum2, snippetText2],
+
+        snippetNum2 = text {
+          width: 12px,
+          fill: colorTokens.colors.text-faint,
+          contents: "2",
+          font-size: 12,
+          font-family: "Monaspace Argon"
+        }
+
+        snippetText2 = text {
+          fill: colorTokens.colors.text-muted,
+          subrange: {range: [4, 20], fill: colorTokens.colors.syntax-key},
+          contents: "    hledger::parse(journal).total()",
+          font-size: 12.5,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      snippetLine3 = frame {
+        width: 100%,
+        height: 18px,
+        layout: {stack: {align-items: .center, item-gap: 14px}},
+        children: [snippetNum3, snippetText3],
+
+        snippetNum3 = text {
+          width: 12px,
+          fill: colorTokens.colors.text-faint,
+          contents: "3",
+          font-size: 12,
+          font-family: "Monaspace Argon"
+        }
+
+        snippetText3 = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "}",
+          font-size: 12.5,
+          font-family: "Monaspace Argon"
+        }
+      }
+    }
+  }
+}
+
+stateDepth3 = frame {
+  doc: "深さ3: 読み取り専用。キャップに開くだけを出し、折りたたみは置かない。",
+  left: 280px,
+  top: 930px,
+  width: 1440px,
+  height: 360px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: embedDepth1,
+
+  embedDepth1 = frame {
+    left: 320px,
+    top: 40px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    corner-radius: 10px,
+    overflow: .clip,
+    children: [capDepth1Top, bodyDepth1, capDepth1BottomLine],
+
+    capDepth1Top = frame {
+      width: 100%,
+      height: 40px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      padding: [0px, 8px],
+      children: [capDepth1TopLeft, capDepth1TopRight],
+
+      capDepth1TopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [foldDepth1Button, titleDepth1],
+
+        foldDepth1Button = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: foldDepth1Icon,
+
+          foldDepth1Icon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconChevronDown
+          }
+        }
+
+        titleDepth1 = text {
+          fill: colorTokens.colors.text,
+          contents: "旅行の記録",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold",
+          line-height: 1.4
+        }
+      }
+
+      capDepth1TopRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [openDepth1Button, moreDepth1Button],
+
+        openDepth1Button = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: openDepth1Icon,
+
+          openDepth1Icon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconExternal
+          }
+        }
+
+        moreDepth1Button = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: moreDepth1Icon,
+
+          moreDepth1Icon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconDots
+          }
+        }
+      }
+    }
+
+    bodyDepth1 = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      fill: colorTokens.colors.surface,
+      padding: 12px,
+      children: shellDepth2,
+
+      shellDepth2 = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        corner-radius: 8px,
+        overflow: .clip,
+        children: [capDepth2Top, bodyDepth2, capDepth2BottomLine],
+
+        capDepth2Top = frame {
+          width: 100%,
+          height: 28px,
+          layout: {
+            stack: {justify-content: .space-between, align-items: .center}
+          },
+          fill: colorTokens.colors.surface-raised,
+          padding: [0px, 8px],
+          children: [capDepth2TopLeft, capDepth2TopRight],
+
+          capDepth2TopLeft = frame {
+            height: 28px,
+            layout: {stack: {align-items: .center, item-gap: 6px}},
+            children: [foldDepth2Button, titleDepth2],
+
+            foldDepth2Button = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: foldDepth2Icon,
+
+              foldDepth2Icon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconChevronDown
+              }
+            }
+
+            titleDepth2 = text {
+              fill: colorTokens.colors.text,
+              contents: "持ち物リスト",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          capDepth2TopRight = frame {
+            height: 28px,
+            layout: {stack: {align-items: .center, item-gap: 2px}},
+            children: [openDepth2Button, moreDepth2Button],
+
+            openDepth2Button = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: openDepth2Icon,
+
+              openDepth2Icon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconExternal
+              }
+            }
+
+            moreDepth2Button = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: moreDepth2Icon,
+
+              moreDepth2Icon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconDots
+              }
+            }
+          }
+        }
+
+        bodyDepth2 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          fill: colorTokens.colors.surface,
+          padding: 12px,
+          children: shellDepth3,
+
+          // 深さ3。操作の無いキャップだけが出る。
+          shellDepth3 = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            corner-radius: 8px,
+            overflow: .clip,
+            children: [capDepth3Top, bodyDepth3, capDepth3BottomLine],
+
+            capDepth3Top = frame {
+              width: 100%,
+              height: 28px,
+              layout: {
+                stack: {justify-content: .space-between, align-items: .center}
+              },
+              fill: colorTokens.colors.surface-raised,
+              padding: [0px, 8px],
+              children: [capDepth3TopLeft, openDepth3Button],
+
+              capDepth3TopLeft = frame {
+                height: 28px,
+                layout: {stack: {align-items: .center, item-gap: 6px}},
+                children: [foldDepth3Space, titleDepth3],
+
+                // 折りたたむ中身が無いので、シェブロンのぶんだけ空けてタイトルの位置を揃える。
+                foldDepth3Space = frame {
+                  width: 28px,
+                  height: 28px
+                }
+
+                titleDepth3 = text {
+                  fill: colorTokens.colors.text-muted,
+                  contents: "洗面用具",
+                  font-size: typeScale.typeScale.small,
+                  font-style: "SemiBold",
+                  line-height: 1.4
+                }
+              }
+
+              openDepth3Button = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: openDepth3Icon,
+
+                openDepth3Icon = asset {
+                  width: 14px,
+                  height: 14px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconExternal
+                }
+              }
+            }
+
+            bodyDepth3 = frame {
+              width: 100%,
+              layout: {stack: {direction: .column, item-gap: 4px}},
+              fill: colorTokens.colors.surface,
+              padding: [10px, 12px],
+              children: [lineDepth3a, lineDepth3b],
+
+              lineDepth3a = text {
+                fill: colorTokens.colors.text-muted,
+                contents: "歯ブラシ / 洗顔 / タオル",
+                font-size: typeScale.typeScale.small
+              }
+
+              lineDepth3b = text {
+                fill: colorTokens.colors.text-muted,
+                contents: "コンタクトの洗浄液",
+                font-size: typeScale.typeScale.small
+              }
+            }
+
+            capDepth3BottomLine = frame {
+              width: 100%,
+              height: 1px,
+              fill: colorTokens.colors.hairline-strong
+            }
+          }
+        }
+
+        capDepth2BottomLine = frame {
+          width: 100%,
+          height: 1px,
+          fill: colorTokens.colors.hairline-strong
+        }
+      }
+    }
+
+    capDepth1BottomLine = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline-strong
+    }
+  }
+}
+
+stateDepth4 = frame {
+  doc: "深さ4以上: 構文上は ![[...]] でも、表示は通常のリンク [[...]] と同じ扱いにフォールバックする。埋め込み由来の控えめな印だけを添え、警告の色もアイコンも枠も使わない。",
+  left: 2020px,
+  top: 1040px,
+  width: 1440px,
+  height: 360px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: embedTooDeep,
+
+  embedTooDeep = frame {
+    left: 320px,
+    top: 40px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    corner-radius: 10px,
+    overflow: .clip,
+    children: [deep1Top, deep1Body, deep1BottomLine],
+
+    deep1Top = frame {
+      width: 100%,
+      height: 40px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      padding: [0px, 8px],
+      children: [deep1TopLeft, deep1TopRight],
+
+      deep1TopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [deep1FoldButton, deep1Title],
+
+        deep1FoldButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: deep1FoldIcon,
+
+          deep1FoldIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconChevronDown
+          }
+        }
+
+        deep1Title = text {
+          fill: colorTokens.colors.text,
+          contents: "旅行の記録",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold",
+          line-height: 1.4
+        }
+      }
+
+      deep1TopRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [deep1OpenButton, deep1MoreButton],
+
+        deep1OpenButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: deep1OpenIcon,
+
+          deep1OpenIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconExternal
+          }
+        }
+
+        deep1MoreButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: deep1MoreIcon,
+
+          deep1MoreIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconDots
+          }
+        }
+      }
+    }
+
+    deep1Body = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      fill: colorTokens.colors.surface,
+      padding: 12px,
+      children: deep2Shell,
+
+      deep2Shell = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        corner-radius: 8px,
+        overflow: .clip,
+        children: [deep2Top, deep2Body, deep2BottomLine],
+
+        deep2Top = frame {
+          width: 100%,
+          height: 28px,
+          layout: {
+            stack: {justify-content: .space-between, align-items: .center}
+          },
+          fill: colorTokens.colors.surface-raised,
+          padding: [0px, 8px],
+          children: [deep2TopLeft, deep2TopRight],
+
+          deep2TopLeft = frame {
+            height: 28px,
+            layout: {stack: {align-items: .center, item-gap: 6px}},
+            children: [deep2FoldButton, deep2Title],
+
+            deep2FoldButton = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: deep2FoldIcon,
+
+              deep2FoldIcon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconChevronDown
+              }
+            }
+
+            deep2Title = text {
+              fill: colorTokens.colors.text,
+              contents: "持ち物リスト",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          deep2TopRight = frame {
+            height: 28px,
+            layout: {stack: {align-items: .center, item-gap: 2px}},
+            children: [deep2OpenButton, deep2MoreButton],
+
+            deep2OpenButton = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: deep2OpenIcon,
+
+              deep2OpenIcon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconExternal
+              }
+            }
+
+            deep2MoreButton = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              corner-radius: 6px,
+              children: deep2MoreIcon,
+
+              deep2MoreIcon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconDots
+              }
+            }
+          }
+        }
+
+        deep2Body = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          fill: colorTokens.colors.surface,
+          padding: 12px,
+          children: deep3Shell,
+
+          deep3Shell = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            corner-radius: 8px,
+            overflow: .clip,
+            children: [deep3Top, deep3Body, deep3BottomLine],
+
+            deep3Top = frame {
+              width: 100%,
+              height: 28px,
+              layout: {
+                stack: {justify-content: .space-between, align-items: .center}
+              },
+              fill: colorTokens.colors.surface-raised,
+              padding: [0px, 8px],
+              children: [deep3TopLeft, deep3OpenButton],
+
+              deep3TopLeft = frame {
+                height: 28px,
+                layout: {stack: {align-items: .center, item-gap: 6px}},
+                children: [deep3FoldSpace, deep3Title],
+
+                deep3FoldSpace = frame {
+                  width: 28px,
+                  height: 28px
+                }
+
+                deep3Title = text {
+                  fill: colorTokens.colors.text-muted,
+                  contents: "洗面用具",
+                  font-size: typeScale.typeScale.small,
+                  font-style: "SemiBold",
+                  line-height: 1.4
+                }
+              }
+
+              deep3OpenButton = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: deep3OpenIcon,
+
+                deep3OpenIcon = asset {
+                  width: 14px,
+                  height: 14px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconExternal
+                }
+              }
+            }
+
+            // 深さ4以上。構文上は ![[...]] でも、通常のリンク行として描く。
+            deep3Body = frame {
+              width: 100%,
+              layout: {stack: {direction: .column}},
+              fill: colorTokens.colors.surface,
+              padding: 12px,
+              children: tooDeepLink,
+
+              tooDeepLink = frame {
+                width: 100%,
+                height: 24px,
+                layout: {stack: {align-items: .center, item-gap: 6px}},
+                children: [tooDeepLinkIcon, tooDeepLinkText],
+
+                // 埋め込み由来だと分かる控えめな印。警告ではない。
+                tooDeepLinkIcon = asset {
+                  width: 14px,
+                  height: 14px,
+                  fill: colorTokens.colors.text-faint,
+                  contents: iconLink
+                }
+
+                tooDeepLinkText = text {
+                  fill: colorTokens.colors.text,
+                  contents: "[[洗面用具の補充]]",
+                  font-size: typeScale.typeScale.small
+                }
+              }
+            }
+
+            deep3BottomLine = frame {
+              width: 100%,
+              height: 1px,
+              fill: colorTokens.colors.hairline-strong
+            }
+          }
+        }
+
+        deep2BottomLine = frame {
+          width: 100%,
+          height: 1px,
+          fill: colorTokens.colors.hairline-strong
+        }
+      }
+    }
+
+    deep1BottomLine = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline-strong
+    }
+  }
+}
+
+stateUnavailable = frame {
+  doc: "参照不可: 取得できない埋め込み。淡い面に小さなアイコンと短い語だけを出し、削除とは書かない。",
+  left: 280px,
+  top: 1380px,
+  width: 1440px,
+  height: 200px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: unavailableEmbed,
+
+  unavailableEmbed = frame {
+    left: 320px,
+    top: 40px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    corner-radius: 10px,
+    overflow: .clip,
+    children: [unavailableTop, unavailableBody, unavailableBottomLine],
+
+    unavailableTop = frame {
+      width: 100%,
+      height: 40px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      padding: [0px, 8px],
+      children: [unavailableTopLeft, unavailableMoreButton],
+
+      unavailableTopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [unavailableFoldSpace, unavailableTitle],
+
+        // 折りたたむ中身が無いので、シェブロンのぶんだけ空けてタイトルの位置を揃える。
+        unavailableFoldSpace = frame {
+          width: 28px,
+          height: 28px
+        }
+
+        unavailableTitle = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "見積もり",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold",
+          line-height: 1.4
+        }
+      }
+
+      unavailableMoreButton = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        corner-radius: 6px,
+        children: unavailableMoreIcon,
+
+        unavailableMoreIcon = asset {
+          width: 15px,
+          height: 15px,
+          fill: colorTokens.colors.text-faint,
+          contents: iconDots
+        }
+      }
+    }
+
+    // 淡い面に、小さなアイコンと短い語だけ。
+    unavailableBody = frame {
+      width: 100%,
+      height: 56px,
+      layout: {
+        stack: {justify-content: .center, align-items: .center, item-gap: 8px}
+      },
+      fill: colorTokens.colors.surface,
+      children: [unavailableIcon, unavailableMessage],
+
+      unavailableIcon = asset {
+        width: 15px,
+        height: 15px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconAlert
+      }
+
+      unavailableMessage = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "読み込めません",
+        font-size: typeScale.typeScale.small
+      }
+    }
+
+    unavailableBottomLine = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline-strong
+    }
+  }
+}

@@ -1,0 +1,1618 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/chevron-left.svg" as iconChevronLeft
+import "../assets/icons/chevron-right.svg" as iconChevronRight
+import "../assets/icons/calendar.svg" as iconCalendar
+import "../assets/icons/clock.svg" as iconClock
+
+calendar = frame {
+  doc: "左下の日付から開いたカレンダー。本文の上に浮かぶオーバーレイで、月の切り替えと今日への戻りを持ち、印のある日からその日のデイリーノートへ移れる。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document, scrim, monthPanel, dateOverlay],
+
+  // ---- 上端: 高さの予約だけ。タブバーも戻る/進むも + も描かない ----
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 44px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  document = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 856px,
+      layout: {stack: {direction: .column, item-gap: 16px}},
+      padding: [56px, 0px, 0px],
+      children: [title, paragraph, headingLine, listBlock],
+
+      title = text {
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        subrange: [
+          {
+            range: [7, 14],
+            font-size: 14,
+            font-family: "Monaspace Argon",
+            fill: colorTokens.colors.text-muted
+          },
+          {range: [29, 39], font-style: "SemiBold"}
+        ],
+        contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      headingLine = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [headingCaret, headingText],
+
+        headingCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        headingText = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+          contents: "## 固定費の見直し",
+          font-size: typeScale.typeScale.h2,
+          font-style: "SemiBold"
+        }
+      }
+
+      listBlock = frame {
+        width: 100%,
+        height: 92px,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        children: [guideA, listItem1, listItem2, listItem3],
+
+        guideA = frame {
+          left: 30px,
+          top: 0px,
+          width: 1px,
+          height: 92px,
+          ignore-stack: .true,
+          fill: colorTokens.colors.hairline-strong
+        }
+
+        listItem1 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot1, text1],
+
+          dot1 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot1Mark,
+
+            dot1Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text1 = text {
+            fill: colorTokens.colors.text,
+            contents: "家賃は毎月27日に引き落とされる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem2 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot2, text2],
+
+          dot2 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot2Mark,
+
+            dot2Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text2 = text {
+            fill: colorTokens.colors.text,
+            contents: "クレジットカードの締め日は月末",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem3 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          padding: [0px, 0px, 0px, 30px],
+          children: [dot3, text3],
+
+          dot3 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot3Mark,
+
+            dot3Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text3 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "引き落とし口座は三井住友",
+            font-size: typeScale.typeScale.body
+          }
+        }
+      }
+    }
+  }
+
+  scrim = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
+  }
+
+  // ---- 左下の日付の上に浮かぶ月のオーバーレイ ----
+  monthPanel = frame {
+    left: 20px,
+    bottom: 62px,
+    width: 340px,
+    height: 362px,
+    layout: {stack: {direction: .column, item-gap: 8px}},
+    fill: colorTokens.colors.surface,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 62.7451%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    overflow: .clip,
+    padding: 14px,
+    children: [
+      monthHeader,
+      weekdayRow,
+      weekRow1,
+      weekRow2,
+      weekRow3,
+      weekRow4,
+      weekRow5,
+      weekRow6
+    ],
+
+    monthHeader = frame {
+      width: 100%,
+      height: 32px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [monthNav, todayButton],
+
+      monthNav = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [prevButton, monthLabel, nextButton],
+
+        // 見た目は 14px、ヒットエリアは 28px。
+        prevButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: prevIcon,
+
+          prevIcon = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconChevronLeft
+          }
+        }
+
+        // 月はこの面の主役。太く明るく、他より一段大きく。
+        monthLabel = text {
+          fill: colorTokens.colors.text,
+          contents: "2026年12月",
+          font-size: typeScale.typeScale.h3,
+          font-style: "SemiBold"
+        }
+
+        nextButton = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: nextIcon,
+
+          nextIcon = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconChevronRight
+          }
+        }
+      }
+
+      todayButton = frame {
+        doc: "今日へ戻る。",
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        fill: colorTokens.colors.surface-raised,
+        corner-radius: 7px,
+        children: todayIcon,
+
+        todayIcon = asset {
+          width: 15px,
+          height: 15px,
+          fill: colorTokens.colors.text-muted,
+          contents: iconClock
+        }
+      }
+    }
+
+    weekdayRow = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [wd1, wd2, wd3, wd4, wd5, wd6, wd7],
+
+      wd1 = frame {
+        width: 44px,
+        height: 18px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: wd1Label,
+
+        wd1Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "日",
+          font-size: typeScale.typeScale.label
+        }
+      }
+
+      wd2 = frame {
+        width: 44px,
+        height: 18px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: wd2Label,
+
+        wd2Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "月",
+          font-size: typeScale.typeScale.label
+        }
+      }
+
+      wd3 = frame {
+        width: 44px,
+        height: 18px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: wd3Label,
+
+        wd3Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "火",
+          font-size: typeScale.typeScale.label
+        }
+      }
+
+      wd4 = frame {
+        width: 44px,
+        height: 18px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: wd4Label,
+
+        wd4Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "水",
+          font-size: typeScale.typeScale.label
+        }
+      }
+
+      wd5 = frame {
+        width: 44px,
+        height: 18px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: wd5Label,
+
+        wd5Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "木",
+          font-size: typeScale.typeScale.label
+        }
+      }
+
+      wd6 = frame {
+        width: 44px,
+        height: 18px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: wd6Label,
+
+        wd6Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "金",
+          font-size: typeScale.typeScale.label
+        }
+      }
+
+      wd7 = frame {
+        width: 44px,
+        height: 18px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: wd7Label,
+
+        wd7Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "土",
+          font-size: typeScale.typeScale.label
+        }
+      }
+    }
+
+    weekRow1 = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [d1, d2, d3, d4, d5, d6, d7],
+
+      d1 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d1Num, d1Mark],
+
+        d1Num = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "29",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d1Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d2 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d2Num, d2Mark],
+
+        d2Num = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "30",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d2Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d3 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d3Num, d3Mark],
+
+        d3Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "1",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d3Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d4 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d4Num, d4Mark],
+
+        d4Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "2",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d4Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d5 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d5Num, d5Mark],
+
+        d5Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "3",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d5Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d6 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d6Num, d6Mark],
+
+        d6Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "4",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d6Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d7 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d7Num, d7Mark],
+
+        d7Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "5",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d7Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+    }
+
+    weekRow2 = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [d8, d9, d10, d11, d12, d13, d14],
+
+      d8 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d8Num, d8Mark],
+
+        d8Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "6",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d8Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d9 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d9Num, d9Mark],
+
+        d9Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "7",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d9Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d10 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d10Num, d10Mark],
+
+        d10Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "8",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d10Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d11 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d11Num, d11Mark],
+
+        d11Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "9",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d11Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d12 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d12Num, d12Mark],
+
+        d12Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "10",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d12Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d13 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d13Num, d13Mark],
+
+        d13Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "11",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d13Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d14 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d14Num, d14Mark],
+
+        d14Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "12",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d14Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+    }
+
+    weekRow3 = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [d15, d16, d17, d18, d19, d20, d21],
+
+      d15 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d15Num, d15Mark],
+
+        d15Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "13",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d15Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d16 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d16Num, d16Mark],
+
+        d16Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "14",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d16Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d17 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d17Num, d17Mark],
+
+        d17Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "15",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d17Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d18 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d18Num, d18Mark],
+
+        d18Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "16",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d18Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d19 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d19Num, d19Mark],
+
+        d19Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "17",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d19Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d20 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d20Num, d20Mark],
+
+        d20Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "18",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d20Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d21 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d21Num, d21Mark],
+
+        d21Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "19",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d21Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+    }
+
+    weekRow4 = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [d22, d23, d24, d25, d26, d27, d28],
+
+      d22 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d22Num, d22Mark],
+
+        d22Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "20",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d22Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.text-faint,
+          corner-radius: 2px
+        }
+      }
+
+      d23 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        fill: colorTokens.colors.accent-quiet,
+        corner-radius: 7px,
+        children: [d23Num, d23Mark],
+
+        d23Num = text {
+          fill: colorTokens.colors.accent,
+          contents: "21",
+          font-size: typeScale.typeScale.tab,
+          font-style: "SemiBold"
+        }
+
+        d23Mark = frame {
+          width: 4px,
+          height: 4px,
+          fill: colorTokens.colors.accent,
+          corner-radius: 2px
+        }
+      }
+
+      d24 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d24Num, d24Mark],
+
+        d24Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "22",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d24Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d25 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d25Num, d25Mark],
+
+        d25Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "23",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d25Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d26 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d26Num, d26Mark],
+
+        d26Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "24",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d26Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d27 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d27Num, d27Mark],
+
+        d27Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "25",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d27Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d28 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d28Num, d28Mark],
+
+        d28Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "26",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d28Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+    }
+
+    weekRow5 = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [d29, d30, d31, d32, d33, d34, d35],
+
+      d29 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d29Num, d29Mark],
+
+        d29Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "27",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d29Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d30 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d30Num, d30Mark],
+
+        d30Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "28",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d30Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d31 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d31Num, d31Mark],
+
+        d31Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "29",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d31Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d32 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d32Num, d32Mark],
+
+        d32Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "30",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d32Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d33 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d33Num, d33Mark],
+
+        d33Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "31",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d33Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d34 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d34Num, d34Mark],
+
+        d34Num = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "1",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d34Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d35 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d35Num, d35Mark],
+
+        d35Num = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "2",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d35Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+    }
+
+    weekRow6 = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [d36, d37, d38, d39, d40, d41, d42],
+
+      d36 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d36Num, d36Mark],
+
+        d36Num = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "3",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d36Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d37 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d37Num, d37Mark],
+
+        d37Num = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "4",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d37Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d38 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d38Num, d38Mark],
+
+        d38Num = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "5",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d38Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d39 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d39Num, d39Mark],
+
+        d39Num = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "6",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d39Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d40 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d40Num, d40Mark],
+
+        d40Num = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "7",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d40Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d41 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d41Num, d41Mark],
+
+        d41Num = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "8",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d41Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      d42 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 2px
+          }
+        },
+        corner-radius: 7px,
+        children: [d42Num, d42Mark],
+
+        d42Num = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "9",
+          font-size: typeScale.typeScale.tab
+        }
+
+        d42Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+    }
+  }
+
+  // ---- 左下: 起点になった日付。開いている間は手前の状態にする ----
+  dateOverlay = frame {
+    left: 20px,
+    bottom: 18px,
+    height: 30px,
+    layout: {stack: {align-items: .center, item-gap: 8px}},
+    fill: colorTokens.colors.surface-raised,
+    corner-radius: 8px,
+    padding: [0px, 10px],
+    children: [dateIcon, dateText],
+
+    dateIcon = asset {
+      width: 14px,
+      height: 14px,
+      fill: colorTokens.colors.accent,
+      contents: iconCalendar
+    }
+
+    dateText = text {
+      fill: colorTokens.colors.text,
+      contents: "12月21日 (日)",
+      font-size: typeScale.typeScale.small
+    }
+  }
+}

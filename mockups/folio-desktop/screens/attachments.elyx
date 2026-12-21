@@ -1,0 +1,552 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "./editor.elyx" as editorScreen
+import "../assets/icons/close.svg" as iconClose
+import "../assets/icons/image.svg" as iconImage
+import "../assets/icons/refresh.svg" as iconRefresh
+
+// 添付画像・SVG の各状態。本文カラムは editor.elyx と同じ中央 800px（1440px 幅で左右 320px）。
+// 埋め込みブロックとは別物なので、画像はキャップも枠も持たない。
+// ファイル名は平常時は出さない（本文と紛らわしく、本文の一部に見えるため）。
+// ポインタが乗ったときだけ、画像の内側の左下に控えめな帯で重ねる。
+// 本文中の画像。カラム幅に収まり、前後の本文にはさまれている。
+attachmentInline = frame {
+  doc: "本文中の画像。カラム幅に収まり、キャップも枠も持たない。ファイル名は出さず、画像だけを置く。",
+  left: 320px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: column,
+
+  column = frame {
+    left: 320px,
+    top: 44px,
+    width: 800px,
+    height: 856px,
+    layout: {stack: {direction: .column, item-gap: 16px}},
+    padding: [56px, 0px, 0px],
+    children: [lead, inlineImage, tail],
+
+    lead = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      contents: "領収書はスマホで撮って、そのまま本文に貼っている。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
+    }
+
+    inlineImage = frame {
+      width: 100%,
+      height: 400px,
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      corner-radius: 8px,
+      children: inlinePlaceholder,
+
+      // 実画像は置けないので、面の中央に画像アイコンだけを静かに置く。
+      inlinePlaceholder = frame {
+        layout: {
+          stack: {direction: .column, align-items: .center, item-gap: 10px}
+        },
+        children: inlinePlaceholderIcon,
+
+        inlinePlaceholderIcon = asset {
+          width: 28px,
+          height: 28px,
+          fill: colorTokens.colors.text-faint,
+          contents: iconImage
+        }
+      }
+    }
+
+    tail = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      contents: "11月20日は家賃の引き落とし。金額は 98,000 円。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
+    }
+  }
+}
+
+// 本文中の画像にポインタが乗った状態。平常時と同じ構成のまま、画像の内側の
+// 左下にだけファイル名を重ねる。画像の端から 16px 内側に収める。
+attachmentInlineHover = frame {
+  doc: "本文中の画像にポインタが乗った状態。画像は動かず、内側の左下にファイル名だけが重なる。平常時はこの帯を出さない。",
+  left: 320px,
+  top: 3600px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: column,
+
+  column = frame {
+    left: 320px,
+    top: 44px,
+    width: 800px,
+    height: 856px,
+    layout: {stack: {direction: .column, item-gap: 16px}},
+    padding: [56px, 0px, 0px],
+    children: [lead, inlineImage, tail],
+
+    lead = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      contents: "領収書はスマホで撮って、そのまま本文に貼っている。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
+    }
+
+    inlineImage = frame {
+      width: 100%,
+      height: 400px,
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      corner-radius: 8px,
+      children: [inlinePlaceholder, inlineNameChip],
+
+      inlinePlaceholder = frame {
+        layout: {
+          stack: {direction: .column, align-items: .center, item-gap: 10px}
+        },
+        children: inlinePlaceholderIcon,
+
+        inlinePlaceholderIcon = asset {
+          width: 28px,
+          height: 28px,
+          fill: colorTokens.colors.text-faint,
+          contents: iconImage
+        }
+      }
+
+      // 画像の上に載る面。背景を 75% で敷き、ファイル名だけを読ませる。
+      inlineNameChip = frame {
+        left: 16px,
+        bottom: 16px,
+        height: 24px,
+        ignore-stack: .true,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        fill: {color: colorTokens.colors.bg, opacity: 0.75},
+        corner-radius: 6px,
+        padding: [0px, 8px],
+        children: inlineNameText,
+
+        inlineNameText = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "receipt-2026-11-20.png",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+    }
+
+    tail = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      contents: "11月20日は家賃の引き落とし。金額は 98,000 円。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
+    }
+  }
+}
+
+// 幅広の画像。本文カラムより左右に 80px ずつ広がる。
+attachmentBreakout = frame {
+  doc: "幅広の画像は本文カラムから左右に 80px ずつはみ出す。前後の本文はカラム幅のままで、位置関係がそのまま見える。ファイル名は出さず、画像だけを置く。",
+  left: 2160px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [breakoutLead, breakoutImage, breakoutTail],
+
+  breakoutLead = text {
+    left: 320px,
+    top: 100px,
+    width: 800px,
+    fill: colorTokens.colors.text,
+    contents: "間取りの下書きは横長なので、本文より少し広げて置いている。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  breakoutImage = frame {
+    left: 240px,
+    top: 176px,
+    width: 960px,
+    height: 500px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    fill: colorTokens.colors.surface-raised,
+    corner-radius: 8px,
+    children: breakoutPlaceholder,
+
+    breakoutPlaceholder = frame {
+      layout: {
+        stack: {direction: .column, align-items: .center, item-gap: 12px}
+      },
+      children: [breakoutPlaceholderIcon, breakoutPlaceholderSize],
+
+      breakoutPlaceholderIcon = asset {
+        width: 32px,
+        height: 32px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconImage
+      }
+
+      breakoutPlaceholderSize = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "2400 × 1250",
+        font-size: typeScale.typeScale.label,
+        font-family: "Monaspace Argon"
+      }
+    }
+  }
+
+  breakoutTail = text {
+    left: 320px,
+    top: 736px,
+    width: 800px,
+    fill: colorTokens.colors.text,
+    contents: "壁の位置はあとで測り直す。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+}
+
+// 幅広の画像にポインタが乗った状態。規則は本文中の画像と同じで、
+// 重なる位置だけ画像の左下に合わせる。
+attachmentBreakoutHover = frame {
+  doc: "幅広の画像にポインタが乗った状態。はみ出し幅は変わらず、内側の左下にファイル名だけが重なる。",
+  left: 2160px,
+  top: 3600px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [breakoutLead, breakoutImage, breakoutTail],
+
+  breakoutLead = text {
+    left: 320px,
+    top: 100px,
+    width: 800px,
+    fill: colorTokens.colors.text,
+    contents: "間取りの下書きは横長なので、本文より少し広げて置いている。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  breakoutImage = frame {
+    left: 240px,
+    top: 176px,
+    width: 960px,
+    height: 500px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    fill: colorTokens.colors.surface-raised,
+    corner-radius: 8px,
+    children: [breakoutPlaceholder, breakoutNameChip],
+
+    breakoutPlaceholder = frame {
+      layout: {
+        stack: {direction: .column, align-items: .center, item-gap: 12px}
+      },
+      children: [breakoutPlaceholderIcon, breakoutPlaceholderSize],
+
+      breakoutPlaceholderIcon = asset {
+        width: 32px,
+        height: 32px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconImage
+      }
+
+      breakoutPlaceholderSize = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "2400 × 1250",
+        font-size: typeScale.typeScale.label,
+        font-family: "Monaspace Argon"
+      }
+    }
+
+    breakoutNameChip = frame {
+      left: 16px,
+      bottom: 16px,
+      height: 24px,
+      ignore-stack: .true,
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      fill: {color: colorTokens.colors.bg, opacity: 0.75},
+      corner-radius: 6px,
+      padding: [0px, 8px],
+      children: breakoutNameText,
+
+      breakoutNameText = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "floor-plan.png",
+        font-size: typeScale.typeScale.label,
+        font-family: "Monaspace Argon"
+      }
+    }
+  }
+
+  breakoutTail = text {
+    left: 320px,
+    top: 736px,
+    width: 800px,
+    fill: colorTokens.colors.text,
+    contents: "壁の位置はあとで測り直す。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+}
+
+// クリックで全画面に開いた状態。
+// 全画面では拡大中の画像を特定する手がかりが要るので、ファイル名のチップは残す。
+attachmentLightbox = frame {
+  doc: "クリックで全画面に開いた状態。背後の本文は暗く沈め、右上に閉じるアイコンと Esc を置く。画像の下のファイル名は、拡大中はどのファイルか分かる必要があるため残す。",
+  left: 320px,
+  top: 1200px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [
+    underlay,
+    scrim,
+    lightboxImage,
+    closeKey,
+    closeButton,
+    lightboxFile
+  ],
+
+  underlay = frame : editorScreen.editor {
+    left: 0px,
+    top: 0px,
+    opacity: 0.3
+  }
+
+  scrim = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 900px,
+    fill: {color: colorTokens.colors.bg, opacity: 0.55}
+  }
+
+  // 背後の見出し（上端 100〜145px）を切らない位置に置く。下端は表の終わりに合わせる。
+  lightboxImage = frame {
+    left: 220px,
+    top: 148px,
+    width: 1000px,
+    height: 580px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    fill: colorTokens.colors.surface-raised,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 60%),
+        offset: point(0px, 20px),
+        blur-radius: 48px
+      }
+    },
+    corner-radius: 8px,
+    children: lightboxPlaceholder,
+
+    lightboxPlaceholder = frame {
+      layout: {
+        stack: {direction: .column, align-items: .center, item-gap: 12px}
+      },
+      children: lightboxPlaceholderIcon,
+
+      lightboxPlaceholderIcon = asset {
+        width: 36px,
+        height: 36px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconImage
+      }
+    }
+  }
+
+  closeKey = frame {
+    left: 1322px,
+    top: 32px,
+    height: 24px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    fill: colorTokens.colors.surface-hover,
+    border: colorTokens.colors.hairline-strong,
+    corner-radius: 4px,
+    padding: [0px, 6px],
+    children: closeKeyText,
+
+    closeKeyText = text {
+      fill: colorTokens.colors.text-muted,
+      contents: "Esc",
+      font-size: 11,
+      font-family: "Monaspace Argon"
+    }
+  }
+
+  closeButton = frame {
+    left: 1380px,
+    top: 28px,
+    width: 32px,
+    height: 32px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    fill: colorTokens.colors.surface-raised,
+    corner-radius: 8px,
+    children: closeButtonIcon,
+
+    closeButtonIcon = asset {
+      width: 15px,
+      height: 15px,
+      fill: colorTokens.colors.text-muted,
+      contents: iconClose
+    }
+  }
+
+  // ファイル名は画像のすぐ下。背後と混ざらないよう面の上に置く。
+  lightboxFile = frame {
+    left: 0px,
+    top: 744px,
+    width: 1440px,
+    layout: {stack: {justify-content: .center}},
+    children: lightboxFileChip,
+
+    lightboxFileChip = frame {
+      height: 30px,
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      fill: colorTokens.colors.surface,
+      corner-radius: 8px,
+      padding: [0px, 12px],
+      children: lightboxFileName,
+
+      lightboxFileName = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "receipt-2026-11-20.png",
+        font-size: typeScale.typeScale.label,
+        font-family: "Monaspace Argon"
+      }
+    }
+  }
+}
+
+// ドラッグ＆ドロップ中。本文の上にドロップ先の面が出る。
+attachmentDrop = frame {
+  doc: "ドラッグ＆ドロップ中。本文の上にドロップ先の面が出る。離すと挿入。Ctrl+V の貼り付けでも同じ位置に入る。",
+  left: 2160px,
+  top: 1200px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [dropUnderlay, dropZone],
+
+  dropUnderlay = frame : editorScreen.editor {
+    left: 0px,
+    top: 0px
+  }
+
+  // 枠線は使わず、面の明度差だけでドロップ先を示す。上下の端は本文ブロックの
+  // 切れ目（箇条書きの上端 270px、埋め込みの下端 606px）に合わせ、行を切らない。
+  dropZone = frame {
+    left: 320px,
+    top: 270px,
+    width: 800px,
+    height: 336px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    fill: colorTokens.colors.surface-raised,
+    corner-radius: 8px,
+    children: dropHint,
+
+    dropHint = frame {
+      layout: {
+        stack: {direction: .column, align-items: .center, item-gap: 12px}
+      },
+      children: [dropHintIcon, dropHintText],
+
+      dropHintIcon = asset {
+        width: 26px,
+        height: 26px,
+        fill: colorTokens.colors.text-muted,
+        contents: iconImage
+      }
+
+      dropHintText = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "離すと挿入",
+        font-size: typeScale.typeScale.small
+      }
+    }
+  }
+}
+
+// 原本がまだ届いていない状態。
+attachmentPending = frame {
+  doc: "原本がまだ届いていない状態。面は淡く、ファイル名と再読み込みのアイコンだけを置く。強調色は使わない。",
+  left: 320px,
+  top: 2400px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: column,
+
+  column = frame {
+    left: 320px,
+    top: 44px,
+    width: 800px,
+    height: 856px,
+    layout: {stack: {direction: .column, item-gap: 16px}},
+    padding: [56px, 0px, 0px],
+    children: [lead, pendingBlock, tail],
+
+    lead = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      contents: "先週のレシートはまだ取り込めていない。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
+    }
+
+    pendingBlock = frame {
+      width: 100%,
+      height: 120px,
+      layout: {
+        stack: {justify-content: .center, align-items: .center, item-gap: 10px}
+      },
+      fill: colorTokens.colors.surface,
+      corner-radius: 8px,
+      children: [pendingFile, pendingRefresh],
+
+      pendingFile = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "receipt-2026-11-18.png",
+        font-size: typeScale.typeScale.tab,
+        font-family: "Monaspace Argon"
+      }
+
+      // ヒットエリアは 28px、見た目は 15px。
+      pendingRefresh = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: pendingRefreshIcon,
+
+        pendingRefreshIcon = asset {
+          width: 15px,
+          height: 15px,
+          fill: colorTokens.colors.text-faint,
+          contents: iconRefresh
+        }
+      }
+    }
+
+    tail = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      contents: "確定申告のときにまとめて見返す。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
+    }
+  }
+}

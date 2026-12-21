@@ -1,0 +1,946 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/arrow-left.svg" as iconArrowLeft
+import "../assets/icons/arrow-right.svg" as iconArrowRight
+import "../assets/icons/close.svg" as iconClose
+import "../assets/icons/plus.svg" as iconPlus
+import "../assets/icons/dots.svg" as iconDots
+import "../assets/icons/chevron-down.svg" as iconChevronDown
+import "../assets/icons/calendar.svg" as iconCalendar
+import "../assets/icons/external.svg" as iconExternal
+import "../assets/icons/check.svg" as iconCheck
+import "../assets/icons/copy.svg" as iconCopy
+
+editor = frame {
+  doc: "1タブで執筆に集中している状態。タブバー・戻る/進む・+ は出さず、上端の 44px は高さの予約として空ける。カーソルのある行だけ記号を出し、他は隠す。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document, dateOverlay],
+
+  // ---- 上端: 高さの予約だけ。何も描かない ----
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 44px,
+    children: statusDot,
+
+    // 接続状態は文字ではなく小さな点。平常は目立たない。
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  // ---- 中: 本文だけ ----
+  document = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 856px,
+      layout: {stack: {direction: .column, item-gap: 18px}},
+      padding: [56px, 0px, 0px],
+      children: [
+        title,
+        paragraph,
+        headingLine,
+        listBlock,
+        taskBlock,
+        embedBlock,
+        tableBlock,
+        codeBlock
+      ],
+
+      title = text {
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        subrange: [
+          {
+            range: [7, 14],
+            font-size: 14,
+            font-family: "Monaspace Argon",
+            fill: colorTokens.colors.text-muted
+          },
+          {range: [29, 39], font-style: "SemiBold"}
+        ],
+        contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      // カーソルのある見出し行。記号は淡色で出る。
+      headingLine = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [headingCaret, headingText],
+
+        headingCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        headingText = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+          contents: "## 固定費の見直し",
+          font-size: typeScale.typeScale.h2,
+          font-style: "SemiBold"
+        }
+      }
+
+      // 入れ子の箇条書き。左ガターに fold chevron。子のまとまりの左端に
+      // 親のドット位置（37px）のガイドを引き、その高さは子のまとまりだけ。
+      listBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        children: [listItem1, listItem2, childRow],
+
+        listItem1 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [fold1, dot1, text1],
+
+          // アイコンの見た目は 14px、ヒットエリアは 28px。
+          fold1 = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: fold1Icon,
+
+            fold1Icon = asset {
+              width: 14px,
+              height: 14px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconChevronDown
+            }
+          }
+
+          dot1 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot1Mark,
+
+            dot1Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text1 = text {
+            fill: colorTokens.colors.text,
+            contents: "家賃は毎月27日に引き落とされる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem2 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [fold2, dot2, text2],
+
+          fold2 = frame {
+            width: 28px,
+            height: 28px
+          }
+
+          dot2 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot2Mark,
+
+            dot2Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          text2 = text {
+            fill: colorTokens.colors.text,
+            contents: "クレジットカードの締め日は月末",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        // 子のまとまり。左の余白はスペーサで取り、ガイドは border で引く。
+        childRow = frame {
+          width: 100%,
+          layout: {stack: {}},
+          children: [childSpacer, childGroup],
+
+          childSpacer = frame {
+            width: 48px,
+            height: 1px
+          }
+
+          childGroup = frame {
+            layout: {stack: {direction: .column, item-gap: 8px}},
+            border: {color: colorTokens.colors.hairline-strong, sides: .left},
+            children: [childItem1, childItem2],
+
+            childItem1 = frame {
+              height: 24px,
+              layout: {stack: {align-items: .center}},
+              children: [childGap1, childDot1, childText1],
+
+              childGap1 = frame {
+                width: 14px,
+                height: 1px
+              }
+
+              childDot1 = frame {
+                width: 18px,
+                height: 18px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                children: childDot1Mark,
+
+                childDot1Mark = frame {
+                  width: 5px,
+                  height: 5px,
+                  fill: colorTokens.colors.text-muted,
+                  corner-radius: 3px
+                }
+              }
+
+              childText1 = text {
+                fill: colorTokens.colors.text,
+                contents: "引き落とし口座は三井住友",
+                font-size: typeScale.typeScale.body
+              }
+            }
+
+            childItem2 = frame {
+              height: 24px,
+              layout: {stack: {align-items: .center}},
+              children: [childGap2, childDot2, childText2],
+
+              childGap2 = frame {
+                width: 14px,
+                height: 1px
+              }
+
+              childDot2 = frame {
+                width: 18px,
+                height: 18px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                children: childDot2Mark,
+
+                childDot2Mark = frame {
+                  width: 5px,
+                  height: 5px,
+                  fill: colorTokens.colors.text-muted,
+                  corner-radius: 3px
+                }
+              }
+
+              childText2 = text {
+                fill: colorTokens.colors.text,
+                contents: "口座は毎月27日に確認する",
+                font-size: typeScale.typeScale.body
+              }
+            }
+          }
+        }
+      }
+
+      taskBlock = frame {
+        width: 100%,
+        height: 56px,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        children: [task1, task2],
+
+        task1 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center, item-gap: 10px}},
+          children: [task1Box, task1Text],
+
+          task1Box = frame {
+            width: 16px,
+            height: 16px,
+            border: {color: colorTokens.colors.hairline-strong, width: 1.5px},
+            corner-radius: 4px
+          }
+
+          task1Text = text {
+            fill: colorTokens.colors.text,
+            contents: "1月の固定費を洗い出す",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        task2 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center, item-gap: 10px}},
+          children: [task2Box, task2Text],
+
+          task2Box = frame {
+            width: 16px,
+            height: 16px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.accent,
+            corner-radius: 4px,
+            children: task2Check,
+
+            task2Check = asset {
+              width: 11px,
+              height: 11px,
+              fill: colorTokens.colors.bg,
+              contents: iconCheck
+            }
+          }
+
+          task2Text = frame {
+            height: 20px,
+            layout: {stack: {justify-content: .center}},
+            children: [task2Label, task2Strike],
+
+            task2Label = text {
+              fill: colorTokens.colors.text-faint,
+              contents: "年間の保険料を確認する",
+              font-size: typeScale.typeScale.body
+            }
+
+            // 取り消し線（レンダラが文字装飾を描かないため線で示す）
+            task2Strike = frame {
+              left: 0px,
+              top: 10px,
+              width: 100%,
+              height: 1px,
+              ignore-stack: .true,
+              fill: colorTokens.colors.text-faint
+            }
+          }
+        }
+      }
+
+      // 取り込み。上下キャップの面で囲み、本体は読み取り面。枠線は使わない。
+      embedBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        corner-radius: 10px,
+        overflow: .clip,
+        children: [embedTop, embedBody, embedBottom],
+
+        embedTop = frame {
+          width: 100%,
+          height: 40px,
+          layout: {
+            stack: {justify-content: .space-between, align-items: .center}
+          },
+          fill: colorTokens.colors.surface-raised,
+          padding: [0px, 6px, 0px, 2px],
+          children: [embedTopLeft, embedTopRight],
+
+          embedTopLeft = frame {
+            height: 28px,
+            layout: {stack: {align-items: .center, item-gap: 6px}},
+            children: [embedFold, embedTitle, embedKind],
+
+            embedFold = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              children: embedFoldIcon,
+
+              embedFoldIcon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-faint,
+                contents: iconChevronDown
+              }
+            }
+
+            embedTitle = text {
+              fill: colorTokens.colors.text,
+              contents: "買い物ジャーナル",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+
+            embedKind = text {
+              fill: colorTokens.colors.text-faint,
+              contents: "ledger",
+              font-size: typeScale.typeScale.label,
+              font-family: "Monaspace Argon"
+            }
+          }
+
+          embedTopRight = frame {
+            height: 28px,
+            layout: {stack: {align-items: .center, item-gap: 2px}},
+            children: [embedOpen, embedMore],
+
+            embedOpen = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              children: embedOpenIcon,
+
+              embedOpenIcon = asset {
+                width: 14px,
+                height: 14px,
+                fill: colorTokens.colors.text-faint,
+                contents: iconExternal
+              }
+            }
+
+            embedMore = frame {
+              width: 28px,
+              height: 28px,
+              layout: {stack: {justify-content: .center, align-items: .center}},
+              children: embedMoreIcon,
+
+              embedMoreIcon = asset {
+                width: 15px,
+                height: 15px,
+                fill: colorTokens.colors.text-muted,
+                contents: iconDots
+              }
+            }
+          }
+        }
+
+        embedBody = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 4px}},
+          fill: colorTokens.colors.code-bg,
+          padding: [12px, 16px],
+          children: [ledger1, ledger2, ledger3],
+
+          ledger1 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "2026-11-16 * 買い物    支出:食費    1,200 JPY",
+            font-size: 12,
+            font-family: "Monaspace Argon"
+          }
+
+          ledger2 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "2026-11-17 * 電車      支出:交通      420 JPY",
+            font-size: 12,
+            font-family: "Monaspace Argon"
+          }
+
+          ledger3 = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "2026-11-20 * 家賃      支出:住居   98,000 JPY",
+            font-size: 12,
+            font-family: "Monaspace Argon"
+          }
+        }
+
+        // 下キャップは区切りの面だけ。操作は上キャップに集める。
+        // 下端は閉じ線だけ。折りたたみは上キャップ左端のトグルに一本化し、
+        // ボタン用の行を足さない（ネストしても空帯が積み上がらない）。
+        embedBottom = frame {
+          width: 100%,
+          height: 1px,
+          fill: colorTokens.colors.hairline-strong
+        }
+      }
+
+      // 表。外枠を持たず、ヘッダーの面と行のヘアラインだけで示す。
+      tableBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        children: [tableHead, tableRow1, tableRow2],
+
+        tableHead = frame {
+          width: 100%,
+          height: 36px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.surface-raised,
+          corner-radius: 6px,
+          children: [headCell1, headCell2],
+
+          headCell1 = frame {
+            width: 45%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell1Text,
+
+            headCell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "要素",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+
+          headCell2 = frame {
+            width: 55%,
+            height: 36px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: headCell2Text,
+
+            headCell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "状態",
+              font-size: typeScale.typeScale.small,
+              font-style: "SemiBold"
+            }
+          }
+        }
+
+        tableRow1 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row1Cell1, row1Cell2],
+
+          row1Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell1Text,
+
+            row1Cell1Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "hledger",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row1Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row1Cell2Text,
+
+            row1Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "稼働",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+
+        tableRow2 = frame {
+          width: 100%,
+          height: 34px,
+          layout: {stack: {align-items: .center}},
+          border: {color: colorTokens.colors.hairline, sides: .top},
+          children: [row2Cell1, row2Cell2],
+
+          // フォーカス中のセル。編集はここで直接行う。
+          row2Cell1 = frame {
+            width: 45%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            border: {color: colorTokens.colors.accent, width: 1.5px},
+            corner-radius: 3px,
+            padding: [0px, 12px],
+            children: row2Cell1Text,
+
+            row2Cell1Text = text {
+              fill: colorTokens.colors.text,
+              contents: "レシート取込",
+              font-size: typeScale.typeScale.small
+            }
+          }
+
+          row2Cell2 = frame {
+            width: 55%,
+            height: 34px,
+            layout: {stack: {align-items: .center}},
+            padding: [0px, 12px],
+            children: row2Cell2Text,
+
+            row2Cell2Text = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "保留",
+              font-size: typeScale.typeScale.small
+            }
+          }
+        }
+      }
+
+      // コード。言語ラベルとコピーはアイコン、本体は面で示す。
+      codeBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        fill: colorTokens.colors.code-bg,
+        corner-radius: 10px,
+        overflow: .clip,
+        children: [codeHead, codeBody],
+
+        codeHead = frame {
+          width: 100%,
+          height: 36px,
+          layout: {
+            stack: {justify-content: .space-between, align-items: .center}
+          },
+          padding: [0px, 6px, 0px, 16px],
+          children: [codeLang, codeCopy],
+
+          codeLang = text {
+            fill: colorTokens.colors.text-faint,
+            contents: "rust",
+            font-size: typeScale.typeScale.label,
+            font-family: "Monaspace Argon"
+          }
+
+          codeCopy = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: codeCopyIcon,
+
+            codeCopyIcon = asset {
+              width: 14px,
+              height: 14px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconCopy
+            }
+          }
+        }
+
+        codeBody = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          padding: [0px, 16px, 14px],
+          children: [codeLine1, codeLine2, codeLine3],
+
+          codeLine1 = frame {
+            width: 100%,
+            height: 18px,
+            layout: {stack: {align-items: .center, item-gap: 14px}},
+            children: [codeNum1, codeText1],
+
+            codeNum1 = text {
+              width: 12px,
+              fill: colorTokens.colors.text-faint,
+              contents: "1",
+              font-size: 12,
+              font-family: "Monaspace Argon"
+            }
+
+            codeText1 = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "fn total(journal: &str) -> i64 {",
+              font-size: 12.5,
+              font-family: "Monaspace Argon"
+            }
+          }
+
+          codeLine2 = frame {
+            width: 100%,
+            height: 18px,
+            layout: {stack: {align-items: .center, item-gap: 14px}},
+            children: [codeNum2, codeText2],
+
+            codeNum2 = text {
+              width: 12px,
+              fill: colorTokens.colors.text-faint,
+              contents: "2",
+              font-size: 12,
+              font-family: "Monaspace Argon"
+            }
+
+            codeText2 = text {
+              fill: colorTokens.colors.text-muted,
+              subrange: {range: [4, 20], fill: colorTokens.colors.syntax-key},
+              contents: "    hledger::parse(journal).total()",
+              font-size: 12.5,
+              font-family: "Monaspace Argon"
+            }
+          }
+
+          codeLine3 = frame {
+            width: 100%,
+            height: 18px,
+            layout: {stack: {align-items: .center, item-gap: 14px}},
+            children: [codeNum3, codeText3],
+
+            codeNum3 = text {
+              width: 12px,
+              fill: colorTokens.colors.text-faint,
+              contents: "3",
+              font-size: 12,
+              font-family: "Monaspace Argon"
+            }
+
+            codeText3 = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "}",
+              font-size: 12.5,
+              font-family: "Monaspace Argon"
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---- 左下: 日付のオーバーレイ ----
+  dateOverlay = frame {
+    left: 20px,
+    bottom: 18px,
+    height: 30px,
+    layout: {stack: {align-items: .center, item-gap: 8px}},
+    fill: colorTokens.colors.surface,
+    corner-radius: 8px,
+    padding: [0px, 10px],
+    children: [dateIcon, dateText],
+
+    dateIcon = asset {
+      width: 14px,
+      height: 14px,
+      fill: colorTokens.colors.text-faint,
+      contents: iconCalendar
+    }
+
+    dateText = text {
+      fill: colorTokens.colors.text-muted,
+      contents: "12月21日 (日)",
+      font-size: typeScale.typeScale.small
+    }
+  }
+}
+
+// 上端の帯の出し分け。複数タブのときだけタブバーを出し、1タブのときは
+// 予約領域にポインタが乗ったときだけ戻る/進むを出す（外れて 0.5 秒は残す）。
+editorTopStates = frame {
+  doc: "上端の帯の出し分け。上段は複数タブを開いているとき（戻る/進む・タブ・+）。下段は1タブで上端の予約領域にポインタが乗ったとき（戻る/進むだけが出て、外れて 0.5 秒は残る）。",
+  left: 0px,
+  top: 960px,
+  width: 1440px,
+  height: 200px,
+  layout: {stack: {direction: .column}},
+  fill: colorTokens.colors.bg,
+  children: [multiTabRow, oneTabHoverRow],
+
+  multiTabRow = frame {
+    width: 100%,
+    height: 100px,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    padding: [0px, 16px],
+    children: [multiLeft, multiRight],
+
+    multiLeft = frame {
+      height: 28px,
+      layout: {stack: {align-items: .center, item-gap: 8px}},
+      children: [backButton, forwardButton, tabStrip],
+
+      backButton = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        corner-radius: 6px,
+        children: backIcon,
+
+        backIcon = asset {
+          width: 17px,
+          height: 17px,
+          fill: colorTokens.colors.text-muted,
+          contents: iconArrowLeft
+        }
+      }
+
+      forwardButton = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        corner-radius: 6px,
+        children: forwardIcon,
+
+        forwardIcon = asset {
+          width: 17px,
+          height: 17px,
+          fill: colorTokens.colors.text-faint,
+          contents: iconArrowRight
+        }
+      }
+
+      tabStrip = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 4px}},
+        children: [tabActive, tabOther, tabNew],
+
+        tabActive = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          fill: colorTokens.colors.surface-raised,
+          corner-radius: 7px,
+          padding: [0px, 8px, 0px, 12px],
+          children: [tabActiveLabel, tabActiveClose],
+
+          tabActiveLabel = text {
+            fill: colorTokens.colors.text,
+            contents: "家計の記録",
+            font-size: typeScale.typeScale.tab
+          }
+
+          tabActiveClose = frame {
+            width: 20px,
+            height: 20px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: tabActiveCloseIcon,
+
+            tabActiveCloseIcon = asset {
+              width: 12px,
+              height: 12px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconClose
+            }
+          }
+        }
+
+        tabOther = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          corner-radius: 7px,
+          padding: [0px, 8px, 0px, 12px],
+          children: [tabOtherLabel, tabOtherClose],
+
+          tabOtherLabel = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "読み書ノート",
+            font-size: typeScale.typeScale.tab
+          }
+
+          tabOtherClose = frame {
+            width: 20px,
+            height: 20px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: tabOtherCloseIcon,
+
+            tabOtherCloseIcon = asset {
+              width: 12px,
+              height: 12px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconClose
+            }
+          }
+        }
+
+        tabNew = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 7px,
+          children: tabNewIcon,
+
+          tabNewIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconPlus
+          }
+        }
+      }
+    }
+
+    multiRight = frame {
+      height: 28px,
+      layout: {stack: {align-items: .center}},
+      children: multiDot,
+
+      multiDot = frame {
+        width: 6px,
+        height: 6px,
+        fill: colorTokens.colors.hairline-strong,
+        corner-radius: 3px
+      }
+    }
+  }
+
+  oneTabHoverRow = frame {
+    width: 100%,
+    height: 100px,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    padding: [0px, 16px],
+    children: [hoverLeft, hoverRight],
+
+    hoverLeft = frame {
+      height: 28px,
+      layout: {stack: {align-items: .center, item-gap: 2px}},
+      fill: colorTokens.colors.surface,
+      corner-radius: 8px,
+      padding: [0px, 4px],
+      children: [hoverBack, hoverForward],
+
+      hoverBack = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: hoverBackIcon,
+
+        hoverBackIcon = asset {
+          width: 17px,
+          height: 17px,
+          fill: colorTokens.colors.text-muted,
+          contents: iconArrowLeft
+        }
+      }
+
+      hoverForward = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: hoverForwardIcon,
+
+        hoverForwardIcon = asset {
+          width: 17px,
+          height: 17px,
+          fill: colorTokens.colors.text-faint,
+          contents: iconArrowRight
+        }
+      }
+    }
+
+    hoverRight = frame {
+      height: 28px,
+      children: hoverDot,
+
+      hoverDot = frame {
+        width: 6px,
+        height: 6px,
+        fill: colorTokens.colors.hairline-strong,
+        corner-radius: 3px
+      }
+    }
+  }
+}

@@ -1,0 +1,434 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+
+// 記号を入力したときの自動囲み。選択のたびに浮かぶ書式ツールバーは持たない。
+// 各 frame は左が選択中、右が記号を入力した直後。記号は編集中の行だけ淡色で
+// 見え、カーソルは閉じ記号の内側に残る（editor.elyx と同じ扱い）。
+autoSurroundStar = frame {
+  doc: "太字の自動囲み。左は選択中、右は * を入力した直後。選択文字は消えず、カーソルは閉じ記号の内側に残る。書式ツールバーは無く、Ctrl+B などのキーか記号の直接入力で行う。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 240px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: starRow,
+
+  starRow = frame {
+    layout: {stack: {item-gap: 120px}},
+    children: [starBefore, starAfter],
+
+    starBefore = frame {
+      doc: "選択中。選択範囲は selection の面。",
+      layout: {stack: {direction: .column}},
+      children: starBeforeLine,
+
+      starBeforeLine = frame {
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [starBeforeHead, starBeforeSel, starBeforeTail],
+
+        starBeforeHead = text {
+          fill: colorTokens.colors.text,
+          contents: "注文の再送は",
+          font-size: typeScale.typeScale.body
+        }
+
+        starBeforeSel = frame {
+          height: 26px,
+          layout: {stack: {justify-content: .center}},
+          fill: colorTokens.colors.selection,
+          padding: [0px, 3px],
+          children: starBeforeSelText,
+
+          starBeforeSelText = text {
+            fill: colorTokens.colors.text,
+            contents: "冪等性キー",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        starBeforeTail = text {
+          fill: colorTokens.colors.text,
+          contents: "で守る。",
+          font-size: typeScale.typeScale.body
+        }
+      }
+    }
+
+    starAfter = frame {
+      doc: "* を入力した直後。カーソルは閉じ記号の内側。",
+      layout: {stack: {direction: .column}},
+      children: starAfterLine,
+
+      starAfterLine = frame {
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [
+          starAfterHead,
+          starOpen,
+          starText,
+          starCaret,
+          starClose,
+          starAfterTail
+        ],
+
+        starAfterHead = text {
+          fill: colorTokens.colors.text,
+          contents: "注文の再送は",
+          font-size: typeScale.typeScale.body
+        }
+
+        starOpen = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "*",
+          font-size: typeScale.typeScale.body
+        }
+
+        starText = text {
+          fill: colorTokens.colors.text,
+          contents: "冪等性キー",
+          font-size: typeScale.typeScale.body,
+          font-style: "SemiBold"
+        }
+
+        // カーソル。閉じ記号の内側に置かれる。
+        starCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        starClose = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "*",
+          font-size: typeScale.typeScale.body
+        }
+
+        starAfterTail = text {
+          fill: colorTokens.colors.text,
+          contents: "で守る。",
+          font-size: typeScale.typeScale.body
+        }
+      }
+    }
+  }
+}
+
+autoSurroundCode = frame {
+  doc: "インラインコードの自動囲み。左は選択中、右は ` を入力した直後。選択文字は消えず、カーソルは閉じ記号の内側に残る。書式ツールバーは無い。",
+  left: 1760px,
+  top: 0px,
+  width: 1440px,
+  height: 240px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: codeRow,
+
+  codeRow = frame {
+    layout: {stack: {item-gap: 120px}},
+    children: [codeBefore, codeAfter],
+
+    codeBefore = frame {
+      doc: "選択中。選択範囲は selection の面。",
+      layout: {stack: {direction: .column}},
+      children: codeBeforeLine,
+
+      codeBeforeLine = frame {
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [codeBeforeHead, codeBeforeSel, codeBeforeTail],
+
+        codeBeforeHead = text {
+          fill: colorTokens.colors.text,
+          contents: "家計簿は",
+          font-size: typeScale.typeScale.body
+        }
+
+        codeBeforeSel = frame {
+          height: 26px,
+          layout: {stack: {justify-content: .center}},
+          fill: colorTokens.colors.selection,
+          padding: [0px, 3px],
+          children: codeBeforeSelText,
+
+          codeBeforeSelText = text {
+            fill: colorTokens.colors.text,
+            contents: "hledger",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        codeBeforeTail = text {
+          fill: colorTokens.colors.text,
+          contents: "に一本化する。",
+          font-size: typeScale.typeScale.body
+        }
+      }
+    }
+
+    codeAfter = frame {
+      doc: "` を入力した直後。カーソルは閉じ記号の内側。",
+      layout: {stack: {direction: .column}},
+      children: codeAfterLine,
+
+      codeAfterLine = frame {
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [
+          codeAfterHead,
+          codeOpen,
+          codeText,
+          codeCaret,
+          codeClose,
+          codeAfterTail
+        ],
+
+        codeAfterHead = text {
+          fill: colorTokens.colors.text,
+          contents: "家計簿は",
+          font-size: typeScale.typeScale.body
+        }
+
+        codeOpen = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "`",
+          font-size: typeScale.typeScale.body
+        }
+
+        codeText = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "hledger",
+          font-size: typeScale.typeScale.body,
+          font-family: "Monaspace Argon"
+        }
+
+        codeCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        codeClose = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "`",
+          font-size: typeScale.typeScale.body
+        }
+
+        codeAfterTail = text {
+          fill: colorTokens.colors.text,
+          contents: "に一本化する。",
+          font-size: typeScale.typeScale.body
+        }
+      }
+    }
+  }
+}
+
+autoSurroundLink = frame {
+  doc: "リンクの自動囲み。左は選択中、右は [ を入力した直後で、カーソルは内側に残る。一致するページがあればアクセント色、無ければ未作成の破線下線。書式ツールバーは無い。",
+  left: 3520px,
+  top: 0px,
+  width: 1440px,
+  height: 240px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: linkRow,
+
+  linkRow = frame {
+    layout: {stack: {item-gap: 120px}},
+    children: [linkBefore, linkAfter],
+
+    linkBefore = frame {
+      doc: "選択中。選択範囲は selection の面。",
+      layout: {stack: {direction: .column, item-gap: 14px}},
+      children: [linkBeforeLine1, linkBeforeLine2],
+
+      linkBeforeLine1 = frame {
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [linkBeforeHead1, linkBeforeSel1, linkBeforeTail1],
+
+        linkBeforeHead1 = text {
+          fill: colorTokens.colors.text,
+          contents: "経費の精算は",
+          font-size: typeScale.typeScale.body
+        }
+
+        linkBeforeSel1 = frame {
+          height: 26px,
+          layout: {stack: {justify-content: .center}},
+          fill: colorTokens.colors.selection,
+          padding: [0px, 3px],
+          children: linkBeforeSelText1,
+
+          linkBeforeSelText1 = text {
+            fill: colorTokens.colors.text,
+            contents: "レシート処理",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        linkBeforeTail1 = text {
+          fill: colorTokens.colors.text,
+          contents: "にまとめる。",
+          font-size: typeScale.typeScale.body
+        }
+      }
+
+      linkBeforeLine2 = frame {
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [linkBeforeHead2, linkBeforeSel2, linkBeforeTail2],
+
+        linkBeforeHead2 = text {
+          fill: colorTokens.colors.text,
+          contents: "再送の設計は",
+          font-size: typeScale.typeScale.body
+        }
+
+        linkBeforeSel2 = frame {
+          height: 26px,
+          layout: {stack: {justify-content: .center}},
+          fill: colorTokens.colors.selection,
+          padding: [0px, 3px],
+          children: linkBeforeSelText2,
+
+          linkBeforeSelText2 = text {
+            fill: colorTokens.colors.text,
+            contents: "冪等性キー",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        linkBeforeTail2 = text {
+          fill: colorTokens.colors.text,
+          contents: "を参照。",
+          font-size: typeScale.typeScale.body
+        }
+      }
+    }
+
+    linkAfter = frame {
+      doc: "[ を入力した直後。上は既存ページに一致した状態（カーソルは内側）、下は一致しない状態。",
+      layout: {stack: {direction: .column, item-gap: 14px}},
+      children: [linkAfterLine1, linkAfterLine2],
+
+      // 既存ページに一致。アクセント色で解決済みを示す。
+      linkAfterLine1 = frame {
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [
+          linkAfterHead1,
+          linkOpen1,
+          linkResolved,
+          linkCaret,
+          linkClose1,
+          linkAfterTail1
+        ],
+
+        linkAfterHead1 = text {
+          fill: colorTokens.colors.text,
+          contents: "経費の精算は",
+          font-size: typeScale.typeScale.body
+        }
+
+        linkOpen1 = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "[[",
+          font-size: typeScale.typeScale.body
+        }
+
+        linkResolved = text {
+          fill: colorTokens.colors.accent,
+          contents: "レシート処理",
+          font-size: typeScale.typeScale.body
+        }
+
+        linkCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        linkClose1 = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "]]",
+          font-size: typeScale.typeScale.body
+        }
+
+        linkAfterTail1 = text {
+          fill: colorTokens.colors.text,
+          contents: "にまとめる。",
+          font-size: typeScale.typeScale.body
+        }
+      }
+
+      // 一致するページが無い。破線下線で未作成を示す。
+      linkAfterLine2 = frame {
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [
+          linkAfterHead2,
+          linkOpen2,
+          linkMissing,
+          linkClose2,
+          linkAfterTail2
+        ],
+
+        linkAfterHead2 = text {
+          fill: colorTokens.colors.text,
+          contents: "再送の設計は",
+          font-size: typeScale.typeScale.body
+        }
+
+        linkOpen2 = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "[[",
+          font-size: typeScale.typeScale.body
+        }
+
+        linkMissing = frame {
+          height: 26px,
+          layout: {stack: {justify-content: .center}},
+          children: [linkMissingText, linkMissingRule],
+
+          linkMissingText = text {
+            fill: colorTokens.colors.missing,
+            contents: "冪等性キー",
+            font-size: typeScale.typeScale.body
+          }
+
+          // 下線は文字の外側に置く。レンダラが文字装飾を描かないため線で示す。
+          linkMissingRule = frame {
+            left: 0px,
+            top: 24px,
+            width: 100%,
+            height: 1px,
+            ignore-stack: .true,
+            border: {
+              color: colorTokens.colors.missing,
+              dash: [3px, 2px],
+              sides: .bottom
+            }
+          }
+        }
+
+        linkClose2 = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "]]",
+          font-size: typeScale.typeScale.body
+        }
+
+        linkAfterTail2 = text {
+          fill: colorTokens.colors.text,
+          contents: "を参照。",
+          font-size: typeScale.typeScale.body
+        }
+      }
+    }
+  }
+}

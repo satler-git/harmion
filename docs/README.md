@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-12-20
+最終更新: 2026-12-21
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md) は入口だけを持つ。
 
@@ -50,13 +50,14 @@
 | [mote/hud.md](apps/mote/hud.md) | デスクトップ HUD の設計と実装 | 実装済み |
 | [mote/hud-install.md](apps/mote/hud-install.md) | HUD の導入 | 手順 |
 | [folio/requirements.md](apps/folio/requirements.md) | Folio の要件（v1 草案） | 要件 |
-| [folio/design.md](apps/folio/design.md) | Desktop GUI の刷新とフレームワーク判断 | 実装済み |
+| [folio/design.md](apps/folio/design.md) | Desktop の作り直しの設計（骨格・体験・視覚言語） | 設計 |
 | [folio/composition.md](apps/folio/composition.md) | 参照表示と合成編集の現状整理 | 記録 |
 | [folio/daily-note.md](apps/folio/daily-note.md) | デイリーノートの要件 | 要件 |
 | [folio/android-design.md](apps/folio/android-design.md) | Folio Android の画面設計 | 設計 |
 | [folio/android-navigation-and-editor.md](apps/folio/android-navigation-and-editor.md) | Folio Android のタブ・下部操作・検索・本文表示の実装要件と受け入れ条件 | 設計 |
 | [関連ページのモック](assets/source/folio-related-pages.html) | 本文との境界と2段階のリンク経路を確認する HTML | 検討用 |
 | [folio/status.md](apps/folio/status.md) | Folio の実装状況（唯一の実装状況） | 実装済み |
+| [folio/text-buffer.md](apps/folio/text-buffer.md) | Desktop の本文バッファとビューの分離・同期・ライフサイクル | 設計 |
 | [folio/core-boundary.md](apps/folio/core-boundary.md) | 文書セマンティクスを core と Kotlin のどちらに置くか | 設計 |
 
 Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書は実装開始時に作る。
@@ -79,6 +80,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-21-folio-desktop-rework.md](records/2026-12-21-folio-desktop-rework.md) | Folio Desktop の作り直しの設計（2026-12-21） |
 | [2026-12-21-code-audit.md](records/2026-12-21-code-audit.md) | コード監査（第2回、2026-12-21） |
 | [2026-12-20-code-audit.md](records/2026-12-20-code-audit.md) | コード監査と健全性チェック（2026-12-20） |
 | [2026-12-20-mote-android-responsiveness.md](records/2026-12-20-mote-android-responsiveness.md) | Mote Android の操作の反応（2026-12-20） |

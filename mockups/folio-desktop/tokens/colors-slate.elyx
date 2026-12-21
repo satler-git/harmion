@@ -1,0 +1,26 @@
+// hue=slate: 無彩色とアクセントの色相を H=258（青み寄りスレート）にした比較用の案。
+// 明度 L と彩度 C は既定（H=282 の紫寄り）と同一で、色相だけを変えている。
+import "./colors.elyx" as base
+
+@context(hue=slate)
+file {}
+
+export slate-colors = tokens : base.colors {
+  canvas: oklch(13.5%, 0.006, 258deg), // #07080B
+  bg: oklch(15.5%, 0.007, 258deg), // #0A0C0F
+  code-bg: oklch(19.5%, 0.009, 258deg), // #121519
+  surface: oklch(21.5%, 0.011, 258deg), // #161A1F
+  surface-raised: oklch(24.5%, 0.014, 258deg), // #1C2127
+  elevated: oklch(24.5%, 0.014, 258deg), // #1C2127
+  surface-hover: oklch(28.5%, 0.020, 258deg), // #242B34
+  selection: oklch(34%, 0.040, 258deg), // #2B394D テキスト選択の面
+  hairline: oklch(27%, 0.010, 258deg), // #23272B
+  hairline-strong: oklch(32%, 0.013, 258deg), // #2F333A
+  text: oklch(90%, 0.006, 258deg), // #DBDEE2
+  text-muted: oklch(70%, 0.010, 258deg), // #9B9FA5
+  text-faint: oklch(55%, 0.009, 258deg), // #6E7277
+  accent: oklch(74%, 0.075, 258deg), // #8EADDA
+  accent-quiet: oklch(24.5%, 0.030, 258deg), // #17212F
+  missing: oklch(63%, 0.015, 258deg), // #848A92
+  syntax-comment: oklch(55%, 0.020, 258deg) // #6A727E
+}

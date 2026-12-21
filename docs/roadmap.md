@@ -1,6 +1,6 @@
 # ロードマップ
 
-状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-12-19
+状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-12-21
 正となる実装: 各項目の「根拠」列
 
 この文書は「何を作るか」ではなく「何を先に決め、何を先に使い始めるか」を持つ。順序は確定ではない。
@@ -9,7 +9,7 @@
 **Phase という語は使わない。** 現行文書には Mote 製品 Phase 1–5、Mote HUD P0–P5、Android ノード Phase 0–5 の3体系があり、
 「Phase 3 を保留」がどれを指すか一意でない。以後はこの文書の ID で参照する。
 
-## 1. 決定済み（2026-11-28）
+## 1. 決定済み（2026-11-28〜2026-12-21）
 
 | ID | 論点 | 決定 | 含意 |
 |---|---|---|---|
@@ -63,6 +63,16 @@
 | D-48 | 標準検索 v1 の一致規則 | 空白区切りの複数語は AND。完全な部分一致と文字レベルの typo を長さに応じた上限で許容し、1〜2文字語は部分一致のみ。読み・同音異義に基づく読み替えと意味検索は対象外 | 検索対象は API の `fields` で本文または属性キーを指定し、指定順を優先する。`wiki.title` などの属性を特別扱いしない。`filter` と `Read<Filter>` を候補選択に適用し、アプリは索引を持たない（[search.md](core/search.md)、2026-12-17） |
 | D-49 | 参加証明 v1 の証拠ログ上限の残件 | v1 では修正しない。信頼できるノードだけを参加させる運用で避け、改造する場合は v2 で証明の畳み込みと飛ばし ACK を入れる | 非実効記録の予算枯渇でページ拒否が続く、issuer の生涯クォータ、sub-issuer の木で member 予算を埋められる、の 3 点は証拠の圧縮・GC が v1 の範囲外であることに由来する（[membership.md](core/membership.md#制限として残すもの)、[監査記録](records/2026-12-20-code-audit.md)、2026-12-20） |
 | D-50 | 監査指摘のうち wiki-desktop 専用のものの扱い | 保留する。Folio Android の安定化を優先し、`apps/wiki-gui`・`apps/wiki-server`・`apps/wiki-lsp` だけに依存する指摘はまとめて後回しにする | 同時に Folio Desktop も安定化させる余力がないため。対象は第2回の AM-1・AM-2・AM-3・AM-7〜AM-9・AM-11 と第1回の AU-08・AU-16・AU-21・AU-22・AU-24・AU-25・wiki 系 UI コピー。`crates/wiki-core` と `crates/folio-ffi` は Folio Android も使うので含めない（[監査記録](records/2026-12-21-code-audit.md)、2026-12-21） |
+| D-51 | Desktop の読み書きの形と外部 Neovim の位置づけ | 読み書きは「**開いたら編集状態**」とし、読み面と編集ボタンを持たない。常設のクローム（左サイドバー・常設目次・右インスペクタ・下部ステータスバー）を置かない。外部 Neovim は**任意の副経路**とする | 読み面・編集ボタンを前提にした要件を外す。niri のウィンドウグループ・レイアウトプリセット・双方向フォーカス同期を要件から外す。D-28 の Neovim（別 pane）は任意の副経路として読み替える。W-11 の前提（[design.md](apps/folio/design.md) §4・§5.1） |
+| D-52 | Desktop の複数ウィンドウとタブ | **1プロセス複数ウィンドウ**。開き方はブラウザ準拠の3系統（そのまま＝現在のタブ、`Ctrl`＋クリック／中クリック＝裏タブ、`Shift`＋クリック＝新しいウィンドウ）。タブが1枚のときはタブバー・戻る/進む・`+` を出さず高さだけ予約する。起動時は最後のウィンドウを復元し、`Ctrl+Shift+T` の履歴を永続化する | 画面分割はアプリ内に持たず niri に委ねる。タブ／ウィンドウのライフサイクルは [text-buffer.md](apps/folio/text-buffer.md) §8。W-11・W-12 の前提（[design.md](apps/folio/design.md) §3） |
+| D-53 | 本文テキストの正本の置き方 | 本文の正本は **`ContentId` ごとに1つの `DocumentBuffer`**、表示は `ViewState` とする | 保存・Undo・競合の主体を `DocumentBuffer` に一本化し、面ごとのバッファと編集トークンを作らない。D-19・D-42 と整合。W-12 の前提（詳細は [text-buffer.md](apps/folio/text-buffer.md)） |
+| D-54 | Desktop の `Ctrl+K` | **1本のリスト**にし、セクション分けをしない。空入力は Frecency 順＋日付のデイリー行（`Ctrl+D`）、作成は完全一致がないときだけ（`Ctrl+Enter`）、設定は「設定」検索時のみ、見出しジャンプは `#` または `Ctrl+Shift+O` | 検索結果の専用画面を作らない。常設目次を置かない（D-51）代わりの移動手段になる。D-39 のホーム／ドロワーとは別。W-11 の完了条件（[design.md](apps/folio/design.md) §7） |
+| D-55 | ホームと本文下リンク・2-hop の見せ方 | ホーム（`Ctrl+T` の一時タブ）と本文下のリンク・2-hop 領域は**同じ全幅6列の正方形寄りカードグリッド**を使う。リンクは直リンクとバックリンクをフラットに混在させ、2-hop は1列目をタイトル専用のアンカーカードにする | D-40 の「本文の下に置く」を Desktop で具体化する。右インスペクタや下部シェルフへ分けない。D-47（Android のリンクパネル）とは別の面。W-11 の完了条件（[design.md](apps/folio/design.md) §6・§8） |
+| D-56 | 埋め込みの区切りの見せ方（Desktop） | 埋め込みの下端は**1px の閉じ線**（空帯を作らない）。折りたたみは上キャップ左端のトグルに一本化。ラベルは snippet の形式・言語のみ。**深さ上限は警告をやめ、通常のリンクへフォールバック**する | D-34 の「深すぎる＋ページとして開く」を Desktop ではフォールバックに置き換える。D-35 の上下キャップは維持。W-11 の完了条件（[design.md](apps/folio/design.md) §5.3） |
+| D-57 | 添付画像と Interpreter の見せ方（Desktop） | 添付画像は本文に**インライン**（幅広はブレイクアウト、クリックで全画面拡大、挿入は `Ctrl+V` とドラッグ＆ドロップ）。Interpreter の結果は埋め込みと同系統の静かな枠とし、**エラーも強調しない** | W-5 の完了条件に反映する。D-20・D-26・C-9 の範囲（原本の持ち方）は変えない（[design.md](apps/folio/design.md) §5.4・§5.5） |
+| D-58 | 書式と同名リンク候補の規則 | 書式は**ツールバーを持たず auto-surround**（選択中に `*` `` ` `` `[` を入力すると記号で囲む）。同名リンクの候補はページ名を出さず、**作成が古い順**（同時刻は Content ID 昇順）に並べる | 書式ツールバーを要件から外す。メタ情報を出さないぶん候補の並びが唯一の手がかりになる。W-11 の完了条件（[design.md](apps/folio/design.md) §5.2・§9） |
+| D-59 | Desktop の配色とフォント | 配色は **OKLCH ベースの低彩度ダーク**（21トークン、本文と主要 UI は AA 4.5:1 以上）。フォントは本文が IBM Plex Sans JP、コードが Monaspace Argon | 階層は枠線ではなく面の明度差で作る。テーマの一括トークンが無いため視覚言語は部品単位で作る。W-11 の完了条件（[design.md](apps/folio/design.md) §10） |
+| D-60 | アクセシビリティと `wiki/workspace` | アクセシビリティ（AT-SPI ブリッジ）は当面対象外。`wiki/workspace`（[要件](apps/folio/requirements.md#16-未決事項) §16 の Q18）は採らない | AT-SPI ブリッジを W-11 の完了条件に含めない。要件 §16 Q18 を不採用として閉じる（[design.md](apps/folio/design.md) §2・§13） |
 
 ## 2. 現状（事実）
 
@@ -73,6 +83,7 @@
 - ノードに本文と文字列属性の検索 API `search` が入った（2026-12-18、契約は [search.md](core/search.md)）。索引は SQLite FTS5 の bigram/unigram 転置索引、検索セッションはプロセスのメモリに持つ。Folio（wiki-server のノード接続・wiki-gui・Android）と Mote CLI/HUD/Android を接続し、アプリ側のローカル全文検索を削除した。Mote Android のライブ検索 UI も実装済み（2026-12-19）。
 - Mote Android と HUD に URL のリンク表示と OGP プレビュー、Mote Android に Material 3 のスヌーズ時刻ピッカー、ノードに同期フロンティア API `frontier` / `frontier-wait` が入った（2026-12-19）。
 - 実装状況の正本は [docs/apps/folio/status.md](apps/folio/status.md)。
+- Desktop の作り直し（シェル・視覚言語・編集面）は設計済みで、実装は未着手。正本は [design.md](apps/folio/design.md)（決定 D-51〜D-60）で、本文バッファとビューの分離は [text-buffer.md](apps/folio/text-buffer.md)。
 
 ### 2.1 Pebble の音声は電話側で処理される
 
@@ -156,10 +167,12 @@ D-10 の判断は正しい。影響範囲は限られる。
 | W-2 | 取込後の整理（リンク修復・重複統合・タグ付与） | M | A-1, D-13 | 取込はそのまま入れ、整理は継続的に行う。まず機械的な候補列挙から |
 | W-3 | デイリーノート | M | D-7, D-15, U-1 | テンプレートからの生成と「今日のデイリー」は Android で実装済み。短文ストリーム（Mote）から選別して1本にまとめる部分が残る（M-4）。`wiki.period=daily` と `wiki.date` を書き、テンプレートを使った場合は `wiki.template` に Content ID を入れる |
 | W-4 | 鮮度: 起動時スナップショットをやめ、ノードの Subscribe に繋ぐ | S–M | — | Android は SDK の購読を使う。Desktop は `watch` の long-poll のままで、[store.rs:120](../apps/wiki-server/src/store.rs#L120) の一括ロードを置き換える。ノード側の Subscribe/Resume は実装済み（[app-api.md](core/app-api.md#L113-L120)） |
-| W-5 | 添付画像・SVG の埋め込み表示 | S | — | GUI の既知ギャップ |
+| W-5 | 添付画像・SVG の埋め込み表示 | S | — | GUI の既知ギャップ。Desktop は画像を本文に**インライン**で置き、幅広は中央カラムから左右へ広げ（ブレイクアウト）、クリックで**全画面拡大**、挿入は **`Ctrl+V` とドラッグ＆ドロップ**、**ファイル名はホバー時のみ**画像内に控えめに出す（[design.md](apps/folio/design.md) §5.4） |
 | W-6 | 競合: 3-way マージ、アプリからの kind/delete 競合解決 | M | — | 複数端末で書く前に必要。それまでは後回し |
-| W-9 | 合成編集: 領域つきエディタで複数 Content を1枚として編集する（GUI と Android） | L | D-17, D-19, D-28 | Android の文書エディタと取り込み先のその場編集（深さ2、本文・タイトル・プロパティ・表）は実装済み。残りは Desktop のインライン編集、フラグメント、競合時の取り込み UI（[composition.md](apps/folio/composition.md)）。Neovim は別 pane |
+| W-9 | 合成編集: 領域つきエディタで複数 Content を1枚として編集する（GUI と Android） | L | D-17, D-19, D-28 | Android の文書エディタと取り込み先のその場編集（深さ2、本文・タイトル・プロパティ・表）は実装済み。残りはフラグメント、競合時の取り込み UI（[composition.md](apps/folio/composition.md)）。**Desktop のインライン編集は W-11 で実装する**（この項目では追わない。二重管理にしない）。Neovim は別 pane |
 | W-10 | snippet 変換の1回保存化 | S | C-8 | `!` フェンス変換が今は2回の保存（[status.md](apps/folio/status.md#2-共有基盤)）。バッチ受理に寄せる |
+| W-11 | Desktop の作り直し（シェル・視覚言語・編集面） | L | D-51〜D-59 | [design.md](apps/folio/design.md) の骨格・体験・視覚言語が実装され、モック（[mockups/folio-desktop](../mockups/folio-desktop)）と一致する。本文の Live Preview 編集・表のセル編集・埋め込みのその場編集・auto-surround が動く（根拠: [design.md](apps/folio/design.md)） |
+| W-12 | Desktop の複数ウィンドウと本文バッファ | M | W-11, D-53 | `ContentId` ごとの `DocumentBuffer` と `ViewState` が分離され、同じページを複数の面で開いても自己競合しない。カーソル写像・Undo の帰属・未変換フェンスの遷移が [text-buffer.md](apps/folio/text-buffer.md) のとおり（根拠: [text-buffer.md](apps/folio/text-buffer.md)） |
 
 ### 4.2 Mote（G1・G2 の入力側）
 
@@ -229,6 +242,8 @@ D-10 の判断は正しい。影響範囲は限られる。
 | S-5 | Haas-ja の量子化モデルがスマホで実用的な速度・精度で動くか | 1–2日 | 保留のまま（D-1 は影響を受けない） |
 
 ## 6. 推奨順序（提案）
+
+2026-12-21 の更新。Desktop の作り直しを設計した（Elyx のモック [mockups/folio-desktop](../mockups/folio-desktop) と [design.md](apps/folio/design.md)、決定 D-51〜D-60。本文バッファは [text-buffer.md](apps/folio/text-buffer.md)）。次の着手は **W-11 の前提になる実証**（`text_editor` の `LineLook` で wiki 記法の decorate と表のセル編集を動かす）と、**環境の修正**（[flake.nix](../flake.nix) の `LD_LIBRARY_PATH` に wayland を足す。現状は X11 にフォールバックしておりネイティブ Wayland が起動しない）である。実装は W-11 → W-12 の順に進める。
 
 2026-12-20 の更新。「Mote の反応が悪い」というフィードバックを受け、Mote Android の操作経路を調べて M-7 として直した。変更系はタップ時に一覧へ投影し、短文送信は入力欄から端末の行列へ移した時点で確定して未送信の行を出し、未接続でも送れるようにした。検索は先頭ページを先に出す。実機での体感計測は未実施で、数値の受け入れ基準は未設定のまま残る。
 

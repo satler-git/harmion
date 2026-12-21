@@ -1,0 +1,328 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "./editor.elyx" as editorScreen
+import "../assets/icons/close.svg" as iconClose
+import "../assets/icons/plus.svg" as iconPlus
+import "../assets/icons/calendar.svg" as iconCalendar
+import "../assets/icons/clock.svg" as iconClock
+import "../assets/icons/trash.svg" as iconTrash
+
+// メタ情報とプロパティの確認だけを担う軽量なポップアップ。リンクとバックリンクは本文の下に置き、ここには出さない。
+inspector = frame {
+  doc: "Ctrl+I のポップアップ。タイトル、プロパティの追加・編集・削除、更新日・作成日、ページ削除の入口だけを置く。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [underlay, scrim, panel],
+
+  // 背後に敷く編集中の本文。editor.elyx をそのまま薄く置く。
+  underlay = frame : editorScreen.editor {
+    left: 0px,
+    top: 0px,
+    opacity: 0.34
+  }
+
+  scrim = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 900px,
+    fill: {color: colorTokens.colors.bg, opacity: 0.5}
+  }
+
+  // 面と影で浮かせる。枠線は使わない。
+  panel = frame {
+    left: 460px,
+    top: 180px,
+    width: 520px,
+    height: .auto,
+    layout: {stack: {direction: .column, item-gap: 20px}},
+    fill: colorTokens.colors.elevated,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 66.6667%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    padding: 22px,
+    children: [header, propsSection, footer],
+
+    // タイトルを最も明るく、SemiBold で置く。
+    header = frame {
+      width: 100%,
+      height: 32px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [headerTitle, closeButton],
+
+      headerTitle = text {
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.h1,
+        font-style: "SemiBold"
+      }
+
+      closeButton = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        corner-radius: 6px,
+        children: closeIcon,
+
+        closeIcon = asset {
+          width: 15px,
+          height: 15px,
+          fill: colorTokens.colors.text-faint,
+          contents: iconClose
+        }
+      }
+    }
+
+    // user.* だけを出す。wiki.* と他アプリの属性はここに現れない。
+    // キーは内部の名前空間を外し、名前だけを出す。
+    propsSection = frame {
+      doc: "編集できるのは user.* のプロパティだけ。wiki.* と他アプリが書いた属性は一覧に出さない。内部の名前空間は user.* だが、画面にはキー名だけを出す。",
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 10px}},
+      children: [propsLabel, propRow1, propRow2, propRow3, propAddRow],
+
+      propsLabel = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "プロパティ",
+        font-size: typeScale.typeScale.tab
+      }
+
+      propRow1 = frame {
+        width: 100%,
+        height: 32px,
+        layout: {stack: {align-items: .center, item-gap: 12px}},
+        children: [key1, value1, del1],
+
+        key1 = text {
+          width: 120px,
+          fill: colorTokens.colors.text-muted,
+          contents: "status",
+          font-size: 12.5,
+          font-family: "Monaspace Argon"
+        }
+
+        value1 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.surface-raised,
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: value1Text,
+
+          value1Text = text {
+            fill: colorTokens.colors.text,
+            contents: "進行中",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        del1 = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          children: del1Icon,
+
+          del1Icon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconTrash
+          }
+        }
+      }
+
+      propRow2 = frame {
+        width: 100%,
+        height: 32px,
+        layout: {stack: {align-items: .center, item-gap: 12px}},
+        children: [key2, value2, del2],
+
+        key2 = text {
+          width: 120px,
+          fill: colorTokens.colors.text-muted,
+          contents: "due",
+          font-size: 12.5,
+          font-family: "Monaspace Argon"
+        }
+
+        value2 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.surface-raised,
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: value2Text,
+
+          value2Text = text {
+            fill: colorTokens.colors.text,
+            contents: "2026-12-27",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        del2 = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          children: del2Icon,
+
+          del2Icon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconTrash
+          }
+        }
+      }
+
+      // 値の編集中。空の値には入力待ちの枠とプレースホルダを出す。
+      propRow3 = frame {
+        width: 100%,
+        height: 32px,
+        layout: {stack: {align-items: .center, item-gap: 12px}},
+        children: [key3, value3, del3],
+
+        key3 = text {
+          width: 120px,
+          fill: colorTokens.colors.text-muted,
+          contents: "review",
+          font-size: 12.5,
+          font-family: "Monaspace Argon"
+        }
+
+        value3 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.surface-raised,
+          border: {color: colorTokens.colors.accent, width: 1.5px},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: value3Text,
+
+          value3Text = text {
+            fill: colorTokens.colors.text-faint,
+            contents: "値を入力",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        del3 = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          children: del3Icon,
+
+          del3Icon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconTrash
+          }
+        }
+      }
+
+      propAddRow = frame {
+        width: 100%,
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 8px}},
+        children: [propAddIcon, propAddText],
+
+        propAddIcon = asset {
+          width: 14px,
+          height: 14px,
+          fill: colorTokens.colors.text-muted,
+          contents: iconPlus
+        }
+
+        propAddText = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "プロパティを追加",
+          font-size: typeScale.typeScale.tab
+        }
+      }
+    }
+
+    // 最下段。更新と作成は三次情報、右端は削除の入口。
+    footer = frame {
+      width: 100%,
+      height: 28px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [metaRow, dangerRow],
+
+      metaRow = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 16px}},
+        children: [updated, created],
+
+        updated = frame {
+          height: 18px,
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          children: [updatedIcon, updatedText],
+
+          updatedIcon = asset {
+            width: 12px,
+            height: 12px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconClock
+          }
+
+          updatedText = text {
+            fill: colorTokens.colors.text-faint,
+            contents: "更新 2026-12-21 14:31",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+
+        created = frame {
+          height: 18px,
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          children: [createdIcon, createdText],
+
+          createdIcon = asset {
+            width: 12px,
+            height: 12px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconCalendar
+          }
+
+          createdText = text {
+            fill: colorTokens.colors.text-faint,
+            contents: "作成 2026-10-02",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+      }
+
+      dangerRow = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 8px}},
+        children: [dangerIcon, dangerText],
+
+        dangerIcon = asset {
+          width: 15px,
+          height: 15px,
+          fill: colorTokens.colors.danger,
+          contents: iconTrash
+        }
+
+        dangerText = text {
+          fill: colorTokens.colors.danger,
+          contents: "ページを削除",
+          font-size: typeScale.typeScale.tab
+        }
+      }
+    }
+  }
+}

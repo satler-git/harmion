@@ -1,0 +1,1323 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/arrow-left.svg" as iconArrowLeft
+import "../assets/icons/arrow-right.svg" as iconArrowRight
+import "../assets/icons/plus.svg" as iconPlus
+import "../assets/icons/search.svg" as iconSearch
+import "../assets/icons/sort.svg" as iconSort
+import "../assets/icons/link.svg" as iconLink
+import "../assets/icons/circle-slash.svg" as iconCircleSlash
+import "../assets/icons/clock.svg" as iconClock
+import "../assets/icons/calendar.svg" as iconCalendar
+import "../assets/icons/image.svg" as iconImage
+
+home = frame {
+  doc: "Ctrl+T で開く一時的なホーム。固定のホームタブは持たず、ここからページを開くとこのタブごと上書きされる。1タブだけなのでタブバー・戻る/進む・+ は描かず、上端の 44px は高さの予約として空ける。更新の新しい順に6列4段のカードで並べ、各カードはタイトルを最上部に置いて本文の抜粋を見せる（サムネイル付きはタイトル → 画像 → 抜粋の順）。タイトルは長くても2行まで。抜粋は5行までで、4行目まではそのまま見せ、5行目だけを下端の面の色へ抜く。24枚の内訳: 長文=card1/5/8/11/15/18/21、1行の短文=card2/6/9/13/16/20/23、空ページ（本文なし）=card3/10/17/24、画像サムネイル=card4/7/12/14/19/22（card12/19 は抜粋なし、card5 はタイトル2行）。並び順はラベルを持たない3つのアイコンで切り替え、選択中のものだけ面で示す。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, shelf, dateOverlay],
+
+  // ---- 上端: 高さの予約だけ。タブバーも戻る/進むも + も描かない ----
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 44px,
+    children: statusDot,
+
+    // 接続状態は文字ではなく小さな点。平常は目立たない。
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  // ---- 中: 並び順の帯とカードの棚 ----
+  shelf = frame {
+    left: 0px,
+    top: 44px,
+    width: 1440px,
+    height: 856px,
+    layout: {stack: {direction: .column}},
+    overflow: .clip,
+    children: shelfColumn,
+
+    shelfColumn = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 16px}},
+      padding: [16px, 20px, 0px],
+      children: [headerRow, cardGrid],
+
+      // 左は並び順のアイコン3つ、右は入口のアイコンだけ。件数も説明も出さない。
+      headerRow = frame {
+        width: 100%,
+        height: 28px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [sortGroup, headerActions],
+
+        // 選択中のものだけ面で示す。ラベルは持たない。
+        // 見た目は 16px、ヒットエリアは 28px。
+        sortGroup = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          children: [sortUpdated, sortLinked, sortOrphan],
+
+          sortUpdated = frame {
+            doc: "更新の新しい順。",
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-raised,
+            corner-radius: 7px,
+            children: sortUpdatedIcon,
+
+            sortUpdatedIcon = asset {
+              width: 16px,
+              height: 16px,
+              fill: colorTokens.colors.text,
+              contents: iconSort
+            }
+          }
+
+          sortLinked = frame {
+            doc: "リンクが多い順。",
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 7px,
+            children: sortLinkedIcon,
+
+            sortLinkedIcon = asset {
+              width: 16px,
+              height: 16px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconLink
+            }
+          }
+
+          sortOrphan = frame {
+            doc: "どこからもリンクされていない孤立ページだけを並べる。",
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 7px,
+            children: sortOrphanIcon,
+
+            sortOrphanIcon = asset {
+              width: 16px,
+              height: 16px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconCircleSlash
+            }
+          }
+        }
+
+        // 見た目は 15px、ヒットエリアは 28px。
+        headerActions = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          children: [periodButton, newPageButton, paletteButton],
+
+          // 定期ノートは畳んだまま。全幅の帯は持たず、この1つに畳む。
+          periodButton = frame {
+            doc: "畳んだ定期ノートへの入口。",
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: periodIcon,
+
+            periodIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconClock
+            }
+          }
+
+          newPageButton = frame {
+            doc: "新しいページを作る。",
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: newPageIcon,
+
+            newPageIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconPlus
+            }
+          }
+
+          paletteButton = frame {
+            doc: "Ctrl+K のパレットを開く。",
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: paletteIcon,
+
+            paletteIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconSearch
+            }
+          }
+        }
+      }
+
+      // 6列4段のカード。カード間は余白だけで分け、枠線は持たない。
+      cardGrid = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 12px}},
+        children: [cardRow1, cardRow2, cardRow3, cardRow4],
+
+        cardRow1 = frame {
+          width: 100%,
+          layout: {stack: {item-gap: 16px}},
+          children: [card1, card2, card3, card4, card5, card6]
+        }
+
+        cardRow2 = frame {
+          width: 100%,
+          layout: {stack: {item-gap: 16px}},
+          children: [card7, card8, card9, card10, card11, card12]
+        }
+
+        cardRow3 = frame {
+          width: 100%,
+          layout: {stack: {item-gap: 16px}},
+          children: [card13, card14, card15, card16, card17, card18]
+        }
+
+        cardRow4 = frame {
+          width: 100%,
+          layout: {stack: {item-gap: 16px}},
+          children: [card19, card20, card21, card22, card23, card24]
+        }
+
+        // ---- 1段目 ----
+        // 長文。抜粋は5行まで。4行目まではそのまま見せ、5行目だけを面の色へ抜く。
+        card1 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card1Title, card1Body],
+
+          card1Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "家計の記録",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card1Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: [card1Excerpt, card1Fade],
+
+            card1Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "毎月の支出を hledger のジャーナルに記録している。固定費は先に把握してから、変動費の見直しに移る。月末に一度だけ締めて、翌月の予算を決める。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            // #18191F は colors.surface と同じ色。抜粋ボックスの高さ 84px の 75% から面へ抜く。
+            card1Fade = frame {
+              left: 0px,
+              top: 63px,
+              width: 184px,
+              height: 21px,
+              ignore-stack: .true,
+              fill: {
+                linear-gradient: {
+                  angle: 180deg,
+                  stops: [
+                    stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                    stop(100%, colorTokens.colors.surface)
+                  ]
+                }
+              }
+            }
+          }
+        }
+
+        // 1行だけの短文。
+        card2 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card2Title, card2Body],
+
+          card2Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "2026年の目標",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card2Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: card2Excerpt,
+
+            card2Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "読書は月2冊、運動は週3回。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        // 空ページ。本文がないので抜粋の領域は空のまま。
+        card3 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: card3Title,
+
+          card3Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "Rustのメモ",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+        }
+
+        // 画像サムネイル。実画像の代わりに面と淡いアイコンだけを置く。
+        card4 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 8px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          children: [card4Head, card4Thumb, card4Body],
+
+          // タイトルはカード種別によらず最上部に置く。
+          card4Head = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [18px, 18px, 0px],
+            children: card4Title,
+
+            card4Title = text {
+              width: 100%,
+              fill: colorTokens.colors.text,
+              contents: "読み書ノート",
+              font-size: 16,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          card4Thumb = frame {
+            width: 100%,
+            height: 88px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-raised,
+            children: card4ThumbIcon,
+
+            card4ThumbIcon = asset {
+              width: 24px,
+              height: 24px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconImage
+            }
+          }
+
+          card4Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [0px, 18px],
+            children: card4Excerpt,
+
+            card4Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "『ダンジョン飯』を読了。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        card5 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card5Title, card5Body],
+
+          card5Title = text {
+            doc: "長いタイトルは2行まで。2行のときも抜粋は5行のまま。",
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "今年の固定費と変動費の見直し方針",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card5Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: [card5Excerpt, card5Fade],
+
+            card5Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "家賃・通信・保険の3つを対象にする。乗り換えの手続きは春まで待ち、それまでは今の契約のまま様子を見る。違約金の有無は先に確かめておく。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            card5Fade = frame {
+              left: 0px,
+              top: 63px,
+              width: 184px,
+              height: 21px,
+              ignore-stack: .true,
+              fill: {
+                linear-gradient: {
+                  angle: 180deg,
+                  stops: [
+                    stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                    stop(100%, colorTokens.colors.surface)
+                  ]
+                }
+              }
+            }
+          }
+        }
+
+        card6 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card6Title, card6Body],
+
+          card6Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "レシート処理",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card6Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: card6Excerpt,
+
+            card6Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "レシートは週末に仕分ける。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        // ---- 2段目 ----
+        card7 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 8px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          children: [card7Head, card7Thumb, card7Body],
+
+          card7Head = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [18px, 18px, 0px],
+            children: card7Title,
+
+            card7Title = text {
+              width: 100%,
+              fill: colorTokens.colors.text,
+              contents: "料理の記録",
+              font-size: 16,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          card7Thumb = frame {
+            width: 100%,
+            height: 88px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-raised,
+            children: card7ThumbIcon,
+
+            card7ThumbIcon = asset {
+              width: 24px,
+              height: 24px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconImage
+            }
+          }
+
+          card7Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [0px, 18px],
+            children: card7Excerpt,
+
+            card7Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "出汁は前日に取る。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        card8 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card8Title, card8Body],
+
+          card8Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "旅行の計画",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card8Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: [card8Excerpt, card8Fade],
+
+            card8Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "12月は静かな海沿いの町に行く。宿は駅から歩ける範囲で選び、移動は一日一回までにする。行き先は現地で決めて、予定は詰め込まない。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            card8Fade = frame {
+              left: 0px,
+              top: 63px,
+              width: 184px,
+              height: 21px,
+              ignore-stack: .true,
+              fill: {
+                linear-gradient: {
+                  angle: 180deg,
+                  stops: [
+                    stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                    stop(100%, colorTokens.colors.surface)
+                  ]
+                }
+              }
+            }
+          }
+        }
+
+        card9 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card9Title, card9Body],
+
+          card9Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "週次のデイリー",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card9Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: card9Excerpt,
+
+            card9Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "毎週日曜に一週間を畳む。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        card10 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: card10Title,
+
+          card10Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "読んだ本の抜き書き",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+        }
+
+        card11 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card11Title, card11Body],
+
+          card11Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "引き落としの確認",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card11Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: [card11Excerpt, card11Fade],
+
+            card11Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "口座の残高は月初と月末の二回だけ見る。引き落としの前日には必要な額を移しておき、足りない月は先に気づけるようにする。使った額はその日のうちに書き足す。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            card11Fade = frame {
+              left: 0px,
+              top: 63px,
+              width: 184px,
+              height: 21px,
+              ignore-stack: .true,
+              fill: {
+                linear-gradient: {
+                  angle: 180deg,
+                  stops: [
+                    stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                    stop(100%, colorTokens.colors.surface)
+                  ]
+                }
+              }
+            }
+          }
+        }
+
+        // サムネイルだけ。抜粋は持たない。
+        card12 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 8px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          children: [card12Head, card12Thumb],
+
+          card12Head = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [18px, 18px, 0px],
+            children: card12Title,
+
+            card12Title = text {
+              width: 100%,
+              fill: colorTokens.colors.text,
+              contents: "三井住友の口座",
+              font-size: 16,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          card12Thumb = frame {
+            width: 100%,
+            height: 88px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-raised,
+            children: card12ThumbIcon,
+
+            card12ThumbIcon = asset {
+              width: 24px,
+              height: 24px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconImage
+            }
+          }
+        }
+
+        // ---- 3段目 ----
+        card13 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card13Title, card13Body],
+
+          card13Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "年末の片付け",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card13Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: card13Excerpt,
+
+            card13Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "使わなかった物を先に手放す。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        card14 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 8px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          children: [card14Head, card14Thumb, card14Body],
+
+          card14Head = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [18px, 18px, 0px],
+            children: card14Title,
+
+            card14Title = text {
+              width: 100%,
+              fill: colorTokens.colors.text,
+              contents: "冬の支度",
+              font-size: 16,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          card14Thumb = frame {
+            width: 100%,
+            height: 88px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-raised,
+            children: card14ThumbIcon,
+
+            card14ThumbIcon = asset {
+              width: 24px,
+              height: 24px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconImage
+            }
+          }
+
+          card14Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [0px, 18px],
+            children: card14Excerpt,
+
+            card14Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "窓の隙間は塞ぐ。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        card15 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card15Title, card15Body],
+
+          card15Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "語学の勉強",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card15Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: [card15Excerpt, card15Fade],
+
+            card15Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "一日15分、音読と書き取りを続ける。間違えた語だけを別のページに写し、週末にまとめて見直す。発音は録音して聞き返し、直すところを一つだけ決める。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            card15Fade = frame {
+              left: 0px,
+              top: 63px,
+              width: 184px,
+              height: 21px,
+              ignore-stack: .true,
+              fill: {
+                linear-gradient: {
+                  angle: 180deg,
+                  stops: [
+                    stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                    stop(100%, colorTokens.colors.surface)
+                  ]
+                }
+              }
+            }
+          }
+        }
+
+        card16 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card16Title, card16Body],
+
+          card16Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "散歩のコース",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card16Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: card16Excerpt,
+
+            card16Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "川沿いを40分歩く。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        card17 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: card17Title,
+
+          card17Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "写真の整理",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+        }
+
+        card18 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card18Title, card18Body],
+
+          card18Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "道具の手入れ",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card18Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: [card18Excerpt, card18Fade],
+
+            card18Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "包丁は週に一度研ぐ。刃物は乾かしてから仕舞い、柄の隙間の水気も拭き取る。研いだ日を書き残しておくと、次の間隔が自然に決まる。石は使う前に十分に水へ浸す。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            card18Fade = frame {
+              left: 0px,
+              top: 63px,
+              width: 184px,
+              height: 21px,
+              ignore-stack: .true,
+              fill: {
+                linear-gradient: {
+                  angle: 180deg,
+                  stops: [
+                    stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                    stop(100%, colorTokens.colors.surface)
+                  ]
+                }
+              }
+            }
+          }
+        }
+
+        // ---- 4段目 ----
+        // サムネイルだけ。抜粋は持たない。
+        card19 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 8px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          children: [card19Head, card19Thumb],
+
+          card19Head = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [18px, 18px, 0px],
+            children: card19Title,
+
+            card19Title = text {
+              width: 100%,
+              fill: colorTokens.colors.text,
+              contents: "音楽の記録",
+              font-size: 16,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          card19Thumb = frame {
+            width: 100%,
+            height: 88px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-raised,
+            children: card19ThumbIcon,
+
+            card19ThumbIcon = asset {
+              width: 24px,
+              height: 24px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconImage
+            }
+          }
+        }
+
+        card20 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card20Title, card20Body],
+
+          card20Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "手紙の下書き",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card20Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: card20Excerpt,
+
+            card20Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "時候の挨拶は短く、用件を先に。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        card21 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card21Title, card21Body],
+
+          card21Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "図書館の返却",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card21Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: [card21Excerpt, card21Fade],
+
+            card21Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "返却日は借りたその日に書き込む。読み終わった本は先に返し、続けて読む一冊だけを残す。延長できるのは一度までと決めておき、次に借りる本はその場で選ぶ。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            card21Fade = frame {
+              left: 0px,
+              top: 63px,
+              width: 184px,
+              height: 21px,
+              ignore-stack: .true,
+              fill: {
+                linear-gradient: {
+                  angle: 180deg,
+                  stops: [
+                    stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                    stop(100%, colorTokens.colors.surface)
+                  ]
+                }
+              }
+            }
+          }
+        }
+
+        card22 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 8px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          children: [card22Head, card22Thumb, card22Body],
+
+          card22Head = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [18px, 18px, 0px],
+            children: card22Title,
+
+            card22Title = text {
+              width: 100%,
+              fill: colorTokens.colors.text,
+              contents: "部屋の模様替え",
+              font-size: 16,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          card22Thumb = frame {
+            width: 100%,
+            height: 88px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-raised,
+            children: card22ThumbIcon,
+
+            card22ThumbIcon = asset {
+              width: 24px,
+              height: 24px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconImage
+            }
+          }
+
+          card22Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [0px, 18px],
+            children: card22Excerpt,
+
+            card22Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "配線は先にまとめる。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        card23 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card23Title, card23Body],
+
+          card23Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "朝の習慣",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card23Body = frame {
+            width: 100%,
+            height: 84px,
+            overflow: .clip,
+            children: card23Excerpt,
+
+            card23Excerpt = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "起きたら水を一杯飲む。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        card24 = frame {
+          width: 220px,
+          height: 176px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: card24Title,
+
+          card24Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "買い物の記録",
+            font-size: 16,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+        }
+      }
+    }
+  }
+
+  // ---- 左下: 日付のオーバーレイ ----
+  dateOverlay = frame {
+    left: 20px,
+    bottom: 18px,
+    height: 30px,
+    layout: {stack: {align-items: .center, item-gap: 8px}},
+    fill: colorTokens.colors.surface,
+    corner-radius: 8px,
+    padding: [0px, 10px],
+    children: [dateIcon, dateText],
+
+    dateIcon = asset {
+      width: 14px,
+      height: 14px,
+      fill: colorTokens.colors.text-faint,
+      contents: iconCalendar
+    }
+
+    dateText = text {
+      fill: colorTokens.colors.text-muted,
+      contents: "12月21日 (日)",
+      font-size: typeScale.typeScale.small
+    }
+  }
+}
+
+// 上端の予約領域の出し分け。通常は何も出さず、ポインタが乗ったときだけ
+// 戻る/進むを出す（外れて 0.5 秒は残す）。
+homeTopStates = frame {
+  doc: "上端の予約領域の出し分け。上段は通常（何も出ない）。下段は予約領域にポインタが乗ったときだけ戻る/進むが出る（外れて 0.5 秒は残る）。",
+  left: 0px,
+  top: 960px,
+  width: 1440px,
+  height: 200px,
+  layout: {stack: {direction: .column}},
+  fill: colorTokens.colors.bg,
+  children: [idleRow, hoverRow],
+
+  idleRow = frame {
+    width: 100%,
+    height: 100px,
+    children: idleDot,
+
+    idleDot = frame {
+      left: 1408px,
+      top: 47px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  hoverRow = frame {
+    width: 100%,
+    height: 100px,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    padding: [0px, 16px],
+    children: [hoverNav, hoverDot],
+
+    // 戻る/進むは予約領域の中に小さな面として出る。
+    hoverNav = frame {
+      height: 28px,
+      layout: {stack: {align-items: .center, item-gap: 2px}},
+      fill: colorTokens.colors.surface,
+      corner-radius: 8px,
+      padding: [0px, 4px],
+      children: [hoverBack, hoverForward],
+
+      hoverBack = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: hoverBackIcon,
+
+        hoverBackIcon = asset {
+          width: 17px,
+          height: 17px,
+          fill: colorTokens.colors.text-muted,
+          contents: iconArrowLeft
+        }
+      }
+
+      hoverForward = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: hoverForwardIcon,
+
+        hoverForwardIcon = asset {
+          width: 17px,
+          height: 17px,
+          fill: colorTokens.colors.text-faint,
+          contents: iconArrowRight
+        }
+      }
+    }
+
+    hoverDot = frame {
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+}

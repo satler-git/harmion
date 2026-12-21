@@ -1,0 +1,582 @@
+import "mockups/folio-desktop/tokens/colors.elyx" as colorTokens
+
+shellA = frame {
+  doc: "案A: タブと常設ライブラリ。左のライブラリとタブを常設し、本文を中央に置く。ページ情報は必要時だけ右に出す。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [library, main],
+
+  // ---- 左: ライブラリ ----
+  library = frame {
+    left: 0px,
+    top: 0px,
+    width: 264px,
+    height: 900px,
+    layout: {stack: {direction: .column, item-gap: 4px}},
+    fill: colorTokens.colors.surface,
+    padding: [16px, 12px],
+    children: [
+      libraryHeader,
+      searchBox,
+      spacer1,
+      libraryLabel,
+      allPages,
+      recent,
+      spacer2,
+      pagesLabel,
+      row1,
+      row2,
+      row3,
+      row4,
+      row5
+    ],
+
+    libraryHeader = frame {
+      width: 100%,
+      height: 28px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [libraryTitle, newPageButton],
+
+      libraryTitle = text {
+        fill: colorTokens.colors.text,
+        contents: "Folio",
+        font-size: 15
+      }
+
+      newPageButton = frame {
+        width: 24px,
+        height: 24px,
+        fill: colorTokens.colors.surface-raised,
+        corner-radius: 6px
+      }
+    }
+
+    searchBox = frame {
+      width: 100%,
+      height: 32px,
+      layout: {stack: {align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      corner-radius: 8px,
+      padding: [0px, 10px],
+      children: searchLabel,
+
+      searchLabel = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "ページ・本文・タグを検索",
+        font-size: 13
+      }
+    }
+
+    spacer1 = frame {
+      width: 100%,
+      height: 8px
+    }
+
+    libraryLabel = frame {
+      width: 100%,
+      height: 20px,
+      layout: {stack: {align-items: .center}},
+      padding: [0px, 8px],
+      children: libraryLabelText,
+
+      libraryLabelText = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "ライブラリ",
+        font-size: 11
+      }
+    }
+
+    allPages = frame {
+      width: 100%,
+      height: 28px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      corner-radius: 6px,
+      padding: [0px, 8px],
+      children: [allPagesText, allPagesCount],
+
+      allPagesText = text {
+        fill: colorTokens.colors.text,
+        contents: "すべてのページ",
+        font-size: 13
+      }
+
+      allPagesCount = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "17",
+        font-size: 12
+      }
+    }
+
+    recent = frame {
+      width: 100%,
+      height: 28px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      corner-radius: 6px,
+      padding: [0px, 8px],
+      children: [recentText, recentCount],
+
+      recentText = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "最近",
+        font-size: 13
+      }
+
+      recentCount = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "8",
+        font-size: 12
+      }
+    }
+
+    spacer2 = frame {
+      width: 100%,
+      height: 8px
+    }
+
+    pagesLabel = frame {
+      width: 100%,
+      height: 20px,
+      layout: {stack: {align-items: .center}},
+      padding: [0px, 8px],
+      children: pagesLabelText,
+
+      pagesLabelText = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "ページ",
+        font-size: 11
+      }
+    }
+
+    row1 = frame {
+      width: 100%,
+      height: 28px,
+      layout: {stack: {align-items: .center}},
+      corner-radius: 6px,
+      padding: [0px, 8px],
+      children: row1Text,
+
+      row1Text = text {
+        fill: colorTokens.colors.accent,
+        contents: "家計の記録",
+        font-size: 13
+      }
+    }
+
+    row2 = frame {
+      width: 100%,
+      height: 28px,
+      layout: {stack: {align-items: .center}},
+      corner-radius: 6px,
+      padding: [0px, 8px],
+      children: row2Text,
+
+      row2Text = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "2026年の目標",
+        font-size: 13
+      }
+    }
+
+    row3 = frame {
+      width: 100%,
+      height: 28px,
+      layout: {stack: {align-items: .center}},
+      corner-radius: 6px,
+      padding: [0px, 8px],
+      children: row3Text,
+
+      row3Text = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "月次レビュー",
+        font-size: 13
+      }
+    }
+
+    row4 = frame {
+      width: 100%,
+      height: 28px,
+      layout: {stack: {align-items: .center}},
+      corner-radius: 6px,
+      padding: [0px, 8px],
+      children: row4Text,
+
+      row4Text = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "レシート処理",
+        font-size: 13
+      }
+    }
+
+    row5 = frame {
+      width: 100%,
+      height: 28px,
+      layout: {stack: {align-items: .center}},
+      corner-radius: 6px,
+      padding: [0px, 8px],
+      children: row5Text,
+
+      row5Text = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "Rustのメモ",
+        font-size: 13
+      }
+    }
+  }
+
+  // ---- 右: タブ・本文・状態 ----
+  main = frame {
+    left: 264px,
+    top: 0px,
+    width: 1176px,
+    height: 900px,
+    layout: {stack: {direction: .column}},
+    children: [tabStrip, body, statusBar],
+
+    tabStrip = frame {
+      width: 100%,
+      height: 40px,
+      layout: {stack: {align-items: .center, item-gap: 4px}},
+      padding: [0px, 12px],
+      children: [tab1, tab2, tab3, newTab],
+
+      tab1 = frame {
+        height: 26px,
+        layout: {stack: {align-items: .center}},
+        fill: colorTokens.colors.surface-raised,
+        corner-radius: 6px,
+        padding: [0px, 10px],
+        children: tab1Text,
+
+        tab1Text = text {
+          fill: colorTokens.colors.text,
+          contents: "家計の記録",
+          font-size: 12
+        }
+      }
+
+      tab2 = frame {
+        height: 26px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 6px,
+        padding: [0px, 10px],
+        children: tab2Text,
+
+        tab2Text = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "読み書ノート",
+          font-size: 12
+        }
+      }
+
+      tab3 = frame {
+        height: 26px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 6px,
+        padding: [0px, 10px],
+        children: tab3Text,
+
+        tab3Text = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "Rustのメモ",
+          font-size: 12
+        }
+      }
+
+      newTab = frame {
+        width: 26px,
+        height: 26px,
+        fill: colorTokens.colors.surface-raised,
+        corner-radius: 6px
+      }
+    }
+
+    body = frame {
+      width: 100%,
+      height: 828px,
+      layout: {stack: {justify-content: .center}},
+      overflow: .clip,
+      children: [article, outline],
+
+      article = frame {
+        width: 800px,
+        height: 828px,
+        layout: {stack: {direction: .column, item-gap: 18px}},
+        padding: [40px, 0px],
+        children: [pageTitle, pageMeta, paragraph, bullets, embed, tableBlock],
+
+        pageTitle = text {
+          fill: colorTokens.colors.text,
+          contents: "家計の記録",
+          font-size: 30
+        }
+
+        pageMeta = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "更新 14:31 ・ 作成 10/02 ・ 13 バックリンク",
+          font-size: 12
+        }
+
+        paragraph = text {
+          width: 100%,
+          fill: colorTokens.colors.text,
+          contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+          font-size: 15,
+          line-height: 1.7
+        }
+
+        bullets = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          children: [bullet1, bullet2, bullet3],
+
+          bullet1 = text {
+            fill: colorTokens.colors.text,
+            contents: "・家賃は毎月27日に引き落とされる",
+            font-size: 15
+          }
+
+          bullet2 = text {
+            fill: colorTokens.colors.text,
+            contents: "・クレジットカードの締め日は月末",
+            font-size: 15
+          }
+
+          bullet3 = text {
+            fill: colorTokens.colors.text,
+            contents: "・レシートは撮って [[レシート処理]] へ",
+            font-size: 15
+          }
+        }
+
+        // 取り込みのキャップ（D-35）
+        embed = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          border: colorTokens.colors.hairline,
+          corner-radius: 8px,
+          overflow: .clip,
+          children: [embedCap, embedBody],
+
+          embedCap = frame {
+            width: 100%,
+            height: 32px,
+            layout: {
+              stack: {justify-content: .space-between, align-items: .center}
+            },
+            fill: colorTokens.colors.surface,
+            padding: [0px, 12px],
+            children: [embedCapTitle, embedCapMore],
+
+            embedCapTitle = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "買い物ジャーナル",
+              font-size: 12
+            }
+
+            embedCapMore = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "⋯",
+              font-size: 13
+            }
+          }
+
+          embedBody = frame {
+            width: 100%,
+            layout: {stack: {direction: .column, item-gap: 4px}},
+            fill: colorTokens.colors.code-bg,
+            padding: 12px,
+            children: [ledger1, ledger2],
+
+            ledger1 = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "2026-11-16 * 買い物    支出:食費  1,200 JPY",
+              font-size: 12
+            }
+
+            ledger2 = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "2026-11-17 * 電車      支出:交通    420 JPY",
+              font-size: 12
+            }
+          }
+        }
+
+        // 表（セルを直接編集する面）
+        tableBlock = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          border: colorTokens.colors.hairline,
+          corner-radius: 6px,
+          overflow: .clip,
+          children: [tableHead, tableRow1, tableRow2],
+
+          tableHead = frame {
+            width: 100%,
+            height: 32px,
+            layout: {stack: {align-items: .center}},
+            fill: colorTokens.colors.surface,
+            children: [head1, head2],
+
+            head1 = frame {
+              width: 50%,
+              height: 32px,
+              layout: {stack: {align-items: .center}},
+              padding: [0px, 12px],
+              children: head1Text,
+
+              head1Text = text {
+                fill: colorTokens.colors.text,
+                contents: "要素",
+                font-size: 13
+              }
+            }
+
+            head2 = frame {
+              width: 50%,
+              height: 32px,
+              layout: {stack: {align-items: .center}},
+              padding: [0px, 12px],
+              children: head2Text,
+
+              head2Text = text {
+                fill: colorTokens.colors.text,
+                contents: "状態",
+                font-size: 13
+              }
+            }
+          }
+
+          tableRow1 = frame {
+            width: 100%,
+            height: 32px,
+            layout: {stack: {align-items: .center}},
+            border: {color: colorTokens.colors.hairline, sides: .top},
+            children: [cell1a, cell1b],
+
+            cell1a = frame {
+              width: 50%,
+              height: 32px,
+              layout: {stack: {align-items: .center}},
+              padding: [0px, 12px],
+              children: cell1aText,
+
+              cell1aText = text {
+                fill: colorTokens.colors.text-muted,
+                contents: "hledger",
+                font-size: 13
+              }
+            }
+
+            cell1b = frame {
+              width: 50%,
+              height: 32px,
+              layout: {stack: {align-items: .center}},
+              padding: [0px, 12px],
+              children: cell1bText,
+
+              cell1bText = text {
+                fill: colorTokens.colors.text-muted,
+                contents: "稼働",
+                font-size: 13
+              }
+            }
+          }
+
+          tableRow2 = frame {
+            width: 100%,
+            height: 32px,
+            layout: {stack: {align-items: .center}},
+            border: {color: colorTokens.colors.hairline, sides: .top},
+            children: [cell2a, cell2b],
+
+            cell2a = frame {
+              width: 50%,
+              height: 32px,
+              layout: {stack: {align-items: .center}},
+              padding: [0px, 12px],
+              children: cell2aText,
+
+              cell2aText = text {
+                fill: colorTokens.colors.text-muted,
+                contents: "レシート取込",
+                font-size: 13
+              }
+            }
+
+            cell2b = frame {
+              width: 50%,
+              height: 32px,
+              layout: {stack: {align-items: .center}},
+              padding: [0px, 12px],
+              children: cell2bText,
+
+              cell2bText = text {
+                fill: colorTokens.colors.text-muted,
+                contents: "保留",
+                font-size: 13
+              }
+            }
+          }
+        }
+      }
+
+      outline = frame {
+        width: 176px,
+        height: 828px,
+        layout: {stack: {direction: .column, item-gap: 10px}},
+        padding: [40px, 16px],
+        children: [outlineLabel, outline1, outline2, outline3],
+
+        outlineLabel = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "目次",
+          font-size: 11
+        }
+
+        outline1 = text {
+          fill: colorTokens.colors.accent,
+          contents: "買い物ジャーナル",
+          font-size: 12
+        }
+
+        outline2 = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "今月の残高",
+          font-size: 12
+        }
+
+        outline3 = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "固定費の見直し",
+          font-size: 12
+        }
+      }
+    }
+
+    statusBar = frame {
+      width: 100%,
+      height: 32px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface,
+      padding: [0px, 16px],
+      children: [statusLeft, statusRight],
+
+      statusLeft = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "保存済み ・ オフラインキャッシュ",
+        font-size: 11
+      }
+
+      statusRight = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "Neovim 未接続",
+        font-size: 11
+      }
+    }
+  }
+}

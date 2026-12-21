@@ -1,0 +1,350 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "./editor.elyx" as editorScreen
+import "../assets/icons/close.svg" as iconClose
+import "../assets/icons/alert.svg" as iconAlert
+import "../assets/icons/checkbox.svg" as iconCheckbox
+
+// 同名のページがあるときの候補選択。
+dialogAmbiguous = frame {
+  doc: "同名リンクの選択。候補行はページ名を繰り返さず、本文の先頭で見分けて選ばせる。行をクリックするか Enter でそのまま開き、ホバーと選択で面が変わる。候補の並び順は決定的にする（作成が古い順、同時刻は Content ID の昇順）。メタ情報を出さないぶん、この順序が唯一の手がかりになる。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [ambiguousUnderlay, ambiguousScrim, ambiguousDialog],
+
+  ambiguousUnderlay = frame : editorScreen.editor {
+    left: 0px,
+    top: 0px,
+    opacity: 0.34
+  }
+
+  ambiguousScrim = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 900px,
+    fill: {color: colorTokens.colors.bg, opacity: 0.5}
+  }
+
+  ambiguousDialog = frame {
+    left: 440px,
+    top: 208px,
+    width: 560px,
+    height: .auto,
+    layout: {stack: {direction: .column, item-gap: 16px}},
+    fill: colorTokens.colors.elevated,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 66.6667%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    padding: 20px,
+    children: [ambiguousHead, ambiguousCandidates, ambiguousFooter],
+
+    ambiguousHead = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 6px}},
+      children: [ambiguousHeadTop, ambiguousTitle],
+
+      ambiguousHeadTop = frame {
+        width: 100%,
+        height: 28px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [ambiguousHeadLabel, ambiguousClose],
+
+        ambiguousHeadLabel = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "同名のページがあります",
+          font-size: typeScale.typeScale.tab
+        }
+
+        ambiguousClose = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: ambiguousCloseIcon,
+
+          ambiguousCloseIcon = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconClose
+          }
+        }
+      }
+
+      // 開こうとしているリンクのページ名。タイトルとして最も明るく置く。
+      ambiguousTitle = text {
+        fill: colorTokens.colors.text,
+        contents: "レシート処理",
+        font-size: typeScale.typeScale.h2,
+        font-style: "SemiBold"
+      }
+    }
+
+    // 候補。同じ名前なので、名前ではなく中身で見分ける。
+    ambiguousCandidates = frame {
+      doc: "候補のページ名はどれも同じなので行に出さない。本文の先頭だけで見分ける。行をクリックするか Enter で即座に開き、選択中の行は面とアクセントの枠で、ホバー中の行は面の明度差で示す。",
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 8px}},
+      children: [candidateA, candidateB],
+
+      // 選択中。面が明るく、アクセントの枠が付く。
+      candidateA = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        fill: colorTokens.colors.surface-hover,
+        border: {color: colorTokens.colors.accent, width: 1.5px},
+        corner-radius: 8px,
+        padding: 12px,
+        children: candidateAPreview,
+
+        candidateAPreview = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          children: [candidateALine1, candidateALine2, candidateALine3],
+
+          candidateALine1 = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "2026-11-16 * 買い物      支出:食費     1,200 JPY",
+            font-size: 12,
+            font-family: "Monaspace Argon"
+          }
+
+          candidateALine2 = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "2026-11-17 * 電車        支出:交通       420 JPY",
+            font-size: 12,
+            font-family: "Monaspace Argon"
+          }
+
+          candidateALine3 = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "2026-11-20 * 家賃        支出:住居    98,000 JPY",
+            font-size: 12,
+            font-family: "Monaspace Argon"
+          }
+        }
+      }
+
+      // ホバー中。枠は出さず、面を一段明るくする。
+      candidateB = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        fill: colorTokens.colors.surface-raised,
+        corner-radius: 8px,
+        padding: 12px,
+        children: candidateBPreview,
+
+        candidateBPreview = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          children: [candidateBLine1, candidateBLine2, candidateBLine3],
+
+          candidateBLine1 = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "領収書は当日のうちに処理する。",
+            font-size: typeScale.typeScale.tab
+          }
+
+          candidateBLine2 = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "経費は交通費と消耗品に分ける。",
+            font-size: typeScale.typeScale.tab
+          }
+
+          candidateBLine3 = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "月の締めは28日。",
+            font-size: typeScale.typeScale.tab
+          }
+        }
+      }
+    }
+
+    // 今回だけか、以後もこの解決を使うか。ボタンではなくチェックボックス1つに逃がす。
+    ambiguousFooter = frame {
+      width: 100%,
+      height: 28px,
+      layout: {stack: {align-items: .center, item-gap: 8px}},
+      children: [alwaysCheck, alwaysLabel],
+
+      alwaysCheck = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: alwaysCheckIcon,
+
+        alwaysCheckIcon = asset {
+          width: 16px,
+          height: 16px,
+          fill: colorTokens.colors.text-muted,
+          contents: iconCheckbox
+        }
+      }
+
+      alwaysLabel = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "常に",
+        font-size: typeScale.typeScale.tab
+      }
+    }
+  }
+}
+
+// 削除の確認。戻せないことだけを短く伝える。
+dialogDelete = frame {
+  doc: "削除の確認。対象のページ名と、アプリ内からは復元できないことだけを出す。",
+  left: 1760px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [deleteUnderlay, deleteScrim, deleteDialog],
+
+  deleteUnderlay = frame : editorScreen.editor {
+    left: 0px,
+    top: 0px,
+    opacity: 0.34
+  }
+
+  deleteScrim = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 900px,
+    fill: {color: colorTokens.colors.bg, opacity: 0.5}
+  }
+
+  deleteDialog = frame {
+    left: 510px,
+    top: 320px,
+    width: 420px,
+    height: .auto,
+    layout: {stack: {direction: .column, item-gap: 16px}},
+    fill: colorTokens.colors.elevated,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 66.6667%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    padding: 20px,
+    children: [deleteHead, deleteTarget, deleteWarning, deleteButtons],
+
+    // 警告アイコンはここ1か所だけ。
+    deleteHead = frame {
+      width: 100%,
+      height: 28px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [deleteHeadLeft, deleteClose],
+
+      deleteHeadLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 8px}},
+        children: [deleteHeadIcon, deleteHeadText],
+
+        deleteHeadIcon = asset {
+          width: 16px,
+          height: 16px,
+          fill: colorTokens.colors.danger,
+          contents: iconAlert
+        }
+
+        deleteHeadText = text {
+          fill: colorTokens.colors.text,
+          contents: "ページを削除",
+          font-size: typeScale.typeScale.h3,
+          font-style: "SemiBold"
+        }
+      }
+
+      deleteClose = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        corner-radius: 6px,
+        children: deleteCloseIcon,
+
+        deleteCloseIcon = asset {
+          width: 14px,
+          height: 14px,
+          fill: colorTokens.colors.text-faint,
+          contents: iconClose
+        }
+      }
+    }
+
+    // 削除する対象。入力欄ではないのでボックスに入れない。
+    deleteTarget = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      contents: "レシート処理",
+      font-size: typeScale.typeScale.body
+    }
+
+    // 戻せないことだけ。長い説明は置かない。
+    deleteWarning = text {
+      width: 100%,
+      fill: colorTokens.colors.danger,
+      contents: "アプリ内では復元できません",
+      font-size: typeScale.typeScale.small
+    }
+
+    deleteButtons = frame {
+      width: 100%,
+      height: 32px,
+      layout: {
+        stack: {justify-content: .end, align-items: .center, item-gap: 8px}
+      },
+      children: [cancelButton, deleteConfirmButton],
+
+      cancelButton = frame {
+        height: 30px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        border: colorTokens.colors.hairline-strong,
+        corner-radius: 6px,
+        padding: [0px, 14px],
+        children: cancelText,
+
+        cancelText = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "キャンセル",
+          font-size: typeScale.typeScale.small
+        }
+      }
+
+      deleteConfirmButton = frame {
+        height: 30px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        fill: colorTokens.colors.danger,
+        corner-radius: 6px,
+        padding: [0px, 14px],
+        children: deleteConfirmText,
+
+        deleteConfirmText = text {
+          fill: colorTokens.colors.bg,
+          contents: "削除",
+          font-size: typeScale.typeScale.small
+        }
+      }
+    }
+  }
+}

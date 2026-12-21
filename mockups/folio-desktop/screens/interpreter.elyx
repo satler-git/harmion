@@ -1,0 +1,518 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/refresh.svg" as iconRefresh
+import "../assets/icons/dots.svg" as iconDots
+import "../assets/icons/alert.svg" as iconAlert
+import "../assets/icons/unlink.svg" as iconUnlink
+
+// Interpreter の結果表示。埋め込みと同じ上キャップの面を使い、操作は再実行とメニューのアイコンだけ。
+// エラーや未接続も強調色を使わず、淡い面の1行で示す。本文カラムは editor.elyx と同じ中央 800px。
+// 結果が出ている状態。
+interpreterResult = frame {
+  doc: "![provider(...)] の結果。上キャップの左はプロバイダ名と種別、右は再実行とメニュー。本体は表、下端は細い閉じ面だけ。",
+  left: 320px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [lead, resultBlock],
+
+  lead = text {
+    left: 320px,
+    top: 100px,
+    width: 800px,
+    fill: colorTokens.colors.text,
+    contents: "今月の支出を hledger から引いている。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  resultBlock = frame {
+    left: 320px,
+    top: 176px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    corner-radius: 10px,
+    overflow: .clip,
+    children: [resultTop, resultBody, resultBottom],
+
+    // トグルの場所が無いので、左の余白は本文と同じ 16px にしてプロバイダ名を本文に揃える。
+    resultTop = frame {
+      width: 100%,
+      height: 36px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      padding: [0px, 6px, 0px, 16px],
+      children: [resultTopLeft, resultTopRight],
+
+      resultTopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 8px}},
+        children: [resultProvider, resultKind],
+
+        resultProvider = text {
+          fill: colorTokens.colors.text,
+          contents: "hledger",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold"
+        }
+
+        resultKind = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "ledger",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      resultTopRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [resultRefresh, resultMore],
+
+        resultRefresh = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          children: resultRefreshIcon,
+
+          resultRefreshIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconRefresh
+          }
+        }
+
+        resultMore = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          children: resultMoreIcon,
+
+          resultMoreIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconDots
+          }
+        }
+      }
+    }
+
+    resultBody = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      fill: colorTokens.colors.surface,
+      padding: [10px, 16px, 12px],
+      children: [resultHead, resultRow1, resultRow2, resultRow3, resultTotal],
+
+      resultHead = frame {
+        width: 100%,
+        height: 26px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [resultHeadLabel, resultHeadAmount],
+
+        resultHeadLabel = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "費目",
+          font-size: typeScale.typeScale.small
+        }
+
+        resultHeadAmount = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "今月",
+          font-size: typeScale.typeScale.small
+        }
+      }
+
+      resultRow1 = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        border: {color: colorTokens.colors.hairline, sides: .top},
+        children: [resultRow1Label, resultRow1Amount],
+
+        resultRow1Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "住居",
+          font-size: typeScale.typeScale.small
+        }
+
+        resultRow1Amount = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "98,000",
+          font-size: typeScale.typeScale.tab,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      resultRow2 = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        border: {color: colorTokens.colors.hairline, sides: .top},
+        children: [resultRow2Label, resultRow2Amount],
+
+        resultRow2Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "食費",
+          font-size: typeScale.typeScale.small
+        }
+
+        resultRow2Amount = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "42,300",
+          font-size: typeScale.typeScale.tab,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      resultRow3 = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        border: {color: colorTokens.colors.hairline, sides: .top},
+        children: [resultRow3Label, resultRow3Amount],
+
+        resultRow3Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "交通",
+          font-size: typeScale.typeScale.small
+        }
+
+        resultRow3Amount = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "8,400",
+          font-size: typeScale.typeScale.tab,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      resultTotal = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        border: {color: colorTokens.colors.hairline-strong, sides: .top},
+        children: [resultTotalLabel, resultTotalAmount],
+
+        resultTotalLabel = text {
+          fill: colorTokens.colors.text,
+          contents: "合計",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold"
+        }
+
+        resultTotalAmount = text {
+          fill: colorTokens.colors.text,
+          contents: "148,700",
+          font-size: typeScale.typeScale.tab,
+          font-family: "Monaspace Argon",
+          font-style: "SemiBold"
+        }
+      }
+    }
+
+    // 下端は閉じ線だけ。ボタン用の行は足さない。
+    resultBottom = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline-strong
+    }
+  }
+}
+
+// 実行が失敗した状態。
+interpreterError = frame {
+  doc: "実行が失敗した状態。強調色を使わず、淡い面の1行に小さなアイコンと短い語だけを置く。右は再実行アイコンだけ。",
+  left: 320px,
+  top: 1200px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [lead, errorLine],
+
+  lead = text {
+    left: 320px,
+    top: 100px,
+    width: 800px,
+    fill: colorTokens.colors.text,
+    contents: "今月の支出を hledger から引いている。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  errorLine = frame {
+    left: 320px,
+    top: 176px,
+    width: 800px,
+    height: 40px,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    fill: colorTokens.colors.surface-raised,
+    corner-radius: 10px,
+    padding: [0px, 6px, 0px, 16px],
+    children: [errorLeft, errorRefresh],
+
+    errorLeft = frame {
+      height: 28px,
+      layout: {stack: {align-items: .center, item-gap: 8px}},
+      children: [errorIcon, errorProvider, errorWord],
+
+      errorIcon = asset {
+        width: 15px,
+        height: 15px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconAlert
+      }
+
+      errorProvider = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "hledger",
+        font-size: typeScale.typeScale.small,
+        font-style: "SemiBold"
+      }
+
+      errorWord = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "実行できませんでした",
+        font-size: typeScale.typeScale.small
+      }
+    }
+
+    errorRefresh = frame {
+      width: 28px,
+      height: 28px,
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      children: errorRefreshIcon,
+
+      errorRefreshIcon = asset {
+        width: 15px,
+        height: 15px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconRefresh
+      }
+    }
+  }
+}
+
+// 提供元が未接続の状態。
+interpreterUnavailable = frame {
+  doc: "提供元が未接続の状態。エラーと同じ淡い面の1行で、右は再実行アイコンだけ。強調色は使わない。",
+  left: 2160px,
+  top: 1200px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [lead, unavailableLine],
+
+  lead = text {
+    left: 320px,
+    top: 100px,
+    width: 800px,
+    fill: colorTokens.colors.text,
+    contents: "今月の支出を hledger から引いている。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  unavailableLine = frame {
+    left: 320px,
+    top: 176px,
+    width: 800px,
+    height: 40px,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    fill: colorTokens.colors.surface-raised,
+    corner-radius: 10px,
+    padding: [0px, 6px, 0px, 16px],
+    children: [unavailableLeft, unavailableRefresh],
+
+    unavailableLeft = frame {
+      height: 28px,
+      layout: {stack: {align-items: .center, item-gap: 8px}},
+      children: [unavailableIcon, unavailableProvider, unavailableWord],
+
+      unavailableIcon = asset {
+        width: 15px,
+        height: 15px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconUnlink
+      }
+
+      unavailableProvider = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "hledger",
+        font-size: typeScale.typeScale.small,
+        font-style: "SemiBold"
+      }
+
+      unavailableWord = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "未接続",
+        font-size: typeScale.typeScale.small
+      }
+    }
+
+    unavailableRefresh = frame {
+      width: 28px,
+      height: 28px,
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      children: unavailableRefreshIcon,
+
+      unavailableRefreshIcon = asset {
+        width: 15px,
+        height: 15px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconRefresh
+      }
+    }
+  }
+}
+
+// 実行中。同じ枠のまま、本体は細い進行線と淡い骨組みの行だけにする。
+interpreterRunning = frame {
+  doc: "実行中。同じ枠のまま、上端に細い進行線、本体は淡い骨組みの行にして結果を待つ。",
+  left: 320px,
+  top: 2400px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [lead, runningBlock],
+
+  lead = text {
+    left: 320px,
+    top: 100px,
+    width: 800px,
+    fill: colorTokens.colors.text,
+    contents: "今月の支出を hledger から引いている。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  runningBlock = frame {
+    left: 320px,
+    top: 176px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    corner-radius: 10px,
+    overflow: .clip,
+    children: [runningTop, runningProgress, runningBody, runningBottom],
+
+    runningTop = frame {
+      width: 100%,
+      height: 36px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      padding: [0px, 6px, 0px, 16px],
+      children: [runningTopLeft, runningTopRight],
+
+      runningTopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 8px}},
+        children: [runningProvider, runningKind],
+
+        runningProvider = text {
+          fill: colorTokens.colors.text,
+          contents: "hledger",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold"
+        }
+
+        runningKind = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "ledger",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      runningTopRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [runningRefresh, runningMore],
+
+        runningRefresh = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          children: runningRefreshIcon,
+
+          runningRefreshIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconRefresh
+          }
+        }
+
+        runningMore = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          children: runningMoreIcon,
+
+          runningMoreIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconDots
+          }
+        }
+      }
+    }
+
+    // 進行は控えめに。細い線を1本だけ引く。
+    runningProgress = frame {
+      width: 100%,
+      height: 2px,
+      fill: colorTokens.colors.hairline,
+      children: runningProgressFill,
+
+      runningProgressFill = frame {
+        left: 0px,
+        top: 0px,
+        width: 34%,
+        height: 2px,
+        fill: colorTokens.colors.text-faint
+      }
+    }
+
+    runningBody = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 12px}},
+      fill: colorTokens.colors.surface,
+      padding: [18px, 16px, 20px],
+      children: [runningLine1, runningLine2, runningLine3],
+
+      runningLine1 = frame {
+        width: 100%,
+        height: 10px,
+        fill: colorTokens.colors.hairline-strong,
+        corner-radius: 4px
+      }
+
+      runningLine2 = frame {
+        width: 76%,
+        height: 10px,
+        fill: colorTokens.colors.hairline-strong,
+        corner-radius: 4px
+      }
+
+      runningLine3 = frame {
+        width: 52%,
+        height: 10px,
+        fill: colorTokens.colors.hairline-strong,
+        corner-radius: 4px
+      }
+    }
+
+    runningBottom = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline-strong
+    }
+  }
+}
