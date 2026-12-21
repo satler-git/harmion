@@ -129,6 +129,29 @@ fn mime_type(bytes: &[u8]) -> Option<&'static str> {
 const MAX_COPY_EDGE: u32 = 4096;
 const MAX_COPY_PIXELS: u64 = 48_000_000;
 
+/// How long a clipboard child may run before it is killed. `wl-copy` normally
+/// forks and returns immediately; a stuck one must not block the UI thread (AM-6).
+pub(crate) const COPY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Wait for a short-lived child, killing it once [COPY_WAIT] elapses.
+pub(crate) fn wait_bounded(child: &mut std::process::Child, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Copy the original image through `wl-copy`, like text copies: the HUD's
 /// in-process data source would die with the surface. The pixels come from the
 /// original, not the 512 px preview, but the clipboard media type is always
@@ -152,7 +175,7 @@ fn copy_image(bytes: &[u8]) -> bool {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(&png);
             }
-            child.wait().map(|status| status.success()).unwrap_or(false)
+            wait_bounded(&mut child, COPY_WAIT)
         }
         Err(_) => false,
     }

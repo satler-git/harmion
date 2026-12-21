@@ -366,7 +366,7 @@ pub(super) fn copy_text(text: String) {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(text.as_bytes());
             }
-            child.wait().map(|status| status.success()).unwrap_or(false)
+            super::photos::wait_bounded(&mut child, super::photos::COPY_WAIT)
         }
         Err(_) => false,
     };
