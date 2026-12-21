@@ -1,16 +1,19 @@
 #![allow(dead_code)]
 
-//! Harmion Wiki GUI — the frozen v5 shell.
+//! Harmion Wiki GUI.
 //!
-//! The GUI is a reading surface: a four-column workspace (library, article, outline,
-//! inspector) plus a non-modal two-hop shelf and a global palette. Editing stays in an
-//! external Neovide attached to the active Content through `wiki-server`.
+//! The legacy v5 shell is still the default: a four-column reading workspace plus a
+//! non-modal two-hop shelf and a global palette, with editing in an external Neovide.
+//! The reworked Folio shell lives in [`folio`] and starts with `--folio-shell`; the
+//! editor proof starts with `--line-look-proof`.
 //!
-//! Data comes from the local JSON-RPC server over `WIKI_SOCKET` (`list`, `open`,
-//! `workspace`, `search`, `save`). When the server is unavailable the GUI uses a
-//! built-in fixture and says so in the toolbar and the status bar.
+//! Data goes through [`source::WikiSource`], which reads the local JSON-RPC server over
+//! `WIKI_SOCKET` and falls back to the cached snapshot or built-in fixtures.
 
+mod editor_proof;
 mod fixtures;
+mod folio;
+mod folio_theme;
 #[cfg(test)]
 mod gui_markdown_tests;
 mod highlight;
@@ -25,6 +28,7 @@ mod runtime;
 mod shelf;
 mod shell;
 mod sidebar;
+mod source;
 mod state_ops;
 mod text;
 mod toolbar;
@@ -42,6 +46,7 @@ use runtime::*;
 use shelf::shelf;
 use shell::*;
 use sidebar::*;
+use source::*;
 use text::*;
 use toolbar::toolbar;
 use ui::{
@@ -51,11 +56,8 @@ use ui::{
 use workspace_view::*;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::BTreeSet;
 use std::ops::Range;
-use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -68,10 +70,8 @@ use anti_webui::prelude::*;
 use anti_webui_markdown::{MarkdownTheme, markdown_view};
 use anti_webui_symbols_outlined as icons;
 use harmion_wiki_core::parse_interpreter_calls;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const DEFAULT_SOCKET: &str = "/tmp/harmion-wiki-m0.sock";
 const JOURNAL_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000001";
 const BUDGET_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000002";
 const MONTHLY_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000003";
@@ -169,189 +169,6 @@ fn app_theme() -> Theme {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Wire model (mirrors apps/wiki-server/src/model.rs)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Summary {
-    id: String,
-    #[serde(rename = "type")]
-    content_type: String,
-    title: String,
-    #[serde(default)]
-    format: Option<String>,
-    #[serde(default)]
-    language: Option<String>,
-    #[serde(default)]
-    kinds: Vec<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default)]
-    aliases: Vec<String>,
-    #[serde(default)]
-    rev: u64,
-    #[serde(default)]
-    updated_label: String,
-    #[serde(default)]
-    excerpt: String,
-    /// Not on the wire; the fixture uses it for the shelf's reference count.
-    #[serde(default)]
-    refs: usize,
-}
-
-impl Summary {
-    fn is_page(&self) -> bool {
-        self.content_type == "page"
-    }
-
-    fn is_snippet(&self) -> bool {
-        self.content_type == "snippet"
-    }
-
-    fn kind_label(&self) -> String {
-        summary_kind(self)
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Content {
-    id: String,
-    #[serde(rename = "type")]
-    content_type: String,
-    title: String,
-    body: String,
-    #[serde(default)]
-    format: Option<String>,
-    #[serde(default)]
-    language: Option<String>,
-    #[serde(default)]
-    kinds: Vec<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default)]
-    aliases: Vec<String>,
-    #[serde(default)]
-    rev: u64,
-    #[serde(default)]
-    created: String,
-    #[serde(default)]
-    updated_at: i64,
-    #[serde(default)]
-    updated_label: String,
-}
-
-impl From<&Content> for Summary {
-    fn from(content: &Content) -> Self {
-        Self {
-            id: content.id.clone(),
-            content_type: content.content_type.clone(),
-            title: content.title.clone(),
-            format: content.format.clone(),
-            language: content.language.clone(),
-            kinds: content.kinds.clone(),
-            tags: content.tags.clone(),
-            aliases: content.aliases.clone(),
-            rev: content.rev,
-            updated_label: content.updated_label.clone(),
-            excerpt: excerpt(&content.body),
-            refs: 0,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct OutlineItem {
-    #[serde(default)]
-    level: u8,
-    title: String,
-    #[serde(default)]
-    line: usize,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct TwoHop {
-    via: Summary,
-    target: Summary,
-    #[serde(default)]
-    reason: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct EmbedView {
-    #[serde(default)]
-    before: Vec<String>,
-    snippet: Content,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct Links {
-    #[serde(default)]
-    outgoing: Vec<Summary>,
-    #[serde(default)]
-    backlinks: Vec<Summary>,
-    #[serde(default)]
-    two_hop: Vec<TwoHop>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct PageInfo {
-    #[serde(default)]
-    created: String,
-    #[serde(default)]
-    updated: String,
-    #[serde(default)]
-    word_count: usize,
-    #[serde(default)]
-    tags: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Workspace {
-    page: Content,
-    #[serde(default)]
-    before: Vec<String>,
-    #[serde(default)]
-    after: Vec<String>,
-    #[serde(default)]
-    snippet: Option<Content>,
-    #[serde(default)]
-    embeds: Vec<EmbedView>,
-    #[serde(default)]
-    outline: Vec<OutlineItem>,
-    #[serde(default)]
-    links: Links,
-    #[serde(default)]
-    related: Vec<Summary>,
-    #[serde(default)]
-    recent: Vec<Summary>,
-    #[serde(default)]
-    info: PageInfo,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct CacheFile {
-    summaries: Vec<Summary>,
-    workspaces: BTreeMap<String, Workspace>,
-    #[serde(default)]
-    session: Option<SessionFile>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct SessionFile {
-    tabs: Vec<SessionTab>,
-    active: usize,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct SessionTab {
-    id: String,
-    title: String,
-    kind: String,
-    scroll: f32,
-    outline: usize,
-}
-
 #[derive(Clone, Debug)]
 struct Tab {
     id: Option<String>,
@@ -361,14 +178,6 @@ struct Tab {
     error: Option<String>,
     scroll: f32,
     outline: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Source {
-    Server,
-    Offline,
-    Fallback,
-    Empty,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,6 +291,8 @@ fn main() {
     let mut empty = false;
     let mut width = WINDOW_WIDTH;
     let mut height = WINDOW_HEIGHT;
+    let mut line_look_proof = false;
+    let mut folio_shell = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--snapshot" => snapshot_path = Some(args.next().expect("--snapshot requires a path")),
@@ -497,6 +308,8 @@ fn main() {
             "--focus-outline" => focus_outline = true,
             "--focus-tabs" => focus_tabs = true,
             "--shortcuts" => shortcuts = true,
+            "--line-look-proof" => line_look_proof = true,
+            "--folio-shell" => folio_shell = true,
             "--licenses" => {
                 print!(
                     "{}",
@@ -533,6 +346,46 @@ fn main() {
 
     let _ = fonts();
     set_theme(app_theme());
+    if line_look_proof {
+        let proof = editor_proof::Proof::new();
+        if let Some(out) = snapshot_path {
+            let snapshot_proof = proof.clone();
+            anti_webui::app::headless::render_png(out, width, height, 1.0, move || {
+                editor_proof::proof_layout(snapshot_proof)
+            })
+            .unwrap();
+            return;
+        }
+        App::new()
+            .title("Folio Editor Proof")
+            .size(width as i32, height as i32)
+            .run(move || editor_proof::proof_layout(proof))
+            .unwrap();
+        return;
+    }
+    if folio_shell {
+        // The reworked shell uses the Folio token palette for widgets, selection and carets.
+        // The legacy shell keeps `app_theme()`.
+        set_theme(folio_theme::theme());
+        let source: Rc<dyn WikiSource> = Rc::new(LocalSource::connect(snapshot));
+        let state = folio::FolioState::new(source, snapshot);
+        if let Some(title) = page {
+            state.open_title(&title);
+        }
+        if let Some(out) = snapshot_path {
+            anti_webui::app::headless::render_png(out, width, height, 1.0, move || {
+                folio::layout(&state)
+            })
+            .unwrap();
+            return;
+        }
+        App::new()
+            .title("Folio")
+            .size(width as i32, height as i32)
+            .run(move || folio::layout(&state))
+            .unwrap();
+        return;
+    }
     let state = boot(snapshot, shelf);
     if let Some(index) = tab {
         state.switch_tab(index);
