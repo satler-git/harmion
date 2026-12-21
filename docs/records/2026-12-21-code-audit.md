@@ -171,6 +171,18 @@
 - CF-9: `ssh_agent_signer` のディレクトリを 0700、公開ファイルを 0600 にした。
 - AM-6: `wl-copy` の待機を2秒で打ち切るようにした。
 
+### Low の追加修正（4回目、`001a734`〜`982faf6`）
+
+- AC-3: `harmion owner-rotate-recovery` を追加（R2、旧コードを失効させ新コードを表示）。
+- AC-4: root を10年にし、root 鍵を保存して leaf を30日前に自動再署名する。`harmiond` の OAuth TLS も同じ。
+- AC-5: mote の token file を `O_NOFOLLOW` で開き、同じ fd を検査して読む。
+- AC-6: 別プロセスが rotate 済みなら、期限切れでも保存済み credential を採用してから refresh する。
+- AC-7: 端末承認の要約に Cluster ID・通信方式・署名鍵の fingerprint を出す。
+- AA-5: Folio のエディタが 1 MiB 上限を入力中に示し、超過時は送信しない。
+- AM-12: 改行で終わらない部分コマンドを実行しない。
+- PD-3〜PD-5・PD-9: query/search の非 canonical number を拒否、JSON の重複キーを拒否、ストリーム上限の 32bit 切り詰めを修正、空 edit_token を往復させる。
+- 追加テスト: 上記に加え CF-5・AM-10 の不正オフセット、AM-12 の部分コマンド、AC-5 の symlink、AC-7 の要約、AC-4 の leaf 更新、PD-3/PD-4/PD-9。
+
 ### 検証
 
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo nextest run --workspace --locked --no-fail-fast`（**775 passed / 1 skipped**。修正前は 764 passed。回帰テスト11件を追加）。
@@ -182,10 +194,10 @@
 
 - なし（SR-3・SR-4 はレビュー後の追加修正で解消。下記）。
 - なし（CF-1〜CF-3・CF-7〜CF-10 は追加修正で解消。下記）。
-- AC-3〜AC-7（`owner-rotate-recovery` の CLI/UI、管理 UI の TLS 更新、mote CLI の TOCTOU、`Credentials::refresh`、`/node` 要約の endpoint）。
-- AA-5（1 MiB 上限の事前表示）。
-- AM-12（HUD IPC の部分コマンド）。AM-6 は追加修正で解消。AM-7〜AM-9・AM-11 は D-50 で保留。
-- PD-3〜PD-5・PD-9（非 canonical number、重複キー、32bit 切り詰め、空 edit_token の往復。PD-6・PD-8 はレビュー後の追加修正で解消）。
+- なし（AC-3〜AC-7 は追加修正で解消。下記）。
+- なし（AA-5 は追加修正で解消）。
+- なし（AM-6・AM-12 は追加修正で解消）。AM-7〜AM-9・AM-11 は D-50 で保留。
+- なし（PD-3〜PD-9 は追加修正で解消）。
 - これらはいずれも Low で、悪用経路が未確認または到達不能なものが中心。必要になった時点で個別に直す。
 
 ### 修正のレビューと追加修正（2026-12-21）
@@ -207,6 +219,6 @@
 
 残るレビュー指摘（いずれも Low）:
 
-- RV-8: SR-1 の追加テストは `abort_all` を直接呼ぶため `runner.rs` の配線を守らない。統合経路のテストは未追加。NN-2〜NN-6・CF-4/CF-5・AM-4/AM-10・WD-3/WD-5 もテストは未追加（NN-1 は `a_large_original_inventory_syncs_across_rounds`、SR-4 は `a_stale_transfer_is_reclaimed_as_a_whole` を追加済み）。
+- RV-8（残り）: SR-1 の配線（`runner.rs` の遮断経路）は統合テストで守れていない。遮断時に round が in flight である必要があり、テスト用の遅い transport が無いと決定的に再現できないため、flaky なテストを足さずに残した。CF-4（JNI）と AM-4（巨大画像の画素上限）もテスト未追加。
 - RV-10: NA-2 の空ページ投影が `IdentityMismatch` を返し得る（peer 表の不変条件上は到達しない）。
 - RV-12: AA-7 で `authorize` が非排他になり、同時に呼ぶと pending approval の保存が交錯し得る（アプリは通常1回しか呼ばない）。
