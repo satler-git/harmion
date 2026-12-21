@@ -179,7 +179,9 @@ pub fn cache_close(handle: u64, cache: u64) -> String {
             None => {
                 // The handle may be inside a blocking cache_next call. Remember the
                 // close so that call can unsubscribe and drop it instead of reinserting.
-                registry.closed.insert(cache);
+                if registry.closed.len() < MAX_CLOSED_TOMBSTONES {
+                    registry.closed.insert(cache);
+                }
                 return ok(json!({"closed": false}));
             }
         }

@@ -75,6 +75,11 @@ struct CacheRegistry {
     closed: BTreeSet<u64>,
 }
 
+/// A close for a cache that is not in the map leaves a tombstone so the
+/// in-flight `cache_next` can drop it instead of reinserting. Bound the set: a
+/// caller that closes arbitrary ids must not grow it forever (CF-2).
+const MAX_CLOSED_TOMBSTONES: usize = 1024;
+
 static CACHES: LazyLock<Mutex<CacheRegistry>> =
     LazyLock::new(|| Mutex::new(CacheRegistry::default()));
 
