@@ -4,6 +4,7 @@ use super::{
     schedule::{AUTO_SYNC_DEADLINE, SyncSchedule, restore_due_micros},
     state::SchedulerState,
 };
+use futures_util::FutureExt;
 use harmion_net_native::{SharedStore, SystemHost, sync};
 use harmion_node::{application::Host, storage::Store};
 use std::{
@@ -189,13 +190,22 @@ impl Scheduler {
                 let store = store.clone();
                 let transport = transport.clone();
                 rounds.spawn(async move {
-                    let result = sync::sync_once_within(
+                    // A panic inside one round becomes an ordinary error that still
+                    // carries the node, so it releases only its own in-flight slot
+                    // instead of forcing every peer's slot to be cleared (SR-3).
+                    let result = std::panic::AssertUnwindSafe(sync::sync_once_within(
                         &store,
                         transport.as_ref(),
                         node,
                         AUTO_SYNC_DEADLINE,
-                    )
-                    .await;
+                    ))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(harmion_net_native::Error::Transport(
+                            "sync task panicked".into(),
+                        ))
+                    });
                     (node, result)
                 });
             }
