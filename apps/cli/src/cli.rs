@@ -129,6 +129,8 @@ pub(crate) enum Command {
         #[arg(action = clap::ArgAction::Set)]
         enable: bool,
     },
+    /// Reissue the offline recovery code and invalidate the old one.
+    OwnerRotateRecovery,
     /// Replay a persisted save request.
     Save { path: String },
     /// Create content from a body file.
@@ -242,6 +244,7 @@ impl Command {
             Self::OwnerRevoke { .. } => "owner-revoke",
             Self::OwnerRecover { .. } => "owner-recover",
             Self::OwnerEnforce { .. } => "owner-enforce",
+            Self::OwnerRotateRecovery => "owner-rotate-recovery",
             Self::Save { .. } => "save",
             Self::Create { .. } => "create",
             Self::Edit { .. } => "edit",
@@ -304,6 +307,13 @@ mod tests {
         ));
         assert!(parse(&["owner-enforce"]).is_err());
         assert!(parse(&["owner-enforce", "maybe"]).is_err());
+    }
+
+    #[test]
+    fn owner_rotate_recovery_parses_and_takes_no_arguments() {
+        let cli = parse(&["owner-rotate-recovery"]).unwrap();
+        assert!(matches!(cli.command, Command::OwnerRotateRecovery));
+        assert!(parse(&["owner-rotate-recovery", "extra"]).is_err());
     }
 
     #[test]

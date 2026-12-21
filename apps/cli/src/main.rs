@@ -526,6 +526,12 @@ async fn execute(cli: &Cli, directory: &Path) -> Result<serde_json::Value> {
             confirm(&summary)?;
             Ok(client.call("owner-recover", &body).await?)
         }
+        CliCommand::OwnerRotateRecovery => {
+            let summary = "回復コードを再発行し、旧コードを失効させる";
+            owner
+                .call(&client, "owner-rotate-recovery", &[], None, summary)
+                .await
+        }
         CliCommand::OwnerEnforce { enable } => {
             let body = serde_json::to_vec(&serde_json::json!({"enforce": enable}))?;
             owner
