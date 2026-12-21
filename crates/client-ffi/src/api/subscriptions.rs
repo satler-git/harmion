@@ -42,55 +42,51 @@ fn contents(
 }
 
 pub fn subscription_next(handle: u64, subscription: u64) -> String {
-    let taken = match with_client(handle, |client| {
-        client
-            .subscriptions
-            .lock()
-            .expect("subscriptions")
-            .take(subscription)
-            .ok_or_else(|| error_reply("unknown_subscription", "no such subscription"))
-    }) {
-        Ok(subscription) => subscription,
+    // Resolve the client once and keep the Arc for the whole call. A second
+    // lookup could fail after `close` removed the handle, dropping the taken
+    // state without unsubscribing on the wire (CF-3).
+    let client = match client_handle(handle) {
+        Ok(client) => client,
         Err(reply) => return reply,
     };
-    let result = with_client(handle, |client| {
-        let mut state = taken;
-        let notification = client
-            .tokio
-            .block_on(client.client.subscription_next(&mut state))
-            .map_err(|error| failure(&error));
-        let reply = match &notification {
-            Ok(SubscriptionNotification::SnapshotChunk) => ok(json!({"kind": "snapshot_chunk"})),
-            Ok(SubscriptionNotification::SnapshotEnd) => ok(json!({
-                "kind": "snapshot_end",
-                "contents": contents(&state, None),
-            })),
-            Ok(SubscriptionNotification::Changes { upserted, removed }) => ok(json!({
-                "kind": "changes",
-                "upserted": upserted.iter().map(|id| harmion_protocol::hex(&id.0)).collect::<Vec<_>>(),
-                "removed": removed.iter().map(|id| harmion_protocol::hex(&id.0)).collect::<Vec<_>>(),
-                "contents": contents(&state, Some(upserted)),
-            })),
-            Ok(SubscriptionNotification::Idle) => ok(json!({"kind": "idle"})),
-            Ok(SubscriptionNotification::ResetRequired) => ok(json!({"kind": "reset_required"})),
-            Err(reply) => reply.clone(),
-        };
-        // `unsubscribe` may have run while this call was blocked. Its tombstone
-        // means the caller no longer wants the subscription: drop the state and
-        // unsubscribe on the wire instead of resurrecting it.
-        let dropped = {
-            let mut registry = client.subscriptions.lock().expect("subscriptions");
-            registry.put_back(subscription, state)
-        };
-        if let Some(mut state) = dropped {
-            let _ = client.tokio.block_on(client.client.unsubscribe(&mut state));
+    let mut state = {
+        let mut registry = client.subscriptions.lock().expect("subscriptions");
+        match registry.take(subscription) {
+            Some(state) => state,
+            None => return error_reply("unknown_subscription", "no such subscription"),
         }
-        Ok(reply)
-    });
-    match result {
-        Ok(reply) => reply,
-        Err(reply) => reply,
+    };
+    let notification = client
+        .tokio
+        .block_on(client.client.subscription_next(&mut state))
+        .map_err(|error| failure(&error));
+    let reply = match &notification {
+        Ok(SubscriptionNotification::SnapshotChunk) => ok(json!({"kind": "snapshot_chunk"})),
+        Ok(SubscriptionNotification::SnapshotEnd) => ok(json!({
+            "kind": "snapshot_end",
+            "contents": contents(&state, None),
+        })),
+        Ok(SubscriptionNotification::Changes { upserted, removed }) => ok(json!({
+            "kind": "changes",
+            "upserted": upserted.iter().map(|id| harmion_protocol::hex(&id.0)).collect::<Vec<_>>(),
+            "removed": removed.iter().map(|id| harmion_protocol::hex(&id.0)).collect::<Vec<_>>(),
+            "contents": contents(&state, Some(upserted)),
+        })),
+        Ok(SubscriptionNotification::Idle) => ok(json!({"kind": "idle"})),
+        Ok(SubscriptionNotification::ResetRequired) => ok(json!({"kind": "reset_required"})),
+        Err(reply) => reply.clone(),
+    };
+    // `unsubscribe` may have run while this call was blocked. Its tombstone
+    // means the caller no longer wants the subscription: drop the state and
+    // unsubscribe on the wire instead of resurrecting it.
+    let dropped = {
+        let mut registry = client.subscriptions.lock().expect("subscriptions");
+        registry.put_back(subscription, state)
+    };
+    if let Some(mut state) = dropped {
+        let _ = client.tokio.block_on(client.client.unsubscribe(&mut state));
     }
+    reply
 }
 
 pub fn unsubscribe(handle: u64, subscription: u64) -> String {

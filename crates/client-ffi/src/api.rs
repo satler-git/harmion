@@ -140,13 +140,20 @@ fn with_client<T>(
     handle: u64,
     operation: impl FnOnce(&ClientHandle) -> Result<T, String>,
 ) -> Result<T, String> {
-    let client = CLIENTS
+    let client = client_handle(handle)?;
+    operation(&client)
+}
+
+/// Resolve a client handle to its shared handle. Callers that block must keep the
+/// returned `Arc` for the whole call so a concurrent `close` cannot drop the
+/// client under them (CF-3).
+fn client_handle(handle: u64) -> Result<Arc<ClientHandle>, String> {
+    CLIENTS
         .lock()
         .expect("client registry")
         .get(&handle)
         .cloned()
-        .ok_or_else(|| error_reply("unknown_handle", format!("no client for handle {handle}")))?;
-    operation(&client)
+        .ok_or_else(|| error_reply("unknown_handle", format!("no client for handle {handle}")))
 }
 
 pub(crate) fn parse_optional_id(text: &str) -> Result<Option<[u8; 32]>, ()> {

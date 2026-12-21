@@ -15,7 +15,7 @@ fn cache_contents(contents: &BTreeMap<ContentId, Value>) -> serde_json::Map<Stri
         .collect()
 }
 
-fn put_cache_back(handle: u64, cache: u64, state: SubscriptionCache) {
+fn put_cache_back(client: Option<Arc<ClientHandle>>, cache: u64, state: SubscriptionCache) {
     let mut state = Some(state);
     let closed = {
         let mut registry = CACHES.lock().expect("cache registry");
@@ -28,14 +28,13 @@ fn put_cache_back(handle: u64, cache: u64, state: SubscriptionCache) {
             false
         }
     };
+    // Hold the same client the call used: if the handle was closed meanwhile, the
+    // state would otherwise be dropped without unsubscribing on the wire (CF-1).
     if closed
         && let Some(mut state) = state
-        && handle != 0
+        && let Some(client) = client
     {
-        let _ = with_client(handle, |client| {
-            client.tokio.block_on(state.close(Some(&client.client)));
-            Ok(())
-        });
+        client.tokio.block_on(state.close(Some(&client.client)));
     }
 }
 
@@ -109,14 +108,22 @@ pub fn cache_subscribe(handle: u64, cache: u64) -> String {
         Ok(state) => state,
         Err(reply) => return reply,
     };
-    let result = with_client(handle, |client| {
-        ensure_cache_client(client, &state)?;
+    let client = match client_handle(handle) {
+        Ok(client) => client,
+        Err(reply) => {
+            put_cache_back(None, cache, state);
+            return reply;
+        }
+    };
+    let result = if let Err(reply) = ensure_cache_client(&client, &state) {
+        Err(reply)
+    } else {
         client
             .tokio
             .block_on(state.subscribe(&client.client))
             .map_err(|error| failure(&error))
-    });
-    put_cache_back(handle, cache, state);
+    };
+    put_cache_back(Some(client), cache, state);
     match result {
         Ok(resumed) => ok(json!({"resumed": resumed})),
         Err(reply) => reply,
@@ -128,14 +135,22 @@ pub fn cache_next(handle: u64, cache: u64) -> String {
         Ok(state) => state,
         Err(reply) => return reply,
     };
-    let result = with_client(handle, |client| {
-        ensure_cache_client(client, &state)?;
+    let client = match client_handle(handle) {
+        Ok(client) => client,
+        Err(reply) => {
+            put_cache_back(None, cache, state);
+            return reply;
+        }
+    };
+    let result = if let Err(reply) = ensure_cache_client(&client, &state) {
+        Err(reply)
+    } else {
         client
             .tokio
             .block_on(state.next(&client.client))
             .map_err(|error| failure(&error))
-    });
-    put_cache_back(handle, cache, state);
+    };
+    put_cache_back(Some(client), cache, state);
     let notification = match result {
         Ok(notification) => notification,
         Err(reply) => return reply,
