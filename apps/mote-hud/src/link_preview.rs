@@ -559,7 +559,19 @@ fn is_preview_url(value: &str) -> bool {
         Some(url::Host::Ipv4(v4)) => {
             !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified())
         }
-        Some(url::Host::Ipv6(v6)) => !(v6.is_loopback() || v6.is_unspecified()),
+        Some(url::Host::Ipv6(v6)) => {
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+            {
+                false
+            } else if let Some(v4) = v6.to_ipv4_mapped() {
+                !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified())
+            } else {
+                true
+            }
+        }
         None => false,
     }
 }
@@ -969,6 +981,9 @@ mod tests {
         assert!(!is_preview_url("https://127.0.0.1/a"));
         assert!(!is_preview_url("https://192.168.0.8/a"));
         assert!(!is_preview_url("https://[::1]/a"));
+        assert!(!is_preview_url("https://[::ffff:127.0.0.1]/a"));
+        assert!(!is_preview_url("https://[fd00::1]/a"));
+        assert!(!is_preview_url("https://[fe80::1]/a"));
     }
 
     #[test]
