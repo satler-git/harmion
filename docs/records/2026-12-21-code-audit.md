@@ -222,3 +222,28 @@
 - RV-8（残り）: SR-1 の配線（`runner.rs` の遮断経路）は統合テストで守れていない。遮断時に round が in flight である必要があり、テスト用の遅い transport が無いと決定的に再現できないため、flaky なテストを足さずに残した。CF-4（JNI）と AM-4（巨大画像の画素上限）もテスト未追加。
 - RV-10: NA-2 の空ページ投影が `IdentityMismatch` を返し得る（peer 表の不変条件上は到達しない）。
 - RV-12: AA-7 で `authorize` が非排他になり、同時に呼ぶと pending approval の保存が交錯し得る（アプリは通常1回しか呼ばない）。
+
+## 12. 残存リスクの見積り（2026-12-21）
+
+修正と検証のあとに、クリティカルな欠陥が残っている確率を主観的に見積もった。測定値ではなく判断である。
+
+**検証済み**
+
+- 単体・結合テスト 789件（失敗0、skip は既存の Neovide 1件のみ）、`clippy -D warnings`、`fmt`。
+- design_checks 11本を実 daemon で通過: 多プロセス同期（chain/ring 転送、分断、遅延競合、クラッシュ再起動、echo 停止、定期同期）、membership 同期、復旧、OAuth（TLS 信頼・PKCE・scope・replay・失効）、管理、restore、export、linux service、connect。
+- Android の app/sdk/folio/mote コンパイル、`nix build .#default`。
+
+**未検証（リスクの所在）**
+
+1. D-50 で保留した wiki-desktop 専用の指摘（AM-1〜AM-3・AM-7〜AM-9・AM-11、AU-08 ほか）。既知の未修正で、影響は wiki-gui/wiki-server/wiki-lsp に限られる。
+2. 今回追加したコードのうちテストが無い経路: SR-1 の runner 配線（RV-8）、CF-4（JNI）、AM-4（画像の画素上限）、AC-4 の admin 側 `identity()` 更新分岐（runtime 側は単体テスト済み）、AA-5（Folio エディタの実挙動）。
+3. Android の実機・エミュレータ動作。binder、ライフサイクル、Compose、通知はコンパイル確認のみ。
+4. 監査自体の未読範囲: mote-hud の actions/list/menu/chrome/rows/state/layout と wiki-gui の一部は grep 走査のみ。
+5. 今回の差分は 114 ファイル・約 3,200 行。敵対的レビューで High の回帰が1件見つかった実績があり、新規コードの欠陥率はゼロとは言えない。
+
+**見積り**
+
+- 触って E2E で覆えている主要経路（同期・membership・保存/読み出し・承認）のクリティカル欠陥: **およそ 2〜5%**。
+- リポジトリ全体（保留中の wiki-desktop と未検証の Android/mote-hud UI を含む）: **およそ 10〜20%**。
+
+確率を最も下げる作業は、実機での Android スモーク（Folio の保存/読み出し、Mote の行列送信、承認フロー）、SR-1 配線と CF-4・AM-4 のテスト、そして今回の差分全体に対する2回目の敵対的レビューである。
