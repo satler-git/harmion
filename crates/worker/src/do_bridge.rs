@@ -231,6 +231,29 @@ impl KvTransaction for DoKvTransaction<'_> {
         .map_err(|error| HostError(error.0))?;
         Ok(())
     }
+    fn range(&mut self, prefix: &[u8], limit: usize) -> Result<Vec<Row>, HostError> {
+        let mut tx = DoSqlTransaction {
+            handle: self.handle,
+        };
+        let rows = tx
+            .query(
+                "SELECT k, v FROM kv WHERE substr(k, 1, ?) = ? ORDER BY k LIMIT ?",
+                &[
+                    SqlValue::Int(prefix.len() as i64),
+                    SqlValue::Blob(prefix.to_vec()),
+                    SqlValue::Int(limit as i64),
+                ],
+            )
+            .map_err(|error| HostError(error.0))?;
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            let [SqlValue::Blob(key), SqlValue::Blob(value), ..] = row.as_slice() else {
+                return Err(HostError("unexpected KV row".into()));
+            };
+            result.push((key.clone(), value.clone()));
+        }
+        Ok(result)
+    }
     fn range_from(
         &mut self,
         prefix: &[u8],
