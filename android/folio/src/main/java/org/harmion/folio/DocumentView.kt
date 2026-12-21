@@ -225,10 +225,10 @@ private fun DocBlockView(
             val leadingSp = block.indent * textSize.bodySp / 3f
             val leading = with(density) { leadingSp.sp.toDp() }
             val lineHeight = with(density) { textSize.lineSp.sp.toDp() }
-            val guideX = with(density) { (leadingSp + (block.indent - 1).coerceAtLeast(0) * textSize.bodySp * 0.28f).sp.toDp() }
+            val guideX = with(density) { (guideOffsetEm(block.indent) * textSize.bodySp).sp.toDp() }
             val dashedXs =
                 dashedDepths.map { depth ->
-                    with(density) { (depth * textSize.bodySp / 3f).sp.toDp() }
+                    with(density) { (guideOffsetEm(depth) * textSize.bodySp).sp.toDp() }
                 }
             Row(
                 modifier =
@@ -247,7 +247,7 @@ private fun DocBlockView(
                             if (dashedXs.isNotEmpty()) {
                                 val dash =
                                     PathEffect.dashPathEffect(
-                                        floatArrayOf(4.dp.toPx(), 4.dp.toPx()),
+                                        floatArrayOf(GUIDE_DASH_ON.toPx(), GUIDE_DASH_OFF.toPx()),
                                         0f,
                                     )
                                 for (guide in dashedXs) {

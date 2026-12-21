@@ -173,7 +173,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | エディタ（文書1本、テキスト連続＋表/コード/埋め込みのウィジェット、下書きの即時保存・デバウンス・失敗表示・遠隔更新の検知） | `EditorDocument.kt`、`EditorTextRun.kt`、`FolioViewModel.kt`、`FolioApp.kt` |
 | 競合中・保存中は、新規作成・デイリー・他ページへの移動を開かない（本文は下書きに残る） | `FolioViewModel.kt` |
 | タブ（新規・一覧・切替・個別に閉じる）と下部ナビの戻る・進む（タブごとのページ履歴。移動前に下書きを保存する） | `FolioApp.kt`、`FolioViewModel.kt`、`Navigation.kt` |
-| 箇条書きのインデントガイド（同じ深さの項目が続く間は途切れさせない）。子ブロックを挟む親兄弟は親のインデント位置の破線でつなぐ。fold は左ガターに出し、本文をずらさない | `EditorTextRun.kt`、`ListControls.kt`、`LivePreview.kt`、`DocumentView.kt` |
+| 箇条書きのインデントガイド（同じ深さの項目が続く間は途切れさせない）。子ブロックを挟む親兄弟は親のインデント位置の破線でつなぐ。実線と破線は同じ深さで同じ x に置き、破線は 3dp/6dp の間隔で薄くする。fold は左ガターに出し、本文をずらさない | `EditorTextRun.kt`、`ListControls.kt`、`LivePreview.kt`、`DocumentView.kt` |
 | エディタの常設ツールバー（選択時は書式、カーソル時は折りたたみ・上下移動、undo/redo、コードブロック挿入） | `EditorTextRun.kt`、`EditorHistory.kt`、`FolioApp.kt` |
 | アウトライナー（点のタップで折りたたみ、ツールバーと Alt+↑/↓ で兄弟内を上下移動） | `OutlineEdit.kt`、`LivePreview.kt`、`FolioApp.kt` |
 | 本文リンクのタップ（解決済みは開く、未作成は作る。コード内のリンクは除外） | `EditorTextRun.kt`、`OutlineEdit.kt` |

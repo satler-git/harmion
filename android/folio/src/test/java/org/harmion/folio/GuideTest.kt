@@ -55,4 +55,29 @@ class GuideTest {
             dashedGuides(items),
         )
     }
+
+    @Test
+    fun `a guide anchors on the last indent character, not on the marker`() {
+        // `  - A1` at offset 20: the anchor is the second space (21), where the
+        // solid guide at this depth is drawn. The marker starts at 22.
+        assertEquals(21, guideAnchor(20, "  "))
+        // A single-space indent anchors on that space.
+        assertEquals(10, guideAnchor(10, " "))
+    }
+
+    @Test
+    fun `a top level guide anchors on the line start`() {
+        assertEquals(7, guideAnchor(7, ""))
+    }
+
+    @Test
+    fun `the reading surface guide offset is the solid guide's, not the leading indent`() {
+        // A depth-2 item is indented 2/3 em; its guide sits one step further in,
+        // where the item's own indent character is.
+        assertEquals(2f / 3f + 0.28f, guideOffsetEm(2), 0.0001f)
+        assertEquals(0f, guideOffsetEm(0), 0.0001f)
+        // Deeper levels keep the same step, so a dashed guide at a depth lands on
+        // the solid guide of an item at that depth.
+        assertEquals(guideOffsetEm(2) - guideOffsetEm(1), guideOffsetEm(3) - guideOffsetEm(2), 0.0001f)
+    }
 }

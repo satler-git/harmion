@@ -221,7 +221,7 @@ internal fun EditorTextRun(
                         val firstLine = textLayout.getLineForOffset(mapping.originalToTransformed(item.start))
                         val lastLine = textLayout.getLineForOffset(mapping.originalToTransformed(item.end))
                         // The innermost indent marks this item's own level.
-                        val offset = mapping.originalToTransformed(item.start + item.indent.lastIndex)
+                        val offset = mapping.originalToTransformed(guideAnchor(item.start, item.indent))
                         val x = textLayout.getHorizontalPosition(offset, usePrimaryDirection = true)
                         // Keep the guide unbroken through the gap before the next
                         // item at the same depth; a shallower or deeper line ends it.
@@ -246,14 +246,18 @@ internal fun EditorTextRun(
                         )
                     }
                     if (dashedGuides.isNotEmpty()) {
-                        val dash = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx()), 0f)
+                        val dash =
+                            PathEffect.dashPathEffect(
+                                floatArrayOf(GUIDE_DASH_ON.toPx(), GUIDE_DASH_OFF.toPx()),
+                                0f,
+                            )
                         for (guide in dashedGuides) {
                             val parent = itemsByLine[guide.parentLine] ?: continue
                             val first = itemsByLine[guide.fromLine] ?: continue
                             val last = itemsByLine[guide.toLine] ?: continue
                             val parentVisual =
                                 mapping
-                                    .originalToTransformed(parent.start + parent.indent.length)
+                                    .originalToTransformed(guideAnchor(parent.start, parent.indent))
                                     .coerceIn(0, lastOffset)
                             val x = textLayout.getHorizontalPosition(parentVisual, usePrimaryDirection = true)
                             val firstVisual =
@@ -593,6 +597,30 @@ internal fun dashedGuides(items: List<Pair<Int, Int>>): List<DashedGuide> {
     }
     return out
 }
+
+/**
+ * The source offset a guide anchors to: the item's own innermost indent
+ * character, or the line start for a top-level item. A solid guide and a dashed
+ * guide at the same depth both use it, so they meet without a step.
+ */
+internal fun guideAnchor(start: Int, indent: String): Int =
+    if (indent.isEmpty()) start else start + indent.lastIndex
+
+/**
+ * The x of an item's guide at [depth], in body font sizes. Both surfaces read
+ * their guide x from here, so a solid guide and a dashed guide at the same depth
+ * land on one line. Depth 0 has no indent unit, so its guide sits at the text
+ * origin.
+ */
+internal fun guideOffsetEm(depth: Int): Float =
+    if (depth <= 0) 0f else depth / 3f + (depth - 1) * 0.28f
+
+/**
+ * The dashed guide's pattern. A short dash with a gap twice its length keeps the
+ * parent connection readable without competing with the solid guides.
+ */
+internal val GUIDE_DASH_ON = 3.dp
+internal val GUIDE_DASH_OFF = 6.dp
 
 /** Matches the reading view's quote bar: 3dp wide with 2dp rounded ends. */
 private val QUOTE_BAR_WIDTH = 3.dp
