@@ -3,7 +3,9 @@
 //! It drives `text_editor` directly instead of `markdown_editor`:
 //!
 //! - wiki syntax is decorated from `wiki-core`'s document/inline parse, and
-//! - a table is a `Row::Block` widget whose cells are editable in place.
+//! - a table is a `Row::Block` widget whose cells are editable in place, and
+//! - a closed code fence away from the caret is a `Row::Block` widget with a language label,
+//!   line numbers and a hover-only copy button.
 //!
 //! The proof is isolated behind `--line-look-proof`; the production shell keeps
 //! its current behaviour until the rework replaces it.
@@ -12,10 +14,12 @@ use crate::folio_theme::{
     ACCENT, BG, CODE_BG, HAIRLINE, HAIRLINE_STRONG, MISSING, SURFACE, SURFACE_RAISED, TEXT,
     TEXT_FAINT, TEXT_MUTED,
 };
+use crate::ui::icon;
 use anti_webui::prelude::*;
+use anti_webui_symbols_outlined as icons;
 use harmion_wiki_core::{
-    BlockKind, InlineKind, ListMarker, TableBlock, TableCell, escape_table_cell, inline_spans,
-    parse_document, unescape_table_cell,
+    BlockKind, CodeBlock, InlineKind, ListMarker, TableBlock, TableCell, escape_table_cell,
+    inline_spans, parse_document, unescape_table_cell,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -288,6 +292,7 @@ fn decorate_rows(
     let line_count = cx.line_count();
     let caret_line = cx.line_of(cx.focus);
     let selection = cx.selection();
+    let mono = super::fonts().1.as_str();
     let mut looks: Vec<LineLook> = vec![LineLook::default(); line_count];
     let document = parse_document(cx.text).ok();
     let spans = inline_spans(cx.text);
@@ -369,6 +374,7 @@ fn decorate_rows(
 
     // Block syntax: headings, lists, quotes and code fences.
     let mut table_at = vec![None; line_count];
+    let mut code_at = vec![None; line_count];
     if let Some(document) = &document {
         for (index, block) in document.blocks.iter().enumerate() {
             let first = block.start_line.saturating_sub(1);
@@ -498,15 +504,22 @@ fn decorate_rows(
                         }
                     }
                 }
-                BlockKind::Code(_) => {
+                BlockKind::Code(code) => {
                     for look in looks.iter_mut().skip(first).take(last - first + 1) {
                         look.style = Some(Rc::new(
                             Style::default()
                                 .bg(CODE_BG)
                                 .text_color(TEXT)
                                 .text_size(13.5_f32)
+                                .font_family(mono)
                                 .px(10.0_f32),
                         ));
+                    }
+                    let caret_inside = (first..=last).contains(&caret_line);
+                    let selection_touches =
+                        selection.start < block.end && block.start < selection.end;
+                    if code.closed && !caret_inside && !selection_touches {
+                        code_at[first] = Some(index);
                     }
                 }
                 _ => {}
@@ -541,12 +554,124 @@ fn decorate_rows(
                 widget,
             });
             line += covered;
+        } else if let Some(index) = code_at[line] {
+            let block = &document
+                .as_ref()
+                .expect("code block requires a document")
+                .blocks[index];
+            let BlockKind::Code(code) = &block.kind else {
+                unreachable!();
+            };
+            let covered = (block.end_line - block.start_line + 1).min(line_count - line);
+            let widget = code_block_widget(block.start, code.clone(), mono);
+            rows.push(Row::Block {
+                lines: covered,
+                style: Some(Rc::new(Style::default().py(6.0_f32))),
+                widget,
+            });
+            line += covered;
         } else {
             rows.push(Row::Line(Rc::new(looks[line].clone())));
             line += 1;
         }
     }
     rows
+}
+
+fn code_block_widget(start: usize, code: CodeBlock, mono: &str) -> Widget {
+    let key = hash_of(&format!("code {start}"));
+    let mono = mono.to_owned();
+    Widget::new(key, move || {
+        let hovered = signal(false);
+        let lines: Vec<&str> = code.text.lines().collect();
+        let digits = lines.len().max(1).to_string().len();
+        let number_width = (digits as f32 * 7.5_f32).max(12.0_f32);
+        let language = if code.language.trim().is_empty() {
+            "text".to_owned()
+        } else {
+            code.language.clone()
+        };
+        let body = code.text.clone();
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .pl(16.0_f32)
+            .pr(16.0_f32)
+            .pb(14.0_f32)
+            .gap(3.0_f32);
+        for (index, line) in lines.iter().enumerate() {
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .items_center()
+                    .gap(14.0_f32)
+                    .child(
+                        text((index + 1).to_string())
+                            .font_family(mono.as_str())
+                            .text_size(12.0_f32)
+                            .line_height(LineHeight::Relative(1.45_f32))
+                            .text_color(TEXT_FAINT)
+                            .text_align(TextAlign::Right)
+                            .w(number_width),
+                    )
+                    .child(
+                        text((*line).to_owned())
+                            .font_family(mono.as_str())
+                            .text_size(12.5_f32)
+                            .line_height(LineHeight::Relative(1.45_f32))
+                            .text_color(TEXT_MUTED),
+                    ),
+            );
+        }
+        let copy_button = move || {
+            let body = body.clone();
+            div()
+                .size(28.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(6.0_f32)
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_RAISED))
+                .access(|access| access.label("コードをコピー"))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    set_clipboard(ClipboardKind::Clipboard, body.clone());
+                })
+                .child(icon(icons::CONTENT_COPY, 14.0_f32))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded(10.0_f32)
+            .bg(CODE_BG)
+            .overflow_hidden()
+            .on_hover(move |inside| hovered.set(inside))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .h(36.0_f32)
+                    .pl(16.0_f32)
+                    .pr(6.0_f32)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(language)
+                            .font_family(mono.as_str())
+                            .text_size(11.0_f32)
+                            .text_color(TEXT_FAINT),
+                    )
+                    .child(show(move || hovered.get(), copy_button)),
+            )
+            .child(rows)
+            .into_view()
+    })
 }
 
 fn table_widget(
@@ -767,6 +892,74 @@ mod tests {
 
     fn selection(proof: &Proof) -> (usize, usize) {
         proof.editor.with(|e| (e.anchor, e.focus)).expect("editor")
+    }
+
+    fn row_rect(proof: &Proof, index: usize) -> RectI {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let row = d.nodes[host].children[index];
+            d.window_rect(row).expect("row laid out")
+        })
+    }
+
+    fn text_nodes(proof: &Proof) -> Vec<String> {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let mut texts = Vec::new();
+            let mut stack = vec![host];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(t) = &d.nodes[id].kind {
+                    texts.push(t.text.clone());
+                }
+                stack.extend(d.nodes[id].children.iter().copied());
+            }
+            texts
+        })
+    }
+
+    fn find_text_node(proof: &Proof, wanted: &str) -> Option<anti_webui::core::tree::NodeId> {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let mut stack = vec![host];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(t) = &d.nodes[id].kind
+                    && t.text == wanted
+                {
+                    return Some(id);
+                }
+                stack.extend(d.nodes[id].children.iter().copied());
+            }
+            None
+        })
+    }
+
+    fn text_font_family(proof: &Proof, wanted: &str) -> Option<String> {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let mut stack = vec![host];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(t) = &d.nodes[id].kind
+                    && t.text.trim_end_matches(' ') == wanted
+                {
+                    return Some(d.nodes[id].computed.font_family.0.to_string());
+                }
+                stack.extend(d.nodes[id].children.iter().copied());
+            }
+            None
+        })
+    }
+
+    fn hover_at(ui: &mut Ui, point: PointF) {
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: point,
+            modifiers: Modifiers::default(),
+        });
+        ui.update();
+    }
+
+    fn leave(ui: &mut Ui) {
+        ui.handle_event(WindowEvent::PointerLeft);
+        ui.update();
     }
 
     #[test]
@@ -1281,6 +1474,174 @@ mod tests {
                 .source
                 .get_untracked()
                 .contains("| 新しい日本 | 目標 |")
+        );
+    }
+
+    #[test]
+    fn closed_code_block_away_from_caret_renders_as_one_block_with_chrome() {
+        let proof = Proof::new();
+        let source = "intro\n\n```rust\nfn main() {}\nlet x = 1;\n```\n\nafter\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let rows = displayed_rows(&proof);
+        assert_eq!(rows[2], "<block>", "the closed code fence is one block row");
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("```") || row == "fn main() {}" || row == "let x = 1;"),
+            "the source lines are not rows: {rows:?}"
+        );
+
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "rust"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "1"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "2"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "fn main() {}"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "let x = 1;"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text.contains("```")), "{texts:?}");
+        assert_eq!(
+            text_font_family(&proof, "fn main() {}"),
+            Some(crate::fonts().1.clone()),
+            "the rendered code uses the mono font"
+        );
+    }
+
+    #[test]
+    fn clicking_a_collapsed_code_block_reveals_editable_source_lines() {
+        let proof = Proof::new();
+        let source = "intro\n\n```rust\nfn main() {}\nlet x = 1;\n```\n\nafter\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        assert_eq!(displayed_rows(&proof)[2], "<block>");
+
+        let block = row_rect(&proof, 2);
+        click(&mut ui, at(block, 0.5, 0.5), 0);
+        let start = source.find("```rust").unwrap();
+        assert_eq!(
+            selection(&proof),
+            (start, start),
+            "clicking a block places the caret at its start"
+        );
+
+        let rows = displayed_rows(&proof);
+        assert_eq!(rows[2], "```rust");
+        assert_eq!(rows[3], "fn main() {}");
+        assert_eq!(rows[4], "let x = 1;");
+        assert_eq!(rows[5], "```");
+        assert_eq!(
+            text_font_family(&proof, "let x = 1;"),
+            Some(crate::fonts().1.clone()),
+            "editable code lines use the mono font"
+        );
+
+        let end = source.find("let x = 1;").unwrap() + "let x = 1;".len();
+        proof.editor.select(end, end);
+        ui.update();
+        typ(&mut ui, "x");
+        assert!(
+            proof.source.get_untracked().contains("let x = 1;x\n```"),
+            "{}",
+            proof.source.get_untracked()
+        );
+
+        proof.editor.select(0, 0);
+        ui.update();
+        assert_eq!(
+            displayed_rows(&proof)[2],
+            "<block>",
+            "leaving the block collapses it again"
+        );
+    }
+
+    #[test]
+    fn code_block_label_falls_back_to_text_and_unclosed_fences_stay_source() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n\n```\nlet x = 1;\n```\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        assert!(
+            text_nodes(&proof).iter().any(|text| text == "text"),
+            "an empty info string renders the text label"
+        );
+
+        let proof = Proof::new();
+        let source = "intro\n\n```rust\nlet x = 1;\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let rows = displayed_rows(&proof);
+        assert!(rows.iter().any(|row| row == "```rust"), "{rows:?}");
+        assert!(rows.iter().any(|row| row == "let x = 1;"), "{rows:?}");
+        assert!(
+            !rows.iter().any(|row| row == "<block>"),
+            "an unclosed fence stays editable source: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn code_block_copy_button_is_hover_only_and_copies_the_body() {
+        let proof = Proof::new();
+        let source = "intro\n\n```rust\nfn main() {}\nlet x = 1;\n```\n\nafter\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let copy_icon = icons::CONTENT_COPY.ch.to_string();
+        assert!(
+            find_text_node(&proof, &copy_icon).is_none(),
+            "the copy button is hidden without hover"
+        );
+        let block = row_rect(&proof, 2);
+        hover_at(&mut ui, at(block, 0.25, 0.8));
+        let icon_node = find_text_node(&proof, &copy_icon).expect("copy icon appears on hover");
+        let button_rect = with_doc(|d| {
+            let mut id = icon_node;
+            while d.nodes[id].listeners.click.is_none() {
+                id = d.nodes[id].parent.expect("copy button listens for clicks");
+            }
+            d.window_rect(id).expect("copy button laid out")
+        });
+        let point = at(button_rect, 0.5, 0.5);
+        hover_at(&mut ui, point);
+        ui.take_requests();
+        click(&mut ui, point, 10);
+
+        let requests = ui.take_requests();
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard {
+                    kind: ClipboardKind::Clipboard,
+                    text,
+                } if text == "fn main() {}\nlet x = 1;"
+            )),
+            "{requests:?}"
+        );
+        assert_eq!(
+            selection(&proof),
+            (0, 0),
+            "clicking copy does not move the editor caret"
+        );
+
+        leave(&mut ui);
+        assert!(
+            find_text_node(&proof, &copy_icon).is_none(),
+            "the copy button hides when the pointer leaves"
         );
     }
 }
