@@ -231,6 +231,51 @@ pub(crate) fn editor_view(
         .line_height(LineHeight::Relative(1.65_f32))
         .w_full()
         .decorate(move |cx| decorate_rows(cx, editor, cells.clone(), titles.clone(), focus.clone()))
+        .on_key_down(move |event| auto_surround(editor, host, event))
+}
+
+/// Types around the selection: `*`, `` ` `` and `[` wrap it instead of replacing it, and
+/// `Ctrl+B` makes the selection bold. Only the focused main editor wraps; keys in a table cell
+/// (or another editor descendant) leave the main editor's selection alone.
+fn auto_surround(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) {
+    if event.is_default_prevented() {
+        return;
+    }
+    let Some(host_id) = host.get() else {
+        return;
+    };
+    if anti_webui::core::tree::with_doc(|d| d.state.focused) != Some(host_id) {
+        return;
+    }
+    let m = event.modifiers;
+    let (open, close) = if m.primary() && !m.shift && !m.alt && event.key.is_char('b') {
+        ("*", "*")
+    } else if !m.types_text() {
+        return;
+    } else {
+        match event.text.as_deref() {
+            Some("*") => ("*", "*"),
+            Some("`") => ("`", "`"),
+            Some("[") => ("[[", "]]"),
+            _ => return,
+        }
+    };
+    let Some((range, replacement, caret)) = editor
+        .with(|e| {
+            if e.read_only || !e.has_selection() {
+                return None;
+            }
+            let (start, end) = e.selection_range();
+            let selected = &e.text[start..end];
+            let caret = start + open.len() + selected.len();
+            Some((start..end, format!("{open}{selected}{close}"), caret))
+        })
+        .flatten()
+    else {
+        return;
+    };
+    event.prevent_default();
+    editor.replace_and_select(range, &replacement, caret, caret);
 }
 
 fn decorate_rows(
@@ -718,6 +763,244 @@ mod tests {
     fn cell_center(proof: &Proof, index: usize) -> PointF {
         let cell = proof.cells.borrow()[index];
         at(cell.rect().expect("table cell laid out"), 0.5, 0.5)
+    }
+
+    fn selection(proof: &Proof) -> (usize, usize) {
+        proof.editor.with(|e| (e.anchor, e.focus)).expect("editor")
+    }
+
+    #[test]
+    fn typing_a_marker_wraps_ascii_and_japanese_selections() {
+        for (label, source, selected) in [
+            ("ascii", "before word after", "word"),
+            ("japanese", "前 日本語 後", "日本語"),
+        ] {
+            for (typed, open, close) in [("*", "*", "*"), ("`", "`", "`"), ("[", "[[", "]]")] {
+                let proof = Proof::new();
+                proof.source.set(source.to_owned());
+                let mut ui = mount(proof.clone());
+                let start = source.find(selected).unwrap();
+                let end = start + selected.len();
+                proof.host.focus();
+                proof.editor.select(start, end);
+                ui.update();
+
+                typ(&mut ui, typed);
+
+                let expected = format!(
+                    "{}{open}{selected}{close}{}",
+                    &source[..start],
+                    &source[end..]
+                );
+                assert_eq!(
+                    proof.source.get_untracked(),
+                    expected,
+                    "{label}: typing {typed:?} wraps the selection"
+                );
+                let caret = start + open.len() + selected.len();
+                assert_eq!(
+                    selection(&proof),
+                    (caret, caret),
+                    "{label}: the caret collapses inside the closing marker(s)"
+                );
+                let text = proof.source.get_untracked();
+                assert!(text[..caret].ends_with(selected), "{label}: {text}");
+                assert!(text[caret..].starts_with(close), "{label}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_selection_is_one_undo_step() {
+        let proof = Proof::new();
+        let source = "before word after";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        let start = source.find("word").unwrap();
+        let end = start + "word".len();
+        proof.host.focus();
+        proof.editor.select(start, end);
+        ui.update();
+
+        typ(&mut ui, "*");
+        assert_eq!(proof.source.get_untracked(), "before *word* after");
+
+        key(
+            &mut ui,
+            Key::Character("z".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(
+            proof.source.get_untracked(),
+            source,
+            "one undo restores what was selected"
+        );
+    }
+
+    #[test]
+    fn ctrl_b_wraps_the_selection_like_star() {
+        let proof = Proof::new();
+        let source = "before word after";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        let start = source.find("word").unwrap();
+        let end = start + "word".len();
+        proof.host.focus();
+        proof.editor.select(start, end);
+        ui.update();
+
+        key(
+            &mut ui,
+            Key::Character("b".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(proof.source.get_untracked(), "before *word* after");
+        let caret = start + 1 + "word".len();
+        assert_eq!(selection(&proof), (caret, caret));
+    }
+
+    #[test]
+    fn markers_without_a_selection_still_insert_literally() {
+        for typed in ["*", "`", "["] {
+            let proof = Proof::new();
+            proof.source.set("ab".to_owned());
+            let mut ui = mount(proof.clone());
+            proof.host.focus();
+            proof.editor.select(1, 1);
+            ui.update();
+
+            typ(&mut ui, typed);
+            assert_eq!(proof.source.get_untracked(), format!("a{typed}b"));
+            assert_eq!(selection(&proof), (2, 2));
+        }
+
+        let proof = Proof::new();
+        proof.source.set("ab".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(1, 1);
+        ui.update();
+        key(
+            &mut ui,
+            Key::Character("b".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(proof.source.get_untracked(), "ab");
+        assert_eq!(selection(&proof), (1, 1));
+    }
+
+    #[test]
+    fn modifier_combinations_do_not_wrap_the_selection() {
+        let combos = [
+            ("ctrl+[", Key::Character("[".into()), Modifiers::PRIMARY),
+            (
+                "alt+[",
+                Key::Character("[".into()),
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            ),
+            (
+                "ctrl+shift+b",
+                Key::Character("b".into()),
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::PRIMARY
+                },
+            ),
+        ];
+        for (label, pressed, modifiers) in combos {
+            let proof = Proof::new();
+            let source = "before word after";
+            proof.source.set(source.to_owned());
+            let mut ui = mount(proof.clone());
+            let start = source.find("word").unwrap();
+            let end = start + "word".len();
+            proof.host.focus();
+            proof.editor.select(start, end);
+            ui.update();
+
+            key(&mut ui, pressed, None, modifiers);
+            assert_eq!(proof.source.get_untracked(), source, "{label}");
+            assert_eq!(
+                selection(&proof),
+                (start, end),
+                "{label}: the selection is preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn marker_keys_that_type_other_text_insert_it_without_wrapping() {
+        for (pressed, typed) in [("*", "x"), ("`", "y"), ("[", "“")] {
+            let proof = Proof::new();
+            let source = "before word after";
+            proof.source.set(source.to_owned());
+            let mut ui = mount(proof.clone());
+            let start = source.find("word").unwrap();
+            let end = start + "word".len();
+            proof.host.focus();
+            proof.editor.select(start, end);
+            ui.update();
+
+            key(
+                &mut ui,
+                Key::Character(pressed.into()),
+                Some(typed),
+                Modifiers::default(),
+            );
+            assert_eq!(
+                proof.source.get_untracked(),
+                format!("before {typed} after"),
+                "a {pressed:?} key that types {typed:?} inserts its text"
+            );
+            let caret = start + typed.len();
+            assert_eq!(selection(&proof), (caret, caret), "{pressed:?}");
+        }
+    }
+
+    #[test]
+    fn table_cell_keys_do_not_wrap_the_main_editor_selection() {
+        let proof = Proof::new();
+        let source = "word\n\n| 名前 | 本文 |\n| :--- | :--- |\n| c | d |\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        let start = source.find("word").unwrap();
+        let end = start + "word".len();
+        proof.host.focus();
+        proof.editor.select(start, end);
+        ui.update();
+
+        let center = cell_center(&proof, 2);
+        click(&mut ui, center, 0);
+        key(
+            &mut ui,
+            Key::Character("a".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(proof.source.get_untracked(), source);
+        assert_eq!(selection(&proof), (start, end));
+
+        typ(&mut ui, "*");
+        assert_eq!(proof.source.get_untracked(), source);
+        assert_eq!(selection(&proof), (start, end));
+
+        typ(&mut ui, "[");
+        assert_eq!(proof.source.get_untracked(), source);
+        assert_eq!(selection(&proof), (start, end));
+
+        named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        let after = proof.source.get_untracked();
+        assert!(after.contains("| *[ | d |"), "{after}");
+        assert!(after.contains("word"), "{after}");
+        assert!(!after.contains("*word*"), "{after}");
+        assert_eq!(selection(&proof), (start, end));
     }
 
     #[test]
