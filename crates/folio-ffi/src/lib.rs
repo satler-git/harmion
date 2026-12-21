@@ -482,14 +482,24 @@ pub struct Related {
 }
 
 static NEXT_GRAPH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-static GRAPHS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<u64, core::LinkGraph>>> =
+/// Monotonic tick stamped on every graph use; the smallest value is the oldest.
+static GRAPH_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static GRAPHS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<u64, GraphEntry>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
 /// Bound the link-graph registry (CF-7).
 const MAX_GRAPHS: usize = 8;
 
+struct GraphEntry {
+    graph: core::LinkGraph,
+    last_used: u64,
+}
+
 fn graph_with<R>(handle: u64, action: impl FnOnce(&core::LinkGraph) -> R) -> Option<R> {
-    let graphs = GRAPHS.lock().ok()?;
-    graphs.get(&handle).map(action)
+    let mut graphs = GRAPHS.lock().ok()?;
+    let tick = GRAPH_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let entry = graphs.get_mut(&handle)?;
+    entry.last_used = tick;
+    Some(action(&entry.graph))
 }
 
 #[uniffi::export]
@@ -506,11 +516,26 @@ pub fn link_graph_new(pages: Vec<PageRef>, bodies: HashMap<String, String>) -> i
     let handle = NEXT_GRAPH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut graphs) = GRAPHS.lock() {
         // Bound the registry: a caller that never frees a graph must not grow it
-        // without limit (CF-7). Handles start at 1, so -1 is never a real handle.
+        // without limit (CF-7). Evict the least recently used graph rather than
+        // refusing, because the Kotlin caller releases its handle only when the
+        // finalizer runs: a refusal would leave every later index unusable.
         if graphs.len() >= MAX_GRAPHS {
-            return -1;
+            let oldest = graphs
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(handle, _)| *handle);
+            if let Some(oldest) = oldest {
+                graphs.remove(&oldest);
+            }
         }
-        graphs.insert(handle, core::LinkGraph::new(pages, &bodies));
+        let last_used = GRAPH_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        graphs.insert(
+            handle,
+            GraphEntry {
+                graph: core::LinkGraph::new(pages, &bodies),
+                last_used,
+            },
+        );
     }
     handle as i64
 }

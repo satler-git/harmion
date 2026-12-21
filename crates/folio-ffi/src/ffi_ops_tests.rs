@@ -44,6 +44,33 @@ fn link_graph_resolves_and_frees() {
     assert!(link_graph_resolve(handle, "B".to_owned()).is_none());
 }
 
+/// CF-7 bounds the registry. A caller that holds more graphs than the bound
+/// (the Kotlin side frees only when the finalizer runs) must still receive a
+/// usable handle, so the registry evicts the least recently used entry instead
+/// of refusing the new one.
+#[test]
+fn link_graph_registry_evicts_instead_of_refusing() {
+    let mut handles = Vec::new();
+    for index in 0..(MAX_GRAPHS + 2) {
+        let id = format!("p{index}");
+        let title = format!("T{index}");
+        let handle = link_graph_new(
+            vec![PageRef {
+                id: id.clone(),
+                title: title.clone(),
+                updated_at: 0,
+            }],
+            HashMap::from([(id.clone(), String::new())]),
+        );
+        assert!(handle > 0, "the registry must not refuse a new graph");
+        assert_eq!(link_graph_resolve(handle, title), Some(id));
+        handles.push(handle);
+    }
+    for handle in handles {
+        link_graph_free(handle);
+    }
+}
+
 #[test]
 fn templates_and_tables_round_trip() {
     assert_eq!(
