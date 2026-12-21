@@ -21,6 +21,9 @@ use std::{
 };
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+/// Bound the running-node registry so a caller that never stops a handle cannot
+/// leak tokio runtimes and open databases (CF-10).
+const MAX_RUNTIMES: usize = 8;
 static RUNTIMES: LazyLock<Mutex<BTreeMap<u64, Arc<Handle>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
@@ -231,6 +234,9 @@ fn with_runtime<T>(
 
 /// Starts the node. Returns a handle used by every later call.
 pub fn start(root: &str, options: &str) -> String {
+    if RUNTIMES.lock().expect("runtime registry").len() >= MAX_RUNTIMES {
+        return error_reply("too_many_runtimes", "too many running nodes");
+    }
     let options = match parse_options(options) {
         Ok(options) => options,
         Err(reply) => return reply,
