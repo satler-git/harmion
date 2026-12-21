@@ -1,9 +1,9 @@
 # Folio の実装状況
 
-状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-21
+状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-22
 正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)、[apps/wiki-lsp](../../../apps/wiki-lsp)、[apps/wiki/nvim](../../../apps/wiki/nvim)
 
-Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は閲覧と外部 Neovim での編集、Android は本文と取り込み先のその場編集（全ページエディタ）まで実装済み。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は Desktop の作り直し（W-11）、snippet 変換の1回保存化（W-10）、購読の追従（W-4）。標準検索 API への Folio と Mote の接続も完了した。
+Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は旧シェルが閲覧と外部 Neovim での編集、Android は本文と取り込み先のその場編集（全ページエディタ）まで実装済み。Desktop の作り直しは土台を `--folio-shell` の背後に実装中で、旧シェルが既定のまま。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は Desktop の作り直しの残り（W-11）、snippet 変換の1回保存化（W-10）、購読の追従（W-4）。標準検索 API への Folio と Mote の接続も完了した。
 
 この文書が Folio の実装状況の唯一の場所。要件は [requirements.md](requirements.md)、Desktop の設計は [design.md](design.md)、Android の設計は [android-design.md](android-design.md)、取り込みと合成の整理は [composition.md](composition.md)、デイリーは [daily-note.md](daily-note.md) を参照する。
 
@@ -14,7 +14,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | `crates/wiki-core` | 実装済み | リンク・`!` フェンス・取り込み・見出し・正規形・文書ブロックの解析 | UI を持たない |
 | `apps/wiki-server` | 実装済み | ローカル JSON-RPC、保存、スニペット変換、取り込み、解釈、検索（ノード接続時）、エクスポート | `import` を除くノード書き込みは動く。原子保存なし。検索はノード接続時のみ |
 | Desktop GUI | 実装済み（閲覧） | シェル、検索、タブ、目次、ページ情報、2-hop、Markdown、Neovim 連携、オフラインキャッシュ | **本文のインライン編集は無い**（W-11 で作り直す） |
-| Desktop GUI（作り直し） | 設計 | 骨格・体験・視覚言語の設計（正本は [design.md](design.md)） | 実装は未着手 |
+| Desktop GUI（作り直し） | 一部実装（`--folio-shell`。旧シェルが既定） | 常設クロームなし、800px 本文、44px 上端予約、複数タブとタブごとの履歴、`ContentId` ごとのバッファ、800ms 自動保存と再試行、ウィンドウ終了時の保存、表セルのその場編集、21 色トークンのテーマ | W-11 の残りは本文編集の仕上げ・auto-surround・埋め込み・コードブロック・ホーム・`Ctrl+K`・リンク領域・添付・Interpreter・ダイアログ・リンク遷移・タイトル編集。単一ウィンドウ、`WikiSource` は同期 RPC のまま |
 | Android | 実装済み（編集） | ホーム、一覧、検索、ページ面（本文、リンクパネル）、デイリー生成と前日/翌日、タイトル変更、プロパティ、本文編集、本文リンクのタップ、折りたたみ・上下移動、undo/redo、表、埋め込み、collection、下書き、下部ナビのメニュー（ページ操作・移動）、IME 中の戻る・メニュー、タスクリスト・取り消し線、行末タップ、検索欄の安定したカーソル、frecency 候補と今日のデイリー、読み取り面の取り消し線・タスク、クラスタ同期のデイリーテンプレート、collection 条件編集、表のセル直接編集と IME 上の表ツールバー | ドラッグ並べ替え・競合解決の入口などが未 |
 | `apps/wiki-lsp` | 実装済み | 診断・定義・参照・補完・hover | 書き込みをしない |
 | `apps/wiki/nvim` | 実装済み | `wiki://` バッファ、保存、自動保存、LSP 起動 | 位置同期は GUI → Neovim の一方向 |
@@ -67,9 +67,29 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 
 ## 3. Desktop GUI
 
-この節は現在動いている実装（閲覧と外部 Neovim 編集）を記す。作り直しの設計は [design.md](design.md) に済んでおり（骨格・体験・視覚言語）、実装は未着手である。旧 v5 モックアップは置き換え済み。
+この節は現在動いている実装（閲覧と外部 Neovim 編集）と、フラグ付きで入れた作り直しの土台（`--folio-shell`、`--line-look-proof`）を記す。旧シェルが既定で、作り直しは W-11 の残りを実装中である。設計は [design.md](design.md)（骨格・体験・視覚言語）。旧 v5 モックアップは置き換え済み。
 
-### 動くもの
+`flake.nix` の devShell は `LD_LIBRARY_PATH` に wayland を含み（7d0ab36）、ネイティブ Wayland での起動を確認した。
+
+### 作り直しの土台（`--folio-shell`）
+
+新シェルは `apps/wiki-gui/src/folio.rs` にあり、既定では無効。`--folio-shell` で起動する。実装済み:
+
+- 常設クロームなし。本文は最大 800px の中央カラム、上端 44px をタブ用に予約する。タブが1枚のときはタブ・`+`・戻る/進むを描かず、上端にポインタが乗ったときだけ戻る/進むを出す。
+- 複数タブ、タブごとの戻る/進む履歴、タブの切り替えと終了。スナップショットではなく、保存済みセッションがあれば復元する。
+- `ContentId` ごとの `DocumentBuffer`（本文・エディタ・版・保存状態）と、文書ごとに分離したエディタと undo。非アクティブのタブはエディタをマウントしたまま隠す。
+- `WikiSource` 境界（`apps/wiki-gui/src/source.rs`）経由の読込・検索・保存。800ms のデバウンス自動保存、失敗時の dirty 維持とバックオフ再試行、切り替え・タブ終了をまたいだ dirty / `save_error` の保持。ウィンドウ終了時は `on_close_request` で dirty な文書を保存し、失敗したら閉じない。
+- 保存の再試行は RPC をやり直すため、通信断のあとも再接続して保存できる。読み込みに失敗した文書は、そのタブへ戻る操作と一覧の更新（refresh）で再試行する。
+- タブ切り替え（キーボード／クリック）と新規ページ作成（`Ctrl+N`・`+`）では、行のマウント後にアクティブな文書のエディタへフォーカスを移す。隠れているエディタはキーボードフォーカスを持たない。
+- 短い日本語のエラー文言（詳細は stderr）。接続状態は右上の点（通常 `hairline-strong`、失敗時は赤）。エラーは文書の保存・一覧更新・新規作成で別の表示経路を持つ。
+- 本文は `text_editor` の `LineLook` で wiki 記法を decorate する。フォーカス行では記号を `text-faint` で出し、他の行では隠す。表はセルをその場で編集でき、Enter とフォーカス喪失で確定する。確定はセル範囲を検証し、表セル内の `|` と末尾の `\` を escape する。再構築後はフォーカスを戻すが、カーソル位置は 0 に戻る（既知の制限）。
+- 配色は `apps/wiki-gui/src/folio_theme.rs` に [design.md](design.md) §10.1 の 21 トークンと `Theme` の対応を持つ。新シェルにだけ適用する。
+
+### 実証（`--line-look-proof`）
+
+`apps/wiki-gui/src/editor_proof.rs`。`text_editor` を直接使い、`wiki-core` の文書・インライン解析から wiki 記法を decorate することと、表のセルを編集できることを `--line-look-proof` で確認する。`--snapshot` と組み合わせて PNG を出せる。セル編集は日本語 IME、確定、再構築後のフォーカス、表内の `|` と末尾 `\` の escape のテストがある。
+
+### 旧シェル（既定）で動くもの
 
 - 固定ヘッダ付きのライブラリ、`article（最大800）+ 目次（176）` を中央に置く読み面、オンデマンドの 360 px ページ情報、明示操作の 2-hop シェルフ。
 - タブ、戻る・進む、各タブのスクロール位置とアクティブ見出しの復元、`Ctrl+Tab` の巡回、キーボードスクロール。
@@ -83,10 +103,11 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - 競合は保存・更新・削除を revision で検査する。GUI は競合の項目を表示する。stale な保存を dirty のまま残し、2-way diff と `:WikiConflict` / `:WikiResolve` を提供するのは Neovim プラグイン側。フィールド候補（body / title / tags / aliases）はサーバが返す。
 - `wiki-server connect` による OAuth 接続、refresh、資格情報の保存。`--node` の開発用アダプタは本文差分を検査して書き込む。
 - スナップショット: `--snapshot`、`--search` / `--query`、`--shelf`、`--info`、`--outline`、`--shortcuts`、`--empty`、`--tab`、`--page`、`--width`、`--height`。
+- 作り直しのフラグ: `--folio-shell`（新シェル）、`--line-look-proof`（編集面の実証）。どちらも `--snapshot` と組み合わせられる。
 
-### できないこと・未確認
+### できないこと・未確認（旧シェル）
 
-- **本文のインライン編集が無い。** 編集は外部 Neovim。D-17・D-28 の「GUI も編集する」は未実装で、W-11 で作り直す。
+- **本文のインライン編集が無い。** 編集は外部 Neovim。D-17・D-28 の「GUI も編集する」は旧シェルでは未実装で、W-11 の新シェルで実装中。
 - 取り込みは読むだけで、その場から取り込み先を編集する導線が無い（W-11）。取り込みの解除はキャップのメニューから行える。
 - 3-way マージは無い（2-way diff + 手動マージ）。kind / 削除競合はアプリから解決できない（W-6）。
 - 更新は 20秒 long-poll。WebSocket の push と再起動をまたぐ追従は無い（W-4）。
@@ -100,7 +121,19 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - Desktop の 2-hop は共通リンク数で重み付けしない（D-40 の重み付けは Android のみ）。
 - 1万ページ・50MB の実測（起動・表示・検索）は未実施。
 - Linux のスクリーンリーダーは AccessKit / AT-SPI のブリッジが要る。
-- 8 テストが通り、1件（実 Neovide を開く）は ignored（2026-11-29）。テストは Markdown の分割・ハイライト・Neovide 起動が中心で、シェル・タブ・検索の UI はスナップショットで確認している。
+- 38 テストが通り、1件（実 Neovide を開く）は skipped（2026-12-22、`nix develop --command cargo nextest run -p harmion-wiki-gui --locked`）。旧シェルの Markdown・ハイライト・Neovide 起動に加え、新シェルのタブ・履歴・バッファ分離・保存失敗の保持と RPC の再試行・接続点・タブ切り替え／新規ページのフォーカス、編集面の wiki 装飾と表セル編集をテストする。旧シェルの UI はスナップショットで確認している。
+
+### 新シェルの制限（`--folio-shell`、W-11 の残り）
+
+- 既定は旧シェルのまま。新シェルは単一ウィンドウで、`--folio-shell` のときだけ動く。D-52 の複数ウィンドウと `Ctrl+Shift+T` の閉じたタブ履歴は未実装。
+- データ取得は UI スレッドの同期 RPC のまま。worker は無い（旧シェルからの既存の挙動）。
+- `ContentId` ごとの `DocumentBuffer` はプロセス／ウィンドウ内のローカルで、複数ウィンドウ・複数の面で共有しない（W-12）。`ViewState` の分離も未実装。
+- 保存の再試行は同じ `rev` のまま。競合の検出と解決 UI は無い。
+- auto-surround、埋め込みのその場編集、コードブロックのクローム、添付画像、Interpreter、ホーム、`Ctrl+K`、本文下のリンク・2-hop、日付オーバーレイ、ダイアログは未実装。
+- 本文のリンクはクリックしても移動しない。タイトル編集（FR-09）も無い。
+- フォントは Noto Sans JP / JetBrains Mono のまま。IBM Plex Sans JP / Monaspace Argon ではない。視覚の寸法はまだ一部しか設計に合わせていない。
+- 表のセルは Enter とフォーカス喪失で確定する。確定後の再構築でフォーカスは戻るが、カーソル位置は 0 に戻る。確定していないセルの下書きはタブ終了・ウィンドウ終了で破棄される。
+- セッション復元はタブとアクティブなタブ。スナップショットでは復元しない。
 
 ## 4. Android
 
@@ -199,8 +232,8 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 |---|---|---|
 | W-9 | 領域つきエディタで複数 Content を1枚として編集する | Android の文書エディタと取り込み先のその場編集（深さ2、本文・タイトル・プロパティ・表）は実装済み。フラグメント付き取り込みと競合時の取り込み UI が残る。**Desktop のインライン編集は W-11 で実装する**（この項目では追わない） |
 | W-10 | snippet 変換の1回保存化 | 未着手。C-8 の後 |
-| W-11 | Desktop の作り直し（シェル・視覚言語・編集面） | 未着手。正本は [design.md](design.md)（骨格・体験・視覚言語）。本文の Live Preview 編集・表のセル編集・埋め込みのその場編集・auto-surround まで（前提: D-51〜D-59） |
-| W-12 | Desktop の複数ウィンドウと本文バッファ | 未着手。W-11 の後。正本は [text-buffer.md](text-buffer.md)（`ContentId` ごとの `DocumentBuffer` と `ViewState` の分離、カーソル写像・Undo の帰属・未変換フェンスの遷移） |
+| W-11 | Desktop の作り直し（シェル・視覚言語・編集面） | 一部実装（土台）。`--folio-shell` で新シェル（常設クロームなし・タブと履歴・`ContentId` ごとのバッファ・自動保存・表セルのその場編集）、`--line-look-proof` で編集面の実証。旧シェルが既定。残りは本文 Live Preview の仕上げ・埋め込みのその場編集・auto-surround・コードブロック・ホーム・`Ctrl+K`・リンク領域・添付・Interpreter・ダイアログ・リンク遷移・タイトル編集（前提: D-51〜D-59）。正本は [design.md](design.md) |
+| W-12 | Desktop の複数ウィンドウと本文バッファ | 一部。新シェル（`--folio-shell`）は `ContentId` ごとの `DocumentBuffer` を単一ウィンドウ内に持つ。複数ウィンドウと面をまたぐ共有、`ViewState` の分離、カーソル写像・Undo の帰属・未変換フェンスの遷移は未着手。正本は [text-buffer.md](text-buffer.md) |
 | C-8 | 複数 Content のバッチ受理（原子性） | 実装済み。Android は未保存の親本文と埋め込み先の編集を一括保存。応答喪失時は下書きに保存した要求を元の認可先で再開する。画像登録は専用の原子的保存を使う。Desktop の snippet 変換は W-10 |
 | W-4 | 起動時スナップショットをやめ、Subscribe に繋ぐ | Desktop は `watch` の long-poll のまま。Android は SDK の購読を使う |
 | W-5 | 添付画像・SVG の埋め込み表示 | Android は実装済み。Desktop は未対応 |
@@ -215,9 +248,9 @@ Android 側の残り（アウトライナーのドラッグ並べ替えなど）
 
 | 決定 | 実装 |
 |---|---|
-| D-17・D-28: GUI と Android が領域つきエディタを持つ | Android は実装済み。Desktop は未実装（W-11） |
-| D-30: 編集は描画しながら行う | Android のライブプレビューは実装済み。Desktop は閲覧のみ |
-| D-33: 保存をユーザーに意識させない | Android は自動保存。Desktop の編集は Neovim 側の保存 |
+| D-17・D-28: GUI と Android が領域つきエディタを持つ | Android は実装済み。Desktop は旧シェルが閲覧のみ、新シェル（`--folio-shell`）で本文と表セルの編集を実装中（W-11） |
+| D-30: 編集は描画しながら行う | Android のライブプレビューは実装済み。Desktop は旧シェルが閲覧のみ、新シェル（`--folio-shell`）が `text_editor` の `LineLook` で wiki 記法を decorate する編集面を実装中（W-11） |
+| D-33: 保存をユーザーに意識させない | Android は自動保存。Desktop は旧シェルが Neovim 側の保存、新シェル（`--folio-shell`）は 800ms の自動保存と終了時の flush を実装中（W-11） |
 | D-34: 深さ2まで編集、3は読み取り専用 | Android は深さ3まで展開し、深さ4で「深すぎる」。取り込み先は深さ2まで通常のページエディタでその場編集できる |
 | D-42: 競合の解決はノードアプリで行う | Folio と Mote は「解決」でノードアプリの競合画面を開き、アプリ内では解決しない（C-11） |
 | D-25: 検索はノードの1実装 | Folio（Desktop のノード接続・Android）と Mote CLI/HUD/Android は接続済み。アプリ側のローカル全文検索は削除した。Mote Android の検索 UI も実装済み（M-3） |
@@ -227,13 +260,20 @@ Android 側の残り（アウトライナーのドラッグ並べ替えなど）
 
 ```sh
 nix develop --command cargo test -p harmion-wiki-core -p harmion-wiki-server -p harmion-wiki-lsp
-nix develop --command cargo test -p harmion-wiki-gui
+nix develop --command cargo nextest run -p harmion-wiki-gui --locked
+
+# 新シェルと編集面の実証
+nix develop --command cargo run -p harmion-wiki-gui --locked -- --folio-shell
+nix develop --command cargo run -p harmion-wiki-gui --locked -- --line-look-proof
+nix develop --command cargo run -p harmion-wiki-gui --locked -- --folio-shell --snapshot /tmp/folio.png --page Folio
+nix develop --command cargo run -p harmion-wiki-gui --locked -- --line-look-proof --snapshot /tmp/proof.png
 
 nix develop .#android --command bash -lc \
   'cd android && gradle :folio:testDebugUnitTest :folio:assembleDebug'
 ```
 
 - 2026-12-01: core 81、folio-ffi 12、server 66 + 4、SDK native 14、Android 209 が通る。Mote の APK に `libfolio_core.so` と JNA が入らないことを確認。
+- 2026-12-22: `harmion-wiki-gui` は 38 passed / 1 skipped（`cargo nextest`）。clippy と rustfmt はクリーン。ネイティブ Wayland での起動を確認した。旧シェルが既定で、旧シェルのテストとスナップショットも通る。
 
 ## 初回 UX 指摘の状態（2026-12-01）
 

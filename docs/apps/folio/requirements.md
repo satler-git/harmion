@@ -2,7 +2,7 @@
 
 状態: 要件
 対象: Harmion 上で動く最初の実用アプリ「Folio」（Desktop と Android）
-最終更新: 2026-12-21
+最終更新: 2026-12-22
 正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)
 関連: [実装状況](status.md) / [現時点の仕様](../../core/requirements.md) / [App API](../../core/app-api.md) / [Interpreter v1](../../../contracts/interpreter-v1.md) / [標準検索](../../core/search.md) / [Architecture](../../core/architecture.md)
 
@@ -18,7 +18,7 @@
 - 解釈は Harmion の Interpreter を呼ぶ。Folio は他の provider を呼ぶだけでなく、**自身も `wiki/backlinks` などの Interpreter を提供する**（§5.5、§5.10）。
 - v1 は GUI シェル、Android アプリ（Compose）、Desktop と Android の本文編集、任意の external Neovim（Neovide / terminal）、編集可能な埋め込み、スニペット、解釈の呼び出しと提供、検索、デイリーノート、競合の検知、エクスポート。
 - v1 でやらない: 共同編集、公開サイト、WYSIWYG、過去版の閲覧UI、MCP の直接実装。
-- 最大の未決: Desktop の編集面（W-9）、スナップショット（§5.7）、3-way マージ（W-6）。
+- 最大の未決: Desktop の編集面（W-11）、スナップショット（§5.7）、3-way マージ（W-6）。
 
 ## 1. 目的と成功条件
 
@@ -44,7 +44,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 ## 2. 利用者・環境
 
 - 所有者1人。共有・共同編集・公開はしない。M-4 / W-3 の Android は全 Content の Read と `wiki` の Write を要求する。ライブラリ・通常検索は Wiki ページが対象。任意 Kind への ID リンクと表示の範囲は [デイリーノートの権限](daily-note.md#7-権限) に従う。
-- 主端末は Linux デスクトップ。GUI シェルで開いたページをそのまま編集する（D-51）。external Neovim（Neovide または terminal）は任意の副経路として使える。Desktop の本文エディタは W-9。Android（ノード内蔵）からも同じ Content を編集する（D-17・D-28）。
+- 主端末は Linux デスクトップ。GUI シェルで開いたページをそのまま編集する（D-51）。external Neovim（Neovide または terminal）は任意の副経路として使える。Desktop の本文エディタは W-11。Android（ノード内蔵）からも同じ Content を編集する（D-17・D-28）。
 - WM は niri を想定する。画面分割はアプリ内に持たず、タイル型 WM に委ねる（D-51）。Windows は現時点で対象外。
 - 日本語入力は Neovim 上では **SKK**、GUI と Android の入力欄（タイトル・検索・プロパティ）は OS の IME を使う。
 - Android（ノード内蔵）と Android 向け Folio も v1 の対象（D-17・D-28）。
@@ -229,7 +229,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 
 - **取り込まれた Content は、取り込み元のページから編集できる**。ユーザーは「コピーを編集している」のか「元を編集している」のかを意識しない。
 - 編集は埋め込み先 Content の更新として保存する。ホストページの body は変更しない。コピーを作らない。
-- 編集面の目標は **GUI と Android**。描画しながら編集し、埋め込みは展開したままその場で編集する（D-30）。Android は実装済みで、Desktop は W-9。Neovim は任意の副経路で、一枚の面では編集しない（D-51）。
+- 編集面の目標は **GUI と Android**。描画しながら編集し、埋め込みは展開したままその場で編集する（D-30）。Android は実装済みで、Desktop は W-11。Neovim は任意の副経路で、一枚の面では編集しない（D-51）。
 - **深さ2まで編集できる。深さ3は展開して読み取り専用、深さ4以上は警告を出さず通常のリンクへフォールバックする**（D-34・D-56）。開いたページでは深さが1つ減った状態で編集する。
 - 埋め込みは**行全体のブロック**として扱い、区切りを回転した角括弧の上下キャップで示す。区切り自体は編集不可で、リンク解除・折りたたみなどの操作は上キャップに置く（D-35）。文中の `![[...]]` はリンクとして扱う。
 - **「ソースを開く」は提供しない。** すべての編集がそこへ逃げるため（D-32）。代わりに**「リンク解除」**を提供し、解除のときに「本文を残して独立した Content にする」か「参照だけを外す」かを確認する。
@@ -488,7 +488,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 
 - Obsidian: ローカルファイル感、バックリンク、クイックオープン、埋め込み。
 - Scrapbox: フラットなページ、リンク補完、2-hop リンク、インクリメンタル検索、プロジェクトの流れ。
-- 共通して、**GUI と Android は開いたその場で書く面**にする。Desktop と Android は本文を描画しながら編集する（D-17・D-28・D-30）。Desktop の本文エディタは W-9。external Neovim は任意の副経路とする（D-51）。
+- 共通して、**GUI と Android は開いたその場で書く面**にする。Desktop と Android は本文を描画しながら編集する（D-17・D-28・D-30）。Desktop の本文エディタは W-11。external Neovim は任意の副経路とする（D-51）。
 - UI の基準は [design.md](design.md)（Desktop）と [android-design.md](android-design.md)（Android）。旧 [wiki-ui-design.html](../../assets/source/wiki-ui-design.html) は置き換え済みで、凍結しない。
 - ショートカット: `Ctrl+K` パレット、`Ctrl+I` 情報、`Ctrl+N` 新規、`Ctrl+W` タブを閉じる、`Ctrl+T` 一時ホーム、`Ctrl+D` 今日のデイリー、`Ctrl+Shift+O` または `Ctrl+K` の `#` で見出しジャンプ、`Ctrl+Shift+T` 閉じたタブ、`Alt+←`/`Alt+→` 戻る/進む、`Esc` で拡大の解除と埋め込みの編集を終える。
 
@@ -576,7 +576,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 2026-11-28 の決定（D-17・D-28・D-30）と、2026-12-21 の作り直し（D-51）:
 
 - **GUI と Android の両方に本文エディタを持つ。** 閲覧だけの GUI にしない。
-- **Android を先に実装し、Desktop が続く**（W-9）。
+- **Android を先に実装し、Desktop が続く**（W-11）。
 - **ページは開いたら編集状態**。読み面と編集ボタンを持たず、常設のクロームを置かない（D-51）。
 - **Live Preview**（描画しながら編集）とし、生テキスト主体の画面にしない（D-30）。
 - external Neovim は**任意の副経路**とする。主経路にせず、niri のウィンドウグループ移動・レイアウトプリセット・双方向フォーカス同期・`:WikiGoTo` の位置連携は要件から外す（D-51）。
@@ -585,8 +585,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 
 現状:
 
-- Android は文書1本のエディタ、表、埋め込み、下書きの自動保存まで実装済み。
-- Desktop の現行は閲覧シェルと Neovim 連携。開いたら編集のシェルと本文エディタは未実装（W-9）。
+- 実装状況は [status.md](status.md) §3（Desktop）と §4（Android）を正とする。
 - 旧「GUI 主 + external Neovim」の比較表と初期の決定ゲートは履歴として削除した。判断は roadmap の D-17・D-28・D-30・D-51 にある。
 
 ## 10. アーキテクチャ要件
@@ -606,7 +605,7 @@ flowchart LR
 
 - `wiki-core`（Rust）: スキーマ、Markdown 解析、リンク・埋め込みの解決、文書ブロックの解析、スニペット抽出、query 変換、リンク索引。UI・通信・保存に依存しない。
 - `wiki-server`（Rust）: App API クライアント、資格情報、IPC、購読、Interpreter 呼び出し、キャッシュ、索引、自身の provider ループ。**トークンを持つのはここだけ**。
-- `wiki-gui`（AntiWebUI）: 1プロセス複数ウィンドウのシェル。本文エディタ（W-9）、タブ、パレット、ホーム、本文下のリンク・2-hop、埋め込み表示、競合の表示、設定。画面分割は持たず、タイル型 WM に委ねる。
+- `wiki-gui`（AntiWebUI）: 1プロセス複数ウィンドウのシェル。本文エディタ（W-11）、タブ、パレット、ホーム、本文下のリンク・2-hop、埋め込み表示、競合の表示、設定。画面分割は持たず、タイル型 WM に委ねる。
 - `wiki.nvim`（Lua）: バッファ、コマンド、extmark、保存。薄いクライアント。
 - `wiki-lsp`（Rust）: stdio の LSP サーバー。`wiki-core` を再利用し、`wiki-server` の IPC から索引・リンク解決・バックリンクを引く。保存はせず、診断とナビゲーションに限定する。トークンを持たない。
 - external Neovim（任意の副経路）: GUI が `nvim --listen` / `--servername` で起動するか、既存の Neovide / Neovim に接続する。開く Content は server 経由で通知する。
@@ -800,7 +799,7 @@ wiki-export/
 | MS1 | 読み取り専用 GUI: Query/Subscribe、キャッシュ、リンク、取り込み | 一部（Desktop GUI。Subscribe は watch の long-poll） |
 | MS2 | external Neovim の統合、保存、競合 | 済（Neovim プラグイン。位置同期は一方向） |
 | MS2.5 | LSP MVP: `wiki-lsp`、仮想 URI、diagnostics / definition / references / completion / hover | 済 |
-| MS3 | 編集可能な埋め込み、`!` フェンス、正規形、kinds | `!` フェンスと正規形は済。埋め込みのその場編集は Android 実装済み。Desktop は W-9 |
+| MS3 | 編集可能な埋め込み、`!` フェンス、正規形、kinds | `!` フェンスと正規形は済。埋め込みのその場編集は Android 実装済み。Desktop は W-11 |
 | MS4 | Interpreter: ストリーミング入力、query 変換、call、表示、キャッシュ、Folio provider | 済（Android の結果表示を除く） |
 | MS5 | 検索・索引 | 済（ノードの `search` API・FTS5 n-gram 索引・Rust/Android SDK、Folio と Mote Android の接続） |
 | MS6 | オフライン・エクスポート・インポート | 一部（エクスポートとキャッシュは済。ノード import は W-1a） |

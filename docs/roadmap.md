@@ -1,6 +1,6 @@
 # ロードマップ
 
-状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-12-21
+状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-12-22
 正となる実装: 各項目の「根拠」列
 
 この文書は「何を作るか」ではなく「何を先に決め、何を先に使い始めるか」を持つ。順序は確定ではない。
@@ -83,7 +83,7 @@
 - ノードに本文と文字列属性の検索 API `search` が入った（2026-12-18、契約は [search.md](core/search.md)）。索引は SQLite FTS5 の bigram/unigram 転置索引、検索セッションはプロセスのメモリに持つ。Folio（wiki-server のノード接続・wiki-gui・Android）と Mote CLI/HUD/Android を接続し、アプリ側のローカル全文検索を削除した。Mote Android のライブ検索 UI も実装済み（2026-12-19）。
 - Mote Android と HUD に URL のリンク表示と OGP プレビュー、Mote Android に Material 3 のスヌーズ時刻ピッカー、ノードに同期フロンティア API `frontier` / `frontier-wait` が入った（2026-12-19）。
 - 実装状況の正本は [docs/apps/folio/status.md](apps/folio/status.md)。
-- Desktop の作り直し（シェル・視覚言語・編集面）は設計済みで、実装は未着手。正本は [design.md](apps/folio/design.md)（決定 D-51〜D-60）で、本文バッファとビューの分離は [text-buffer.md](apps/folio/text-buffer.md)。
+- Desktop の作り直し（シェル・視覚言語・編集面）は設計済みで、土台を実装した（`--folio-shell`、旧シェルが既定）。正本は [design.md](apps/folio/design.md)（決定 D-51〜D-60）で、本文バッファとビューの分離は [text-buffer.md](apps/folio/text-buffer.md)。実装状況は [status.md](apps/folio/status.md) §3。
 
 ### 2.1 Pebble の音声は電話側で処理される
 
@@ -242,6 +242,8 @@ D-10 の判断は正しい。影響範囲は限られる。
 | S-5 | Haas-ja の量子化モデルがスマホで実用的な速度・精度で動くか | 1–2日 | 保留のまま（D-1 は影響を受けない） |
 
 ## 6. 推奨順序（提案）
+
+2026-12-22 の更新。Desktop 作り直しの土台を入れた（旧シェルが既定）。`flake.nix` の devShell に wayland を足してネイティブ Wayland での起動を確認し（7d0ab36）、`text_editor` の `LineLook` による wiki 記法の decorate と表セル編集の実証（`--line-look-proof`）、`WikiSource` 境界、新シェル（`--folio-shell`。常設クロームなし、800px 本文、44px の上端予約、タブとタブごとの履歴、`ContentId` ごとの `DocumentBuffer`、800ms 自動保存と再試行、終了時の flush、21 トークンのテーマ）を入れた。`nix develop --command cargo nextest run -p harmion-wiki-gui --locked` は 38 passed / 1 skipped、clippy と fmt はクリーン。次は残る W-11 の面（本文編集の仕上げ、auto-surround、埋め込み、コードブロックのクローム、ホーム、`Ctrl+K`、リンク領域、添付、Interpreter、ダイアログ、リンク遷移、タイトル編集）と、W-12 の複数ウィンドウ・共有バッファに進む。
 
 2026-12-21 の更新。Desktop の作り直しを設計した（Elyx のモック [mockups/folio-desktop](../mockups/folio-desktop) と [design.md](apps/folio/design.md)、決定 D-51〜D-60。本文バッファは [text-buffer.md](apps/folio/text-buffer.md)）。次の着手は **W-11 の前提になる実証**（`text_editor` の `LineLook` で wiki 記法の decorate と表のセル編集を動かす）と、**環境の修正**（[flake.nix](../flake.nix) の `LD_LIBRARY_PATH` に wayland を足す。現状は X11 にフォールバックしておりネイティブ Wayland が起動しない）である。実装は W-11 → W-12 の順に進める。
 

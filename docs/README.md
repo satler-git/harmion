@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-12-21
+最終更新: 2026-12-22
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md) は入口だけを持つ。
 
@@ -80,6 +80,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-22-folio-desktop-foundation.md](records/2026-12-22-folio-desktop-foundation.md) | Folio Desktop 作り直しの土台（環境修正・編集面の実証・新シェル）（2026-12-22） |
 | [2026-12-21-folio-desktop-rework.md](records/2026-12-21-folio-desktop-rework.md) | Folio Desktop の作り直しの設計（2026-12-21） |
 | [2026-12-21-code-audit.md](records/2026-12-21-code-audit.md) | コード監査（第2回、2026-12-21） |
 | [2026-12-20-code-audit.md](records/2026-12-20-code-audit.md) | コード監査と健全性チェック（2026-12-20） |

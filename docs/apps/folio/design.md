@@ -1,6 +1,6 @@
 # Folio Desktop の設計
 
-状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-21
+状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-22
 正となる実装: [mockups/folio-desktop](../../../mockups/folio-desktop)（Elyx の設計。実装後は [apps/wiki-gui](../../../apps/wiki-gui)）
 
 この文書は、現行の `apps/wiki-gui`（閲覧と外部 Neovim での編集）を**作り直す**設計である。画面の正本は Elyx のモック（[mockups/folio-desktop](../../../mockups/folio-desktop)）とし、この文書は判断と規則を持つ。本文テキストの正本をどこに置くかは [text-buffer.md](text-buffer.md) を正とする。
@@ -174,14 +174,15 @@
 
 ## 11. 実装の順序
 
-1. 環境: `flake.nix` の `LD_LIBRARY_PATH` に wayland を足す（現状は X11 にフォールバックしており、ネイティブ Wayland が起動しない）。
-2. 実証: `text_editor` の `LineLook` で wiki 記法の decorate と表のセル編集を動かす（W-9 の前提）。
+1. 環境: `flake.nix` の `LD_LIBRARY_PATH` に wayland を足す。
+2. 実証: `text_editor` の `LineLook` で wiki 記法の decorate と表のセル編集を動かす（W-9・W-11 の前提）。
 3. 土台: `WikiSource` の境界を切ってデータ層を移し、シェルとタブを新しい骨格で作る。
 4. 編集面: 単一ページの Live Preview と自動保存 → 表・コード → 埋め込み → 競合の取り込み。
 5. 周辺: ホーム・`Ctrl+K`・リンク領域・添付・Interpreter・ダイアログ。
 6. ギャップ: W-4（Subscribe）・W-5（添付）・W-10（1回保存）。
 
 作業項目の ID と完了条件は [roadmap.md](../../roadmap.md) を正とする。
+実装状況は [status.md](status.md) §3 を参照する。
 
 ## 12. モック
 
