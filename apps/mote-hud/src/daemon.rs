@@ -265,7 +265,12 @@ where
     let mut line = String::new();
     // `take` stops at the limit, so a client that sends no newline cannot grow
     // the buffer past `MAX_REQUEST_BYTES`, nor hold the connection open.
-    let _ = BufReader::new((&stream).take(MAX_REQUEST_BYTES)).read_line(&mut line);
+    let read = BufReader::new((&stream).take(MAX_REQUEST_BYTES)).read_line(&mut line);
+    // Only a line that ended in a newline is a complete command. A client that
+    // sent part of one and stopped must not trigger it (AM-12).
+    if !matches!(read, Ok(count) if count > 0 && line.ends_with('\n')) {
+        return;
+    }
     let command = line.trim();
     if command == "ping" {
         let _ = stream.write_all(b"pong\n");
@@ -285,5 +290,36 @@ where
     };
     if let Some(message) = message {
         dispatch(message);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    fn run_with(input: &[u8]) -> usize {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let handle = std::thread::spawn(move || {
+            handle_connection(server, &|message| sink.lock().unwrap().push(message));
+        });
+        client.write_all(input).unwrap();
+        drop(client);
+        handle.join().unwrap();
+        seen.lock().unwrap().len()
+    }
+
+    #[test]
+    fn a_command_without_a_trailing_newline_is_not_dispatched() {
+        assert_eq!(run_with(b"toggle"), 0);
+    }
+
+    #[test]
+    fn a_complete_command_is_dispatched_once() {
+        assert_eq!(run_with(b"toggle\n"), 1);
+        assert_eq!(run_with(b"ping\n"), 0, "ping is answered without dispatch");
     }
 }
