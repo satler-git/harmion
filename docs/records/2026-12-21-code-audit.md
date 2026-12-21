@@ -171,10 +171,33 @@
 
 ### 残り（未修正）
 
-- SR-3（JoinError 腕の過剰クリア）、SR-4（`original_incoming` の行単位 GC と `original_next_part` の相互作用）。
+- なし（SR-3・SR-4 はレビュー後の追加修正で解消。下記）。
 - CF-1〜CF-3・CF-7〜CF-10（FFI のハンドル寿命・tombstone・上限・`ssh_agent_signer` の権限）。
 - AC-3〜AC-7（`owner-rotate-recovery` の CLI/UI、管理 UI の TLS 更新、mote CLI の TOCTOU、`Credentials::refresh`、`/node` 要約の endpoint）。
 - AA-5（1 MiB 上限の事前表示）。
 - AM-6・AM-12（`wl-copy` の期限、HUD IPC の部分コマンド）。AM-7〜AM-9・AM-11 は D-50 で保留。
-- PD-3〜PD-6・PD-8・PD-9（非 canonical number、重複キー、32bit 切り詰め、未知フィールド検査の非対称、loopback origin の許容、空 edit_token の往復）。
+- PD-3〜PD-5・PD-9（非 canonical number、重複キー、32bit 切り詰め、空 edit_token の往復。PD-6・PD-8 はレビュー後の追加修正で解消）。
 - これらはいずれも Low で、悪用経路が未確認または到達不能なものが中心。必要になった時点で個別に直す。
+
+### 修正のレビューと追加修正（2026-12-21）
+
+一連の修正コミットを敵対的にレビューした（`target/audit/fix-review.md`）。19件は正しいと確認し、1件の回帰と5件の不十分を直した。
+
+- **RV-1（High・回帰）**: NN-1 の上限が「列挙した item」を数えていたため、original は hash 順の先頭256件しか同期されず、257件目以降が恒常的に到達不能だった。上限を **新規ダウンロード数** に変え、列挙は時間（60秒）だけで縛るようにした。回帰テスト `a_large_original_inventory_syncs_across_rounds`（300件を複数ラウンドで同期）を追加（`7c79d39`）。
+- **RV-3**: NA-1 で「Dismiss は予算満杯でも拒否されない」というコメントが偽になったため訂正（`bcb1a79`）。
+- **RV-7**: AM-5 が IPv6 ULA・link-local と IPv4-mapped loopback を素通りしていたため拒否を追加（`0aba3a3`）。
+- **RV-9・RV-11**: 常時稼働の実行状態を設定画面に出す。回転で承認トークンが消費されない経路を塞ぐ（`3923770`）。
+- **RV-4・RV-5・RV-6**: `architecture.md`・`interpreter-memo.md` の件数上限、`harmion-update --systemd` の backup unit、`admin-worker.md` の行参照を直した（`038d2e2`）。
+
+レビュー後の追加修正（2回目、`224b225`・`0ff6dc4`・`7cf989c`・`c0d5663`）:
+
+- RV-2: 拒否した要求がトークンを消費して負債を深めていたのをやめた（拒否時は現在の残量を保存）。
+- PD-6: Provider の `status:"error"` でも未知フィールドを拒否。PD-8: web_origin を `127.0.0.1` と `::1` に限定。
+- SR-3: ラウンド内の panic を `catch_unwind` で `(node, Err)` に変換し、そのピアの枠だけを解放する。
+- SR-4: ステージング GC を `(sender, hash)` 単位にし、途中の part だけを消して再開を楔状に止めるのをやめた。回帰テスト追加。
+
+残るレビュー指摘（いずれも Low）:
+
+- RV-8: SR-1 の追加テストは `abort_all` を直接呼ぶため `runner.rs` の配線を守らない。統合経路のテストは未追加。NN-2〜NN-6・CF-4/CF-5・AM-4/AM-10・WD-3/WD-5 もテストは未追加（NN-1 は `a_large_original_inventory_syncs_across_rounds`、SR-4 は `a_stale_transfer_is_reclaimed_as_a_whole` を追加済み）。
+- RV-10: NA-2 の空ページ投影が `IdentityMismatch` を返し得る（peer 表の不変条件上は到達しない）。
+- RV-12: AA-7 で `authorize` が非排他になり、同時に呼ぶと pending approval の保存が交錯し得る（アプリは通常1回しか呼ばない）。
