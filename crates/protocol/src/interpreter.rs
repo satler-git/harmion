@@ -663,6 +663,13 @@ pub fn decode_provider_result(result: Json) -> Result<ProviderOutcome, CodecErro
             Ok(ProviderOutcome::Success { data, display })
         }
         Some("error") => {
+            // The success branch rejects unknown fields; the error branch must
+            // too, or a provider can smuggle extra keys past validation (PD-6).
+            for key in object.keys() {
+                if key != "status" && key != "error" {
+                    return Err(CodecError::InvalidFieldValue);
+                }
+            }
             let error = object.get("error").ok_or(CodecError::InvalidJson)?;
             let failure: ProviderFailure =
                 serde_json::from_value(error.clone()).map_err(|_| CodecError::InvalidJson)?;

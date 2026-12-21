@@ -218,9 +218,11 @@ pub fn validate_web_origin(origin: &str, redirect: &str) -> Result<(), CodecErro
     {
         return Err(CodecError::InvalidFieldValue);
     }
+    // The contract names exactly `http://127.0.0.1:PORT` or `http://[::1]:PORT`;
+    // any other loopback literal is rejected (PD-8).
     let loopback = match url.host() {
-        Some(UrlHost::Ipv4(ip)) => ip.is_loopback(),
-        Some(UrlHost::Ipv6(ip)) => ip.is_loopback(),
+        Some(UrlHost::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(UrlHost::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
         _ => false,
     };
     if !loopback {
