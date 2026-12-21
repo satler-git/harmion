@@ -276,6 +276,8 @@ target/debug/harmion-admin provision > harmion-admin-root.pem
 target/debug/harmion-admin run ./node-a
 ```
 
+root は10年、leaf は1年有効。leaf の残りが30日を切ると `run` が root 鍵で leaf を再署名し、同じ root のまま更新する（ブラウザの信頼をやり直さない）。root 鍵を持たない古い状態ディレクトリは自動更新できないため、leaf の期限が切れる前に `provision` し直し、root を再信頼する。同じ仕組みは `harmiond` の OAuth 用 TLS 証明書にもある。
+
 ログは stderr に tracing 形式で出る。既定は `harmion_admin=info` で、詳細は
 `RUST_LOG=harmion_admin=debug harmion-admin run ...` で確認できる。stdout は
 起動URLのJSONだけなので、ログと混ざらない。

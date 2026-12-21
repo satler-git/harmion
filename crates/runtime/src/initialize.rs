@@ -100,6 +100,8 @@ pub fn initialize(root: impl AsRef<Path>, options: &InitializeOptions) -> Result
             root_der: oauth_tls.root_der.clone(),
             leaf_der: oauth_tls.leaf_der.clone(),
             private_key_der: oauth_tls.private_key_der.clone(),
+            root_key_der: oauth_tls.root_key_der.clone(),
+            leaf_not_after: oauth_tls.leaf_not_after,
         })?,
     )?;
     // Last file is the initialization marker. Partial initialization never opens as a valid node.
@@ -164,6 +166,8 @@ pub fn restore(
             root_der: oauth_tls.root_der.clone(),
             leaf_der: oauth_tls.leaf_der.clone(),
             private_key_der: oauth_tls.private_key_der.clone(),
+            root_key_der: oauth_tls.root_key_der.clone(),
+            leaf_not_after: oauth_tls.leaf_not_after,
         })?,
     )?;
     directory.write_new(CONFIG_FILE, &serde_json::to_vec(&restored_config)?)?;

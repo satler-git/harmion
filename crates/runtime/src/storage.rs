@@ -69,12 +69,20 @@ pub fn tls_identity(directory: &ProtectedDir) -> Result<harmion_net_native::tls:
     )?)
 }
 
+/// Re-sign a browser TLS leaf when less than this remains (AC-4).
+const LEAF_RENEWAL_WINDOW_SECONDS: i64 = 30 * 24 * 60 * 60;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OAuthIdentity {
     pub root_der: Vec<u8>,
     pub leaf_der: Vec<u8>,
     pub private_key_der: Vec<u8>,
+    /// Absent in identities written before leaf renewal existed.
+    #[serde(default)]
+    pub root_key_der: Vec<u8>,
+    #[serde(default)]
+    pub leaf_not_after: i64,
 }
 
 /// Load the browser OAuth TLS identity, provisioning it on first use, and
@@ -83,11 +91,25 @@ pub fn oauth_tls(directory: &ProtectedDir) -> Result<(BrowserTls, String)> {
     match directory.read(OAUTH_IDENTITY_FILE, MAX_SECRET_BYTES) {
         Ok(bytes) => {
             let identity: OAuthIdentity = serde_json::from_slice(&bytes)?;
-            let tls = BrowserTls {
+            let mut tls = BrowserTls {
                 root_der: identity.root_der,
                 leaf_der: identity.leaf_der,
                 private_key_der: identity.private_key_der,
+                root_key_der: identity.root_key_der,
+                leaf_not_after: identity.leaf_not_after,
             };
+            // The leaf is short-lived and the root is not; renew in place rather
+            // than let the browser start rejecting it (AC-4).
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs() as i64);
+            if tls.leaf_not_after != 0
+                && tls.leaf_not_after - now <= LEAF_RENEWAL_WINDOW_SECONDS
+                && !tls.root_key_der.is_empty()
+            {
+                tls = tls.renew_leaf("OAuth")?;
+                write_oauth_identity(directory, &tls, true)?;
+            }
             tls.server_config()?;
             let pem = tls.root_pem();
             Ok((tls, pem))
@@ -131,6 +153,8 @@ pub fn write_oauth_identity(
         root_der: tls.root_der.clone(),
         leaf_der: tls.leaf_der.clone(),
         private_key_der: tls.private_key_der.clone(),
+        root_key_der: tls.root_key_der.clone(),
+        leaf_not_after: tls.leaf_not_after,
     })?;
     if replace {
         directory.replace(OAUTH_IDENTITY_FILE, &bytes)?;

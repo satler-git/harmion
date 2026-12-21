@@ -7,7 +7,9 @@ publish = false
 
 [dependencies]
 base64.workspace = true
-rcgen.workspace = true
+# `x509-parser` provides `Issuer::from_ca_cert_der`, which re-signs a leaf under
+# the stored root instead of re-trusting a new root (AC-4).
+rcgen = { workspace = true, features = ["x509-parser"] }
 rustls.workspace = true
 time.workspace = true
 

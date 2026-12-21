@@ -63,31 +63,68 @@ struct Identity {
     root: Vec<u8>,
     leaf: Vec<u8>,
     key: Vec<u8>,
+    /// Absent in files written before leaf renewal existed.
+    #[serde(default)]
+    root_key: Vec<u8>,
+    #[serde(default)]
+    leaf_not_after: i64,
+}
+
+/// Re-sign the leaf when less than this remains, so the admin UI never reaches
+/// the expiry the browser enforces (AC-4).
+const LEAF_RENEWAL_WINDOW_SECONDS: i64 = 30 * 24 * 60 * 60;
+
+fn identity_record(identity: &BrowserTls) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&Identity {
+        root: identity.root_der.clone(),
+        leaf: identity.leaf_der.clone(),
+        key: identity.private_key_der.clone(),
+        root_key: identity.root_key_der.clone(),
+        leaf_not_after: identity.leaf_not_after,
+    })?)
 }
 
 fn provision(path: &Path) -> Result<()> {
     let state = ProtectedDir::create(path)?;
     let identity = BrowserTls::generate("Admin")?;
     let pem = identity.root_pem();
-    state.write_new(
-        IDENTITY_FILE,
-        &serde_json::to_vec(&Identity {
-            root: identity.root_der,
-            leaf: identity.leaf_der,
-            key: identity.private_key_der,
-        })?,
-    )?;
+    state.write_new(IDENTITY_FILE, &identity_record(&identity)?)?;
     print!("{pem}");
     Ok(())
 }
 
 fn identity(state: &ProtectedDir) -> Result<BrowserTls> {
-    let identity: Identity = serde_json::from_slice(&state.read(IDENTITY_FILE, 65536)?)?;
-    Ok(BrowserTls {
-        root_der: identity.root,
-        leaf_der: identity.leaf,
-        private_key_der: identity.key,
-    })
+    let stored: Identity = serde_json::from_slice(&state.read(IDENTITY_FILE, 65536)?)?;
+    let identity = BrowserTls {
+        root_der: stored.root,
+        leaf_der: stored.leaf,
+        private_key_der: stored.key,
+        root_key_der: stored.root_key,
+        leaf_not_after: stored.leaf_not_after,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+    if identity.leaf_not_after == 0 {
+        // Provisioned before renewal existed; nothing to do here. Re-provision
+        // once the leaf expires.
+        return Ok(identity);
+    }
+    if identity.leaf_not_after - now > LEAF_RENEWAL_WINDOW_SECONDS {
+        return Ok(identity);
+    }
+    if identity.root_key_der.is_empty() {
+        return Err(
+            "the admin leaf is near expiry and this state directory has no \
+                    root key to renew it; re-run `harmion-admin provision` after \
+                    removing the state directory"
+                .into(),
+        );
+    }
+    let renewed = identity.renew_leaf("Admin")?;
+    state.replace(IDENTITY_FILE, &identity_record(&renewed)?)?;
+    tracing::info!("renewed the admin UI leaf certificate");
+    Ok(renewed)
 }
 
 async fn run(
