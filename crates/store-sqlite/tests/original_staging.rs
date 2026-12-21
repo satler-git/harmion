@@ -174,8 +174,11 @@ fn a_stale_transfer_is_reclaimed_as_a_whole() {
     // prefix and leave `original_next_part` = 1, a gap that wedges the resume
     // (SR-4); the whole (sender, hash) transfer must be kept or reclaimed.
     let db = rusqlite::Connection::open(path.join("db")).unwrap();
-    db.execute("UPDATE original_incoming SET updated_at=1 WHERE part < 2", [])
-        .unwrap();
+    db.execute(
+        "UPDATE original_incoming SET updated_at=1 WHERE part < 2",
+        [],
+    )
+    .unwrap();
     db.execute(
         "UPDATE original_incoming SET updated_at=9999999999999999 WHERE part >= 2",
         [],
