@@ -42,7 +42,7 @@ internal fun MoteViewModel.copyToWiki(selected: List<Capture>, date: LocalDate) 
     val state = _state.value
     if (!state.wikiCopyAvailable || !state.wikiCopyGranted || wikiCopy != null || selected.isEmpty()) return
     val now = System.currentTimeMillis() * 1_000L
-    if (selected.any { !it.canCopyToWiki(now) || it.id in state.archivePreviews }) return
+    if (selected.any { !it.canCopyToWiki(now) || it.id in state.previews.ids }) return
     runWikiCopy { captures ->
         captures.prepareWikiCopy(selected, date).also { persistWikiCopy(it) }
     }

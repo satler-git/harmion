@@ -70,7 +70,7 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
     val current = _state.value
     if (current.wikiCopyBusy) return
     if (!force && (current.busy || (approve && current.connection != MoteConnection.NeedsApproval))) return
-    if (force && current.busy) change { copy(busy = false) }
+    if (force && current.busy) change { copy(writesInFlight = 0) }
     if (approve) {
         // A new approval may identify a different principal. Do not keep the
         // previous principal's reads visible while the new scope is fetched.
@@ -170,7 +170,7 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
             cachedIdentity?.let { saved ->
                 if (saved != identity) clearCachedReads()
             }
-            val captures = CaptureRepository(session, identity)
+            val captures = CaptureRepository(session, identity, sessionUse)
             bound = captures
             if (generation != connectionGeneration) return@launch
             repository = captures
@@ -215,14 +215,11 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                     // rewind the list while the reconnection is in progress.
                     is CaptureSnapshot.Saved -> if (!_state.value.snapshotLoaded) {
                         change {
-                            val newFlags = snapshot.items.associate { it.id to it.archived }
                             copy(
                                 captures = snapshot.items,
                                 cacheLoaded = true,
                                 cacheSavedAtMicros = snapshot.savedAtMicros,
-                                archivePreviews = archivePreviews.filter { (id, preview) ->
-                                    id in newFlags && newFlags[id] != preview.archived
-                                },
+                                previews = previews.reconcile(snapshot.items),
                             )
                         }
                     }
@@ -249,21 +246,20 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                         watchdog?.cancel()
                         watchdog = null
                         change {
-                            val newFlags = snapshot.items.associate { it.id to it.archived }
                             copy(
                                 connection = MoteConnection.Ready,
                                 captures = snapshot.items,
                                 snapshotLoaded = true,
                                 cacheLoaded = false,
                                 cacheSavedAtMicros = snapshot.savedAtMicros,
-                                archivePreviews = archivePreviews.filter { (id, preview) ->
-                                    id in newFlags && newFlags[id] != preview.archived
-                                },
+                                previews = previews.reconcile(snapshot.items),
                                 message = message.takeUnless { it == lastConnectionMessage },
                             )
                         }
                         lastConnectionMessage = null
                         refreshSearch()
+                        // A create committed while the session was down goes out as soon as it is back.
+                        drainQueue()
                         if (resumeWikiCopyOnSnapshot && wikiCopyGranted && !_state.value.busy) {
                             resumeWikiCopyOnSnapshot = false
                             resumeWikiCopy()
@@ -335,7 +331,7 @@ internal fun MoteViewModel.clearCachedReads() {
             snapshotLoaded = false,
             cacheLoaded = false,
             cacheSavedAtMicros = null,
-            archivePreviews = emptyMap(),
+            previews = CapturePreviews(),
             search = MoteSearchUi(query = requestedSearchQuery),
         )
     }
@@ -363,7 +359,7 @@ internal fun MoteViewModel.updateConnection(
             cacheLoaded = if (clearReads) false else cacheLoaded,
             cacheSavedAtMicros = if (clearReads) null else cacheSavedAtMicros,
             archiveNotice = if (preserveTransient) archiveNotice else null,
-            archivePreviews = if (preserveTransient) archivePreviews else emptyMap(),
+            previews = if (preserveTransient) previews else CapturePreviews(),
             message = if (preserveTransient) message else reason ?: message,
             sync = if (connection == MoteConnection.Ready) sync else sync.copy(inFlight = false, retrying = 0),
             syncRequestBusy = if (connection == MoteConnection.Ready) syncRequestBusy else false,

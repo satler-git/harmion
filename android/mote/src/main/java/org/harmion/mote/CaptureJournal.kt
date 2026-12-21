@@ -25,19 +25,75 @@ import java.security.MessageDigest
 
 internal data class CaptureDraft(
     val body: String = "",
-    val pending: PendingCapture? = null,
+    /** Creates this device committed locally, oldest first, still missing a receipt. */
+    val pendings: List<PendingCapture> = emptyList(),
     /** Target of the reply being composed; null for an ordinary capture. */
     val replyTo: String? = null,
     val photoId: String? = null,
 ) {
+    /** The oldest create still missing a receipt, or null when the queue is empty. */
+    val pending: PendingCapture? get() = pendings.firstOrNull()
+
     override fun toString(): String = "CaptureDraft(redacted)"
 }
 
 internal data class PendingCapture(val identity: AuthorizationIdentity, val requestJson: String) {
+    /**
+     * The Content ID the frozen request creates. It is fixed before the network so a row
+     * can be shown at once; an unreadable request reports an empty ID instead of throwing.
+     */
+    val contentId: String =
+        runCatching { org.json.JSONObject(requestJson).getString("content_id") }.getOrDefault("")
+
     override fun toString(): String = "PendingCapture(redacted)"
 }
 
-/** One local draft and at most one possibly sent create. Callers serialize all access. */
+/** One locally committed create and the row that stands in for it until the node confirms it. */
+internal data class QueuedCapture(val pending: PendingCapture, val row: Capture)
+
+/**
+ * The row shown for a create this device committed but the node has not confirmed.
+ * Values come from the frozen request, so the row survives a restart with an empty composer.
+ */
+internal fun pendingCaptureRow(pending: PendingCapture, draft: CaptureDraft, nowMicros: Long): Capture {
+    val fields = runCatching {
+        org.json.JSONObject(pending.requestJson).optJSONObject("command")?.optJSONArray("fields")
+    }.getOrNull()
+    var body: String? = null
+    var createdAt: Long? = null
+    var replyTo: String? = null
+    var photoId: String? = null
+    if (fields != null) {
+        for (index in 0 until fields.length()) {
+            val field = fields.optJSONObject(index) ?: continue
+            when (field.optString("field")) {
+                "body" -> body = field.optString("text").takeIf { it.isNotEmpty() }
+                "attribute" -> {
+                    if (field.optString("namespace") != CAPTURE_NAMESPACE) continue
+                    when (field.optString("key")) {
+                        "created_at_micros" -> createdAt = captureTimestamp(field.opt("value"))
+                        "reply_to" -> replyTo = field.optString("value").takeIf { it.isNotBlank() }
+                        "photo_id" -> photoId = field.optString("value").takeIf { it.isNotBlank() }
+                    }
+                }
+            }
+        }
+    }
+    return Capture(
+        // An unreadable request still gets a stable row so its content is never dropped silently.
+        id = pending.contentId.ifEmpty { "pending:" + pending.requestJson.hashCode().toUInt().toString(16) },
+        body = body ?: draft.body,
+        createdAtMicros = createdAt ?: nowMicros,
+        archived = false,
+        pinned = false,
+        // No edit token exists before the node confirms the create; the row takes no write.
+        token = "",
+        replyTo = replyTo ?: draft.replyTo,
+        photoId = photoId ?: draft.photoId,
+    )
+}
+
+/** One local draft and the creates it has committed but not confirmed. Callers serialize all access. */
 internal class CaptureJournal(context: Context, shared: Boolean = false) {
     private val applicationContext = context.applicationContext
     private val file = DurableJournalFile(if (shared) "mote-share-journal" else "mote-capture-journal", "capture journal") {
@@ -108,26 +164,25 @@ internal class DurableJournalFile(
 internal object CaptureJournalCodec {
     private const val MAGIC_VERSION = 0x4d4f5402 // MOT + version 2 (reply target)
     private const val PHOTO_VERSION = 0x4d4f5403
+    private const val QUEUE_VERSION = 0x4d4f5404 // version 4 (a queue of unconfirmed creates)
     private const val LEGACY_VERSION = 0x4d4f5401 // version 1 (no reply target)
     // Bound reads of corrupt lengths. The local draft can exceed the network request limit.
     private const val MAX_TEXT_BYTES = 8 * 1024 * 1024
     private const val MAX_ID_BYTES = 4096
+    private const val MAX_PENDINGS = 64
 
     fun write(state: CaptureDraft, target: OutputStream) {
         val digest = MessageDigest.getInstance("SHA-256")
         val checksummed = DigestOutputStream(target, digest)
         val output = DataOutputStream(checksummed)
-        output.writeInt(PHOTO_VERSION)
+        output.writeInt(QUEUE_VERSION)
         output.writeText(state.body, MAX_TEXT_BYTES)
         output.writeOptionalText(state.replyTo)
         output.writeOptionalText(state.photoId)
-        val pending = state.pending
-        output.writeByte(if (pending == null) 0 else 1)
-        if (pending != null) {
-            output.writeText(pending.identity.clusterId.nonBlank(), MAX_ID_BYTES)
-            output.writeText(pending.identity.nodeId.nonBlank(), MAX_ID_BYTES)
-            output.writeText(pending.identity.clientId.nonBlank(), MAX_ID_BYTES)
-            output.writeText(pending.requestJson.nonBlank(), MAX_TEXT_BYTES)
+        if (state.pendings.size > MAX_PENDINGS) malformed()
+        output.writeInt(state.pendings.size)
+        for (pending in state.pendings) {
+            output.writePending(pending)
         }
         checksummed.on(false)
         output.write(digest.digest())
@@ -138,28 +193,45 @@ internal object CaptureJournalCodec {
         val checksummed = DigestInputStream(source, digest)
         val input = DataInputStream(checksummed)
         val version = input.readInt()
-        if (version != MAGIC_VERSION && version != LEGACY_VERSION && version != PHOTO_VERSION) malformed()
+        if (version != MAGIC_VERSION && version != LEGACY_VERSION && version != PHOTO_VERSION &&
+            version != QUEUE_VERSION
+        ) malformed()
         val body = input.readText(MAX_TEXT_BYTES)
         val replyTo = if (version != LEGACY_VERSION) input.readOptionalText() else null
-        val photoId = if (version == PHOTO_VERSION) input.readOptionalText() else null
-        val pending = when (input.readUnsignedByte()) {
-            0 -> null
-            1 -> PendingCapture(
-                AuthorizationIdentity(
-                    input.readText(MAX_ID_BYTES).nonBlank(),
-                    input.readText(MAX_ID_BYTES).nonBlank(),
-                    input.readText(MAX_ID_BYTES).nonBlank(),
-                ),
-                input.readText(MAX_TEXT_BYTES).nonBlank(),
-            )
-            else -> malformed()
+        val photoId = if (version == PHOTO_VERSION || version == QUEUE_VERSION) input.readOptionalText() else null
+        val pendings = if (version == QUEUE_VERSION) {
+            val count = input.readInt()
+            if (count !in 0..MAX_PENDINGS) malformed()
+            List(count) { input.readPending() }
+        } else {
+            when (input.readUnsignedByte()) {
+                0 -> emptyList()
+                1 -> listOf(input.readPending())
+                else -> malformed()
+            }
         }
         val expected = digest.digest()
         checksummed.on(false)
         val checksum = ByteArray(expected.size).also(input::readFully)
         if (!MessageDigest.isEqual(checksum, expected) || input.read() != -1) malformed()
-        return CaptureDraft(body, pending, replyTo, photoId)
+        return CaptureDraft(body, pendings, replyTo, photoId)
     }
+
+    private fun DataOutputStream.writePending(pending: PendingCapture) {
+        writeText(pending.identity.clusterId.nonBlank(), MAX_ID_BYTES)
+        writeText(pending.identity.nodeId.nonBlank(), MAX_ID_BYTES)
+        writeText(pending.identity.clientId.nonBlank(), MAX_ID_BYTES)
+        writeText(pending.requestJson.nonBlank(), MAX_TEXT_BYTES)
+    }
+
+    private fun DataInputStream.readPending(): PendingCapture = PendingCapture(
+        AuthorizationIdentity(
+            readText(MAX_ID_BYTES).nonBlank(),
+            readText(MAX_ID_BYTES).nonBlank(),
+            readText(MAX_ID_BYTES).nonBlank(),
+        ),
+        readText(MAX_TEXT_BYTES).nonBlank(),
+    )
 
     private fun DataOutputStream.writeOptionalText(value: String?) {
         writeByte(if (value == null) 0 else 1)

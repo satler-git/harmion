@@ -57,32 +57,33 @@ internal fun MoteViewModel.archive(
         sequence = ++noticeSequence,
         archivedAtMicros = archiveTime,
     )
-    fun clearPreview() = change {
-        if (archivePreviews[capture.id]?.sequence == preview.sequence) {
-            copy(archivePreviews = archivePreviews - capture.id)
-        } else this
-    }
     mutate(
         capture.id,
-        onBegin = { change { copy(archivePreviews = archivePreviews + (capture.id to preview)) } },
-        onFailure = { error -> clearPreview(); change { copy(message = mutationFailure(error, false)) } },
+        onBegin = {
+            preview { copy(archive = archive + (capture.id to preview)) }
+            haptic(MoteHapticEvent.Changed)
+        },
+        onFailure = { error ->
+            clearPreview(capture.id, preview.sequence)
+            change { copy(message = mutationFailure(error, false)) }
+        },
     ) { captures ->
         captures.setArchived(capture, value, archiveTime)
         if (offerUndo && _state.value.connection == MoteConnection.Ready) {
             change { copy(archiveNotice = ArchiveNotice(capture, value, preview.sequence)) }
         }
         // The subscription normally clears this first. Never mask a later node state indefinitely.
-        viewModelScope.launch { delay(8_000); clearPreview() }
+        viewModelScope.launch { delay(PREVIEW_TTL_MILLIS); clearPreview(capture.id, preview.sequence) }
     }
 }
 
 internal fun MoteViewModel.undoArchive(notice: ArchiveNotice) {
-    if (_state.value.archiveNotice?.sequence != notice.sequence || _state.value.busy) return
+    if (_state.value.archiveNotice?.sequence != notice.sequence) return
     dismissArchive(notice)
     // The subscription can lag; the repository verifies the actual attribute before writing.
     archive(
         notice.capture.copy(archived = notice.archived),
-        notice.capture.archived,
+        notice.archived,
         offerUndo = false,
         restoreArchiveTime = true,
     )
@@ -94,34 +95,89 @@ internal fun MoteViewModel.dismissArchive(notice: ArchiveNotice) {
 
 internal fun MoteViewModel.editShort(capture: Capture, body: String) {
     if (capture.isLong || body.isBlank() || draftTooLong(body) || body == capture.body) return
+    val edited = body
     mutate(
         capture.id,
-        onFailure = { error -> change { copy(message = mutationFailure(error, false)) } },
+        onBegin = {
+            preview { copy(body = this.body + (capture.id to edited)) }
+            haptic(MoteHapticEvent.Changed)
+        },
+        onFailure = { error ->
+            preview { copy(body = this.body - capture.id) }
+            change { copy(message = mutationFailure(error, false)) }
+        },
     ) { captures ->
-        captures.editBody(capture, body)
+        captures.editBody(capture, edited)
+        viewModelScope.launch { delay(PREVIEW_TTL_MILLIS); preview { copy(body = this.body - capture.id) } }
     }
 }
 
-internal fun MoteViewModel.pin(capture: Capture, value: Boolean) = mutate(capture.id) { it.setPinned(capture, value) }
+internal fun MoteViewModel.pin(capture: Capture, value: Boolean) {
+    if (capture.pinned == value) return
+    mutate(
+        capture.id,
+        onBegin = {
+            preview { copy(pin = this.pin + (capture.id to value)) }
+            haptic(if (value) MoteHapticEvent.PinnedOn else MoteHapticEvent.PinnedOff)
+        },
+        onFailure = { error ->
+            preview { copy(pin = this.pin - capture.id) }
+            change { copy(message = mutationFailure(error, false)) }
+        },
+    ) { captures ->
+        captures.setPinned(capture, value)
+        viewModelScope.launch { delay(PREVIEW_TTL_MILLIS); preview { copy(pin = this.pin - capture.id) } }
+    }
+}
 
-internal fun MoteViewModel.snooze(capture: Capture, untilMicros: Long?) = mutate(capture.id) { it.setSnoozed(capture, untilMicros) }
+internal fun MoteViewModel.snooze(capture: Capture, untilMicros: Long?) {
+    if (capture.snoozedUntilMicros == untilMicros) return
+    mutate(
+        capture.id,
+        onBegin = {
+            preview { copy(snooze = this.snooze + (capture.id to untilMicros)) }
+            haptic(MoteHapticEvent.Changed)
+        },
+        onFailure = { error ->
+            preview { copy(snooze = this.snooze - capture.id) }
+            change { copy(message = mutationFailure(error, false)) }
+        },
+    ) { captures ->
+        captures.setSnoozed(capture, untilMicros)
+        viewModelScope.launch { delay(PREVIEW_TTL_MILLIS); preview { copy(snooze = this.snooze - capture.id) } }
+    }
+}
 
 internal fun MoteViewModel.delete(capture: Capture) {
     if (capture.sessionOpen && longRecord?.id == capture.id && longRecord?.pending != null) {
         change { copy(message = "結果が未確定のため削除できません。先に照合してください。") }
         return
     }
-    mutate(capture.id) { captures ->
+    mutate(
+        capture.id,
+        onBegin = {
+            preview { copy(deleted = this.deleted + capture.id) }
+            haptic(MoteHapticEvent.Deleted)
+        },
+        onFailure = { error ->
+            preview { copy(deleted = this.deleted - capture.id) }
+            change { copy(message = mutationFailure(error, false)) }
+        },
+    ) { captures ->
         if (capture.sessionOpen) captures.deleteDraftSession(capture) else captures.delete(capture)
         if (longRecord?.id == capture.id) {
             longDraftWriter?.join()
             persistLong(null)
         }
         change { copy(message = "削除しました。") }
-        haptic(MoteHapticEvent.Deleted)
+        viewModelScope.launch { delay(PREVIEW_TTL_MILLIS); preview { copy(deleted = this.deleted - capture.id) } }
     }
 }
 
+/**
+ * Runs one write. The row is projected before the node answers, so a tap is never
+ * silently dropped and a second write waits on the session instead of replacing this one.
+ */
 internal fun MoteViewModel.mutate(
     captureId: String? = null,
     create: Boolean = false,
@@ -132,10 +188,11 @@ internal fun MoteViewModel.mutate(
 ) {
     val captures = repository ?: return
     val state = _state.value
-    if (state.connection != MoteConnection.Ready || state.busy ||
+    if (state.connection != MoteConnection.Ready ||
         (captureId != null && state.captures.none { it.id == captureId })
     ) return
-    change { copy(busy = true, message = null) }
+    change { copy(message = null) }
+    beginWrite()
     onBegin?.invoke()
     viewModelScope.launch {
         try {
@@ -154,13 +211,15 @@ internal fun MoteViewModel.mutate(
                 else -> if (onFailure != null) onFailure(error) else change { copy(message = mutationFailure(error, create)) }
             }
         } finally {
-            change { copy(busy = false) }
+            endWrite()
             onFinished?.invoke()
         }
     }
 }
 
 internal suspend fun MoteViewModel.persist(draft: CaptureDraft) {
-    withContext(Dispatchers.IO) { journal.write(draft) }
-    draftOnDisk = draft
+    journalUse.withLock {
+        withContext(Dispatchers.IO) { journal.write(draft) }
+        draftOnDisk = draft
+    }
 }

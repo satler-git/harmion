@@ -24,7 +24,7 @@ class CaptureJournalTest {
     fun roundTripsReplyTargetWithPendingRequest() {
         val identity = AuthorizationIdentity(clusterId = "cluster", nodeId = "node", clientId = "client")
         val request = """{ "request_id":"request", "content_id":"content" }"""
-        val state = CaptureDraft("reply draft", PendingCapture(identity, request), replyTo = "b".repeat(64), photoId = "a".repeat(64))
+        val state = CaptureDraft("reply draft", listOf(PendingCapture(identity, request)), replyTo = "b".repeat(64), photoId = "a".repeat(64))
         assertEquals(state, decode(encode(state)))
     }
 
@@ -39,7 +39,7 @@ class CaptureJournalTest {
     fun roundTripsFrozenRequestAlongsideSeparateDraft() {
         val identity = AuthorizationIdentity(clusterId = "cluster", nodeId = "node", clientId = "client")
         val request = """{ "request_id":"request", "content_id":"content", "text":"first\n一件目" }"""
-        val state = CaptureDraft("next draft", PendingCapture(identity, request))
+        val state = CaptureDraft("next draft", listOf(PendingCapture(identity, request)))
 
         assertEquals(state, decode(encode(state)))
         assertFalse(state.toString().contains(state.body))
@@ -57,7 +57,8 @@ class CaptureJournalTest {
 
     @Test
     fun rejectsUnsupportedVersionAndOversizedLength() {
-        val wrongVersion = encode(CaptureDraft()).also { it[3] = 4 }
+        // 5 is not a version this codec writes; the newest one is 4.
+        val wrongVersion = encode(CaptureDraft()).also { it[3] = 5 }
         val oversizedBody = encode(CaptureDraft()).also { ByteBuffer.wrap(it).putInt(4, Int.MAX_VALUE) }
         assertThrows(IOException::class.java) { decode(wrongVersion) }
         assertThrows(IOException::class.java) { decode(oversizedBody) }
@@ -73,10 +74,10 @@ class CaptureJournalTest {
     fun refusesToWriteIncompletePendingCapture() {
         val identity = AuthorizationIdentity(clusterId = "cluster", nodeId = "node", clientId = "client")
         assertThrows(IOException::class.java) {
-            encode(CaptureDraft(pending = PendingCapture(identity.copy(clientId = ""), "{}")))
+            encode(CaptureDraft(pendings = listOf(PendingCapture(identity.copy(clientId = ""), "{}"))))
         }
         assertThrows(IOException::class.java) {
-            encode(CaptureDraft(pending = PendingCapture(identity, " ")))
+            encode(CaptureDraft(pendings = listOf(PendingCapture(identity, " "))))
         }
     }
 

@@ -96,7 +96,7 @@ internal fun MoteViewModel.sendShared() {
         shareUse.withLock {
             val body = _state.value.sharedDraft
             val pending = sharedOnDisk.pending ?: captures.prepareCreate(body)
-            persistShared(CaptureDraft(body, pending))
+            persistShared(CaptureDraft(body, listOf(pending)))
             change { copy(sharedPending = true, sharedMessage = null) }
             captures.create(pending)
             haptic(MoteHapticEvent.Saved)
@@ -113,8 +113,8 @@ internal fun MoteViewModel.sendShared() {
 
 internal fun MoteViewModel.releaseSharedPending() {
     val current = _state.value
-    if (!current.sharedVisible || !current.sharedAvailable || !current.sharedPending || current.busy) return
-    change { copy(busy = true) }
+    if (!current.sharedVisible || !current.sharedAvailable || !current.sharedPending) return
+    beginWrite()
     viewModelScope.launch {
         try {
             shareUse.withLock {
@@ -124,14 +124,14 @@ internal fun MoteViewModel.releaseSharedPending() {
         } catch (_: IOException) {
             change { copy(sharedMessage = "保留を解除できませんでした。") }
         } finally {
-            change { copy(busy = false) }
+            endWrite()
         }
     }
 }
 
 internal fun MoteViewModel.cancelShared() {
-    if (!_state.value.sharedVisible || _state.value.busy) return
-    change { copy(busy = true) }
+    if (!_state.value.sharedVisible) return
+    beginWrite()
     viewModelScope.launch {
         try {
             shareUse.withLock {
@@ -142,7 +142,7 @@ internal fun MoteViewModel.cancelShared() {
         } catch (_: IOException) {
             change { copy(sharedMessage = "端末の共有下書きを消去できませんでした。") }
         } finally {
-            change { copy(busy = false) }
+            endWrite()
         }
     }
 }

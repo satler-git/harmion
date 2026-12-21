@@ -1,5 +1,6 @@
 package org.harmion.mote
 
+import org.harmion.sdk.AuthorizationIdentity
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -48,11 +49,15 @@ class MoteDraftLimitTest {
     fun `an unread draft is never flushed over its journal`() {
         val onDisk = CaptureDraft("saved")
         // The journal was never read (or failed to load): never overwrite it.
-        assertFalse(draftFlushNeeded(available = false, frozen = false, CaptureDraft(""), onDisk))
-        assertFalse(draftFlushNeeded(available = false, frozen = false, CaptureDraft(""), null))
-        assertTrue(draftFlushNeeded(available = true, frozen = false, CaptureDraft("typed"), onDisk))
-        // A frozen request is already durable; the body on screen must not replace it.
-        assertFalse(draftFlushNeeded(available = true, frozen = true, CaptureDraft("typed"), onDisk))
-        assertFalse(draftFlushNeeded(available = true, frozen = false, onDisk, onDisk))
+        assertFalse(draftFlushNeeded(available = false, CaptureDraft(""), onDisk))
+        assertFalse(draftFlushNeeded(available = false, CaptureDraft(""), null))
+        assertTrue(draftFlushNeeded(available = true, CaptureDraft("typed"), onDisk))
+        assertFalse(draftFlushNeeded(available = true, onDisk, onDisk))
+        // A queued create is part of every record, so a body on screen is always safe to flush.
+        val queued = CaptureDraft(
+            "typed",
+            listOf(PendingCapture(AuthorizationIdentity("cluster", "node", "client"), """{"content_id":"content"}""")),
+        )
+        assertTrue(draftFlushNeeded(available = true, queued, onDisk))
     }
 }

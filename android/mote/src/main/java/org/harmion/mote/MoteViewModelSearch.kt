@@ -80,13 +80,16 @@ internal fun MoteViewModel.startSearch(
     searchJob = viewModelScope.launch {
         try {
             delay(SEARCH_DEBOUNCE_MS)
-            // Serialize with writes and session close so the native handle cannot be closed
-            // while a search page is still being fetched.
-            val hits = withContext(Dispatchers.IO) {
-                sessionUse.withLock { captures.search(trimmed, view, pinnedOnly) }
+            // Each page is published as it arrives: the first hits appear without waiting for
+            // a broad result set to finish paging, and a write only waits for one node call.
+            captures.search(trimmed, view, pinnedOnly) { page ->
+                if (generation != searchGeneration || repository !== captures) return@search
+                change {
+                    copy(search = search.copy(query = rawQuery, hits = page, loading = true, failure = null))
+                }
             }
             if (generation != searchGeneration || repository !== captures) return@launch
-            change { copy(search = search.copy(query = rawQuery, hits = hits, loading = false, failure = null)) }
+            change { copy(search = search.copy(query = rawQuery, loading = false, failure = null)) }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {

@@ -64,6 +64,13 @@ internal fun rememberMoteHaptics(enabled: Boolean): MoteHaptics {
 }
 
 private fun MoteHapticEvent.toHaptic(): MoteHaptic = when (this) {
-    MoteHapticEvent.Saved, MoteHapticEvent.Deleted, MoteHapticEvent.LongFinished -> MoteHaptic.Confirm
+    MoteHapticEvent.Changed,
+    MoteHapticEvent.Queued,
+    MoteHapticEvent.Saved,
+    MoteHapticEvent.Deleted,
+    MoteHapticEvent.LongFinished,
+    -> MoteHaptic.Confirm
+    MoteHapticEvent.PinnedOn -> MoteHaptic.ToggleOn
+    MoteHapticEvent.PinnedOff -> MoteHaptic.ToggleOff
     MoteHapticEvent.LongAppended -> MoteHaptic.Tick
 }

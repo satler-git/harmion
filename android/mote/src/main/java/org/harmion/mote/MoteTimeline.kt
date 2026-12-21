@@ -101,6 +101,8 @@ internal fun CaptureTimeline(
     timeOf: (Capture) -> Long?,
     enabled: Boolean,
     updating: Set<String>,
+    /** Queued creates: shown at the newest end and not writable until the node confirms them. */
+    pendingIds: Set<String>,
     hapticsEnabled: Boolean,
     selecting: Boolean,
     selectedIds: List<String>,
@@ -122,6 +124,8 @@ internal fun CaptureTimeline(
     onToggleExpand: (Capture) -> Unit,
     onOpenReplyTarget: (Capture) -> Unit,
     onMenu: (Capture) -> Unit,
+    onRetry: (Capture) -> Unit,
+    onCancelPending: (Capture) -> Unit,
 ) {
     val zone = ZoneId.systemDefault()
     val today = LocalDate.now(zone)
@@ -185,13 +189,15 @@ internal fun CaptureTimeline(
             ) {
                 groups.forEach { (day, entries) ->
                     items(entries, key = Capture::id, contentType = { "capture" }) { capture ->
+                        val pending = capture.id in pendingIds
                         CaptureRow(
                             capture = capture,
+                            pending = pending,
                             previews = previews,
                             onLinkPreview = onLinkPreview,
                             timeMicros = timeOf(capture),
-                            enabled = enabled && capture.id !in updating,
-                            canReply = canReply && capture.id !in updating,
+                            enabled = enabled && capture.id !in updating && !pending,
+                            canReply = canReply && capture.id !in updating && !pending,
                             hapticsEnabled = hapticsEnabled,
                             gapBeforeMicros = gaps[capture.id],
                             selecting = selecting,
@@ -213,6 +219,8 @@ internal fun CaptureTimeline(
                             onToggleExpand = onToggleExpand,
                             onOpenReplyTarget = onOpenReplyTarget,
                             onMenu = onMenu,
+                            onRetry = onRetry,
+                            onCancelPending = onCancelPending,
                         )
                     }
                     if (groupByDay) {
@@ -306,6 +314,7 @@ internal fun TimelineDay(day: LocalDate?, today: LocalDate) {
 @Composable
 internal fun CaptureRow(
     capture: Capture,
+    pending: Boolean = false,
     previews: Map<String, LinkPreviewState> = emptyMap(),
     onLinkPreview: (String) -> Unit = {},
     timeMicros: Long?,
@@ -335,6 +344,8 @@ internal fun CaptureRow(
     onToggleExpand: (Capture) -> Unit,
     onOpenReplyTarget: (Capture) -> Unit,
     onMenu: (Capture) -> Unit,
+    onRetry: (Capture) -> Unit = {},
+    onCancelPending: (Capture) -> Unit = {},
 ) {
     var foldable by remember(capture.id, capture.body) { mutableStateOf(false) }
     var bubbleWidthPx by remember(capture.id) { mutableIntStateOf(0) }
@@ -483,9 +494,10 @@ internal fun CaptureRow(
                             .onSizeChanged { bubbleWidthPx = it.width }
                             .clip(shape)
                             .combinedClickable(
-                                enabled = !(selecting && capture.isLong),
+                                enabled = !pending && !(selecting && capture.isLong),
                                 hapticFeedbackEnabled = hapticsEnabled && !selecting,
                                 onClickLabel = when {
+                                    pending -> "未送信の capture"
                                     selecting -> "選択"
                                     capture.isLong -> "long capture を開く"
                                     expanded -> "詳細を開く"
@@ -505,11 +517,13 @@ internal fun CaptureRow(
                             .then(if (isReplyTarget) Modifier.border(1.5.dp, colors.primary, shape) else Modifier),
                         shape = shape,
                         color = when {
+                            pending -> colors.surfaceContainerHighest
                             selecting && selected -> colors.primaryContainer
                             capture.isLong -> colors.surfaceContainer
                             else -> colors.surfaceContainerHigh
                         },
                         border = when {
+                            pending -> BorderStroke(1.dp, colors.tertiary)
                             highlighted || highlightAmount > .01f -> BorderStroke(1.5.dp, colors.primary.copy(alpha = highlightAmount))
                             capture.isLong -> BorderStroke(1.dp, colors.outlineVariant)
                             else -> null
@@ -561,6 +575,26 @@ internal fun CaptureRow(
                                 previewCard?.let { LinkPreviewCard(it) }
                                 if (!selecting && !searchMode) {
                                     when {
+                                        pending -> {
+                                            Row(
+                                                Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Text("未送信", color = colors.tertiary, style = MaterialTheme.typography.labelSmall)
+                                                Spacer(Modifier.weight(1f))
+                                                TextButton(
+                                                    onClick = { onRetry(capture) },
+                                                    modifier = Modifier.heightIn(min = 28.dp),
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                ) { Text("再送", style = MaterialTheme.typography.labelSmall) }
+                                                TextButton(
+                                                    onClick = { onCancelPending(capture) },
+                                                    modifier = Modifier.heightIn(min = 28.dp),
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                ) { Text("取り消し", style = MaterialTheme.typography.labelSmall) }
+                                            }
+                                        }
                                         expanded -> {
                                             TextButton(
                                                 onClick = { onToggleExpand(capture) },

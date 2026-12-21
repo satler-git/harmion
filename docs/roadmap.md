@@ -171,6 +171,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 | M-4 | デイリーノートへ追記する経路の実装 | M | U-1 | Mote Android・HUD の「Wiki へ」と、Folio Android の collection・ID リンクを実装済み。[設計と受け入れ条件](apps/mote/design.md) |
 | M-5 | Pebble 連携: AppMessage 受信サービス、UUID 登録、短文 capture 生成、outbox 再利用 | M | S-1 | 切断・再送・認可エラー表示まで。watch に認可情報を置かない |
 | M-6 | Capture のスヌーズと期限での Inbox 復帰 | M | — | Android・HUD で実装済み（通知を含む）。CLI は Snoozed 表示なし。[Mote 要件](apps/mote/requirements.md) |
+| M-7 | Mote Android の操作の反応 | M | — | 完了（2026-12-20）。タップ時の投影、送信のローカル先行確定と送信待ちの行列、未接続での送信、検索の先頭ページ先行表示を実装した。[記録](records/2026-12-20-mote-android-responsiveness.md)・[設計](apps/mote/design.md#送信待ちの行列) |
 
 ### 4.3 Ledger（G4）
 
@@ -228,6 +229,8 @@ D-10 の判断は正しい。影響範囲は限られる。
 | S-5 | Haas-ja の量子化モデルがスマホで実用的な速度・精度で動くか | 1–2日 | 保留のまま（D-1 は影響を受けない） |
 
 ## 6. 推奨順序（提案）
+
+2026-12-20 の更新。「Mote の反応が悪い」というフィードバックを受け、Mote Android の操作経路を調べて M-7 として直した。変更系はタップ時に一覧へ投影し、短文送信は入力欄から端末の行列へ移した時点で確定して未送信の行を出し、未接続でも送れるようにした。検索は先頭ページを先に出す。実機での体感計測は未実施で、数値の受け入れ基準は未設定のまま残る。
 
 2026-12-19 の更新。Mote Android のライブ検索 UI（M-3）、URL プレビュー（Android・HUD）、Material 3 のスヌーズ時刻ピッカー、同期フロンティア API を実装した。Android と HUD の主な機能は揃い、残る大きな項目は Desktop のインライン編集（W-9）、snippet 変換の1回保存化（W-10）、Desktop の購読追従（W-4）、Live Preview 系の残り（W-5）、3-way マージ（W-6）である。
 

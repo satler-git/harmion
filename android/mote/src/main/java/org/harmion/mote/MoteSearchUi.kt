@@ -249,7 +249,7 @@ internal fun SearchResults(
     previews: Map<String, LinkPreviewState>,
     onLinkPreview: (String) -> Unit,
     archiveView: ArchiveView,
-    archivePreviews: Map<String, ArchivePreview>,
+    capturePreviews: CapturePreviews,
     listState: LazyListState,
     topPadding: Dp,
     bottomPadding: Dp,
@@ -275,12 +275,10 @@ internal fun SearchResults(
     onOpenReplyTarget: (Capture) -> Unit,
     onMenu: (Capture) -> Unit,
 ) {
-    val rows = remember(hits, byId, archiveView, archivePreviews) {
+    val rows = remember(hits, byId, archiveView, capturePreviews) {
         hits.mapNotNull { hit ->
             val raw = byId[hit.id] ?: return@mapNotNull null
-            val capture = archivePreviews[raw.id]?.let { preview ->
-                raw.copy(archived = preview.archived, archivedAtMicros = preview.archivedAtMicros)
-            } ?: raw
+            val capture = capturePreviews.apply(raw) ?: return@mapNotNull null
             val inView = if (archiveView == ArchiveView.Archived) capture.archived else !capture.archived
             if (inView) hit to capture else null
         }

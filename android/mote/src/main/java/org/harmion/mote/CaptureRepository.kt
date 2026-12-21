@@ -8,6 +8,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.harmion.sdk.AuthorizationIdentity
 import org.harmion.sdk.CachedSubscriptionEvent
 import org.harmion.sdk.HarmionException
@@ -48,47 +50,64 @@ internal fun captureCondition(): JSONObject = Requests.kindIs(CAPTURE_KIND)
 internal class CaptureRepository(
     private val session: HarmionSession,
     override val identity: AuthorizationIdentity,
+    /** Serializes node calls with session close and the writes that share this session. */
+    private val sessionUse: Mutex,
 ) : LongCaptureNode, WikiCopyNode {
     fun observe(): Flow<CaptureSnapshot> =
         captureSnapshots(session.observeCached(captureCondition(), identity))
 
     fun prepareCreate(body: String, replyTo: String? = null, photoId: String? = null): PendingCapture {
         require(body.isNotBlank() || photoId != null)
-        return PendingCapture(identity, createRequest(Requests.randomIdHex(), body, open = false, replyTo = replyTo, photoId = photoId))
+        return PendingCapture(
+            identity,
+            captureCreateRequest(Requests.randomIdHex(), body, open = false, replyTo = replyTo, photoId = photoId),
+        )
     }
 
     /** A pause-free nudge for the node scheduler; the node still applies its own policy. */
     suspend fun requestSync() = session.requestSync()
 
     /**
-     * Live search against the node's Search API. Only the body is searched; the
-     * current archive view and pin filter are pushed into the Query condition.
-     * Fetches the fixed result set only for this request; no local index is kept.
+     * Live search against the node's Search API. Only the body is searched; the current
+     * archive view and pin filter are pushed into the Query condition. Fetches the fixed
+     * result set only for this request; no local index is kept.
+     *
+     * [onPage] reports the hits after every page, so the first results can be shown while
+     * the rest is still arriving. The session lock covers one node call at a time, never
+     * the whole result set, so a broad search cannot hold up a write.
      */
-    suspend fun search(query: String, view: ArchiveView, pinnedOnly: Boolean): List<CaptureSearchHit> {
+    suspend fun search(
+        query: String,
+        view: ArchiveView,
+        pinnedOnly: Boolean,
+        onPage: suspend (List<CaptureSearchHit>) -> Unit,
+    ) {
         val fields = listOf(Requests.searchBody())
-        val hits = mutableListOf<CaptureSearchHit>()
+        var hits = mutableListOf<CaptureSearchHit>()
         var restarted = false
         var condition = captureSearchCondition(view, pinnedOnly, nowMicros())
-        var page = session.search(query, fields, condition, SEARCH_PAGE)
+        var page = sessionUse.withLock { session.search(query, fields, condition, SEARCH_PAGE) }
         while (true) {
             currentCoroutineContext().ensureActive()
             hits += parseSearchHits(page.items)
             if (hits.size > MAX_SEARCH_HITS) {
                 throw HarmionException("search_too_many", "too many search results")
             }
-            val next = page.next ?: return hits
-            page = try {
-                session.searchNext(next, SEARCH_PAGE)
-            } catch (error: HarmionException) {
-                // A cursor expires after five minutes; restart the fixed search once.
-                if (error.code == "http_410" && !restarted) {
-                    restarted = true
-                    hits.clear()
-                    condition = captureSearchCondition(view, pinnedOnly, nowMicros())
-                    session.search(query, fields, condition, SEARCH_PAGE)
-                } else {
-                    throw error
+            onPage(hits.toList())
+            val next = page.next ?: return
+            page = sessionUse.withLock {
+                try {
+                    session.searchNext(next, SEARCH_PAGE)
+                } catch (error: HarmionException) {
+                    // A cursor expires after five minutes; restart the fixed search once.
+                    if (error.code == "http_410" && !restarted) {
+                        restarted = true
+                        hits = mutableListOf()
+                        condition = captureSearchCondition(view, pinnedOnly, nowMicros())
+                        session.search(query, fields, condition, SEARCH_PAGE)
+                    } else {
+                        throw error
+                    }
                 }
             }
         }
@@ -123,20 +142,6 @@ internal class CaptureRepository(
         }
         return null
     }
-
-    private fun createRequest(id: String, body: String, open: Boolean, replyTo: String? = null, photoId: String? = null): String = boundedRequest(Requests.create(
-        id,
-        buildList {
-            add(Requests.body(body))
-            add(Requests.kind(CAPTURE_KIND))
-            add(Requests.attribute(CAPTURE_NAMESPACE, CREATED_AT, nowMicros()))
-            if (photoId != null) {
-                add(Requests.attribute(CAPTURE_NAMESPACE, "photo_id", photoId))
-            }
-            if (open) add(Requests.attribute(CAPTURE_NAMESPACE, SESSION_OPEN, true))
-            if (replyTo != null) add(Requests.attribute(CAPTURE_NAMESPACE, REPLY_TO, replyTo))
-        },
-    ))
 
     suspend fun prepareWikiCopy(captures: List<Capture>, date: LocalDate): PendingWikiCopy {
         if (captures.size !in 1..127) throw HarmionException("capture_too_large", "too many selected captures")
@@ -206,7 +211,7 @@ internal class CaptureRepository(
         return true
     }
 
-    override fun createLongRequest(id: String, body: String): String = createRequest(id, body, open = true)
+    override fun createLongRequest(id: String, body: String): String = captureCreateRequest(id, body, open = true)
 
     override fun appendLongRequest(id: String, token: String, body: String): String =
         boundedRequest(Requests.edit(id, token, listOf(Requests.body(body))))
@@ -338,6 +343,32 @@ internal class CaptureRepository(
 
 // Bound the encoded request before it is journaled; the node enforces its own binary limits.
 internal const val MAX_REQUEST_BYTES = 1024 * 1024
+
+/**
+ * The exact create request for one short or long capture. It is built before the network so
+ * a capture can be committed locally and shown while the session is not ready yet.
+ */
+internal fun captureCreateRequest(
+    id: String,
+    body: String,
+    open: Boolean,
+    replyTo: String? = null,
+    photoId: String? = null,
+): String = boundedRequest(
+    Requests.create(
+        id,
+        buildList {
+            add(Requests.body(body))
+            add(Requests.kind(CAPTURE_KIND))
+            add(Requests.attribute(CAPTURE_NAMESPACE, CREATED_AT, nowMicros()))
+            if (photoId != null) {
+                add(Requests.attribute(CAPTURE_NAMESPACE, "photo_id", photoId))
+            }
+            if (open) add(Requests.attribute(CAPTURE_NAMESPACE, SESSION_OPEN, true))
+            if (replyTo != null) add(Requests.attribute(CAPTURE_NAMESPACE, REPLY_TO, replyTo))
+        },
+    ),
+)
 
 internal fun boundedRequest(request: String): String {
     if (request.toByteArray(Charsets.UTF_8).size > MAX_REQUEST_BYTES) {

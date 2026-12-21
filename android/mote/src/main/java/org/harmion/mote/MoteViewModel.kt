@@ -57,6 +57,8 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
     internal var longSaveJob: Job? = null
     internal var longDraftWriter: Job? = null
     internal val sessionUse = Mutex()
+    /** Serializes every write to the capture journal, including the flush on clear. */
+    internal val journalUse = Mutex()
     internal val _state = MutableStateFlow(MoteUiState())
     val state: StateFlow<MoteUiState> = _state
     internal val _hapticEvents = MutableSharedFlow<MoteHapticEvent>(extraBufferCapacity = 8)
@@ -70,7 +72,9 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
     internal var repository: CaptureRepository? = null
     internal var draftOnDisk: CaptureDraft? = null
     internal var syncPollJob: Job? = null
-    internal var frozen: PendingCapture? = null
+    /** Creates committed locally, oldest first, keyed by the row ID shown for each. */
+    internal val queue = LinkedHashMap<String, QueuedCapture>()
+    internal var senderJob: Job? = null
     internal var editBackupDraft: String? = null
     internal var editBackupReplyTo: String? = null
     internal var editCapture: Capture? = null
@@ -120,12 +124,17 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             }
             try {
                 val draft = withContext(Dispatchers.IO) { journal.load() }
-                frozen = draft.pending
                 draftOnDisk = draft
+                val now = System.currentTimeMillis() * 1_000L
+                for (pending in draft.pendings) {
+                    val row = pendingCaptureRow(pending, draft, now)
+                    queue[row.id] = QueuedCapture(pending, row)
+                }
                 change {
                     copy(
                         draft = draft.body, photoId = draft.photoId,
-                        pending = draft.pending != null,
+                        pending = queue.isNotEmpty(),
+                        sending = queue.values.map { it.row },
                         draftAvailable = true,
                         replyTo = draft.replyTo,
                     )
@@ -174,8 +183,8 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
      */
     override fun onCleared() {
         val state = _state.value
-        val draft = CaptureDraft(state.draft, replyTo = state.replyTo, photoId = state.photoId)
-        val flushDraft = draftFlushNeeded(state.draftAvailable, frozen != null, draft, draftOnDisk)
+        val draft = journalRecord(state.draft, state.replyTo, state.photoId)
+        val flushDraft = draftFlushNeeded(state.draftAvailable, draft, draftOnDisk)
         val shared = CaptureDraft(state.sharedDraft)
         val flushShared = state.sharedAvailable && !state.sharedPending && shared != sharedOnDisk
         val longToFlush =
@@ -192,7 +201,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
                     shareWriter?.cancelAndJoin()
                     longDraftWriter?.cancelAndJoin()
                     withContext(NonCancellable + Dispatchers.IO) {
-                        if (flushDraft) runCatching { journal.write(draft) }
+                        if (flushDraft) runCatching { journalUse.withLock { journal.write(draft) } }
                         if (flushShared) runCatching { shareJournal.write(shared) }
                         if (longToFlush != null) {
                             runCatching { longJournal.write(longToFlush.first.copy(draft = longToFlush.second)) }
@@ -219,5 +228,51 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
 
     internal fun haptic(event: MoteHapticEvent) {
         _hapticEvents.tryEmit(event)
+    }
+
+    internal fun beginWrite() {
+        change { copy(writesInFlight = writesInFlight + 1) }
+    }
+
+    /** The journal record for the composer: the body on screen plus every unconfirmed create. */
+    internal fun journalRecord(
+        body: String,
+        replyTo: String? = null,
+        photoId: String? = null,
+    ): CaptureDraft = CaptureDraft(body, queue.values.map { it.pending }, replyTo, photoId)
+
+    /** Rebuilds the visible rows from the queue. The composer is never part of this. */
+    internal fun syncQueue() {
+        change { copy(pending = queue.isNotEmpty(), sending = queue.values.map { it.row }) }
+    }
+
+    /** Commits one create locally and shows its row ahead of the node's receipt. */
+    internal fun enqueue(pending: PendingCapture, draft: CaptureDraft): String {
+        val row = pendingCaptureRow(pending, draft, System.currentTimeMillis() * 1_000L)
+        queue[row.id] = QueuedCapture(pending, row)
+        syncQueue()
+        return row.id
+    }
+
+    internal fun dequeue(rowId: String) {
+        queue.remove(rowId)
+        syncQueue()
+    }
+
+    internal fun endWrite() {
+        change { copy(writesInFlight = (writesInFlight - 1).coerceAtLeast(0)) }
+    }
+
+    /** Adds or replaces the rows this device projects ahead of the node's echo. */
+    internal fun preview(transform: CapturePreviews.() -> CapturePreviews) {
+        change { copy(previews = previews.transform()) }
+    }
+
+    /** Removes one preview unless a newer write already replaced it. */
+    internal fun clearPreview(captureId: String, sequence: Long) {
+        change {
+            if (previews.archive[captureId]?.sequence != sequence) return@change this
+            copy(previews = previews.copy(archive = previews.archive - captureId))
+        }
     }
 }

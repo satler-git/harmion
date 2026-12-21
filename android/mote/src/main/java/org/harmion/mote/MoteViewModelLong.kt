@@ -39,12 +39,14 @@ import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.Requests
 
 internal fun MoteViewModel.openLong() {
-    if (!_state.value.longCaptureAvailable || _state.value.busy) return
+    // A row write or a queued send does not stop the long capture from opening.
+    if (!_state.value.longCaptureAvailable) return
     if (longRecord != null) {
         change { copy(longCaptureVisible = true, longCapture = longCapture?.copy(message = null)) }
         return
     }
-    if (_state.value.pending || _state.value.photoId != null) return
+    // The composer may hold a photo the long capture cannot carry; the send queue is separate.
+    if (_state.value.submitting || _state.value.photoId != null) return
     val movedDraft = _state.value.draft.takeIf { it.isNotBlank() }
     localLongOperation {
         draftWriter?.join()
@@ -52,7 +54,8 @@ internal fun MoteViewModel.openLong() {
         if (movedDraft != null) {
             // Continue the short draft in the long capture instead of leaving a duplicate.
             change { copy(draft = "", replyTo = null) }
-            runCatchingCancellable { persist(CaptureDraft("", replyTo = null)) }
+            // Keep the queue: moving the draft into the long capture must not drop an unconfirmed create.
+            runCatchingCancellable { persist(journalRecord("", replyTo = null)) }
         }
         change { copy(longCaptureVisible = true, longCapture = longCapture?.copy(message = null)) }
     }
@@ -273,7 +276,7 @@ internal fun MoteViewModel.runLong(
 }
 
 internal fun MoteViewModel.localLongOperation(action: suspend () -> Unit) {
-    change { copy(busy = true) }
+    beginWrite()
     viewModelScope.launch {
         try {
             action()
@@ -281,7 +284,7 @@ internal fun MoteViewModel.localLongOperation(action: suspend () -> Unit) {
             if (_state.value.longCaptureVisible) longMessage("端末の long capture 記録を更新できませんでした。")
             else change { copy(message = "端末に long capture セッションを作成できませんでした。") }
         } finally {
-            change { copy(busy = false) }
+            endWrite()
         }
     }
 }

@@ -308,6 +308,9 @@
 | `（本文なし）` ×4 | `MoteScreen.kt` | Essential | 空表示と a11y に必要。保持 |
 | `Inbox は空です` / `メモはありません` / `ピン留めはありません` | `MoteScreen.kt:453-455` | Essential | 空状態の説明として保持（サブエージェントの削除案は採らない） |
 | `contentDescription = placeholder` | `MoteComposer.kt:108` | Essential | **維持（要修正）**。入力後も「メモを書く…」を読み上げる。label/`stateDescription` へ |
+| `未送信` / `再送` / `取り消し` | `MoteTimeline.kt`（未送信行） | Essential | 行列に積んだ capture の状態と操作。行は他の capture と同じ形で並ぶため、状態表示と 2 操作は必要。2026-12-20 追加 |
+| `送信結果を確認できません` / `下書きを編集` / `編集を再開` | 旧 `MoteHomeDock.kt`・`MoteScreen.kt` | — | 2026-12-20 削除。送信はローカル確定で入力欄が空き、未送信行そのものが状態と操作を持つ |
+| 送信ボタンの `再送` 表示 | 旧 `MoteHomeDock.kt` | — | 2026-12-20 削除。ボタンは常に `送信`。再送は未送信行の操作に一本化 |
 
 `削除しますか？`（`LongCaptureScreen.kt:261`）は対象が消える。文言削除ではなく、対象を確認ダイアログに残す設計修正が必要。
 

@@ -51,7 +51,7 @@ internal fun mutationFailure(error: Exception, create: Boolean): String = when {
     error is IOException -> "端末に保存できないため、Harmion には送信していません。"
     error is HarmionException -> when (error.code) {
         "capture_too_large" -> "short capture が長すぎます。本文を短くしてください。"
-        "pending_authorization_changed" -> "送信時と認可先が異なるため再送していません。本文を確認して保留を解除できます。"
+        "pending_authorization_changed" -> "送信時と認可先が異なるため再送していません。取り消して本文を書き直せます。"
         "capture_changed", "http_410", "http_404" -> "capture の最新状態を確認してから、やり直してください。"
         "capture_shared" -> "ほかの種類にも属する capture は Mote から削除できません。"
         "http_403" -> "この操作に必要な Harmion の権限がありません。"
@@ -84,15 +84,20 @@ internal fun draftTooLong(body: String): Boolean {
 /**
  * Whether [MoteViewModel.onCleared] must write the short draft. The draft has to
  * have been read from the journal first ([available]); otherwise the empty
- * in-memory draft would replace a journal that was never loaded. A frozen
- * request is already durable and must not be overwritten by the body on screen.
+ * in-memory draft would replace a journal that was never loaded. The queue of
+ * unconfirmed creates is part of every record, so flushing the body never drops one.
  */
 internal fun draftFlushNeeded(
     available: Boolean,
-    frozen: Boolean,
     draft: CaptureDraft,
     onDisk: CaptureDraft?,
-): Boolean = available && !frozen && draft != onDisk
+): Boolean = available && draft != onDisk
 
 internal const val SEARCH_DEBOUNCE_MS = 120L
+
+/**
+ * How long a projected row stands in for the node's echo. A write that the subscription
+ * never reports must not keep the row wrong forever, and a slow echo re-applies the value.
+ */
+internal const val PREVIEW_TTL_MILLIS = 8_000L
 internal val connectionErrorCodes = setOf("not_authorized", "http_401", "oauth_invalid_grant", "node_unavailable", "reauthorize")

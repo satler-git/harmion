@@ -96,7 +96,8 @@ internal fun MoteScreen(
     archiveNotice: ArchiveNotice?,
     onUndoArchive: (ArchiveNotice) -> Unit,
     onDismissArchive: (ArchiveNotice) -> Unit,
-    onReleasePending: () -> Unit,
+    onRetryPending: () -> Unit,
+    onCancelPending: (Capture) -> Unit,
     onOpenLong: () -> Unit,
     onLeaveLong: () -> Unit,
     onLongDraft: (String) -> Unit,
@@ -120,7 +121,8 @@ internal fun MoteScreen(
     onOpenCaptureHandled: () -> Unit = {},
 ) {
     val ready = state.connection == MoteConnection.Ready
-    val canMutate = ready && !state.busy
+    // A row write no longer freezes the screen; the row being written disables itself.
+    val canMutate = ready
     val context = LocalContext.current
     val notificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -156,7 +158,6 @@ internal fun MoteScreen(
     var searchFieldFocused by remember { mutableStateOf(false) }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteSnapshot by remember { mutableStateOf<Capture?>(null) }
-    var confirmRelease by remember { mutableStateOf(false) }
     var confirmDeleteDraft by remember { mutableStateOf(false) }
     var confirmPush by remember { mutableStateOf(false) }
     var wikiSources by remember { mutableStateOf<List<Capture>?>(null) }
@@ -194,25 +195,24 @@ internal fun MoteScreen(
     val canCopyToWiki = canMutate && state.snapshotLoaded && !state.cacheLoaded &&
         state.wikiCopyAvailable && !state.wikiCopyPending &&
         wikiSelection.isNotEmpty() && wikiSelection.size == selectedIds.size &&
-        wikiSelection.all { it.canCopyToWiki(nowMicros) && it.id !in state.archivePreviews }
+        wikiSelection.all { it.canCopyToWiki(nowMicros) && it.id !in state.previews.ids }
     val imeVisible = WindowInsets.isImeVisible
     var pendingLongOpen by remember { mutableStateOf(false) }
     val localLongId = state.longCapture?.captureId
     val filtered = remember(
         allCaptures,
+        state.sending,
         archiveView,
         pinnedOnly,
         nowMicros,
-        state.archivePreviews,
+        state.previews,
         localLongId,
     ) {
         val projected = allCaptures.mapNotNull { item ->
-            if (item.sessionOpen && item.id == localLongId) null
-            else state.archivePreviews[item.id]?.let { preview ->
-                item.copy(archived = preview.archived, archivedAtMicros = preview.archivedAtMicros)
-            } ?: item
+            if (item.sessionOpen && item.id == localLongId) null else state.previews.apply(item)
         }
-        CaptureFilter(archiveView, pinnedOnly, nowMicros).applyTo(projected)
+        // A queued create has no node row yet; it takes the newest position the filter would give it.
+        CaptureFilter(archiveView, pinnedOnly, nowMicros).applyTo(state.sending + projected)
     }
     val timeOf: (Capture) -> Long? = remember(archiveView, nowMicros) {
         { capture -> capture.displayTime(archiveView, nowMicros) }
@@ -382,7 +382,7 @@ internal fun MoteScreen(
     }
 
     fun beginReply(capture: Capture) {
-        if (state.busy || state.pending || !state.draftAvailable) return
+        if (state.submitting || !state.draftAvailable) return
         onReply(capture)
         requestReplyFocus = true
     }
@@ -390,7 +390,6 @@ internal fun MoteScreen(
     SideEffect {
         if (selected == null && (state.snapshotLoaded || state.cacheLoaded)) selectedId = null
         if (deleteTarget == null) deleteSnapshot = null
-        if (!state.pending) confirmRelease = false
     }
 
     LaunchedEffect(filtered) {
@@ -635,19 +634,19 @@ internal fun MoteScreen(
                                     previews = previews,
                                     onLinkPreview = onLinkPreview,
                                     archiveView = archiveView,
-                                    archivePreviews = state.archivePreviews,
+                                    capturePreviews = state.previews,
                                     listState = searchList,
                                     topPadding = homeTopPadding,
                                     bottomPadding = homeDockPadding,
                                     loading = state.search.loading,
                                     timeOf = timeOf,
                                     enabled = canMutate,
-                                    updating = state.archivePreviews.keys,
+                                    updating = state.previews.ids,
                                     hapticsEnabled = preferences.haptics,
                                     selecting = selecting,
                                     selectedIds = selectedIds,
                                     replyTo = state.replyTo,
-                                    canReply = !state.busy && !state.pending && state.draftAvailable,
+                                    canReply = !state.submitting && state.draftAvailable,
                                     onSelect = { dismissInput(); selectedId = it.id },
                                     onReply = { closeSearch(); beginReply(it) },
                                     onArchive = { dismissInput(); onArchive(it, !it.archived) },
@@ -707,7 +706,8 @@ internal fun MoteScreen(
                                 groupByDay = archiveView != ArchiveView.Archived,
                                 timeOf = timeOf,
                                 enabled = canMutate,
-                                updating = state.archivePreviews.keys,
+                                updating = state.previews.ids,
+                                pendingIds = state.sending.mapTo(HashSet(), Capture::id),
                                 hapticsEnabled = preferences.haptics,
                                 selecting = selecting,
                                 selectedIds = selectedIds,
@@ -715,7 +715,7 @@ internal fun MoteScreen(
                                 replyTo = state.replyTo,
                                 byId = byId,
                                 highlightId = highlightId,
-                                canReply = !state.busy && !state.pending && state.draftAvailable,
+                                canReply = !state.submitting && state.draftAvailable,
                                 onSelect = { dismissInput(); selectedId = it.id },
                                 onReply = { beginReply(it) },
                                 onArchive = { dismissInput(); onArchive(it, !it.archived) },
@@ -733,6 +733,8 @@ internal fun MoteScreen(
                                 onToggleExpand = { toggleExpand(it.id) },
                                 onOpenReplyTarget = { dismissInput(); jumpToReplyTarget(it) },
                                 onMenu = { dismissInput(); menuTargetId = it.id },
+                                onRetry = { onRetryPending() },
+                                onCancelPending = { onCancelPending(it) },
                             )
                         }
                     }
@@ -802,7 +804,7 @@ internal fun MoteScreen(
             Box(Modifier.align(Alignment.TopCenter).dismissInputOnTap { dismissInput() }) {
                 DetailHeader(
                     capture = selected,
-                    canDelete = canMutate && selected.id !in state.archivePreviews,
+                    canDelete = canMutate && selected.id !in state.previews.ids,
                     onBack = { selectedId = null },
                     onDelete = { deleteSnapshot = selected },
                     backdrop = backdrop,
@@ -890,7 +892,6 @@ internal fun MoteScreen(
                             leaveSelection()
                         }
                     },
-                    onRelease = { confirmRelease = true },
                     onOpenLong = { dismissInput(); pendingLongOpen = true },
                     onCancelReply = onCancelReply,
                     onDeleteLongDraft = { confirmDeleteDraft = true },
@@ -901,7 +902,7 @@ internal fun MoteScreen(
             DetailActions(
                 capture = selected,
                 canMutate = canMutate,
-                inFlight = selected.id in state.archivePreviews,
+                inFlight = selected.id in state.previews.ids,
                 onCopy = { copyCapture(context, selected.body) },
                 onShare = { shareCapture(context, selected.body) },
                 onArchive = { archiveFromControl(selected) },
@@ -966,7 +967,7 @@ internal fun MoteScreen(
         CaptureActionSheet(
             capture = target,
             enabled = canMutate,
-            canReply = !state.busy && !state.pending && state.draftAvailable,
+            canReply = !state.submitting && state.draftAvailable,
             onDismiss = { menuTargetId = null },
             onReply = {
                 if (searchActive) closeSearch()
@@ -1004,7 +1005,7 @@ internal fun MoteScreen(
     if (deleteTarget != null) {
         DeleteCaptureDialog(
             deleteTarget,
-            canMutate && deleteTarget.id !in state.archivePreviews,
+            canMutate && deleteTarget.id !in state.previews.ids,
             onCancel = { deleteSnapshot = null },
         ) {
             deleteSnapshot = null
@@ -1055,16 +1056,6 @@ internal fun MoteScreen(
                 wikiSources = null
                 onCopyToWiki(sources, date)
             },
-        )
-    }
-    if (confirmRelease && state.pending && state.draftAvailable) {
-        AlertDialog(
-            onDismissRequest = { confirmRelease = false },
-            text = { Text("下書きの編集を再開しますか？") },
-            confirmButton = {
-                TextButton(enabled = !state.busy, onClick = { confirmRelease = false; onReleasePending() }) { Text("編集を再開") }
-            },
-            dismissButton = { TextButton(onClick = { confirmRelease = false }) { Text("キャンセル") } },
         )
     }
     BackHandler(enabled = selecting && selected == null) { leaveSelection() }

@@ -74,7 +74,6 @@ internal fun HomeDock(
     onCancelEdit: () -> Unit,
     onArchiveView: (ArchiveView) -> Unit,
     onPinnedOnly: (Boolean) -> Unit,
-    onRelease: () -> Unit,
     onOpenLong: () -> Unit,
     onCancelReply: () -> Unit,
     onDeleteLongDraft: () -> Unit,
@@ -82,10 +81,12 @@ internal fun HomeDock(
 ) {
     val colors = MaterialTheme.colorScheme
     val editingCapture = if (editing) state.captures.firstOrNull { it.id == state.editingId } else null
-    val canSubmit = ready && state.draftAvailable && !state.busy && (state.draft.isNotBlank() || (if (editing) editingCapture?.photoId else state.photoId) != null) &&
-        (!editing || state.draft != editingCapture?.body)
-    val canOpenLong = state.longCaptureAvailable && !state.busy
-    val canStartLong = canOpenLong && !state.pending
+    val hasContent = state.draft.isNotBlank() || (if (editing) editingCapture?.photoId else state.photoId) != null
+    // Only this composer's own commit blocks a second tap; a row write or a search does not.
+    val canSubmit = state.draftAvailable && !state.submitting && hasContent &&
+        (if (editing) ready && state.draft != editingCapture?.body else true)
+    val canOpenLong = state.longCaptureAvailable
+    val canStartLong = canOpenLong
     val long = state.longCapture
     Box(modifier.fillMaxWidth().onSizeChanged { dockHeight(it.height) }) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
@@ -123,19 +124,13 @@ internal fun HomeDock(
                         onCancel = onCancelReply,
                     )
                 }
-                if (state.pending && !state.busy) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("送信結果を確認できません", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = colors.tertiary)
-                        TextButton(onClick = onRelease, enabled = !state.busy) { Text("下書きを編集") }
-                    }
-                }
                 val photoModel: MoteViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
                 var photoMenu by remember { mutableStateOf(false) }
                 if (!editing) {
                     state.photoId?.let { id ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CapturePhoto(id, draft = true, ready = ready)
-                            IconButton(onClick = { photoModel.setPhoto(null) }, enabled = !state.busy && !state.pending) {
+                            IconButton(onClick = { photoModel.setPhoto(null) }, enabled = !state.submitting) {
                                 MoteIcon(MoteGlyph.Close, "写真を外す", Modifier.size(20.dp), colors.onSurfaceVariant)
                             }
                         }
@@ -147,13 +142,13 @@ internal fun HomeDock(
                     placeholder = if (editing) "short capture を編集…" else null,
                     accessibilityLabel = if (editing) "short capture を編集" else "short capture を書く",
                     enabled = state.draftAvailable,
-                    readOnly = state.pending || state.busy,
+                    readOnly = state.submitting,
                     focusRequester = focusRequester,
                     translucent = false,
                     actionCount = if (editing) 2 else 1,
                     leading = if (editing) null else ({
                         Box {
-                            PhotoToggle(photoMenu, state.draftAvailable && !state.pending && !state.busy) {
+                            PhotoToggle(photoMenu, state.draftAvailable && !state.submitting) {
                                 photoMenu = !photoMenu
                             }
                             PhotoMenu(
@@ -166,11 +161,11 @@ internal fun HomeDock(
                     }),
                 ) {
                     if (editing) {
-                        IconButton(onClick = onCancelEdit, enabled = !state.busy && !state.pending) {
+                        IconButton(onClick = onCancelEdit, enabled = !state.submitting) {
                             MoteIcon(MoteGlyph.Close, "編集をやめる", Modifier.size(20.dp), colors.onSurfaceVariant)
                         }
                     }
-                    MoteSendButton(canSubmit, if (editing) "保存" else if (state.pending) "再送" else "送信", onSubmit)
+                    MoteSendButton(canSubmit, if (editing) "保存" else "送信", onSubmit)
                 }
             }
         }
