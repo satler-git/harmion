@@ -173,3 +173,59 @@ pub fn admin_secret(directory: &ProtectedDir) -> Result<[u8; 32]> {
 pub fn iroh_secret(directory: &ProtectedDir) -> Result<[u8; 32]> {
     read_secret(directory, IROH_SECRET_FILE)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harmion_local::ProtectedDir;
+
+    fn now_seconds() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64)
+    }
+
+    fn read_identity(directory: &ProtectedDir) -> OAuthIdentity {
+        serde_json::from_slice(
+            &directory
+                .read(OAUTH_IDENTITY_FILE, MAX_SECRET_BYTES)
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_oauth_leaf_near_expiry_is_renewed_in_place() {
+        let parent =
+            std::env::temp_dir().join(format!("harmion-oauth-renew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        let directory = ProtectedDir::create(parent.join("state")).unwrap();
+
+        let tls = BrowserTls::generate("OAuth test").unwrap();
+        let root = tls.root_der.clone();
+        write_oauth_identity(&directory, &tls, false).unwrap();
+
+        // Make the stored leaf look one day from expiry (AC-4).
+        let mut stored = read_identity(&directory);
+        stored.leaf_not_after = now_seconds() + 24 * 60 * 60;
+        directory
+            .replace(OAUTH_IDENTITY_FILE, &serde_json::to_vec(&stored).unwrap())
+            .unwrap();
+        let stale_leaf = stored.leaf_der.clone();
+
+        let (renewed, _pem) = oauth_tls(&directory).unwrap();
+        assert_eq!(
+            renewed.root_der, root,
+            "the browser trust root must not change"
+        );
+        assert_ne!(renewed.leaf_der, stale_leaf, "the leaf must be re-signed");
+        let persisted = read_identity(&directory);
+        assert_eq!(
+            persisted.leaf_der, renewed.leaf_der,
+            "the renewal is persisted"
+        );
+        assert!(persisted.leaf_not_after > stored.leaf_not_after);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+}
