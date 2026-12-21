@@ -243,7 +243,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 
 ## 6. 推奨順序（提案）
 
-2026-12-22 の更新。Desktop 作り直しの土台を入れた（旧シェルが既定）。`flake.nix` の devShell に wayland を足してネイティブ Wayland での起動を確認し（7d0ab36）、`text_editor` の `LineLook` による wiki 記法の decorate と表セル編集の実証（`--line-look-proof`）、`WikiSource` 境界、新シェル（`--folio-shell`。常設クロームなし、800px 本文、44px の上端予約、タブとタブごとの履歴、`ContentId` ごとの `DocumentBuffer`、800ms 自動保存と再試行、終了時の flush、21 トークンのテーマ、auto-surround）を入れた。`nix develop --command cargo nextest run -p harmion-wiki-gui --locked` は 45 passed / 1 skipped、clippy と fmt はクリーン。次は残る W-11 の面（本文編集の仕上げ、埋め込み、コードブロックのクローム、ホーム、`Ctrl+K`、リンク領域、添付、Interpreter、ダイアログ、リンク遷移、タイトル編集）と、W-12 の複数ウィンドウ・共有バッファに進む。
+2026-12-22 の更新。Desktop 作り直しの土台を入れた（旧シェルが既定）。`flake.nix` の devShell に wayland を足してネイティブ Wayland での起動を確認し（7d0ab36）、`text_editor` の `LineLook` による wiki 記法の decorate と表セル編集の実証（`--line-look-proof`）、`WikiSource` 境界、新シェル（`--folio-shell`。常設クロームなし、800px 本文、44px の上端予約、タブとタブごとの履歴、`ContentId` ごとの `DocumentBuffer`、800ms 自動保存と再試行、終了時の flush、21 トークンのテーマ、auto-surround、コードブロックのクローム）を入れた。`nix develop --command cargo nextest run -p harmion-wiki-gui --locked` は 49 passed / 1 skipped、clippy と fmt はクリーン。次は残る W-11 の面（本文編集の仕上げ、埋め込み、ホーム、`Ctrl+K`、リンク領域、添付、Interpreter、ダイアログ、リンク遷移、タイトル編集）と、W-12 の複数ウィンドウ・共有バッファに進む。
 
 2026-12-21 の更新。Desktop の作り直しを設計した（Elyx のモック [mockups/folio-desktop](../mockups/folio-desktop) と [design.md](apps/folio/design.md)、決定 D-51〜D-60。本文バッファは [text-buffer.md](apps/folio/text-buffer.md)）。次の着手は **W-11 の前提になる実証**（`text_editor` の `LineLook` で wiki 記法の decorate と表のセル編集を動かす）と、**環境の修正**（[flake.nix](../flake.nix) の `LD_LIBRARY_PATH` に wayland を足す。現状は X11 にフォールバックしておりネイティブ Wayland が起動しない）である。実装は W-11 → W-12 の順に進める。
 
