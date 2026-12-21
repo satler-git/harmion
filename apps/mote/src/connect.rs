@@ -414,8 +414,19 @@ pub(super) fn validate_token(token: &str) -> Result<()> {
 }
 
 pub(super) fn read_token_file(path: &Path) -> Result<String> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() {
+    // Check and read the same descriptor. A path-based check followed by a
+    // re-open lets a symlink be swapped in between (AC-5); `O_NOFOLLOW` refuses
+    // the symlink at open time and `metadata()` then describes what was opened.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(Error::Message(
             "token file must be a regular file, not a symlink".into(),
         ));
@@ -432,8 +443,44 @@ pub(super) fn read_token_file(path: &Path) -> Result<String> {
             ));
         }
     }
-    let token = std::fs::read_to_string(path)?;
+    use std::io::Read;
+    let mut token = String::new();
+    file.read_to_string(&mut token)?;
     let token = token.trim().to_owned();
     validate_token(&token)?;
     Ok(token)
+}
+
+// O_NOFOLLOW on the platforms mote ships for. Without it an opened path may
+// silently be a symlink to another file.
+#[cfg(all(unix, target_os = "linux"))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("harmion-mote-token-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_symlinked_token_file_is_rejected() {
+        let dir = scratch("symlink");
+        let real = dir.join("real");
+        std::fs::write(&real, format!("{}\n", "ab".repeat(32))).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_token_file(&link).is_err(), "a symlink must be refused");
+        assert!(read_token_file(&real).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

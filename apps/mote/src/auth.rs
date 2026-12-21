@@ -151,10 +151,14 @@ impl Credentials {
         let _lock = lock_credentials(directory)?;
         if let Some(current) = Self::load(directory)?
             && current.access_token != self.access_token
-            && current.expires_at > now_seconds().saturating_add(REFRESH_SKEW_SECONDS)
         {
+            // Another process rotated the tokens. Adopt its state first: even an
+            // expired `current` carries the refresh token that is still valid,
+            // while `self.refresh_token` may already be dead (AC-6).
             *self = current;
-            return Ok(());
+            if self.expires_at > now_seconds().saturating_add(REFRESH_SKEW_SECONDS) {
+                return Ok(());
+            }
         }
         let origin = self.oauth_origin.as_deref().ok_or_else(|| {
             Error::Message("node published no OAuth origin; run `mote connect` again".into())
