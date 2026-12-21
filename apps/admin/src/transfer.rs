@@ -1,6 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use harmion_client::protocol::{MAX_RECORD_BYTES, PeerRegistration, unhex};
+use harmion_client::protocol::{MAX_RECORD_BYTES, PeerBinding, PeerRegistration, unhex};
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -160,10 +160,36 @@ impl Confirmations {
             PeerAction::Join => "参加",
         };
         Some(format!(
-            "Peerを{action}: Node ID {} / Cluster ID {}",
-            pending.registration.node_id, pending.registration.cluster_id
+            "Peerを{action}: Node ID {} / {}",
+            crate::api::one_line(&pending.registration.node_id),
+            registration_summary(&pending.registration)
         ))
     }
+}
+
+/// Cluster, transport and signing-key fingerprint. The admin UI's peer preview
+/// shows these, so the device prompt must not be narrower (AC-7).
+pub(crate) fn registration_summary(registration: &PeerRegistration) -> String {
+    let binding = match &registration.binding {
+        PeerBinding::Https { endpoint, .. } => format!("https {endpoint}"),
+        PeerBinding::Iroh { endpoint_id, .. } => format!("iroh {endpoint_id}"),
+        PeerBinding::SignedHttps { origin } => format!("signed-https {origin}"),
+    };
+    let mut summary = format!(
+        "Cluster ID {} / 通信 {}",
+        crate::api::one_line(&registration.cluster_id),
+        crate::api::one_line(&binding),
+    );
+    if let Some(key) = registration.signing_key.as_deref() {
+        summary.push_str(&format!(
+            " / 署名鍵 {}",
+            crate::api::one_line(key)
+                .chars()
+                .take(16)
+                .collect::<String>()
+        ));
+    }
+    summary
 }
 
 #[cfg(test)]
@@ -183,6 +209,31 @@ mod tests {
         assert_eq!(
             decode_peer(&encoded).unwrap_err(),
             StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn registration_summary_shows_cluster_transport_and_key() {
+        let registration = PeerRegistration {
+            version: 4,
+            cluster_id: "c1".repeat(32),
+            node_id: "n1".repeat(32),
+            binding: PeerBinding::SignedHttps {
+                origin: "https://example.test".into(),
+            },
+            signing_key: Some("ab".repeat(32)),
+            cluster_root: None,
+        };
+        let summary = registration_summary(&registration);
+        assert!(summary.contains(&"c1".repeat(32)), "{summary}");
+        assert!(
+            summary.contains("signed-https https://example.test"),
+            "{summary}"
+        );
+        assert!(summary.contains(&"ab".repeat(8)), "{summary}");
+        assert!(
+            !summary.contains(&"ab".repeat(9)),
+            "key must be truncated: {summary}"
         );
     }
 

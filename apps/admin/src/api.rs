@@ -489,12 +489,17 @@ pub(crate) fn approval_summary(
             let request: NodeOperation = serde_json::from_slice(body).ok()?;
             match request {
                 NodeOperation::Approve { registration } => {
-                    format!("ノード {} を承認", one_line(&registration.node_id))
+                    format!(
+                        "ノード {} を承認（{}）",
+                        one_line(&registration.node_id),
+                        transfer::registration_summary(&registration)
+                    )
                 }
                 NodeOperation::Join { registration } => {
                     format!(
-                        "ノード {} をこのクラスタへ参加",
-                        one_line(&registration.node_id)
+                        "ノード {} をこのクラスタへ参加（{}）",
+                        one_line(&registration.node_id),
+                        transfer::registration_summary(&registration)
                     )
                 }
                 NodeOperation::Sync { .. } => return None,
@@ -598,7 +603,7 @@ pub(crate) async fn connection_approval_summary(client: &Client, body: &[u8]) ->
 
 /// Collapse control characters so request-controlled strings cannot forge extra
 /// lines in the terminal approval prompt.
-fn one_line(value: &str) -> String {
+pub(crate) fn one_line(value: &str) -> String {
     value
         .chars()
         .map(|character| {
