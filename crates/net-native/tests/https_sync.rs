@@ -1047,3 +1047,47 @@ async fn one_outgoing_round_copies_originals_in_both_directions() {
     );
     b.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_original_inventory_syncs_across_rounds() {
+    use harmion_node::attachments;
+    let dir = Directory::new();
+    let a = Node::start(&dir, 1).await;
+    let b = Node::start(&dir, 2).await;
+    a.approve(&b).await;
+    b.approve(&a).await;
+    // More originals than one round fetches. The scan restarts from the peer's
+    // first page every round, so a per-round limit must charge new downloads
+    // rather than enumerated items or the tail never arrives (RV-1).
+    let mut originals = Vec::new();
+    for i in 0..300u32 {
+        let data = i.to_be_bytes().to_vec();
+        let input = data.clone();
+        let hash = b
+            .store
+            .run(move |s| attachments::register(s, &input, None))
+            .await
+            .unwrap();
+        originals.push((hash, data));
+    }
+    for _ in 0..4 {
+        peer::sync_once(&a.store, &a.tls, b.identity.node)
+            .await
+            .unwrap();
+    }
+    for (hash, data) in &originals {
+        let expected = data.clone();
+        let hash = *hash;
+        assert_eq!(
+            a.store
+                .run(move |s| attachments::read(s, &hash))
+                .await
+                .unwrap(),
+            Some(expected),
+            "original {} never arrived",
+            hex(&hash)
+        );
+    }
+    a.finish().await;
+    b.finish().await;
+}

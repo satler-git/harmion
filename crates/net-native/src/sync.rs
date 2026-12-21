@@ -14,9 +14,12 @@ use std::{future::Future, time::Duration};
 pub const DEFAULT_SYNC_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Attachment inventory is exchanged in bounded pages, but a peer can always
-/// return a full page again. Cap the work one round may do so a peer cannot hold
-/// the round (and its scheduler slot) open indefinitely (NN-1).
-const MAX_ORIGINALS_PER_ROUND: usize = 256;
+/// return a full page again. Cap the *new downloads* one round may do, and bound
+/// the whole scan by time, so a peer cannot hold the round (and its scheduler
+/// slot) open indefinitely (NN-1). The count charges new downloads only: the scan
+/// restarts from the peer's first page every round, so charging enumerated items
+/// would stop at the same prefix forever (RV-1).
+const MAX_ORIGINAL_FETCHES_PER_ROUND: usize = 256;
 const ORIGINAL_ROUND_BUDGET: Duration = Duration::from_secs(60);
 
 /// Bounds one exchange. Background rounds use a shorter budget than a manual
@@ -320,10 +323,14 @@ async fn sync_round<S: Store + Send + 'static>(
     }
     let mut after = None;
     let original_deadline = std::time::Instant::now() + ORIGINAL_ROUND_BUDGET;
-    let mut originals_seen = 0usize;
+    let mut fetched = 0usize;
     loop {
-        if originals_seen >= MAX_ORIGINALS_PER_ROUND
-            || std::time::Instant::now() >= original_deadline
+        // Bound the round by time, and the downloads by a per-round count. The
+        // count must charge *new* downloads, not enumerated items: the scan
+        // restarts from the peer's first page every round, so a count on the
+        // enumeration would permanently stop at the same prefix (RV-1).
+        if std::time::Instant::now() >= original_deadline
+            || fetched >= MAX_ORIGINAL_FETCHES_PER_ROUND
         {
             // Partial progress is durable; the next round resumes from here.
             break;
@@ -341,23 +348,27 @@ async fn sync_round<S: Store + Send + 'static>(
                 return Err(Error::InvalidResponse);
             }
             after = Some(hash);
-            originals_seen += 1;
             if !store
                 .run(move |s| s.transaction(|tx| tx.has_original(&hash)))
                 .await?
             {
                 fetch_original(store, transport, node, hash, size as usize).await?;
+                fetched += 1;
+                if fetched >= MAX_ORIGINAL_FETCHES_PER_ROUND {
+                    break;
+                }
             }
         }
-        if last {
+        if last || fetched >= MAX_ORIGINAL_FETCHES_PER_ROUND {
             break;
         }
     }
     let mut after = None;
-    let mut offered_seen = 0usize;
     loop {
-        if offered_seen >= MAX_ORIGINALS_PER_ROUND || std::time::Instant::now() >= original_deadline
-        {
+        // The upload scan is driven by the local list and the peer's own state,
+        // so a time bound is enough; a count on enumerated offers would starve
+        // the tail the same way (RV-1).
+        if std::time::Instant::now() >= original_deadline {
             break;
         }
         let offered = store
@@ -371,7 +382,6 @@ async fn sync_round<S: Store + Send + 'static>(
         if offered.is_empty() {
             break;
         }
-        offered_seen += offered.len();
         let PeerReply::OriginalNeeded(needed) = original_exchange(
             transport,
             local,
