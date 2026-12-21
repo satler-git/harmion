@@ -445,8 +445,11 @@ impl Client {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b == b'-')
             || body.len()
-                > if operation == "original-prepare" {
-                    protocol::MAX_ORIGINAL_UPLOAD
+                > if matches!(operation, "original-prepare" | "original-commit") {
+                    // `original-commit` carries the record plus up to 128
+                    // descriptors, so it may exceed the plain record limit that
+                    // the FFI already accepted (CF-8).
+                    protocol::MAX_ORIGINAL_UPLOAD + MAX_RECORD_BYTES
                 } else {
                     MAX_RECORD_BYTES
                 }
