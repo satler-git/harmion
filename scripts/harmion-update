@@ -243,6 +243,13 @@ if ((with_systemd)); then
     mkdir -p "$unit_dir"
     if ((dry_run == 0)); then
         install -m 644 "$unit" "$unit_dir/harmion@.service"
+        # The backup units ship with harmiond; install them when present.
+        for name in harmion-backup@.service harmion-backup@.timer; do
+            extra="$state/current/share/systemd/user/$name"
+            if [[ -f "$extra" ]]; then
+                install -m 644 "$extra" "$unit_dir/$name"
+            fi
+        done
         systemctl --user daemon-reload
     else
         log "would install $unit to $unit_dir"

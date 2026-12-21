@@ -46,7 +46,7 @@
 ## 4. 文書と実装のずれ・未決事項
 
 - **同名再登録時の承認状態。** [契約 §2](../../contracts/interpreter-v1.md#L40)は「同じアプリが同じ名前を再登録すると、`provider_id`と承認状態を保ったままmanifestを更新する」と読める。実装（[registry.rs](../../crates/node/src/interpreter/registry.rs#L68-L85)）は、manifestが変わり、かつその名前が`provide_names`に列挙された事前承認でなければ、approvedをpendingに戻す（[R64](../records/implementation-review.md#L584)）。どちらを正とするか未決。
-- **Content件数の上限。** [requirements §7.2](requirements.md#L246)、[契約 §4.2](../../contracts/interpreter-v1.md#L109)と[§5.3](../../contracts/interpreter-v1.md#L219)、[app-api](app-api.md#L251)は「件数上限なし」（64件超も可）とする。実装は[`MAX_CALL_CONTENTS = 256`](../../crates/protocol/src/interpreter.rs#L24)を持ち、非ストリーミングは413、ストリーミングは契約にない`stream_contents_limit_exceeded`で拒否する（[invocation.rs](../../crates/node/src/interpreter/invocation.rs#L156)、[service.rs](../../crates/net-native/src/interpreter/service.rs#L442-L451)）。上限256とエラーコードは契約のエラー表・ストリーミング節に反映されていない。
+- **Content件数の上限（解決済み）。** 実装は[`MAX_CALL_CONTENTS = 256`](../../crates/protocol/src/interpreter.rs#L24)を持ち、非ストリーミングは413で拒否する。2026-12-21 に契約・文書を実装に合わせ、[契約 §4.2](../../contracts/interpreter-v1.md#L109)・[§5.3](../../contracts/interpreter-v1.md#L219)、[requirements](requirements.md#L246)、[app-api](app-api.md#L259) を256とした。256は敵対的レビュー H-05 の増幅緩和である（[監査記録](../records/2026-12-21-code-audit.md)）。
 - **`Call<Interpreter>`の粒度。** [requirements §6.2](requirements.md#L187)は「指定Interpreterの呼び出し。all指定も初期案」と書くが、[契約 §1](../../contracts/interpreter-v1.md#L9-L17)のgrantは真偽値の`call`で、呼び出せる提供元の名前集合を持たない（`provide_names`に相当する`call_names`がない）。実装もbooleanの`call`。要件の文言を直すか、提供元単位のCall権限を契約に入れるかが未決。
 - **ストリーミング入力の台帳記録。** 契約・実装・テストにはストリーミング入力があるが、[implementation-review](../records/implementation-review.md)のR52〜R55にはストリーミング入力を追加した記録が見当たらない。台帳との対応を確認する必要がある。
 
