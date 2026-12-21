@@ -484,6 +484,8 @@ pub struct Related {
 static NEXT_GRAPH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static GRAPHS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<u64, core::LinkGraph>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+/// Bound the link-graph registry (CF-7).
+const MAX_GRAPHS: usize = 8;
 
 fn graph_with<R>(handle: u64, action: impl FnOnce(&core::LinkGraph) -> R) -> Option<R> {
     let graphs = GRAPHS.lock().ok()?;
@@ -503,6 +505,11 @@ pub fn link_graph_new(pages: Vec<PageRef>, bodies: HashMap<String, String>) -> i
     let bodies = bodies.into_iter().collect();
     let handle = NEXT_GRAPH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut graphs) = GRAPHS.lock() {
+        // Bound the registry: a caller that never frees a graph must not grow it
+        // without limit (CF-7). Handles start at 1, so -1 is never a real handle.
+        if graphs.len() >= MAX_GRAPHS {
+            return -1;
+        }
         graphs.insert(handle, core::LinkGraph::new(pages, &bodies));
     }
     handle as i64
