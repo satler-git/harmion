@@ -381,6 +381,16 @@ pub fn line_index_of(text: &str, offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn non_boundary_offsets_do_not_panic() {
+        use super::*;
+        // A UTF-16 offset can land inside a multi-byte character (AM-10).
+        assert_eq!(line_index_of("aé", 2), 0);
+        assert!(outline_item_at("é", 1).is_none());
+        let item = outline_item_at("- é", 4);
+        assert!(item.is_none() || item.is_some());
+    }
+
     use super::*;
 
     #[test]

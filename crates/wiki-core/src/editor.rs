@@ -213,6 +213,37 @@ pub fn embed_removal_range(body: &str, start: usize, length: usize) -> Option<(u
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn malformed_segment_offsets_do_not_panic() {
+        use super::*;
+        // Offsets arrive over FFI and can be out of order or past the end (CF-5).
+        let segments = vec![
+            EditorSegment {
+                kind: SegmentKind::Widget,
+                start: 1,
+                end: 3,
+                separator_start: 2,
+                block_index: Some(0),
+            },
+            EditorSegment {
+                kind: SegmentKind::Code,
+                start: 99,
+                end: 4,
+                separator_start: 50,
+                block_index: Some(1),
+            },
+            EditorSegment {
+                kind: SegmentKind::Text,
+                start: 0,
+                end: 1,
+                separator_start: 0,
+                block_index: None,
+            },
+        ];
+        let layout = layout_editor("aé", &segments, &[]);
+        assert!(layout.body.len() < 64);
+    }
+
     use super::*;
 
     #[test]
