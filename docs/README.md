@@ -80,6 +80,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-22-folio-desktop-autosurround.md](records/2026-12-22-folio-desktop-autosurround.md) | Folio Desktop の auto-surround（2026-12-22） |
 | [2026-12-22-folio-desktop-foundation.md](records/2026-12-22-folio-desktop-foundation.md) | Folio Desktop 作り直しの土台（環境修正・編集面の実証・新シェル）（2026-12-22） |
 | [2026-12-22-folio-android-indent-guides.md](records/2026-12-22-folio-android-indent-guides.md) | Folio Android の破線インデントガイドの位置と存在感（2026-12-22） |
 | [2026-12-21-folio-desktop-rework.md](records/2026-12-21-folio-desktop-rework.md) | Folio Desktop の作り直しの設計（2026-12-21） |
