@@ -162,6 +162,15 @@
 - HY-2: `shipping.md` が native レーンに含めるとしているので、`notes-import` を `.#default` と `harmion-update` に追加した。
 - HY-3: 期待 `NODE_ID` を保存する仕組みが無いため、文書を「deploy 後の `/ready` で identity 不一致を 503 として検出する」に直した。
 
+### Low の追加修正（3回目、`6a93ba9`〜`d2b2984`）
+
+- CF-1・CF-3: FFI が blocking 呼び出しの間ずっと `Arc<ClientHandle>` を保持するようにし、`close` と競合しても wire 購読を落とさずに unsubscribe する。
+- CF-2: `cache_close` の tombstone 集合に上限を設けた。
+- CF-7・CF-10: link-graph と running-node のハンドル表に上限を設けた。
+- CF-8: `original-commit` の本文上限を FFI が受理する範囲に合わせた。
+- CF-9: `ssh_agent_signer` のディレクトリを 0700、公開ファイルを 0600 にした。
+- AM-6: `wl-copy` の待機を2秒で打ち切るようにした。
+
 ### 検証
 
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo nextest run --workspace --locked --no-fail-fast`（**775 passed / 1 skipped**。修正前は 764 passed。回帰テスト11件を追加）。
@@ -172,10 +181,10 @@
 ### 残り（未修正）
 
 - なし（SR-3・SR-4 はレビュー後の追加修正で解消。下記）。
-- CF-1〜CF-3・CF-7〜CF-10（FFI のハンドル寿命・tombstone・上限・`ssh_agent_signer` の権限）。
+- なし（CF-1〜CF-3・CF-7〜CF-10 は追加修正で解消。下記）。
 - AC-3〜AC-7（`owner-rotate-recovery` の CLI/UI、管理 UI の TLS 更新、mote CLI の TOCTOU、`Credentials::refresh`、`/node` 要約の endpoint）。
 - AA-5（1 MiB 上限の事前表示）。
-- AM-6・AM-12（`wl-copy` の期限、HUD IPC の部分コマンド）。AM-7〜AM-9・AM-11 は D-50 で保留。
+- AM-12（HUD IPC の部分コマンド）。AM-6 は追加修正で解消。AM-7〜AM-9・AM-11 は D-50 で保留。
 - PD-3〜PD-5・PD-9（非 canonical number、重複キー、32bit 切り詰め、空 edit_token の往復。PD-6・PD-8 はレビュー後の追加修正で解消）。
 - これらはいずれも Low で、悪用経路が未確認または到達不能なものが中心。必要になった時点で個別に直す。
 
