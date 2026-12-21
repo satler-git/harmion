@@ -133,10 +133,10 @@
             # config that sets linker = "clang" cannot link build scripts here.
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc"
             export HARMION_WASM_CC="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
-            # wgpu and AntiWebUI load Vulkan/EGL at runtime. NixOS puts the
-            # drivers in /run/opengl-driver, outside the default loader
-            # search path of a dev shell.
-            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.libglvnd pkgs.mesa ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            # wgpu and AntiWebUI load Vulkan/EGL and Wayland at runtime.
+            # NixOS puts the drivers in /run/opengl-driver, outside the
+            # default loader search path of a dev shell.
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.wayland pkgs.vulkan-loader pkgs.libglvnd pkgs.mesa ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             export XDG_DATA_DIRS="/run/opengl-driver/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
             if [ -f /run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json ]; then
               export __EGL_VENDOR_LIBRARY_FILENAMES="/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json''${__EGL_VENDOR_LIBRARY_FILENAMES:+:$__EGL_VENDOR_LIBRARY_FILENAMES}"
