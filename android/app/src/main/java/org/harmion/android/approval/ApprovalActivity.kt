@@ -352,6 +352,10 @@ class ApprovalActivity : FragmentActivity() {
                                 pending.packageName,
                                 pending.certificateSha256,
                             )
+                            // Consume here too: a rotation cancels the lifecycle
+                            // scope, so the continuation that consumes the token
+                            // may never run even though the node approved (AA-8).
+                            ApprovalRegistry.consume(currentToken)
                             result
                         } finally {
                             admin.close()

@@ -223,7 +223,14 @@ fun SettingsScreen(controller: NodeRuntimeController, policy: PolicyEvaluator) {
                 SettingSwitch(
                     icon = Icons.Rounded.Power,
                     title = "常時稼働",
-                    subtitle = "通知に状態を表示",
+                    subtitle =
+                        if (keepAlive && !RuntimeSettings.keepAliveRunning(context)) {
+                            // A background start may have been refused; the opt-in
+                            // is kept and retried from the foreground (AA-2).
+                            "前面に戻ると起動します"
+                        } else {
+                            "通知に状態を表示"
+                        },
                     checked = keepAlive,
                     onCheckedChange = { enabled ->
                         if (enabled) {
