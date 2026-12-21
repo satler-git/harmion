@@ -422,8 +422,14 @@ impl ChallengeTransaction for WorkerState<'_> {
             .saturating_add(refill_per_second.saturating_mul(elapsed))
             .min(capacity);
         let cost = 1_000_000;
-        let allowed = tokens >= cost;
-        let remaining = tokens.saturating_sub(cost);
+        // A refused request must not consume a token: storing `tokens - cost`
+        // would deepen a negative debt on every refusal and could lock out a
+        // bursty client indefinitely (RV-2).
+        let (allowed, remaining) = if tokens >= cost {
+            (true, tokens - cost)
+        } else {
+            (false, tokens)
+        };
         let mut bytes = Vec::with_capacity(16);
         bytes.extend_from_slice(&remaining.to_be_bytes());
         bytes.extend_from_slice(&now.to_be_bytes());

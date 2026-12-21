@@ -229,8 +229,12 @@ fn a_requester_bucket_refills_from_its_own_clock() {
         .unwrap();
     }
     // The requester refilled for the full two seconds since its own last use,
-    // not for the 1.1s since the shared clock last moved (WD-1). A drained
-    // bucket carries a one-token deficit, so it needs two refills to recover.
+    // not for the 1.1s since the shared clock last moved (WD-1). Refusals do not
+    // consume tokens, so two full seconds grant two tokens (RV-2).
+    assert!(
+        ch.challenge_transaction(|tx| tx.take_rate(REQUESTER, 2_000_000, 2, 1))
+            .unwrap()
+    );
     assert!(
         ch.challenge_transaction(|tx| tx.take_rate(REQUESTER, 2_000_000, 2, 1))
             .unwrap()
