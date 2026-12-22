@@ -95,10 +95,11 @@ mod bundled {
 fn fonts() -> &'static (String, String) {
     static FONTS: OnceLock<(String, String)> = OnceLock::new();
     FONTS.get_or_init(|| {
-        // The design language is IBM Plex Sans for chrome and Noto Serif for the reading
-        // surface. Both are installed with the Nix devShell; the bundled font wins when set.
+        // The design language is IBM Plex Sans JP for body/UI and Monaspace Argon for code
+        // (D-59); Noto Serif is the display face. The fonts are installed with the Nix
+        // devShell, and the bundled font wins when set.
         let mut sans = "IBM Plex Sans JP".to_owned();
-        let mut mono = "JetBrains Mono".to_owned();
+        let mut mono = "Monaspace Argon".to_owned();
         if !bundled::SANS.is_empty() {
             match register_font(bundled::SANS) {
                 Ok(names) => {
