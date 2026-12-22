@@ -17,7 +17,7 @@ use super::*;
 use crate::editor_proof::{
     EditorOptions, EmbedContent, EmbedEdit, EmbedRef, EmbedResolver, EmbedState, LinkActivation,
     LinkClick, LinkGesture, LinkOpener, TitleSet, editor_view, embed_cache_key, embed_has_fragment,
-    embeds_in, intrinsic_embed_state, title_set,
+    embeds_in, hash_of, intrinsic_embed_state, title_set,
 };
 use crate::folio_cards::{
     LinkRows, PageCard, TwoHopRow, card_grid_with_gesture, dedupe_links, link_region,
@@ -280,6 +280,9 @@ pub(crate) struct FolioState {
     /// Bumped when a prefetch pass stops at its fetch budget so the effect runs
     /// another pass until every target is resolved.
     prefetch_pass: Signal<u64>,
+    /// Per-(owner page, embed key) rerun counters. The prefetch effect tracks
+    /// this map; a rerun bumps its key so the interpreter is called again.
+    interpreter_reruns: Signal<BTreeMap<String, u64>>,
     titles: TitleSet,
     /// A failed `list` refresh. Kept separate from a document's save error.
     refresh_error: Signal<Option<String>>,
@@ -352,6 +355,7 @@ impl FolioState {
             buffers: Rc::new(RefCell::new(BTreeMap::new())),
             embed_revs: signal(BTreeMap::new()),
             prefetch_pass: signal(0),
+            interpreter_reruns: signal(BTreeMap::new()),
             titles,
             refresh_error: signal(None),
             new_page_error: signal(None),
@@ -622,16 +626,19 @@ impl FolioState {
             .cloned()
             .collect();
         let mut disposed = Vec::new();
+        let mut released = Vec::new();
         for id in remove {
-            if let Some(buffer) = self.buffers.borrow_mut().remove(&id)
-                && let Some(owner) = buffer.owner.take()
-            {
-                disposed.push(owner);
+            if let Some(buffer) = self.buffers.borrow_mut().remove(&id) {
+                released.push(id);
+                if let Some(owner) = buffer.owner.take() {
+                    disposed.push(owner);
+                }
             }
         }
         for owner in disposed {
             owner.dispose();
         }
+        self.prune_interpreter_reruns(&released);
         self.releasing.set(false);
     }
 
@@ -715,6 +722,27 @@ impl FolioState {
         for id in ids {
             self.refresh_buffer_meta(&id);
         }
+    }
+
+    /// Invalidates one Interpreter cache entry so the prefetch effect calls the
+    /// provider again. The key includes the page whose body owns the embed, so
+    /// the same provider/args in another page is not re-run by accident.
+    fn rerun_interpreter(&self, owner_id: &str, embed: &EmbedRef) {
+        let key = interpreter_rerun_key(owner_id, embed);
+        self.interpreter_reruns.update(|reruns| {
+            *reruns.entry(key).or_insert(0) += 1;
+        });
+    }
+
+    /// Drops the rerun counters owned by pages that are no longer open so the
+    /// map does not grow without bound.
+    fn prune_interpreter_reruns(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.interpreter_reruns.update(|reruns| {
+            reruns.retain(|key, _| !ids.iter().any(|id| key.starts_with(&format!("{id}\0"))));
+        });
     }
 
     /// Defers the metadata refresh to the next loop turn so a list refresh does
@@ -1240,6 +1268,7 @@ impl FolioState {
         self.tabs.set(tabs);
         self.active.set(new_active);
         self.release_buffer_if_unused(&id);
+        self.prune_interpreter_reruns(&[id]);
         self.persist_session();
     }
 
@@ -3563,6 +3592,10 @@ impl EmbedResolver for FolioEmbedResolver {
             resume: Rc::new(move || resume_state.resume_save(&resume_id)),
         })
     }
+
+    fn rerun(&self, embed: &EmbedRef) {
+        self.state.rerun_interpreter(&self.owner_id, embed);
+    }
 }
 
 /// One resolved target plus the source revision it was read at. The revision is
@@ -3673,6 +3706,7 @@ fn prefetch_one(
     let body = buffer.text.get();
     let summaries = state.summaries.get();
     let in_app = state.embed_revs.get();
+    let reruns = state.interpreter_reruns.get();
     let old = buffer.embeds.get_untracked();
     let old_titles = buffer.embed_titles.get_untracked();
     let mut cache: BTreeMap<String, EmbedEntry> = BTreeMap::new();
@@ -3693,6 +3727,49 @@ fn prefetch_one(
         let key = embed_cache_key(&embed);
         let title_only = depth >= 4;
         if !seen.insert((key.clone(), title_only)) {
+            continue;
+        }
+        if let EmbedRef::Interpreter { provider, args } = &embed {
+            // Depth 4+ falls back to a link; its title is the provider name.
+            if title_only {
+                continue;
+            }
+            // The provider reads the page's ContentId. The fingerprint is the
+            // rerun nonce plus the saved revisions of every page, never the
+            // owner's draft body: typing re-runs this effect (to find embeds)
+            // but reuses the cache, while a save, an external list update, a
+            // deletion, or a manual rerun changes the fingerprint and calls
+            // the provider again.
+            let nonce = reruns
+                .get(&interpreter_rerun_key(owner_id, &embed))
+                .copied()
+                .unwrap_or(0);
+            let fingerprint = interpreter_fingerprint(nonce, buffer.rev.get(), &summaries, &in_app);
+            let reuse = old
+                .get(&key)
+                .filter(|entry| entry.rev == Some(fingerprint))
+                .map(|entry| entry.state.clone());
+            let resolved = match reuse {
+                Some(resolved) => resolved,
+                None => {
+                    if *budget == 0 {
+                        deferred = true;
+                        if let Some(entry) = old.get(&key) {
+                            cache.insert(key.clone(), entry.clone());
+                        }
+                        continue;
+                    }
+                    *budget -= 1;
+                    resolve_interpreter(state, owner_id, provider, args)
+                }
+            };
+            cache.insert(
+                key,
+                EmbedEntry {
+                    state: resolved,
+                    rev: Some(fingerprint),
+                },
+            );
             continue;
         }
         let summary = embed_target(&summaries, &embed);
@@ -3871,6 +3948,68 @@ fn embed_target_id(embed: &EmbedRef) -> Option<&str> {
     }
 }
 
+fn interpreter_rerun_key(owner_id: &str, embed: &EmbedRef) -> String {
+    format!("{owner_id}\0{}", embed_cache_key(embed))
+}
+
+/// The cache fingerprint for one Interpreter embed: the manual rerun nonce,
+/// the owner page's saved revision, and the revision of every page in the
+/// list (merged with the in-app saves). It deliberately excludes the owner's
+/// draft body so typing does not call the provider on each keystroke.
+fn interpreter_fingerprint(
+    nonce: u64,
+    owner_rev: u64,
+    summaries: &[Summary],
+    in_app: &BTreeMap<String, u64>,
+) -> u64 {
+    let mut revisions: BTreeMap<&str, u64> = summaries
+        .iter()
+        .map(|summary| (summary.id.as_str(), summary.rev))
+        .collect();
+    for (id, rev) in in_app {
+        let entry = revisions.entry(id.as_str()).or_insert(*rev);
+        *entry = (*entry).max(*rev);
+    }
+    let mut material = format!("{nonce}:{owner_rev}");
+    for (id, rev) in revisions {
+        material.push('|');
+        material.push_str(id);
+        material.push('=');
+        material.push_str(&rev.to_string());
+    }
+    hash_of(&material)
+}
+
+/// Calls one Interpreter provider for `owner_id` and turns its result into the
+/// embed cache state. Runs from the prefetch effect only; the decorator reads
+/// the cache.
+fn resolve_interpreter(
+    state: &FolioState,
+    owner_id: &str,
+    provider: &str,
+    args: &str,
+) -> EmbedState {
+    let result = state.source.provider_call(provider, owner_id, args);
+    // A provider call can reconnect the source (mark_connected on success) or
+    // leave it untouched on a transport failure; keep the shell's status
+    // signal in step with whatever the source now reports.
+    state.status.set(state.source.status());
+    match result {
+        Ok(result) => EmbedState::Resolved(EmbedContent {
+            id: String::new(),
+            title: provider.to_owned(),
+            kind: "interpreter".to_owned(),
+            language: result.media_type,
+            body: result.display,
+            partial: result.partial,
+        }),
+        Err(ProviderCallError::Unavailable(_)) => EmbedState::InterpreterUnavailable,
+        Err(ProviderCallError::Failed { code, message }) => {
+            EmbedState::InterpreterError { code, message }
+        }
+    }
+}
+
 /// Reads one embed through the source. Runs from the prefetch effect only.
 /// Only an editable depth 1–2 target installs or refreshes a buffer; a
 /// read-only preview stays in the cache.
@@ -3912,6 +4051,7 @@ fn embed_content(page: &Content) -> EmbedContent {
             .or_else(|| page.format.clone())
             .unwrap_or_default(),
         body: page.body.clone(),
+        partial: false,
     }
 }
 
@@ -5206,6 +5346,9 @@ mod tests {
         save_attempts: Cell<usize>,
         workspace_calls: Cell<usize>,
         search_calls: RefCell<Vec<String>>,
+        provider_calls: RefCell<Vec<(String, String, String)>>,
+        provider_results: RefCell<BTreeMap<String, ProviderCallResult>>,
+        provider_failure: RefCell<Option<ProviderCallError>>,
         next_page: Cell<usize>,
         session: RefCell<Option<SessionFile>>,
         frecency: RefCell<Vec<FrecencyEntry>>,
@@ -5280,6 +5423,9 @@ mod tests {
                 save_attempts: Cell::new(0),
                 workspace_calls: Cell::new(0),
                 search_calls: RefCell::new(Vec::new()),
+                provider_calls: RefCell::new(Vec::new()),
+                provider_results: RefCell::new(BTreeMap::new()),
+                provider_failure: RefCell::new(None),
                 next_page: Cell::new(0),
                 session: RefCell::new(None),
                 frecency: RefCell::new(Vec::new()),
@@ -5328,6 +5474,32 @@ mod tests {
                 .find(|summary| summary.id == id)
                 .cloned()
                 .unwrap_or_else(|| panic!("missing summary {id}"))
+        }
+
+        fn set_provider_result(&self, provider: &str, display: &str, media_type: &str) {
+            self.set_provider_result_with_partial(provider, display, media_type, false);
+        }
+
+        fn set_provider_result_with_partial(
+            &self,
+            provider: &str,
+            display: &str,
+            media_type: &str,
+            partial: bool,
+        ) {
+            self.provider_results.borrow_mut().insert(
+                provider.to_owned(),
+                ProviderCallResult {
+                    display: display.to_owned(),
+                    media_type: media_type.to_owned(),
+                    data: json!(null),
+                    partial,
+                },
+            );
+        }
+
+        fn fail_provider(&self, error: ProviderCallError) {
+            *self.provider_failure.borrow_mut() = Some(error);
         }
 
         fn set_links(&self, id: &str, links: Links) {
@@ -5552,6 +5724,28 @@ mod tests {
                 *existing = Summary::from(&content);
             }
             Ok(content)
+        }
+
+        fn provider_call(
+            &self,
+            provider: &str,
+            id: &str,
+            args: &str,
+        ) -> Result<ProviderCallResult, ProviderCallError> {
+            self.provider_calls.borrow_mut().push((
+                provider.to_owned(),
+                id.to_owned(),
+                args.to_owned(),
+            ));
+            if let Some(error) = self.provider_failure.borrow().clone() {
+                return Err(error);
+            }
+            Ok(self
+                .provider_results
+                .borrow()
+                .get(provider)
+                .cloned()
+                .unwrap_or_default())
         }
 
         fn session(&self) -> Option<SessionFile> {
@@ -10764,6 +10958,308 @@ mod tests {
             state.palette_selected.get_untracked(),
             1,
             "an out-of-range highlight clamps to the last row"
+        );
+    }
+    #[test]
+    fn an_interpreter_embed_shows_the_provider_display_and_decoration_does_not_call_it() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
+        source.set_provider_result("wiki/backlinks", "# Links\n\n- [[Two]]", "text/markdown");
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        assert_eq!(
+            source.provider_calls.borrow().as_slice(),
+            &[("wiki/backlinks".to_owned(), "p1".to_owned(), String::new())],
+            "the page's ContentId and raw args are passed to the provider"
+        );
+        let text = visible_text();
+        assert!(text.contains("# Links"), "{text}");
+        assert!(text.contains("- [[Two]]"), "{text}");
+        assert!(
+            text.contains("wiki"),
+            "the provider name is on the cap: {text}"
+        );
+        assert!(
+            text.contains("backlinks"),
+            "the provider kind is on the cap: {text}"
+        );
+
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        for caret in 0..3 {
+            buffer.editor.select(caret, caret);
+            ui.update();
+        }
+        buffer.redecorate_all();
+        ui.update();
+        assert_eq!(
+            source.provider_calls.borrow().len(),
+            1,
+            "decorating again must not call the provider"
+        );
+    }
+
+    #[test]
+    fn an_interpreter_error_and_unavailable_provider_show_a_quiet_line_with_only_rerun() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/nope()]\n")]);
+        source.fail_provider(ProviderCallError::Failed {
+            code: Some(-32602),
+            message: "unknown Wiki provider \"wiki/nope\"".to_owned(),
+        });
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let text = visible_text();
+        assert!(text.contains("実行できませんでした"), "{text}");
+        assert!(text.contains("wiki"), "{text}");
+        assert!(
+            text.contains("nope"),
+            "the provider kind is split like the success cap: {text}"
+        );
+        assert!(text.contains("-32602"), "the error code is shown: {text}");
+        assert!(
+            text.contains("unknown Wiki provider"),
+            "the provider's short message is shown: {text}"
+        );
+        assert!(text.contains(&icons::REFRESH.ch.to_string()), "{text}");
+        assert!(
+            !text.contains(&icons::MORE_HORIZ.ch.to_string()),
+            "an error line offers only rerun: {text}"
+        );
+        with_doc(|document| {
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(node) = &document.nodes[id].kind
+                    && (node.text.contains("unknown Wiki provider")
+                        || node.text.contains("実行できませんでした"))
+                {
+                    let color = document.nodes[id].computed.color;
+                    assert_ne!(color, DANGER, "the error uses no danger color");
+                    assert!(
+                        color == TEXT_MUTED || color == TEXT_FAINT,
+                        "the error detail stays quiet: {color:?}"
+                    );
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+        });
+        assert_eq!(source.provider_calls.borrow().len(), 1);
+        ui.update();
+
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
+        source.fail_provider(ProviderCallError::Unavailable("not connected".to_owned()));
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let text = visible_text();
+        assert!(text.contains("未接続"), "{text}");
+        assert!(text.contains("wiki"), "{text}");
+        assert!(text.contains("backlinks"), "{text}");
+        assert!(text.contains(&icons::REFRESH.ch.to_string()), "{text}");
+        assert!(
+            !text.contains(&icons::MORE_HORIZ.ch.to_string()),
+            "an unavailable line offers only rerun: {text}"
+        );
+        ui.update();
+    }
+
+    #[test]
+    fn rerunning_an_interpreter_calls_the_provider_again_and_updates_the_display() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/outline()]\n")]);
+        source.set_provider_result("wiki/outline", "old outline", "text/plain");
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        assert!(visible_text().contains("old outline"), "{}", visible_text());
+        assert_eq!(source.provider_calls.borrow().len(), 1);
+
+        source.set_provider_result("wiki/outline", "new outline", "text/plain");
+        click_icon_button(&mut ui, &icons::REFRESH.ch.to_string());
+        ui.update();
+
+        assert_eq!(
+            source.provider_calls.borrow().len(),
+            2,
+            "the rerun icon calls the provider again"
+        );
+        let text = visible_text();
+        assert!(text.contains("new outline"), "{text}");
+        assert!(!text.contains("old outline"), "{text}");
+    }
+
+    #[test]
+    fn editing_the_host_body_waits_for_the_save_to_re_run_its_interpreter_and_cache_keys_include_args()
+     {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks(a: 1)]\n")]);
+        source.set_provider_result("wiki/backlinks", "result", "text/plain");
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        assert_eq!(
+            source.provider_calls.borrow().as_slice(),
+            &[(
+                "wiki/backlinks".to_owned(),
+                "p1".to_owned(),
+                "a: 1".to_owned()
+            )]
+        );
+        let buffer = buffer_of(&state, "p1");
+        let body = buffer.text.get_untracked();
+        let edited = format!("{body}more\n");
+        buffer.text.set(edited.clone());
+        state.on_buffer_change("p1", &edited);
+        ui.update();
+        assert_eq!(
+            source.provider_calls.borrow().len(),
+            1,
+            "typing in the host body must not call the provider on every keystroke"
+        );
+
+        advance_ui(&mut ui, AUTOSAVE_DELAY_MS);
+        assert_eq!(
+            source.provider_calls.borrow().len(),
+            2,
+            "the save changes the page revision and re-runs the provider"
+        );
+        assert_eq!(source.provider_calls.borrow()[1].2, "a: 1");
+
+        let first = EmbedRef::Interpreter {
+            provider: "wiki/backlinks".to_owned(),
+            args: "a: 1".to_owned(),
+        };
+        let second = EmbedRef::Interpreter {
+            provider: "wiki/backlinks".to_owned(),
+            args: "a: 2".to_owned(),
+        };
+        assert_ne!(
+            embed_cache_key(&first),
+            embed_cache_key(&second),
+            "the cache key includes the provider and its args"
+        );
+        let keys = buffer.embeds.get_untracked();
+        assert!(keys.contains_key(&embed_cache_key(&first)));
+    }
+
+    #[test]
+    fn interpreter_display_media_types_are_rendered_without_extra_chrome() {
+        let source = FakeSource::new(&[(
+            "p1",
+            "One",
+            "intro\n\n![demo/plain()]\n\n![demo/json()]\n\n![demo/blob()]\n",
+        )]);
+        source.set_provider_result("demo/plain", "plain text", "text/plain");
+        source.set_provider_result("demo/json", "{\"a\":1}", "application/json");
+        source.set_provider_result("demo/blob", "binary-ish", "application/x-demo");
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let text = visible_text();
+        assert!(text.contains("plain text"), "{text}");
+        assert!(text.contains("{\"a\":1}"), "{text}");
+        assert!(text.contains("binary-ish"), "{text}");
+        assert!(
+            text.contains("application/x-demo"),
+            "an unknown media type is shown with its type name: {text}"
+        );
+        assert!(
+            !text.contains("text/plain"),
+            "no media type for plain: {text}"
+        );
+        assert!(
+            !text.contains("application/json"),
+            "no media type for json: {text}"
+        );
+        ui.update();
+    }
+
+    #[test]
+    fn an_interpreter_re_resolves_when_another_page_changes_or_is_removed() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![wiki/backlinks()]\n"),
+            ("p2", "Two", "other page"),
+        ]);
+        source.set_provider_result("wiki/backlinks", "first", "text/plain");
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        assert!(visible_text().contains("first"), "{}", visible_text());
+        assert_eq!(source.provider_calls.borrow().len(), 1);
+
+        source.set_provider_result("wiki/backlinks", "second", "text/plain");
+        source.external_save("p2", "changed elsewhere");
+        state.refresh_summaries();
+        ui.update();
+        assert_eq!(
+            source.provider_calls.borrow().len(),
+            2,
+            "another page's external update changes the revision list"
+        );
+        assert!(visible_text().contains("second"), "{}", visible_text());
+        assert!(!visible_text().contains("first"), "{}", visible_text());
+
+        source.set_provider_result("wiki/backlinks", "third", "text/plain");
+        source.remove_page("p2");
+        state.refresh_summaries();
+        ui.update();
+        assert_eq!(
+            source.provider_calls.borrow().len(),
+            3,
+            "another page's deletion changes the revision list"
+        );
+        assert!(visible_text().contains("third"), "{}", visible_text());
+    }
+
+    #[test]
+    fn an_interpreter_partial_answer_is_marked() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
+        source.set_provider_result_with_partial(
+            "wiki/backlinks",
+            "partial result",
+            "text/plain",
+            true,
+        );
+        let state = FolioState::new(source.clone(), true);
+        let _ui = mount(state.clone());
+        let text = visible_text();
+        assert!(text.contains("partial result"), "{text}");
+        assert!(text.contains("一部"), "a partial answer is marked: {text}");
+
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
+        source.set_provider_result("wiki/backlinks", "complete", "text/plain");
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let text = visible_text();
+        assert!(
+            !text.contains("一部"),
+            "a complete answer is unmarked: {text}"
+        );
+        ui.update();
+    }
+
+    #[test]
+    fn closing_a_tab_prunes_its_interpreter_reruns() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![wiki/outline()]\n"),
+            ("p2", "Two", "second"),
+        ]);
+        source.set_provider_result("wiki/outline", "outline", "text/plain");
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        click_icon_button(&mut ui, &icons::REFRESH.ch.to_string());
+        ui.update();
+        assert!(
+            state
+                .interpreter_reruns
+                .get_untracked()
+                .keys()
+                .any(|key| key.starts_with("p1\0")),
+            "the rerun counter is recorded for its owner"
+        );
+        state.open_page("p2", "Two", "page");
+        ui.update();
+        state.close_tab_by_id("p1");
+        ui.update();
+        assert!(
+            state
+                .interpreter_reruns
+                .get_untracked()
+                .keys()
+                .all(|key| !key.starts_with("p1\0")),
+            "closing the tab drops its rerun counters"
         );
     }
 }
