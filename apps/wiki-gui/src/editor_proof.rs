@@ -15,9 +15,10 @@
 //! its current behaviour until the rework replaces it.
 
 use crate::folio_theme::{
-    ACCENT, BG, CODE_BG, ELEVATED, HAIRLINE, HAIRLINE_STRONG, MISSING, SURFACE, SURFACE_HOVER,
-    SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED,
+    ACCENT, BG, CODE_BG, DANGER, ELEVATED, HAIRLINE, HAIRLINE_STRONG, MISSING, SURFACE,
+    SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED,
 };
+use crate::source::Conflict;
 use crate::ui::icon;
 use anti_webui::prelude::*;
 use anti_webui_symbols_outlined as icons;
@@ -264,6 +265,7 @@ pub(crate) fn proof_layout(proof: Proof) -> impl IntoView {
                     resolver,
                     opener,
                     sans.as_str(),
+                    EditorOptions::default(),
                 )),
         )
         .child(
@@ -283,6 +285,38 @@ pub(crate) fn proof_layout(proof: Proof) -> impl IntoView {
         )
 }
 
+/// How one editor surface differs from the main body editor. An embedded
+/// target is edited with its own view handles and a depth one level deeper;
+/// a snippet is shown and edited as plain monospace text.
+#[derive(Clone)]
+pub(crate) struct EditorOptions {
+    /// The depth of an embed directly in this editor's body. The main body
+    /// starts at 1; an embed at depth 1 starts its own body at depth 2.
+    pub(crate) base_depth: usize,
+    /// The occurrence path of this editor, used to give each embedded view its
+    /// own editor handles without colliding with another occurrence.
+    pub(crate) path: String,
+    /// A snippet: plain monospace editing without wiki decorations.
+    pub(crate) code: bool,
+    /// Where Escape returns focus, when this editor is an embedded target.
+    pub(crate) return_focus: Option<NodeRef>,
+    /// An embedded target keeps rendering its blocks while it is not focused:
+    /// its initial caret must not turn a whole-document embed back into source.
+    pub(crate) caret_source_needs_focus: bool,
+}
+
+impl Default for EditorOptions {
+    fn default() -> Self {
+        Self {
+            base_depth: 1,
+            path: String::new(),
+            code: false,
+            return_focus: None,
+            caret_source_needs_focus: false,
+        }
+    }
+}
+
 /// The wiki editor shared by the proof and the reworked shell.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn editor_view(
@@ -294,43 +328,76 @@ pub(crate) fn editor_view(
     embeds: Rc<dyn EmbedResolver>,
     links: LinkOpener,
     sans: &str,
+    options: EditorOptions,
 ) -> TextEditor {
+    let base_depth = options.base_depth;
+    let path = options.path;
+    let code = options.code;
+    let return_focus = options.return_focus;
+    let caret_source_needs_focus = options.caret_source_needs_focus;
     let focus = CellFocus::new();
     let click_links = links.clone();
-    text_editor()
+    let (body_font, body_size, body_height) = if code {
+        (super::fonts().1.clone(), 13.5_f32, 1.55_f32)
+    } else {
+        (sans.to_owned(), 16.0_f32, 1.65_f32)
+    };
+    let mut editor_widget = text_editor()
         .value(source)
         .editor_ref(editor)
         .node_ref(host)
-        .font_family(sans)
-        .text_size(16.0_f32)
+        .font_family(body_font.as_str())
+        .text_size(body_size)
         .text_color(TEXT)
-        .line_height(LineHeight::Relative(1.65_f32))
-        .w_full()
-        .decorate(move |cx| {
-            decorate_rows(
-                cx,
-                editor,
-                cells.clone(),
-                titles.clone(),
-                embeds.clone(),
-                focus.clone(),
-            )
-        })
-        // A plain click opens the link in the current tab; the primary modifier
-        // (Ctrl/Cmd) opens a background tab. The editor still places the caret.
-        //
-        // There is deliberately no middle-click binding: the editor handles a
-        // middle press itself by pasting the X11 primary selection, before any
-        // listener runs, and that built-in cannot be suppressed from here. A
-        // middle-click navigation would therefore paste into the body as a side
-        // effect, so middle click is left alone.
-        .on_click(move |event| {
-            let Some(target) = link_at_click(editor, event) else {
-                return;
-            };
-            click_links(&target, link_gesture(event.modifiers));
-        })
-        .on_key_down(move |event| auto_surround(editor, host, event))
+        .line_height(LineHeight::Relative(body_height))
+        .w_full();
+    if !code {
+        let decorate_path = path.clone();
+        editor_widget = editor_widget
+            .decorate(move |cx| {
+                decorate_rows(
+                    cx,
+                    editor,
+                    cells.clone(),
+                    titles.clone(),
+                    embeds.clone(),
+                    focus.clone(),
+                    base_depth,
+                    decorate_path.clone(),
+                    host,
+                    caret_source_needs_focus,
+                )
+            })
+            // A plain click opens the link in the current tab; the primary modifier
+            // (Ctrl/Cmd) opens a background tab. The editor still places the caret.
+            //
+            // There is deliberately no middle-click binding: the editor handles a
+            // middle press itself by pasting the X11 primary selection, before any
+            // listener runs, and that built-in cannot be suppressed from here. A
+            // middle-click navigation would therefore paste into the body as a side
+            // effect, so middle click is left alone.
+            .on_click(move |event| {
+                let Some(target) = link_at_click(editor, event) else {
+                    return;
+                };
+                click_links(&target, link_gesture(event.modifiers));
+            });
+    }
+    editor_widget.on_key_down(move |event| {
+        if event.is_default_prevented() {
+            return;
+        }
+        if event.key == Key::Named(NamedKey::Escape)
+            && let Some(target) = return_focus
+        {
+            event.prevent_default();
+            target.focus();
+            return;
+        }
+        if !code {
+            auto_surround(editor, host, event);
+        }
+    })
 }
 
 /// The link target under a pointer event, from the current text.
@@ -384,6 +451,7 @@ fn auto_surround(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) {
     editor.replace_and_select(range, &replacement, caret, caret);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decorate_rows(
     cx: &DecorateContext,
     editor: EditorRef,
@@ -391,9 +459,18 @@ fn decorate_rows(
     titles: TitleSet,
     embeds: Rc<dyn EmbedResolver>,
     focus: CellFocus,
+    base_depth: usize,
+    path: String,
+    parent_host: NodeRef,
+    caret_source_needs_focus: bool,
 ) -> Vec<Row> {
     let line_count = cx.line_count();
-    let caret_line = cx.line_of(cx.focus);
+    let focused = anti_webui::core::tree::with_doc(|d| d.state.focused) == parent_host.get();
+    let caret_line = if caret_source_needs_focus && !focused {
+        usize::MAX
+    } else {
+        cx.line_of(cx.focus)
+    };
     let selection = cx.selection();
     let mono = super::fonts().1.as_str();
     let mut looks: Vec<LineLook> = vec![LineLook::default(); line_count];
@@ -691,12 +768,22 @@ fn decorate_rows(
             };
             let covered = (block.end_line - block.start_line + 1).min(line_count - line);
             let request = embed_ref(embed);
-            let state = embeds.resolve(&request, 1);
+            let depth = base_depth;
+            let state = embeds.resolve(&request, depth);
             let source_text = cx.text[block.start..block.end]
                 .trim_end_matches('\n')
                 .to_owned();
-            let widget =
-                embed_block_widget(block.start, request, state, 1, source_text, embeds.clone());
+            let occurrence = format!("{path}/{}", block.start);
+            let widget = embed_block_widget(
+                block.start,
+                request,
+                state,
+                depth,
+                source_text,
+                embeds.clone(),
+                occurrence,
+                parent_host,
+            );
             rows.push(Row::Block {
                 lines: covered,
                 style: Some(Rc::new(Style::default().py(4.0_f32))),
@@ -838,6 +925,31 @@ pub(crate) enum EmbedState {
     Unresolved,
 }
 
+/// The view handles for editing one embedded target in place. The target's
+/// text is the shared `source` signal; `editor`, `host` and `cells` belong to
+/// this occurrence only, so the same target can also be open in a tab or in
+/// another embed without sharing editor state.
+pub(crate) struct EmbedEdit {
+    pub(crate) source: Signal<String>,
+    pub(crate) editor: EditorRef,
+    pub(crate) host: NodeRef,
+    pub(crate) cells: Rc<RefCell<Vec<NodeRef>>>,
+    pub(crate) titles: TitleSet,
+    pub(crate) embeds: Rc<dyn EmbedResolver>,
+    pub(crate) links: LinkOpener,
+    pub(crate) on_change: Rc<dyn Fn(&str)>,
+    /// The target buffer's own save failure, shown inside the embed so it is
+    /// never confused with the host page's error.
+    pub(crate) save_error: Signal<Option<String>>,
+    /// The target buffer's revision conflict, shown inside the embed with the
+    /// same two explicit actions as the page-level notice.
+    pub(crate) conflict: Signal<Option<Conflict>>,
+    /// The explicit conflict actions, wired to the target buffer's reload and
+    /// overwrite paths.
+    pub(crate) reload: Rc<dyn Fn()>,
+    pub(crate) resume: Rc<dyn Fn()>,
+}
+
 /// Resolves embed targets for the decorator.
 ///
 /// `resolve` runs on every decoration, so an implementation must answer from
@@ -848,6 +960,18 @@ pub(crate) trait EmbedResolver {
 
     /// Opens resolved content in the shell. The default does nothing.
     fn open(&self, _id: &str, _title: &str, _kind: &str) {}
+
+    /// Whether a depth 1–2 target can be edited in place right now.
+    fn is_editable(&self, _embed: &EmbedRef, _id: &str, _depth: usize) -> bool {
+        false
+    }
+
+    /// The editing view of a depth 1–2 target, or `None` for a read-only
+    /// preview. `path` identifies this occurrence, so each embed in the
+    /// document gets its own view handles over the shared buffer.
+    fn edit(&self, _embed: &EmbedRef, _id: &str, _depth: usize, _path: &str) -> Option<EmbedEdit> {
+        None
+    }
 }
 
 /// An in-memory resolver: the proof fills it directly, the shell backs it with a
@@ -887,6 +1011,13 @@ impl EmbedResolver for StaticEmbedResolver {
             .borrow_mut()
             .push((id.to_owned(), title.to_owned(), kind.to_owned()));
     }
+}
+
+/// Whether an embed names a fragment of a page (`![[id#heading]]`). Fragment
+/// embeds stay read-only: editing them in place would silently edit the whole
+/// page instead of the named section.
+pub(crate) fn embed_has_fragment(embed: &EmbedRef) -> bool {
+    matches!(embed, EmbedRef::Page(target) if target.fragment.is_some())
 }
 
 /// The cache key of an embed, shared by the decorator's resolver and the shell's prefetch.
@@ -989,6 +1120,7 @@ fn embed_fallback_title(embed: &EmbedRef) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn embed_block_widget(
     start: usize,
     embed: EmbedRef,
@@ -996,10 +1128,36 @@ fn embed_block_widget(
     depth: usize,
     source_text: String,
     resolver: Rc<dyn EmbedResolver>,
+    path: String,
+    parent_host: NodeRef,
 ) -> Widget {
-    let key = hash_of(&format!("embed {start} {depth} {state:?} {source_text}"));
+    // An editable target keeps its widget across saves: its body comes from
+    // the shared buffer, not from the resolved copy, so rebuilding would only
+    // drop the editor's focus and selection. The cap's identity still takes
+    // part in the key so a rename or a deletion rebuilds it.
+    let editable = matches!(
+        &state,
+        EmbedState::Resolved(content)
+            if !content.id.is_empty() && resolver.is_editable(&embed, &content.id, depth)
+    );
+    let state_key = match (&state, editable) {
+        (EmbedState::Resolved(content), true) => format!(
+            "{:?}:{:?}:{:?}:{:?}",
+            content.id, content.title, content.kind, content.language
+        ),
+        _ => format!("{state:?}"),
+    };
+    let key = hash_of(&format!("embed {start} {depth} {state_key} {source_text}"));
     Widget::new(key, move || {
-        embed_block_view(&embed, &state, depth, &source_text, resolver.clone())
+        embed_block_view(
+            &embed,
+            &state,
+            depth,
+            &source_text,
+            resolver.clone(),
+            path.clone(),
+            parent_host,
+        )
     })
 }
 
@@ -1011,11 +1169,20 @@ fn embed_block_view(
     depth: usize,
     source_text: &str,
     resolver: Rc<dyn EmbedResolver>,
+    path: String,
+    parent_host: NodeRef,
 ) -> View {
     let EmbedState::Resolved(content) = state else {
         return unresolved_embed_view(embed, source_text);
     };
     let content = content.clone();
+    // A fragment embed is read-only like depth 3: the preview shows the page
+    // but offers no in-place editor, and its nested embeds fall back to links.
+    let depth = if embed_has_fragment(embed) {
+        depth.max(3)
+    } else {
+        depth
+    };
     let collapsed = signal(false);
     let menu = signal(false);
     let cap = embed_cap(
@@ -1027,13 +1194,22 @@ fn embed_block_view(
         source_text,
         resolver.clone(),
     );
+    let body_embed = embed.clone();
     let body_content = content.clone();
     let body_resolver = resolver.clone();
+    let body_path = path;
     let body = dyn_view(move || {
         if collapsed.get() {
             div().into_view()
         } else {
-            embed_body_view(body_content.clone(), depth, body_resolver.clone())
+            embed_body_view(
+                &body_embed,
+                body_content.clone(),
+                depth,
+                body_resolver.clone(),
+                body_path.clone(),
+                parent_host,
+            )
         }
     });
     div()
@@ -1075,7 +1251,8 @@ fn embed_cap(
     } else {
         String::new()
     };
-    // Depth 3 is read-only: it stays quiet until in-place editing arrives.
+    // Depth 3 is read-only by design (D-34/D-56): only in-place editing at
+    // depth 1–2 exists, so depth 3 keeps the quiet open-only cap.
     let read_only = depth >= 3;
     let title_color = if read_only { TEXT_MUTED } else { TEXT };
     let toggle = if read_only {
@@ -1263,15 +1440,88 @@ fn embed_menu_item(label: &str, sans: &str, action: impl Fn() + 'static) -> Div 
         )
 }
 
-/// The preview of the referenced body. Nested embeds are drawn with a left guide
-/// line; depth 4 and beyond fall back to a link instead of a block.
-fn embed_body_view(content: EmbedContent, depth: usize, resolver: Rc<dyn EmbedResolver>) -> View {
+/// The referenced body. At depth 1–2 a resolved target is an editor bound to
+/// its own buffer; otherwise it is a read-only preview. Nested embeds are drawn
+/// with a left guide line; depth 4 and beyond fall back to a link instead of a
+/// block.
+fn embed_body_view(
+    embed: &EmbedRef,
+    content: EmbedContent,
+    depth: usize,
+    resolver: Rc<dyn EmbedResolver>,
+    path: String,
+    parent_host: NodeRef,
+) -> View {
     let (sans, mono) = super::fonts();
+    let code = content.kind == "snippet" || !content.language.trim().is_empty();
+    if depth <= 2
+        && !content.id.is_empty()
+        && !embed_has_fragment(embed)
+        && let Some(edit) = resolver.edit(embed, &content.id, depth, &path)
+    {
+        let EmbedEdit {
+            source,
+            editor,
+            host,
+            cells,
+            titles,
+            embeds,
+            links,
+            on_change,
+            save_error,
+            conflict,
+            reload,
+            resume,
+        } = edit;
+        let error_sans = sans.clone();
+        let widget = editor_view(
+            source,
+            editor,
+            host,
+            cells,
+            titles,
+            embeds,
+            links,
+            sans.as_str(),
+            EditorOptions {
+                base_depth: depth + 1,
+                path,
+                code,
+                return_focus: Some(parent_host),
+                caret_source_needs_focus: true,
+            },
+        )
+        .read_only(false)
+        .on_change(move |text| on_change(text));
+        let error_view = dyn_view(move || match save_error.get() {
+            Some(message) => text(message)
+                .font_family(error_sans.as_str())
+                .text_size(12.0_f32)
+                .text_color(DANGER)
+                .mt(6.0_f32)
+                .into_view(),
+            None => div().into_view(),
+        });
+        let conflict_view = dyn_view(move || match conflict.get() {
+            Some(conflict) => embed_conflict_notice(&conflict, reload.clone(), resume.clone()),
+            None => div().into_view(),
+        });
+        return div()
+            .w_full()
+            .bg(CODE_BG)
+            .rounded_b(10.0_f32)
+            .px(16.0_f32)
+            .pt(8.0_f32)
+            .pb(12.0_f32)
+            .child(widget)
+            .child(conflict_view)
+            .child(error_view)
+            .into_view();
+    }
     if content.body.trim().is_empty() {
         return div().into_view();
     }
     let body = content.body.clone();
-    let code = !content.language.trim().is_empty();
     let document = parse_document(&body).ok();
     let lines: Vec<String> = body.lines().map(str::to_owned).collect();
     let mut block_at: Vec<Option<usize>> = vec![None; lines.len()];
@@ -1319,6 +1569,8 @@ fn embed_body_view(content: EmbedContent, depth: usize, resolver: Rc<dyn EmbedRe
                             nested_depth,
                             &source_text,
                             resolver.clone(),
+                            format!("{path}/{}", block.start),
+                            parent_host,
                         ))
                         .into_view()
                 };
@@ -1337,6 +1589,69 @@ fn embed_body_view(content: EmbedContent, depth: usize, resolver: Rc<dyn EmbedRe
         line += 1;
     }
     column.into_view()
+}
+
+/// The embed-local revision-conflict notice. It reuses the page notice's copy
+/// and the same two explicit actions, without a danger color: the server
+/// answered, so this is a conflict, not a failure.
+fn embed_conflict_notice(conflict: &Conflict, reload: Rc<dyn Fn()>, resume: Rc<dyn Fn()>) -> View {
+    let sans = super::fonts().0.clone();
+    let fields = conflict
+        .fields
+        .iter()
+        .map(|field| field.label())
+        .collect::<Vec<_>>()
+        .join("・");
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(8.0_f32)
+        .mt(6.0_f32)
+        .px(8.0_f32)
+        .py(4.0_f32)
+        .rounded(6.0_f32)
+        .bg(SURFACE)
+        .child(
+            text("別の端末で更新されました（解決はノードアプリ）")
+                .font_family(sans.as_str())
+                .text_size(12.0_f32)
+                .text_color(TEXT_MUTED),
+        );
+    if !fields.is_empty() {
+        row = row.child(
+            text(format!("競合: {fields}"))
+                .font_family(sans.as_str())
+                .text_size(12.0_f32)
+                .text_color(TEXT_FAINT),
+        );
+    }
+    row.child(embed_conflict_action("読み直す", move || reload()))
+        .child(embed_conflict_action(
+            "この端末の下書きで上書き",
+            move || resume(),
+        ))
+        .into_view()
+}
+
+fn embed_conflict_action(label: &str, click: impl Fn() + 'static) -> Div {
+    let sans = super::fonts().0.clone();
+    div()
+        .h(28.0_f32)
+        .px(8.0_f32)
+        .rounded(5.0_f32)
+        .flex()
+        .items_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .on_click(move |_| click())
+        .child(
+            text(label.to_owned())
+                .font_family(sans.as_str())
+                .text_size(12.0_f32)
+                .text_color(TEXT_MUTED),
+        )
 }
 
 /// The depth fallback: a normal link, with a quiet icon showing it came from an embed.
@@ -1365,6 +1680,7 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
         } else {
             CursorIcon::Pointer
         })
+        .focusable()
         .on_click(move |event| {
             event.stop_propagation();
             if !id.is_empty() {
