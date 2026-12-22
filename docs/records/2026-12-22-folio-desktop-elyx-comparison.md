@@ -21,7 +21,7 @@ Folio Desktop の新シェル（`--folio-shell`）と Elyx モック（[mockups/
 
 | 画面（モック） | 一致した点 | 残った差分と理由 |
 |---|---|---|
-| `editor.elyx` | 常設クロームなし、800px 本文、44px 上端予約、タイトル 30px、上余白 56px、本文 15px / 1.75、見出し h1–h3、表セル 13px `text-muted`、リンク色、コードブロック、接続点、上端帯、タブ寸法、幅広画像ブレイクアウト | 箇条書きガター/折りたたみ・タスクリスト・インデントガイドは別 worktree で実装中（本記録時点で未マージ）。フォントは Regular 1ウェイトのみで SemiBold は合成。 |
+| `editor.elyx` | 常設クロームなし、800px 本文、44px 上端予約、タイトル 30px、上余白 56px、本文 15px / 1.75、見出し h1–h3、表セル 13px `text-muted`、リンク色、コードブロック、接続点、上端帯、タブ寸法、幅広画像ブレイクアウト、箇条書きガター/折りたたみ・タスクリスト・インデントガイド（b2c20c9 で追加） | 箇条書きガター/折りたたみ・タスクリスト・インデントガイドは実装済み（制限付き: 折り返し行は最初の視覚行のみ、PageUp/PageDown は隠れ行をスキップしない、Code/Table/Embed を子に含む項目は fold 不可、埋め込み内は fold なし、ヒットエリア 16/18px、省略記号は非編集ウィジェット。詳細は[記録](2026-12-22-folio-desktop-list-controls.md)）。フォントは Regular 1ウェイトのみで SemiBold は合成。 |
 | `embed.elyx` | キャップ・下端の閉じ線・深さ1–4、snippet キャップ高さ 30・言語ラベル・行番号・コピー＋`⋯`、フォーカス枠と完了チェック、メニュー「編集」「ページで開く」 | 「リンク解除」は未実装（要件 §5.3 の2択確認、独立 Content の作成、本文参照の置換と undo／保存連携が必要）。フォーカス時の `Ctrl+E` キーヒントはキー処理を配線しないヒントは誤誘導になるため非表示。snippet のシンタックスハイライトなし。入れ子キャップは 40px。埋め込み本文色はモック間で不一致（下記）。 |
 | `attachments.elyx` | インライン画像、クリックで全画面ライトボックス、ホバー時のファイル名、未到着表示、ドラッグ＆ドロップ挿入、幅広画像のブレイクアウト | `Ctrl+V` の画像不可（AntiWebUI のクリップボードがテキストのみ）。生 `image/*` MIME ドロップ未配線。SVG の width/height なし。node backend 添付未対応。添付キャッシュはメモリのみ。ドロップ中オーバーレイ「離すと挿入」なし（AntiWebUI に外部ドラッグ中の状態通知が無い）。ライトボックスの Esc キーチップなし。スクリム濃度差。 |
 | `home.elyx` | 一時タブ、6列カードグリッド、タイトル・抜粋・空ページ、並び替え3ボタン、ヘッダのアイコン | カードサムネイル未設定（`Summary` からページ→画像の対応が取れない）。カードのフェードは `home.elyx` と `links.elyx` で値が異なるため `links` 側に統一。 |
@@ -39,7 +39,7 @@ Folio Desktop の新シェル（`--folio-shell`）と Elyx モック（[mockups/
 - 埋め込みの「リンク解除」は未実装。要件 §5.3 の2択確認、独立 Content の作成、本文参照の置換と undo／保存連携が必要。埋め込みメニューは「編集」「ページで開く」。
 - 埋め込みフォーカス時の `Ctrl+E` キーヒントは未実装。キー処理を配線しないヒントは誤誘導になるため表示しない。
 - 未作成リンクの破線下線は、AntiWebUI の `LineLook` が bool underline のみで破線を持たないため実線下線で代替。
-- 箇条書きガター/折りたたみ・タスクリスト・インデントガイドは別 worktree で実装中で、本記録時点では未マージ。タスクリストは FR-32 Should、箇条書き fold は design の W-11 完了条件に明記なし。
+- 箇条書きガター/折りたたみ・タスクリスト・インデントガイドは b2c20c9（マージ 313cfbf）で実装済み（制限付き）。タスクリストは FR-32 Should、箇条書き fold は design の W-11 完了条件に明記なし。残制限は[記録](2026-12-22-folio-desktop-list-controls.md)を参照。
 - パレット/カレンダーのスクリムは、モーダル中に背面の top bar を操作させない安全上の理由で全画面のまま（モックは top 44px から）。スクリム濃度もモックと差。
 - パレット空入力は先頭20件に上限（Frecency 順）。今日のページが上位一覧にあるときは末尾のデイリー行を隠す（重複回避）。design 本文／モックは常時末尾。理由は性能と重複回避。
 - デイリーの属性／テンプレートは暫定、設定コマンドは暫定（既存記載）。
@@ -61,7 +61,7 @@ Folio Desktop の新シェル（`--folio-shell`）と Elyx モック（[mockups/
 
 ## 6. 確認
 
-- `nix develop --command cargo nextest run -p harmion-wiki-gui -p harmion-wiki-server -p harmion-wiki-core --locked` は 440 passed / 1 skipped（gui 260、server 80、core 100）。
+- `nix develop --command cargo nextest run -p harmion-wiki-gui -p harmion-wiki-server -p harmion-wiki-core --locked` は 440 passed / 1 skipped（gui 260、server 80、core 100）。追記: 箇条書きガター等の追加後は 468 passed / 1 skipped（gui 277、server 80、core 111）。
 - `perl scripts/check-doc-links.pl` でリンク切れが無いことを確認した。
 
 ## 7. 参照
