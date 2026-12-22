@@ -5,6 +5,7 @@
 //! M1/M3 adds persistence and the `status`, `create_page`, `create_snippet`,
 //! `convert_fence`, `delete`, `transclude`, `export` and `conflicts` methods.
 
+mod attachments;
 mod auth;
 mod backend;
 mod error;

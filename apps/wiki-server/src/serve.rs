@@ -1,4 +1,6 @@
 use super::*;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 
 pub(super) fn serve(
     path: &Path,
@@ -192,10 +194,10 @@ pub(super) fn stop_on_signal(stop: Arc<AtomicBool>, socket: PathBuf) {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Request {
-    id: u64,
-    method: String,
+    pub(crate) id: u64,
+    pub(crate) method: String,
     #[serde(default)]
-    params: Value,
+    pub(crate) params: Value,
 }
 
 pub(super) fn handle_client(
@@ -210,10 +212,13 @@ pub(super) fn handle_client(
         if reader.read_line(&mut line)? == 0 {
             break;
         }
-        if line.len() > 2 * 1024 * 1024 {
+        // A 10 MiB attachment is about 13.3 MiB as base64 plus the JSON
+        // envelope. The old 2 MiB line cap could not carry one at all.
+        const MAX_REQUEST_LINE: usize = 16 * 1024 * 1024;
+        if line.len() > MAX_REQUEST_LINE {
             let response = json!({
                 "id": null,
-                "error": { "code": 413, "message": "request line exceeds 2 MiB" }
+                "error": { "code": 413, "message": "request line exceeds 16 MiB" }
             });
             let mut bytes = serde_json::to_vec(&response).expect("response serializes");
             bytes.push(b'\n');
@@ -397,6 +402,46 @@ pub(super) fn dispatch_result(
             let mut state = state.lock().expect("state lock");
             let content = state.delete_with_rev(&id, rev)?;
             Ok(json!({ "deleted": true, "id": id, "content": content }))
+        }
+        "attachment_put" => {
+            let name = required_str(params, "name")?;
+            let media_type = required_str(params, "media_type")?;
+            let data = required_str(params, "data")?;
+            let width = optional_u64(params, "width")?;
+            let height = optional_u64(params, "height")?;
+            let bytes = BASE64
+                .decode(data.as_bytes())
+                .map_err(|error| RpcError::bad_request(format!("invalid base64 data: {error}")))?;
+            let mut state = state.lock().expect("state lock");
+            Ok(serde_json::to_value(state.attachment_put(
+                &name,
+                &media_type,
+                &bytes,
+                width,
+                height,
+            )?)
+            .expect("content serializes"))
+        }
+        "attachment_get" => {
+            let id = required_str(params, "id")?;
+            let state = state.lock().expect("state lock");
+            let content = state.open(&id)?;
+            let bytes = state.attachment_get(&id)?;
+            let attr = |key: &str| {
+                content
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.namespace == "attachment" && attribute.key == key)
+                    .map(|attribute| attribute.value.clone())
+            };
+            Ok(json!({
+                "id": id,
+                "hash": attr("hash"),
+                "name": attr("name"),
+                "media_type": attr("media_type"),
+                "size": bytes.len(),
+                "data": BASE64.encode(&bytes),
+            }))
         }
         "transclude" => {
             let id = required_str(params, "id")?;

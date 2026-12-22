@@ -2029,9 +2029,11 @@ dependencies = [
  "anti-webui",
  "anti-webui-markdown",
  "anti-webui-symbols-outlined",
+ "base64 0.22.1",
  "harmion-wiki-core",
  "serde",
  "serde_json",
+ "sha2",
  "time",
 ]
 

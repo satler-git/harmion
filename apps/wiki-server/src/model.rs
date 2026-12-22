@@ -9,6 +9,31 @@
 //! payloads that lack it read as an empty string.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// One Content attribute in the wire shape shared with the node App API.
+/// `value` is arbitrary JSON so new namespaces and value shapes survive a
+/// local store round trip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Attribute {
+    pub namespace: String,
+    pub key: String,
+    pub value: Value,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Attribute {
+    pub fn new(namespace: &str, key: &str, value: Value) -> Self {
+        Self {
+            namespace: namespace.to_owned(),
+            key: key.to_owned(),
+            value,
+            extra: BTreeMap::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Content {
@@ -27,6 +52,12 @@ pub struct Content {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<Attribute>,
+    /// Unknown top-level fields are kept so a newer writer's payload is not
+    /// silently stripped by this store version.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
     pub rev: u64,
     pub created: String,
     pub updated_at: i64,
@@ -45,6 +76,8 @@ impl Content {
             kinds: vec!["wiki".to_owned()],
             tags: Vec::new(),
             aliases: Vec::new(),
+            attributes: Vec::new(),
+            extra: BTreeMap::new(),
             rev: 1,
             created: "2026-10-02".to_owned(),
             updated_at: 0,
@@ -69,6 +102,16 @@ impl Content {
             + self.kinds.iter().map(String::len).sum::<usize>()
             + self.tags.iter().map(String::len).sum::<usize>()
             + self.aliases.iter().map(String::len).sum::<usize>()
+            + self
+                .attributes
+                .iter()
+                .map(|attribute| {
+                    attribute.namespace.len()
+                        + attribute.key.len()
+                        + attribute.value.to_string().len()
+                        + 32
+                })
+                .sum::<usize>()
             + self.created.len()
             + self.updated_label.len()
             + 128
@@ -88,6 +131,8 @@ pub struct Summary {
     pub tags: Vec<String>,
     #[serde(default)]
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<Attribute>,
     pub rev: u64,
     /// Copied from `Content` for the same-title chooser's
     /// `(created, id)` order (design.md §9 / D-58).
@@ -114,6 +159,7 @@ impl From<&Content> for Summary {
             kinds: content.kinds.clone(),
             tags: content.tags.clone(),
             aliases: content.aliases.clone(),
+            attributes: content.attributes.clone(),
             rev: content.rev,
             created: content.created.clone(),
             updated_label: content.updated_label.clone(),
@@ -228,6 +274,48 @@ pub fn with_wiki_kind(kinds: impl IntoIterator<Item = String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn content_attributes_and_unknown_fields_survive_a_round_trip() {
+        let old = json!({
+            "id": "p1",
+            "type": "page",
+            "title": "Old",
+            "body": "body",
+            "rev": 1,
+            "created": "2026-10-02",
+            "updated_at": 0,
+            "updated_label": ""
+        });
+        let content: Content = serde_json::from_value(old).expect("old payload parses");
+        assert!(content.attributes.is_empty());
+        assert!(content.extra.is_empty());
+
+        let payload = json!({
+            "id": "p2",
+            "type": "page",
+            "title": "New",
+            "body": "body",
+            "attributes": [
+                {"namespace": "attachment", "key": "name", "value": "a.png", "future": 1},
+                {"namespace": "future", "key": "value", "value": {"nested": [1, 2]}}
+            ],
+            "unknown_top_level": {"kept": true},
+            "rev": 1,
+            "created": "2026-10-02",
+            "updated_at": 0,
+            "updated_label": ""
+        });
+        let content: Content = serde_json::from_value(payload).expect("new payload parses");
+        assert_eq!(content.attributes.len(), 2);
+        assert_eq!(content.extra["unknown_top_level"]["kept"], json!(true));
+        let encoded = serde_json::to_value(&content).expect("content serializes");
+        assert_eq!(encoded["attributes"][0]["future"], json!(1));
+        assert_eq!(encoded["unknown_top_level"]["kept"], json!(true));
+        let summary = serde_json::to_value(Summary::from(&content)).expect("summary serializes");
+        assert_eq!(summary["attributes"][1]["value"]["nested"], json!([1, 2]));
+    }
 
     #[test]
     fn summary_carries_the_content_creation_time() {

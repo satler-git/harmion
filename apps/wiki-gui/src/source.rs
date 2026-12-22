@@ -16,6 +16,45 @@ use std::time::Duration;
 
 pub(crate) const DEFAULT_SOCKET: &str = "/tmp/harmion-wiki-m0.sock";
 
+/// One Content attribute in the wire shape shared with the node App API.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub(crate) struct Attribute {
+    #[serde(default)]
+    pub(crate) namespace: String,
+    #[serde(default)]
+    pub(crate) key: String,
+    #[serde(default)]
+    pub(crate) value: Value,
+    /// Unknown fields from a newer writer are kept on round trip.
+    #[serde(default, flatten)]
+    pub(crate) extra: BTreeMap<String, Value>,
+}
+
+/// Reads one attribute value from an attribute list.
+pub(crate) fn attribute<'a>(
+    attributes: &'a [Attribute],
+    namespace: &str,
+    key: &str,
+) -> Option<&'a Value> {
+    attributes
+        .iter()
+        .find(|attribute| attribute.namespace == namespace && attribute.key == key)
+        .map(|attribute| &attribute.value)
+}
+
+/// Reads a string-valued attribute (numbers are rendered as their text).
+pub(crate) fn attribute_string(
+    attributes: &[Attribute],
+    namespace: &str,
+    key: &str,
+) -> Option<String> {
+    match attribute(attributes, namespace, key)? {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Summary {
     pub(crate) id: String,
@@ -32,6 +71,8 @@ pub(crate) struct Summary {
     pub(crate) tags: Vec<String>,
     #[serde(default)]
     pub(crate) aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) attributes: Vec<Attribute>,
     #[serde(default)]
     pub(crate) rev: u64,
     /// Copied from `Content`. The same-title chooser orders by
@@ -121,6 +162,8 @@ pub(crate) struct Content {
     pub(crate) tags: Vec<String>,
     #[serde(default)]
     pub(crate) aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) attributes: Vec<Attribute>,
     #[serde(default)]
     pub(crate) rev: u64,
     #[serde(default)]
@@ -142,6 +185,7 @@ impl From<&Content> for Summary {
             kinds: content.kinds.clone(),
             tags: content.tags.clone(),
             aliases: content.aliases.clone(),
+            attributes: content.attributes.clone(),
             rev: content.rev,
             created: content.created.clone(),
             updated_label: content.updated_label.clone(),
@@ -290,6 +334,14 @@ pub(crate) fn summary_kind(summary: &Summary) -> String {
 
 pub(crate) fn socket_path() -> String {
     std::env::var("WIKI_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET.to_owned())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// One field a revision conflict covers, in the server's vocabulary
@@ -494,8 +546,11 @@ impl RpcFailure {
 }
 
 fn rpc_detailed(method: &str, params: Value) -> Result<Value, RpcFailure> {
-    let path = socket_path();
-    let mut stream = UnixStream::connect(&path)
+    rpc_detailed_at(&socket_path(), method, params)
+}
+
+fn rpc_detailed_at(path: &str, method: &str, params: Value) -> Result<Value, RpcFailure> {
+    let mut stream = UnixStream::connect(path)
         .map_err(|error| RpcFailure::unhealthy(format!("connect {path}: {error}")))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -645,6 +700,12 @@ pub(crate) trait WikiSource {
     fn search(&self, query: &str) -> Result<Vec<Summary>, String>;
     fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, SourceError>;
     fn create_page(&self, title: &str, body: &str) -> Result<Content, String>;
+    /// Stores an attachment original and returns its `kind=attachment` Content.
+    fn attachment_put(&self, name: &str, media_type: &str, bytes: &[u8])
+    -> Result<Content, String>;
+    /// Reads the original bytes for an attachment Content and verifies them
+    /// against the Content's `attachment.hash`.
+    fn attachment_get(&self, id: &str, hash: &str) -> Result<Vec<u8>, String>;
     /// Renames a page through `update_meta`, checked against `rev`. The body is
     /// untouched; the returned `Content` carries the new revision.
     fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError>;
@@ -673,6 +734,11 @@ pub(crate) trait WikiSource {
 pub(crate) struct LocalSource {
     snapshot: bool,
     cache: RefCell<CacheFile>,
+    /// Attachment originals already fetched in this process, keyed by their
+    /// verified SHA-256. The server owns the durable CAS; the GUI verifies the
+    /// bytes against the Content's hash before caching them.
+    attachment_cache: RefCell<BTreeMap<String, Vec<u8>>>,
+    socket: String,
     status: Cell<Source>,
     boot_error: RefCell<Option<String>>,
 }
@@ -704,6 +770,8 @@ impl LocalSource {
         Self {
             snapshot,
             cache: RefCell::new(cached),
+            attachment_cache: RefCell::new(BTreeMap::new()),
+            socket,
             status: Cell::new(status),
             boot_error: RefCell::new(boot_error),
         }
@@ -953,6 +1021,73 @@ impl WikiSource for LocalSource {
         })?;
         self.remember(&content);
         Ok(content)
+    }
+
+    fn attachment_put(
+        &self,
+        name: &str,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> Result<Content, String> {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let value = match rpc_detailed(
+            "attachment_put",
+            json!({
+                "name": name,
+                "media_type": media_type,
+                "data": data,
+            }),
+        ) {
+            Ok(value) => value,
+            Err(failure) => {
+                let message = self.note_rpc_failure(&failure, "添付を保存できません");
+                return Err(message);
+            }
+        };
+        self.mark_connected();
+        let content = serde_json::from_value::<Content>(value).map_err(|error| {
+            let message = format!("attachment_put の解釈に失敗: {error}");
+            self.note_failure(&message);
+            message
+        })?;
+        if let Some(hash) = attribute_string(&content.attributes, "attachment", "hash")
+            && sha256_hex(bytes) == hash
+        {
+            self.attachment_cache
+                .borrow_mut()
+                .insert(hash, bytes.to_vec());
+        }
+        self.remember(&content);
+        Ok(content)
+    }
+
+    fn attachment_get(&self, id: &str, hash: &str) -> Result<Vec<u8>, String> {
+        if let Some(bytes) = self.attachment_cache.borrow().get(hash).cloned() {
+            return Ok(bytes);
+        }
+        let value = match rpc_detailed_at(&self.socket, "attachment_get", json!({ "id": id })) {
+            Ok(value) => value,
+            Err(failure) => {
+                return Err(self.note_rpc_failure(&failure, "添付を取得できません"));
+            }
+        };
+        self.mark_connected();
+        use base64::Engine as _;
+        let data = value
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "添付の応答に data がありません。".to_owned())?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data.as_bytes())
+            .map_err(|error| format!("添付の base64 を解釈できません: {error}"))?;
+        if sha256_hex(&bytes) != hash {
+            return Err("添付の hash が一致しません".to_owned());
+        }
+        self.attachment_cache
+            .borrow_mut()
+            .insert(hash.to_owned(), bytes.clone());
+        Ok(bytes)
     }
 
     fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError> {
@@ -1220,6 +1355,121 @@ mod tests {
         assert_eq!(ConflictField::Title.label(), "タイトル");
         assert_eq!(ConflictField::Tags.label(), "タグ");
         assert_eq!(ConflictField::Aliases.label(), "別名");
+    }
+
+    #[test]
+    fn content_attributes_parse_and_expose_attachment_metadata() {
+        let content: Content = serde_json::from_value(json!({
+            "id": "att-1",
+            "type": "attachment",
+            "title": "receipt.png",
+            "body": "",
+            "kinds": ["wiki", "attachment"],
+            "attributes": [
+                {"namespace": "attachment", "key": "hash", "value": "ab".repeat(32), "future": 1},
+                {"namespace": "attachment", "key": "name", "value": "receipt.png"},
+                {"namespace": "attachment", "key": "media_type", "value": "image/png"},
+                {"namespace": "attachment", "key": "size", "value": 1234},
+                {"namespace": "attachment", "key": "width", "value": 320}
+            ],
+            "rev": 1
+        }))
+        .expect("content with attributes parses");
+        assert_eq!(content.attributes.len(), 5);
+        assert_eq!(
+            attribute_string(&content.attributes, "attachment", "name").as_deref(),
+            Some("receipt.png")
+        );
+        assert_eq!(
+            attribute_string(&content.attributes, "attachment", "size").as_deref(),
+            Some("1234")
+        );
+        assert_eq!(
+            attribute(&content.attributes, "attachment", "width"),
+            Some(&json!(320))
+        );
+        let summary = Summary::from(&content);
+        assert_eq!(summary.attributes, content.attributes);
+        let encoded = serde_json::to_value(&summary).expect("summary serializes");
+        assert_eq!(encoded["attributes"][0]["key"], "hash");
+        assert_eq!(
+            encoded["attributes"][0]["future"],
+            json!(1),
+            "unknown attribute fields survive a round trip"
+        );
+    }
+
+    fn mock_attachment_server(name: &str, data: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!(
+            "wiki-gui-attachment-{}-{name}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        let socket = path.to_string_lossy().into_owned();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone stream"))
+                .read_line(&mut line)
+                .expect("read request");
+            use base64::Engine as _;
+            let response = json!({
+                "id": 1,
+                "result": {
+                    "id": "att-1",
+                    "data": base64::engine::general_purpose::STANDARD.encode(data),
+                }
+            });
+            let mut bytes = serde_json::to_vec(&response).expect("response serializes");
+            bytes.push(b'\n');
+            stream.write_all(&bytes).expect("write response");
+        });
+        (socket, handle)
+    }
+
+    fn test_local_source(socket: &str) -> LocalSource {
+        LocalSource {
+            snapshot: false,
+            cache: RefCell::new(CacheFile::default()),
+            attachment_cache: RefCell::new(BTreeMap::new()),
+            socket: socket.to_owned(),
+            status: Cell::new(Source::Server),
+            boot_error: RefCell::new(None),
+        }
+    }
+
+    #[test]
+    fn attachment_get_rejects_bytes_that_do_not_match_the_content_hash() {
+        let (socket, handle) = mock_attachment_server("mismatch", b"actual".to_vec());
+        let source = test_local_source(&socket);
+        let error = source
+            .attachment_get("att-1", &"00".repeat(32))
+            .expect_err("mismatched bytes are rejected");
+        assert!(error.contains("hash"), "{error}");
+        assert!(
+            source.attachment_cache.borrow().is_empty(),
+            "mismatched bytes are not cached"
+        );
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn attachment_get_caches_only_bytes_that_match_the_content_hash() {
+        let data = b"verified bytes".to_vec();
+        let hash = sha256_hex(&data);
+        let (socket, handle) = mock_attachment_server("verified", data.clone());
+        let source = test_local_source(&socket);
+        // The mock accepts one connection; the second read must come from cache.
+        assert_eq!(source.attachment_get("att-1", &hash).unwrap(), data);
+        assert_eq!(source.attachment_get("att-1", &hash).unwrap(), data);
+        assert_eq!(source.attachment_cache.borrow().len(), 1);
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
     }
 
     #[test]

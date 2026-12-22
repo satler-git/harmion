@@ -15,14 +15,15 @@
 
 use super::*;
 use crate::editor_proof::{
-    EditorOptions, EmbedContent, EmbedEdit, EmbedRef, EmbedResolver, EmbedState, LinkActivation,
-    LinkClick, LinkGesture, LinkOpener, TitleSet, editor_view, embed_cache_key, embed_has_fragment,
-    embeds_in, hash_of, intrinsic_embed_state, title_set,
+    AttachmentContent, EditorOptions, EmbedContent, EmbedEdit, EmbedRef, EmbedResolver, EmbedState,
+    LinkActivation, LinkClick, LinkGesture, LinkOpener, TitleSet, editor_view, embed_cache_key,
+    embed_has_fragment, embeds_in, hash_of, intrinsic_embed_state, title_set,
 };
 use crate::folio_cards::{
     LinkRows, PageCard, TwoHopRow, card_grid_with_gesture, dedupe_links, link_region,
 };
 use crate::folio_theme::*;
+use crate::source::{attribute as source_attribute, attribute_string};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,6 +37,7 @@ const BODY_PADDING: f32 = 24.0;
 /// window, so 80px per side; a narrower window shrinks it to the free margin.
 const BREAKOUT_MAX: f32 = 80.0;
 const AUTOSAVE_DELAY_MS: u64 = 800;
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RETRY_DELAY_MS: u64 = 8_000;
 /// How often a deferred external update checks whether the IME composition
 /// that postponed it has ended.
@@ -93,6 +95,14 @@ struct DeleteTarget {
 struct PendingWorkspace {
     workspace: Workspace,
     reload: bool,
+}
+/// One attachment opened in the full-screen viewer.
+#[derive(Clone, Debug)]
+struct LightboxImage {
+    name: String,
+    bytes: Arc<[u8]>,
+    width: Option<u32>,
+    height: Option<u32>,
 }
 
 /// The editor handles of one embedded occurrence of a target. Each embed
@@ -325,6 +335,8 @@ pub(crate) struct FolioState {
     refresh_error: Signal<Option<String>>,
     /// A failed `create_page`. Kept separate from a document's save error.
     new_page_error: Signal<Option<String>>,
+    /// A failed image drop (unsupported file, over 10 MiB, upload failure).
+    attachment_error: Signal<Option<String>>,
     /// The same-title chooser (composition.md §4 / D-58): a link whose title
     /// matches several pages must not silently pick one.
     chooser: Signal<Option<TitleChooser>>,
@@ -358,6 +370,8 @@ pub(crate) struct FolioState {
     calendar_month: Signal<Date>,
     calendar_selected: Signal<Date>,
     calendar_overlay: NodeRef,
+    /// The attachment shown in the full-screen viewer, if any.
+    lightbox: Signal<Option<LightboxImage>>,
     /// Local date for "today", refreshed at use and at local midnight. A signal
     /// so tests can pin it through the injected clock.
     today: Signal<Date>,
@@ -401,6 +415,7 @@ impl FolioState {
             titles,
             refresh_error: signal(None),
             new_page_error: signal(None),
+            attachment_error: signal(None),
             chooser: signal(None),
             chooser_selected: signal(0),
             chooser_always: signal(false),
@@ -424,6 +439,7 @@ impl FolioState {
             calendar_month: signal(first_of_month(today)),
             calendar_selected: signal(today),
             calendar_overlay: node_ref(),
+            lightbox: signal(None),
             today: signal(today),
             clock,
             top_hover: signal(false),
@@ -919,6 +935,51 @@ impl FolioState {
                 state.release_buffer_if_unused(&id);
             }
         });
+    }
+
+    /// Inserts `![[id]]` references for dropped image files at the cursor (or
+    /// at the drop point). Each upload creates/reuses its attachment Content;
+    /// the insertion is one undoable editor edit and marks the body dirty.
+    fn insert_attachment_files(
+        &self,
+        id: &str,
+        paths: &[std::path::PathBuf],
+        offset: Option<usize>,
+    ) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        self.attachment_error.set(None);
+        let mut offset = offset.unwrap_or_else(|| {
+            buffer
+                .editor
+                .with(|editor| editor.focus)
+                .unwrap_or_default()
+        });
+        for path in paths {
+            let (name, media_type, bytes) = match read_image_attachment(path) {
+                Ok(read) => read,
+                Err(error) => {
+                    self.attachment_error.set(Some(error.message().to_owned()));
+                    continue;
+                }
+            };
+            let content = match self.source.attachment_put(&name, media_type, &bytes) {
+                Ok(content) => content,
+                Err(_) => {
+                    self.attachment_error
+                        .set(Some("添付を保存できません".to_owned()));
+                    continue;
+                }
+            };
+            self.replace_summary(&content);
+            self.status.set(self.source.status());
+            let body = buffer.editor.text();
+            let at = clamp_offset(&body, offset);
+            let (range, insertion) = attachment_markup(&body, at, &content.id);
+            buffer.editor.replace(range.clone(), &insertion);
+            offset = range.start + insertion.len();
+        }
     }
 
     fn on_buffer_change(&self, id: &str, text: &str) {
@@ -2655,6 +2716,15 @@ impl FolioState {
         }
     }
 
+    /// Closes the full-screen attachment viewer and returns focus to the
+    /// active document's editor (the overlay is about to be removed).
+    fn close_lightbox(&self) {
+        if self.lightbox.get_untracked().is_some() {
+            self.lightbox.set(None);
+            self.focus_active_editor();
+        }
+    }
+
     /// Replaces one summary in place, preserving the list order and the link
     /// counts. `Summary::from` has no counts; losing the existing ones would
     /// break the home's link sort and orphan filter until the next `list`.
@@ -2979,6 +3049,10 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .child(dyn_view({
             let state = state.clone();
             move || delete_view(&state)
+        }))
+        .child(dyn_view({
+            let state = state.clone();
+            move || lightbox_view(&state)
         }));
     // Focus follows the active document. This is an effect rather than a
     // direct call in the switching event: a new tab's row and editor are
@@ -3120,6 +3194,7 @@ fn top_bar(state: &FolioState) -> Div {
     let notices = dyn_view(move || {
         let refresh = notice_state.refresh_error.get();
         let create = notice_state.new_page_error.get();
+        let attachment = notice_state.attachment_error.get();
         let mut row = div()
             .flex()
             .flex_row()
@@ -3135,6 +3210,14 @@ fn top_bar(state: &FolioState) -> Div {
             );
         }
         if let Some(message) = create {
+            row = row.child(
+                text(message)
+                    .font_family(sans())
+                    .text_size(12.0_f32)
+                    .text_color(DANGER),
+            );
+        }
+        if let Some(message) = attachment {
             row = row.child(
                 text(message)
                     .font_family(sans())
@@ -3388,6 +3471,89 @@ fn link_section(state: &FolioState, buffer: Rc<DocumentBuffer>) -> View {
         move || link_rows(&buffer.links.get()),
         move |target: &str, gesture: LinkGesture| open_state.open_card(target, gesture),
     )
+}
+
+/// The media type for a dropped image file, or `None` for other files.
+fn image_media_type(path: &std::path::Path) -> Option<&'static str> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+enum AttachmentFileError {
+    Unsupported,
+    TooLarge,
+    Unreadable,
+}
+
+impl AttachmentFileError {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Unsupported => "対応していないファイルです",
+            Self::TooLarge => "10 MiB を超えています",
+            Self::Unreadable => "ファイルを読み込めません",
+        }
+    }
+}
+
+fn read_image_attachment(
+    path: &std::path::Path,
+) -> Result<(String, &'static str, Vec<u8>), AttachmentFileError> {
+    let media_type = image_media_type(path).ok_or(AttachmentFileError::Unsupported)?;
+    // Check the size before reading so an oversized file is never loaded whole.
+    let metadata = std::fs::metadata(path).map_err(|_| AttachmentFileError::Unreadable)?;
+    if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return Err(AttachmentFileError::TooLarge);
+    }
+    let bytes = std::fs::read(path).map_err(|_| AttachmentFileError::Unreadable)?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(AttachmentFileError::TooLarge);
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("image")
+        .to_owned();
+    Ok((name, media_type, bytes))
+}
+
+fn clamp_offset(body: &str, offset: usize) -> usize {
+    let mut offset = offset.min(body.len());
+    while offset > 0 && !body.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+/// The edit that inserts the canonical `![[id:<id>]]` embed. When the cursor is
+/// in the middle of a text line, newlines are added around the embed so the
+/// parser sees it as its own block; on an empty line the embed alone is
+/// inserted.
+fn attachment_markup(body: &str, offset: usize, id: &str) -> (std::ops::Range<usize>, String) {
+    let line_start = body[..offset].rfind('\n').map_or(0, |at| at + 1);
+    let line_end = body[offset..]
+        .find('\n')
+        .map_or(body.len(), |at| offset + at);
+    let before = &body[line_start..offset];
+    let after = &body[offset..line_end];
+    let mut insertion = String::new();
+    if !before.trim().is_empty() {
+        insertion.push('\n');
+    }
+    insertion.push_str(&format!("![[id:{id}]]"));
+    if !after.trim().is_empty() {
+        insertion.push('\n');
+    }
+    (offset..offset, insertion)
 }
 
 fn page_card(summary: &Summary) -> PageCard {
@@ -3686,6 +3852,9 @@ fn editor_area(
     });
     let visible_state = state.clone();
     let visible_id = id.to_owned();
+    let drop_state = state.clone();
+    let drop_id = id.to_owned();
+    let drop_buffer = buffer.clone();
     div()
         .dyn_style(move |style| {
             let hidden = visible_state
@@ -3698,6 +3867,10 @@ fn editor_area(
             } else {
                 style
             }
+        })
+        .on_drop_files(move |paths, event| {
+            let offset = drop_buffer.editor.offset_at(event.position);
+            drop_state.insert_attachment_files(&drop_id, paths, offset);
         })
         .child(editor)
 }
@@ -3844,6 +4017,40 @@ impl EmbedResolver for FolioEmbedResolver {
 
     fn rerun(&self, embed: &EmbedRef) {
         self.state.rerun_interpreter(&self.owner_id, embed);
+    }
+
+    fn open_attachment(
+        &self,
+        name: &str,
+        bytes: &Arc<[u8]>,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) {
+        self.state.lightbox.set(Some(LightboxImage {
+            name: name.to_owned(),
+            bytes: bytes.clone(),
+            width,
+            height,
+        }));
+    }
+
+    fn retry_attachment(&self, embed: &EmbedRef) {
+        let Some(id) = embed_target_id(embed) else {
+            return;
+        };
+        let id = id.to_owned();
+        let summary_rev = self
+            .state
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == id)
+            .map_or(0, |summary| summary.rev);
+        self.state.embed_revs.update(|revs| {
+            let current = revs.get(&id).copied().unwrap_or(0);
+            let next = current.max(summary_rev).wrapping_add(1);
+            revs.insert(id, next);
+        });
     }
 }
 
@@ -4059,7 +4266,11 @@ fn prefetch_one(
         // bufferized or marked editable.
         let fragment = embed_has_fragment(&embed);
         let cycle = summary.is_some_and(|summary| ancestors.iter().any(|a| a == &summary.id));
-        let editable = depth <= 2 && !fragment && !cycle;
+        let is_attachment = summary.is_some_and(|summary| {
+            summary.kinds.iter().any(|kind| kind == "attachment")
+                || summary.content_type == "attachment"
+        });
+        let editable = depth <= 2 && !fragment && !cycle && !is_attachment;
         // An editable target needs its buffer loaded. If it is missing, do not
         // reuse the cached copy: fetch it and install the buffer in the same
         // read.
@@ -4115,7 +4326,11 @@ fn prefetch_one(
             // the root that happened to prefetch it. Even at host depth 3+ the
             // target stays recorded so another root (a tab on this document)
             // can still find and keep its editable buffer.
-            if depth == direct_depth && !fragment && !content.id.is_empty() {
+            if depth == direct_depth
+                && !fragment
+                && !content.id.is_empty()
+                && content.kind != "attachment"
+            {
                 direct_targets.insert(content.id.clone());
             }
             // An editable target's own body is rendered by its buffer's editor
@@ -4251,6 +4466,7 @@ fn resolve_interpreter(
             language: result.media_type,
             body: result.display,
             partial: result.partial,
+            attachment: None,
         }),
         Err(ProviderCallError::Unavailable(_)) => EmbedState::InterpreterUnavailable,
         Err(ProviderCallError::Failed { code, message }) => {
@@ -4266,6 +4482,17 @@ fn resolve_embed(state: &FolioState, embed: &EmbedRef, id: &str, editable: bool)
     match state.source.workspace(id) {
         Ok(workspace) => {
             let mut content = embed_content(&workspace.page);
+            if content.kind == "attachment" {
+                let hash = content
+                    .attachment
+                    .as_ref()
+                    .map(|attachment| attachment.hash.clone())
+                    .unwrap_or_default();
+                let bytes = state.source.attachment_get(id, &hash).ok();
+                if let Some(attachment) = content.attachment.as_mut() {
+                    attachment.bytes = bytes.map(Arc::from);
+                }
+            }
             if let EmbedRef::Fence { spec, .. } = embed
                 && content.language.trim().is_empty()
             {
@@ -4290,10 +4517,30 @@ fn resolve_embed(state: &FolioState, embed: &EmbedRef, id: &str, editable: bool)
 }
 
 fn embed_content(page: &Content) -> EmbedContent {
+    let is_attachment =
+        page.kinds.iter().any(|kind| kind == "attachment") || page.content_type == "attachment";
+    let attachment = is_attachment.then(|| AttachmentContent {
+        name: attribute_string(&page.attributes, "attachment", "name")
+            .unwrap_or_else(|| page.title.clone()),
+        media_type: attribute_string(&page.attributes, "attachment", "media_type")
+            .unwrap_or_default(),
+        hash: attribute_string(&page.attributes, "attachment", "hash").unwrap_or_default(),
+        width: source_attribute(&page.attributes, "attachment", "width")
+            .and_then(Value::as_u64)
+            .map(|value| value as u32),
+        height: source_attribute(&page.attributes, "attachment", "height")
+            .and_then(Value::as_u64)
+            .map(|value| value as u32),
+        bytes: None,
+    });
     EmbedContent {
         id: page.id.clone(),
         title: page.title.clone(),
-        kind: page.content_type.clone(),
+        kind: if is_attachment {
+            "attachment".to_owned()
+        } else {
+            page.content_type.clone()
+        },
         language: page
             .language
             .clone()
@@ -4301,6 +4548,7 @@ fn embed_content(page: &Content) -> EmbedContent {
             .unwrap_or_default(),
         body: page.body.clone(),
         partial: false,
+        attachment,
     }
 }
 
@@ -4674,6 +4922,97 @@ fn chooser_view(state: &FolioState) -> View {
         .into_view();
     // `into_view` has bound the ref; focus now so the overlay is the key target
     // from the next update on.
+    overlay.focus();
+    view
+}
+
+/// The full-screen attachment viewer (design.md §5.4): a scrim with the image
+/// centered, the filename below it and a close button. Escape or a click on
+/// the scrim closes it.
+fn lightbox_view(state: &FolioState) -> View {
+    let Some(image) = state.lightbox.get() else {
+        return div().into_view();
+    };
+    let (_sans, mono) = super::fonts();
+    let close_state = state.clone();
+    let click_state = state.clone();
+    let key_state = state.clone();
+    let overlay = node_ref();
+    let close_button = div()
+        .absolute()
+        .right(28.0_f32)
+        .top(28.0_f32)
+        .size(32.0_f32)
+        .rounded(8.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(SURFACE_RAISED)
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Button).label("閉じる"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            close_state.close_lightbox();
+        })
+        .child(icon(icons::CLOSE, 15.0_f32).text_color(TEXT_MUTED));
+    let mut picture = img(ImageSource::Bytes(image.bytes))
+        .w_full()
+        .max_w(1000.0_f32)
+        .max_h(580.0_f32)
+        .rounded(8.0_f32)
+        .on_click(|event| event.stop_propagation());
+    if let (Some(width), Some(height)) = (image.width, image.height)
+        && width > 0
+        && height > 0
+    {
+        picture = picture.aspect_ratio(width as f32 / height as f32);
+    }
+    let view = div()
+        .absolute()
+        .left(0.0_f32)
+        .right(0.0_f32)
+        .top(0.0_f32)
+        .bottom(0.0_f32)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(16.0_f32)
+        .bg(rgba(0x0d0d10bd))
+        .node_ref(overlay)
+        .focusable()
+        .on_click(move |event| {
+            event.stop_propagation();
+            click_state.close_lightbox();
+        })
+        .on_key_down(move |event| {
+            event.stop_propagation();
+            event.prevent_default();
+            if event.key == Key::Named(NamedKey::Escape) {
+                key_state.close_lightbox();
+            }
+        })
+        .child(picture)
+        .child(
+            div()
+                .h(30.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(12.0_f32)
+                .rounded(8.0_f32)
+                .bg(SURFACE)
+                .on_click(|event| event.stop_propagation())
+                .child(
+                    text(image.name)
+                        .font_family(mono.as_str())
+                        .text_size(11.0_f32)
+                        .text_color(TEXT_FAINT),
+                ),
+        )
+        .child(close_button)
+        .into_view();
     overlay.focus();
     view
 }
@@ -5675,6 +6014,13 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     let ctrl = event.modifiers.ctrl;
     let alt = event.modifiers.alt;
     let primary = event.modifiers.primary();
+    if state.lightbox.get_untracked().is_some() {
+        event.prevent_default();
+        if event.key == Key::Named(NamedKey::Escape) {
+            state.close_lightbox();
+        }
+        return;
+    }
     if state.palette_open.get_untracked() {
         if event.key == Key::Named(NamedKey::Tab)
             || event.key == Key::Named(NamedKey::Enter)
@@ -5829,6 +6175,12 @@ mod tests {
         provider_calls: RefCell<Vec<(String, String, String)>>,
         provider_results: RefCell<BTreeMap<String, ProviderCallResult>>,
         provider_failure: RefCell<Option<ProviderCallError>>,
+        attachments: RefCell<BTreeMap<String, Vec<u8>>>,
+        attachment_puts: RefCell<Vec<(String, String, Vec<u8>)>>,
+        attachment_gets: Cell<usize>,
+        fail_attachment_get: Cell<bool>,
+        fail_attachment_put: Cell<bool>,
+        next_attachment: Cell<usize>,
         next_page: Cell<usize>,
         session: RefCell<Option<SessionFile>>,
         frecency: RefCell<Vec<FrecencyEntry>>,
@@ -5875,6 +6227,7 @@ mod tests {
                     kinds: vec!["wiki".to_owned()],
                     tags: Vec::new(),
                     aliases: Vec::new(),
+                    attributes: Vec::new(),
                     rev: 1,
                     created: String::new(),
                     updated_at: 0,
@@ -5909,6 +6262,12 @@ mod tests {
                 provider_calls: RefCell::new(Vec::new()),
                 provider_results: RefCell::new(BTreeMap::new()),
                 provider_failure: RefCell::new(None),
+                attachments: RefCell::new(BTreeMap::new()),
+                attachment_puts: RefCell::new(Vec::new()),
+                attachment_gets: Cell::new(0),
+                fail_attachment_get: Cell::new(false),
+                fail_attachment_put: Cell::new(false),
+                next_attachment: Cell::new(0),
                 next_page: Cell::new(0),
                 session: RefCell::new(None),
                 frecency: RefCell::new(Vec::new()),
@@ -5985,6 +6344,96 @@ mod tests {
 
         fn fail_provider(&self, error: ProviderCallError) {
             *self.provider_failure.borrow_mut() = Some(error);
+        }
+
+        /// Adds an attachment Content with optional bytes. `None` models an
+        /// original that has not arrived yet.
+        fn add_attachment(
+            &self,
+            id: &str,
+            name: &str,
+            media_type: &str,
+            bytes: Option<&[u8]>,
+        ) -> Content {
+            let size = bytes.map_or(0, |bytes| bytes.len());
+            let hash = format!("{:064x}", size);
+            let content = Content {
+                id: id.to_owned(),
+                content_type: "attachment".to_owned(),
+                title: name.to_owned(),
+                body: String::new(),
+                format: None,
+                language: None,
+                kinds: vec!["wiki".to_owned(), "attachment".to_owned()],
+                tags: Vec::new(),
+                aliases: Vec::new(),
+                attributes: vec![
+                    Attribute {
+                        namespace: "attachment".to_owned(),
+                        key: "hash".to_owned(),
+                        value: json!(hash),
+                        extra: BTreeMap::new(),
+                    },
+                    Attribute {
+                        namespace: "attachment".to_owned(),
+                        key: "name".to_owned(),
+                        value: json!(name),
+                        extra: BTreeMap::new(),
+                    },
+                    Attribute {
+                        namespace: "attachment".to_owned(),
+                        key: "media_type".to_owned(),
+                        value: json!(media_type),
+                        extra: BTreeMap::new(),
+                    },
+                    Attribute {
+                        namespace: "attachment".to_owned(),
+                        key: "size".to_owned(),
+                        value: json!(size),
+                        extra: BTreeMap::new(),
+                    },
+                    Attribute {
+                        namespace: "attachment".to_owned(),
+                        key: "width".to_owned(),
+                        value: json!(1),
+                        extra: BTreeMap::new(),
+                    },
+                    Attribute {
+                        namespace: "attachment".to_owned(),
+                        key: "height".to_owned(),
+                        value: json!(1),
+                        extra: BTreeMap::new(),
+                    },
+                ],
+                rev: 1,
+                created: String::new(),
+                updated_at: 0,
+                updated_label: String::new(),
+            };
+            if let Some(bytes) = bytes {
+                self.attachments
+                    .borrow_mut()
+                    .insert(id.to_owned(), bytes.to_vec());
+            }
+            self.summaries
+                .borrow_mut()
+                .insert(0, Summary::from(&content));
+            self.workspaces.borrow_mut().insert(
+                id.to_owned(),
+                Workspace {
+                    page: content.clone(),
+                    before: Vec::new(),
+                    after: Vec::new(),
+                    snippet: None,
+                    embeds: Vec::new(),
+                    outline: Vec::new(),
+                    links: Links::default(),
+                    related: Vec::new(),
+                    recent: Vec::new(),
+                    info: PageInfo::default(),
+                },
+            );
+            content
         }
 
         fn set_links(&self, id: &str, links: Links) {
@@ -6154,6 +6603,7 @@ mod tests {
                 kinds: vec!["wiki".to_owned()],
                 tags: Vec::new(),
                 aliases: Vec::new(),
+                attributes: Vec::new(),
                 rev: 1,
                 created: String::new(),
                 updated_at: 0,
@@ -6178,6 +6628,38 @@ mod tests {
                 },
             );
             Ok(content)
+        }
+
+        fn attachment_put(
+            &self,
+            name: &str,
+            media_type: &str,
+            bytes: &[u8],
+        ) -> Result<Content, String> {
+            if self.fail_attachment_put.get() {
+                return Err("attachment upload failed".to_owned());
+            }
+            self.attachment_puts.borrow_mut().push((
+                name.to_owned(),
+                media_type.to_owned(),
+                bytes.to_vec(),
+            ));
+            let number = self.next_attachment.get();
+            self.next_attachment.set(number + 1);
+            let id = format!("att-{number}");
+            Ok(self.add_attachment(&id, name, media_type, Some(bytes)))
+        }
+
+        fn attachment_get(&self, id: &str, _hash: &str) -> Result<Vec<u8>, String> {
+            self.attachment_gets.set(self.attachment_gets.get() + 1);
+            if self.fail_attachment_get.get() {
+                return Err("attachment unavailable".to_owned());
+            }
+            self.attachments
+                .borrow()
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "attachment unavailable".to_owned())
         }
 
         fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError> {
@@ -6475,6 +6957,43 @@ mod tests {
             }
             None
         })
+    }
+
+    fn find_image_node() -> Option<NodeId> {
+        with_doc(|document| {
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                if matches!(document.nodes[id].kind, NodeKind::Image(_)) {
+                    return Some(id);
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            None
+        })
+    }
+
+    fn tiny_png(width: u32, height: u32) -> Vec<u8> {
+        let mut png = vec![0u8; 33];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        png
+    }
+
+    fn write_temp_png(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wiki-gui-attachment-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
     }
 
     fn click_node(ui: &mut Ui, id: NodeId) {
@@ -12709,5 +13228,278 @@ mod tests {
                 .contains("| xcellA | cellB |"),
             "editing the clicked cell commits to the body"
         );
+    }
+
+    #[test]
+    fn an_attachment_embed_renders_an_image_and_opens_a_lightbox() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
+        source.add_attachment("att-1", "receipt.png", "image/png", Some(&tiny_png(4, 3)));
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        let image = find_image_node().expect("the inline image is drawn");
+        assert!(
+            !visible_text().contains("receipt.png"),
+            "the filename is hidden before hover"
+        );
+        click_node(&mut ui, image);
+        assert!(
+            state.lightbox.get_untracked().is_some(),
+            "click opens the viewer"
+        );
+        assert!(
+            visible_text().contains("receipt.png"),
+            "the viewer shows the filename"
+        );
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(
+            state.lightbox.get_untracked().is_none(),
+            "Escape closes the viewer"
+        );
+        assert_eq!(
+            focused_node(),
+            buffer_of(&state, "p1").host.get(),
+            "closing the viewer returns focus to the editor"
+        );
+
+        let image = find_image_node().expect("the inline image is drawn");
+        click_node(&mut ui, image);
+        assert!(state.lightbox.get_untracked().is_some());
+        click_point(&mut ui, PointF::new(8.0, 8.0));
+        assert!(
+            state.lightbox.get_untracked().is_none(),
+            "clicking the scrim closes the viewer"
+        );
+        assert_eq!(
+            focused_node(),
+            buffer_of(&state, "p1").host.get(),
+            "closing the viewer returns focus to the editor"
+        );
+    }
+
+    #[test]
+    fn clicking_the_lightbox_image_or_filename_does_not_close_it() {
+        use base64::Engine as _;
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGP4z8AARww4OQD1MQv1NXv7ggAAAABJRU5ErkJggg==")
+            .expect("valid 4x3 png");
+        source.add_attachment("att-1", "receipt.png", "image/png", Some(&png));
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        let inline = find_image_node().expect("the inline image is drawn");
+        click_node(&mut ui, inline);
+        assert!(state.lightbox.get_untracked().is_some());
+        // The viewer's own image and filename chip sit under the overlay
+        // ancestor of the filename text.
+        let filename = find_text_node("receipt.png").expect("the filename chip is drawn");
+        let (lightbox_image, chip) = with_doc(|document| {
+            let chip = document.nodes[filename]
+                .parent
+                .expect("the chip wraps the text");
+            let overlay = document.nodes[chip]
+                .parent
+                .expect("the overlay holds the chip");
+            let image = document.nodes[overlay]
+                .children
+                .iter()
+                .copied()
+                .find(|id| matches!(document.nodes[*id].kind, NodeKind::Image(_)))
+                .expect("the viewer draws its own image");
+            (image, chip)
+        });
+        click_node(&mut ui, lightbox_image);
+        assert!(
+            state.lightbox.get_untracked().is_some(),
+            "clicking the enlarged image keeps the viewer open"
+        );
+
+        click_node(&mut ui, chip);
+        assert!(
+            state.lightbox.get_untracked().is_some(),
+            "clicking the filename chip keeps the viewer open"
+        );
+
+        click_point(&mut ui, PointF::new(8.0, 8.0));
+        assert!(
+            state.lightbox.get_untracked().is_none(),
+            "the scrim still closes the viewer"
+        );
+    }
+
+    #[test]
+    fn a_missing_attachment_original_shows_the_filename_and_retries() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
+        source.add_attachment("att-1", "receipt.png", "image/png", None);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        assert!(find_image_node().is_none(), "no image without the original");
+        assert!(visible_text().contains("receipt.png"));
+        source
+            .attachments
+            .borrow_mut()
+            .insert("att-1".to_owned(), tiny_png(4, 3));
+        let gets = source.attachment_gets.get();
+        let refresh = icons::REFRESH.ch.to_string();
+        click_icon_button(&mut ui, &refresh);
+        ui.update();
+        assert!(
+            source.attachment_gets.get() > gets,
+            "retry asks the source for the original again"
+        );
+        assert!(
+            find_image_node().is_some(),
+            "the image appears once the original has arrived"
+        );
+    }
+
+    #[test]
+    fn dropping_an_image_inserts_an_embed_as_one_undoable_edit() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let body = buffer.text.get_untracked();
+        let path = write_temp_png("receipt.png", &tiny_png(2, 2));
+
+        state.insert_attachment_files("p1", std::slice::from_ref(&path), Some(body.len()));
+        ui.update();
+        assert_eq!(
+            source.attachment_puts.borrow().as_slice()[0].0,
+            "receipt.png"
+        );
+        assert_eq!(source.attachment_puts.borrow().as_slice()[0].1, "image/png");
+        assert_eq!(buffer.text.get_untracked(), "intro\n\n![[id:att-0]]");
+        assert!(buffer.dirty.get(), "the insertion is a dirty body edit");
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == "att-0"),
+            "the new attachment is visible to embed resolution"
+        );
+        assert!(
+            find_image_node().is_some(),
+            "the dropped embed resolves and draws as an image"
+        );
+
+        buffer.host.focus();
+        ui.update();
+        shortcut(&mut ui, "z");
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "intro\n\n",
+            "one undo removes the inserted embed"
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_drop_on_the_editor_uploads_and_inserts_the_embed() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let path = write_temp_png("dropped.png", &tiny_png(2, 2));
+        let position = with_doc(|document| {
+            let host = buffer.host.get().expect("editor node");
+            let rect = document.window_rect(host).expect("editor laid out");
+            PointF::new(
+                rect.x as f32 + rect.width as f32 * 0.5,
+                rect.y as f32 + rect.height as f32 * 0.5,
+            )
+        });
+
+        ui.handle_event(WindowEvent::DragEntered {
+            position,
+            mimes: vec!["text/uri-list".to_owned()],
+            modifiers: Modifiers::default(),
+        });
+        ui.update();
+        ui.handle_event(WindowEvent::DragDropped {
+            position,
+            action: DragAction::Copy,
+        });
+        ui.update();
+        ui.handle_event(WindowEvent::DropData {
+            mime: "text/uri-list".to_owned(),
+            bytes: format!("file://{}\r\n", path.display()).into_bytes(),
+        });
+        ui.update();
+
+        assert_eq!(source.attachment_puts.borrow().len(), 1);
+        assert_eq!(
+            source.attachment_puts.borrow()[0].0,
+            "dropped.png",
+            "the dropped file is uploaded with its filename"
+        );
+        assert!(
+            buffer.text.get_untracked().contains("![[id:att-0]]"),
+            "the embed is inserted at the drop point: {:?}",
+            buffer.text.get_untracked()
+        );
+        assert!(buffer.dirty.get());
+        assert!(
+            find_image_node().is_some(),
+            "the dropped image is drawn after the upload"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_attachment_drop_shows_a_short_error() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let body = buffer.text.get_untracked();
+
+        // Over the 10 MiB limit: the size check rejects it before reading.
+        let big = write_temp_png("big.png", &[]);
+        let file = std::fs::OpenOptions::new().write(true).open(&big).unwrap();
+        file.set_len(MAX_ATTACHMENT_BYTES as u64 + 1).unwrap();
+        state.insert_attachment_files("p1", std::slice::from_ref(&big), Some(body.len()));
+        ui.update();
+        assert!(source.attachment_puts.borrow().is_empty());
+        assert_eq!(
+            state.attachment_error.get_untracked().as_deref(),
+            Some("10 MiB を超えています")
+        );
+        assert!(visible_text().contains("10 MiB を超えています"));
+        assert_eq!(buffer.text.get_untracked(), "intro\n\n");
+
+        // Unsupported format.
+        let text = write_temp_png("note.txt", b"hello");
+        state.insert_attachment_files("p1", std::slice::from_ref(&text), Some(body.len()));
+        ui.update();
+        assert!(source.attachment_puts.borrow().is_empty());
+        assert_eq!(
+            state.attachment_error.get_untracked().as_deref(),
+            Some("対応していないファイルです")
+        );
+        assert!(visible_text().contains("対応していないファイルです"));
+        assert_eq!(buffer.text.get_untracked(), "intro\n\n");
+
+        // Upload failure.
+        source.fail_attachment_put.set(true);
+        let png = write_temp_png("failed.png", &tiny_png(2, 2));
+        state.insert_attachment_files("p1", std::slice::from_ref(&png), Some(body.len()));
+        ui.update();
+        assert_eq!(
+            state.attachment_error.get_untracked().as_deref(),
+            Some("添付を保存できません")
+        );
+        assert!(visible_text().contains("添付を保存できません"));
+        assert_eq!(buffer.text.get_untracked(), "intro\n\n");
+        assert!(!buffer.dirty.get(), "a failed drop leaves the body clean");
+
+        let _ = std::fs::remove_dir_all(big.parent().unwrap());
+        let _ = std::fs::remove_dir_all(text.parent().unwrap());
+        let _ = std::fs::remove_dir_all(png.parent().unwrap());
     }
 }

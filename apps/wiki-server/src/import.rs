@@ -135,6 +135,8 @@ fn parse(raw: &str, path: &Path) -> Option<Content> {
         kinds,
         tags,
         aliases,
+        attributes: Vec::new(),
+        extra: std::collections::BTreeMap::new(),
         rev: 1,
         created: today_utc(),
         updated_at: now_micros(),

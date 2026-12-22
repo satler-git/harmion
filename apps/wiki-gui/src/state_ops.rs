@@ -183,6 +183,7 @@ impl AppState {
             kinds: content.kinds.clone(),
             tags: content.tags.clone(),
             aliases: content.aliases.clone(),
+            attributes: content.attributes.clone(),
             rev: content.rev,
             created: content.created.clone(),
             updated_label: "たった今".to_owned(),
