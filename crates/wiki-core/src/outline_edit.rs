@@ -2,7 +2,8 @@
 //! FFI converts them to UTF-16 for Kotlin.
 
 use crate::Edit;
-use crate::document::indent_columns;
+use crate::document::{BlockKind, indent_columns, parse_document};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineEditItem {
@@ -16,7 +17,7 @@ pub struct OutlineEditItem {
 
 /// Clamp a byte offset to a character boundary. Callers convert UTF-16
 /// positions, so an offset can land inside a multi-byte character (AM-10).
-fn boundary(text: &str, at: usize) -> usize {
+pub(crate) fn boundary(text: &str, at: usize) -> usize {
     let mut at = at.min(text.len());
     while !text.is_char_boundary(at) {
         at -= 1;
@@ -24,12 +25,12 @@ fn boundary(text: &str, at: usize) -> usize {
     at
 }
 
-fn line_start_at(text: &str, offset: usize) -> usize {
+pub(crate) fn line_start_at(text: &str, offset: usize) -> usize {
     let at = boundary(text, offset);
     text[..at].rfind('\n').map_or(0, |index| index + 1)
 }
 
-fn line_end_at(text: &str, line_start: usize) -> usize {
+pub(crate) fn line_end_at(text: &str, line_start: usize) -> usize {
     let at = boundary(text, line_start);
     text[at..].find('\n').map_or(text.len(), |index| at + index)
 }
@@ -138,13 +139,56 @@ pub fn outline_has_children(text: &str, item: &OutlineEditItem) -> bool {
     false
 }
 
-/// Hidden range while the item is folded.
+/// Zero-based line indices covered by code, table and embed blocks. List
+/// controls and folds never draw or hide inside these blocks.
+pub(crate) fn protected_block_lines(text: &str) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    let Ok(document) = parse_document(text) else {
+        return out;
+    };
+    for block in document.blocks {
+        if matches!(
+            block.kind,
+            BlockKind::Code(_) | BlockKind::Table(_) | BlockKind::Embed(_)
+        ) {
+            for line in block.start_line.saturating_sub(1)..block.end_line {
+                out.insert(line);
+            }
+        }
+    }
+    out
+}
+
+/// Hidden range while the item is folded, unless the fold would cross a code,
+/// table or embed block.
 pub fn fold_range(text: &str, item: &OutlineEditItem) -> Option<(usize, usize)> {
+    let protected = protected_block_lines(text);
+    fold_range_with(text, item, &protected)
+}
+
+pub(crate) fn fold_range_with(
+    text: &str,
+    item: &OutlineEditItem,
+    protected: &BTreeSet<usize>,
+) -> Option<(usize, usize)> {
     if !outline_has_children(text, item) {
         return None;
     }
     let end = outline_subtree_end(text, item);
-    (end > item.end).then_some((item.end + 1, end))
+    if end <= item.end {
+        return None;
+    }
+    if !protected.is_empty() {
+        let starts = line_starts(text);
+        let first = starts.iter().position(|start| *start == item.end + 1)?;
+        let last = starts
+            .partition_point(|start| *start <= end)
+            .saturating_sub(1);
+        if protected.range(first..=last).next().is_some() {
+            return None;
+        }
+    }
+    Some((item.end + 1, end))
 }
 
 fn line_starts(text: &str) -> Vec<usize> {
@@ -163,23 +207,31 @@ fn line_starts(text: &str) -> Vec<usize> {
 
 /// Line indices hidden by the folded line starts.
 pub fn hidden_line_indices(text: &str, folded_starts: &[usize]) -> Vec<usize> {
+    let protected = protected_block_lines(text);
+    hidden_line_indices_with(text, folded_starts, &protected)
+}
+
+pub(crate) fn hidden_line_indices_with(
+    text: &str,
+    folded_starts: &[usize],
+    protected: &BTreeSet<usize>,
+) -> Vec<usize> {
     if folded_starts.is_empty() {
         return Vec::new();
     }
     let starts = line_starts(text);
-    let mut hidden = std::collections::BTreeSet::new();
+    let mut hidden = BTreeSet::new();
     for start in folded_starts {
-        let Some(line) = starts.iter().position(|candidate| candidate == start) else {
+        let Some(_line) = starts.iter().position(|candidate| candidate == start) else {
             continue;
         };
         let Some(item) = outline_item_at(text, *start) else {
             continue;
         };
-        if !outline_has_children(text, &item) {
+        let Some((from, end)) = fold_range_with(text, &item, protected) else {
             continue;
-        }
-        let end = outline_subtree_end(text, &item);
-        let mut cursor = item.end + 1;
+        };
+        let mut cursor = from;
         while cursor <= end && cursor <= text.len() {
             if let Some(index) = starts.iter().position(|candidate| *candidate == cursor) {
                 hidden.insert(index);
@@ -190,7 +242,6 @@ pub fn hidden_line_indices(text: &str, folded_starts: &[usize]) -> Vec<usize> {
             }
             cursor = line_end + 1;
         }
-        let _ = line;
     }
     hidden.into_iter().collect()
 }
@@ -207,7 +258,8 @@ pub fn toggle_fold(text: &str, folded_starts: &[usize], line_start: usize) -> Ve
     let Some(item) = outline_item_at(text, line_start) else {
         return folded_starts.to_vec();
     };
-    let Some((from, to)) = fold_range(text, &item) else {
+    let protected = protected_block_lines(text);
+    let Some((from, to)) = fold_range_with(text, &item, &protected) else {
         return folded_starts.to_vec();
     };
     let mut next: Vec<usize> = folded_starts
@@ -222,12 +274,14 @@ pub fn toggle_fold(text: &str, folded_starts: &[usize], line_start: usize) -> Ve
 
 /// Drop folds whose line no longer has children.
 pub fn retain_folds(text: &str, folded_starts: &[usize]) -> Vec<usize> {
+    let protected = protected_block_lines(text);
     folded_starts
         .iter()
         .copied()
         .filter(|start| {
-            outline_item_at(text, *start)
-                .is_some_and(|item| item.start == *start && outline_has_children(text, &item))
+            outline_item_at(text, *start).is_some_and(|item| {
+                item.start == *start && fold_range_with(text, &item, &protected).is_some()
+            })
         })
         .collect()
 }

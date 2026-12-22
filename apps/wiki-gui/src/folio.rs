@@ -69,6 +69,9 @@ struct FolioTab {
     kind: String,
     history: Vec<String>,
     history_index: usize,
+    /// Folded list-item line starts for this tab's view of the document.
+    /// Folding is view state: it is not persisted and not part of undo.
+    folded: Signal<Vec<usize>>,
 }
 
 /// A link whose title matches more than one page, waiting for the user to
@@ -279,6 +282,7 @@ fn home_tab() -> FolioTab {
         kind: "home".to_owned(),
         history: vec![HOME_TAB_ID.to_owned()],
         history_index: 0,
+        folded: signal(Vec::new()),
     }
 }
 
@@ -516,6 +520,7 @@ impl FolioState {
                     kind,
                     history: vec![saved.id],
                     history_index: 0,
+                    folded: signal(Vec::new()),
                 });
             }
             if !tabs.is_empty() {
@@ -541,6 +546,7 @@ impl FolioState {
                 kind,
                 history: vec![summary.id],
                 history_index: 0,
+                folded: signal(Vec::new()),
             };
             self.tabs.set(vec![tab]);
             self.active.set(0);
@@ -1476,6 +1482,7 @@ impl FolioState {
                 kind,
                 history: vec![id.to_owned()],
                 history_index: 0,
+                folded: signal(Vec::new()),
             };
             self.tabs.update(|tabs| tabs.push(tab));
             self.persist_session();
@@ -1491,6 +1498,7 @@ impl FolioState {
                 kind,
                 history: vec![id.to_owned()],
                 history_index: 0,
+                folded: signal(Vec::new()),
             };
             self.tabs.set(vec![tab]);
             self.active.set(0);
@@ -1521,6 +1529,7 @@ impl FolioState {
                 tab.id = id.to_owned();
                 tab.title = title;
                 tab.kind = kind;
+                tab.folded.set(Vec::new());
                 if from_home {
                     // The temporary home tab is overwritten, not kept in
                     // history.
@@ -1612,6 +1621,7 @@ impl FolioState {
                 tab.title = title;
                 tab.kind = kind;
                 tab.history_index = position;
+                tab.folded.set(Vec::new());
             }
         });
         self.release_buffer_if_unused(&old_id);
@@ -1658,6 +1668,7 @@ impl FolioState {
                     kind: content.content_type.clone(),
                     history: vec![content.id.clone()],
                     history_index: 0,
+                    folded: signal(Vec::new()),
                 };
                 let active_index = self.active_index();
                 let from_home = self
@@ -3440,7 +3451,14 @@ fn document_row(state: &FolioState, id: &str) -> Div {
                 resize_breakout.set(amount);
             }
         });
-    let editor = editor_area(state, id, buffer.clone(), breakout);
+    let folded = state
+        .tabs
+        .get_untracked()
+        .into_iter()
+        .find(|tab| tab.id == id)
+        .map(|tab| tab.folded)
+        .unwrap_or_else(|| signal(Vec::new()));
+    let editor = editor_area(state, id, buffer.clone(), breakout, folded);
     let links = link_section(state, buffer);
     row.child(
         content
@@ -3784,6 +3802,7 @@ fn editor_area(
     id: &str,
     buffer: Rc<DocumentBuffer>,
     breakout: Signal<f32>,
+    folded: Signal<Vec<usize>>,
 ) -> Div {
     let change_state = state.clone();
     let change_id = id.to_owned();
@@ -3819,6 +3838,7 @@ fn editor_area(
             caret_source_needs_focus: false,
             breakout: Some(breakout),
             focus: None,
+            folded: Some(folded),
         },
     )
     .read_only(false)
@@ -8616,6 +8636,41 @@ mod tests {
         assert!(text.contains("first"), "{text}");
         assert!(!text.contains("Beta"), "closed tab is gone: {text}");
         assert!(!text.contains("second"), "{text}");
+    }
+
+    #[test]
+    fn folds_live_per_tab_and_reset_when_the_tab_navigates() {
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "first"),
+            ("p2", "Beta", "second"),
+            ("p3", "Gamma", "third"),
+        ]);
+        let state = FolioState::new(source, true);
+        let _ui = mount(state.clone());
+        let tab0 = state.tabs.get_untracked()[0].folded;
+        tab0.set(vec![0]);
+
+        state.open("p2", "Beta", "page", true);
+        let tab1 = state.tabs.get_untracked()[1].folded;
+        tab1.set(vec![10]);
+        state.switch_tab(0);
+        assert_eq!(tab0.get_untracked(), vec![0], "tab 0 keeps its fold");
+        assert_eq!(tab1.get_untracked(), vec![10], "tab 1 keeps its fold");
+        state.switch_tab(1);
+        assert_eq!(tab1.get_untracked(), vec![10]);
+
+        // Navigating the active tab to another page resets that tab's folds;
+        // the other tab's view state is untouched.
+        state.open("p3", "Gamma", "page", false);
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p3"));
+        assert!(
+            state.tabs.get_untracked()[state.active_index()]
+                .folded
+                .get_untracked()
+                .is_empty(),
+            "a new page in the tab starts unfolded"
+        );
+        assert_eq!(tab0.get_untracked(), vec![0], "tab 0 is untouched");
     }
 
     #[test]
