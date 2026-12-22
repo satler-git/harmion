@@ -38,6 +38,44 @@ pub(crate) fn title_set(titles: impl IntoIterator<Item = String>) -> TitleSet {
     Rc::new(RefCell::new(titles.into_iter().collect()))
 }
 
+/// How a body link was activated (D-52).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkGesture {
+    /// A plain click: the current tab.
+    Current,
+    /// The primary modifier (Ctrl/Cmd): a background tab in this window.
+    Background,
+    /// Shift: a new window. Deferred while the shell owns one `App` and one
+    /// `FolioState`; see `FolioState::activate_link`.
+    NewWindow,
+}
+
+/// Opens a body link. `target` is the raw `[[...]]` target, the part before `|`.
+pub(crate) type LinkOpener = Rc<dyn Fn(&str, LinkGesture)>;
+
+/// The gesture a click asks for. The primary modifier (Ctrl/Cmd) wins over
+/// Shift, so Ctrl+Shift+click is a deterministic background tab instead of the
+/// deferred `NewWindow` no-op.
+fn link_gesture(modifiers: Modifiers) -> LinkGesture {
+    if modifiers.primary() {
+        LinkGesture::Background
+    } else if modifiers.shift {
+        LinkGesture::NewWindow
+    } else {
+        LinkGesture::Current
+    }
+}
+
+/// The wiki link target at a byte of the text, from the inline spans. A web
+/// link, a non-link byte or a link without a target returns `None`.
+fn link_at(text: &str, at: usize) -> Option<String> {
+    inline_spans(text)
+        .into_iter()
+        .find(|span| span.kind == InlineKind::Link && (span.start..span.end).contains(&at))
+        .and_then(|span| span.target)
+        .filter(|target| !target.trim().is_empty())
+}
+
 pub(crate) const SAMPLE: &str = "# Folio の編集
 
 **強調** と *斜体* と `code`、[[Folio]] と [[未作成]]。
@@ -152,6 +190,8 @@ pub(crate) struct Proof {
     pub(crate) host: NodeRef,
     pub(crate) cells: Rc<RefCell<Vec<NodeRef>>>,
     pub(crate) resolver: Rc<StaticEmbedResolver>,
+    /// Body links the proof was asked to open, in click order.
+    pub(crate) links: Rc<RefCell<Vec<(String, LinkGesture)>>>,
 }
 
 impl Proof {
@@ -167,6 +207,7 @@ impl Proof {
             host,
             cells,
             resolver,
+            links: Rc::new(RefCell::new(Vec::new())),
         }
     }
 }
@@ -179,9 +220,14 @@ pub(crate) fn proof_layout(proof: Proof) -> impl IntoView {
         host,
         cells,
         resolver,
+        links,
     } = proof;
     let decorated_cells = cells.clone();
     let titles = title_set(KNOWN_TITLES.iter().map(|title| (*title).to_owned()));
+    let opened = links.clone();
+    let opener: LinkOpener = Rc::new(move |target: &str, gesture: LinkGesture| {
+        opened.borrow_mut().push((target.to_owned(), gesture));
+    });
 
     div()
         .flex()
@@ -204,6 +250,7 @@ pub(crate) fn proof_layout(proof: Proof) -> impl IntoView {
                     decorated_cells,
                     titles,
                     resolver,
+                    opener,
                     sans.as_str(),
                 )),
         )
@@ -225,6 +272,7 @@ pub(crate) fn proof_layout(proof: Proof) -> impl IntoView {
 }
 
 /// The wiki editor shared by the proof and the reworked shell.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn editor_view(
     source: Signal<String>,
     editor: EditorRef,
@@ -232,9 +280,11 @@ pub(crate) fn editor_view(
     cells: Rc<RefCell<Vec<NodeRef>>>,
     titles: TitleSet,
     embeds: Rc<dyn EmbedResolver>,
+    links: LinkOpener,
     sans: &str,
 ) -> TextEditor {
     let focus = CellFocus::new();
+    let click_links = links.clone();
     text_editor()
         .value(source)
         .editor_ref(editor)
@@ -254,7 +304,28 @@ pub(crate) fn editor_view(
                 focus.clone(),
             )
         })
+        // A plain click opens the link in the current tab; the primary modifier
+        // (Ctrl/Cmd) opens a background tab. The editor still places the caret.
+        //
+        // There is deliberately no middle-click binding: the editor handles a
+        // middle press itself by pasting the X11 primary selection, before any
+        // listener runs, and that built-in cannot be suppressed from here. A
+        // middle-click navigation would therefore paste into the body as a side
+        // effect, so middle click is left alone.
+        .on_click(move |event| {
+            let Some(target) = link_at_click(editor, event) else {
+                return;
+            };
+            click_links(&target, link_gesture(event.modifiers));
+        })
         .on_key_down(move |event| auto_surround(editor, host, event))
+}
+
+/// The link target under a pointer event, from the current text.
+fn link_at_click(editor: EditorRef, event: &PointerEvent) -> Option<String> {
+    editor
+        .offset_at(event.position)
+        .and_then(|at| link_at(&editor.text(), at))
 }
 
 /// Types around the selection: `*`, `` ` `` and `[` wrap it instead of replacing it, and
@@ -367,10 +438,12 @@ fn decorate_rows(
                 }
                 InlineKind::Link | InlineKind::WebLink => {
                     let missing = matches!(span.kind, InlineKind::Link)
-                        && span
-                            .target
-                            .as_deref()
-                            .is_some_and(|target| !titles.borrow().contains(target));
+                        && span.target.as_deref().is_some_and(|target| {
+                            // An `id:` target names a Content, not a title, so
+                            // a title set cannot prove it missing.
+                            let target = target.trim();
+                            !target.starts_with("id:") && !titles.borrow().contains(target)
+                        });
                     let style = if missing {
                         Style::default().text_color(MISSING)
                     } else {
@@ -1555,6 +1628,19 @@ mod tests {
         ui.update();
     }
 
+    fn click_with(ui: &mut Ui, p: PointF, button: PointerButton, modifiers: Modifiers, time: u32) {
+        for pressed in [true, false] {
+            ui.handle_event(WindowEvent::PointerButton {
+                position: p,
+                button,
+                pressed,
+                modifiers,
+                time: if pressed { time } else { time + 5 },
+            });
+        }
+        ui.update();
+    }
+
     fn at(r: RectI, fx: f32, fy: f32) -> PointF {
         PointF::new(
             r.x as f32 + r.width as f32 * fx,
@@ -1632,6 +1718,35 @@ mod tests {
             let row = d.nodes[host].children[index];
             d.window_rect(row).expect("row laid out")
         })
+    }
+
+    /// The rect of a plain line's text, which hugs the glyphs rather than the row.
+    fn line_text_rect(proof: &Proof, index: usize) -> RectI {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let row = d.nodes[host].children[index];
+            let text = d.nodes[row].children.first().copied().unwrap_or(row);
+            d.window_rect(text).expect("line text laid out")
+        })
+    }
+
+    /// A point whose `offset_at` lands inside `range`, found by scanning the line.
+    fn point_in_line_range(proof: &Proof, index: usize, range: std::ops::Range<usize>) -> PointF {
+        let rect = line_text_rect(proof, index);
+        let mut fallback = at(rect, 0.0, 0.5);
+        for step in 0..=200 {
+            let point = PointF::new(
+                rect.x as f32 + rect.width as f32 * (step as f32 / 200.0),
+                rect.y as f32 + rect.height as f32 * 0.5,
+            );
+            if let Some(at) = proof.editor.offset_at(point) {
+                if range.contains(&at) {
+                    return point;
+                }
+                fallback = point;
+            }
+        }
+        fallback
     }
 
     fn text_nodes(proof: &Proof) -> Vec<String> {
@@ -2723,5 +2838,112 @@ mod tests {
         let texts = text_nodes(&proof);
         assert!(texts.iter().any(|text| text == "ページで開く"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "参照をコピー"), "{texts:?}");
+    }
+
+    #[test]
+    fn link_at_reads_the_target_of_a_wiki_link_only() {
+        let text = "a [[Folio]] b";
+        assert_eq!(link_at(text, 5).as_deref(), Some("Folio"));
+        assert_eq!(link_at(text, 0), None, "a plain byte is not a link");
+        assert_eq!(link_at(text, 13), None, "past the link");
+        let labelled = "a [[Folio|表示名]] b";
+        let label = labelled.find("表示名").unwrap();
+        assert_eq!(
+            link_at(labelled, label + 1).as_deref(),
+            Some("Folio"),
+            "a labelled link resolves through its target"
+        );
+        assert_eq!(
+            link_at("see https://example.org/x", 6),
+            None,
+            "a web link is not a wiki link"
+        );
+        assert_eq!(link_at("[[  ]]", 2), None, "an empty target");
+    }
+
+    #[test]
+    fn clicking_a_link_opens_it_with_the_click_gesture_and_a_plain_byte_does_not() {
+        let proof = Proof::new();
+        proof.source.set("[[Folio]]\nplain".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let link = point_in_line_range(&proof, 0, 2..7);
+        click(&mut ui, link, 0);
+        assert_eq!(
+            proof.links.borrow().as_slice(),
+            &[("Folio".to_owned(), LinkGesture::Current)],
+            "a plain click opens in the current tab"
+        );
+
+        proof.links.borrow_mut().clear();
+        click_with(
+            &mut ui,
+            link,
+            PointerButton::Primary,
+            Modifiers::PRIMARY,
+            100,
+        );
+        assert_eq!(
+            proof.links.borrow().as_slice(),
+            &[("Folio".to_owned(), LinkGesture::Background)],
+            "the primary modifier opens a background tab"
+        );
+
+        // Ctrl+Shift is defined as the background tab, not the deferred
+        // NewWindow no-op.
+        proof.links.borrow_mut().clear();
+        click_with(
+            &mut ui,
+            link,
+            PointerButton::Primary,
+            Modifiers::PRIMARY.with_shift(),
+            200,
+        );
+        assert_eq!(
+            proof.links.borrow().as_slice(),
+            &[("Folio".to_owned(), LinkGesture::Background)],
+            "Ctrl+Shift resolves deterministically to a background tab"
+        );
+
+        proof.links.borrow_mut().clear();
+        click(&mut ui, point_in_line_range(&proof, 1, 10..15), 300);
+        assert!(
+            proof.links.borrow().is_empty(),
+            "a non-link byte must not navigate: {:?}",
+            proof.links.borrow()
+        );
+    }
+
+    /// There is no middle-click navigation binding: the framework pastes the X11
+    /// primary selection on a middle press before any listener runs, so binding
+    /// navigation there would paste as a side effect. The paste itself is not
+    /// exercised here (the headless `Ui` never delivers `WindowEvent::Paste`);
+    /// this only pins that middle click does not navigate.
+    #[test]
+    fn a_middle_click_does_not_navigate() {
+        let proof = Proof::new();
+        proof.source.set("[[Folio]]\nplain".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let link = point_in_line_range(&proof, 0, 2..7);
+        click_with(
+            &mut ui,
+            link,
+            PointerButton::Middle,
+            Modifiers::default(),
+            0,
+        );
+
+        assert!(
+            proof.links.borrow().is_empty(),
+            "middle click must not navigate: {:?}",
+            proof.links.borrow()
+        );
     }
 }

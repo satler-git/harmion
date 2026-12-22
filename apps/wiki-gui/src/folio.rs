@@ -15,8 +15,8 @@
 
 use super::*;
 use crate::editor_proof::{
-    EmbedContent, EmbedRef, EmbedResolver, EmbedState, TitleSet, editor_view, embed_cache_key,
-    embeds_in, intrinsic_embed_state, title_set,
+    EmbedContent, EmbedRef, EmbedResolver, EmbedState, LinkGesture, LinkOpener, TitleSet,
+    editor_view, embed_cache_key, embeds_in, intrinsic_embed_state, title_set,
 };
 use crate::folio_theme::*;
 use std::cell::Cell;
@@ -37,6 +37,14 @@ struct FolioTab {
     kind: String,
     history: Vec<String>,
     history_index: usize,
+}
+
+/// A link whose title matches more than one page, waiting for the user to
+/// choose (design.md §9). `candidates` is ordered deterministically.
+#[derive(Clone)]
+struct TitleChooser {
+    gesture: LinkGesture,
+    candidates: Vec<Summary>,
 }
 
 /// The editing state of one open `ContentId`.
@@ -64,6 +72,10 @@ struct DocumentBuffer {
     loaded: Cell<bool>,
     load_error: Signal<Option<String>>,
     save_error: Signal<Option<String>>,
+    /// The page title as edited in place above the body (FR-09). It holds the
+    /// typed value across a failed commit; `title_error` reports the failure.
+    title_draft: Signal<String>,
+    title_error: Signal<Option<String>>,
     /// Bumped on every edit. A save applies its result only when this still
     /// matches the value captured before the request, so an older response
     /// never overwrites newer edits.
@@ -88,6 +100,8 @@ impl DocumentBuffer {
             loaded: Cell::new(false),
             load_error: signal(None),
             save_error: signal(None),
+            title_draft: signal(String::new()),
+            title_error: signal(None),
             save_generation: Cell::new(0),
             schedule_token: Cell::new(0),
             retry_delay_ms: Cell::new(AUTOSAVE_DELAY_MS),
@@ -112,6 +126,11 @@ pub(crate) struct FolioState {
     refresh_error: Signal<Option<String>>,
     /// A failed `create_page`. Kept separate from a document's save error.
     new_page_error: Signal<Option<String>>,
+    /// The same-title chooser (composition.md §4 / D-58): a link whose title
+    /// matches several pages must not silently pick one.
+    chooser: Signal<Option<TitleChooser>>,
+    /// The highlighted row of the open `chooser`; reset when it opens.
+    chooser_selected: Signal<usize>,
     top_hover: Signal<bool>,
     hover_generation: Rc<Cell<u64>>,
     status_dot: NodeRef,
@@ -138,6 +157,8 @@ impl FolioState {
             titles,
             refresh_error: signal(None),
             new_page_error: signal(None),
+            chooser: signal(None),
+            chooser_selected: signal(0),
             top_hover: signal(false),
             hover_generation: Rc::new(Cell::new(0)),
             status_dot: node_ref(),
@@ -294,6 +315,8 @@ impl FolioState {
                 buffer.dirty.set(false);
                 buffer.save_error.set(None);
                 buffer.load_error.set(None);
+                buffer.title_error.set(None);
+                buffer.title_draft.set(page.title.clone());
                 buffer.loaded.set(true);
                 // The saved body and clean flag are set first: if an editor is
                 // already mounted, its on_change sees a clean buffer whose text
@@ -687,6 +710,8 @@ impl FolioState {
                 buffer.dirty.set(false);
                 buffer.save_error.set(None);
                 buffer.load_error.set(None);
+                buffer.title_error.set(None);
+                buffer.title_draft.set(content.title.clone());
                 buffer.loaded.set(true);
                 buffer.text.set(content.body.clone());
                 let tab = FolioTab {
@@ -747,6 +772,255 @@ impl FolioState {
         }
     }
 
+    /// Opens a body link (FR-10, D-52). `raw` is the `[[...]]` target, the part
+    /// before `|`: an `id:` reference uses the id, anything else resolves through
+    /// the summaries by title or alias, and a title with no page is created and
+    /// opened (requirements §5.2: 書けば作る).
+    fn activate_link(&self, raw: &str, gesture: LinkGesture) {
+        let target = raw.trim();
+        if target.is_empty() {
+            return;
+        }
+        if let Some(id) = target.strip_prefix("id:") {
+            // A heading fragment is not part of the id.
+            let id = id.split('#').next().unwrap_or(id).trim();
+            if id.is_empty() {
+                return;
+            }
+            match self
+                .summaries
+                .get_untracked()
+                .into_iter()
+                .find(|summary| summary.id == id)
+            {
+                Some(summary) => self.open_with_gesture(
+                    &summary.id,
+                    &summary.title,
+                    &summary.content_type,
+                    gesture,
+                ),
+                None => self.open_with_gesture(id, "", "page", gesture),
+            }
+            return;
+        }
+        // A heading fragment is not part of the page title.
+        let title = target.split('#').next().unwrap_or(target).trim();
+        if title.is_empty() {
+            return;
+        }
+        let mut candidates: Vec<Summary> = self
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .filter(|summary| {
+                // Only pages: a snippet that shares a title must not be
+                // opened (or created) by a body link.
+                summary.content_type == "page"
+                    && (summary.title == title
+                        || summary.aliases.iter().any(|alias| alias == title))
+            })
+            .collect();
+        match candidates.len() {
+            0 => self.create_and_open(title, gesture),
+            1 => {
+                let summary = candidates.remove(0);
+                self.open_with_gesture(&summary.id, &summary.title, &summary.content_type, gesture);
+            }
+            _ => {
+                // D-58: created-oldest first, ContentId ascending on a tie.
+                candidates.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+                self.chooser_selected.set(0);
+                self.chooser.set(Some(TitleChooser {
+                    gesture,
+                    candidates,
+                }));
+            }
+        }
+    }
+
+    /// Opens a resolved page with the gesture the click asked for.
+    fn open_with_gesture(&self, id: &str, title: &str, kind: &str, gesture: LinkGesture) {
+        match gesture {
+            LinkGesture::Current => self.open_page(id, title, kind),
+            LinkGesture::Background => self.open(id, title, kind, true),
+            LinkGesture::NewWindow => {
+                // D-52's Shift+click window is deferred. One `App` owns one
+                // `FolioState`, so a second window needs the per-window
+                // `ViewState` split from the shared `DocumentBuffer` (W-12);
+                // opening the page here instead would fake the gesture.
+            }
+        }
+    }
+
+    /// Creates the page a title link points at and opens it. A failure keeps the
+    /// body unchanged and surfaces a short error.
+    fn create_and_open(&self, title: &str, gesture: LinkGesture) {
+        match self.source.create_page(title, &format!("# {title}\n\n")) {
+            Ok(content) => {
+                self.new_page_error.set(None);
+                let summary = Summary::from(&content);
+                self.summaries.update(|items| {
+                    items.retain(|item| item.id != summary.id);
+                    items.insert(0, summary);
+                });
+                self.rebuild_titles();
+                // Unresolved-link styling reads the title set: repaint every
+                // open editor so the new page stops looking missing.
+                for buffer in self.buffers.borrow().values() {
+                    buffer.editor.redecorate();
+                }
+                self.open_with_gesture(&content.id, &content.title, &content.content_type, gesture);
+                self.status.set(self.source.status());
+            }
+            Err(error) => {
+                eprintln!("wiki-gui: link target creation failed for {title}: {error}");
+                self.new_page_error
+                    .set(Some("リンク先を作成できません".to_owned()));
+                self.status.set(self.source.status());
+            }
+        }
+    }
+
+    /// Commits an in-place title edit (FR-09). An empty title is rejected; a
+    /// failure keeps the previous title, the typed value and a short error.
+    ///
+    /// When the body opens with `# <old title>`, that heading is renamed too
+    /// (B1): the rewrite goes through the buffer text, is saved first, and the
+    /// metadata rename uses the revision that save returned. A body save
+    /// failure leaves the title alone.
+    fn commit_title(&self, id: &str, title: &str) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        let title = title.trim();
+        let current = self
+            .tabs
+            .get_untracked()
+            .into_iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| tab.title)
+            .unwrap_or_default();
+        if title.is_empty() {
+            // Not a rename: put the field back to the committed title.
+            buffer.title_draft.set(current);
+            return;
+        }
+        if title == current {
+            buffer.title_draft.set(current);
+            buffer.title_error.set(None);
+            return;
+        }
+
+        let body = buffer.text.get_untracked();
+        if let Some(renamed) = sync_title_heading(&body, &current, title) {
+            // One undoable step: the signal feeds the editor's history, and the
+            // normal save path owns the revision.
+            buffer.text.set(renamed.clone());
+            self.on_buffer_change(id, &renamed);
+            self.save_document(id);
+            if buffer.dirty.get() {
+                // The body could not be saved; the title stays as it was.
+                buffer
+                    .title_error
+                    .set(Some("本文を保存できないため変更できません".to_owned()));
+                self.refresh_revision(id);
+                self.status.set(self.source.status());
+                return;
+            }
+        }
+
+        let rev = buffer.rev.get();
+        match self.source.update_title(id, rev, title) {
+            Ok(content) => {
+                // update_meta bumps the revision even though the body is unchanged.
+                buffer.rev.set(content.rev);
+                buffer.title_draft.set(content.title.clone());
+                buffer.title_error.set(None);
+                self.update_tab_meta(id, &content.title, &content.content_type);
+                self.replace_summary(&content);
+                self.rebuild_titles();
+                // Link styling depends on the known titles.
+                for other in self.buffers.borrow().values() {
+                    other.editor.redecorate();
+                }
+                self.status.set(self.source.status());
+            }
+            Err(error) => {
+                eprintln!("wiki-gui: title update failed for {id}: {error}");
+                // A revision conflict is recoverable: take the server's current
+                // revision so the next commit can succeed, and keep the draft.
+                if is_revision_conflict(&error) {
+                    let refreshed = self.refresh_revision(id);
+                    buffer.title_error.set(Some(if refreshed {
+                        "タイトルが競合しました。もう一度確定してください".to_owned()
+                    } else {
+                        "タイトルを変更できません".to_owned()
+                    }));
+                } else {
+                    buffer
+                        .title_error
+                        .set(Some("タイトルを変更できません".to_owned()));
+                }
+                // The typed value stays in `title_draft` so nothing is lost.
+                self.status.set(self.source.status());
+            }
+        }
+    }
+
+    /// Re-reads `buffer.rev` from the server after a conflict (M4) so the next
+    /// commit is checked against the current revision. The body and the typed
+    /// draft are left alone. Returns whether the revision was refreshed.
+    fn refresh_revision(&self, id: &str) -> bool {
+        let Some(buffer) = self.buffer(id) else {
+            return false;
+        };
+        match self.source.workspace(id) {
+            Ok(workspace) => {
+                buffer.rev.set(workspace.page.rev);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Returns keyboard focus to the active document's editor. The chooser is
+    /// removed when it closes, so focus must not stay on it.
+    fn focus_active_editor(&self) {
+        let Some(id) = self.active_id_untracked() else {
+            return;
+        };
+        let Some(buffer) = self.buffer(&id) else {
+            return;
+        };
+        if buffer.load_error.get_untracked().is_some() {
+            return;
+        }
+        if buffer.host.get().is_some() {
+            buffer.host.focus();
+            *self.focused_document.borrow_mut() = Some(id);
+        }
+    }
+
+    /// Replaces one summary in place, preserving the list order.
+    fn replace_summary(&self, content: &Content) {
+        let summary = Summary::from(content);
+        self.summaries.update(|items| {
+            if let Some(existing) = items.iter_mut().find(|item| item.id == summary.id) {
+                *existing = summary;
+            } else {
+                items.insert(0, summary);
+            }
+        });
+    }
+
+    /// Rebuilds the known-title set used to style unresolved links.
+    fn rebuild_titles(&self) {
+        let summaries = self.summaries.get_untracked();
+        let mut titles = self.titles.borrow_mut();
+        titles.clear();
+        titles.extend(summaries.iter().map(|summary| summary.title.clone()));
+    }
+
     fn refresh_summaries(&self) {
         match self.source.refresh() {
             Ok(summaries) => {
@@ -785,6 +1059,38 @@ impl FolioState {
     }
 }
 
+/// Rewrites the body's leading `# <old title>` heading to `# <new title>`
+/// (B1), when the first non-empty line is exactly that heading. Returns `None`
+/// when the body has no such line, so the rename stays metadata-only.
+fn sync_title_heading(body: &str, old: &str, new: &str) -> Option<String> {
+    let heading = format!("# {old}");
+    let mut start = 0;
+    for line in body.split_inclusive('\n') {
+        let content = line.trim_end_matches('\n').trim_end_matches('\r');
+        if content.trim().is_empty() {
+            start += line.len();
+            continue;
+        }
+        if content.trim() != heading {
+            return None;
+        }
+        let mut out = String::with_capacity(body.len() + new.len());
+        out.push_str(&body[..start]);
+        out.push_str("# ");
+        out.push_str(new);
+        // Keep the line's own ending.
+        out.push_str(&body[start + content.len()..]);
+        return Some(out);
+    }
+    None
+}
+
+/// Whether a title-commit failure is the server's revision conflict, which
+/// [`FolioState::refresh_revision`] can recover from.
+fn is_revision_conflict(error: &str) -> bool {
+    error.contains("revision conflict") || error.contains("revision_conflict")
+}
+
 pub(crate) fn layout(state: &FolioState) -> Div {
     let (sans, _mono) = super::fonts();
     let key_state = state.clone();
@@ -813,6 +1119,10 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .child(dyn_view({
             let state = state.clone();
             move || connection_dot(&state)
+        }))
+        .child(dyn_view({
+            let state = state.clone();
+            move || chooser_view(&state)
         }));
     // Focus follows the active document. This is an effect rather than a
     // direct call in the switching event: a new tab's row and editor are
@@ -1170,6 +1480,10 @@ fn editor_area(state: &FolioState, id: &str, buffer: Rc<DocumentBuffer>) -> Div 
         embeds: buffer.embeds,
         titles: buffer.embed_titles,
     });
+    let link_state = state.clone();
+    let opener: LinkOpener = Rc::new(move |target: &str, gesture: LinkGesture| {
+        link_state.activate_link(target, gesture);
+    });
     let editor = editor_view(
         buffer.text,
         buffer.editor,
@@ -1177,6 +1491,7 @@ fn editor_area(state: &FolioState, id: &str, buffer: Rc<DocumentBuffer>) -> Div 
         buffer.cells.clone(),
         state.titles.clone(),
         resolver,
+        opener,
         sans(),
     )
     .read_only(false)
@@ -1463,37 +1778,55 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
     });
     let title_state = state.clone();
     let title_id = id.to_owned();
-    let title_memo = memo(move || {
-        let buffer = title_state.buffer(&title_id)?;
+    let title_view = dyn_view(move || {
+        let Some(buffer) = title_state.buffer(&title_id) else {
+            return div().into_view();
+        };
         if buffer.load_error.get().is_some() {
-            return None;
+            return div().into_view();
         }
-        let title = title_state
-            .tabs
-            .get()
-            .into_iter()
-            .find(|tab| tab.id == title_id)
-            .map(|tab| tab.title)?;
-        if title.is_empty() {
-            return None;
-        }
-        let body = buffer.text.get();
-        let in_body = body
-            .lines()
-            .next()
-            .map(str::trim)
-            .is_some_and(|line| line == format!("# {title}"));
-        if in_body { None } else { Some(title) }
-    });
-    let title_view = dyn_view(move || match title_memo.get() {
-        Some(title) => text(title)
+        let draft = buffer.title_draft;
+        let error = buffer.title_error;
+        let commit_state = title_state.clone();
+        let commit_id = title_id.clone();
+        let blur_state = title_state.clone();
+        let blur_id = title_id.clone();
+        // Editing again clears the previous failure.
+        let clear_error = buffer.title_error;
+        let input = text_input()
+            .value(draft)
+            .w_full()
+            .px(0.0_f32)
+            .py(2.0_f32)
+            .bg(BG)
             .font_family(sans())
-            .text_size(24.0_f32)
+            // The mockup's `display` step (design.md §12, typeScale.display).
+            .text_size(30.0_f32)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(TEXT)
-            .mb(18.0_f32)
-            .into_view(),
-        None => div().into_view(),
+            .on_input(move |_| {
+                if clear_error.get_untracked().is_some() {
+                    clear_error.set(None);
+                }
+            })
+            .on_submit(move |text| commit_state.commit_title(&commit_id, text))
+            .on_focus_change(move |focused| {
+                if !focused {
+                    let text = draft.get_untracked();
+                    blur_state.commit_title(&blur_id, &text);
+                }
+            });
+        let mut column = div().flex().flex_col().w_full().mb(18.0_f32).child(input);
+        if let Some(message) = error.get() {
+            column = column.child(
+                text(message)
+                    .font_family(sans())
+                    .text_size(12.0_f32)
+                    .text_color(DANGER)
+                    .mt(6.0_f32),
+            );
+        }
+        column.into_view()
     });
     div()
         .flex()
@@ -1533,10 +1866,142 @@ fn empty_view() -> Div {
     )
 }
 
+/// The same-title chooser (design.md §9). Candidates are told apart by their
+/// excerpt, not by repeating the page name, and a row opens the page directly.
+/// The overlay takes focus while it is open, so the editor behind it receives
+/// no keys; Up/Down move the highlight, Enter opens it and Esc dismisses.
+///
+/// Deferred: the "今後もこのページを開く" checkbox that would normalize the
+/// clicked link to `[[id:<hex>|<label>]]` as one undoable edit. It needs the
+/// clicked link's byte range carried from the editor through [`LinkOpener`],
+/// which is a wider change than this fix.
+fn chooser_view(state: &FolioState) -> View {
+    let Some(chooser) = state.chooser.get() else {
+        return div().into_view();
+    };
+    let selected = state.chooser_selected.get();
+    let mut rows = div().flex().flex_col().w_full().p(6.0_f32).gap(2.0_f32);
+    for (index, summary) in chooser.candidates.iter().enumerate() {
+        let open_state = state.clone();
+        let id = summary.id.clone();
+        let title = summary.title.clone();
+        let kind = summary.content_type.clone();
+        let gesture = chooser.gesture;
+        let is_selected = index == selected;
+        let excerpt = if summary.excerpt.trim().is_empty() {
+            "（空のページ）".to_owned()
+        } else {
+            summary.excerpt.clone()
+        };
+        rows = rows.child(
+            div()
+                .w_full()
+                .px(12.0_f32)
+                .py(10.0_f32)
+                .rounded(6.0_f32)
+                .bg(if is_selected {
+                    SURFACE_HOVER
+                } else {
+                    rgba(0x00000000)
+                })
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    open_state.chooser.set(None);
+                    open_state.open_with_gesture(&id, &title, &kind, gesture);
+                    open_state.focus_active_editor();
+                })
+                .child(
+                    text(excerpt)
+                        .font_family(sans())
+                        .text_size(13.0_f32)
+                        .text_color(TEXT_MUTED),
+                ),
+        );
+    }
+    let dismiss = state.clone();
+    let key_state = state.clone();
+    let overlay = node_ref();
+    let count = chooser.candidates.len();
+    let gesture = chooser.gesture;
+    let candidates = chooser.candidates.clone();
+    let view = div()
+        .absolute()
+        .left(0.0_f32)
+        .top(0.0_f32)
+        .w_full()
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x08080acc))
+        .node_ref(overlay)
+        .focusable()
+        .on_click(move |event| {
+            event.stop_propagation();
+            dismiss.chooser.set(None);
+            dismiss.focus_active_editor();
+        })
+        .on_key_down(move |event| {
+            // A modal chooser owns the keyboard: stopping the event here keeps
+            // every key away from the editor and the shell behind it.
+            event.stop_propagation();
+            event.prevent_default();
+            match &event.key {
+                Key::Named(NamedKey::Escape) => {
+                    key_state.chooser.set(None);
+                    key_state.focus_active_editor();
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let index = key_state
+                        .chooser_selected
+                        .get_untracked()
+                        .min(count.saturating_sub(1));
+                    if let Some(summary) = candidates.get(index) {
+                        key_state.chooser.set(None);
+                        key_state.open_with_gesture(
+                            &summary.id,
+                            &summary.title,
+                            &summary.content_type,
+                            gesture,
+                        );
+                        key_state.focus_active_editor();
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    let index = (key_state.chooser_selected.get_untracked() + 1)
+                        .min(count.saturating_sub(1));
+                    key_state.chooser_selected.set(index);
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    let index = key_state.chooser_selected.get_untracked().saturating_sub(1);
+                    key_state.chooser_selected.set(index);
+                }
+                _ => {}
+            }
+        })
+        .child(
+            div()
+                .w(420.0_f32)
+                .bg(ELEVATED)
+                .rounded(10.0_f32)
+                .child(rows),
+        )
+        .into_view();
+    // `into_view` has bound the ref; focus now so the overlay is the key target
+    // from the next update on.
+    overlay.focus();
+    view
+}
+
 fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     let ctrl = event.modifiers.ctrl;
     let alt = event.modifiers.alt;
-    if ctrl && event.key.is_char('w') {
+    if state.chooser.get_untracked().is_some() && event.key == Key::Named(NamedKey::Escape) {
+        event.prevent_default();
+        state.chooser.set(None);
+    } else if ctrl && event.key.is_char('w') {
         event.prevent_default();
         state.close_tab(state.active_index());
     } else if ctrl && event.key == Key::Named(NamedKey::Tab) {
@@ -1583,6 +2048,7 @@ mod tests {
         summaries: RefCell<Vec<Summary>>,
         workspaces: RefCell<BTreeMap<String, Workspace>>,
         saves: RefCell<Vec<(String, u64, String)>>,
+        title_updates: RefCell<Vec<(String, u64, String)>>,
         save_attempts: Cell<usize>,
         workspace_calls: Cell<usize>,
         next_page: Cell<usize>,
@@ -1591,6 +2057,8 @@ mod tests {
         fail_load: Cell<bool>,
         fail_refresh: Cell<bool>,
         fail_create: Cell<bool>,
+        fail_title: Cell<bool>,
+        conflict_title: Cell<bool>,
         status: Cell<Source>,
         normalize: RefCell<Option<Normalizer>>,
     }
@@ -1636,6 +2104,7 @@ mod tests {
                 summaries: RefCell::new(summaries),
                 workspaces: RefCell::new(workspaces),
                 saves: RefCell::new(Vec::new()),
+                title_updates: RefCell::new(Vec::new()),
                 save_attempts: Cell::new(0),
                 workspace_calls: Cell::new(0),
                 next_page: Cell::new(0),
@@ -1644,6 +2113,8 @@ mod tests {
                 fail_load: Cell::new(false),
                 fail_refresh: Cell::new(false),
                 fail_create: Cell::new(false),
+                fail_title: Cell::new(false),
+                conflict_title: Cell::new(false),
                 status: Cell::new(Source::Server),
                 normalize: RefCell::new(None),
             })
@@ -1781,6 +2252,38 @@ mod tests {
             Ok(content)
         }
 
+        fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, String> {
+            if self.fail_title.get() {
+                self.status.set(Source::Offline);
+                return Err("offline title".to_owned());
+            }
+            self.status.set(Source::Server);
+            if self.conflict_title.get() {
+                // The shape the server returns for a 409 (store::update_meta).
+                return Err(
+                    r#"{"code":409,"message":"revision conflict","data":{"type":"revision_conflict"}}"#
+                        .to_owned(),
+                );
+            }
+            self.title_updates
+                .borrow_mut()
+                .push((id.to_owned(), rev, title.to_owned()));
+            let mut workspaces = self.workspaces.borrow_mut();
+            let workspace = workspaces.get_mut(id).ok_or_else(|| "missing".to_owned())?;
+            workspace.page.rev = rev + 1;
+            workspace.page.title = title.to_owned();
+            let content = workspace.page.clone();
+            if let Some(existing) = self
+                .summaries
+                .borrow_mut()
+                .iter_mut()
+                .find(|summary| summary.id == id)
+            {
+                *existing = Summary::from(&content);
+            }
+            Ok(content)
+        }
+
         fn session(&self) -> Option<SessionFile> {
             self.session.borrow().clone()
         }
@@ -1838,11 +2341,17 @@ mod tests {
         if !node.visible {
             return;
         }
-        if let NodeKind::Text(text) = &node.kind
-            && !text.text.trim().is_empty()
-        {
-            out.push_str(&text.text);
-            out.push('\n');
+        match &node.kind {
+            NodeKind::Text(text) if !text.text.trim().is_empty() => {
+                out.push_str(&text.text);
+                out.push('\n');
+            }
+            // The editable page title is an input, not a text node.
+            NodeKind::Edit(edit) if !edit.text.trim().is_empty() => {
+                out.push_str(&edit.text);
+                out.push('\n');
+            }
+            _ => {}
         }
         for &child in &node.children {
             collect_node(document, child, out);
@@ -1919,6 +2428,100 @@ mod tests {
             id
         });
         click_node(ui, button);
+    }
+
+    /// Clicks `needle` in one editor row of `id`'s body. The point is found by
+    /// scanning the line so it lands on the glyphs, not on the row's empty width.
+    fn click_editor_text(
+        ui: &mut Ui,
+        state: &FolioState,
+        id: &str,
+        row: usize,
+        needle: &str,
+        modifiers: Modifiers,
+    ) {
+        let buffer = buffer_of(state, id);
+        let host = buffer.host.get().expect("editor node");
+        let text = buffer.text.get_untracked();
+        let line_start: usize = text.split_inclusive('\n').take(row).map(str::len).sum();
+        let line = text.split_inclusive('\n').nth(row).unwrap_or_default();
+        let found = line.find(needle).expect("the needle is on the row") + line_start;
+        let range = found..found + needle.len();
+        let rect = with_doc(|document| {
+            let row_node = document.nodes[host].children[row];
+            let text_node = document.nodes[row_node]
+                .children
+                .first()
+                .copied()
+                .unwrap_or(row_node);
+            document.window_rect(text_node).expect("line text laid out")
+        });
+        let mut point = PointF::new(rect.x as f32, rect.y as f32 + rect.height as f32 * 0.5);
+        for step in 0..=200 {
+            let candidate = PointF::new(
+                rect.x as f32 + rect.width as f32 * (step as f32 / 200.0),
+                rect.y as f32 + rect.height as f32 * 0.5,
+            );
+            if buffer
+                .editor
+                .offset_at(candidate)
+                .is_some_and(|at| range.contains(&at))
+            {
+                point = candidate;
+                break;
+            }
+        }
+        for pressed in [true, false] {
+            ui.handle_event(WindowEvent::PointerButton {
+                position: point,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+                time: if pressed { 0 } else { 5 },
+            });
+        }
+        ui.update();
+    }
+
+    fn press_named(ui: &mut Ui, key: NamedKey, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            ui.handle_event(WindowEvent::Key(KeyEvent {
+                key: Key::Named(key),
+                text: None,
+                modifiers,
+                pressed,
+                repeat: false,
+            }));
+        }
+        ui.update();
+    }
+
+    /// The editable title field, found by its text.
+    fn find_edit_node(text: &str) -> Option<NodeId> {
+        with_doc(|document| {
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Edit(edit) = &document.nodes[id].kind
+                    && edit.text == text
+                {
+                    return Some(id);
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            None
+        })
+    }
+
+    /// Focuses the title field and submits `title` with Enter.
+    fn submit_title(ui: &mut Ui, state: &FolioState, id: &str, title: &str) {
+        let buffer = buffer_of(state, id);
+        let current = buffer.title_draft.get_untracked();
+        let input = find_edit_node(&current).expect("the title field is drawn");
+        with_doc(|document| document.pending_focus = Some(Some(input)));
+        ui.update();
+        buffer.title_draft.set(title.to_owned());
+        ui.update();
+        press_named(ui, NamedKey::Enter, Modifiers::default());
     }
 
     #[test]
@@ -2672,5 +3275,462 @@ mod tests {
         type_text(&mut ui, "X");
         assert!(new_page.text.get_untracked().starts_with('X'));
         assert_eq!(p1.text.get_untracked(), "Afirst");
+    }
+
+    #[test]
+    fn clicking_a_body_link_opens_the_target_in_the_current_tab() {
+        let source = FakeSource::new(&[("p1", "One", "[[Two]]"), ("p2", "Two", "two body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Two", Modifiers::default());
+
+        assert_eq!(
+            state.active_id().as_deref(),
+            Some("p2"),
+            "a plain click replaces the current tab"
+        );
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        assert_eq!(buffer_of(&state, "p2").text.get_untracked(), "two body");
+    }
+
+    #[test]
+    fn ctrl_clicking_a_body_link_opens_a_background_tab_without_switching() {
+        let source = FakeSource::new(&[("p1", "One", "[[Two]]"), ("p2", "Two", "two body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Two", Modifiers::PRIMARY);
+
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+        assert_eq!(state.active_index(), 0, "the current tab keeps focus");
+        assert_eq!(state.tabs.get_untracked()[1].id, "p2");
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn clicking_an_unresolved_title_link_creates_and_opens_the_page() {
+        let source = FakeSource::new(&[("p1", "One", "[[Fresh Page]]")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Fresh Page", Modifiers::default());
+
+        let active = state.active_id().expect("a page is open");
+        assert_ne!(active, "p1");
+        let summary = state
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == active)
+            .expect("the created page is listed");
+        assert_eq!(summary.title, "Fresh Page");
+        assert_eq!(
+            buffer_of(&state, &active).text.get_untracked(),
+            "# Fresh Page\n\n"
+        );
+    }
+
+    #[test]
+    fn clicking_a_non_link_byte_does_not_navigate() {
+        let source = FakeSource::new(&[("p1", "One", "plain text"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "plain", Modifiers::default());
+
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+    }
+
+    #[test]
+    fn typing_after_a_link_click_still_edits() {
+        let source = FakeSource::new(&[("p1", "One", "[[Two]]"), ("p2", "Two", "two body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Two", Modifiers::default());
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+
+        type_text(&mut ui, "X");
+        let p2 = buffer_of(&state, "p2");
+        assert!(
+            p2.text.get_untracked().starts_with('X'),
+            "typing must go to the opened page: {}",
+            p2.text.get_untracked()
+        );
+    }
+
+    #[test]
+    fn a_same_title_link_shows_the_chooser_and_the_row_opens_its_page() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Dup]]"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+
+        let chooser = state.chooser.get_untracked().expect("the chooser is shown");
+        assert_eq!(
+            chooser
+                .candidates
+                .iter()
+                .map(|summary| summary.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"],
+            "candidates are ordered deterministically"
+        );
+        assert_eq!(
+            state.active_id().as_deref(),
+            Some("p1"),
+            "nothing opened yet"
+        );
+
+        click_node(
+            &mut ui,
+            find_text_node("alpha body").expect("the excerpt is drawn"),
+        );
+
+        assert_eq!(state.active_id().as_deref(), Some("a"));
+        assert!(state.chooser.get_untracked().is_none());
+    }
+
+    #[test]
+    fn editing_the_title_commits_through_the_source_and_updates_the_tab() {
+        let source = FakeSource::new(&[("p1", "Old", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+
+        submit_title(&mut ui, &state, "p1", "New Title");
+
+        assert_eq!(
+            source.title_updates.borrow().as_slice(),
+            &[("p1".to_owned(), 1, "New Title".to_owned())]
+        );
+        assert_eq!(state.tabs.get_untracked()[0].title, "New Title");
+        assert_eq!(buffer.rev.get(), 2, "update_meta bumps the revision");
+        assert_eq!(buffer.title_error.get_untracked(), None);
+        assert_eq!(buffer.title_draft.get_untracked(), "New Title");
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == "p1" && summary.title == "New Title")
+        );
+        ui.update();
+        assert!(visible_text().contains("New Title"), "{}", visible_text());
+    }
+
+    #[test]
+    fn a_failed_title_commit_keeps_the_previous_title_and_shows_an_error() {
+        let source = FakeSource::new(&[("p1", "Old", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        source.fail_title.set(true);
+
+        submit_title(&mut ui, &state, "p1", "Renamed");
+
+        assert!(source.title_updates.borrow().is_empty());
+        assert_eq!(
+            state.tabs.get_untracked()[0].title,
+            "Old",
+            "a failed commit keeps the previous title"
+        );
+        assert_eq!(
+            buffer.title_error.get_untracked().as_deref(),
+            Some("タイトルを変更できません")
+        );
+        assert_eq!(
+            buffer.title_draft.get_untracked(),
+            "Renamed",
+            "the typed value is not lost"
+        );
+        let text = visible_text();
+        assert!(text.contains("タイトルを変更できません"), "{text}");
+        assert!(!text.contains("offline"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_title_is_not_committed() {
+        let source = FakeSource::new(&[("p1", "Old", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+
+        submit_title(&mut ui, &state, "p1", "   ");
+
+        assert!(source.title_updates.borrow().is_empty());
+        assert_eq!(state.tabs.get_untracked()[0].title, "Old");
+        assert_eq!(buffer.title_draft.get_untracked(), "Old");
+    }
+
+    #[test]
+    fn renaming_a_page_keeps_the_body_heading_in_sync() {
+        let source = FakeSource::new(&[("p1", "Old", "# Old\n\nbody")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+
+        submit_title(&mut ui, &state, "p1", "New");
+
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 1, "# New\n\nbody".to_owned())],
+            "the body heading is renamed through the normal save"
+        );
+        assert_eq!(
+            source.title_updates.borrow().as_slice(),
+            &[("p1".to_owned(), 2, "New".to_owned())],
+            "update_meta uses the revision the body save returned"
+        );
+        assert_eq!(buffer.text.get_untracked(), "# New\n\nbody");
+        assert_eq!(buffer.rev.get(), 3);
+        assert_eq!(state.tabs.get_untracked()[0].title, "New");
+        assert_eq!(buffer.title_draft.get_untracked(), "New");
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == "p1" && summary.title == "New")
+        );
+        ui.update();
+        assert!(visible_text().contains("New"), "{}", visible_text());
+    }
+
+    #[test]
+    fn a_page_created_by_new_page_can_be_renamed() {
+        let source = FakeSource::new(&[]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        state.new_page();
+        ui.update();
+        let id = state.active_id().expect("the new page is active");
+        let buffer = buffer_of(&state, &id);
+        assert_eq!(buffer.text.get_untracked(), "# 無題のページ\n\n");
+
+        submit_title(&mut ui, &state, &id, "Renamed");
+
+        assert_eq!(state.tabs.get_untracked()[0].title, "Renamed");
+        assert_eq!(buffer.text.get_untracked(), "# Renamed\n\n");
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == id && summary.title == "Renamed")
+        );
+    }
+
+    #[test]
+    fn a_page_created_by_a_link_can_be_renamed() {
+        let source = FakeSource::new(&[("p1", "One", "[[Fresh Page]]")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Fresh Page", Modifiers::default());
+        ui.update();
+        let id = state.active_id().expect("the created page is active");
+        assert_ne!(id, "p1");
+
+        submit_title(&mut ui, &state, &id, "Renamed");
+
+        assert_eq!(state.tabs.get_untracked()[0].title, "Renamed");
+        assert_eq!(buffer_of(&state, &id).text.get_untracked(), "# Renamed\n\n");
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == id && summary.title == "Renamed")
+        );
+    }
+
+    #[test]
+    fn a_title_revision_conflict_refreshes_the_revision_and_keeps_the_draft() {
+        let source = FakeSource::new(&[("p1", "Old", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        // Another client moved the page on to revision 2.
+        source.external_save("p1", "external");
+        source.conflict_title.set(true);
+
+        submit_title(&mut ui, &state, "p1", "New");
+
+        assert!(source.title_updates.borrow().is_empty());
+        assert_eq!(state.tabs.get_untracked()[0].title, "Old");
+        assert_eq!(
+            buffer.rev.get(),
+            2,
+            "the revision is refreshed from the server"
+        );
+        assert_eq!(buffer.title_draft.get_untracked(), "New");
+        assert_eq!(
+            buffer.title_error.get_untracked().as_deref(),
+            Some("タイトルが競合しました。もう一度確定してください")
+        );
+
+        // The next commit uses the refreshed revision and succeeds.
+        source.conflict_title.set(false);
+        submit_title(&mut ui, &state, "p1", "New");
+
+        assert_eq!(
+            source.title_updates.borrow().as_slice(),
+            &[("p1".to_owned(), 2, "New".to_owned())]
+        );
+        assert_eq!(state.tabs.get_untracked()[0].title, "New");
+        assert_eq!(buffer.title_error.get_untracked(), None);
+    }
+
+    #[test]
+    fn a_body_save_failure_does_not_commit_the_title() {
+        let source = FakeSource::new(&[("p1", "Old", "# Old\n\nbody")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        source.fail_save.set(true);
+
+        submit_title(&mut ui, &state, "p1", "New");
+
+        assert!(source.saves.borrow().is_empty());
+        assert!(source.title_updates.borrow().is_empty());
+        assert_eq!(state.tabs.get_untracked()[0].title, "Old");
+        assert_eq!(buffer.title_draft.get_untracked(), "New");
+        assert_eq!(
+            buffer.title_error.get_untracked().as_deref(),
+            Some("本文を保存できないため変更できません")
+        );
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "# New\n\nbody",
+            "the rewrite stays as an unsaved draft"
+        );
+    }
+
+    #[test]
+    fn same_title_candidates_are_ordered_by_creation_time_then_id() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Dup]]"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+            ("c", "Dup", "gamma body"),
+        ]);
+        for summary in source.summaries.borrow_mut().iter_mut() {
+            summary.created = match summary.id.as_str() {
+                "b" => "2026-01-01",
+                "a" | "c" => "2026-01-02",
+                _ => "",
+            }
+            .to_owned();
+        }
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+
+        let chooser = state.chooser.get_untracked().expect("the chooser is shown");
+        assert_eq!(
+            chooser
+                .candidates
+                .iter()
+                .map(|summary| summary.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a", "c"],
+            "created-oldest first, ContentId ascending on a tie"
+        );
+    }
+
+    #[test]
+    fn the_chooser_traps_the_keyboard_and_opens_the_highlighted_row() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Dup]]"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+        // The overlay is focused on the update after it is built.
+        ui.update();
+        assert!(state.chooser.get_untracked().is_some());
+
+        type_text(&mut ui, "X");
+        assert_eq!(
+            buffer_of(&state, "p1").text.get_untracked(),
+            "[[Dup]]",
+            "keys must not reach the editor behind the chooser"
+        );
+
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(state.chooser_selected.get_untracked(), 1);
+
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(state.active_id().as_deref(), Some("b"));
+        assert!(state.chooser.get_untracked().is_none());
+    }
+
+    #[test]
+    fn escape_dismisses_the_chooser_and_returns_focus_to_the_editor() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Dup]]"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+        ui.update();
+        assert!(state.chooser.get_untracked().is_some());
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+
+        assert!(state.chooser.get_untracked().is_none());
+        assert_eq!(
+            focused_node(),
+            buffer_of(&state, "p1").host.get(),
+            "focus returns to the body"
+        );
+        type_text(&mut ui, "X");
+        assert!(
+            buffer_of(&state, "p1").text.get_untracked().contains('X'),
+            "typing goes to the body again: {}",
+            buffer_of(&state, "p1").text.get_untracked()
+        );
+    }
+
+    #[test]
+    fn a_title_link_does_not_resolve_to_a_snippet() {
+        let source = FakeSource::new(&[("p1", "One", "[[Dup]]"), ("s1", "Dup", "snippet")]);
+        if let Some(summary) = source
+            .summaries
+            .borrow_mut()
+            .iter_mut()
+            .find(|summary| summary.id == "s1")
+        {
+            summary.content_type = "snippet".to_owned();
+        }
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+
+        let active = state.active_id().expect("a page is active");
+        assert_ne!(active, "s1", "a snippet must not satisfy a page link");
+        assert_eq!(
+            buffer_of(&state, &active).text.get_untracked(),
+            "# Dup\n\n",
+            "the page is created instead"
+        );
     }
 }

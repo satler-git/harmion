@@ -3,7 +3,10 @@
 //! The `Workspace` and `Summary` shapes are the M0 contract used by
 //! `apps/wiki-gui`; do not add or remove their keys. `Content` gained optional
 //! `tags` / `aliases` fields, but they are omitted from JSON when empty so the
-//! existing fixture payload is byte-shape compatible.
+//! existing fixture payload is byte-shape compatible. `Summary` gained
+//! `created`, copied from `Content`, so the GUI can order same-title candidates
+//! by creation time (design.md §9 / D-58); it is always serialized and old
+//! payloads that lack it read as an empty string.
 
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +89,9 @@ pub struct Summary {
     #[serde(default)]
     pub aliases: Vec<String>,
     pub rev: u64,
+    /// Copied from `Content` for the same-title chooser's
+    /// `(created, id)` order (design.md §9 / D-58).
+    pub created: String,
     pub updated_label: String,
     pub excerpt: String,
 }
@@ -102,6 +108,7 @@ impl From<&Content> for Summary {
             tags: content.tags.clone(),
             aliases: content.aliases.clone(),
             rev: content.rev,
+            created: content.created.clone(),
             updated_label: content.updated_label.clone(),
             excerpt: excerpt(&content.body),
         }
@@ -207,4 +214,20 @@ pub fn with_wiki_kind(kinds: impl IntoIterator<Item = String>) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_carries_the_content_creation_time() {
+        let mut content = Content::fixture("p1", "page", "One", "body".to_owned());
+        content.created = "2026-01-02".to_owned();
+        let summary = Summary::from(&content);
+        assert_eq!(summary.created, "2026-01-02");
+
+        let json = serde_json::to_value(&summary).expect("summary serializes");
+        assert_eq!(json["created"], "2026-01-02");
+    }
 }

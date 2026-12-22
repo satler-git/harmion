@@ -34,6 +34,10 @@ pub(crate) struct Summary {
     pub(crate) aliases: Vec<String>,
     #[serde(default)]
     pub(crate) rev: u64,
+    /// Copied from `Content`. The same-title chooser orders by
+    /// `(created, id)` (design.md §9 / D-58); older payloads omit it.
+    #[serde(default)]
+    pub(crate) created: String,
     #[serde(default)]
     pub(crate) updated_label: String,
     #[serde(default)]
@@ -96,6 +100,7 @@ impl From<&Content> for Summary {
             tags: content.tags.clone(),
             aliases: content.aliases.clone(),
             rev: content.rev,
+            created: content.created.clone(),
             updated_label: content.updated_label.clone(),
             excerpt: crate::fixtures::excerpt(&content.body),
             refs: 0,
@@ -365,6 +370,9 @@ pub(crate) trait WikiSource {
     fn search(&self, query: &str) -> Result<Vec<Summary>, String>;
     fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, String>;
     fn create_page(&self, title: &str, body: &str) -> Result<Content, String>;
+    /// Renames a page through `update_meta`, checked against `rev`. The body is
+    /// untouched; the returned `Content` carries the new revision.
+    fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, String>;
     fn session(&self) -> Option<SessionFile>;
     fn store_session(&self, session: SessionFile);
 }
@@ -629,6 +637,28 @@ impl WikiSource for LocalSource {
         self.mark_connected();
         let content = serde_json::from_value::<Content>(value).map_err(|error| {
             let message = format!("新規ページの解釈に失敗: {error}");
+            self.note_failure(&message);
+            message
+        })?;
+        self.remember(&content);
+        Ok(content)
+    }
+
+    fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, String> {
+        // Like save, a rename may reconnect after an offline spell.
+        let value = match rpc_detailed(
+            "update_meta",
+            json!({ "id": id, "rev": rev, "title": title }),
+        ) {
+            Ok(value) => value,
+            Err(failure) => {
+                let message = self.note_rpc_failure(&failure, "タイトルを変更できません");
+                return Err(message);
+            }
+        };
+        self.mark_connected();
+        let content = serde_json::from_value::<Content>(value).map_err(|error| {
+            let message = format!("update_meta の解釈に失敗: {error}");
             self.note_failure(&message);
             message
         })?;

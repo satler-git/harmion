@@ -184,6 +184,7 @@ impl AppState {
             tags: content.tags.clone(),
             aliases: content.aliases.clone(),
             rev: content.rev,
+            created: content.created.clone(),
             updated_label: "たった今".to_owned(),
             excerpt: "# 無題のページ".to_owned(),
             refs: 0,
