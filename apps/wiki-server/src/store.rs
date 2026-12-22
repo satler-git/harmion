@@ -12,21 +12,19 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harmion_wiki_core::{
-    EmbeddedBlock, LinkIndex, canonical_block, outline, parse_links, scan_embedded_blocks,
-};
+use harmion_wiki_core::{EmbeddedBlock, canonical_block, outline, scan_embedded_blocks};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::attachments::{self, Cas, MAX_ATTACHMENT_BYTES};
 use crate::backend::NodeAdapter;
 use crate::error::{RpcError, RpcResult};
-use crate::export;
 use crate::model::{
     Attribute, Content, EmbedView, LinksView, OutlineView, PageInfo, Summary, TwoHopView,
     Workspace, clean_lines, excerpt, with_wiki_kind,
 };
 use crate::transclude;
+use crate::transclude::LinkView;
 use harmion_wiki_core::normalize_body;
 
 const SAVE_LIMIT: usize = 1024 * 1024;
@@ -192,47 +190,16 @@ impl State {
     }
 
     pub fn list(&self) -> Vec<Summary> {
-        // One pass over the bodies: each sender's distinct resolved targets are
-        // its outgoing links, and each resolved target records the distinct
-        // senders linking to it. This replaces building a separate LinkIndex
-        // and parsing every body a second time.
-        let mut outgoing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (id, content) in &self.contents {
-            let mut targets = BTreeSet::new();
-            for link in parse_links(&content.body) {
-                if link.embed {
-                    continue;
-                }
-                if let Some(target) = self.resolve(&link.target) {
-                    targets.insert(target.id.clone());
-                }
-            }
-            for target in &targets {
-                if target != id {
-                    incoming
-                        .entry(target.clone())
-                        .or_default()
-                        .insert(id.clone());
-                }
-            }
-            outgoing.insert(id.clone(), targets);
-        }
+        // `list`, `workspace` and the providers all read the same resolved
+        // link view, so their counts cannot disagree.
+        let links = LinkView::new(&self.contents);
         let mut items = self
             .contents
             .values()
             .map(|content| {
                 let mut summary = Summary::from(content);
-                summary.outgoing_count = Some(
-                    outgoing
-                        .get(&content.id)
-                        .map_or(0, std::collections::BTreeSet::len),
-                );
-                summary.backlinks_count = Some(
-                    incoming
-                        .get(&content.id)
-                        .map_or(0, std::collections::BTreeSet::len),
-                );
+                summary.outgoing_count = Some(links.outgoing(&content.id).len());
+                summary.backlinks_count = Some(links.backlinks(&content.id).len());
                 summary
             })
             .collect::<Vec<_>>();
@@ -259,103 +226,56 @@ impl State {
             .ok_or_else(|| RpcError::not_found(format!("content {id:?} not found")))
     }
 
-    pub fn resolve(&self, target: &str) -> Option<&Content> {
-        transclude::resolve_target(&self.contents, target)
-    }
-
-    /// Store an attachment original and create (or reuse) its `kind=attachment`
-    /// Content. The bytes are written to the CAS first; a Content write failure
-    /// leaves an orphan that a retry reuses by hash.
+    /// Store an attachment original and create its `kind=attachment` Content.
+    /// The bytes are written to the hash-addressed CAS first; the Content is a
+    /// separate record, so the same original can back several Contents. A
+    /// Content write failure leaves an orphan that a retry reuses by hash.
+    ///
+    /// Dimensions come from the encoded bytes; client-provided values are
+    /// ignored so metadata cannot disagree with the original.
+    #[cfg(test)]
     pub fn attachment_put(
         &mut self,
         name: &str,
         media_type: &str,
         bytes: &[u8],
-        width: Option<u64>,
-        height: Option<u64>,
+        _width: Option<u64>,
+        _height: Option<u64>,
     ) -> RpcResult<Content> {
         self.ensure_writable("attachment_put")?;
-        let name = name.trim();
-        if name.is_empty() || name.len() > 1024 {
-            return Err(RpcError::bad_request(
-                "attachment name must be 1 to 1024 bytes",
-            ));
-        }
-        let media_type = media_type.trim();
-        if media_type.is_empty() || media_type.len() > 128 {
-            return Err(RpcError::bad_request(
-                "attachment media_type must be 1 to 128 bytes",
-            ));
-        }
-        if bytes.len() > MAX_ATTACHMENT_BYTES {
-            return Err(RpcError::new(
-                413,
-                format!(
-                    "attachment exceeds the 10 MiB limit ({} bytes)",
-                    bytes.len()
-                ),
-            ));
-        }
-        let hash = attachments::sha256_hex(bytes);
-        let dimensions = match (width, height) {
-            (Some(width), Some(height)) if width > 0 && height > 0 => (Some(width), Some(height)),
-            _ => match attachments::image_dimensions(bytes, media_type) {
-                Some((width, height)) => (Some(width), Some(height)),
-                None => (None, None),
-            },
-        };
-        // The same bytes reuse the existing attachment Content (and its CAS
-        // entry) instead of creating a second reference to the same original.
-        // Its display metadata (name/media_type/width/height) follows the
-        // latest put, while id, kind, body and binding stay fixed.
-        if let Some(existing) = self.contents.values().find(|content| {
-            content.kinds.iter().any(|kind| kind == "attachment")
-                && content
-                    .attributes
-                    .iter()
-                    .find(|attribute| {
-                        attribute.namespace == "attachment" && attribute.key == "hash"
-                    })
-                    .and_then(|attribute| attribute.value.as_str())
-                    == Some(hash.as_str())
-        }) {
-            let mut existing = existing.clone();
-            self.cas.write(&hash, bytes).map_err(RpcError::internal)?;
-            let mut changed = false;
-            if existing.title != name {
-                existing.title = name.to_owned();
-                changed = true;
-            }
-            changed |= set_attachment_attribute(&mut existing.attributes, "name", json!(name));
-            changed |=
-                set_attachment_attribute(&mut existing.attributes, "media_type", json!(media_type));
-            changed |=
-                set_attachment_attribute(&mut existing.attributes, "size", json!(bytes.len()));
-            if let (Some(width), Some(height)) = dimensions {
-                changed |=
-                    set_attachment_attribute(&mut existing.attributes, "width", json!(width));
-                changed |=
-                    set_attachment_attribute(&mut existing.attributes, "height", json!(height));
-            } else {
-                changed |= remove_attachment_attribute(&mut existing.attributes, "width");
-                changed |= remove_attachment_attribute(&mut existing.attributes, "height");
-            }
-            if changed {
-                existing.rev = existing.rev.saturating_add(1);
-                existing.updated_at = now_micros();
-                existing.updated_label = "たった今".to_owned();
-                check_size(&existing)?;
-                let id = existing.id.clone();
-                self.mutate(|contents| {
-                    contents.insert(id, existing.clone());
-                    Ok(())
-                })?;
-            }
-            return Ok(existing);
-        }
-        self.cas.write(&hash, bytes).map_err(RpcError::internal)?;
+        let prepared = prepare_attachment(name, media_type, bytes)?;
+        self.cas
+            .write(&prepared.hash, bytes)
+            .map_err(RpcError::internal)?;
+        self.attachment_create(prepared, bytes)
+    }
+
+    /// The CAS handle, cloned so I/O can run outside the store lock.
+    pub fn cas_handle(&self) -> Cas {
+        self.cas.clone()
+    }
+
+    /// Create an attachment Content for bytes already registered in the CAS.
+    /// `prepared` must have been produced from the same bytes.
+    pub fn attachment_create(
+        &mut self,
+        prepared: PreparedAttachment,
+        bytes: &[u8],
+    ) -> RpcResult<Content> {
+        self.ensure_writable("attachment_put")?;
         let id = self.fresh_id();
-        let (width, height) = dimensions;
+        let PreparedAttachment {
+            name,
+            media_type,
+            hash,
+            size,
+            dimensions,
+        } = prepared;
+        if size != bytes.len() || attachments::sha256_hex(bytes) != hash {
+            return Err(RpcError::internal(
+                "prepared attachment does not match the supplied bytes",
+            ));
+        }
         let mut attributes = vec![
             Attribute::new("attachment", "hash", json!(hash)),
             Attribute::new(
@@ -365,16 +285,16 @@ impl State {
             ),
             Attribute::new("attachment", "name", json!(name)),
             Attribute::new("attachment", "media_type", json!(media_type)),
-            Attribute::new("attachment", "size", json!(bytes.len())),
+            Attribute::new("attachment", "size", json!(size)),
         ];
-        if let (Some(width), Some(height)) = (width, height) {
+        if let Some((width, height)) = dimensions {
             attributes.push(Attribute::new("attachment", "width", json!(width)));
             attributes.push(Attribute::new("attachment", "height", json!(height)));
         }
         let content = Content {
             id,
             content_type: "attachment".to_owned(),
-            title: name.to_owned(),
+            title: name,
             body: String::new(),
             format: None,
             language: None,
@@ -397,55 +317,40 @@ impl State {
         Ok(content)
     }
 
+    /// The CAS handle and Content metadata needed to read an attachment. The
+    /// caller can drop the store lock before doing CAS I/O and verification.
+    pub fn attachment_source(&self, id: &str) -> RpcResult<(Cas, Content)> {
+        if let Backend::Node(node) = &self.backend {
+            return Err(node.write_unsupported("attachment_get"));
+        }
+        let content = self.open(id)?;
+        Ok((self.cas.clone(), content))
+    }
+
     /// Read and verify the original bytes for an attachment Content.
+    #[cfg(test)]
     pub fn attachment_get(&self, id: &str) -> RpcResult<Vec<u8>> {
         if let Backend::Node(node) = &self.backend {
             return Err(node.write_unsupported("attachment_get"));
         }
         let content = self.open(id)?;
-        // Any kind may own an original (attachments.md §3); the marker is the
-        // `attachment.hash` attribute, not `kind=attachment`.
-        let hash = content
-            .attributes
-            .iter()
-            .find(|attribute| attribute.namespace == "attachment" && attribute.key == "hash")
-            .and_then(|attribute| attribute.value.as_str())
-            .ok_or_else(|| {
-                RpcError::bad_request(format!(
-                    "attachment {id:?} has no attachment.hash attribute"
-                ))
-            })?;
-        if !attachments::valid_hash(hash) {
-            return Err(RpcError::internal(format!(
-                "attachment {id:?} has an invalid hash"
-            )));
-        }
-        let bytes = self
-            .cas
-            .read(hash)
-            .map_err(RpcError::internal)?
-            .ok_or_else(|| {
-                RpcError::not_found(format!(
-                    "attachment original {hash} is not available on this server"
-                ))
-            })?;
-        if attachments::sha256_hex(&bytes) != hash {
-            return Err(RpcError::internal(format!(
-                "attachment original {hash} failed hash verification"
-            )));
-        }
-        let binding = content
-            .attributes
-            .iter()
-            .find(|attribute| attribute.namespace == "attachment" && attribute.key == "binding")
-            .and_then(|attribute| attribute.value.as_str());
-        let expected = attachments::binding(id, &bytes);
-        if binding != Some(expected.as_str()) {
-            return Err(RpcError::internal(format!(
-                "attachment {id:?} failed binding verification"
-            )));
-        }
-        Ok(bytes)
+        attachment_bytes(&self.cas, &content)
+    }
+
+    /// CAS handle plus the referenced hash set, so GC I/O can run outside the
+    /// store lock.
+    pub fn attachment_gc_inputs(&self) -> RpcResult<(Cas, BTreeSet<String>)> {
+        self.ensure_writable("attachment_gc")?;
+        Ok((self.cas.clone(), referenced_hashes(&self.contents)))
+    }
+
+    /// Delete CAS originals that no Content references. This is an explicit
+    /// operation (attachments.md §5 Should); deletion never triggers it.
+    #[cfg(test)]
+    pub fn attachment_gc(&self) -> RpcResult<Value> {
+        self.ensure_writable("attachment_gc")?;
+        let referenced = referenced_hashes(&self.contents);
+        gc_cas(&self.cas, &referenced)
     }
 
     pub fn workspace(&self, id: &str) -> RpcResult<Workspace> {
@@ -477,22 +382,18 @@ impl State {
         let after = clean_lines(&page.body[cursor..]);
         let snippet = embeds.first().map(|embed| embed.snippet.clone());
 
-        let index = LinkIndex::from_documents(
-            self.contents
-                .iter()
-                .map(|(id, content)| (id.clone(), content.body.clone())),
-        );
-        let outgoing = parse_links(&page.body)
-            .into_iter()
-            .filter(|link| !link.embed)
-            .filter_map(|link| self.resolve(&link.target).map(Summary::from))
+        let links = LinkView::new(&self.contents);
+        let outgoing = links
+            .outgoing(id)
+            .iter()
+            .filter_map(|id| self.contents.get(id).map(Summary::from))
             .collect::<Vec<_>>();
-        let backlinks = index
+        let backlinks = links
             .backlinks(id)
             .iter()
             .filter_map(|id| self.contents.get(id).map(Summary::from))
             .collect::<Vec<_>>();
-        let two_hop = index
+        let two_hop = links
             .two_hop(id)
             .into_iter()
             .filter_map(|hop| {
@@ -1030,15 +931,37 @@ impl State {
         })
     }
 
+    #[cfg(test)]
     pub fn import_dir(&mut self, dir: &Path) -> RpcResult<crate::import::ImportReport> {
         self.ensure_writable("import")?;
         let mut candidate = self.contents.clone();
-        let report = crate::import::import(&mut candidate, dir).map_err(RpcError::bad_request)?;
+        let report =
+            crate::import::import(&mut candidate, dir, &self.cas).map_err(RpcError::bad_request)?;
         self.mutate(|contents| {
             *contents = candidate;
             Ok(())
         })?;
         Ok(report)
+    }
+
+    /// Import Markdown Content only; the caller restores CAS originals outside
+    /// the store lock.
+    pub fn import_dir_contents(&mut self, dir: &Path) -> RpcResult<crate::import::ImportReport> {
+        self.ensure_writable("import")?;
+        let mut candidate = self.contents.clone();
+        let report =
+            crate::import::import_contents(&mut candidate, dir).map_err(RpcError::bad_request)?;
+        self.mutate(|contents| {
+            *contents = candidate;
+            Ok(())
+        })?;
+        Ok(report)
+    }
+
+    /// Snapshot contents and the CAS handle so an export can read originals
+    /// without holding the store lock.
+    pub fn export_inputs(&self) -> (BTreeMap<String, Content>, Cas) {
+        (self.contents.clone(), self.cas.clone())
     }
 
     pub fn delete(&mut self, id: &str) -> RpcResult<Content> {
@@ -1102,11 +1025,12 @@ impl State {
         transclude::transclude(&self.contents, id, depth)
     }
 
+    #[cfg(test)]
     pub fn export(&self, raw: bool, dir: Option<&Path>) -> RpcResult<Value> {
-        export::export(&self.contents, raw, dir)
+        crate::export::export(&self.contents, raw, dir, &self.cas)
     }
 
-    fn ensure_writable(&self, method: &str) -> RpcResult<()> {
+    pub(crate) fn ensure_writable(&self, method: &str) -> RpcResult<()> {
         match &self.backend {
             Backend::Node(node)
                 if matches!(
@@ -1155,6 +1079,142 @@ impl State {
             }
         }
     }
+}
+
+/// Validated attachment metadata derived before touching the CAS or the store.
+pub struct PreparedAttachment {
+    pub name: String,
+    pub media_type: String,
+    pub hash: String,
+    pub size: usize,
+    pub dimensions: Option<(u64, u64)>,
+}
+
+/// Validate an attachment request and derive its hash and dimensions from the
+/// actual bytes. Client-supplied dimensions are deliberately not accepted.
+pub fn prepare_attachment(
+    name: &str,
+    media_type: &str,
+    bytes: &[u8],
+) -> RpcResult<PreparedAttachment> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 1024 {
+        return Err(RpcError::bad_request(
+            "attachment name must be 1 to 1024 bytes",
+        ));
+    }
+    let media_type = media_type.trim();
+    if media_type.is_empty() || media_type.len() > 128 {
+        return Err(RpcError::bad_request(
+            "attachment media_type must be 1 to 128 bytes",
+        ));
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(RpcError::new(
+            413,
+            format!(
+                "attachment exceeds the 10 MiB limit ({} bytes)",
+                bytes.len()
+            ),
+        ));
+    }
+    let hash = attachments::sha256_hex(bytes);
+    let dimensions = attachments::image_dimensions(bytes, media_type);
+    Ok(PreparedAttachment {
+        name: name.to_owned(),
+        media_type: media_type.to_owned(),
+        hash,
+        size: bytes.len(),
+        dimensions,
+    })
+}
+
+/// Read and verify one Content's original from the CAS. The caller must hold
+/// the Content metadata (or a snapshot of it) but need not hold the store lock.
+pub fn attachment_bytes(cas: &Cas, content: &Content) -> RpcResult<Vec<u8>> {
+    let hash = content
+        .attributes
+        .iter()
+        .find(|attribute| attribute.namespace == "attachment" && attribute.key == "hash")
+        .and_then(|attribute| attribute.value.as_str())
+        .ok_or_else(|| {
+            RpcError::bad_request(format!(
+                "attachment {:?} has no attachment.hash attribute",
+                content.id
+            ))
+        })?;
+    if !attachments::valid_hash(hash) {
+        return Err(RpcError::internal(format!(
+            "attachment {:?} has an invalid hash",
+            content.id
+        )));
+    }
+    let hash = hash.to_ascii_lowercase();
+    let bytes = cas
+        .read(&hash)
+        .map_err(RpcError::internal)?
+        .ok_or_else(|| {
+            RpcError::not_found(format!(
+                "attachment original {hash} is not available on this server"
+            ))
+        })?;
+    if attachments::sha256_hex(&bytes) != hash {
+        return Err(RpcError::internal(format!(
+            "attachment original {hash} failed hash verification"
+        )));
+    }
+    let binding = content
+        .attributes
+        .iter()
+        .find(|attribute| attribute.namespace == "attachment" && attribute.key == "binding")
+        .and_then(|attribute| attribute.value.as_str());
+    let expected = attachments::binding(&content.id, &bytes);
+    if binding != Some(expected.as_str()) {
+        return Err(RpcError::internal(format!(
+            "attachment {:?} failed binding verification",
+            content.id
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Every hash referenced by an `attachment.hash` attribute, lowercased.
+pub fn referenced_hashes(contents: &BTreeMap<String, Content>) -> BTreeSet<String> {
+    let mut hashes = BTreeSet::new();
+    for content in contents.values() {
+        for attribute in &content.attributes {
+            if attribute.namespace == "attachment"
+                && attribute.key == "hash"
+                && let Some(hash) = attribute.value.as_str()
+                && attachments::valid_hash(hash)
+            {
+                hashes.insert(hash.to_ascii_lowercase());
+            }
+        }
+    }
+    hashes
+}
+
+/// Delete unreferenced CAS entries and report what was removed.
+pub fn gc_cas(cas: &Cas, referenced: &BTreeSet<String>) -> RpcResult<Value> {
+    let stored = cas.list().map_err(RpcError::internal)?;
+    let mut removed = Vec::new();
+    let mut kept = 0usize;
+    for hash in stored {
+        if referenced.contains(&hash) {
+            kept += 1;
+            continue;
+        }
+        if cas.remove(&hash).map_err(RpcError::internal)? {
+            removed.push(hash);
+        }
+    }
+    removed.sort();
+    Ok(json!({
+        "removed": removed,
+        "kept": kept,
+        "referenced": referenced.iter().cloned().collect::<Vec<_>>(),
+    }))
 }
 
 fn checked_title(title: &str) -> RpcResult<String> {
@@ -1290,27 +1350,6 @@ fn attachments_dir(path: &Path) -> PathBuf {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join("attachments")
-}
-
-fn set_attachment_attribute(attributes: &mut Vec<Attribute>, key: &str, value: Value) -> bool {
-    if let Some(attribute) = attributes
-        .iter_mut()
-        .find(|attribute| attribute.namespace == "attachment" && attribute.key == key)
-    {
-        if attribute.value == value {
-            return false;
-        }
-        attribute.value = value;
-        return true;
-    }
-    attributes.push(Attribute::new("attachment", key, value));
-    true
-}
-
-fn remove_attachment_attribute(attributes: &mut Vec<Attribute>, key: &str) -> bool {
-    let before = attributes.len();
-    attributes.retain(|attribute| !(attribute.namespace == "attachment" && attribute.key == key));
-    attributes.len() != before
 }
 
 fn load_store(path: &Path) -> Result<BTreeMap<String, Content>, String> {

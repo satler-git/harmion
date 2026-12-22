@@ -12,7 +12,9 @@
 
 use std::collections::BTreeMap;
 
-use harmion_wiki_core::{OutlineItem, WikiLink, outline, parse_links, scan_embedded_blocks};
+use harmion_wiki_core::{
+    OutlineItem, TwoHopLink, WikiLink, outline, parse_links, scan_embedded_blocks,
+};
 use serde::Serialize;
 
 use crate::error::{RpcError, RpcResult};
@@ -53,24 +55,169 @@ fn comment_safe(text: &str) -> String {
         .replace("--", "-&dash;")
 }
 
-/// Resolve `id:<hex>`, a Content ID, a title, or an alias.
-pub fn resolve_target<'a>(
-    contents: &'a BTreeMap<String, Content>,
-    target: &str,
-) -> Option<&'a Content> {
+/// Normalize one authored link target for resolution: trim, strip a canonical
+/// `id:` prefix, then drop a `#fragment` section. This is the single rule used
+/// by list counts, workspace links, providers and transclusion.
+pub fn link_target_base(target: &str) -> &str {
     let target = target.trim();
     let target = target.strip_prefix("id:").unwrap_or(target);
-    if let Some(content) = contents.get(target) {
-        return Some(content);
+    target.split('#').next().unwrap_or(target).trim()
+}
+
+/// One title/alias -> Content ID index, built once in O(N) so link resolution
+/// never scans the whole store per link. A title or alias shared by more than
+/// one Content is ambiguous and does not resolve.
+pub struct LinkResolver<'a> {
+    contents: &'a BTreeMap<String, Content>,
+    by_title: BTreeMap<String, Vec<String>>,
+    by_alias: BTreeMap<String, Vec<String>>,
+}
+
+impl<'a> LinkResolver<'a> {
+    pub fn new(contents: &'a BTreeMap<String, Content>) -> Self {
+        let mut by_title: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut by_alias: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (id, content) in contents {
+            let title = content.title.trim();
+            if !title.is_empty() {
+                by_title
+                    .entry(title.to_owned())
+                    .or_default()
+                    .push(id.clone());
+            }
+            for alias in &content.aliases {
+                let alias = alias.trim();
+                if !alias.is_empty() {
+                    by_alias
+                        .entry(alias.to_owned())
+                        .or_default()
+                        .push(id.clone());
+                }
+            }
+        }
+        Self {
+            contents,
+            by_title,
+            by_alias,
+        }
     }
-    contents
-        .values()
-        .find(|content| content.title == target)
-        .or_else(|| {
-            contents
-                .values()
-                .find(|content| content.aliases.iter().any(|alias| alias == target))
-        })
+
+    /// Resolve `id:<hex>`, a Content ID, a title, or an alias. `#fragment` is
+    /// ignored for resolution; an ambiguous title or alias resolves to nothing.
+    pub fn resolve(&self, target: &str) -> Option<&'a Content> {
+        let base = link_target_base(target);
+        if base.is_empty() {
+            return None;
+        }
+        if let Some(content) = self.contents.get(base) {
+            return Some(content);
+        }
+        if base.len() == 64 && base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            let lower = base.to_ascii_lowercase();
+            if let Some(content) = self.contents.get(&lower) {
+                return Some(content);
+            }
+        }
+        if let Some(ids) = self.by_title.get(base) {
+            if ids.len() == 1 {
+                return self.contents.get(&ids[0]);
+            }
+            if ids.len() > 1 {
+                return None;
+            }
+        }
+        if let Some(ids) = self.by_alias.get(base)
+            && ids.len() == 1
+        {
+            return self.contents.get(&ids[0]);
+        }
+        None
+    }
+}
+
+/// The resolved link graph shared by `list`, `workspace` and the providers.
+///
+/// Rules:
+/// - `![[...]]` embeds are not links and never contribute to links/backlinks.
+/// - targets resolve through [`LinkResolver`] (`id:`, `#fragment`, title,
+///   unique alias).
+/// - a self-link counts in the sender's outgoing links but never as its own
+///   backlink.
+pub struct LinkView<'a> {
+    _resolver: LinkResolver<'a>,
+    outgoing: BTreeMap<String, Vec<String>>,
+    incoming: BTreeMap<String, Vec<String>>,
+}
+
+impl<'a> LinkView<'a> {
+    pub fn new(contents: &'a BTreeMap<String, Content>) -> Self {
+        let resolver = LinkResolver::new(contents);
+        let mut outgoing: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut incoming: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (id, content) in contents {
+            let mut targets = Vec::new();
+            for link in parse_links(&content.body) {
+                if link.embed {
+                    continue;
+                }
+                let Some(target) = resolver.resolve(&link.target) else {
+                    continue;
+                };
+                if !targets.iter().any(|existing| existing == &target.id) {
+                    targets.push(target.id.clone());
+                }
+            }
+            for target in &targets {
+                if target == id {
+                    continue;
+                }
+                let senders = incoming.entry(target.clone()).or_default();
+                if !senders.iter().any(|sender| sender == id) {
+                    senders.push(id.clone());
+                }
+            }
+            outgoing.insert(id.clone(), targets);
+        }
+        Self {
+            _resolver: resolver,
+            outgoing,
+            incoming,
+        }
+    }
+
+    /// Distinct resolved outgoing targets, in first-link order. A self-link is
+    /// included.
+    pub fn outgoing(&self, id: &str) -> &[String] {
+        self.outgoing.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Distinct senders that link to `id`. A page is never its own backlink.
+    pub fn backlinks(&self, id: &str) -> &[String] {
+        self.incoming.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Pages reachable from a backlink, excluding the page itself and its
+    /// direct outgoing links.
+    pub fn two_hop(&self, id: &str) -> Vec<TwoHopLink> {
+        let direct: std::collections::BTreeSet<&str> =
+            self.outgoing(id).iter().map(String::as_str).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for via in self.backlinks(id) {
+            for target in self.outgoing(via) {
+                if target == id || direct.contains(target.as_str()) {
+                    continue;
+                }
+                if seen.insert(target.clone()) {
+                    out.push(TwoHopLink {
+                        via: via.clone(),
+                        target: target.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
 }
 
 pub fn transclude(
@@ -83,15 +230,11 @@ pub fn transclude(
             "transclusion depth must be between 0 and {MAX_DEPTH}"
         )));
     }
+    let resolver = LinkResolver::new(contents);
     let content = contents
         .get(id)
         .cloned()
-        .or_else(|| {
-            contents
-                .values()
-                .find(|content| content.title == id)
-                .cloned()
-        })
+        .or_else(|| resolver.resolve(id).cloned())
         .ok_or_else(|| RpcError::not_found(format!("content {id:?} not found")))?;
 
     let mut children = Vec::new();
@@ -99,7 +242,7 @@ pub fn transclude(
         content.body.clone()
     } else {
         let mut path = vec![content.id.clone()];
-        expand_body(contents, &content.body, depth, &mut path, 1, &mut children)?
+        expand_body(&resolver, &content.body, depth, &mut path, 1, &mut children)?
     };
     let outline = outline(&body).into_iter().map(OutlineView::from).collect();
     Ok(TranscludeResponse {
@@ -121,14 +264,15 @@ pub fn expanded_body(
     if depth == 0 {
         return Ok((content.body.clone(), Vec::new()));
     }
+    let resolver = LinkResolver::new(contents);
     let mut children = Vec::new();
     let mut path = vec![content.id.clone()];
-    let body = expand_body(contents, &content.body, depth, &mut path, 1, &mut children)?;
+    let body = expand_body(&resolver, &content.body, depth, &mut path, 1, &mut children)?;
     Ok((body, children))
 }
 
 fn expand_body(
-    contents: &BTreeMap<String, Content>,
+    resolver: &LinkResolver<'_>,
     body: &str,
     remaining: u32,
     path: &mut Vec<String>,
@@ -181,7 +325,7 @@ fn expand_body(
                     continue;
                 };
                 let target = format!("id:{id}");
-                let Some(snippet) = contents.get(&id) else {
+                let Some(snippet) = resolver.contents.get(&id) else {
                     children.push(ChildView {
                         id: Some(id.clone()),
                         target,
@@ -210,7 +354,7 @@ fn expand_body(
                     Some((target, section)) => (target.trim(), Some(section.trim())),
                     None => (link.target.trim(), None),
                 };
-                let Some(found) = resolve_target(contents, target) else {
+                let Some(found) = resolver.resolve(target) else {
                     children.push(ChildView {
                         id: None,
                         target: link.target.clone(),
@@ -276,7 +420,7 @@ fn expand_body(
                 let found_id = found.id.clone();
                 path.push(found_id.clone());
                 let expanded = expand_body(
-                    contents,
+                    resolver,
                     &selected,
                     remaining.saturating_sub(1),
                     path,

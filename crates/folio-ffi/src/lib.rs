@@ -372,6 +372,67 @@ fn outline_item_core(
     }
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ListControl {
+    pub line_start: i32,
+    pub marker_start: i32,
+    pub marker_end: i32,
+    pub checked: Option<bool>,
+    pub has_children: bool,
+    pub folded: bool,
+}
+
+fn list_control_json(offsets: &Utf16Offsets, control: core::ListControl) -> ListControl {
+    ListControl {
+        line_start: offsets.at(control.line_start),
+        marker_start: offsets.at(control.marker_start),
+        marker_end: offsets.at(control.marker_end),
+        checked: control.checked,
+        has_children: control.has_children,
+        folded: control.folded,
+    }
+}
+
+/// The list control for the line starting at `line_start`, using the same
+/// protected-block rules as the Rust editor.
+#[uniffi::export]
+pub fn list_control_for_line(
+    text: String,
+    line_start: i32,
+    folded_starts: Vec<i32>,
+) -> Option<ListControl> {
+    let offsets = Utf16Offsets::new(&text);
+    let starts: Vec<usize> = folded_starts
+        .into_iter()
+        .map(|start| offsets.byte_at(start))
+        .collect();
+    core::list_control_for_line(&text, offsets.byte_at(line_start), &starts)
+        .map(|control| list_control_json(&offsets, control))
+}
+
+/// List controls visible on inactive lines. `active_lines` are zero-based line
+/// indices; folded starts and returned offsets are UTF-16 code units.
+#[uniffi::export]
+pub fn visible_list_controls(
+    text: String,
+    active_lines: Vec<i32>,
+    folded_starts: Vec<i32>,
+) -> Vec<ListControl> {
+    let offsets = Utf16Offsets::new(&text);
+    let active: Vec<usize> = active_lines
+        .into_iter()
+        .map(|line| line.max(0) as usize)
+        .collect();
+    let starts: Vec<usize> = folded_starts
+        .into_iter()
+        .map(|start| offsets.byte_at(start))
+        .collect();
+    core::visible_list_controls(&text, &active, &starts)
+        .into_iter()
+        .map(|control| list_control_json(&offsets, control))
+        .collect()
+}
+
 #[uniffi::export]
 pub fn outline_item_at(text: String, offset: i32) -> Option<OutlineItem> {
     let offsets = Utf16Offsets::new(&text);
