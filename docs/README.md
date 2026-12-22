@@ -80,6 +80,8 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-22-folio-desktop-links-title.md](records/2026-12-22-folio-desktop-links-title.md) | Folio Desktop の本文リンクの遷移とタイトル編集（2026-12-22） |
+| [2026-12-22-folio-desktop-embeds.md](records/2026-12-22-folio-desktop-embeds.md) | Folio Desktop の埋め込み表示（キャップ・深さ・解決キャッシュ）（2026-12-22） |
 | [2026-12-22-folio-desktop-code-block.md](records/2026-12-22-folio-desktop-code-block.md) | Folio Desktop のコードブロックの表示（言語ラベル・行番号・コピー・ソース編集）（2026-12-22） |
 | [2026-12-22-folio-desktop-autosurround.md](records/2026-12-22-folio-desktop-autosurround.md) | Folio Desktop の auto-surround（2026-12-22） |
 | [2026-12-22-folio-desktop-foundation.md](records/2026-12-22-folio-desktop-foundation.md) | Folio Desktop 作り直しの土台（環境修正・編集面の実証・新シェル）（2026-12-22） |

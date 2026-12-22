@@ -37,7 +37,7 @@
 | サーバ側の解決 | 実装済み。深さ3、循環打ち切り、展開順の参照一覧を返す | [transclude.rs](../../../apps/wiki-server/src/transclude.rs) |
 | Desktop GUI の描画 | 実装済み。取り込みは app-rendered（`markdown_view` を通さない） | [status.md](status.md#3-desktop-gui) |
 | Android の描画 | 実装済み。ページ・見出し・フェンスは本文を表示し、`!{{ query }}` と解釈はマーカーを表示する。折りたたみの状態はローカル | [DocumentView.kt](../../../android/folio/src/main/java/org/harmion/folio/DocumentView.kt) |
-| 編集への導線 | Android は実装済み。上キャップの「編集」から、ホストを離れずに取り込み先を通常のページエディタで編集する（深さ2まで。本文・タイトル・プロパティ・表などのウィジェット）。Desktop は W-11。新シェル（`--folio-shell`）は本文と表セルの編集までで、埋め込みのその場編集は未実装（[status.md](status.md#3-desktop-gui)） | W-11 |
+| 編集への導線 | Android は実装済み。上キャップの「編集」から、ホストを離れずに取り込み先を通常のページエディタで編集する（深さ2まで。本文・タイトル・プロパティ・表などのウィジェット）。Desktop は W-11。新シェル（`--folio-shell`）は埋め込みの表示と本文・表セルの編集までで、埋め込みのその場編集は未実装（[status.md](status.md#3-desktop-gui)） | W-11 |
 | 権限・深さ・循環の表示 | 一部（Android は「参照不可」「深すぎる」「循環しています」） | `DocumentView.kt` |
 
 オンラインで読むぶんには完成している。**足りないのは合成編集と、オフラインでの取り込み解決**。
@@ -66,7 +66,7 @@
 
 Android は実装済み。取り込みの上キャップ（またはメニュー）から [EmbeddedEditor.kt](../../../android/folio/src/main/java/org/harmion/folio/EmbeddedEditor.kt) を開き、ホストを離れずに取り込み先を通常のページエディタで編集する。本文・タイトル・プロパティ・表・コード・入れ子の埋め込みを同じ UI で扱い、保存は取り込み先の Content に行う。ホストの body は変えない。同じ Content が複数箇所にあれば、保存後にすべての表示が更新される。深さ2まで編集でき、深さ3は読み取り専用。snippet は言語つきのコード面で編集する。
 
-残り: Desktop の合成編集（W-11。本文と表セルの編集は `--folio-shell` の土台にあるが、埋め込みのその場編集は未実装）、フラグメント付き取り込みの編集、保存競合時の取り込み UI。Neovim 側にも「ホストから部品を開く」連携はない。
+残り: Desktop の合成編集（W-11。`--folio-shell` は埋め込みを描画するが、本文のその場編集は未実装）、フラグメント付き取り込みの編集、保存競合時の取り込み UI。Neovim 側にも「ホストから部品を開く」連携はない。
 
 2026-11-29 に決まった編集の形（[android-design.md](android-design.md) §10–§13）:
 
