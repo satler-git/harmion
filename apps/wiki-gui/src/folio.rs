@@ -24,6 +24,8 @@ use crate::folio_cards::{
 use crate::folio_theme::*;
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{SystemTime, UNIX_EPOCH};
+use time::{Date, Month, OffsetDateTime, Weekday};
 
 const TOP_BAR_HEIGHT: f32 = 44.0;
 const BODY_WIDTH: f32 = 800.0;
@@ -42,6 +44,11 @@ enum HomeSort {
     Linked,
     Orphan,
 }
+
+const PALETTE_SEARCH_DEBOUNCE_MS: u64 = 120;
+const PALETTE_EMPTY_LIMIT: usize = 20;
+
+type TodayClock = Rc<dyn Fn() -> Date>;
 
 /// The view metadata for one tab. The text and its save state live in the
 /// [`DocumentBuffer`] for [`FolioTab::id`].
@@ -159,6 +166,38 @@ fn home_tab() -> FolioTab {
     }
 }
 
+/// One row of the `Ctrl+K` palette (D-54). The palette is one list: a row
+/// either opens a page, creates one, opens today's daily, opens settings or
+/// jumps to a heading of the current page.
+#[derive(Clone)]
+enum PaletteAction {
+    Page {
+        id: String,
+        title: String,
+        kind: String,
+    },
+    Daily {
+        date: String,
+    },
+    Create {
+        title: String,
+    },
+    Settings,
+    Heading {
+        line: usize,
+    },
+}
+
+#[derive(Clone)]
+struct PaletteItem {
+    title: String,
+    excerpt: String,
+    action: PaletteAction,
+    shortcut: Option<&'static str>,
+    /// Headings below the top level are indented and muted (palette.elyx).
+    nested: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct FolioState {
     source: Rc<dyn WikiSource>,
@@ -185,6 +224,27 @@ pub(crate) struct FolioState {
     home_sort: Signal<HomeSort>,
     /// The highlighted row of the open `chooser`; reset when it opens.
     chooser_selected: Signal<usize>,
+    /// `Ctrl+K`: the palette is open and owns the keyboard.
+    palette_open: Signal<bool>,
+    palette_query: Signal<String>,
+    palette_headings: Signal<bool>,
+    palette_items: Signal<Vec<PaletteItem>>,
+    palette_selected: Signal<usize>,
+    palette_notice: Signal<Option<String>>,
+    palette_input: NodeRef,
+    /// Invalidates an earlier debounced palette search.
+    palette_search_token: Rc<Cell<u64>>,
+    /// Frecency per `ContentId` (D-54), kept in memory and written to the cache.
+    frecency: Signal<Vec<FrecencyEntry>>,
+    /// The calendar overlay under the date display.
+    calendar_open: Signal<bool>,
+    calendar_month: Signal<Date>,
+    calendar_selected: Signal<Date>,
+    calendar_overlay: NodeRef,
+    /// Local date for "today", refreshed at use and at local midnight. A signal
+    /// so tests can pin it through the injected clock.
+    today: Signal<Date>,
+    clock: TodayClock,
     top_hover: Signal<bool>,
     hover_generation: Rc<Cell<u64>>,
     status_dot: NodeRef,
@@ -197,7 +257,13 @@ pub(crate) struct FolioState {
 
 impl FolioState {
     pub(crate) fn new(source: Rc<dyn WikiSource>, snapshot: bool) -> Self {
+        Self::new_with_clock(source, snapshot, Rc::new(local_today))
+    }
+
+    fn new_with_clock(source: Rc<dyn WikiSource>, snapshot: bool, clock: TodayClock) -> Self {
         let summaries = source.summaries();
+        let frecency = source.frecency();
+        let today = clock();
         let titles = title_set(summaries.iter().flat_map(|summary| {
             std::iter::once(summary.title.clone()).chain(summary.aliases.iter().cloned())
         }));
@@ -217,6 +283,21 @@ impl FolioState {
             chooser: signal(None),
             chooser_selected: signal(0),
             home_sort: signal(HomeSort::Updated),
+            palette_open: signal(false),
+            palette_query: signal(String::new()),
+            palette_headings: signal(false),
+            palette_items: signal(Vec::new()),
+            palette_selected: signal(0),
+            palette_notice: signal(None),
+            palette_input: node_ref(),
+            palette_search_token: Rc::new(Cell::new(0)),
+            frecency: signal(frecency),
+            calendar_open: signal(false),
+            calendar_month: signal(first_of_month(today)),
+            calendar_selected: signal(today),
+            calendar_overlay: node_ref(),
+            today: signal(today),
+            clock,
             top_hover: signal(false),
             hover_generation: Rc::new(Cell::new(0)),
             status_dot: node_ref(),
@@ -226,7 +307,28 @@ impl FolioState {
         };
         state.status.set(state.source.status());
         state.restore_initial();
+        state.schedule_midnight_refresh();
         state
+    }
+
+    /// Recomputes today from the injected clock. Called whenever a date-based
+    /// action is used so a long-lived window does not stay on yesterday.
+    fn refresh_today(&self) {
+        let today = (self.clock)();
+        if self.today.get_untracked() != today {
+            self.today.set(today);
+        }
+    }
+
+    fn schedule_midnight_refresh(&self) {
+        let state = self.clone();
+        set_timeout(
+            Duration::from_millis(millis_until_next_local_midnight()),
+            move || {
+                state.refresh_today();
+                state.schedule_midnight_refresh();
+            },
+        );
     }
 
     fn restore_initial(&self) {
@@ -1253,7 +1355,18 @@ impl FolioState {
     /// Creates the page a title link points at and opens it. A failure keeps the
     /// body unchanged and surfaces a short error.
     fn create_and_open(&self, title: &str, gesture: LinkGesture) {
-        match self.source.create_page(title, &format!("# {title}\n\n")) {
+        let _ = self.create_page_and_open(title, &format!("# {title}\n\n"), gesture);
+    }
+
+    /// Creates a page with an explicit body and opens it with `gesture`.
+    /// Returns the new ContentId on success.
+    fn create_page_and_open(
+        &self,
+        title: &str,
+        body: &str,
+        gesture: LinkGesture,
+    ) -> Option<String> {
+        match self.source.create_page(title, body) {
             Ok(content) => {
                 self.new_page_error.set(None);
                 let summary = Summary::from(&content);
@@ -1269,14 +1382,457 @@ impl FolioState {
                 }
                 self.open_with_gesture(&content.id, &content.title, &content.content_type, gesture);
                 self.status.set(self.source.status());
+                Some(content.id)
             }
             Err(error) => {
                 eprintln!("wiki-gui: link target creation failed for {title}: {error}");
-                self.new_page_error
-                    .set(Some("リンク先を作成できません".to_owned()));
+                self.new_page_error.set(Some("作成できません".to_owned()));
                 self.status.set(self.source.status());
+                None
             }
         }
+    }
+
+    /// Opens the daily page for an ISO date, creating it with the minimal body
+    /// when no page has that title. The local server's `create_page` RPC has no
+    /// attributes parameter, so `wiki.period` / `wiki.date` cannot be written
+    /// here; the ISO title is the page's identity.
+    fn open_daily_page(&self, date: &str, gesture: LinkGesture) -> Option<String> {
+        let id = if let Some(summary) = self
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.is_page() && summary.title == date)
+        {
+            self.open_with_gesture(&summary.id, &summary.title, &summary.content_type, gesture);
+            Some(summary.id)
+        } else {
+            self.create_page_and_open(date, &format!("# {date}\n\n"), gesture)
+        };
+        // Daily opens from Ctrl+D, the calendar and the palette are the same
+        // user action, so all three record frecency.
+        if let Some(id) = &id {
+            self.record_frecency(id);
+        }
+        id
+    }
+
+    /// Opens the settings page, creating it when it does not exist yet. The
+    /// desktop shell has no separate settings screen (the Android app has its
+    /// own `SettingsStore`), so the page is the minimal shared home for it.
+    fn open_settings_page(&self, gesture: LinkGesture) -> Option<String> {
+        if let Some(summary) = self
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.is_page() && summary.title == "設定")
+        {
+            self.open_with_gesture(&summary.id, &summary.title, &summary.content_type, gesture);
+            return Some(summary.id);
+        }
+        self.create_page_and_open("設定", "# 設定\n\n", gesture)
+    }
+
+    fn record_frecency(&self, id: &str) {
+        let now = unix_now();
+        let mut entries = self.frecency.get_untracked();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+            entry.count = entry.count.saturating_add(1);
+            entry.last_open = now;
+        } else {
+            entries.push(FrecencyEntry {
+                id: id.to_owned(),
+                count: 1,
+                last_open: now,
+            });
+        }
+        self.frecency.set(entries.clone());
+        if !self.snapshot {
+            self.source.store_frecency(entries);
+        }
+    }
+
+    fn open_palette(&self) {
+        self.palette_search_token
+            .set(self.palette_search_token.get().wrapping_add(1));
+        self.palette_headings.set(false);
+        self.palette_query.set(String::new());
+        self.palette_selected.set(0);
+        self.palette_open.set(true);
+        self.refresh_today();
+        self.refresh_palette();
+    }
+
+    fn open_palette_headings(&self) {
+        self.palette_search_token
+            .set(self.palette_search_token.get().wrapping_add(1));
+        self.palette_headings.set(true);
+        self.palette_query.set(String::new());
+        self.palette_selected.set(0);
+        self.palette_open.set(true);
+        self.refresh_today();
+        self.refresh_palette();
+    }
+
+    fn close_palette(&self) {
+        self.palette_search_token
+            .set(self.palette_search_token.get().wrapping_add(1));
+        self.palette_open.set(false);
+        self.palette_query.set(String::new());
+        self.palette_headings.set(false);
+        self.palette_items.set(Vec::new());
+        self.palette_notice.set(None);
+        self.palette_selected.set(0);
+        self.focus_active_editor();
+    }
+
+    fn set_palette_query(&self, query: &str) {
+        let changed = self.palette_query.get_untracked() != query;
+        self.palette_query.set(query.to_owned());
+        if changed {
+            self.palette_selected.set(0);
+        }
+        let token = self.palette_search_token.get().wrapping_add(1);
+        self.palette_search_token.set(token);
+        let headings = self.palette_headings.get_untracked() || query.trim_start().starts_with('#');
+        if headings || query.trim().is_empty() {
+            self.refresh_palette();
+            return;
+        }
+        // Render the local rows (exact page, create, settings) at once and
+        // debounce the synchronous search RPC so typing does not block the UI
+        // or call the server for every keystroke.
+        self.refresh_palette_inner(false);
+        let state = self.clone();
+        set_timeout(
+            Duration::from_millis(PALETTE_SEARCH_DEBOUNCE_MS),
+            move || {
+                if state.palette_search_token.get() != token || !state.palette_open.get_untracked()
+                {
+                    return;
+                }
+                state.refresh_palette();
+            },
+        );
+    }
+
+    fn refresh_palette(&self) {
+        self.refresh_palette_inner(true);
+    }
+
+    fn refresh_palette_inner(&self, search: bool) {
+        let query = self.palette_query.get_untracked();
+        let headings = self.palette_headings.get_untracked() || query.trim_start().starts_with('#');
+        let mut items = Vec::new();
+        let mut notice = None;
+        if headings {
+            let needle = query
+                .trim_start()
+                .trim_start_matches('#')
+                .trim()
+                .to_lowercase();
+            let outline = self.active_outline();
+            let min_level = outline.iter().map(|item| item.level).min().unwrap_or(1);
+            for item in outline {
+                if !needle.is_empty() && !item.title.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                items.push(PaletteItem {
+                    title: item.title,
+                    excerpt: String::new(),
+                    action: PaletteAction::Heading { line: item.line },
+                    shortcut: None,
+                    nested: item.level > min_level,
+                });
+            }
+            if items.is_empty() {
+                notice = Some("見出しがありません".to_owned());
+            }
+        } else {
+            let needle = query.trim();
+            if needle.is_empty() {
+                self.refresh_today();
+                for summary in self.frecency_pages().into_iter().take(PALETTE_EMPTY_LIMIT) {
+                    items.push(PaletteItem {
+                        title: summary.title.clone(),
+                        excerpt: summary.excerpt.clone(),
+                        action: PaletteAction::Page {
+                            id: summary.id,
+                            title: summary.title,
+                            kind: summary.content_type,
+                        },
+                        shortcut: None,
+                        nested: false,
+                    });
+                }
+                let date = iso_date(self.today.get_untracked());
+                let today_is_listed = items.iter().any(|item| {
+                    matches!(
+                        &item.action,
+                        PaletteAction::Page { title, .. } if title == &date
+                    )
+                });
+                if !today_is_listed {
+                    items.push(PaletteItem {
+                        title: date.clone(),
+                        excerpt: String::new(),
+                        action: PaletteAction::Daily { date },
+                        shortcut: Some("Ctrl+D"),
+                        nested: false,
+                    });
+                }
+            } else {
+                let settings = needle == "設定";
+                let exact_page = self
+                    .summaries
+                    .get_untracked()
+                    .into_iter()
+                    .find(|summary| summary.is_page() && summary.title == needle);
+                let mut seen_ids = std::collections::BTreeSet::new();
+                if let Some(summary) = exact_page.clone() {
+                    seen_ids.insert(summary.id.clone());
+                    items.push(PaletteItem {
+                        title: summary.title.clone(),
+                        excerpt: summary.excerpt.clone(),
+                        action: PaletteAction::Page {
+                            id: summary.id,
+                            title: summary.title,
+                            kind: summary.content_type,
+                        },
+                        shortcut: None,
+                        nested: false,
+                    });
+                }
+                if settings {
+                    items.push(PaletteItem {
+                        title: "設定".to_owned(),
+                        excerpt: String::new(),
+                        action: PaletteAction::Settings,
+                        shortcut: None,
+                        nested: false,
+                    });
+                }
+                if search {
+                    match self.source.search(needle) {
+                        Ok(results) => {
+                            if results.is_empty() && !settings && exact_page.is_none() {
+                                notice = Some("見つかりません".to_owned());
+                            }
+                            for summary in results {
+                                if !seen_ids.insert(summary.id.clone()) {
+                                    continue;
+                                }
+                                items.push(PaletteItem {
+                                    title: summary.title.clone(),
+                                    excerpt: summary.excerpt.clone(),
+                                    action: PaletteAction::Page {
+                                        id: summary.id,
+                                        title: summary.title,
+                                        kind: summary.content_type,
+                                    },
+                                    shortcut: None,
+                                    nested: false,
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            notice = Some("検索できません".to_owned());
+                        }
+                    }
+                }
+                if exact_page.is_none() && !settings {
+                    items.push(PaletteItem {
+                        title: format!("『{needle}』を作る"),
+                        excerpt: String::new(),
+                        action: PaletteAction::Create {
+                            title: needle.to_owned(),
+                        },
+                        shortcut: Some("Ctrl+Enter"),
+                        nested: false,
+                    });
+                }
+            }
+        }
+        self.palette_items.set(items);
+        self.palette_notice.set(notice);
+        // A same-query refresh (such as a debounced search result arriving)
+        // keeps the highlighted row, clamped to the new list length.
+        let selected = self.palette_selected.get_untracked();
+        self.palette_selected
+            .set(selected.min(self.palette_items.get_untracked().len().saturating_sub(1)));
+    }
+
+    fn palette_execute_index(&self, index: usize, gesture: LinkGesture) {
+        let Some(item) = self.palette_items.get_untracked().get(index).cloned() else {
+            return;
+        };
+        self.execute_palette_action(item.action, gesture);
+    }
+
+    fn palette_execute_selected(&self) {
+        let index = self.palette_selected.get_untracked();
+        self.palette_execute_index(index, LinkGesture::Current);
+    }
+
+    fn palette_execute_create(&self) {
+        let create = self
+            .palette_items
+            .get_untracked()
+            .iter()
+            .find(|item| matches!(item.action, PaletteAction::Create { .. }))
+            .map(|item| item.action.clone());
+        if let Some(action) = create {
+            self.execute_palette_action(action, LinkGesture::Current);
+        }
+    }
+
+    fn palette_execute_today(&self) {
+        self.refresh_today();
+        let date = iso_date(self.today.get_untracked());
+        self.execute_palette_action(PaletteAction::Daily { date }, LinkGesture::Current);
+    }
+
+    fn execute_palette_action(&self, action: PaletteAction, gesture: LinkGesture) {
+        match action {
+            PaletteAction::Page { id, title, kind } => {
+                self.close_palette();
+                self.record_frecency(&id);
+                self.open_with_gesture(&id, &title, &kind, gesture);
+            }
+            PaletteAction::Daily { date } => {
+                self.close_palette();
+                self.open_daily_page(&date, gesture);
+            }
+            PaletteAction::Create { title } => {
+                self.close_palette();
+                let body = format!("# {title}\n\n");
+                if let Some(id) = self.create_page_and_open(&title, &body, gesture) {
+                    self.record_frecency(&id);
+                }
+            }
+            PaletteAction::Settings => {
+                self.close_palette();
+                if let Some(id) = self.open_settings_page(gesture) {
+                    self.record_frecency(&id);
+                }
+            }
+            PaletteAction::Heading { line } => {
+                self.close_palette();
+                self.jump_to_heading(line);
+            }
+        }
+    }
+
+    fn active_outline(&self) -> Vec<OutlineItem> {
+        let Some(id) = self.active_id_untracked() else {
+            return Vec::new();
+        };
+        let Some(buffer) = self.buffer(&id) else {
+            return Vec::new();
+        };
+        // Parse the live buffer rather than trusting a load-time snapshot:
+        // headings added, renamed or deleted since the page was opened must
+        // appear with their current line numbers.
+        harmion_wiki_core::outline(&buffer.text.get_untracked())
+            .into_iter()
+            .map(|item| OutlineItem {
+                level: item.level,
+                title: item.title,
+                line: item.line,
+            })
+            .collect()
+    }
+
+    fn jump_to_heading(&self, line: usize) {
+        let Some(id) = self.active_id_untracked() else {
+            return;
+        };
+        let Some(buffer) = self.buffer(&id) else {
+            return;
+        };
+        let text = buffer.text.get_untracked();
+        let offset = line_start_offset(&text, line).min(text.len());
+        buffer.editor.select(offset, offset);
+        // `OutlineItem::line` is 1-based; the editor's top line is 0-based.
+        buffer.editor.scroll_to_line(heading_scroll_line(line));
+        if buffer.host.get().is_some() {
+            buffer.host.focus();
+            *self.focused_document.borrow_mut() = Some(id);
+        }
+    }
+
+    fn frecency_pages(&self) -> Vec<Summary> {
+        let now = unix_now();
+        let entries = self.frecency.get_untracked();
+        let mut pages: Vec<Summary> = self
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .filter(Summary::is_page)
+            .collect();
+        // Stable sort: pages without an entry (score 0) keep the server's
+        // newest-first order (see `FrecencyEntry`).
+        pages.sort_by(|a, b| {
+            let score = |summary: &Summary| {
+                entries
+                    .iter()
+                    .find(|entry| entry.id == summary.id)
+                    .map(|entry| frecency_score(entry, now))
+                    .unwrap_or(0.0)
+            };
+            score(b)
+                .partial_cmp(&score(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        pages
+    }
+
+    fn open_calendar(&self) {
+        self.refresh_today();
+        let today = self.today.get_untracked();
+        self.calendar_month.set(first_of_month(today));
+        self.calendar_selected.set(today);
+        self.calendar_open.set(true);
+    }
+
+    fn close_calendar(&self) {
+        self.calendar_open.set(false);
+        self.focus_active_editor();
+    }
+
+    fn toggle_calendar(&self) {
+        if self.calendar_open.get_untracked() {
+            self.close_calendar();
+        } else {
+            self.open_calendar();
+        }
+    }
+
+    fn calendar_shift_month(&self, delta: i32) {
+        let month = self.calendar_month.get_untracked();
+        let target = shift_month(month, delta);
+        self.calendar_month.set(target);
+        self.calendar_selected.set(target);
+    }
+
+    fn calendar_move_day(&self, delta: i32) {
+        let selected = self.calendar_selected.get_untracked();
+        let Some(target) = add_days(selected, delta) else {
+            return;
+        };
+        self.calendar_selected.set(target);
+        if target.year() != self.calendar_month.get_untracked().year()
+            || target.month() != self.calendar_month.get_untracked().month()
+        {
+            self.calendar_month.set(first_of_month(target));
+        }
+    }
+
+    fn calendar_open_selected(&self) {
+        self.refresh_today();
+        let date = iso_date(self.calendar_selected.get_untracked());
+        self.close_calendar();
+        self.open_daily_page(&date, LinkGesture::Current);
     }
 
     /// Commits an in-place title edit (FR-09). An empty title is rejected; a
@@ -1543,6 +2099,172 @@ fn sync_title_heading(body: &str, old: &str, new: &str) -> Option<String> {
     None
 }
 
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn local_today() -> Date {
+    OffsetDateTime::now_local()
+        .unwrap_or_else(|_| OffsetDateTime::now_utc())
+        .date()
+}
+
+fn millis_until_next_local_midnight() -> u64 {
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    let tomorrow = now.date().next_day().unwrap_or_else(|| now.date());
+    let next = tomorrow.midnight().assume_offset(now.offset());
+    let millis = (next - now).whole_milliseconds();
+    millis.clamp(1, i64::MAX as i128) as u64
+}
+
+/// Frequency × recency: a page opened once today beats one opened ten times a
+/// month ago, while repeated use still raises a page above one open today.
+fn frecency_score(entry: &FrecencyEntry, now: i64) -> f64 {
+    let age = (now - entry.last_open).max(0) as f64;
+    entry.count as f64 / (1.0 + age / 86_400.0)
+}
+
+fn first_of_month(date: Date) -> Date {
+    let month = Month::try_from(u8::from(date.month())).unwrap_or(Month::January);
+    Date::from_calendar_date(date.year(), month, 1).unwrap_or(date)
+}
+
+fn shift_month(date: Date, delta: i32) -> Date {
+    let mut year = date.year();
+    let mut month = u8::from(date.month()) as i32 + delta;
+    while month < 1 {
+        month += 12;
+        year -= 1;
+    }
+    while month > 12 {
+        month -= 12;
+        year += 1;
+    }
+    let month = Month::try_from(month as u8).unwrap_or(Month::January);
+    Date::from_calendar_date(year, month, 1).unwrap_or(date)
+}
+
+fn add_days(date: Date, delta: i32) -> Option<Date> {
+    let mut current = date;
+    for _ in 0..delta.unsigned_abs() {
+        current = if delta >= 0 {
+            current.next_day()?
+        } else {
+            current.previous_day()?
+        };
+    }
+    Some(current)
+}
+
+fn iso_date(date: Date) -> String {
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
+
+fn weekday_label(weekday: Weekday) -> &'static str {
+    match weekday {
+        Weekday::Monday => "月",
+        Weekday::Tuesday => "火",
+        Weekday::Wednesday => "水",
+        Weekday::Thursday => "木",
+        Weekday::Friday => "金",
+        Weekday::Saturday => "土",
+        Weekday::Sunday => "日",
+    }
+}
+
+fn jp_date(date: Date) -> String {
+    format!(
+        "{}月{}日 ({})",
+        u8::from(date.month()),
+        date.day(),
+        weekday_label(date.weekday())
+    )
+}
+
+fn jp_month(date: Date) -> String {
+    format!("{}年{}月", date.year(), u8::from(date.month()))
+}
+
+/// The editor's `top_line` is 0-based while `OutlineItem::line` is 1-based.
+fn heading_scroll_line(line: usize) -> f64 {
+    line.saturating_sub(1) as f64
+}
+
+fn line_start_offset(text: &str, line: usize) -> usize {
+    if line <= 1 {
+        return 0;
+    }
+    text.split_inclusive('\n')
+        .take(line - 1)
+        .map(str::len)
+        .sum()
+}
+
+/// One highlighted run list for the palette: matches take the accent color
+/// without changing the row's weight (design.md §7).
+fn palette_highlight(
+    text: &str,
+    query: &str,
+    size: f32,
+    base: Color,
+    weight: FontWeight,
+) -> RichText {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return rich_text(vec![
+            span(text)
+                .text_color(base)
+                .text_size(size)
+                .font_weight(weight),
+        ])
+        .font_family(sans());
+    }
+    let lower = text.to_lowercase();
+    let mut runs = Vec::new();
+    let mut cursor = 0;
+    for (start, _) in lower.match_indices(&needle) {
+        if start < cursor || !text.is_char_boundary(start) {
+            continue;
+        }
+        let end = (start + needle.len()).min(text.len());
+        if !text.is_char_boundary(end) {
+            continue;
+        }
+        if start > cursor {
+            runs.push(
+                span(&text[cursor..start])
+                    .text_color(base)
+                    .text_size(size)
+                    .font_weight(weight),
+            );
+        }
+        runs.push(
+            span(&text[start..end])
+                .text_color(ACCENT)
+                .text_size(size)
+                .font_weight(weight),
+        );
+        cursor = end;
+    }
+    if cursor < text.len() {
+        runs.push(
+            span(&text[cursor..])
+                .text_color(base)
+                .text_size(size)
+                .font_weight(weight),
+        );
+    }
+    rich_text(runs).font_family(sans())
+}
+
 pub(crate) fn layout(state: &FolioState) -> Div {
     let (sans, _mono) = super::fonts();
     let key_state = state.clone();
@@ -1575,6 +2297,15 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .child(dyn_view({
             let state = state.clone();
             move || chooser_view(&state)
+        }))
+        .child(dyn_view({
+            let state = state.clone();
+            move || calendar_view(&state)
+        }))
+        .child(date_overlay(state))
+        .child(dyn_view({
+            let state = state.clone();
+            move || palette_view(&state)
         }));
     // Focus follows the active document. This is an effect rather than a
     // direct call in the switching event: a new tab's row and editor are
@@ -1613,6 +2344,24 @@ pub(crate) fn layout(state: &FolioState) -> Div {
                 focus_state.root.blur();
             }
             *focus_state.focused_document.borrow_mut() = None;
+        }
+    });
+    // The palette input is mounted by the palette's own view; wait on its
+    // NodeRef so focus lands once the node exists, and only while it is open.
+    let palette_focus_state = state.clone();
+    effect(move || {
+        if palette_focus_state.palette_open.get()
+            && palette_focus_state.palette_input.get().is_some()
+        {
+            palette_focus_state.palette_input.focus();
+        }
+    });
+    let calendar_focus_state = state.clone();
+    effect(move || {
+        if calendar_focus_state.calendar_open.get()
+            && calendar_focus_state.calendar_overlay.get().is_some()
+        {
+            calendar_focus_state.calendar_overlay.focus();
         }
     });
     root
@@ -2049,7 +2798,9 @@ fn home_header(state: &FolioState) -> Div {
             icons::BLOCK,
             "孤立ページ",
         ));
+    let period_state = state.clone();
     let new_state = state.clone();
+    let palette_state = state.clone();
     let actions = div()
         .h(28.0_f32)
         .flex()
@@ -2065,9 +2816,39 @@ fn home_header(state: &FolioState) -> Div {
                 .justify_center()
                 .cursor(CursorIcon::Pointer)
                 .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.role(Role::Button).label("今日のデイリー"))
+                .on_click(move |_| {
+                    period_state.refresh_today();
+                    let date = iso_date(period_state.today.get_untracked());
+                    period_state.open_daily_page(&date, LinkGesture::Current);
+                })
+                .child(icon(icons::CALENDAR_TODAY, 15.0_f32).text_color(TEXT_MUTED)),
+        )
+        .child(
+            div()
+                .size(28.0_f32)
+                .rounded(7.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
                 .access(|access| access.role(Role::Button).label("新しいページ"))
                 .on_click(move |_| new_state.new_page())
                 .child(icon(icons::ADD, 15.0_f32).text_color(TEXT_MUTED)),
+        )
+        .child(
+            div()
+                .size(28.0_f32)
+                .rounded(7.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.role(Role::Button).label("コマンドパレット"))
+                .on_click(move |_| palette_state.open_palette())
+                .child(icon(icons::SEARCH, 15.0_f32).text_color(TEXT_MUTED)),
         );
     div()
         .w_full()
@@ -2770,13 +3551,655 @@ fn chooser_view(state: &FolioState) -> View {
     view
 }
 
+/// The `Ctrl+K` palette (design.md §7 / D-54): one list, no section headings.
+fn palette_view(state: &FolioState) -> View {
+    if !state.palette_open.get() {
+        return div().into_view();
+    }
+    let dismiss = state.clone();
+    let panel_state = state.clone();
+    let key_state = state.clone();
+    let icon_state = state.clone();
+    let icon_view = dyn_view(move || {
+        let query = icon_state.palette_query.get();
+        let headings = icon_state.palette_headings.get() || query.trim_start().starts_with('#');
+        if headings {
+            icon(icons::TITLE, 16.0_f32).text_color(ACCENT).into_view()
+        } else {
+            icon(icons::SEARCH, 16.0_f32)
+                .text_color(TEXT_FAINT)
+                .into_view()
+        }
+    });
+    let input_state = state.clone();
+    let input_key_state = state.clone();
+    let input = text_input()
+        .value(state.palette_query)
+        .node_ref(state.palette_input)
+        .w_full()
+        .h(30.0_f32)
+        .px(0.0_f32)
+        .bg(ELEVATED)
+        .font_family(sans())
+        .text_size(15.0_f32)
+        .text_color(TEXT)
+        .on_input(move |text| input_state.set_palette_query(text))
+        .on_key_down(move |event| palette_handle_key(&input_key_state, event));
+    let results_state = state.clone();
+    let results = dyn_view(move || {
+        let query = results_state.palette_query.get();
+        let headings = results_state.palette_headings.get() || query.trim_start().starts_with('#');
+        let highlight = if headings {
+            query.trim_start().trim_start_matches('#').trim()
+        } else {
+            query.trim()
+        };
+        let items = results_state.palette_items.get();
+        let selected = results_state.palette_selected.get();
+        let notice = results_state.palette_notice.get();
+        let mut list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .px(8.0_f32)
+            .pt(8.0_f32)
+            .pb(10.0_f32)
+            .gap(2.0_f32)
+            .max_h(512.0_f32)
+            .overflow_y_scroll();
+        if let Some(message) = notice {
+            list = list.child(
+                text(message)
+                    .font_family(sans())
+                    .text_size(13.0_f32)
+                    .text_color(TEXT_MUTED)
+                    .px(10.0_f32)
+                    .py(8.0_f32),
+            );
+        }
+        let mut previous_compact = false;
+        for (index, item) in items.iter().enumerate() {
+            let compact = matches!(
+                item.action,
+                PaletteAction::Daily { .. }
+                    | PaletteAction::Create { .. }
+                    | PaletteAction::Settings
+            );
+            let mut row = palette_row(&results_state, index, item, index == selected, highlight);
+            if index > 0 && (compact || previous_compact) {
+                row = row.mt(10.0_f32);
+            }
+            list = list.child(row);
+            previous_compact = compact;
+        }
+        list.into_view()
+    });
+    let panel = div()
+        .w(680.0_f32)
+        .bg(ELEVATED)
+        .rounded(12.0_f32)
+        .shadow_lg()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .on_click(move |event| {
+            event.stop_propagation();
+            // Clicking the panel's empty space must not leave focus on the
+            // focusable scrim, where typing would be dropped.
+            panel_state.palette_input.focus();
+        })
+        .child(
+            div()
+                .w_full()
+                .h(56.0_f32)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(10.0_f32)
+                .px(16.0_f32)
+                .border_b(1.0_f32)
+                .border_color(HAIRLINE)
+                .child(icon_view)
+                .child(input),
+        )
+        .child(results);
+    div()
+        .absolute()
+        .left(0.0_f32)
+        .right(0.0_f32)
+        .top(0.0_f32)
+        .bottom(0.0_f32)
+        .flex()
+        .flex_row()
+        .justify_center()
+        .items_start()
+        .pt(160.0_f32)
+        .bg(rgba(0x0d0d10bd))
+        .focusable()
+        .on_click(move |event| {
+            event.stop_propagation();
+            dismiss.close_palette();
+        })
+        .on_key_down(move |event| {
+            // The scrim itself has no action on Space; without this the built-in
+            // activation click would close the palette while it owns focus.
+            if event.key == Key::Named(NamedKey::Space) {
+                event.prevent_default();
+            }
+            palette_handle_key(&key_state, event)
+        })
+        .child(panel)
+        .into_view()
+}
+
+fn palette_row(
+    state: &FolioState,
+    index: usize,
+    item: &PaletteItem,
+    selected: bool,
+    highlight: &str,
+) -> Div {
+    let click_state = state.clone();
+    let click_index = index;
+    let background = if selected {
+        SURFACE_HOVER
+    } else {
+        Color::TRANSPARENT
+    };
+    let click = move |event: &PointerEvent| {
+        event.stop_propagation();
+        let gesture = if event.modifiers.primary() {
+            LinkGesture::Background
+        } else {
+            LinkGesture::Current
+        };
+        click_state.palette_execute_index(click_index, gesture);
+    };
+    match &item.action {
+        PaletteAction::Page { .. } => {
+            let mut row = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(3.0_f32)
+                .rounded(8.0_f32)
+                .px(10.0_f32)
+                .py(8.0_f32)
+                .bg(background)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .cursor(CursorIcon::Pointer)
+                .on_click(click)
+                .child(palette_highlight(
+                    &item.title,
+                    highlight,
+                    15.0_f32,
+                    TEXT,
+                    FontWeight::SEMIBOLD,
+                ));
+            if !item.excerpt.trim().is_empty() {
+                row = row.child(palette_highlight(
+                    &item.excerpt,
+                    highlight,
+                    12.0_f32,
+                    TEXT_MUTED,
+                    FontWeight::NORMAL,
+                ));
+            }
+            row
+        }
+        PaletteAction::Heading { .. } => {
+            let color = if item.nested { TEXT_MUTED } else { TEXT };
+            let size = if item.nested { 14.0_f32 } else { 15.0_f32 };
+            let weight = if item.nested {
+                FontWeight::NORMAL
+            } else {
+                FontWeight::SEMIBOLD
+            };
+            div()
+                .w_full()
+                .h(40.0_f32)
+                .flex()
+                .flex_row()
+                .items_center()
+                .rounded(8.0_f32)
+                .pl(if item.nested { 36.0_f32 } else { 10.0_f32 })
+                .pr(10.0_f32)
+                .bg(background)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .cursor(CursorIcon::Pointer)
+                .on_click(click)
+                .child(palette_highlight(
+                    &item.title,
+                    highlight,
+                    size,
+                    color,
+                    weight,
+                ))
+        }
+        PaletteAction::Daily { .. } | PaletteAction::Create { .. } | PaletteAction::Settings => {
+            let (symbol, icon_color, label_color, label_font) = match &item.action {
+                PaletteAction::Create { .. } => (icons::ADD, ACCENT, ACCENT, sans()),
+                PaletteAction::Daily { .. } => (icons::CALENDAR_TODAY, TEXT_FAINT, TEXT, mono()),
+                _ => (icons::SETTINGS, TEXT_MUTED, TEXT, sans()),
+            };
+            let left = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(10.0_f32)
+                .child(icon(symbol, 14.0_f32).text_color(icon_color))
+                .child(
+                    text(item.title.clone())
+                        .font_family(label_font)
+                        .text_size(13.0_f32)
+                        .text_color(label_color),
+                );
+            let mut row = div()
+                .w_full()
+                .h(34.0_f32)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .rounded(8.0_f32)
+                .px(10.0_f32)
+                .bg(background)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .cursor(CursorIcon::Pointer)
+                .on_click(click)
+                .child(left);
+            if let Some(shortcut) = item.shortcut {
+                row = row.child(mono_text(shortcut, 11.0_f32, TEXT_FAINT));
+            }
+            row
+        }
+    }
+}
+
+fn date_overlay(state: &FolioState) -> Div {
+    let click_state = state.clone();
+    let label_state = state.clone();
+    div()
+        .absolute()
+        .left(20.0_f32)
+        .bottom(18.0_f32)
+        .h(30.0_f32)
+        .px(10.0_f32)
+        .rounded(8.0_f32)
+        .bg(SURFACE_RAISED)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(8.0_f32)
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .on_click(move |_| click_state.toggle_calendar())
+        .child(icon(icons::CALENDAR_MONTH, 14.0_f32).text_color(ACCENT))
+        .child(
+            text(move || jp_date(label_state.today.get()))
+                .font_family(sans())
+                .text_size(13.0_f32)
+                .text_color(TEXT),
+        )
+}
+
+fn calendar_view(state: &FolioState) -> View {
+    if !state.calendar_open.get() {
+        return div().into_view();
+    }
+    let dismiss = state.clone();
+    let key_state = state.clone();
+    let overlay = state.calendar_overlay;
+    let label_state = state.clone();
+    let month_label = text(move || jp_month(label_state.calendar_month.get()))
+        .font_family(sans())
+        .text_size(16.0_f32)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(TEXT);
+    let prev_state = state.clone();
+    let prev = div()
+        .size(28.0_f32)
+        .rounded(6.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .on_click(move |event| {
+            event.stop_propagation();
+            prev_state.calendar_shift_month(-1);
+        })
+        .child(icon(icons::CHEVRON_LEFT, 14.0_f32).text_color(TEXT_MUTED));
+    let next_state = state.clone();
+    let next = div()
+        .size(28.0_f32)
+        .rounded(6.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .on_click(move |event| {
+            event.stop_propagation();
+            next_state.calendar_shift_month(1);
+        })
+        .child(icon(icons::CHEVRON_RIGHT, 14.0_f32).text_color(TEXT_MUTED));
+    let today_state = state.clone();
+    let today_button = div()
+        .size(28.0_f32)
+        .rounded(7.0_f32)
+        .bg(SURFACE_RAISED)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .on_click(move |event| {
+            event.stop_propagation();
+            today_state.refresh_today();
+            let today = today_state.today.get_untracked();
+            today_state.calendar_month.set(first_of_month(today));
+            today_state.calendar_selected.set(today);
+        })
+        .child(icon(icons::TODAY, 15.0_f32).text_color(TEXT_MUTED));
+    let header = div()
+        .w_full()
+        .h(32.0_f32)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(6.0_f32)
+                .child(prev)
+                .child(month_label)
+                .child(next),
+        )
+        .child(today_button);
+    let mut weekdays = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between();
+    for label in ["日", "月", "火", "水", "木", "金", "土"] {
+        weekdays = weekdays.child(
+            div()
+                .w(44.0_f32)
+                .h(18.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    text(label)
+                        .font_family(sans())
+                        .text_size(11.0_f32)
+                        .text_color(TEXT_MUTED),
+                ),
+        );
+    }
+    let grid_state = state.clone();
+    let grid = dyn_view(move || {
+        let month = grid_state.calendar_month.get();
+        let selected = grid_state.calendar_selected.get();
+        let today = grid_state.today.get();
+        let summaries = grid_state.summaries.get();
+        let offset = month.weekday().number_from_sunday() as i32 - 1;
+        let start = add_days(month, -offset).unwrap_or(month);
+        let mut grid = div().w_full().flex().flex_col().gap(8.0_f32);
+        for week in 0..6 {
+            let mut row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between();
+            for weekday in 0..7 {
+                let Some(date) = add_days(start, week * 7 + weekday) else {
+                    continue;
+                };
+                let in_month = date.year() == month.year() && date.month() == month.month();
+                let is_today = date == today;
+                let is_selected = date == selected;
+                let iso = iso_date(date);
+                let has_daily = summaries
+                    .iter()
+                    .any(|summary| summary.is_page() && summary.title == iso);
+                let num_color = if is_today {
+                    ACCENT
+                } else if !in_month {
+                    TEXT_FAINT
+                } else {
+                    TEXT_MUTED
+                };
+                let mark_color = if is_today {
+                    ACCENT
+                } else if has_daily {
+                    TEXT_FAINT
+                } else {
+                    Color::TRANSPARENT
+                };
+                let bg = if is_today {
+                    ACCENT_QUIET
+                } else if is_selected {
+                    SURFACE_HOVER
+                } else {
+                    Color::TRANSPARENT
+                };
+                let click_state = grid_state.clone();
+                let click_date = iso;
+                let cell = div()
+                    .w(44.0_f32)
+                    .h(38.0_f32)
+                    .rounded(7.0_f32)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(2.0_f32)
+                    .bg(bg)
+                    .cursor(CursorIcon::Pointer)
+                    .hover(|style| style.bg(SURFACE_HOVER))
+                    .on_click(move |event| {
+                        event.stop_propagation();
+                        click_state.close_calendar();
+                        click_state.open_daily_page(&click_date, LinkGesture::Current);
+                    })
+                    .child({
+                        let mut number = text(date.day().to_string())
+                            .font_family(sans())
+                            .text_size(12.0_f32)
+                            .text_color(num_color);
+                        if is_today {
+                            number = number.font_weight(FontWeight::SEMIBOLD);
+                        }
+                        number
+                    })
+                    .child(div().size(4.0_f32).rounded(2.0_f32).bg(mark_color));
+                row = row.child(cell);
+            }
+            grid = grid.child(row);
+        }
+        grid.into_view()
+    });
+    let panel = div()
+        .absolute()
+        .left(20.0_f32)
+        .bottom(62.0_f32)
+        .w(340.0_f32)
+        .h(362.0_f32)
+        .flex()
+        .flex_col()
+        .gap(8.0_f32)
+        .p(14.0_f32)
+        .bg(SURFACE)
+        .rounded(12.0_f32)
+        .shadow_lg()
+        .on_click(|event| event.stop_propagation())
+        .child(header)
+        .child(weekdays)
+        .child(grid);
+    let view = div()
+        .absolute()
+        .left(0.0_f32)
+        .right(0.0_f32)
+        .top(0.0_f32)
+        .bottom(0.0_f32)
+        .bg(rgba(0x0d0d10bd))
+        .node_ref(overlay)
+        .focusable()
+        .on_click(move |event| {
+            event.stop_propagation();
+            dismiss.close_calendar();
+        })
+        .on_key_down(move |event| calendar_handle_key(&key_state, event))
+        .child(panel)
+        .into_view();
+    overlay.focus();
+    view
+}
+
+fn palette_handle_key(state: &FolioState, event: &KeyboardEvent) {
+    // The palette owns the keyboard while open; typing still reaches the
+    // input because only handled keys call `prevent_default`.
+    event.stop_propagation();
+    let primary = event.modifiers.primary();
+    match &event.key {
+        Key::Named(NamedKey::Escape) => {
+            event.prevent_default();
+            state.close_palette();
+        }
+        Key::Named(NamedKey::ArrowDown) => {
+            event.prevent_default();
+            let length = state.palette_items.get_untracked().len();
+            if length > 0 {
+                let index = (state.palette_selected.get_untracked() + 1).min(length - 1);
+                state.palette_selected.set(index);
+            }
+        }
+        Key::Named(NamedKey::ArrowUp) => {
+            event.prevent_default();
+            let length = state.palette_items.get_untracked().len();
+            if length > 0 {
+                let index = state.palette_selected.get_untracked().saturating_sub(1);
+                state.palette_selected.set(index.min(length - 1));
+            }
+        }
+        Key::Named(NamedKey::Enter) => {
+            event.prevent_default();
+            if primary {
+                state.palette_execute_create();
+            } else {
+                state.palette_execute_selected();
+            }
+        }
+        key if primary && key.is_char('d') => {
+            event.prevent_default();
+            state.palette_execute_today();
+        }
+        // Keep focus inside the modal: the shell's built-in Tab navigation
+        // must not move focus to the editor behind the palette.
+        Key::Named(NamedKey::Tab) => {
+            event.prevent_default();
+        }
+        _ => {}
+    }
+}
+
+fn calendar_handle_key(state: &FolioState, event: &KeyboardEvent) {
+    event.stop_propagation();
+    match &event.key {
+        Key::Named(NamedKey::Escape) => {
+            event.prevent_default();
+            state.close_calendar();
+        }
+        Key::Named(NamedKey::ArrowLeft) => {
+            event.prevent_default();
+            state.calendar_move_day(-1);
+        }
+        Key::Named(NamedKey::ArrowRight) => {
+            event.prevent_default();
+            state.calendar_move_day(1);
+        }
+        Key::Named(NamedKey::ArrowUp) => {
+            event.prevent_default();
+            state.calendar_move_day(-7);
+        }
+        Key::Named(NamedKey::ArrowDown) => {
+            event.prevent_default();
+            state.calendar_move_day(7);
+        }
+        Key::Named(NamedKey::PageUp) => {
+            event.prevent_default();
+            state.calendar_shift_month(-1);
+        }
+        Key::Named(NamedKey::PageDown) => {
+            event.prevent_default();
+            state.calendar_shift_month(1);
+        }
+        Key::Named(NamedKey::Enter) => {
+            event.prevent_default();
+            state.calendar_open_selected();
+        }
+        Key::Named(NamedKey::Tab) | Key::Named(NamedKey::Space) => {
+            event.prevent_default();
+        }
+        _ => {}
+    }
+}
+
 fn handle_key(state: &FolioState, event: &KeyboardEvent) {
+    // The palette and the calendar are modal: while either is open it owns the
+    // keyboard and no shell shortcut fires behind it.
+    if state.palette_open.get_untracked() {
+        if event.key == Key::Named(NamedKey::Tab)
+            || event.key == Key::Named(NamedKey::Enter)
+            || event.key == Key::Named(NamedKey::Space)
+        {
+            event.prevent_default();
+        }
+        if event.key == Key::Named(NamedKey::Escape) {
+            event.prevent_default();
+            state.close_palette();
+        }
+        return;
+    }
+    if state.calendar_open.get_untracked() {
+        if event.key == Key::Named(NamedKey::Tab)
+            || event.key == Key::Named(NamedKey::Enter)
+            || event.key == Key::Named(NamedKey::Space)
+        {
+            event.prevent_default();
+        }
+        if event.key == Key::Named(NamedKey::Escape) {
+            event.prevent_default();
+            state.close_calendar();
+        }
+        return;
+    }
     let ctrl = event.modifiers.ctrl;
     let alt = event.modifiers.alt;
+    let primary = event.modifiers.primary();
     if state.chooser.get_untracked().is_some() && event.key == Key::Named(NamedKey::Escape) {
         event.prevent_default();
         state.chooser.set(None);
         state.focus_active_editor();
+    } else if primary && event.key.is_char('k') {
+        event.prevent_default();
+        state.open_palette();
+    } else if primary && event.modifiers.shift && event.key.is_char('o') {
+        event.prevent_default();
+        state.open_palette_headings();
+    } else if primary && event.key.is_char('d') {
+        event.prevent_default();
+        state.refresh_today();
+        let date = iso_date(state.today.get_untracked());
+        state.open_daily_page(&date, LinkGesture::Current);
     } else if ctrl && event.key.is_char('w') {
         event.prevent_default();
         state.close_tab(state.active_index());
@@ -2841,12 +4264,14 @@ mod tests {
         title_updates: RefCell<Vec<(String, u64, String)>>,
         save_attempts: Cell<usize>,
         workspace_calls: Cell<usize>,
+        search_calls: RefCell<Vec<String>>,
         next_page: Cell<usize>,
         session: RefCell<Option<SessionFile>>,
         frecency: RefCell<Vec<FrecencyEntry>>,
         fail_save: Cell<bool>,
         fail_load: Cell<bool>,
         fail_refresh: Cell<bool>,
+        fail_search: Cell<bool>,
         fail_create: Cell<bool>,
         fail_title: Cell<bool>,
         conflict_title: Cell<bool>,
@@ -2856,6 +4281,17 @@ mod tests {
         conflict_shape: Cell<ConflictShape>,
         status: Cell<Source>,
         normalize: RefCell<Option<Normalizer>>,
+    }
+
+    fn fake_outline(body: &str) -> Vec<OutlineItem> {
+        harmion_wiki_core::outline(body)
+            .into_iter()
+            .map(|item| OutlineItem {
+                level: item.level,
+                title: item.title,
+                line: item.line,
+            })
+            .collect()
     }
 
     impl FakeSource {
@@ -2887,7 +4323,7 @@ mod tests {
                         after: Vec::new(),
                         snippet: None,
                         embeds: Vec::new(),
-                        outline: Vec::new(),
+                        outline: fake_outline(body),
                         links: Links::default(),
                         related: Vec::new(),
                         recent: Vec::new(),
@@ -2902,12 +4338,14 @@ mod tests {
                 title_updates: RefCell::new(Vec::new()),
                 save_attempts: Cell::new(0),
                 workspace_calls: Cell::new(0),
+                search_calls: RefCell::new(Vec::new()),
                 next_page: Cell::new(0),
                 session: RefCell::new(None),
                 frecency: RefCell::new(Vec::new()),
                 fail_save: Cell::new(false),
                 fail_load: Cell::new(false),
                 fail_refresh: Cell::new(false),
+                fail_search: Cell::new(false),
                 fail_create: Cell::new(false),
                 fail_title: Cell::new(false),
                 conflict_title: Cell::new(false),
@@ -3053,8 +4491,22 @@ mod tests {
                 .ok_or_else(|| "missing".to_owned())
         }
 
-        fn search(&self, _query: &str) -> Result<Vec<Summary>, String> {
-            Ok(Vec::new())
+        fn search(&self, query: &str) -> Result<Vec<Summary>, String> {
+            self.search_calls.borrow_mut().push(query.to_owned());
+            if self.fail_search.get() {
+                return Err("offline search".to_owned());
+            }
+            let needle = query.to_lowercase();
+            Ok(self
+                .summaries
+                .borrow()
+                .iter()
+                .filter(|summary| {
+                    summary.title.to_lowercase().contains(&needle)
+                        || summary.excerpt.to_lowercase().contains(&needle)
+                })
+                .cloned()
+                .collect())
         }
 
         fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, SourceError> {
@@ -3120,7 +4572,7 @@ mod tests {
                     after: Vec::new(),
                     snippet: None,
                     embeds: Vec::new(),
-                    outline: Vec::new(),
+                    outline: fake_outline(body),
                     links: Links::default(),
                     related: Vec::new(),
                     recent: Vec::new(),
@@ -3217,6 +4669,22 @@ mod tests {
         ui
     }
 
+    fn advance_ui(ui: &mut Ui, millis: u64) {
+        ui.tick(std::time::Instant::now() + std::time::Duration::from_millis(millis));
+        ui.update();
+    }
+
+    fn state_with_today(
+        source: Rc<dyn WikiSource>,
+        snapshot: bool,
+        date: Date,
+    ) -> (FolioState, Rc<Cell<Date>>) {
+        let day = Rc::new(Cell::new(date));
+        let clock_day = day.clone();
+        let state = FolioState::new_with_clock(source, snapshot, Rc::new(move || clock_day.get()));
+        (state, day)
+    }
+
     fn type_text(ui: &mut Ui, text: &str) {
         for c in text.chars() {
             let text = c.to_string();
@@ -3234,12 +4702,16 @@ mod tests {
     }
 
     fn shortcut(ui: &mut Ui, ch: &str) {
+        shortcut_with(ui, ch, Modifiers::PRIMARY);
+    }
+
+    fn shortcut_with(ui: &mut Ui, ch: &str, modifiers: Modifiers) {
         let key = Key::Character(ch.to_owned());
         for pressed in [true, false] {
             ui.handle_event(WindowEvent::Key(KeyEvent {
                 key: key.clone(),
                 text: None,
-                modifiers: Modifiers::PRIMARY,
+                modifiers,
                 pressed,
                 repeat: false,
             }));
@@ -3333,6 +4805,19 @@ mod tests {
         ui.update();
     }
 
+    fn click_point(ui: &mut Ui, point: PointF) {
+        for pressed in [true, false] {
+            ui.handle_event(WindowEvent::PointerButton {
+                position: point,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+                time: 0,
+            });
+        }
+        ui.update();
+    }
+
     fn click_text_with(ui: &mut Ui, label: &str, modifiers: Modifiers) {
         let node = find_text_node(label).unwrap_or_else(|| panic!("no text node {label:?}"));
         click_node_with(ui, node, modifiers);
@@ -3389,6 +4874,10 @@ mod tests {
 
     /// Clicks the quiet text action whose label is `label`.
     fn click_text_action(ui: &mut Ui, label: &str) {
+        click_text_action_with(ui, label, Modifiers::default());
+    }
+
+    fn click_text_action_with(ui: &mut Ui, label: &str, modifiers: Modifiers) {
         let text = find_text_node(label).expect("the action is drawn");
         let button = with_doc(|document| {
             let mut id = text;
@@ -3399,7 +4888,7 @@ mod tests {
             }
             id
         });
-        click_node(ui, button);
+        click_node_with(ui, button, modifiers);
     }
 
     /// Clicks `needle` in one editor row of `id`'s body. The point is found by
@@ -5911,6 +7400,236 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_k_opens_the_palette_in_frecency_order_with_the_daily_row() {
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "alpha body"),
+            ("p2", "Beta", "beta body"),
+            ("p3", "Gamma", "gamma body"),
+        ]);
+        let now = unix_now();
+        *source.frecency.borrow_mut() = vec![
+            FrecencyEntry {
+                id: "p1".to_owned(),
+                count: 1,
+                last_open: now - 10 * 86_400,
+            },
+            FrecencyEntry {
+                id: "p2".to_owned(),
+                count: 2,
+                last_open: now,
+            },
+        ];
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+
+        assert!(state.palette_open.get_untracked());
+        assert_eq!(focused_node(), state.palette_input.get());
+        let items = state.palette_items.get_untracked();
+        let titles: Vec<&str> = items.iter().map(|item| item.title.as_str()).collect();
+        let today = iso_date(state.today.get_untracked());
+        assert_eq!(titles, vec!["Beta", "Alpha", "Gamma", today.as_str()]);
+        let daily = items.last().expect("daily row");
+        assert!(matches!(daily.action, PaletteAction::Daily { .. }));
+        assert_eq!(daily.shortcut, Some("Ctrl+D"));
+    }
+
+    #[test]
+    fn palette_search_shows_the_create_row_only_without_an_exact_page() {
+        let source = FakeSource::new(&[
+            (
+                "p1",
+                "固定費の見直し",
+                "家賃・通信・保険の3つを対象にする。",
+            ),
+            ("p2", "家計の記録", "毎月の支出を管理する。"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+
+        state.set_palette_query("固定費");
+        advance_ui(&mut ui, 200);
+        assert_eq!(
+            source.search_calls.borrow().as_slice(),
+            &["固定費".to_owned()]
+        );
+        let items = state.palette_items.get_untracked();
+        assert_eq!(items[0].title, "固定費の見直し");
+        let create = items.last().expect("create row");
+        assert!(matches!(create.action, PaletteAction::Create { .. }));
+        assert_eq!(create.title, "『固定費』を作る");
+        assert_eq!(create.shortcut, Some("Ctrl+Enter"));
+
+        state.set_palette_query("家計の記録");
+        advance_ui(&mut ui, 200);
+        assert!(
+            state
+                .palette_items
+                .get_untracked()
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Create { .. })),
+            "an exact page suppresses the create row"
+        );
+    }
+
+    #[test]
+    fn palette_search_failure_shows_a_short_notice_and_keeps_create() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+
+        source.fail_search.set(true);
+        state.set_palette_query("zzz");
+        advance_ui(&mut ui, 200);
+        assert_eq!(
+            state.palette_notice.get_untracked().as_deref(),
+            Some("検索できません")
+        );
+        assert!(
+            state
+                .palette_items
+                .get_untracked()
+                .iter()
+                .any(|item| matches!(item.action, PaletteAction::Create { .. }))
+        );
+
+        source.fail_search.set(false);
+        state.set_palette_query("qqq");
+        advance_ui(&mut ui, 200);
+        assert_eq!(
+            state.palette_notice.get_untracked().as_deref(),
+            Some("見つかりません")
+        );
+    }
+
+    #[test]
+    fn palette_create_row_creates_opens_and_records_frecency() {
+        let source = FakeSource::new(&[("p1", "Home", "body")]);
+        let state = FolioState::new(source.clone(), false);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        type_text(&mut ui, "新規");
+
+        assert_eq!(state.palette_query.get_untracked(), "新規");
+        assert!(
+            state
+                .palette_items
+                .get_untracked()
+                .last()
+                .is_some_and(|item| matches!(item.action, PaletteAction::Create { .. }))
+        );
+        press_named(
+            &mut ui,
+            NamedKey::Enter,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+
+        assert!(!state.palette_open.get_untracked());
+        let active = state.active_id_untracked().expect("active page");
+        let tab = state
+            .tabs
+            .get_untracked()
+            .into_iter()
+            .find(|tab| tab.id == active)
+            .expect("created tab");
+        assert_eq!(tab.title, "新規");
+        assert_eq!(
+            buffer_of(&state, &active).text.get_untracked(),
+            "# 新規\n\n"
+        );
+        let entries = source.frecency.borrow();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.id == active)
+            .expect("frecency entry");
+        assert_eq!(entry.count, 1);
+        assert!(entry.last_open > 0);
+    }
+
+    #[test]
+    fn palette_settings_is_a_command_only_when_searching_settings() {
+        let source = FakeSource::new(&[("p1", "Home", "body")]);
+        let state = FolioState::new(source.clone(), false);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        assert!(
+            state
+                .palette_items
+                .get_untracked()
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Settings))
+        );
+
+        state.set_palette_query("設定");
+        ui.update();
+        let items = state.palette_items.get_untracked();
+        assert!(matches!(items[0].action, PaletteAction::Settings));
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Create { .. }))
+        );
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+
+        assert!(!state.palette_open.get_untracked());
+        let active = state.active_id_untracked().expect("active page");
+        assert_eq!(
+            state.tabs.get_untracked()[state.active_index()].title,
+            "設定"
+        );
+        assert!(source.summaries.borrow().iter().any(|s| s.title == "設定"));
+        assert!(
+            source
+                .frecency
+                .borrow()
+                .iter()
+                .any(|entry| entry.id == active && entry.count == 1)
+        );
+    }
+
+    #[test]
+    fn home_header_opens_the_daily_new_page_and_palette() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "t");
+        state.close_tab_by_id("p1");
+        ui.update();
+
+        click_icon_button(&mut ui, &icons::CALENDAR_TODAY.ch.to_string());
+        let today = iso_date(state.today.get_untracked());
+        let active = state.active_id().expect("active page");
+        let tabs = state.tabs.get_untracked();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].title, today);
+        assert_eq!(
+            state
+                .buffer(&active)
+                .expect("daily buffer")
+                .title_draft
+                .get_untracked(),
+            today
+        );
+
+        shortcut(&mut ui, "t");
+        click_icon_button(&mut ui, &icons::SEARCH.ch.to_string());
+        assert!(state.palette_open.get_untracked());
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        shortcut(&mut ui, "t");
+        click_icon_button(&mut ui, &icons::ADD.ch.to_string());
+        let tabs = state.tabs.get_untracked();
+        assert!(tabs.iter().any(|tab| tab.title == "無題のページ"));
+    }
+
+    #[test]
     fn session_restore_keeps_a_home_tab_without_loading_it() {
         let source = FakeSource::new(&[("p1", "One", "body")]);
         *source.session.borrow_mut() = Some(SessionFile {
@@ -5939,5 +7658,911 @@ mod tests {
         assert_eq!(tabs[1].id, "p1");
         assert_eq!(source.workspace_calls.get(), 1, "only the page is loaded");
         assert_eq!(state.active_id().as_deref(), Some(HOME_TAB_ID));
+    }
+
+    #[test]
+    fn palette_heading_jump_lists_the_outline_and_moves_the_cursor() {
+        let body = "# Top\n\nintro\n\n## Section\n\ntext\n";
+        let source = FakeSource::new(&[("p1", "Page", body)]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut_with(
+            &mut ui,
+            "o",
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert!(state.palette_open.get_untracked());
+        let items = state.palette_items.get_untracked();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Top", "Section"]
+        );
+        assert!(!items[0].nested);
+        assert!(items[1].nested);
+
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert!(!state.palette_open.get_untracked());
+        let buffer = buffer_of(&state, "p1");
+        let expected = line_start_offset(body, 5);
+        assert_eq!(
+            buffer.editor.with(|editor| editor.selection_range()),
+            Some((expected, expected))
+        );
+        assert_eq!(focused_node(), buffer.host.get());
+
+        // A leading `#` in the query also switches to heading jump.
+        shortcut(&mut ui, "k");
+        type_text(&mut ui, "#");
+        ui.update();
+        assert_eq!(
+            state
+                .palette_items
+                .get_untracked()
+                .iter()
+                .map(|item| item.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Top", "Section"]
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+    }
+
+    #[test]
+    fn palette_keyboard_moves_selection_and_escape_returns_focus_to_the_editor() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a"), ("p2", "Beta", "b")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let host = buffer_of(&state, "p1").host;
+        shortcut(&mut ui, "k");
+        assert_eq!(focused_node(), state.palette_input.get());
+        assert_eq!(state.palette_selected.get_untracked(), 0);
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(state.palette_selected.get_untracked(), 1);
+        press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(state.palette_selected.get_untracked(), 0);
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(!state.palette_open.get_untracked());
+        assert_eq!(focused_node(), host.get());
+    }
+
+    #[test]
+    fn palette_row_click_opens_current_and_ctrl_click_opens_background() {
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "a"),
+            ("p2", "Beta", "b"),
+            ("p3", "Gamma", "c"),
+        ]);
+        let state = FolioState::new(source.clone(), false);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        click_text_action(&mut ui, "Beta");
+        assert!(!state.palette_open.get_untracked());
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+
+        shortcut(&mut ui, "k");
+        click_text_action_with(
+            &mut ui,
+            "Gamma",
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        assert!(!state.palette_open.get_untracked());
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p2"),
+            "Ctrl+click leaves the active tab alone"
+        );
+        assert!(state.tabs.get_untracked().iter().any(|tab| tab.id == "p3"));
+        let entries = source.frecency.borrow();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.id == "p2" && entry.count == 1)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.id == "p3" && entry.count == 1)
+        );
+    }
+
+    #[test]
+    fn palette_ctrl_d_opens_todays_daily_and_records_frecency() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source.clone(), false, today);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        shortcut_with(
+            &mut ui,
+            "d",
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert!(!state.palette_open.get_untracked());
+        let active = state.active_id_untracked().expect("active page");
+        assert_eq!(
+            state.tabs.get_untracked()[state.active_index()].title,
+            "2026-12-21"
+        );
+        assert!(
+            source
+                .frecency
+                .borrow()
+                .iter()
+                .any(|entry| entry.id == active && entry.count == 1)
+        );
+    }
+
+    #[test]
+    fn palette_frecency_updates_counts_and_survives_a_new_state() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a"), ("p2", "Beta", "b")]);
+        let state = FolioState::new(source.clone(), false);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        click_text_action(&mut ui, "Beta");
+        shortcut(&mut ui, "k");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+
+        let entries = source.frecency.borrow().clone();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.id == "p2")
+            .expect("frecency entry");
+        assert_eq!(entry.count, 2);
+        assert!(entry.last_open > 0);
+
+        let restored = FolioState::new(source.clone(), true);
+        assert_eq!(restored.frecency.get_untracked(), entries);
+        restored.open_palette();
+        assert_eq!(restored.palette_items.get_untracked()[0].title, "Beta");
+        let before = source.frecency.borrow().clone();
+        restored.record_frecency("p2");
+        assert_eq!(
+            *source.frecency.borrow(),
+            before,
+            "snapshot mode updates memory but not the cache"
+        );
+        assert_eq!(
+            restored
+                .frecency
+                .get_untracked()
+                .iter()
+                .find(|entry| entry.id == "p2")
+                .expect("entry")
+                .count,
+            3
+        );
+    }
+
+    #[test]
+    fn date_overlay_shows_today_and_toggles_the_calendar() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source, true, today);
+        let mut ui = mount(state.clone());
+        let label = jp_date(today);
+
+        assert!(visible_text().contains(&label));
+        click_text_action(&mut ui, &label);
+        assert!(state.calendar_open.get_untracked());
+        assert_eq!(state.calendar_month.get_untracked(), first_of_month(today));
+        assert_eq!(focused_node(), state.calendar_overlay.get());
+        assert!(visible_text().contains("2026年12月"));
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(!state.calendar_open.get_untracked());
+        assert_eq!(focused_node(), buffer_of(&state, "p1").host.get());
+    }
+
+    #[test]
+    fn calendar_moves_months_and_opens_a_daily_page_for_the_clicked_day() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source.clone(), false, today);
+        let mut ui = mount(state.clone());
+        let label = jp_date(today);
+        click_text_action(&mut ui, &label);
+        ui.update();
+
+        click_icon_button(&mut ui, &icons::CHEVRON_RIGHT.ch.to_string());
+        assert_eq!(
+            state.calendar_month.get_untracked(),
+            Date::from_calendar_date(2027, Month::January, 1).expect("date")
+        );
+        assert_eq!(
+            state.calendar_selected.get_untracked(),
+            Date::from_calendar_date(2027, Month::January, 1).expect("date")
+        );
+        click_icon_button(&mut ui, &icons::CHEVRON_LEFT.ch.to_string());
+        click_icon_button(&mut ui, &icons::CHEVRON_LEFT.ch.to_string());
+        assert_eq!(
+            state.calendar_month.get_untracked(),
+            Date::from_calendar_date(2026, Month::November, 1).expect("date")
+        );
+        click_icon_button(&mut ui, &icons::TODAY.ch.to_string());
+        assert_eq!(state.calendar_month.get_untracked(), first_of_month(today));
+        assert_eq!(state.calendar_selected.get_untracked(), today);
+
+        click_text_action(&mut ui, "15");
+        ui.update();
+        assert!(!state.calendar_open.get_untracked());
+        let active = state.active_id_untracked().expect("active page");
+        assert_eq!(
+            state.tabs.get_untracked()[state.active_index()].title,
+            "2026-12-15"
+        );
+        assert_eq!(
+            buffer_of(&state, &active).text.get_untracked(),
+            "# 2026-12-15\n\n"
+        );
+
+        // Clicking the same day again opens the existing page.
+        click_text_action(&mut ui, &label);
+        ui.update();
+        click_text_action(&mut ui, "15");
+        ui.update();
+        assert_eq!(
+            source
+                .summaries
+                .borrow()
+                .iter()
+                .filter(|summary| summary.title == "2026-12-15")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn calendar_keyboard_moves_the_selection_and_opens_it() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source, true, today);
+        let mut ui = mount(state.clone());
+        click_text_action(&mut ui, &jp_date(today));
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(
+            state.calendar_selected.get_untracked(),
+            Date::from_calendar_date(2026, Month::December, 22).expect("date")
+        );
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert!(!state.calendar_open.get_untracked());
+        assert_eq!(
+            state.tabs.get_untracked()[state.active_index()].title,
+            "2026-12-22"
+        );
+    }
+
+    #[test]
+    fn ctrl_d_opens_or_creates_todays_daily() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source.clone(), true, today);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "d");
+        ui.update();
+        let active = state.active_id_untracked().expect("active page");
+        assert_eq!(
+            state.tabs.get_untracked()[state.active_index()].title,
+            "2026-12-21"
+        );
+        assert_eq!(
+            buffer_of(&state, &active).text.get_untracked(),
+            "# 2026-12-21\n\n"
+        );
+        shortcut(&mut ui, "d");
+        ui.update();
+        assert_eq!(
+            source
+                .summaries
+                .borrow()
+                .iter()
+                .filter(|summary| summary.title == "2026-12-21")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn modals_keep_tab_focus_inside_and_away_from_the_editor() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source, true, today);
+        let mut ui = mount(state.clone());
+        let editor = buffer_of(&state, "p1").host;
+
+        shortcut(&mut ui, "k");
+        assert_eq!(focused_node(), state.palette_input.get());
+        press_named(&mut ui, NamedKey::Tab, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            state.palette_input.get(),
+            "Tab stays on the palette input"
+        );
+        press_named(
+            &mut ui,
+            NamedKey::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(
+            focused_node(),
+            state.palette_input.get(),
+            "Shift+Tab stays on the palette input"
+        );
+        type_text(&mut ui, "A");
+        assert_eq!(state.palette_query.get_untracked(), "A");
+        assert_eq!(
+            buffer_of(&state, "p1").text.get_untracked(),
+            "body",
+            "the body behind the palette is not edited"
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+
+        click_text_action(&mut ui, &jp_date(today));
+        ui.update();
+        assert_eq!(focused_node(), state.calendar_overlay.get());
+        press_named(&mut ui, NamedKey::Tab, Modifiers::default());
+        press_named(
+            &mut ui,
+            NamedKey::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(
+            focused_node(),
+            state.calendar_overlay.get(),
+            "Tab stays on the calendar overlay"
+        );
+        assert_ne!(focused_node(), editor.get());
+        type_text(&mut ui, "X");
+        assert_eq!(
+            buffer_of(&state, "p1").text.get_untracked(),
+            "body",
+            "the body behind the calendar is not edited"
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+    }
+
+    #[test]
+    fn palette_panel_click_restores_input_focus_and_space_does_not_close() {
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "a"),
+            ("p2", "Beta", "b"),
+            ("p3", "Gamma", "c"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        let input = state.palette_input.get().expect("palette input");
+        let (panel, overlay) = with_doc(|document| {
+            let panel = document
+                .ancestors(input)
+                .into_iter()
+                .find(|id| {
+                    document.nodes[*id].computed.background == ELEVATED
+                        && document
+                            .window_rect(*id)
+                            .is_some_and(|rect| rect.height > 56)
+                })
+                .expect("palette panel");
+            let overlay = document.nodes[panel].parent.expect("palette overlay");
+            (panel, overlay)
+        });
+        let (overlay_rect, panel_rect) = with_doc(|document| {
+            (
+                document.window_rect(overlay).expect("overlay laid out"),
+                document.window_rect(panel).expect("panel laid out"),
+            )
+        });
+        assert_eq!(
+            overlay_rect.y, 0,
+            "the scrim covers the top bar and blocks its controls"
+        );
+        assert_eq!(overlay_rect.height, 900);
+        assert_eq!(
+            panel_rect.y,
+            Scale(100).px(160.0_f32),
+            "the panel sits at the mock's top offset, not below the top bar"
+        );
+        let point = PointF::new(
+            panel_rect.x as f32 + 4.0,
+            panel_rect.y as f32 + panel_rect.height as f32 - 4.0,
+        );
+        click_point(&mut ui, point);
+        assert!(state.palette_open.get_untracked());
+        assert_eq!(
+            focused_node(),
+            Some(input),
+            "clicking the panel margin returns focus to the input"
+        );
+        type_text(&mut ui, "a b");
+        assert_eq!(state.palette_query.get_untracked(), "a b");
+        assert!(
+            state.palette_open.get_untracked(),
+            "Space while typing does not close the palette"
+        );
+
+        with_doc(|document| document.pending_focus = Some(Some(overlay)));
+        ui.update();
+        assert_eq!(focused_node(), Some(overlay));
+        press_named(&mut ui, NamedKey::Space, Modifiers::default());
+        assert!(
+            state.palette_open.get_untracked(),
+            "Space on the scrim does not activate its close click"
+        );
+    }
+
+    #[test]
+    fn heading_jump_uses_the_edited_outline() {
+        let source = FakeSource::new(&[("p1", "Page", "# Top\n\n## Old\n")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let edited = "# Top\n\n## New\n\n### Added\n";
+        buffer.text.set(edited.to_owned());
+        state.on_buffer_change("p1", edited);
+        ui.update();
+
+        shortcut_with(
+            &mut ui,
+            "o",
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert!(state.palette_open.get_untracked());
+        let items = state.palette_items.get_untracked();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Top", "New", "Added"]
+        );
+        let lines: Vec<usize> = items
+            .iter()
+            .filter_map(|item| match item.action {
+                PaletteAction::Heading { line } => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, vec![1, 3, 5]);
+        assert!(
+            items.iter().all(|item| item.title != "Old"),
+            "the removed heading is gone"
+        );
+    }
+
+    #[test]
+    fn heading_jump_scrolls_to_the_heading_line() {
+        let mut body = String::new();
+        for index in 0..100 {
+            body.push_str(&format!("line {index}\n"));
+        }
+        body.push_str("## Target\n");
+        for index in 0..200 {
+            body.push_str(&format!("after {index}\n"));
+        }
+        let target_line = harmion_wiki_core::outline(&body)
+            .into_iter()
+            .find(|item| item.title == "Target")
+            .expect("target heading")
+            .line;
+        let source = FakeSource::new(&[("p1", "Page", body.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        for _ in 0..4 {
+            ui.update();
+        }
+        state.jump_to_heading(target_line);
+        for _ in 0..4 {
+            ui.update();
+        }
+        let buffer = buffer_of(&state, "p1");
+        let expected = line_start_offset(&body, target_line);
+        assert_eq!(
+            buffer.editor.with(|editor| editor.selection_range()),
+            Some((expected, expected))
+        );
+
+        // The shell's editor is auto-height inside the scrolling document row,
+        // so check the 0-based target against a fixed-height editor directly.
+        let editor = editor_ref();
+        let text = body.clone();
+        let mut ui = Ui::new(move || {
+            text_editor()
+                .text(text)
+                .editor_ref(editor)
+                .w(500.0_f32)
+                .h(300.0_f32)
+                .overflow_y_scroll()
+        });
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale(100),
+        });
+        ui.handle_event(WindowEvent::Focused(true));
+        ui.update();
+        editor.scroll_to_line(heading_scroll_line(target_line));
+        for _ in 0..3 {
+            ui.update();
+        }
+        let top = editor.top_line().expect("editor is laid out");
+        assert!(
+            (top - (target_line - 1) as f64).abs() < 1.0,
+            "the target heading is at the top: expected {}, got {top}",
+            target_line - 1
+        );
+    }
+
+    #[test]
+    fn palette_search_is_debounced_until_the_latest_query() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        type_text(&mut ui, "abc");
+        assert!(
+            source.search_calls.borrow().is_empty(),
+            "typing does not call the search RPC synchronously"
+        );
+        advance_ui(&mut ui, 200);
+        assert_eq!(source.search_calls.borrow().as_slice(), &["abc".to_owned()]);
+
+        type_text(&mut ui, "d");
+        advance_ui(&mut ui, 200);
+        assert_eq!(
+            source.search_calls.borrow().as_slice(),
+            &["abc".to_owned(), "abcd".to_owned()],
+            "only the latest query is searched after the debounce"
+        );
+    }
+
+    #[test]
+    fn palette_empty_list_is_capped_in_frecency_order() {
+        let pages: Vec<(String, String, String)> = (0..30)
+            .map(|index| {
+                (
+                    format!("p{index}"),
+                    format!("Page {index}"),
+                    format!("body {index}"),
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &str, &str)> = pages
+            .iter()
+            .map(|(id, title, body)| (id.as_str(), title.as_str(), body.as_str()))
+            .collect();
+        let source = FakeSource::new(&refs);
+        let now = unix_now();
+        *source.frecency.borrow_mut() = vec![
+            FrecencyEntry {
+                id: "p29".to_owned(),
+                count: 100,
+                last_open: now,
+            },
+            FrecencyEntry {
+                id: "p28".to_owned(),
+                count: 50,
+                last_open: now,
+            },
+        ];
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        let items = state.palette_items.get_untracked();
+        assert_eq!(items[0].title, "Page 29");
+        assert_eq!(items[1].title, "Page 28");
+        let pages = items
+            .iter()
+            .filter(|item| matches!(item.action, PaletteAction::Page { .. }))
+            .count();
+        assert_eq!(pages, PALETTE_EMPTY_LIMIT);
+        assert_eq!(items.len(), PALETTE_EMPTY_LIMIT + 1);
+        assert!(matches!(
+            items.last().expect("daily row").action,
+            PaletteAction::Daily { .. }
+        ));
+    }
+
+    #[test]
+    fn palette_empty_list_hides_the_daily_row_when_today_is_already_listed() {
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let iso = iso_date(today);
+        let source = FakeSource::new(&[
+            ("p1", iso.as_str(), "today's daily"),
+            ("p2", "Other", "other"),
+        ]);
+        let (state, _) = state_with_today(source, true, today);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        let items = state.palette_items.get_untracked();
+        assert_eq!(
+            items.iter().filter(|item| item.title == iso).count(),
+            1,
+            "the date is listed once, not twice"
+        );
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Daily { .. }))
+        );
+    }
+
+    #[test]
+    fn palette_search_failure_still_lists_and_opens_the_exact_page() {
+        let source = FakeSource::new(&[("p1", "Home", "h"), ("p2", "Alpha", "a")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        source.fail_search.set(true);
+        state.set_palette_query("Alpha");
+        advance_ui(&mut ui, 200);
+        let items = state.palette_items.get_untracked();
+        assert_eq!(items[0].title, "Alpha");
+        assert!(matches!(
+            &items[0].action,
+            PaletteAction::Page { id, .. } if id == "p2"
+        ));
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Create { .. })),
+            "an exact page suppresses the create row even when search fails"
+        );
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+    }
+
+    #[test]
+    fn creation_failure_uses_context_neutral_copy() {
+        let source = FakeSource::new(&[("p1", "Home", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        source.fail_create.set(true);
+
+        shortcut(&mut ui, "k");
+        type_text(&mut ui, "新規");
+        press_named(
+            &mut ui,
+            NamedKey::Enter,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert_eq!(
+            state.new_page_error.get_untracked().as_deref(),
+            Some("作成できません")
+        );
+
+        shortcut(&mut ui, "k");
+        state.set_palette_query("設定");
+        ui.update();
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert_eq!(
+            state.new_page_error.get_untracked().as_deref(),
+            Some("作成できません")
+        );
+
+        shortcut(&mut ui, "d");
+        ui.update();
+        assert_eq!(
+            state.new_page_error.get_untracked().as_deref(),
+            Some("作成できません")
+        );
+    }
+
+    #[test]
+    fn daily_frecency_is_recorded_for_ctrl_d_and_calendar() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source.clone(), false, today);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "d");
+        ui.update();
+        let active = state.active_id_untracked().expect("active page");
+        assert!(
+            source
+                .frecency
+                .borrow()
+                .iter()
+                .any(|entry| entry.id == active && entry.count == 1),
+            "Ctrl+D records the opened daily"
+        );
+
+        click_text_action(&mut ui, &jp_date(today));
+        ui.update();
+        click_text_action(&mut ui, "15");
+        ui.update();
+        let active = state.active_id_untracked().expect("active page");
+        assert_eq!(
+            state.tabs.get_untracked()[state.active_index()].title,
+            "2026-12-15"
+        );
+        assert!(
+            source
+                .frecency
+                .borrow()
+                .iter()
+                .any(|entry| entry.id == active && entry.count == 1),
+            "the calendar day records the opened daily"
+        );
+    }
+
+    #[test]
+    fn today_rolls_over_for_ctrl_d_palette_and_calendar() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let day1 = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, clock) = state_with_today(source, false, day1);
+        let mut ui = mount(state.clone());
+        assert!(visible_text().contains(&jp_date(day1)));
+
+        let day2 = Date::from_calendar_date(2026, Month::December, 22).expect("date");
+        clock.set(day2);
+        shortcut(&mut ui, "d");
+        ui.update();
+        assert_eq!(
+            state.tabs.get_untracked()[state.active_index()].title,
+            "2026-12-22"
+        );
+        assert!(visible_text().contains(&jp_date(day2)));
+
+        let day3 = Date::from_calendar_date(2026, Month::December, 23).expect("date");
+        clock.set(day3);
+        shortcut(&mut ui, "k");
+        let items = state.palette_items.get_untracked();
+        let daily = items.last().expect("daily row");
+        assert_eq!(daily.title, "2026-12-23");
+        assert!(matches!(daily.action, PaletteAction::Daily { .. }));
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+
+        let day4 = Date::from_calendar_date(2026, Month::December, 24).expect("date");
+        clock.set(day4);
+        click_text_action(&mut ui, &jp_date(day3));
+        ui.update();
+        assert!(state.calendar_open.get_untracked());
+        assert_eq!(state.calendar_month.get_untracked(), first_of_month(day4));
+        assert_eq!(state.calendar_selected.get_untracked(), day4);
+        assert!(visible_text().contains(&jp_date(day4)));
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+    }
+
+    #[test]
+    fn midnight_timer_refreshes_today_without_an_interaction() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let day1 = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, clock) = state_with_today(source, true, day1);
+        let mut ui = mount(state.clone());
+        let day2 = Date::from_calendar_date(2026, Month::December, 22).expect("date");
+        clock.set(day2);
+        advance_ui(&mut ui, 2 * 24 * 60 * 60 * 1000);
+        assert_eq!(state.today.get_untracked(), day2);
+        assert!(visible_text().contains(&jp_date(day2)));
+    }
+
+    #[test]
+    fn modal_scrims_block_the_top_bar_and_behind_keys() {
+        let source = FakeSource::new(&[("p1", "Alpha", "alpha body"), ("p2", "Beta", "beta body")]);
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source, true, today);
+        state.open("p2", "Beta", "page", true);
+        let mut ui = mount(state.clone());
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+        let beta_point = with_doc(|document| {
+            let mut stack = vec![document.root.expect("root")];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && text.text == "Beta"
+                    && let Some(rect) = document.window_rect(id)
+                    && rect.y < 40
+                {
+                    return PointF::new(
+                        rect.x as f32 + rect.width as f32 / 2.0,
+                        rect.y as f32 + rect.height as f32 / 2.0,
+                    );
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            panic!("the top bar tab is drawn");
+        });
+
+        shortcut(&mut ui, "k");
+        click_point(&mut ui, beta_point);
+        assert!(
+            !state.palette_open.get_untracked(),
+            "the scrim click dismisses the palette"
+        );
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p1"),
+            "the top bar tab behind the palette cannot be clicked"
+        );
+
+        shortcut(&mut ui, "k");
+        buffer_of(&state, "p1").host.focus();
+        ui.update();
+        assert_eq!(focused_node(), buffer_of(&state, "p1").host.get());
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        press_named(&mut ui, NamedKey::Space, Modifiers::default());
+        assert_eq!(
+            buffer_of(&state, "p1").text.get_untracked(),
+            "alpha body",
+            "Enter and Space do not reach the editor behind the palette"
+        );
+        assert!(state.palette_open.get_untracked());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+
+        click_text_action(&mut ui, &jp_date(today));
+        ui.update();
+        assert!(state.calendar_open.get_untracked());
+        let calendar_overlay = state.calendar_overlay.get().expect("calendar overlay");
+        let calendar_rect = with_doc(|document| {
+            document
+                .window_rect(calendar_overlay)
+                .expect("calendar laid out")
+        });
+        assert_eq!(calendar_rect.y, 0, "the calendar scrim covers the top bar");
+        click_point(&mut ui, beta_point);
+        assert!(!state.calendar_open.get_untracked());
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p1"),
+            "the top bar tab behind the calendar cannot be clicked"
+        );
+        assert_eq!(buffer_of(&state, "p1").text.get_untracked(), "alpha body");
+    }
+
+    #[test]
+    fn palette_selection_survives_debounced_results_for_the_same_query() {
+        let source = FakeSource::new(&[("p1", "設定", "settings body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        state.set_palette_query("設定");
+        ui.update();
+        assert_eq!(state.palette_items.get_untracked().len(), 2);
+        assert_eq!(state.palette_selected.get_untracked(), 0);
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(state.palette_selected.get_untracked(), 1);
+        advance_ui(&mut ui, 200);
+        assert_eq!(
+            state.palette_selected.get_untracked(),
+            1,
+            "the debounced results keep the highlighted row"
+        );
+        state.palette_selected.set(5);
+        state.refresh_palette();
+        assert_eq!(
+            state.palette_selected.get_untracked(),
+            1,
+            "an out-of-range highlight clamps to the last row"
+        );
     }
 }
