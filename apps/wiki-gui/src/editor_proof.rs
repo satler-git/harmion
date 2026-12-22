@@ -5,21 +5,25 @@
 //! - wiki syntax is decorated from `wiki-core`'s document/inline parse, and
 //! - a table is a `Row::Block` widget whose cells are editable in place, and
 //! - a closed code fence away from the caret is a `Row::Block` widget with a language label,
-//!   line numbers and a hover-only copy button.
+//!   line numbers and a hover-only copy button, and
+//! - a wiki embed away from the caret is a `Row::Block` widget whose cap holds the collapse
+//!   toggle, the target title, a snippet label and the open/menu buttons, over a quiet preview
+//!   body; nested embeds indent, depth 4 and beyond fall back to a link, and an unresolved
+//!   target shows a short quiet placeholder.
 //!
 //! The proof is isolated behind `--line-look-proof`; the production shell keeps
 //! its current behaviour until the rework replaces it.
 
 use crate::folio_theme::{
-    ACCENT, BG, CODE_BG, HAIRLINE, HAIRLINE_STRONG, MISSING, SURFACE, SURFACE_RAISED, TEXT,
-    TEXT_FAINT, TEXT_MUTED,
+    ACCENT, BG, CODE_BG, ELEVATED, HAIRLINE, HAIRLINE_STRONG, MISSING, SURFACE, SURFACE_HOVER,
+    SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED,
 };
 use crate::ui::icon;
 use anti_webui::prelude::*;
 use anti_webui_symbols_outlined as icons;
 use harmion_wiki_core::{
-    BlockKind, CodeBlock, InlineKind, ListMarker, TableBlock, TableCell, escape_table_cell,
-    inline_spans, parse_document, unescape_table_cell,
+    BlockKind, CodeBlock, Embed, FenceSpec, InlineKind, LinkTarget, ListMarker, TableBlock,
+    TableCell, escape_table_cell, inline_spans, parse_document, unescape_table_cell,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -147,6 +151,7 @@ pub(crate) struct Proof {
     pub(crate) editor: EditorRef,
     pub(crate) host: NodeRef,
     pub(crate) cells: Rc<RefCell<Vec<NodeRef>>>,
+    pub(crate) resolver: Rc<StaticEmbedResolver>,
 }
 
 impl Proof {
@@ -155,11 +160,13 @@ impl Proof {
         let editor = editor_ref();
         let host = node_ref();
         let cells = Rc::new(RefCell::new(Vec::new()));
+        let resolver = Rc::new(StaticEmbedResolver::default());
         Self {
             source,
             editor,
             host,
             cells,
+            resolver,
         }
     }
 }
@@ -171,6 +178,7 @@ pub(crate) fn proof_layout(proof: Proof) -> impl IntoView {
         editor,
         host,
         cells,
+        resolver,
     } = proof;
     let decorated_cells = cells.clone();
     let titles = title_set(KNOWN_TITLES.iter().map(|title| (*title).to_owned()));
@@ -195,6 +203,7 @@ pub(crate) fn proof_layout(proof: Proof) -> impl IntoView {
                     host,
                     decorated_cells,
                     titles,
+                    resolver,
                     sans.as_str(),
                 )),
         )
@@ -222,6 +231,7 @@ pub(crate) fn editor_view(
     host: NodeRef,
     cells: Rc<RefCell<Vec<NodeRef>>>,
     titles: TitleSet,
+    embeds: Rc<dyn EmbedResolver>,
     sans: &str,
 ) -> TextEditor {
     let focus = CellFocus::new();
@@ -234,7 +244,16 @@ pub(crate) fn editor_view(
         .text_color(TEXT)
         .line_height(LineHeight::Relative(1.65_f32))
         .w_full()
-        .decorate(move |cx| decorate_rows(cx, editor, cells.clone(), titles.clone(), focus.clone()))
+        .decorate(move |cx| {
+            decorate_rows(
+                cx,
+                editor,
+                cells.clone(),
+                titles.clone(),
+                embeds.clone(),
+                focus.clone(),
+            )
+        })
         .on_key_down(move |event| auto_surround(editor, host, event))
 }
 
@@ -287,6 +306,7 @@ fn decorate_rows(
     editor: EditorRef,
     cells: Rc<RefCell<Vec<NodeRef>>>,
     titles: TitleSet,
+    embeds: Rc<dyn EmbedResolver>,
     focus: CellFocus,
 ) -> Vec<Row> {
     let line_count = cx.line_count();
@@ -375,6 +395,7 @@ fn decorate_rows(
     // Block syntax: headings, lists, quotes and code fences.
     let mut table_at = vec![None; line_count];
     let mut code_at = vec![None; line_count];
+    let mut embed_at = vec![None; line_count];
     if let Some(document) = &document {
         for (index, block) in document.blocks.iter().enumerate() {
             let first = block.start_line.saturating_sub(1);
@@ -522,6 +543,16 @@ fn decorate_rows(
                         code_at[first] = Some(index);
                     }
                 }
+                BlockKind::Embed(embed) => {
+                    // An unclosed fence embed stays editable source, like an unclosed code fence.
+                    let closed = !matches!(embed, Embed::Fence { closed: false, .. });
+                    let caret_inside = (first..=last).contains(&caret_line);
+                    let selection_touches =
+                        selection.start < block.end && block.start < selection.end;
+                    if closed && !caret_inside && !selection_touches {
+                        embed_at[first] = Some(index);
+                    }
+                }
                 _ => {}
             }
         }
@@ -567,6 +598,25 @@ fn decorate_rows(
             rows.push(Row::Block {
                 lines: covered,
                 style: Some(Rc::new(Style::default().py(6.0_f32))),
+                widget,
+            });
+            line += covered;
+        } else if let Some(index) = embed_at[line] {
+            let block = &document.as_ref().expect("embed requires a document").blocks[index];
+            let BlockKind::Embed(embed) = &block.kind else {
+                unreachable!();
+            };
+            let covered = (block.end_line - block.start_line + 1).min(line_count - line);
+            let request = embed_ref(embed);
+            let state = embeds.resolve(&request, 1);
+            let source_text = cx.text[block.start..block.end]
+                .trim_end_matches('\n')
+                .to_owned();
+            let widget =
+                embed_block_widget(block.start, request, state, 1, source_text, embeds.clone());
+            rows.push(Row::Block {
+                lines: covered,
+                style: Some(Rc::new(Style::default().py(4.0_f32))),
                 widget,
             });
             line += covered;
@@ -672,6 +722,688 @@ fn code_block_widget(start: usize, code: CodeBlock, mono: &str) -> Widget {
             .child(rows)
             .into_view()
     })
+}
+
+// ---------------------------------------------------------------------------
+// Embeds
+// ---------------------------------------------------------------------------
+
+/// One embed, owned so a widget can be built after the parse that found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EmbedRef {
+    Page(LinkTarget),
+    Fence { spec: FenceSpec, body: String },
+    Query { text: String },
+    Interpreter { provider: String },
+}
+
+/// The content an embed points at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EmbedContent {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) kind: String,
+    /// The syntax highlighting language; the cap shows it for snippet embeds only.
+    pub(crate) language: String,
+    pub(crate) body: String,
+}
+
+/// What a resolver knows about one embed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EmbedState {
+    Resolved(EmbedContent),
+    Unresolved,
+}
+
+/// Resolves embed targets for the decorator.
+///
+/// `resolve` runs on every decoration, so an implementation must answer from
+/// memory and never start a synchronous RPC. The shell prefetches into a cache
+/// when the body changes; the decorator only reads that cache.
+pub(crate) trait EmbedResolver {
+    fn resolve(&self, embed: &EmbedRef, depth: usize) -> EmbedState;
+
+    /// Opens resolved content in the shell. The default does nothing.
+    fn open(&self, _id: &str, _title: &str, _kind: &str) {}
+}
+
+/// An in-memory resolver: the proof fills it directly, the shell backs it with a
+/// prefetched signal cache.
+#[derive(Clone, Default)]
+pub(crate) struct StaticEmbedResolver {
+    entries: Rc<RefCell<HashMap<String, EmbedState>>>,
+    opened: Rc<RefCell<Vec<(String, String, String)>>>,
+}
+
+impl StaticEmbedResolver {
+    pub(crate) fn insert(&self, embed: &EmbedRef, state: EmbedState) {
+        self.entries
+            .borrow_mut()
+            .insert(embed_cache_key(embed), state);
+    }
+
+    pub(crate) fn opened(&self) -> Vec<(String, String, String)> {
+        self.opened.borrow().clone()
+    }
+}
+
+impl EmbedResolver for StaticEmbedResolver {
+    fn resolve(&self, embed: &EmbedRef, _depth: usize) -> EmbedState {
+        if let Some(state) = intrinsic_embed_state(embed) {
+            return state;
+        }
+        self.entries
+            .borrow()
+            .get(&embed_cache_key(embed))
+            .cloned()
+            .unwrap_or(EmbedState::Unresolved)
+    }
+
+    fn open(&self, id: &str, title: &str, kind: &str) {
+        self.opened
+            .borrow_mut()
+            .push((id.to_owned(), title.to_owned(), kind.to_owned()));
+    }
+}
+
+/// The cache key of an embed, shared by the decorator's resolver and the shell's prefetch.
+pub(crate) fn embed_cache_key(embed: &EmbedRef) -> String {
+    match embed {
+        EmbedRef::Page(target) => match &target.id {
+            Some(id) => format!("page:id:{id}"),
+            None => format!(
+                "page:title:{}",
+                target.title.as_deref().unwrap_or(target.raw.as_str())
+            ),
+        },
+        EmbedRef::Fence { spec, body } => match &spec.id {
+            Some(id) => format!("snippet:{id}"),
+            None => format!("snippet:{}:{:x}", spec.preset, hash_of(body)),
+        },
+        EmbedRef::Query { text } => format!("query:{text}"),
+        EmbedRef::Interpreter { provider } => format!("interpreter:{provider}"),
+    }
+}
+
+/// The state a resolver can answer without a lookup: an authored `!` fence keeps
+/// its body in the source, and a query or interpreter embed has no referenced
+/// content yet, so only its own expression is shown.
+pub(crate) fn intrinsic_embed_state(embed: &EmbedRef) -> Option<EmbedState> {
+    match embed {
+        EmbedRef::Fence { spec, body } if spec.id.is_none() => {
+            let body = body.trim_end().to_owned();
+            if body.trim().is_empty() {
+                None
+            } else {
+                Some(EmbedState::Resolved(EmbedContent {
+                    kind: "snippet".to_owned(),
+                    language: spec.language.clone(),
+                    body,
+                    ..EmbedContent::default()
+                }))
+            }
+        }
+        EmbedRef::Query { text } => Some(EmbedState::Resolved(EmbedContent {
+            kind: "query".to_owned(),
+            title: text.clone(),
+            ..EmbedContent::default()
+        })),
+        EmbedRef::Interpreter { provider } => Some(EmbedState::Resolved(EmbedContent {
+            kind: "interpreter".to_owned(),
+            title: provider.clone(),
+            ..EmbedContent::default()
+        })),
+        _ => None,
+    }
+}
+
+/// The embed blocks of a body, in source order. The shell's prefetch walks these
+/// to find nested embeds without parsing the document itself.
+pub(crate) fn embeds_in(body: &str) -> Vec<EmbedRef> {
+    let Ok(document) = parse_document(body) else {
+        return Vec::new();
+    };
+    document
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            BlockKind::Embed(embed) => Some(embed_ref(embed)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn embed_ref(embed: &Embed) -> EmbedRef {
+    match embed {
+        Embed::Page(target) => EmbedRef::Page(target.clone()),
+        Embed::Fence { spec, body, .. } => EmbedRef::Fence {
+            spec: spec.clone(),
+            body: body.clone(),
+        },
+        Embed::Query { text, .. } => EmbedRef::Query { text: text.clone() },
+        Embed::Interpreter { provider, .. } => EmbedRef::Interpreter {
+            provider: provider.clone(),
+        },
+    }
+}
+
+fn embed_fallback_title(embed: &EmbedRef) -> String {
+    match embed {
+        EmbedRef::Page(target) => target
+            .label
+            .clone()
+            .or_else(|| target.title.clone())
+            .unwrap_or_else(|| target.raw.clone()),
+        EmbedRef::Fence { spec, .. } => {
+            if spec.preset.is_empty() {
+                spec.language.clone()
+            } else {
+                spec.preset.clone()
+            }
+        }
+        EmbedRef::Query { text } => text.clone(),
+        EmbedRef::Interpreter { provider } => provider.clone(),
+    }
+}
+
+fn embed_block_widget(
+    start: usize,
+    embed: EmbedRef,
+    state: EmbedState,
+    depth: usize,
+    source_text: String,
+    resolver: Rc<dyn EmbedResolver>,
+) -> Widget {
+    let key = hash_of(&format!("embed {start} {depth} {state:?} {source_text}"));
+    Widget::new(key, move || {
+        embed_block_view(&embed, &state, depth, &source_text, resolver.clone())
+    })
+}
+
+/// One embed block: the cap, the body preview and the bottom closing line. The
+/// cap holds every operation; collapsing leaves the cap alone.
+fn embed_block_view(
+    embed: &EmbedRef,
+    state: &EmbedState,
+    depth: usize,
+    source_text: &str,
+    resolver: Rc<dyn EmbedResolver>,
+) -> View {
+    let EmbedState::Resolved(content) = state else {
+        return unresolved_embed_view(embed, source_text);
+    };
+    let content = content.clone();
+    let collapsed = signal(false);
+    let menu = signal(false);
+    let cap = embed_cap(
+        embed,
+        &content,
+        depth,
+        collapsed,
+        menu,
+        source_text,
+        resolver.clone(),
+    );
+    let body_content = content.clone();
+    let body_resolver = resolver.clone();
+    let body = dyn_view(move || {
+        if collapsed.get() {
+            div().into_view()
+        } else {
+            embed_body_view(body_content.clone(), depth, body_resolver.clone())
+        }
+    });
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .child(cap)
+        .child(body)
+        .child(
+            div()
+                .w_full()
+                .h(1.0_f32)
+                .bg(HAIRLINE_STRONG)
+                .rounded_b(10.0_f32),
+        )
+        .into_view()
+}
+
+fn embed_cap(
+    embed: &EmbedRef,
+    content: &EmbedContent,
+    depth: usize,
+    collapsed: Signal<bool>,
+    menu: Signal<bool>,
+    source_text: &str,
+    resolver: Rc<dyn EmbedResolver>,
+) -> Div {
+    let (sans, mono) = super::fonts();
+    let title = content.title.clone();
+    // A snippet shows its language/format whether it is transcluded with
+    // `![[id]]` or authored as a `!` fence; a page shows none.
+    let label = if content.kind == "snippet" || matches!(embed, EmbedRef::Fence { .. }) {
+        content.language.clone()
+    } else {
+        String::new()
+    };
+    // Depth 3 is read-only: it stays quiet until in-place editing arrives.
+    let read_only = depth >= 3;
+    let title_color = if read_only { TEXT_MUTED } else { TEXT };
+    let toggle = if read_only {
+        // No fold at depth 3; the empty box keeps the title aligned with the caps above.
+        div().size(28.0_f32).flex_none()
+    } else {
+        div()
+            .size(28.0_f32)
+            .flex_none()
+            .rounded(6.0_f32)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(CursorIcon::Pointer)
+            .hover(|style| style.bg(SURFACE_HOVER))
+            .access(|access| access.label("折りたたみ"))
+            .on_click(move |event| {
+                event.stop_propagation();
+                collapsed.update(|value| *value = !*value);
+            })
+            .child(dyn_view(move || {
+                let symbol = if collapsed.get() {
+                    icons::CHEVRON_RIGHT
+                } else {
+                    icons::EXPAND_MORE
+                };
+                icon(symbol, 16.0_f32).text_color(TEXT_FAINT)
+            }))
+    };
+    let mut left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(8.0_f32)
+        .min_w(0.0_f32);
+    if !title.is_empty() {
+        left = left.child(
+            text(title.clone())
+                .font_family(sans.as_str())
+                .text_size(13.5_f32)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(title_color)
+                .max_w(480.0_f32),
+        );
+    }
+    if !label.is_empty() {
+        left = left.child(
+            text(label)
+                .font_family(mono.as_str())
+                .text_size(11.0_f32)
+                .text_color(TEXT_FAINT),
+        );
+    }
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(2.0_f32)
+        .flex_none();
+    let id = content.id.clone();
+    if !id.is_empty() {
+        let open_resolver = resolver.clone();
+        let open_id = id.clone();
+        let open_title = title.clone();
+        let open_kind = content.kind.clone();
+        actions = actions.child(
+            div()
+                .size(28.0_f32)
+                .flex_none()
+                .rounded(6.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.label("ページで開く"))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    open_resolver.open(&open_id, &open_title, &open_kind);
+                })
+                .child(icon(icons::OPEN_IN_NEW, 15.0_f32).text_color(TEXT_FAINT)),
+        );
+    }
+    // Depth 3 is read-only: it offers open only, no menu.
+    if !read_only {
+        actions = actions.child(
+            div()
+                .size(28.0_f32)
+                .flex_none()
+                .rounded(6.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.label("メニュー"))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    menu.update(|value| *value = !*value);
+                })
+                .child(icon(icons::MORE_HORIZ, 16.0_f32).text_color(TEXT_FAINT)),
+        );
+    }
+    let popup = {
+        let menu_resolver = resolver.clone();
+        let menu_id = id.clone();
+        let menu_title = title.clone();
+        let menu_kind = content.kind.clone();
+        let menu_copy = source_text.to_owned();
+        let menu_sans = sans.clone();
+        dyn_view(move || {
+            if !menu.get() {
+                return div().into_view();
+            }
+            let mut items = div()
+                .absolute()
+                .right(6.0_f32)
+                .top(38.0_f32)
+                .z_index(30)
+                .flex()
+                .flex_col()
+                .p(4.0_f32)
+                .gap(2.0_f32)
+                .bg(ELEVATED)
+                .rounded(8.0_f32);
+            if !menu_id.is_empty() {
+                let open_resolver = menu_resolver.clone();
+                let open_id = menu_id.clone();
+                let open_title = menu_title.clone();
+                let open_kind = menu_kind.clone();
+                items = items.child(embed_menu_item(
+                    "ページで開く",
+                    &menu_sans,
+                    move || {
+                        open_resolver.open(&open_id, &open_title, &open_kind);
+                    },
+                ));
+            }
+            let copy_text = menu_copy.clone();
+            items = items.child(embed_menu_item(
+                "参照をコピー",
+                &menu_sans,
+                move || {
+                    set_clipboard(ClipboardKind::Clipboard, copy_text.clone());
+                },
+            ));
+            items.into_view()
+        })
+    };
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .h(40.0_f32)
+        .pl(6.0_f32)
+        .pr(6.0_f32)
+        .items_center()
+        .gap(6.0_f32)
+        .bg(SURFACE_RAISED)
+        .rounded_t(10.0_f32)
+        .relative()
+        .child(toggle)
+        .child(left)
+        .child(div().flex_1())
+        .child(actions)
+        .child(popup)
+}
+
+fn embed_menu_item(label: &str, sans: &str, action: impl Fn() + 'static) -> Div {
+    div()
+        .px(10.0_f32)
+        .py(6.0_f32)
+        .rounded(6.0_f32)
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .on_click(move |event| {
+            event.stop_propagation();
+            action();
+        })
+        .child(
+            text(label.to_owned())
+                .font_family(sans)
+                .text_size(12.5_f32)
+                .text_color(TEXT),
+        )
+}
+
+/// The preview of the referenced body. Nested embeds are drawn with a left guide
+/// line; depth 4 and beyond fall back to a link instead of a block.
+fn embed_body_view(content: EmbedContent, depth: usize, resolver: Rc<dyn EmbedResolver>) -> View {
+    let (sans, mono) = super::fonts();
+    if content.body.trim().is_empty() {
+        return div().into_view();
+    }
+    let body = content.body.clone();
+    let code = !content.language.trim().is_empty();
+    let document = parse_document(&body).ok();
+    let lines: Vec<String> = body.lines().map(str::to_owned).collect();
+    let mut block_at: Vec<Option<usize>> = vec![None; lines.len()];
+    if let Some(document) = &document {
+        for (index, block) in document.blocks.iter().enumerate() {
+            let first = block.start_line.saturating_sub(1);
+            if first < lines.len() {
+                block_at[first] = Some(index);
+            }
+        }
+    }
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .bg(CODE_BG)
+        .rounded_b(10.0_f32)
+        .px(16.0_f32)
+        .pt(8.0_f32)
+        .pb(12.0_f32)
+        .gap(3.0_f32);
+    let mut line = 0usize;
+    while line < lines.len() {
+        if let Some(index) = block_at[line] {
+            let block = &document.as_ref().expect("embed requires a document").blocks[index];
+            if let BlockKind::Embed(embed) = &block.kind {
+                let covered = (block.end_line - block.start_line + 1).min(lines.len() - line);
+                let request = embed_ref(embed);
+                let source_text = body[block.start..block.end]
+                    .trim_end_matches('\n')
+                    .to_owned();
+                let nested_depth = depth + 1;
+                let state = resolver.resolve(&request, nested_depth);
+                let nested = if nested_depth >= 4 {
+                    embed_link_view(&request, &state, resolver.clone())
+                } else {
+                    div()
+                        .w_full()
+                        .pl(10.0_f32)
+                        .border_l(2.0_f32)
+                        .border_color(HAIRLINE_STRONG)
+                        .child(embed_block_view(
+                            &request,
+                            &state,
+                            nested_depth,
+                            &source_text,
+                            resolver.clone(),
+                        ))
+                        .into_view()
+                };
+                column = column.child(nested);
+                line += covered;
+                continue;
+            }
+        }
+        column = column.child(
+            text(lines[line].clone())
+                .font_family(if code { mono.as_str() } else { sans.as_str() })
+                .text_size(if code { 12.5_f32 } else { 14.0_f32 })
+                .line_height(LineHeight::Relative(if code { 1.5_f32 } else { 1.6_f32 }))
+                .text_color(TEXT_MUTED),
+        );
+        line += 1;
+    }
+    column.into_view()
+}
+
+/// The depth fallback: a normal link, with a quiet icon showing it came from an embed.
+fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedResolver>) -> View {
+    let sans = super::fonts().0.as_str();
+    let (title, id, kind) = match state {
+        EmbedState::Resolved(content) => {
+            let title = if content.title.is_empty() {
+                embed_fallback_title(embed)
+            } else {
+                content.title.clone()
+            };
+            (title, content.id.clone(), content.kind.clone())
+        }
+        EmbedState::Unresolved => (embed_fallback_title(embed), String::new(), String::new()),
+    };
+    let open_title = title.clone();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(6.0_f32)
+        .py(2.0_f32)
+        .cursor(if id.is_empty() {
+            CursorIcon::Default
+        } else {
+            CursorIcon::Pointer
+        })
+        .on_click(move |event| {
+            event.stop_propagation();
+            if !id.is_empty() {
+                resolver.open(&id, &open_title, &kind);
+            }
+        })
+        .child(icon(icons::LINK, 12.0_f32).text_color(TEXT_FAINT))
+        .child(
+            text(title)
+                .font_family(sans)
+                .text_size(13.0_f32)
+                .text_color(ACCENT)
+                .underline(),
+        )
+        .into_view()
+}
+
+/// The unresolved target, per the mockup's `stateUnavailable`: a quiet
+/// cap-like row (muted title and the ⋯ menu) over a short alert body. There is
+/// nothing to collapse or open, so neither control is offered.
+fn unresolved_embed_view(embed: &EmbedRef, source_text: &str) -> View {
+    let sans = super::fonts().0.as_str();
+    let menu = signal(false);
+    let title = embed_fallback_title(embed);
+    let mut left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(8.0_f32)
+        .min_w(0.0_f32);
+    if !title.is_empty() {
+        left = left.child(
+            text(title)
+                .font_family(sans)
+                .text_size(13.5_f32)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT_MUTED)
+                .max_w(480.0_f32),
+        );
+    }
+    let copy_text = source_text.to_owned();
+    let popup = dyn_view(move || {
+        if !menu.get() {
+            return div().into_view();
+        }
+        let copy = copy_text.clone();
+        div()
+            .absolute()
+            .right(6.0_f32)
+            .top(38.0_f32)
+            .z_index(30)
+            .flex()
+            .flex_col()
+            .p(4.0_f32)
+            .gap(2.0_f32)
+            .bg(ELEVATED)
+            .rounded(8.0_f32)
+            .child(embed_menu_item("参照をコピー", sans, move || {
+                set_clipboard(ClipboardKind::Clipboard, copy.clone());
+            }))
+            .into_view()
+    });
+    let cap = div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .h(40.0_f32)
+        .pl(6.0_f32)
+        .pr(6.0_f32)
+        .items_center()
+        .gap(6.0_f32)
+        .bg(SURFACE_RAISED)
+        .rounded_t(10.0_f32)
+        .relative()
+        // The fold column of a resolved cap, kept so the titles line up.
+        .child(div().size(28.0_f32).flex_none())
+        .child(left)
+        .child(div().flex_1())
+        .child(
+            div()
+                .size(28.0_f32)
+                .flex_none()
+                .rounded(6.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.label("メニュー"))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    menu.update(|value| *value = !*value);
+                })
+                .child(icon(icons::MORE_HORIZ, 16.0_f32).text_color(TEXT_FAINT)),
+        )
+        .child(popup);
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .child(cap)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(8.0_f32)
+                .bg(SURFACE)
+                .px(16.0_f32)
+                .py(15.0_f32)
+                .child(icon(icons::WARNING, 15.0_f32).text_color(TEXT_FAINT))
+                .child(
+                    text("参照不可")
+                        .font_family(sans)
+                        .text_size(13.0_f32)
+                        .text_color(TEXT_FAINT),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(1.0_f32)
+                .bg(HAIRLINE_STRONG)
+                .rounded_b(10.0_f32),
+        )
+        .into_view()
 }
 
 fn table_widget(
@@ -1643,5 +2375,353 @@ mod tests {
             find_text_node(&proof, &copy_icon).is_none(),
             "the copy button hides when the pointer leaves"
         );
+    }
+
+    fn page_embed(id: &str) -> EmbedRef {
+        EmbedRef::Page(LinkTarget {
+            raw: format!("id:{id}"),
+            id: Some(id.to_owned()),
+            title: None,
+            fragment: None,
+            label: None,
+        })
+    }
+
+    fn resolved(id: &str, title: &str, body: &str) -> EmbedState {
+        EmbedState::Resolved(EmbedContent {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            kind: "page".to_owned(),
+            language: String::new(),
+            body: body.to_owned(),
+        })
+    }
+
+    fn click_text_node(ui: &mut Ui, proof: &Proof, glyph: &str) -> RectI {
+        let icon_node = find_text_node(proof, glyph).expect("the icon is drawn");
+        let rect = with_doc(|d| {
+            let mut id = icon_node;
+            while d.nodes[id].listeners.click.is_none() {
+                id = d.nodes[id].parent.expect("the icon sits in a button");
+            }
+            d.window_rect(id).expect("the button is laid out")
+        });
+        click(ui, at(rect, 0.5, 0.5), 0);
+        rect
+    }
+
+    #[test]
+    fn an_embed_away_from_the_caret_is_one_block_and_the_caret_shows_its_source() {
+        let proof = Proof::new();
+        let source = "intro\n\n![[id:p2]]\n\nafter\n";
+        proof.source.set(source.to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("p2"), resolved("p2", "Two", "referenced body"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let rows = displayed_rows(&proof);
+        assert_eq!(rows[2], "<block>", "the embed is one block row: {rows:?}");
+        assert!(
+            !rows.iter().any(|row| row.contains("![[")),
+            "the source line is not a row: {rows:?}"
+        );
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "Two"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "referenced body"),
+            "{texts:?}"
+        );
+
+        let caret = source.find("![[id:p2]]").unwrap();
+        proof.editor.select(caret, caret);
+        ui.update();
+        assert_eq!(
+            displayed_rows(&proof)[2],
+            "![[id:p2]]",
+            "the caret's line shows the source"
+        );
+    }
+
+    #[test]
+    fn a_canonical_fence_embed_shows_its_label_and_body_and_a_page_embed_shows_no_label() {
+        let id = "a".repeat(64);
+        let proof = Proof::new();
+        proof
+            .source
+            .set(format!("intro\n\n!```hledger|ledger||{id}\n```\n"));
+        proof.resolver.insert(
+            &EmbedRef::Fence {
+                spec: FenceSpec {
+                    preset: "hledger".to_owned(),
+                    language: "ledger".to_owned(),
+                    kinds: vec!["ledger".to_owned()],
+                    id: Some(id.clone()),
+                },
+                body: String::new(),
+            },
+            EmbedState::Resolved(EmbedContent {
+                id: id.clone(),
+                title: "買い物ジャーナル".to_owned(),
+                kind: "snippet".to_owned(),
+                language: "ledger".to_owned(),
+                body: "2026-11-16 買い物".to_owned(),
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "ledger"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "買い物ジャーナル"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "2026-11-16 買い物"),
+            "{texts:?}"
+        );
+
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:p2]]\n".to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("p2"), resolved("p2", "Two", "body"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let texts = text_nodes(&proof);
+        assert!(
+            !texts.iter().any(|text| text == "ledger"),
+            "a page embed carries no label: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn an_unclosed_fence_embed_stays_editable_source() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n\n!```hledger|ledger\n2026-11-16 買い物\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let rows = displayed_rows(&proof);
+        assert!(
+            rows.iter().any(|row| row == "!```hledger|ledger"),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row == "<block>"),
+            "an unclosed embed fence stays editable source: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn an_unresolved_embed_shows_the_quiet_placeholder_without_panicking() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:missing]]\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        assert_eq!(displayed_rows(&proof)[2], "<block>");
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "参照不可"), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == icons::WARNING.ch.to_string()),
+            "the placeholder carries the quiet alert icon: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn depth_four_falls_back_to_a_link_instead_of_a_block() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:a]]\n".to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("a"), resolved("a", "A", "![[id:b]]"));
+        proof
+            .resolver
+            .insert(&page_embed("b"), resolved("b", "B", "![[id:c]]"));
+        proof
+            .resolver
+            .insert(&page_embed("c"), resolved("c", "C", "![[id:d]]"));
+        proof
+            .resolver
+            .insert(&page_embed("d"), resolved("d", "D", "deep"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let texts = text_nodes(&proof);
+        for title in ["A", "B", "C", "D"] {
+            assert!(texts.iter().any(|text| text == title), "{title}: {texts:?}");
+        }
+        let expand = icons::EXPAND_MORE.ch.to_string();
+        let blocks = texts.iter().filter(|text| *text == &expand).count();
+        assert_eq!(
+            blocks, 2,
+            "a and b fold; c is a read-only depth-3 block and d is a link: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| *text == icons::LINK.ch.to_string()),
+            "the depth-4 fallback keeps a quiet embed icon: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_depth_three_embed_offers_open_only() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:a]]\n".to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("a"), resolved("a", "A", "![[id:b]]"));
+        proof
+            .resolver
+            .insert(&page_embed("b"), resolved("b", "B", "![[id:c]]"));
+        proof
+            .resolver
+            .insert(&page_embed("c"), resolved("c", "C", "read only"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "C"), "{texts:?}");
+        let count = |glyph: &str| texts.iter().filter(|text| *text == glyph).count();
+        assert_eq!(
+            count(&icons::EXPAND_MORE.ch.to_string()),
+            2,
+            "depth 3 has no fold: {texts:?}"
+        );
+        assert_eq!(
+            count(&icons::MORE_HORIZ.ch.to_string()),
+            2,
+            "depth 3 has no menu: {texts:?}"
+        );
+        assert_eq!(
+            count(&icons::OPEN_IN_NEW.ch.to_string()),
+            3,
+            "every resolved embed still opens: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_page_transclusion_of_a_snippet_shows_its_language_label() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:s1]]\n".to_owned());
+        proof.resolver.insert(
+            &page_embed("s1"),
+            EmbedState::Resolved(EmbedContent {
+                id: "s1".to_owned(),
+                title: "買い物ジャーナル".to_owned(),
+                kind: "snippet".to_owned(),
+                language: "ledger".to_owned(),
+                body: "2026-11-16 買い物".to_owned(),
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "ledger"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "買い物ジャーナル"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn collapsing_an_embed_keeps_the_title_row_and_drops_the_body() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:p2]]\n".to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("p2"), resolved("p2", "Two", "body text"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        assert!(
+            text_nodes(&proof).iter().any(|text| text == "body text"),
+            "the body is shown when expanded"
+        );
+
+        click_text_node(&mut ui, &proof, &icons::EXPAND_MORE.ch.to_string());
+
+        let texts = text_nodes(&proof);
+        assert!(
+            texts.iter().any(|text| text == "Two"),
+            "the title stays: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "body text"),
+            "the body is gone: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == icons::CHEVRON_RIGHT.ch.to_string()),
+            "the toggle turns to the collapsed chevron: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_open_button_asks_the_resolver_to_open_the_target() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:p2]]\n".to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("p2"), resolved("p2", "Two", "body"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        click_text_node(&mut ui, &proof, &icons::OPEN_IN_NEW.ch.to_string());
+        assert_eq!(
+            proof.resolver.opened(),
+            vec![("p2".to_owned(), "Two".to_owned(), "page".to_owned())]
+        );
+        assert_eq!(
+            selection(&proof),
+            (0, 0),
+            "clicking open does not move the editor caret"
+        );
+    }
+
+    #[test]
+    fn the_embed_menu_offers_open_and_copy_reference() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:p2]]\n".to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("p2"), resolved("p2", "Two", "body"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        assert!(
+            !text_nodes(&proof).iter().any(|text| text == "参照をコピー"),
+            "the menu starts closed"
+        );
+
+        click_text_node(&mut ui, &proof, &icons::MORE_HORIZ.ch.to_string());
+
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "ページで開く"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "参照をコピー"), "{texts:?}");
     }
 }

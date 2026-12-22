@@ -14,10 +14,13 @@
 //! `DocumentBuffer` split comes later.
 
 use super::*;
-use crate::editor_proof::{TitleSet, editor_view, title_set};
+use crate::editor_proof::{
+    EmbedContent, EmbedRef, EmbedResolver, EmbedState, TitleSet, editor_view, embed_cache_key,
+    embeds_in, intrinsic_embed_state, title_set,
+};
 use crate::folio_theme::*;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 const TOP_BAR_HEIGHT: f32 = 44.0;
 const BODY_WIDTH: f32 = 800.0;
@@ -46,6 +49,15 @@ struct DocumentBuffer {
     editor: EditorRef,
     host: NodeRef,
     cells: Rc<RefCell<Vec<NodeRef>>>,
+    /// Resolved embed targets, filled by the prefetch effect so the decorator
+    /// never starts an RPC. Keyed by [`embed_cache_key`]; each entry carries the
+    /// source revision it was read at so an edit or a deletion is noticed
+    /// without asking the source on every decorate.
+    embeds: Signal<BTreeMap<String, EmbedEntry>>,
+    /// Titles for the depth-4 link fallback, keyed like `embeds`. Filled from
+    /// the summary list (or one page read) so an id-only reference shows its
+    /// title instead of `id:<hex>`.
+    embed_titles: Signal<BTreeMap<String, String>>,
     saved_body: RefCell<String>,
     rev: Cell<u64>,
     dirty: Cell<bool>,
@@ -68,6 +80,8 @@ impl DocumentBuffer {
             editor: editor_ref(),
             host: node_ref(),
             cells: Rc::new(RefCell::new(Vec::new())),
+            embeds: signal(BTreeMap::new()),
+            embed_titles: signal(BTreeMap::new()),
             saved_body: RefCell::new(String::new()),
             rev: Cell::new(0),
             dirty: Cell::new(false),
@@ -90,6 +104,9 @@ pub(crate) struct FolioState {
     tabs: Signal<Vec<FolioTab>>,
     active: Signal<usize>,
     buffers: Rc<RefCell<BTreeMap<String, Rc<DocumentBuffer>>>>,
+    /// The newest revision this session wrote for a `ContentId`. An in-app save
+    /// bumps it so embeds of that page re-resolve before the next list refresh.
+    embed_revs: Signal<BTreeMap<String, u64>>,
     titles: TitleSet,
     /// A failed `list` refresh. Kept separate from a document's save error.
     refresh_error: Signal<Option<String>>,
@@ -117,6 +134,7 @@ impl FolioState {
             tabs: signal(Vec::new()),
             active: signal(0),
             buffers: Rc::new(RefCell::new(BTreeMap::new())),
+            embed_revs: signal(BTreeMap::new()),
             titles,
             refresh_error: signal(None),
             new_page_error: signal(None),
@@ -356,6 +374,10 @@ impl FolioState {
             Ok(content) => {
                 buffer.rev.set(content.rev);
                 *buffer.saved_body.borrow_mut() = content.body.clone();
+                // Embeds of this page re-resolve at the new revision, so the
+                // other views of the same Content update after a save.
+                self.embed_revs
+                    .update(|revs| revs.insert(id.to_owned(), content.rev));
                 self.update_tab_meta(id, &content.title, &content.content_type);
                 buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
                 if buffer.save_generation.get() == generation {
@@ -1143,16 +1165,31 @@ fn document_row(state: &FolioState, id: &str) -> Div {
 fn editor_area(state: &FolioState, id: &str, buffer: Rc<DocumentBuffer>) -> Div {
     let change_state = state.clone();
     let change_id = id.to_owned();
+    let resolver: Rc<dyn EmbedResolver> = Rc::new(FolioEmbedResolver {
+        state: state.clone(),
+        embeds: buffer.embeds,
+        titles: buffer.embed_titles,
+    });
     let editor = editor_view(
         buffer.text,
         buffer.editor,
         buffer.host,
         buffer.cells.clone(),
         state.titles.clone(),
+        resolver,
         sans(),
     )
     .read_only(false)
     .on_change(move |text| change_state.on_buffer_change(&change_id, text));
+    // Resolve embed targets when the body changes, so the decorator only reads
+    // the cache. A newly resolved target asks the editor to decorate again.
+    let prefetch_state = state.clone();
+    let prefetch_buffer = buffer.clone();
+    effect(move || {
+        if prefetch_embeds(&prefetch_state, &prefetch_buffer) {
+            prefetch_buffer.editor.redecorate();
+        }
+    });
     let visible_state = state.clone();
     let visible_id = id.to_owned();
     div()
@@ -1169,6 +1206,222 @@ fn editor_area(state: &FolioState, id: &str, buffer: Rc<DocumentBuffer>) -> Div 
             }
         })
         .child(editor)
+}
+
+/// The shell's [`EmbedResolver`]: reads the prefetched cache, never the network.
+#[derive(Clone)]
+struct FolioEmbedResolver {
+    state: FolioState,
+    embeds: Signal<BTreeMap<String, EmbedEntry>>,
+    titles: Signal<BTreeMap<String, String>>,
+}
+
+impl EmbedResolver for FolioEmbedResolver {
+    fn resolve(&self, embed: &EmbedRef, depth: usize) -> EmbedState {
+        if let Some(intrinsic) = intrinsic_embed_state(embed) {
+            return intrinsic;
+        }
+        let key = embed_cache_key(embed);
+        // Depth 4 falls back to a link, so a title is all it needs. The
+        // prefetch keeps those titles here, away from the body cache.
+        if depth >= 4
+            && let Some(title) = self.titles.with(|titles| titles.get(&key).cloned())
+        {
+            return EmbedState::Resolved(EmbedContent {
+                title,
+                ..EmbedContent::default()
+            });
+        }
+        self.embeds
+            .with(|cache| cache.get(&key).map(|entry| entry.state.clone()))
+            .unwrap_or(EmbedState::Unresolved)
+    }
+
+    fn open(&self, id: &str, title: &str, kind: &str) {
+        self.state.open_page(id, title, kind);
+    }
+}
+
+/// One resolved target plus the source revision it was read at. The revision is
+/// what lets the next prefetch tell an unchanged target from an edited or
+/// deleted one without reading it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EmbedEntry {
+    state: EmbedState,
+    /// `None` when the list no longer knows the target (deleted, or never
+    /// created).
+    rev: Option<u64>,
+}
+
+/// The most targets one prefetch may read from the source. It bounds the work a
+/// single edit can trigger; whatever is left re-resolves on the next pass.
+const MAX_PREFETCH_FETCHES: usize = 64;
+
+/// Fills the embed cache for one document. A target is read only when the list
+/// reports a revision the cache has not seen, so a decorate never costs an RPC
+/// and an unchanged target is not read again. Nested embeds go to depth 3;
+/// depth 4 gets a title for its link fallback. Returns whether the cache
+/// changed.
+fn prefetch_embeds(state: &FolioState, buffer: &Rc<DocumentBuffer>) -> bool {
+    // Tracked reads: the effect re-runs on a body edit, a list refresh, or an
+    // in-app save of an embedded page.
+    let body = buffer.text.get();
+    let summaries = state.summaries.get();
+    let in_app = state.embed_revs.get();
+    let old = buffer.embeds.get_untracked();
+    let old_titles = buffer.embed_titles.get_untracked();
+    let mut cache: BTreeMap<String, EmbedEntry> = BTreeMap::new();
+    let mut titles: BTreeMap<String, String> = BTreeMap::new();
+    let mut budget = MAX_PREFETCH_FETCHES;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut queue: VecDeque<(EmbedRef, usize)> = embeds_in(&body)
+        .into_iter()
+        .map(|embed| (embed, 1usize))
+        .collect();
+    while let Some((embed, depth)) = queue.pop_front() {
+        if depth > 4 || intrinsic_embed_state(&embed).is_some() {
+            continue;
+        }
+        let key = embed_cache_key(&embed);
+        let title_only = depth >= 4;
+        if !seen.insert((key.clone(), title_only)) {
+            continue;
+        }
+        let summary = embed_target(&summaries, &embed);
+        if title_only {
+            let title = match summary {
+                Some(summary) => Some(summary.title.clone()),
+                None => match embed_target_id(&embed) {
+                    Some(id) if budget > 0 => {
+                        budget -= 1;
+                        state
+                            .source
+                            .workspace(id)
+                            .ok()
+                            .map(|workspace| workspace.page.title)
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(title) = title.filter(|title| !title.is_empty()) {
+                titles.insert(key, title);
+            }
+            continue;
+        }
+        let rev = summary.map(|summary| {
+            in_app
+                .get(&summary.id)
+                .copied()
+                .map_or(summary.rev, |rev| rev.max(summary.rev))
+        });
+        let reuse = old
+            .get(&key)
+            .filter(|entry| entry.rev == rev)
+            .map(|entry| entry.state.clone());
+        let resolved = match reuse {
+            Some(resolved) => resolved,
+            None => {
+                let Some(id) = summary.map(|summary| summary.id.clone()) else {
+                    // The list does not know the target: a placeholder, no request.
+                    cache.insert(
+                        key,
+                        EmbedEntry {
+                            state: EmbedState::Unresolved,
+                            rev: None,
+                        },
+                    );
+                    continue;
+                };
+                if budget == 0 {
+                    continue;
+                }
+                budget -= 1;
+                resolve_embed(state, &embed, &id)
+            }
+        };
+        if let EmbedState::Resolved(content) = &resolved {
+            queue.extend(
+                embeds_in(&content.body)
+                    .into_iter()
+                    .map(|embed| (embed, depth + 1)),
+            );
+        }
+        cache.insert(
+            key,
+            EmbedEntry {
+                state: resolved,
+                rev,
+            },
+        );
+    }
+    // Rebuilding from scratch also prunes targets that are no longer referenced.
+    let mut changed = false;
+    if cache != old {
+        buffer.embeds.set_if_changed(cache);
+        changed = true;
+    }
+    if titles != old_titles {
+        buffer.embed_titles.set_if_changed(titles);
+        changed = true;
+    }
+    changed
+}
+
+/// The summary a page or snippet reference points at, when the list knows it.
+fn embed_target<'a>(summaries: &'a [Summary], embed: &EmbedRef) -> Option<&'a Summary> {
+    let id = match embed {
+        EmbedRef::Page(target) => match &target.id {
+            Some(id) => Some(id.as_str()),
+            None => {
+                let wanted = target.title.as_deref().unwrap_or(target.raw.as_str());
+                return summaries.iter().find(|summary| {
+                    summary.title == wanted || summary.aliases.iter().any(|alias| alias == wanted)
+                });
+            }
+        },
+        EmbedRef::Fence { spec, .. } => spec.id.as_deref(),
+        _ => None,
+    };
+    id.and_then(|id| summaries.iter().find(|summary| summary.id == id))
+}
+
+/// The explicit id of a reference, when it has one.
+fn embed_target_id(embed: &EmbedRef) -> Option<&str> {
+    match embed {
+        EmbedRef::Page(target) => target.id.as_deref(),
+        EmbedRef::Fence { spec, .. } => spec.id.as_deref(),
+        _ => None,
+    }
+}
+
+/// Reads one embed through the source. Runs from the prefetch effect only.
+fn resolve_embed(state: &FolioState, embed: &EmbedRef, id: &str) -> EmbedState {
+    match state.source.workspace(id) {
+        Ok(workspace) => {
+            let mut content = embed_content(&workspace.page);
+            if let EmbedRef::Fence { spec, .. } = embed
+                && content.language.trim().is_empty()
+            {
+                content.language = spec.language.clone();
+            }
+            EmbedState::Resolved(content)
+        }
+        Err(_) => EmbedState::Unresolved,
+    }
+}
+
+fn embed_content(page: &Content) -> EmbedContent {
+    EmbedContent {
+        id: page.id.clone(),
+        title: page.title.clone(),
+        kind: page.content_type.clone(),
+        language: page
+            .language
+            .clone()
+            .or_else(|| page.format.clone())
+            .unwrap_or_default(),
+        body: page.body.clone(),
+    }
 }
 
 fn page_chrome(state: &FolioState, id: &str) -> Div {
@@ -1331,6 +1584,7 @@ mod tests {
         workspaces: RefCell<BTreeMap<String, Workspace>>,
         saves: RefCell<Vec<(String, u64, String)>>,
         save_attempts: Cell<usize>,
+        workspace_calls: Cell<usize>,
         next_page: Cell<usize>,
         session: RefCell<Option<SessionFile>>,
         fail_save: Cell<bool>,
@@ -1383,6 +1637,7 @@ mod tests {
                 workspaces: RefCell::new(workspaces),
                 saves: RefCell::new(Vec::new()),
                 save_attempts: Cell::new(0),
+                workspace_calls: Cell::new(0),
                 next_page: Cell::new(0),
                 session: RefCell::new(None),
                 fail_save: Cell::new(false),
@@ -1392,6 +1647,29 @@ mod tests {
                 status: Cell::new(Source::Server),
                 normalize: RefCell::new(None),
             })
+        }
+
+        /// Models another client editing a page: the workspace and the summary
+        /// list both move to the new revision.
+        fn external_save(&self, id: &str, body: &str) {
+            let content = {
+                let mut workspaces = self.workspaces.borrow_mut();
+                let workspace = workspaces.get_mut(id).expect("the page exists");
+                workspace.page.rev += 1;
+                workspace.page.body = body.to_owned();
+                workspace.page.clone()
+            };
+            let mut summaries = self.summaries.borrow_mut();
+            summaries.retain(|summary| summary.id != id);
+            summaries.insert(0, Summary::from(&content));
+        }
+
+        /// Models the page being deleted elsewhere.
+        fn remove_page(&self, id: &str) {
+            self.summaries
+                .borrow_mut()
+                .retain(|summary| summary.id != id);
+            self.workspaces.borrow_mut().remove(id);
         }
     }
 
@@ -1418,6 +1696,7 @@ mod tests {
         }
 
         fn workspace(&self, id: &str) -> Result<Workspace, String> {
+            self.workspace_calls.set(self.workspace_calls.get() + 1);
             if self.fail_load.get() {
                 self.status.set(Source::Offline);
                 return Err("offline load".to_owned());
@@ -1591,6 +1870,222 @@ mod tests {
 
     fn buffer_of(state: &FolioState, id: &str) -> Rc<DocumentBuffer> {
         state.buffer(id).expect("buffer")
+    }
+
+    fn find_text_node(wanted: &str) -> Option<NodeId> {
+        with_doc(|document| {
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && text.text == wanted
+                {
+                    return Some(id);
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            None
+        })
+    }
+
+    fn click_node(ui: &mut Ui, id: NodeId) {
+        let point = with_doc(|document| {
+            let rect = document.window_rect(id).expect("node laid out");
+            PointF::new(
+                rect.x as f32 + rect.width as f32 / 2.0,
+                rect.y as f32 + rect.height as f32 / 2.0,
+            )
+        });
+        for pressed in [true, false] {
+            ui.handle_event(WindowEvent::PointerButton {
+                position: point,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+                time: 0,
+            });
+        }
+        ui.update();
+    }
+
+    fn click_icon_button(ui: &mut Ui, glyph: &str) {
+        let icon = find_text_node(glyph).expect("the icon is drawn");
+        let button = with_doc(|document| {
+            let mut id = icon;
+            while document.nodes[id].listeners.click.is_none() {
+                id = document.nodes[id]
+                    .parent
+                    .expect("the icon sits in a button");
+            }
+            id
+        });
+        click_node(ui, button);
+    }
+
+    #[test]
+    fn an_embed_resolves_once_and_not_on_every_decorate() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "referenced"),
+        ]);
+        let fake: Rc<dyn WikiSource> = source.clone();
+        let state = FolioState::new(fake, true);
+        let mut ui = mount(state.clone());
+        // p1's own load and the embed target, once each.
+        assert_eq!(source.workspace_calls.get(), 2);
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        for caret in 0..3 {
+            buffer.editor.select(caret, caret);
+            ui.update();
+        }
+        assert_eq!(
+            source.workspace_calls.get(),
+            2,
+            "decorating again must not ask the source again"
+        );
+        assert!(
+            visible_text().contains("Two"),
+            "the embed resolved: {}",
+            visible_text()
+        );
+    }
+
+    #[test]
+    fn the_open_button_opens_the_embedded_page_in_a_tab() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "referenced"),
+        ]);
+        let fake: Rc<dyn WikiSource> = source.clone();
+        let state = FolioState::new(fake, true);
+        let mut ui = mount(state.clone());
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+
+        click_icon_button(&mut ui, &icons::OPEN_IN_NEW.ch.to_string());
+
+        assert_eq!(
+            state.active_id().as_deref(),
+            Some("p2"),
+            "open page navigates the current tab"
+        );
+    }
+
+    #[test]
+    fn an_embed_refreshes_when_the_target_changes_elsewhere() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "old body"),
+        ]);
+        let fake: Rc<dyn WikiSource> = source.clone();
+        let state = FolioState::new(fake, true);
+        let mut ui = mount(state.clone());
+        assert!(visible_text().contains("old body"), "{}", visible_text());
+        let calls = source.workspace_calls.get();
+
+        // Another client edits the target; the next list refresh reports it.
+        source.external_save("p2", "new body");
+        state.refresh_summaries();
+        ui.update();
+
+        assert!(visible_text().contains("new body"), "{}", visible_text());
+        assert!(!visible_text().contains("old body"), "{}", visible_text());
+        assert_eq!(
+            source.workspace_calls.get(),
+            calls + 1,
+            "the changed target is read exactly once more"
+        );
+    }
+
+    #[test]
+    fn an_embed_refreshes_when_the_target_is_saved_in_app() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "old body"),
+        ]);
+        let fake: Rc<dyn WikiSource> = source.clone();
+        let state = FolioState::new(fake, true);
+        let mut ui = mount(state.clone());
+        assert!(visible_text().contains("old body"), "{}", visible_text());
+
+        // Open the target in a background tab, edit it and save it here.
+        state.open("p2", "Two", "page", true);
+        let p2 = buffer_of(&state, "p2");
+        p2.text.set("new body".to_owned());
+        state.on_buffer_change("p2", "new body");
+        state.save_document("p2");
+        ui.update();
+
+        assert!(visible_text().contains("new body"), "{}", visible_text());
+        assert!(!visible_text().contains("old body"), "{}", visible_text());
+    }
+
+    #[test]
+    fn an_embed_becomes_unresolved_when_the_target_is_deleted() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "referenced"),
+        ]);
+        let fake: Rc<dyn WikiSource> = source.clone();
+        let state = FolioState::new(fake, true);
+        let mut ui = mount(state.clone());
+        assert!(visible_text().contains("referenced"), "{}", visible_text());
+        let calls = source.workspace_calls.get();
+
+        source.remove_page("p2");
+        state.refresh_summaries();
+        ui.update();
+
+        assert!(visible_text().contains("参照不可"), "{}", visible_text());
+        assert!(!visible_text().contains("referenced"), "{}", visible_text());
+        assert_eq!(
+            source.workspace_calls.get(),
+            calls,
+            "a target the list no longer knows costs no read"
+        );
+    }
+
+    #[test]
+    fn creating_the_target_resolves_a_previously_unresolved_title_embed() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[Missing Page]]\n")]);
+        let fake: Rc<dyn WikiSource> = source.clone();
+        let state = FolioState::new(fake, true);
+        let mut ui = mount(state.clone());
+        assert!(visible_text().contains("参照不可"), "{}", visible_text());
+
+        // The page is created elsewhere and appears in the next list refresh.
+        source
+            .create_page("Missing Page", "created body")
+            .expect("the page is created");
+        state.refresh_summaries();
+        ui.update();
+
+        assert!(
+            visible_text().contains("created body"),
+            "{}",
+            visible_text()
+        );
+        assert!(!visible_text().contains("参照不可"), "{}", visible_text());
+    }
+
+    #[test]
+    fn a_depth_four_embed_shows_the_target_title_not_its_id() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "![[id:p3]]"),
+            ("p3", "Three", "![[id:p4]]"),
+            ("p4", "Four", "![[id:p5]]"),
+            ("p5", "Five", "deep"),
+        ]);
+        let fake: Rc<dyn WikiSource> = source.clone();
+        let state = FolioState::new(fake, true);
+        let _ui = mount(state.clone());
+
+        let text = visible_text();
+        assert!(text.contains("Five"), "{text}");
+        assert!(
+            !text.contains("id:p5"),
+            "the depth-4 link shows the title: {text}"
+        );
     }
 
     #[test]
