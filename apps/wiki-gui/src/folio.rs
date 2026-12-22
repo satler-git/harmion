@@ -88,6 +88,8 @@ struct TitleChooser {
     gesture: LinkGesture,
     /// The linked page name shown as the dialog title.
     title: String,
+    /// Heading fragment of the clicked link, applied after the chosen page opens.
+    fragment: Option<String>,
     candidates: Vec<Summary>,
     /// The host body document the clicked link came from.
     source_id: String,
@@ -513,6 +515,8 @@ struct ClosedTab {
     id: String,
     title: String,
     kind: String,
+    /// The window it was closed in, so Ctrl+Shift+T reopens it there.
+    window_id: Option<u64>,
 }
 
 /// One open window's reactive tab state, registered with the shared core so
@@ -592,6 +596,13 @@ impl FolioCore {
         let id = self.next_window_id.get();
         self.next_window_id.set(id + 1);
         id
+    }
+
+    /// Reuses a saved window id after a restart and keeps new ids above it.
+    fn reserve_window_id(&self, id: u64) {
+        if self.next_window_id.get() <= id {
+            self.next_window_id.set(id + 1);
+        }
     }
 
     /// A fresh view identity for a tab or an embed occurrence. Keeping the view
@@ -712,6 +723,7 @@ impl FolioState {
                             id: tab.id,
                             title: tab.title,
                             kind: tab.kind,
+                            window_id: tab.window_id,
                         })
                         .collect()
                 })
@@ -720,6 +732,20 @@ impl FolioState {
                 loaded.drain(0..loaded.len() - MAX_CLOSED_TABS);
             }
             loaded
+        };
+        let saved_first_id = if snapshot {
+            None
+        } else {
+            source
+                .session()
+                .and_then(|session| {
+                    session
+                        .windows
+                        .first()
+                        .map(|window| window.id)
+                        .or(if session.tabs.is_empty() { None } else { Some(0) })
+                })
+                .filter(|id| *id != 0)
         };
         let core = Rc::new(FolioCore {
             source,
@@ -741,7 +767,7 @@ impl FolioState {
             releasing: Cell::new(false),
         });
         core.status.set(core.source.status());
-        let state = Self::new_window_state(core);
+        let state = Self::new_window_state_with_id(core, saved_first_id);
         state.restore_initial();
         state.schedule_midnight_refresh();
         state
@@ -750,7 +776,17 @@ impl FolioState {
     /// Builds the per-window state for a fresh window attached to the shared
     /// core. Its tabs, history, modals and focus are its own.
     fn new_window_state(core: Rc<FolioCore>) -> Self {
-        let window_id = core.next_window_id();
+        Self::new_window_state_with_id(core, None)
+    }
+
+    fn new_window_state_with_id(core: Rc<FolioCore>, saved_id: Option<u64>) -> Self {
+        let window_id = match saved_id {
+            Some(id) => {
+                core.reserve_window_id(id);
+                id
+            }
+            None => core.next_window_id(),
+        };
         let today = core.today.get_untracked();
         let tabs = signal(Vec::new());
         let active = signal(0);
@@ -828,6 +864,7 @@ impl FolioState {
             let mut windows = session.windows;
             if windows.is_empty() && !session.tabs.is_empty() {
                 windows.push(SessionWindow {
+                    id: 0,
                     tabs: session.tabs,
                     active: session.active,
                 });
@@ -1941,6 +1978,7 @@ impl FolioState {
                 id: closed.id.clone(),
                 title: closed.title.clone(),
                 kind: closed.kind.clone(),
+                window_id: Some(self.window_id),
             });
         }
         self.discard_view(&closed.view_id);
@@ -1979,19 +2017,88 @@ impl FolioState {
         self.closed_tabs.update(|tabs| {
             tabs.pop();
         });
+        // Reopen in the window it was closed in. If that window is gone, a new
+        // window takes its id and receives the tab.
+        let origin = entry.window_id;
+        let target = origin.filter(|id| {
+            self.windows
+                .borrow()
+                .iter()
+                .any(|window| window.id == *id)
+        });
+        if let Some(window_id) = target {
+            if window_id == self.window_id {
+                self.open(&entry.id, &entry.title, &entry.kind, true);
+                if let Some(index) = self.find_tab(&entry.id) {
+                    self.switch_tab(index);
+                }
+            } else {
+                self.open_tab_in_window(window_id, &entry);
+            }
+            self.persist_session();
+            return;
+        }
+        if let Some(window_id) = origin {
+            let state = Self::new_window_state_with_id(self.core.clone(), Some(window_id));
+            state.open(&entry.id, &entry.title, &entry.kind, false);
+            open_window(
+                WindowOptions::new()
+                    .title("Folio")
+                    .size(1600, 1000)
+                    .top_level(),
+                move || layout(&state),
+            );
+            self.persist_session();
+            return;
+        }
+        // Older cache entries carry no window id: use this window.
         if let Some(index) = self.find_tab(&entry.id) {
             self.switch_tab(index);
             self.persist_session();
             return;
         }
-        // Restoring a closed tab adds a tab; it must not overwrite the current
-        // one the way a plain navigation would.
         self.open(&entry.id, &entry.title, &entry.kind, true);
         if let Some(index) = self.find_tab(&entry.id) {
             self.switch_tab(index);
         }
+        self.persist_session();
     }
 
+    /// Adds a tab for `entry` to another open window's tab list and focuses it.
+    /// The document buffer is shared through the core, so the other window's
+    /// layout mounts the same text.
+    fn open_tab_in_window(&self, window_id: u64, entry: &ClosedTab) -> bool {
+        let registry = self
+            .windows
+            .borrow()
+            .iter()
+            .find(|window| window.id == window_id)
+            .cloned();
+        let Some(registry) = registry else {
+            return false;
+        };
+        let mut tabs = registry.tabs.get_untracked();
+        if let Some(index) = tabs.iter().position(|tab| tab.id == entry.id) {
+            registry.active.set(index);
+            return true;
+        }
+        let (title, kind) = self
+            .ensure_buffer_loaded(&entry.id)
+            .unwrap_or((entry.title.clone(), entry.kind.clone()));
+        tabs.push(FolioTab {
+            id: entry.id.clone(),
+            title,
+            kind,
+            history: vec![entry.id.clone()],
+            history_index: 0,
+            view_id: self.next_view_id(),
+            folded: signal(Vec::new()),
+        });
+        let index = tabs.len() - 1;
+        registry.tabs.set(tabs);
+        registry.active.set(index);
+        true
+    }
     /// Flushes this window's dirty documents and discards only its own
     /// `ViewState`. Returns false when a save failed, so the window stays open
     /// (the same rule as `on_close_request`'s flush). Buffers still reachable
@@ -2021,6 +2128,7 @@ impl FolioState {
                     id: tab.id.clone(),
                     title: tab.title.clone(),
                     kind: tab.kind.clone(),
+                    window_id: Some(self.window_id),
                 });
             }
         }
@@ -2044,7 +2152,17 @@ impl FolioState {
     /// window gets its own tabs, history, modals and focus; the document
     /// buffer is shared through the core.
     fn open_in_new_window(&self, id: &str, title: &str, kind: &str) {
-        let state = self.window_opening(id, title, kind);
+        self.open_in_new_window_with_fragment(id, title, kind, None);
+    }
+
+    fn open_in_new_window_with_fragment(
+        &self,
+        id: &str,
+        title: &str,
+        kind: &str,
+        fragment: Option<&str>,
+    ) {
+        let state = self.new_window_for(id, title, kind, fragment);
         open_window(
             WindowOptions::new()
                 .title("Folio")
@@ -2052,6 +2170,21 @@ impl FolioState {
                 .top_level(),
             move || layout(&state),
         );
+    }
+
+    /// Builds a window state with one page open and a pending heading fragment.
+    fn new_window_for(
+        &self,
+        id: &str,
+        title: &str,
+        kind: &str,
+        fragment: Option<&str>,
+    ) -> Self {
+        let state = self.window_opening(id, title, kind);
+        if let Some(fragment) = fragment {
+            state.apply_fragment(id, fragment);
+        }
+        state
     }
 
     /// Builds a fresh window state over the shared core with one page open.
@@ -2360,19 +2493,20 @@ impl FolioState {
         if self.snapshot {
             return;
         }
-        let windows_state: Vec<(Signal<Vec<FolioTab>>, Signal<usize>)> = self
+        let windows_state: Vec<(u64, Signal<Vec<FolioTab>>, Signal<usize>)> = self
             .windows
             .borrow()
             .iter()
-            .map(|window| (window.tabs, window.active))
+            .map(|window| (window.id, window.tabs, window.active))
             .collect();
         let mut windows: Vec<SessionWindow> = Vec::new();
-        for (tabs_signal, active_signal) in windows_state {
+        for (window_id, tabs_signal, active_signal) in windows_state {
             let tabs = tabs_signal.get_untracked();
             let active = active_signal
                 .get_untracked()
                 .min(tabs.len().saturating_sub(1));
             windows.push(SessionWindow {
+                id: window_id,
                 tabs: tabs.iter().map(session_tab).collect(),
                 active,
             });
@@ -2385,6 +2519,7 @@ impl FolioState {
                 id: tab.id,
                 title: tab.title,
                 kind: tab.kind,
+                window_id: tab.window_id,
             })
             .collect();
         let (tabs, active) = windows
@@ -2439,18 +2574,14 @@ impl FolioState {
                 .into_iter()
                 .find(|summary| summary.id == id)
             {
-                Some(summary) => self.open_with_gesture(
+                Some(summary) => self.open_with_gesture_fragment(
                     &summary.id,
                     &summary.title,
                     &summary.content_type,
                     gesture,
+                    fragment,
                 ),
-                None => self.open_with_gesture(id, "", "page", gesture),
-            }
-            if gesture == LinkGesture::Current
-                && let Some(fragment) = fragment
-            {
-                self.jump_to_fragment(fragment);
+                None => self.open_with_gesture_fragment(id, "", "page", gesture, fragment),
             }
             return;
         }
@@ -2477,12 +2608,13 @@ impl FolioState {
             }
             1 => {
                 let summary = candidates.remove(0);
-                self.open_with_gesture(&summary.id, &summary.title, &summary.content_type, gesture);
-                if gesture == LinkGesture::Current
-                    && let Some(fragment) = fragment
-                {
-                    self.jump_to_fragment(fragment);
-                }
+                self.open_with_gesture_fragment(
+                    &summary.id,
+                    &summary.title,
+                    &summary.content_type,
+                    gesture,
+                    fragment,
+                );
             }
             _ => {
                 // D-58: created-oldest first, ContentId ascending on a tie.
@@ -2492,6 +2624,7 @@ impl FolioState {
                 self.chooser.set(Some(TitleChooser {
                     gesture,
                     title: title.to_owned(),
+                    fragment: fragment.map(str::to_owned),
                     candidates,
                     source_id: source_id.to_owned(),
                     link: activation.click.clone(),
@@ -2517,11 +2650,12 @@ impl FolioState {
         if always {
             self.normalize_chooser_link(&chooser, &summary.id);
         }
-        self.open_with_gesture(
+        self.open_with_gesture_fragment(
             &summary.id,
             &summary.title,
             &summary.content_type,
             chooser.gesture,
+            chooser.fragment.as_deref(),
         );
         self.focus_active_editor();
     }
@@ -2595,10 +2729,28 @@ impl FolioState {
 
     /// Opens a resolved page with the gesture the click asked for.
     fn open_with_gesture(&self, id: &str, title: &str, kind: &str, gesture: LinkGesture) {
+        self.open_with_gesture_fragment(id, title, kind, gesture, None);
+    }
+
+    /// Opens a resolved page with the click gesture and, for Current/NewWindow,
+    /// lands on the heading named by a `#fragment`.
+    fn open_with_gesture_fragment(
+        &self,
+        id: &str,
+        title: &str,
+        kind: &str,
+        gesture: LinkGesture,
+        fragment: Option<&str>,
+    ) {
         match gesture {
-            LinkGesture::Current => self.open_page(id, title, kind),
+            LinkGesture::Current => {
+                self.open_page(id, title, kind);
+                if let Some(fragment) = fragment {
+                    self.jump_to_fragment(fragment);
+                }
+            }
             LinkGesture::Background => self.open(id, title, kind, true),
-            LinkGesture::NewWindow => self.open_in_new_window(id, title, kind),
+            LinkGesture::NewWindow => self.open_in_new_window_with_fragment(id, title, kind, fragment),
         }
     }
 
@@ -3031,9 +3183,6 @@ impl FolioState {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
-        let Some(view) = self.view_for_id(id).map(|(_, view)| view) else {
-            return;
-        };
         let text = buffer.text.get_untracked();
         let Some(item) = harmion_wiki_core::outline(&text)
             .into_iter()
@@ -3041,12 +3190,18 @@ impl FolioState {
         else {
             return;
         };
-        if view.host.get().is_none() {
-            *self.pending_fragment.borrow_mut() = Some((id.to_owned(), fragment.to_owned()));
-            return;
-        }
         if let Some(index) = self.find_tab(id) {
             self.active.set(index);
+        }
+        let mounted = self
+            .view_for_id(id)
+            .map(|(_, view)| view)
+            .is_some_and(|view| view.host.get().is_some());
+        if !mounted {
+            // A fresh window's editor mounts after its layout is built; keep
+            // the target until then instead of dropping it.
+            *self.pending_fragment.borrow_mut() = Some((id.to_owned(), fragment.to_owned()));
+            return;
         }
         self.jump_to_heading(item.line);
     }
@@ -4010,7 +4165,8 @@ pub(crate) fn layout(state: &FolioState) -> Div {
     let pending: Vec<SessionWindow> = std::mem::take(&mut *state.pending_windows.borrow_mut());
     if !pending.is_empty() {
         for window in pending {
-            let new_state = FolioState::new_window_state(state.core.clone());
+            let saved_id = (window.id != 0).then_some(window.id);
+            let new_state = FolioState::new_window_state_with_id(state.core.clone(), saved_id);
             if new_state.restore_window(window) {
                 open_window(
                     WindowOptions::new()
@@ -16130,6 +16286,7 @@ mod tests {
 
         let restored = FolioState::new_window_state(state1.core.clone());
         assert!(restored.restore_window(SessionWindow {
+            id: 0,
             tabs: vec![SessionTab {
                 id: "p1".to_owned(),
                 title: "WRONG".to_owned(),
@@ -16448,6 +16605,7 @@ mod tests {
                 id: format!("p{index}"),
                 title: format!("Page {index}"),
                 kind: "page".to_owned(),
+                window_id: None,
             });
         }
         let tabs = state.closed_tabs.get_untracked();
@@ -16482,5 +16640,78 @@ mod tests {
         assert_eq!(state2.core.windows.borrow().len(), 1);
         source.fail_save.set(false);
         assert!(state2.close_window());
+    }
+
+    #[test]
+    fn ctrl_shift_t_reopens_a_closed_tab_in_its_original_window() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state1 = FolioState::new(source, true);
+        let state2 = state1.window_opening("p1", "One", "page");
+        state1.open("p2", "Two", "page", true);
+        assert!(state1.find_tab("p2").is_some());
+        state1.close_tab_by_id("p2");
+        assert!(state1.find_tab("p2").is_none());
+
+        state2.reopen_closed_tab();
+
+        assert!(
+            state1.find_tab("p2").is_some(),
+            "the tab returns to the window it was closed in"
+        );
+        assert!(
+            state2.find_tab("p2").is_none(),
+            "another window does not take the tab"
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_t_creates_a_window_when_the_origin_window_is_gone() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state1 = FolioState::new(source, true);
+        let state2 = state1.window_opening("p1", "One", "page");
+        let origin = state1.window_id;
+        state1.open("p2", "Two", "page", true);
+        state1.close_tab_by_id("p2");
+        assert!(state1.close_window());
+        assert!(
+            !state1
+                .core
+                .windows
+                .borrow()
+                .iter()
+                .any(|window| window.id == origin)
+        );
+
+        state2.reopen_closed_tab();
+
+        let windows = state2.core.windows.borrow();
+        let reopened = windows
+            .iter()
+            .find(|window| window.id == origin)
+            .expect("the origin window id is recreated");
+        assert!(
+            reopened
+                .tabs
+                .get_untracked()
+                .iter()
+                .any(|tab| tab.id == "p1"),
+            "the closed tab opens in the recreated window"
+        );
+    }
+
+    #[test]
+    fn shift_click_keeps_the_heading_fragment_for_the_new_window() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "one"),
+            ("p2", "Two", "## Section\n\nbody"),
+        ]);
+        let state = FolioState::new(source, true);
+        let window = state.new_window_for("p2", "Two", "page", Some("Section"));
+        assert_eq!(
+            window.pending_fragment.borrow().clone(),
+            Some(("p2".to_owned(), "Section".to_owned())),
+            "a new window waits for its editor before jumping to the heading"
+        );
+        window.unregister_window(window.window_id);
     }
 }

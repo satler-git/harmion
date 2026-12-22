@@ -293,6 +293,11 @@ pub(crate) struct SessionFile {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct SessionWindow {
+    /// Stable id of this window inside the session; closed tabs remember it so
+    /// Ctrl+Shift+T can reopen them in the window they came from. Older cache
+    /// files omit it (0 means "allocate a fresh id").
+    #[serde(default)]
+    pub(crate) id: u64,
     pub(crate) tabs: Vec<SessionTab>,
     pub(crate) active: usize,
 }
@@ -302,6 +307,9 @@ pub(crate) struct SessionClosedTab {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) kind: String,
+    /// The window the tab was closed in. `None` in older cache files.
+    #[serde(default)]
+    pub(crate) window_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

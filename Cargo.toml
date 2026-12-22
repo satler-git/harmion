@@ -78,3 +78,9 @@ webpki-roots = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[patch."https://github.com/bea4dev/AntiWebUI"]
+# Closing one window must not close the others (Folio Desktop W-12). The vendored
+# crate is the upstream 0.1.0 at the pinned rev with only the runner's window
+# lifecycle changed.
+anti-webui-app = { path = "third_party/anti-webui-app" }
