@@ -457,3 +457,81 @@ fn sigterm_stops_gracefully_removes_the_socket_and_releases_watchers() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn socket_attachment_put_get_round_trip_and_large_payload() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    let root = temp_root();
+    let server = start(&root);
+    let socket = server.socket.clone();
+
+    // A small valid PNG header (1x1) so the server records dimensions.
+    let mut png = vec![0u8; 33];
+    png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    png[12..16].copy_from_slice(b"IHDR");
+    png[16..20].copy_from_slice(&1u32.to_be_bytes());
+    png[20..24].copy_from_slice(&1u32.to_be_bytes());
+    let encoded = BASE64.encode(&png);
+    let created = ok(
+        &socket,
+        "attachment_put",
+        json!({
+            "name": "pixel.png",
+            "media_type": "image/png",
+            "data": encoded,
+        }),
+    );
+    assert_eq!(created["type"], "attachment");
+    assert_eq!(created["title"], "pixel.png");
+    assert!(
+        created["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|kind| kind == "attachment")
+    );
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        created["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|attribute| attribute["key"] == "width")
+            .unwrap()["value"],
+        json!(1)
+    );
+
+    let fetched = ok(&socket, "attachment_get", json!({ "id": id }));
+    assert_eq!(fetched["data"], encoded);
+    assert_eq!(fetched["media_type"], "image/png");
+    assert_eq!(fetched["size"], json!(png.len()));
+
+    // A payload over the old 2 MiB request line cap still travels: the socket
+    // carries up to 10 MiB attachments (base64 plus the JSON envelope).
+    let big = vec![9u8; 2 * 1024 * 1024 + 4096];
+    let big_encoded = BASE64.encode(&big);
+    let big_created = ok(
+        &socket,
+        "attachment_put",
+        json!({
+            "name": "big.bin",
+            "media_type": "application/octet-stream",
+            "data": big_encoded,
+        }),
+    );
+    let big_id = big_created["id"].as_str().unwrap().to_owned();
+    let big_fetched = ok(&socket, "attachment_get", json!({ "id": big_id }));
+    assert_eq!(big_fetched["data"], big_encoded);
+
+    // A Content without `attachment.hash` cannot be fetched as an attachment.
+    let error = rpc(&socket, "attachment_get", json!({ "id": "p-home" }));
+    assert_eq!(error["error"]["code"], 400);
+    // A missing Content is 404.
+    let error = rpc(&socket, "attachment_get", json!({ "id": "missing" }));
+    assert_eq!(error["error"]["code"], 404);
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+}
