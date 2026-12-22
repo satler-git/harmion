@@ -24,9 +24,9 @@ use anti_webui::prelude::*;
 use anti_webui_symbols_outlined as icons;
 use harmion_wiki_core::{
     BlockKind, CodeBlock, Embed, FenceSpec, GUIDE_DASH_OFF, GUIDE_DASH_ON, InlineKind, LinkTarget,
-    ListMarker, TableBlock, TableCell, escape_table_cell, hidden_line_indices, indent_guides,
-    inline_spans, line_index_of, parse_document, retain_folds, reveal_folds, task_item_at,
-    toggle_fold, toggle_task_at, unescape_table_cell, visible_list_controls,
+    ListMarker, TableBlock, TableCell, embed_removal_range, escape_table_cell, hidden_line_indices,
+    indent_guides, inline_spans, line_index_of, parse_document, retain_folds, reveal_folds,
+    task_item_at, toggle_fold, toggle_task_at, unescape_table_cell, visible_list_controls,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -1592,6 +1592,7 @@ fn decorate_rows(
                 occurrence,
                 parent_host,
                 breakout,
+                Some(editor),
             );
             rows.push(Row::Block {
                 lines: covered,
@@ -2053,6 +2054,7 @@ fn embed_block_widget(
     path: String,
     parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
+    editor: Option<EditorRef>,
 ) -> Widget {
     // An editable target keeps its widget across saves: its body comes from
     // the shared buffer, not from the resolved copy, so rebuilding would only
@@ -2086,6 +2088,12 @@ fn embed_block_widget(
         _ => format!("{state:?}"),
     };
     let key = hash_of(&format!("embed {start} {depth} {state_key} {source_text}"));
+    let unlink = editor.map(|editor| EmbedUnlink {
+        editor,
+        start,
+        source: source_text.clone(),
+        page: matches!(embed, EmbedRef::Page(_)),
+    });
     Widget::new(key, move || {
         embed_block_view(
             &embed,
@@ -2096,8 +2104,62 @@ fn embed_block_widget(
             path.clone(),
             parent_host,
             breakout,
+            unlink.clone(),
         )
     })
+}
+
+/// The single undoable edit that unlinks an embed block, matching the Android
+/// rule: a page embed drops the leading `!` and keeps its link (target, label,
+/// fragment and leading indentation stay); every other embed deletes its whole
+/// line, including the line's newline. `None` when the block moved or no longer
+/// matches the source, so a stale click changes nothing.
+fn unlink_embed_range(body: &str, start: usize, source: &str, page: bool) -> Option<Range<usize>> {
+    let end = start.checked_add(source.len())?;
+    if end > body.len() || !body.is_char_boundary(start) || !body.is_char_boundary(end) {
+        return None;
+    }
+    if body.get(start..end) != Some(source) {
+        return None;
+    }
+    if page {
+        let line_end = body[start..]
+            .find('\n')
+            .map_or(body.len(), |index| start + index);
+        let line = &body[start..line_end];
+        let bang = line.find('!')?;
+        if !line[..bang].chars().all(|c| c == ' ' || c == '\t') {
+            return None;
+        }
+        if !line[bang..].starts_with("![[") {
+            return None;
+        }
+        Some(start + bang..start + bang + 1)
+    } else {
+        let (from, to) = embed_removal_range(body, start, source.len())?;
+        Some(from..to)
+    }
+}
+
+/// A captured embed occurrence that can be unlinked from its host editor.
+#[derive(Clone)]
+struct EmbedUnlink {
+    editor: EditorRef,
+    start: usize,
+    source: String,
+    page: bool,
+}
+
+impl EmbedUnlink {
+    fn run(&self) {
+        let Some(body) = self.editor.with(|editor| editor.text.clone()) else {
+            return;
+        };
+        let Some(range) = unlink_embed_range(&body, self.start, &self.source, self.page) else {
+            return;
+        };
+        self.editor.replace(range, "");
+    }
 }
 
 /// One embed block: the cap, the body preview and the bottom closing line. The
@@ -2112,12 +2174,13 @@ fn embed_block_view(
     path: String,
     parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
+    unlink: Option<EmbedUnlink>,
 ) -> View {
     if matches!(embed, EmbedRef::Interpreter { .. }) {
-        return interpreter_block_view(embed, state, source_text, resolver, breakout);
+        return interpreter_block_view(embed, state, source_text, resolver, breakout, unlink);
     }
     let EmbedState::Resolved(content) = state else {
-        return unresolved_embed_view(embed, source_text);
+        return unresolved_embed_view(embed, source_text, unlink);
     };
     let content = content.clone();
     if content.kind == "attachment" {
@@ -2145,6 +2208,7 @@ fn embed_block_view(
         path.clone(),
         parent_host,
         breakout,
+        unlink,
     );
     let body_embed = embed.clone();
     let body_content = content.clone();
@@ -2196,6 +2260,7 @@ fn embed_cap(
     path: String,
     parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
+    unlink: Option<EmbedUnlink>,
 ) -> Div {
     let (sans, mono) = super::fonts();
     let title = content.title.clone();
@@ -2390,6 +2455,7 @@ fn embed_cap(
         let menu_title = title.clone();
         let menu_kind = content.kind.clone();
         let menu_sans = sans.clone();
+        let menu_unlink = unlink.clone();
         dyn_view(move || {
             if !menu.get() {
                 return div().into_view();
@@ -2438,6 +2504,12 @@ fn embed_cap(
                         open_resolver.open(&open_id, &open_title, &open_kind);
                     },
                 ));
+            }
+            if let Some(unlink) = menu_unlink.clone() {
+                items = items.child(embed_menu_item("リンク解除", &menu_sans, move || {
+                    menu.set(false);
+                    unlink.run();
+                }));
             }
             items.into_view()
         })
@@ -2790,6 +2862,7 @@ fn embed_body_view(
                             format!("{path}/{}", block.start),
                             parent_host,
                             None,
+                            None,
                         ))
                         .into_view()
                 };
@@ -2972,7 +3045,7 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
 /// The unresolved target, per the mockup's `stateUnavailable`: a quiet
 /// cap-like row (muted title and the ⋯ menu) over a short alert body. There is
 /// nothing to collapse or open, so neither control is offered.
-fn unresolved_embed_view(embed: &EmbedRef, source_text: &str) -> View {
+fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<EmbedUnlink>) -> View {
     let sans = super::fonts().0.as_str();
     let menu = signal(false);
     let title = embed_fallback_title(embed);
@@ -2993,12 +3066,13 @@ fn unresolved_embed_view(embed: &EmbedRef, source_text: &str) -> View {
         );
     }
     let copy_text = source_text.to_owned();
+    let menu_unlink = unlink.clone();
     let popup = dyn_view(move || {
         if !menu.get() {
             return div().into_view();
         }
         let copy = copy_text.clone();
-        div()
+        let mut items = div()
             .absolute()
             .right(6.0_f32)
             .top(38.0_f32)
@@ -3011,8 +3085,14 @@ fn unresolved_embed_view(embed: &EmbedRef, source_text: &str) -> View {
             .rounded(8.0_f32)
             .child(embed_menu_item("参照をコピー", sans, move || {
                 set_clipboard(ClipboardKind::Clipboard, copy.clone());
-            }))
-            .into_view()
+            }));
+        if let Some(unlink) = menu_unlink.clone() {
+            items = items.child(embed_menu_item("リンク解除", sans, move || {
+                menu.set(false);
+                unlink.run();
+            }));
+        }
+        items.into_view()
     });
     let cap = div()
         .flex()
@@ -3091,9 +3171,10 @@ fn interpreter_block_view(
     source_text: &str,
     resolver: Rc<dyn EmbedResolver>,
     breakout: Option<Signal<f32>>,
+    unlink: Option<EmbedUnlink>,
 ) -> View {
     let EmbedRef::Interpreter { provider, .. } = embed else {
-        return unresolved_embed_view(embed, source_text);
+        return unresolved_embed_view(embed, source_text, unlink);
     };
     match state {
         EmbedState::Resolved(content) => {
@@ -3104,6 +3185,7 @@ fn interpreter_block_view(
                 resolver.clone(),
                 content.partial,
                 breakout,
+                unlink,
             );
             let body = if content.body.trim().is_empty() {
                 div().into_view()
@@ -3205,6 +3287,7 @@ fn interpreter_cap(
     resolver: Rc<dyn EmbedResolver>,
     partial: bool,
     breakout: Option<Signal<f32>>,
+    unlink: Option<EmbedUnlink>,
 ) -> Div {
     let (sans, mono) = super::fonts();
     let (title, kind) = interpreter_labels(provider);
@@ -3248,12 +3331,13 @@ fn interpreter_cap(
         menu.update(|value| *value = !*value);
     });
     let copy_text = source_text.to_owned();
+    let menu_unlink = unlink.clone();
     let popup = dyn_view(move || {
         if !menu.get() {
             return div().into_view();
         }
         let copy = copy_text.clone();
-        breakout_popup_right(
+        let mut items = breakout_popup_right(
             div()
                 .absolute()
                 .top(38.0_f32)
@@ -3272,8 +3356,18 @@ fn interpreter_cap(
             move || {
                 set_clipboard(ClipboardKind::Clipboard, copy.clone());
             },
-        ))
-        .into_view()
+        ));
+        if let Some(unlink) = menu_unlink.clone() {
+            items = items.child(embed_menu_item(
+                "リンク解除",
+                sans.as_str(),
+                move || {
+                    menu.set(false);
+                    unlink.run();
+                },
+            ));
+        }
+        items.into_view()
     });
     breakout_padding(
         div()
@@ -5109,6 +5203,186 @@ mod tests {
             !texts.iter().any(|text| text == "参照をコピー"),
             "the embed menu follows the mockup and drops the copy item: {texts:?}"
         );
+        assert!(
+            texts.iter().any(|text| text == "リンク解除"),
+            "the embed menu offers unlink: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn unlinking_a_page_embed_keeps_a_normal_link_and_one_undo_restores_it() {
+        let proof = Proof::new();
+        let source = "intro\n\n  ![[id:p2|Two#sec]]\n";
+        proof.source.set(source.to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("p2"), resolved("p2", "Two", "body"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        click_text_node(&mut ui, &proof, &icons::MORE_HORIZ.ch.to_string());
+        click_text_node(&mut ui, &proof, "リンク解除");
+        let unlinked = "intro\n\n  [[id:p2|Two#sec]]\n";
+        assert_eq!(
+            proof.source.get_untracked(),
+            unlinked,
+            "only the leading `!` is removed; indentation, label and fragment stay"
+        );
+        assert!(
+            displayed_rows(&proof)[2] != "<block>",
+            "the unlinked line is prose again: {:?}",
+            displayed_rows(&proof)
+        );
+
+        let label_start = unlinked.find("Two#sec").unwrap();
+        let body_now = proof.editor.text();
+        assert_eq!(
+            link_at(&body_now, label_start + 1).as_deref(),
+            Some("id:p2"),
+            "the unlinked line is a normal link in the body {:?}",
+            body_now
+        );
+        assert!(
+            !link_is_in_code_or_embed(&body_now, label_start + 1),
+            "the unlinked line is not in an embed"
+        );
+        proof.host.focus();
+        proof.editor.select(label_start, label_start);
+        ui.update();
+        let link = point_in_line_range(&proof, 2, label_start..label_start + "Two#sec".len());
+        click(&mut ui, link, 10);
+        let opened = proof.links.borrow();
+        assert_eq!(opened.len(), 1, "the unlinked embed opens as a normal link");
+        assert_eq!(opened[0].target, "id:p2");
+        drop(opened);
+
+        key(
+            &mut ui,
+            Key::Character("z".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(
+            proof.source.get_untracked(),
+            source,
+            "one undo restores the embed"
+        );
+    }
+
+    #[test]
+    fn unlinking_a_snippet_fence_deletes_its_whole_block_and_one_undo_restores_it() {
+        let proof = Proof::new();
+        let source = "intro\n!```hledger|ledger\n2026-11-16 買い物\n```\nafter\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        click_text_node(&mut ui, &proof, &icons::MORE_HORIZ.ch.to_string());
+        click_text_node(&mut ui, &proof, "リンク解除");
+        assert_eq!(
+            proof.source.get_untracked(),
+            "intro\nafter\n",
+            "the fence block's lines and newline are removed without leaving a blank line"
+        );
+        key(
+            &mut ui,
+            Key::Character("z".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(proof.source.get_untracked(), source);
+    }
+
+    #[test]
+    fn unlinking_a_query_deletes_its_line_and_one_undo_restores_it() {
+        let proof = Proof::new();
+        let source = "intro\n!{{ tag:foo }}\nafter\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        click_text_node(&mut ui, &proof, &icons::MORE_HORIZ.ch.to_string());
+        click_text_node(&mut ui, &proof, "リンク解除");
+        assert_eq!(proof.source.get_untracked(), "intro\nafter\n");
+        key(
+            &mut ui,
+            Key::Character("z".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(proof.source.get_untracked(), source);
+    }
+
+    #[test]
+    fn unlinking_an_interpreter_deletes_its_line_and_one_undo_restores_it() {
+        let proof = Proof::new();
+        let source = "intro\n![wiki/backlinks()]\nafter\n";
+        proof.source.set(source.to_owned());
+        proof.resolver.insert(
+            &interpreter_embed("wiki/backlinks", ""),
+            EmbedState::Resolved(EmbedContent {
+                id: String::new(),
+                title: "wiki/backlinks".to_owned(),
+                kind: "interpreter".to_owned(),
+                language: "text/plain".to_owned(),
+                body: "linked pages".to_owned(),
+                partial: false,
+                attachment: None,
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        click_text_node(&mut ui, &proof, &icons::MORE_HORIZ.ch.to_string());
+        click_text_node(&mut ui, &proof, "リンク解除");
+        assert_eq!(proof.source.get_untracked(), "intro\nafter\n");
+        key(
+            &mut ui,
+            Key::Character("z".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(proof.source.get_untracked(), source);
+    }
+
+    #[test]
+    fn unlink_embed_range_rejects_a_stale_block() {
+        let body = "intro\n![[id:p2]]\n";
+        let start = body.find("![[id:p2]]").unwrap();
+        let source = "![[id:p2]]";
+        assert_eq!(
+            unlink_embed_range(body, start, source, true),
+            Some(start..start + 1)
+        );
+        assert_eq!(
+            unlink_embed_range("intro\n![[id:p3]]\n", start, source, true),
+            None,
+            "a changed block leaves the body alone"
+        );
+        assert_eq!(
+            unlink_embed_range("intro\n  ![[id:p2]]\n", start, source, true),
+            None,
+            "a shifted block leaves the body alone"
+        );
+        assert_eq!(
+            unlink_embed_range("intro\n![[id:p2]]\nafter\n", start, source, false),
+            Some(start..start + source.len() + 1),
+            "a non-page embed deletes its line including the newline"
+        );
+        let last = "intro\n![[id:p2]]";
+        assert_eq!(
+            unlink_embed_range(last, start, source, false),
+            Some(start..last.len()),
+            "a final line without a newline is deleted whole"
+        );
     }
 
     #[test]
@@ -5502,6 +5776,7 @@ mod tests {
                 resolver,
                 "doc".to_owned(),
                 node_ref(),
+                None,
                 None,
             )
             .key
