@@ -123,7 +123,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - Desktop の 2-hop は共通リンク数で重み付けしない（D-40 の重み付けは Android のみ）。
 - 1万ページ・50MB の実測（起動・表示・検索）は未実施。
 - Linux のスクリーンリーダーは AccessKit / AT-SPI のブリッジが要る。
-- 49 テストが通り、1件（実 Neovide を開く）は skipped（2026-12-22、`nix develop --command cargo nextest run -p harmion-wiki-gui --locked`）。旧シェルの Markdown・ハイライト・Neovide 起動に加え、新シェルのタブ・履歴・バッファ分離・保存失敗の保持と RPC の再試行・接続点・タブ切り替え／新規ページのフォーカス、編集面の wiki 装飾・表セル編集・auto-surround・コードブロックの表示と編集をテストする。旧シェルの UI はスナップショットで確認している。
+- 59 テストが通り、1件（実 Neovide を開く）は skipped（2026-12-22、`nix develop --command cargo nextest run -p harmion-wiki-gui --locked`）。旧シェルの Markdown・ハイライト・Neovide 起動に加え、新シェルのタブ・履歴・バッファ分離・保存失敗の保持と RPC の再試行・接続点・タブ切り替え／新規ページのフォーカス、編集面の wiki 装飾・表セル編集・auto-surround・コードブロックの表示と編集をテストする。旧シェルの UI はスナップショットで確認している。
 
 ### 新シェルの制限（`--folio-shell`、W-11 の残り）
 
@@ -277,7 +277,7 @@ nix develop .#android --command bash -lc \
 ```
 
 - 2026-12-01: core 81、folio-ffi 12、server 66 + 4、SDK native 14、Android 209 が通る。Mote の APK に `libfolio_core.so` と JNA が入らないことを確認。
-- 2026-12-22: `harmion-wiki-gui` は 49 passed / 1 skipped（`cargo nextest`）。clippy と rustfmt はクリーン。ネイティブ Wayland での起動を確認した。旧シェルが既定で、旧シェルのテストとスナップショットも通る。
+- 2026-12-22: `harmion-wiki-gui` は 59 passed / 1 skipped（`cargo nextest`）。clippy と rustfmt はクリーン。ネイティブ Wayland での起動を確認した。旧シェルが既定で、旧シェルのテストとスナップショットも通る。
 
 ## 初回 UX 指摘の状態（2026-12-01）
 

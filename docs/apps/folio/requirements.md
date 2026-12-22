@@ -408,7 +408,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 | FR-02 | GUI でページを閲覧。見出し・リスト・表・コード・引用を描画 | Must | 代表的な Markdown が崩れない |
 | FR-03 | 見出しジャンプ（`Ctrl+K` の `#`）、見出しアンカー、コードハイライト | Must | 長いページで見出しへ移動できる（常設の目次を置かない） |
 | FR-04 | external Neovim で Content を1つずつ編集 | Should | 100KB のページで入力が破綻しない |
-| FR-05 | 自動保存（停止後1.5秒）と明示保存（`:w`） | Must | 保存中と失敗が分かる。成功は静かに扱う |
+| FR-05 | 自動保存（Desktop は停止後 800ms、Neovim は 1.5秒。Android は [android-design.md](android-design.md)）と明示保存（`:w`） | Must | 保存中と失敗が分かる。成功は静かに扱う |
 | FR-06 | request_id による冪等保存、失敗時の再試行 | Must | 二重保存・二重作成が起きない |
 | FR-07 | 編集中バッファのローカル下書きとクラッシュ復旧 | Must | 強制終了後に本文が戻る |
 | FR-08 | SKK（Neovim）と IME（GUI 入力欄）を妨げない | Must | 変換が途切れず、キーマップが誤発火しない |
@@ -625,7 +625,7 @@ flowchart LR
 - 起動時はローカルキャッシュを即表示し、`subscribe` の初期スナップショットで追いつく。初期取得中の内容は仮状態として扱い、完了後に確定する。
 - ノードが起動していない場合も、購読済みの Content と SDK 共通のオフラインキャッシュで読み書きを続ける（D-43）。保存はローカルに持ち、再試行できる。未保存の下書きは失わない。
 - 再開カーソルを永続化する。`reset_required` では初期取得をやり直す。資格情報の失効では購読を終了し、再認可を促す。
-- 保存は編集トークン + request_id。Content ごとに独立。デバウンス1.5秒、`:w` で即時。同じ request_id の再送は同じ結果になる。
+- 保存は編集トークン + request_id。Content ごとに独立。デバウンスは Desktop 800ms・Neovim 1.5秒（Android は [android-design.md](android-design.md)）、`:w` で即時。同じ request_id の再送は同じ結果になる。
 - ホストページと埋め込み先は別の Content として保存する。Folio Android は同じ保存操作に含まれる親と埋め込み先を一括保存（全却下）し、失敗した編集を保持する。Desktop の snippet 変換は W-10。
 - `410 token_expired` では本文を保持したまま get し直し、新しい編集元で再保存する。古いトークンへ差し替えない。
 - 保存応答が `view: null` と `view_error: "response_too_large"` でも、保存自体は成功として扱う（HTTP 200）。
