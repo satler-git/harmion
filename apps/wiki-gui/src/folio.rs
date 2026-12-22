@@ -15,9 +15,9 @@
 
 use super::*;
 use crate::editor_proof::{
-    EditorOptions, EmbedContent, EmbedEdit, EmbedRef, EmbedResolver, EmbedState, LinkGesture,
-    LinkOpener, TitleSet, editor_view, embed_cache_key, embed_has_fragment, embeds_in,
-    intrinsic_embed_state, title_set,
+    EditorOptions, EmbedContent, EmbedEdit, EmbedRef, EmbedResolver, EmbedState, LinkActivation,
+    LinkClick, LinkGesture, LinkOpener, TitleSet, editor_view, embed_cache_key, embed_has_fragment,
+    embeds_in, intrinsic_embed_state, title_set,
 };
 use crate::folio_cards::{
     LinkRows, PageCard, TwoHopRow, card_grid_with_gesture, dedupe_links, link_region,
@@ -68,6 +68,10 @@ struct FolioTab {
 struct TitleChooser {
     gesture: LinkGesture,
     candidates: Vec<Summary>,
+    /// The host body document the clicked link came from.
+    source_id: String,
+    /// The clicked link's location, for the "open this page from now on" edit.
+    link: Option<LinkClick>,
 }
 
 /// The editor handles of one embedded occurrence of a target. Each embed
@@ -287,6 +291,11 @@ pub(crate) struct FolioState {
     home_sort: Signal<HomeSort>,
     /// The highlighted row of the open `chooser`; reset when it opens.
     chooser_selected: Signal<usize>,
+    /// The chooser's "open this page from now on" checkbox.
+    chooser_always: Signal<bool>,
+    /// `Ctrl+I`: the page info popover is open and owns the keyboard.
+    info_open: Signal<bool>,
+    info_overlay: NodeRef,
     /// `Ctrl+K`: the palette is open and owns the keyboard.
     palette_open: Signal<bool>,
     palette_query: Signal<String>,
@@ -348,6 +357,9 @@ impl FolioState {
             new_page_error: signal(None),
             chooser: signal(None),
             chooser_selected: signal(0),
+            chooser_always: signal(false),
+            info_open: signal(false),
+            info_overlay: node_ref(),
             home_sort: signal(HomeSort::Updated),
             palette_open: signal(false),
             palette_query: signal(String::new()),
@@ -1541,7 +1553,10 @@ impl FolioState {
     /// before `|`: an `id:` reference uses the id, anything else resolves through
     /// the summaries by title or alias, and a title with no page is created and
     /// opened (requirements §5.2: 書けば作る).
-    fn activate_link(&self, raw: &str, gesture: LinkGesture) {
+    fn activate_link(&self, activation: &LinkActivation) {
+        let raw = activation.target.as_str();
+        let gesture = activation.gesture;
+        let source_id = activation.source_id.as_str();
         let target = raw.trim();
         if target.is_empty() {
             return;
@@ -1595,12 +1610,108 @@ impl FolioState {
                 // D-58: created-oldest first, ContentId ascending on a tie.
                 candidates.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
                 self.chooser_selected.set(0);
+                self.chooser_always.set(false);
                 self.chooser.set(Some(TitleChooser {
                     gesture,
                     candidates,
+                    source_id: source_id.to_owned(),
+                    link: activation.click.clone(),
                 }));
             }
         }
+    }
+
+    /// Opens one chooser candidate. When the "open this page from now on"
+    /// checkbox is on, the clicked host-body link is first normalized to
+    /// `[[id:<hex>|<label>]]` as one undoable edit; a missing or stale link
+    /// range leaves the body alone.
+    fn choose_candidate(&self, index: usize) {
+        let Some(chooser) = self.chooser.get_untracked() else {
+            return;
+        };
+        let Some(summary) = chooser.candidates.get(index).cloned() else {
+            return;
+        };
+        let always = self.chooser_always.get_untracked();
+        self.chooser.set(None);
+        self.chooser_always.set(false);
+        if always {
+            self.normalize_chooser_link(&chooser, &summary.id);
+        }
+        self.open_with_gesture(
+            &summary.id,
+            &summary.title,
+            &summary.content_type,
+            chooser.gesture,
+        );
+        self.focus_active_editor();
+    }
+
+    fn normalize_chooser_link(&self, chooser: &TitleChooser, target_id: &str) {
+        let Some(link) = &chooser.link else {
+            return;
+        };
+        if self.buffer(&chooser.source_id).is_none() {
+            return;
+        }
+        // Edit the editor the link was clicked in: a tab body uses the buffer's
+        // tab editor, while an in-place embed click carries the embed's own
+        // editor handle (the target buffer's tab editor may not be attached).
+        let Some(body) = link.editor.with(|editor| editor.text.clone()) else {
+            return;
+        };
+        let range = link.range.clone();
+        if range.start > range.end
+            || range.end > body.len()
+            || !body.is_char_boundary(range.start)
+            || !body.is_char_boundary(range.end)
+            || body.get(range.clone()) != Some(link.source.as_str())
+        {
+            return;
+        }
+        let Some(inner) = link
+            .source
+            .strip_prefix("[[")
+            .and_then(|source| source.strip_suffix("]]"))
+        else {
+            return;
+        };
+        let target = inner.split('|').next().unwrap_or(inner).trim();
+        if target.is_empty() || target.starts_with("id:") {
+            return;
+        }
+        if let Ok(document) = harmion_wiki_core::parse_document(&body)
+            && let Some(block) = document
+                .blocks
+                .iter()
+                .find(|block| block.start <= range.start && range.start < block.end)
+            && matches!(
+                block.kind,
+                harmion_wiki_core::BlockKind::Code(_) | harmion_wiki_core::BlockKind::Embed(_)
+            )
+        {
+            // Only host-body prose links normalize; code and embeds are left alone.
+            return;
+        }
+        // Preserve a heading fragment in the id reference so the normalized
+        // link still lands on the same heading: `[[Dup#節]]` becomes
+        // `[[id:<hex>#節|Dup#節]]`.
+        let (title, fragment) = match target.split_once('#') {
+            Some((title, fragment)) => (title.trim(), Some(fragment.trim())),
+            None => (target, None),
+        };
+        if title.is_empty() {
+            return;
+        }
+        let id_ref = match fragment.filter(|fragment| !fragment.is_empty()) {
+            Some(fragment) => format!("id:{target_id}#{fragment}"),
+            None => format!("id:{target_id}"),
+        };
+        let replacement = format!("[[{id_ref}|{}]]", link.label);
+        if body.get(range.clone()) == Some(replacement.as_str()) {
+            return;
+        }
+        link.editor.replace(range, &replacement);
     }
 
     /// Opens a resolved page with the gesture the click asked for.
@@ -2075,6 +2186,28 @@ impl FolioState {
         self.calendar_month.set(first_of_month(today));
         self.calendar_selected.set(today);
         self.calendar_open.set(true);
+    }
+
+    fn toggle_info(&self) {
+        if self.info_open.get_untracked() {
+            self.close_info();
+            return;
+        }
+        // There is no page info on the temporary home tab or with no tab at
+        // all; opening an empty popup would leave the keyboard trapped for
+        // nothing.
+        let Some(id) = self.active_id_untracked() else {
+            return;
+        };
+        if id == HOME_TAB_ID {
+            return;
+        }
+        self.info_open.set(true);
+    }
+
+    fn close_info(&self) {
+        self.info_open.set(false);
+        self.focus_active_editor();
     }
 
     fn close_calendar(&self) {
@@ -2587,6 +2720,10 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .child(dyn_view({
             let state = state.clone();
             move || palette_view(&state)
+        }))
+        .child(dyn_view({
+            let state = state.clone();
+            move || info_view(&state)
         }));
     // Focus follows the active document. This is an effect rather than a
     // direct call in the switching event: a new tab's row and editor are
@@ -2643,6 +2780,12 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             && calendar_focus_state.calendar_overlay.get().is_some()
         {
             calendar_focus_state.calendar_overlay.focus();
+        }
+    });
+    let info_focus_state = state.clone();
+    effect(move || {
+        if info_focus_state.info_open.get() && info_focus_state.info_overlay.get().is_some() {
+            info_focus_state.info_overlay.focus();
         }
     });
     root
@@ -3205,9 +3348,13 @@ fn editor_area(state: &FolioState, id: &str, buffer: Rc<DocumentBuffer>) -> Div 
         titles: buffer.embed_titles,
     });
     let link_state = state.clone();
-    let opener: LinkOpener = Rc::new(move |target: &str, gesture: LinkGesture| {
-        link_state.activate_link(target, gesture);
+    let opener: LinkOpener = Rc::new(move |activation: &LinkActivation| {
+        link_state.activate_link(activation);
     });
+    // A tab body's links belong to this tab's buffer id. An editable embed
+    // (not in this worktree) passes its target buffer id here instead and its
+    // own occurrence editor; the click carries that editor so normalization
+    // edits the right one.
     let editor = editor_view(
         buffer.text,
         buffer.editor,
@@ -3216,6 +3363,7 @@ fn editor_area(state: &FolioState, id: &str, buffer: Rc<DocumentBuffer>) -> Div 
         state.titles.clone(),
         resolver,
         opener,
+        id,
         sans(),
         EditorOptions {
             base_depth: 1,
@@ -3391,8 +3539,8 @@ impl EmbedResolver for FolioEmbedResolver {
             titles: buffer.embed_titles,
         });
         let link_state = self.state.clone();
-        let links: LinkOpener = Rc::new(move |target: &str, gesture: LinkGesture| {
-            link_state.activate_link(target, gesture);
+        let links: LinkOpener = Rc::new(move |activation: &LinkActivation| {
+            link_state.activate_link(activation);
         });
         let change_state = self.state.clone();
         let change_id = id.to_owned();
@@ -3980,24 +4128,18 @@ fn empty_view() -> Div {
 /// The same-title chooser (design.md §9). Candidates are told apart by their
 /// excerpt, not by repeating the page name, and a row opens the page directly.
 /// The overlay takes focus while it is open, so the editor behind it receives
-/// no keys; Up/Down move the highlight, Enter opens it and Esc dismisses.
-///
-/// Deferred: the "今後もこのページを開く" checkbox that would normalize the
-/// clicked link to `[[id:<hex>|<label>]]` as one undoable edit. It needs the
-/// clicked link's byte range carried from the editor through [`LinkOpener`],
-/// which is a wider change than this fix.
+/// no keys; Up/Down move the highlight, Space toggles the checkbox, Enter opens
+/// the highlighted row and Esc dismisses. The checkbox normalizes the clicked
+/// host-body link to `[[id:<hex>|<label>]]` as one undoable edit.
 fn chooser_view(state: &FolioState) -> View {
     let Some(chooser) = state.chooser.get() else {
         return div().into_view();
     };
     let selected = state.chooser_selected.get();
+    let always = state.chooser_always.get();
     let mut rows = div().flex().flex_col().w_full().p(6.0_f32).gap(2.0_f32);
     for (index, summary) in chooser.candidates.iter().enumerate() {
         let open_state = state.clone();
-        let id = summary.id.clone();
-        let title = summary.title.clone();
-        let kind = summary.content_type.clone();
-        let gesture = chooser.gesture;
         let is_selected = index == selected;
         let excerpt = if summary.excerpt.trim().is_empty() {
             "（空のページ）".to_owned()
@@ -4019,9 +4161,7 @@ fn chooser_view(state: &FolioState) -> View {
                 .hover(|style| style.bg(SURFACE_HOVER))
                 .on_click(move |event| {
                     event.stop_propagation();
-                    open_state.chooser.set(None);
-                    open_state.open_with_gesture(&id, &title, &kind, gesture);
-                    open_state.focus_active_editor();
+                    open_state.choose_candidate(index);
                 })
                 .child(
                     text(excerpt)
@@ -4031,12 +4171,56 @@ fn chooser_view(state: &FolioState) -> View {
                 ),
         );
     }
+    let toggle_state = state.clone();
+    let checkbox = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(8.0_f32)
+        .h(28.0_f32)
+        .px(6.0_f32)
+        .rounded(6.0_f32)
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(move |access| {
+            access
+                .role(Role::Checkbox)
+                .label("今後もこのページを開く")
+                .checked(always)
+        })
+        .on_click(move |event| {
+            event.stop_propagation();
+            let next = !toggle_state.chooser_always.get_untracked();
+            toggle_state.chooser_always.set(next);
+        })
+        .child(
+            icon(
+                if always {
+                    icons::CHECK_BOX
+                } else {
+                    icons::CHECK_BOX_OUTLINE_BLANK
+                },
+                16.0_f32,
+            )
+            .text_color(if always { ACCENT } else { TEXT_MUTED }),
+        )
+        .child(
+            text("今後もこのページを開く")
+                .font_family(sans())
+                .text_size(12.0_f32)
+                .text_color(TEXT_MUTED),
+        );
+    let footer = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .px(6.0_f32)
+        .pb(6.0_f32)
+        .child(checkbox);
     let dismiss = state.clone();
     let key_state = state.clone();
     let overlay = node_ref();
     let count = chooser.candidates.len();
-    let gesture = chooser.gesture;
-    let candidates = chooser.candidates.clone();
     let view = div()
         .absolute()
         .left(0.0_f32)
@@ -4052,6 +4236,7 @@ fn chooser_view(state: &FolioState) -> View {
         .on_click(move |event| {
             event.stop_propagation();
             dismiss.chooser.set(None);
+            dismiss.chooser_always.set(false);
             dismiss.focus_active_editor();
         })
         .on_key_down(move |event| {
@@ -4062,6 +4247,7 @@ fn chooser_view(state: &FolioState) -> View {
             match &event.key {
                 Key::Named(NamedKey::Escape) => {
                     key_state.chooser.set(None);
+                    key_state.chooser_always.set(false);
                     key_state.focus_active_editor();
                 }
                 Key::Named(NamedKey::Enter) => {
@@ -4069,16 +4255,11 @@ fn chooser_view(state: &FolioState) -> View {
                         .chooser_selected
                         .get_untracked()
                         .min(count.saturating_sub(1));
-                    if let Some(summary) = candidates.get(index) {
-                        key_state.chooser.set(None);
-                        key_state.open_with_gesture(
-                            &summary.id,
-                            &summary.title,
-                            &summary.content_type,
-                            gesture,
-                        );
-                        key_state.focus_active_editor();
-                    }
+                    key_state.choose_candidate(index);
+                }
+                Key::Named(NamedKey::Space) => {
+                    let next = !key_state.chooser_always.get_untracked();
+                    key_state.chooser_always.set(next);
                 }
                 Key::Named(NamedKey::ArrowDown) => {
                     let index = (key_state.chooser_selected.get_untracked() + 1)
@@ -4097,13 +4278,197 @@ fn chooser_view(state: &FolioState) -> View {
                 .w(420.0_f32)
                 .bg(ELEVATED)
                 .rounded(10.0_f32)
-                .child(rows),
+                .on_click(|event| event.stop_propagation())
+                .child(rows)
+                .child(footer),
         )
         .into_view();
     // `into_view` has bound the ref; focus now so the overlay is the key target
     // from the next update on.
     overlay.focus();
     view
+}
+
+/// The `Ctrl+I` page info popup (design.md §4, requirements §8.1). It is
+/// read-only and shows only what the local workspace exposes; `user.*`
+/// properties are not available over the local RPC and are omitted.
+fn info_view(state: &FolioState) -> View {
+    if !state.info_open.get() {
+        return div().into_view();
+    }
+    let dismiss = state.clone();
+    let key_state = state.clone();
+    let close_state = state.clone();
+    let overlay = state.info_overlay;
+    let content_state = state.clone();
+    let content = dyn_view(move || {
+        let Some(id) = content_state.active_id() else {
+            return div().into_view();
+        };
+        let Some(buffer) = content_state.buffer(&id) else {
+            return div().into_view();
+        };
+        let info = buffer.info.get();
+        let summary = content_state
+            .summaries
+            .get()
+            .into_iter()
+            .find(|summary| summary.id == id);
+        let created = if info.created.trim().is_empty() {
+            "—".to_owned()
+        } else {
+            info.created.clone()
+        };
+        let updated = if info.updated.trim().is_empty() {
+            "—".to_owned()
+        } else {
+            info.updated.clone()
+        };
+        let tags = if info.tags.trim().is_empty() {
+            summary
+                .as_ref()
+                .map(|summary| summary.tags.join(", "))
+                .unwrap_or_default()
+        } else {
+            info.tags.clone()
+        };
+        let tags = if tags.trim().is_empty() {
+            "—".to_owned()
+        } else {
+            tags
+        };
+        let aliases = summary
+            .as_ref()
+            .map(|summary| summary.aliases.join(", "))
+            .unwrap_or_default();
+        let kind = summary
+            .as_ref()
+            .map(Summary::kind_label)
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or_else(|| "page".to_owned());
+        let mut rows = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(6.0_f32)
+            .child(info_field("作成", &created))
+            .child(info_field("更新", &updated))
+            .child(info_field("語数", &info.word_count.to_string()))
+            .child(info_field("タグ", &tags));
+        if !aliases.trim().is_empty() {
+            rows = rows.child(info_field("別名", &aliases));
+        }
+        rows.child(info_field("種類", &kind)).into_view()
+    });
+    let close_button = div()
+        .size(28.0_f32)
+        .rounded(6.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Button).label("閉じる"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            close_state.close_info();
+        })
+        .child(icon(icons::CLOSE, 14.0_f32).text_color(TEXT_FAINT));
+    let title_state = state.clone();
+    let title = dyn_view(move || {
+        let title = title_state
+            .active_id()
+            .and_then(|id| {
+                title_state
+                    .tabs
+                    .get()
+                    .into_iter()
+                    .find(|tab| tab.id == id)
+                    .map(|tab| tab.title)
+            })
+            .unwrap_or_default();
+        text(title)
+            .font_family(sans())
+            .text_size(24.0_f32)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(TEXT)
+            .into_view()
+    });
+    let header = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(12.0_f32)
+        .child(title)
+        .child(close_button);
+    let panel = div()
+        .w(480.0_f32)
+        .bg(ELEVATED)
+        .rounded(12.0_f32)
+        .shadow_lg()
+        .p(22.0_f32)
+        .flex()
+        .flex_col()
+        .gap(16.0_f32)
+        .on_click(|event| event.stop_propagation())
+        .child(header)
+        .child(content);
+    let view = div()
+        .absolute()
+        .left(0.0_f32)
+        .right(0.0_f32)
+        .top(0.0_f32)
+        .bottom(0.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x0d0d10bd))
+        .node_ref(overlay)
+        .focusable()
+        .on_click(move |event| {
+            event.stop_propagation();
+            dismiss.close_info();
+        })
+        .on_key_down(move |event| {
+            // A modal popup owns the keyboard: stop and prevent every key so
+            // nothing leaks to the editor, the shell or the host defaults.
+            event.stop_propagation();
+            event.prevent_default();
+            let primary = event.modifiers.primary();
+            match &event.key {
+                Key::Named(NamedKey::Escape) => key_state.close_info(),
+                key if primary && key.is_char('i') => key_state.close_info(),
+                _ => {}
+            }
+        })
+        .child(panel)
+        .into_view();
+    overlay.focus();
+    view
+}
+
+fn info_field(label: &str, value: &str) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_start()
+        .justify_between()
+        .gap(16.0_f32)
+        .child(
+            text(label.to_owned())
+                .font_family(sans())
+                .text_size(12.5_f32)
+                .text_color(TEXT_MUTED),
+        )
+        .child(
+            text(value.to_owned())
+                .font_family(sans())
+                .text_size(13.0_f32)
+                .text_color(TEXT),
+        )
 }
 
 /// The `Ctrl+K` palette (design.md §7 / D-54): one list, no section headings.
@@ -4711,6 +5076,9 @@ fn calendar_handle_key(state: &FolioState, event: &KeyboardEvent) {
 fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     // The palette and the calendar are modal: while either is open it owns the
     // keyboard and no shell shortcut fires behind it.
+    let ctrl = event.modifiers.ctrl;
+    let alt = event.modifiers.alt;
+    let primary = event.modifiers.primary();
     if state.palette_open.get_untracked() {
         if event.key == Key::Named(NamedKey::Tab)
             || event.key == Key::Named(NamedKey::Enter)
@@ -4737,14 +5105,29 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         }
         return;
     }
-    let ctrl = event.modifiers.ctrl;
-    let alt = event.modifiers.alt;
-    let primary = event.modifiers.primary();
-    if state.chooser.get_untracked().is_some() && event.key == Key::Named(NamedKey::Escape) {
+    if state.chooser.get_untracked().is_some() {
+        if event.key == Key::Named(NamedKey::Tab)
+            || event.key == Key::Named(NamedKey::Enter)
+            || event.key == Key::Named(NamedKey::Space)
+        {
+            event.prevent_default();
+        }
+        if event.key == Key::Named(NamedKey::Escape) {
+            event.prevent_default();
+            state.chooser.set(None);
+            state.chooser_always.set(false);
+            state.focus_active_editor();
+        }
+        return;
+    }
+    if state.info_open.get_untracked() {
         event.prevent_default();
-        state.chooser.set(None);
-        state.focus_active_editor();
-    } else if primary && event.key.is_char('k') {
+        if event.key == Key::Named(NamedKey::Escape) || (primary && event.key.is_char('i')) {
+            state.close_info();
+        }
+        return;
+    }
+    if primary && event.key.is_char('k') {
         event.prevent_default();
         state.open_palette();
     } else if primary && event.modifiers.shift && event.key.is_char('o') {
@@ -4755,6 +5138,9 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         state.refresh_today();
         let date = iso_date(state.today.get_untracked());
         state.open_daily_page(&date, LinkGesture::Current);
+    } else if primary && event.key.is_char('i') {
+        event.prevent_default();
+        state.toggle_info();
     } else if ctrl && event.key.is_char('w') {
         event.prevent_default();
         state.close_tab(state.active_index());
@@ -8202,6 +8588,358 @@ mod tests {
             buffer_of(&state, "p1").text.get_untracked().contains('X'),
             "typing goes to the body again: {}",
             buffer_of(&state, "p1").text.get_untracked()
+        );
+    }
+
+    #[test]
+    fn chooser_checkbox_normalizes_the_clicked_link_and_saves_it() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "see [[Dup|表示名]] here"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "表示名", Modifiers::default());
+        ui.update();
+        assert!(state.chooser.get_untracked().is_some());
+        click_text_with(&mut ui, "今後もこのページを開く", Modifiers::default());
+        assert!(state.chooser_always.get_untracked());
+
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+
+        assert_eq!(state.active_id().as_deref(), Some("a"));
+        assert!(state.chooser.get_untracked().is_none());
+        assert!(
+            !state.chooser_always.get_untracked(),
+            "the checkbox resets for the next chooser"
+        );
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 1, "see [[id:a|表示名]] here".to_owned())],
+            "the normalized body is flushed before the tab moves on"
+        );
+    }
+
+    #[test]
+    fn chooser_checkbox_preserves_the_heading_fragment_and_records_the_source_id() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "see [[Dup#節]] here"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup#節", Modifiers::default());
+        ui.update();
+        let chooser = state.chooser.get_untracked().expect("the chooser is shown");
+        assert_eq!(
+            chooser.source_id, "p1",
+            "the chooser edits the clicked buffer"
+        );
+        click_text_with(&mut ui, "今後もこのページを開く", Modifiers::default());
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+
+        assert_eq!(state.active_id().as_deref(), Some("a"));
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 1, "see [[id:a#節|Dup#節]] here".to_owned())],
+            "the heading fragment moves into the id reference"
+        );
+    }
+
+    #[test]
+    fn chooser_checkbox_normalizes_an_empty_label_link() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "see [[Dup|]] here"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+        ui.update();
+        assert!(state.chooser.get_untracked().is_some());
+        click_text_with(&mut ui, "今後もこのページを開く", Modifiers::default());
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 1, "see [[id:a|Dup]] here".to_owned())],
+            "the empty-label pipe is replaced with the label"
+        );
+    }
+
+    #[test]
+    fn links_inside_code_and_embed_blocks_do_not_open_or_show_the_chooser() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "```\n[[Dup]]\n```\n\n![[Dup]]\n"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        // Reveal the code lines by putting the caret in the fence, then click
+        // the link text inside it.
+        let code_start = buffer_of(&state, "p1")
+            .text
+            .get_untracked()
+            .find("```")
+            .unwrap();
+        buffer_of(&state, "p1")
+            .editor
+            .select(code_start, code_start);
+        ui.update();
+        click_editor_text(&mut ui, &state, "p1", 1, "[[Dup]]", Modifiers::default());
+        assert!(
+            state.chooser.get_untracked().is_none(),
+            "a link in a code block is not a link"
+        );
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+
+        // The embed line is rendered as a block; clicking the embed line's
+        // link text must not activate it either.
+        click_editor_text(&mut ui, &state, "p1", 4, "Dup", Modifiers::default());
+        assert!(
+            state.chooser.get_untracked().is_none(),
+            "a link in an embed block is not a link"
+        );
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn chooser_panel_padding_click_does_not_dismiss_the_chooser() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Dup]]"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+        ui.update();
+        assert!(state.chooser.get_untracked().is_some());
+
+        let panel = {
+            let label = find_text_node("今後もこのページを開く").expect("the checkbox label");
+            with_doc(|document| {
+                let mut id = label;
+                loop {
+                    let node = &document.nodes[id];
+                    if node.listeners.click.is_some() && node.rect.width > 300 {
+                        return id;
+                    }
+                    id = node.parent.expect("the panel ancestor");
+                }
+            })
+        };
+        let rect = with_doc(|document| document.window_rect(panel).expect("panel laid out"));
+        click_point(
+            &mut ui,
+            PointF::new(rect.x as f32 + 2.0, rect.y as f32 + 2.0),
+        );
+        assert!(
+            state.chooser.get_untracked().is_some(),
+            "a click in the panel padding stays inside the chooser"
+        );
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn chooser_checkbox_normalization_is_one_undo_step_and_autosaves() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Dup]] tail"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::PRIMARY);
+        ui.update();
+        press_named(&mut ui, NamedKey::Space, Modifiers::default());
+        assert!(state.chooser_always.get_untracked());
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+
+        let p1 = buffer_of(&state, "p1");
+        assert_eq!(
+            state.active_id().as_deref(),
+            Some("p1"),
+            "a background open keeps the source page active"
+        );
+        assert_eq!(p1.text.get_untracked(), "[[id:a|Dup]] tail");
+        assert!(p1.dirty.get());
+        assert_eq!(focused_node(), p1.host.get());
+
+        advance_ui(&mut ui, AUTOSAVE_DELAY_MS);
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 1, "[[id:a|Dup]] tail".to_owned())]
+        );
+        assert!(!p1.dirty.get());
+
+        shortcut(&mut ui, "z");
+        assert_eq!(
+            p1.text.get_untracked(),
+            "[[Dup]] tail",
+            "one undo restores the clicked link"
+        );
+    }
+
+    #[test]
+    fn ctrl_i_shows_page_info_and_escape_returns_focus() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        {
+            let mut summaries = source.summaries.borrow_mut();
+            let summary = summaries
+                .iter_mut()
+                .find(|summary| summary.id == "p1")
+                .expect("p1");
+            summary.aliases = vec!["別名A".to_owned()];
+            summary.tags = vec!["tag1".to_owned(), "tag2".to_owned()];
+            summary.format = Some("note".to_owned());
+        }
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            workspaces.get_mut("p1").expect("p1").info = PageInfo {
+                created: "2026-10-02".to_owned(),
+                updated: "2026-12-21 14:31".to_owned(),
+                word_count: 42,
+                tags: "家計, ledger".to_owned(),
+            };
+        }
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        shortcut(&mut ui, "i");
+        ui.update();
+        assert!(state.info_open.get_untracked());
+        assert_eq!(focused_node(), state.info_overlay.get());
+        let text = visible_text();
+        for expected in [
+            "Alpha",
+            "作成",
+            "2026-10-02",
+            "更新",
+            "2026-12-21 14:31",
+            "語数",
+            "42",
+            "タグ",
+            "家計, ledger",
+            "別名",
+            "別名A",
+            "種類",
+            "note",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+        assert!(
+            !text.contains("プロパティ"),
+            "user.* properties are not available over the local RPC: {text}"
+        );
+
+        type_text(&mut ui, "X");
+        assert_eq!(
+            buffer_of(&state, "p1").text.get_untracked(),
+            "body",
+            "keys behind the popup do not edit the body"
+        );
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(!state.info_open.get_untracked());
+        assert_eq!(focused_node(), buffer_of(&state, "p1").host.get());
+        type_text(&mut ui, "X");
+        assert_eq!(buffer_of(&state, "p1").text.get_untracked(), "Xbody");
+    }
+
+    #[test]
+    fn ctrl_i_toggles_and_scrim_click_closes_with_summary_tag_fallback() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        {
+            let mut summaries = source.summaries.borrow_mut();
+            let summary = summaries
+                .iter_mut()
+                .find(|summary| summary.id == "p1")
+                .expect("p1");
+            summary.tags = vec!["fallback-tag".to_owned()];
+        }
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        shortcut(&mut ui, "i");
+        ui.update();
+        assert!(state.info_open.get_untracked());
+        assert!(visible_text().contains("fallback-tag"));
+        assert!(
+            !visible_text().contains("別名"),
+            "an empty alias list is omitted"
+        );
+        shortcut(&mut ui, "i");
+        ui.update();
+        assert!(!state.info_open.get_untracked());
+        assert_eq!(focused_node(), buffer_of(&state, "p1").host.get());
+
+        shortcut(&mut ui, "i");
+        ui.update();
+        click_point(&mut ui, PointF::new(4.0, 4.0));
+        assert!(!state.info_open.get_untracked());
+        assert_eq!(focused_node(), buffer_of(&state, "p1").host.get());
+        assert_eq!(buffer_of(&state, "p1").text.get_untracked(), "body");
+    }
+
+    #[test]
+    fn ctrl_i_modal_traps_shortcuts_and_ignores_the_home_and_empty_tabs() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        shortcut(&mut ui, "i");
+        ui.update();
+        assert!(state.info_open.get_untracked());
+        let tabs_before = state.tabs.get_untracked().len();
+
+        // Unhandled keys inside the modal must not reach the shell or editor.
+        shortcut_with(&mut ui, "w", Modifiers::PRIMARY);
+        type_text(&mut ui, "X");
+        assert_eq!(
+            state.tabs.get_untracked().len(),
+            tabs_before,
+            "Ctrl+W does not close a tab behind the info popup"
+        );
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+        assert_eq!(
+            buffer_of(&state, "p1").text.get_untracked(),
+            "body",
+            "typing does not edit the body behind the info popup"
+        );
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(!state.info_open.get_untracked());
+
+        state.open_home();
+        ui.update();
+        assert_eq!(state.active_id().as_deref(), Some(HOME_TAB_ID));
+        shortcut(&mut ui, "i");
+        ui.update();
+        assert!(
+            !state.info_open.get_untracked(),
+            "Ctrl+I is ignored on the temporary home tab"
+        );
+
+        let empty = FakeSource::new(&[]);
+        let empty_state = FolioState::new(empty, true);
+        let mut empty_ui = mount(empty_state.clone());
+        assert_eq!(empty_state.active_id_untracked(), None);
+        shortcut(&mut empty_ui, "i");
+        empty_ui.update();
+        assert!(
+            !empty_state.info_open.get_untracked(),
+            "Ctrl+I is ignored when there is no active page"
         );
     }
 

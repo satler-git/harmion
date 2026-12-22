@@ -263,6 +263,9 @@ fn parse_range(
                         bold,
                         italic,
                     );
+                    if let Some(span) = out.last_mut() {
+                        span.target = Some(target.clone());
+                    }
                     push(
                         out,
                         line,
