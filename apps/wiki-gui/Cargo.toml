@@ -17,6 +17,7 @@ anti-webui-symbols-outlined.workspace = true
 harmion-wiki-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+time = { workspace = true, features = ["local-offset"] }
 
 [lints]
 workspace = true

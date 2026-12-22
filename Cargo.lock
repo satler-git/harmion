@@ -2032,6 +2032,7 @@ dependencies = [
  "harmion-wiki-core",
  "serde",
  "serde_json",
+ "time",
 ]
 
 [[package]]
