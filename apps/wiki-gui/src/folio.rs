@@ -7192,6 +7192,37 @@ mod tests {
         click_node(ui, click_icon_button_node(glyph));
     }
 
+    /// Clicks the `⋯` menu button of the embed cap that shows `title`, so a
+    /// nested embed can be targeted when several caps are on screen.
+    fn click_embed_menu_for_title(ui: &mut Ui, title: &str) {
+        let title_node = find_text_node(title).expect("the embed title is drawn");
+        let glyph = icons::MORE_HORIZ.ch.to_string();
+        let button = with_doc(|document| {
+            let mut root = title_node;
+            loop {
+                let mut stack = vec![root];
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(text) = &document.nodes[id].kind
+                        && text.text == glyph
+                    {
+                        let mut button = id;
+                        while document.nodes[button].listeners.click.is_none() {
+                            button = document.nodes[button]
+                                .parent
+                                .expect("the glyph sits in a menu button");
+                        }
+                        return button;
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                root = document.nodes[root]
+                    .parent
+                    .expect("the title sits inside an embed cap");
+            }
+        });
+        click_node(ui, button);
+    }
+
     fn has_cushion_rule() -> bool {
         with_doc(|document| {
             let Some(root) = document.root else {
@@ -7764,6 +7795,79 @@ mod tests {
             focused_node(),
             p1.host.get(),
             "the done button ends embed editing and returns to the host"
+        );
+    }
+
+    #[test]
+    fn unlinking_a_page_embed_dirties_and_saves_the_host_and_releases_the_target() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "referenced"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        assert!(state.buffer("p2").is_some(), "the embed target is loaded");
+        ui.update();
+
+        click_icon_button(&mut ui, &icons::MORE_HORIZ.ch.to_string());
+        click_text_action(&mut ui, "リンク解除");
+        ui.update();
+
+        assert_eq!(p1.text.get_untracked(), "intro\n\n[[id:p2]]\n");
+        assert!(p1.dirty.get(), "the host body owns the unlink edit");
+        assert!(
+            state.buffer("p2").is_none(),
+            "the unreferenced embed buffer is released"
+        );
+
+        ui.tick(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        ui.update();
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 1, "intro\n\n[[id:p2]]\n".to_owned())],
+            "the unlinked host saves through the normal autosave"
+        );
+        assert!(!p1.dirty.get());
+    }
+
+    #[test]
+    fn unlinking_a_nested_page_embed_edits_its_own_target_buffer() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "middle\n\n![[id:p3]]\n"),
+            ("p3", "Three", "deep"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        let p2 = buffer_of(&state, "p2");
+        assert!(state.buffer("p3").is_some(), "the nested target is loaded");
+        ui.update();
+
+        click_embed_menu_for_title(&mut ui, "Three");
+        click_text_action(&mut ui, "リンク解除");
+        ui.update();
+
+        assert_eq!(p2.text.get_untracked(), "middle\n\n[[id:p3]]\n");
+        assert_eq!(
+            p1.text.get_untracked(),
+            "intro\n\n![[id:p2]]\n",
+            "the outer host body is untouched"
+        );
+        assert!(p2.dirty.get(), "the nested target buffer owns the edit");
+        assert!(!p1.dirty.get());
+        assert!(
+            state.buffer("p3").is_none(),
+            "the no-longer-embedded target buffer is released"
+        );
+
+        ui.tick(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        ui.update();
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p2".to_owned(), 1, "middle\n\n[[id:p3]]\n".to_owned())],
+            "only the edited target buffer saves"
         );
     }
 
