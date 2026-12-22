@@ -648,6 +648,10 @@ pub(crate) trait WikiSource {
     /// Renames a page through `update_meta`, checked against `rev`. The body is
     /// untouched; the returned `Content` carries the new revision.
     fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError>;
+    /// Deletes the page through the `delete` RPC, checked against `rev`. A
+    /// 409 carries the structured conflict so the caller can tell it apart
+    /// from a transport failure.
+    fn delete(&self, id: &str, rev: u64) -> Result<(), SourceError>;
     /// Calls one Interpreter provider for the page `id` with its raw `args`.
     /// The local providers use `id`; the raw args are forwarded for future
     /// providers (only a `depth:` argument is interpreted locally, for
@@ -975,6 +979,40 @@ impl WikiSource for LocalSource {
         })?;
         self.remember(&content);
         Ok(content)
+    }
+
+    fn delete(&self, id: &str, rev: u64) -> Result<(), SourceError> {
+        let value = match rpc_detailed("delete", json!({ "id": id, "rev": rev })) {
+            Ok(value) => value,
+            Err(failure) => {
+                let message = self.note_rpc_failure(&failure, "削除できませんでした");
+                return Err(SourceError {
+                    message,
+                    conflict: failure.conflict,
+                });
+            }
+        };
+        self.mark_connected();
+        let deleted = value
+            .get("deleted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !deleted {
+            // The server answered, so the connection is healthy; a `delete`
+            // result without `deleted: true` is a protocol error, not an
+            // offline condition.
+            let message = "削除できませんでした".to_owned();
+            self.mark_connected();
+            eprintln!("wiki-gui: delete for {id} returned without deleted:true");
+            return Err(SourceError::plain(message));
+        }
+        let mut cache = self.cache.borrow_mut();
+        cache.summaries.retain(|summary| summary.id != id);
+        cache.workspaces.remove(id);
+        if let Err(error) = write_cache(&cache) {
+            eprintln!("wiki-gui: cache write failed: {error}");
+        }
+        Ok(())
     }
 
     fn provider_call(

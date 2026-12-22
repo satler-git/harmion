@@ -397,6 +397,9 @@ pub(crate) struct EditorOptions {
     /// An embedded target keeps rendering its blocks while it is not focused:
     /// its initial caret must not turn a whole-document embed back into source.
     pub(crate) caret_source_needs_focus: bool,
+    /// How far a wide block (table, code block, embed) may extend past the
+    /// body column on each side. `None` keeps blocks inside the column.
+    pub(crate) breakout: Option<Signal<f32>>,
 }
 
 impl Default for EditorOptions {
@@ -407,6 +410,7 @@ impl Default for EditorOptions {
             code: false,
             return_focus: None,
             caret_source_needs_focus: false,
+            breakout: None,
         }
     }
 }
@@ -430,6 +434,8 @@ pub(crate) fn editor_view(
     let code = options.code;
     let return_focus = options.return_focus;
     let caret_source_needs_focus = options.caret_source_needs_focus;
+    let breakout = options.breakout;
+    let last_rows: Rc<RefCell<Option<Vec<Row>>>> = Rc::new(RefCell::new(None));
     let focus = CellFocus::new();
     let click_links = links.clone();
     let source_id = source_id.to_owned();
@@ -449,8 +455,10 @@ pub(crate) fn editor_view(
         .w_full();
     if !code {
         let decorate_path = path.clone();
+        let decorate_rows_cache = last_rows.clone();
         editor_widget = editor_widget
             .decorate(move |cx| {
+                let preedit = editor.with(|data| data.preedit.is_some()).unwrap_or(false);
                 decorate_rows(
                     cx,
                     editor,
@@ -462,6 +470,9 @@ pub(crate) fn editor_view(
                     decorate_path.clone(),
                     host,
                     caret_source_needs_focus,
+                    preedit,
+                    decorate_rows_cache.clone(),
+                    breakout,
                 )
             })
             // A plain click opens the link in the current tab; the primary modifier
@@ -481,6 +492,11 @@ pub(crate) fn editor_view(
     }
     editor_widget.on_key_down(move |event| {
         if event.is_default_prevented() {
+            return;
+        }
+        // An active IME composition owns its keys: Escape and the surround
+        // markers must not interrupt it or rewrite the text underneath.
+        if editor.with(|data| data.preedit.is_some()).unwrap_or(false) {
             return;
         }
         if event.key == Key::Named(NamedKey::Escape)
@@ -585,7 +601,21 @@ fn decorate_rows(
     path: String,
     parent_host: NodeRef,
     caret_source_needs_focus: bool,
+    preedit: bool,
+    last_rows: Rc<RefCell<Option<Vec<Row>>>>,
+    breakout: Option<Signal<f32>>,
 ) -> Vec<Row> {
+    // text-buffer §4.2: while an IME composition is active, keep the rows that
+    // were settled before it started. No reparse, no marker/widget/color
+    // switching, and no text rewrite until the composition ends.
+    if preedit {
+        if let Some(rows) = last_rows.borrow().as_ref() {
+            return rows.clone();
+        }
+        return (0..cx.line_count())
+            .map(|_| Row::Line(Rc::new(LineLook::default())))
+            .collect();
+    }
     let line_count = cx.line_count();
     let focused = anti_webui::core::tree::with_doc(|d| d.state.focused) == parent_host.get();
     let caret_line = if caret_source_needs_focus && !focused {
@@ -860,6 +890,7 @@ fn decorate_rows(
                 editor,
                 cells.clone(),
                 focus.clone(),
+                breakout,
             );
             rows.push(Row::Block {
                 lines: covered,
@@ -876,7 +907,7 @@ fn decorate_rows(
                 unreachable!();
             };
             let covered = (block.end_line - block.start_line + 1).min(line_count - line);
-            let widget = code_block_widget(block.start, code.clone(), mono);
+            let widget = code_block_widget(block.start, code.clone(), mono, breakout);
             rows.push(Row::Block {
                 lines: covered,
                 style: Some(Rc::new(Style::default().py(6.0_f32))),
@@ -905,6 +936,7 @@ fn decorate_rows(
                 embeds.clone(),
                 occurrence,
                 parent_host,
+                breakout,
             );
             rows.push(Row::Block {
                 lines: covered,
@@ -917,10 +949,54 @@ fn decorate_rows(
             line += 1;
         }
     }
+    *last_rows.borrow_mut() = Some(rows.clone());
     rows
 }
 
-fn code_block_widget(start: usize, code: CodeBlock, mono: &str) -> Widget {
+/// Gives a wide block the breakout margins on both sides. The block's own
+/// background and chrome stretch, while the matching inner padding keeps its
+/// text on the 800px column.
+fn breakout_root(div: Div, breakout: Option<Signal<f32>>) -> Div {
+    match breakout {
+        Some(signal) => div.dyn_style(move |mut style| {
+            let amount = signal.get();
+            style.margin_left = Some(Length::Px(-amount));
+            style.margin_right = Some(Length::Px(-amount));
+            style
+        }),
+        None => div,
+    }
+}
+
+fn breakout_padding(div: Div, breakout: Option<Signal<f32>>, left: f32, right: f32) -> Div {
+    match breakout {
+        Some(signal) => div.dyn_style(move |mut style| {
+            let amount = signal.get();
+            style.padding_left = Some(left + amount);
+            style.padding_right = Some(right + amount);
+            style
+        }),
+        None => div.pl(left).pr(right),
+    }
+}
+
+fn breakout_popup_right(div: Div, breakout: Option<Signal<f32>>) -> Div {
+    match breakout {
+        Some(signal) => div.dyn_style(move |mut style| {
+            let amount = signal.get();
+            style.inset_right = Some(Length::Px(6.0 + amount));
+            style
+        }),
+        None => div.right(6.0_f32),
+    }
+}
+
+fn code_block_widget(
+    start: usize,
+    code: CodeBlock,
+    mono: &str,
+    breakout: Option<Signal<f32>>,
+) -> Widget {
     let key = hash_of(&format!("code {start}"));
     let mono = mono.to_owned();
     Widget::new(key, move || {
@@ -934,14 +1010,12 @@ fn code_block_widget(start: usize, code: CodeBlock, mono: &str) -> Widget {
             code.language.clone()
         };
         let body = code.text.clone();
-        let mut rows = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .pl(16.0_f32)
-            .pr(16.0_f32)
-            .pb(14.0_f32)
-            .gap(3.0_f32);
+        let mut rows = breakout_padding(
+            div().flex().flex_col().w_full().pb(14.0_f32).gap(3.0_f32),
+            breakout,
+            16.0_f32,
+            16.0_f32,
+        );
         for (index, line) in lines.iter().enumerate() {
             rows = rows.child(
                 div()
@@ -985,34 +1059,39 @@ fn code_block_widget(start: usize, code: CodeBlock, mono: &str) -> Widget {
                 })
                 .child(icon(icons::CONTENT_COPY, 14.0_f32))
         };
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .rounded(10.0_f32)
-            .bg(CODE_BG)
-            .overflow_hidden()
-            .on_hover(move |inside| hovered.set(inside))
-            .child(
+        breakout_root(
+            div()
+                .flex()
+                .flex_col()
+                .rounded(10.0_f32)
+                .bg(CODE_BG)
+                .overflow_hidden()
+                .on_hover(move |inside| hovered.set(inside)),
+            breakout,
+        )
+        .child(
+            breakout_padding(
                 div()
                     .flex()
                     .flex_row()
                     .w_full()
                     .h(36.0_f32)
-                    .pl(16.0_f32)
-                    .pr(6.0_f32)
                     .items_center()
-                    .justify_between()
-                    .child(
-                        text(language)
-                            .font_family(mono.as_str())
-                            .text_size(11.0_f32)
-                            .text_color(TEXT_FAINT),
-                    )
-                    .child(show(move || hovered.get(), copy_button)),
+                    .justify_between(),
+                breakout,
+                16.0_f32,
+                6.0_f32,
             )
-            .child(rows)
-            .into_view()
+            .child(
+                text(language)
+                    .font_family(mono.as_str())
+                    .text_size(11.0_f32)
+                    .text_color(TEXT_FAINT),
+            )
+            .child(show(move || hovered.get(), copy_button)),
+        )
+        .child(rows)
+        .into_view()
     })
 }
 
@@ -1264,6 +1343,7 @@ fn embed_block_widget(
     resolver: Rc<dyn EmbedResolver>,
     path: String,
     parent_host: NodeRef,
+    breakout: Option<Signal<f32>>,
 ) -> Widget {
     // An editable target keeps its widget across saves: its body comes from
     // the shared buffer, not from the resolved copy, so rebuilding would only
@@ -1291,12 +1371,14 @@ fn embed_block_widget(
             resolver.clone(),
             path.clone(),
             parent_host,
+            breakout,
         )
     })
 }
 
 /// One embed block: the cap, the body preview and the bottom closing line. The
 /// cap holds every operation; collapsing leaves the cap alone.
+#[allow(clippy::too_many_arguments)]
 fn embed_block_view(
     embed: &EmbedRef,
     state: &EmbedState,
@@ -1305,9 +1387,10 @@ fn embed_block_view(
     resolver: Rc<dyn EmbedResolver>,
     path: String,
     parent_host: NodeRef,
+    breakout: Option<Signal<f32>>,
 ) -> View {
     if matches!(embed, EmbedRef::Interpreter { .. }) {
-        return interpreter_block_view(embed, state, source_text, resolver);
+        return interpreter_block_view(embed, state, source_text, resolver, breakout);
     }
     let EmbedState::Resolved(content) = state else {
         return unresolved_embed_view(embed, source_text);
@@ -1330,6 +1413,7 @@ fn embed_block_view(
         menu,
         source_text,
         resolver.clone(),
+        breakout,
     );
     let body_embed = embed.clone();
     let body_content = content.clone();
@@ -1346,13 +1430,11 @@ fn embed_block_view(
                 body_resolver.clone(),
                 body_path.clone(),
                 parent_host,
+                breakout,
             )
         }
     });
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
+    breakout_root(div().flex().flex_col(), breakout)
         .child(cap)
         .child(body)
         .child(dyn_view(move || {
@@ -1370,6 +1452,7 @@ fn embed_block_view(
         .into_view()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn embed_cap(
     embed: &EmbedRef,
     content: &EmbedContent,
@@ -1378,6 +1461,7 @@ fn embed_cap(
     menu: Signal<bool>,
     source_text: &str,
     resolver: Rc<dyn EmbedResolver>,
+    breakout: Option<Signal<f32>>,
 ) -> Div {
     let (sans, mono) = super::fonts();
     let title = content.title.clone();
@@ -1504,17 +1588,19 @@ fn embed_cap(
             if !menu.get() {
                 return div().into_view();
             }
-            let mut items = div()
-                .absolute()
-                .right(6.0_f32)
-                .top(38.0_f32)
-                .z_index(30)
-                .flex()
-                .flex_col()
-                .p(4.0_f32)
-                .gap(2.0_f32)
-                .bg(ELEVATED)
-                .rounded(8.0_f32);
+            let mut items = breakout_popup_right(
+                div()
+                    .absolute()
+                    .top(38.0_f32)
+                    .z_index(30)
+                    .flex()
+                    .flex_col()
+                    .p(4.0_f32)
+                    .gap(2.0_f32)
+                    .bg(ELEVATED)
+                    .rounded(8.0_f32),
+                breakout,
+            );
             if !menu_id.is_empty() {
                 let open_resolver = menu_resolver.clone();
                 let open_id = menu_id.clone();
@@ -1539,23 +1625,26 @@ fn embed_cap(
             items.into_view()
         })
     };
-    div()
-        .flex()
-        .flex_row()
-        .w_full()
-        .h(40.0_f32)
-        .pl(6.0_f32)
-        .pr(6.0_f32)
-        .items_center()
-        .gap(6.0_f32)
-        .bg(SURFACE_RAISED)
-        .rounded_t(10.0_f32)
-        .relative()
-        .child(toggle)
-        .child(left)
-        .child(div().flex_1())
-        .child(actions)
-        .child(popup)
+    breakout_padding(
+        div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .h(40.0_f32)
+            .items_center()
+            .gap(6.0_f32)
+            .bg(SURFACE_RAISED)
+            .rounded_t(10.0_f32)
+            .relative(),
+        breakout,
+        6.0_f32,
+        6.0_f32,
+    )
+    .child(toggle)
+    .child(left)
+    .child(div().flex_1())
+    .child(actions)
+    .child(popup)
 }
 
 fn embed_menu_item(label: &str, sans: &str, action: impl Fn() + 'static) -> Div {
@@ -1588,6 +1677,7 @@ fn embed_body_view(
     resolver: Rc<dyn EmbedResolver>,
     path: String,
     parent_host: NodeRef,
+    breakout: Option<Signal<f32>>,
 ) -> View {
     let (sans, mono) = super::fonts();
     let code = content.kind == "snippet" || !content.language.trim().is_empty();
@@ -1627,6 +1717,7 @@ fn embed_body_view(
                 code,
                 return_focus: Some(parent_host),
                 caret_source_needs_focus: true,
+                breakout: None,
             },
         )
         .read_only(false)
@@ -1644,17 +1735,21 @@ fn embed_body_view(
             Some(conflict) => embed_conflict_notice(&conflict, reload.clone(), resume.clone()),
             None => div().into_view(),
         });
-        return div()
-            .w_full()
-            .bg(CODE_BG)
-            .rounded_b(10.0_f32)
-            .px(16.0_f32)
-            .pt(8.0_f32)
-            .pb(12.0_f32)
-            .child(widget)
-            .child(conflict_view)
-            .child(error_view)
-            .into_view();
+        return breakout_padding(
+            div()
+                .w_full()
+                .bg(CODE_BG)
+                .rounded_b(10.0_f32)
+                .pt(8.0_f32)
+                .pb(12.0_f32),
+            breakout,
+            16.0_f32,
+            16.0_f32,
+        )
+        .child(widget)
+        .child(conflict_view)
+        .child(error_view)
+        .into_view();
     }
     if content.body.trim().is_empty() {
         return div().into_view();
@@ -1671,16 +1766,20 @@ fn embed_body_view(
             }
         }
     }
-    let mut column = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .bg(CODE_BG)
-        .rounded_b(10.0_f32)
-        .px(16.0_f32)
-        .pt(8.0_f32)
-        .pb(12.0_f32)
-        .gap(3.0_f32);
+    let mut column = breakout_padding(
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .bg(CODE_BG)
+            .rounded_b(10.0_f32)
+            .pt(8.0_f32)
+            .pb(12.0_f32)
+            .gap(3.0_f32),
+        breakout,
+        16.0_f32,
+        16.0_f32,
+    );
     let mut line = 0usize;
     while line < lines.len() {
         if let Some(index) = block_at[line] {
@@ -1709,6 +1808,7 @@ fn embed_body_view(
                             resolver.clone(),
                             format!("{path}/{}", block.start),
                             parent_host,
+                            None,
                         ))
                         .into_view()
                 };
@@ -1982,6 +2082,7 @@ fn interpreter_block_view(
     state: &EmbedState,
     source_text: &str,
     resolver: Rc<dyn EmbedResolver>,
+    breakout: Option<Signal<f32>>,
 ) -> View {
     let EmbedRef::Interpreter { provider, .. } = embed else {
         return unresolved_embed_view(embed, source_text);
@@ -1994,16 +2095,14 @@ fn interpreter_block_view(
                 source_text,
                 resolver.clone(),
                 content.partial,
+                breakout,
             );
             let body = if content.body.trim().is_empty() {
                 div().into_view()
             } else {
-                interpreter_body_view(content)
+                interpreter_body_view(content, breakout)
             };
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
+            breakout_root(div().flex().flex_col(), breakout)
                 .child(cap)
                 .child(body)
                 .child(
@@ -2097,6 +2196,7 @@ fn interpreter_cap(
     source_text: &str,
     resolver: Rc<dyn EmbedResolver>,
     partial: bool,
+    breakout: Option<Signal<f32>>,
 ) -> Div {
     let (sans, mono) = super::fonts();
     let (title, kind) = interpreter_labels(provider);
@@ -2145,51 +2245,56 @@ fn interpreter_cap(
             return div().into_view();
         }
         let copy = copy_text.clone();
-        div()
-            .absolute()
-            .right(6.0_f32)
-            .top(38.0_f32)
-            .z_index(30)
-            .flex()
-            .flex_col()
-            .p(4.0_f32)
-            .gap(2.0_f32)
-            .bg(ELEVATED)
-            .rounded(8.0_f32)
-            .child(embed_menu_item(
-                "参照をコピー",
-                sans.as_str(),
-                move || {
-                    set_clipboard(ClipboardKind::Clipboard, copy.clone());
-                },
-            ))
-            .into_view()
-    });
-    div()
-        .flex()
-        .flex_row()
-        .w_full()
-        .h(36.0_f32)
-        .pl(16.0_f32)
-        .pr(6.0_f32)
-        .items_center()
-        .gap(8.0_f32)
-        .bg(SURFACE_RAISED)
-        .rounded_t(10.0_f32)
-        .relative()
-        .child(left)
-        .child(div().flex_1())
-        .child(
+        breakout_popup_right(
             div()
+                .absolute()
+                .top(38.0_f32)
+                .z_index(30)
                 .flex()
-                .flex_row()
-                .items_center()
+                .flex_col()
+                .p(4.0_f32)
                 .gap(2.0_f32)
-                .flex_none()
-                .child(refresh)
-                .child(more),
+                .bg(ELEVATED)
+                .rounded(8.0_f32),
+            breakout,
         )
-        .child(popup)
+        .child(embed_menu_item(
+            "参照をコピー",
+            sans.as_str(),
+            move || {
+                set_clipboard(ClipboardKind::Clipboard, copy.clone());
+            },
+        ))
+        .into_view()
+    });
+    breakout_padding(
+        div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .h(36.0_f32)
+            .items_center()
+            .gap(8.0_f32)
+            .bg(SURFACE_RAISED)
+            .rounded_t(10.0_f32)
+            .relative(),
+        breakout,
+        16.0_f32,
+        6.0_f32,
+    )
+    .child(left)
+    .child(div().flex_1())
+    .child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(2.0_f32)
+            .flex_none()
+            .child(refresh)
+            .child(more),
+    )
+    .child(popup)
 }
 
 /// One quiet line for an Interpreter error or unavailable provider. Only the
@@ -2322,7 +2427,7 @@ fn interpreter_unresolved_view(provider: &str) -> View {
 /// The Interpreter display text. `text/markdown` is shown as plain text in
 /// this proof surface rather than pulling in the markdown renderer; JSON is
 /// monospace; any other media type is prefixed with its type name.
-fn interpreter_body_view(content: &EmbedContent) -> View {
+fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) -> View {
     let (sans, mono) = super::fonts();
     let media_type = content.language.trim();
     let is_json = media_type == "application/json";
@@ -2335,16 +2440,20 @@ fn interpreter_body_view(content: &EmbedContent) -> View {
     } else {
         sans.as_str()
     };
-    let mut column = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .bg(SURFACE)
-        .rounded_b(10.0_f32)
-        .px(16.0_f32)
-        .pt(10.0_f32)
-        .pb(12.0_f32)
-        .gap(3.0_f32);
+    let mut column = breakout_padding(
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .bg(SURFACE)
+            .rounded_b(10.0_f32)
+            .pt(10.0_f32)
+            .pb(12.0_f32)
+            .gap(3.0_f32),
+        breakout,
+        16.0_f32,
+        16.0_f32,
+    );
     if !known {
         column = column.child(
             text(media_type.to_owned())
@@ -2373,15 +2482,17 @@ fn table_widget(
     editor: EditorRef,
     cells: Rc<RefCell<Vec<NodeRef>>>,
     focus: CellFocus,
+    breakout: Option<Signal<f32>>,
 ) -> Widget {
     let key = hash_of(&format!("table {start}"));
     Widget::new(key, move || {
         cells.borrow_mut().clear();
-        let mut grid = div().flex().flex_col().w_full().gap(1.0_f32).bg(HAIRLINE);
+        let mut grid = breakout_root(div().flex().flex_col().gap(1.0_f32).bg(HAIRLINE), breakout);
         let mut index = 0usize;
         for (row_index, row) in table.rows.iter().enumerate() {
             let mut row_div = div().flex().flex_row().w_full().gap(1.0_f32);
-            for cell in &row.cells {
+            let last = row.cells.len().saturating_sub(1);
+            for (cell_index, cell) in row.cells.iter().enumerate() {
                 row_div = row_div.child(cell_field(
                     cell,
                     row_index == 0,
@@ -2390,6 +2501,9 @@ fn table_widget(
                     editor,
                     &cells,
                     &focus,
+                    breakout,
+                    cell_index == 0,
+                    cell_index == last,
                 ));
                 index += 1;
             }
@@ -2399,6 +2513,7 @@ fn table_widget(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cell_field(
     cell: &TableCell,
     header: bool,
@@ -2407,6 +2522,9 @@ fn cell_field(
     editor: EditorRef,
     cells: &Rc<RefCell<Vec<NodeRef>>>,
     focus: &CellFocus,
+    breakout: Option<Signal<f32>>,
+    extra_left: bool,
+    extra_right: bool,
 ) -> View {
     type Commit = Rc<dyn Fn(&str, bool)>;
 
@@ -2457,6 +2575,18 @@ fn cell_field(
                 blur(&draft.get_untracked(), false);
             }
         });
+    if extra_left || extra_right {
+        field = field.dyn_style(move |mut style| {
+            let amount = breakout.map(|signal| signal.get()).unwrap_or(0.0);
+            if extra_left {
+                style.padding_left = Some(10.0 + amount);
+            }
+            if extra_right {
+                style.padding_right = Some(10.0 + amount);
+            }
+            style
+        });
+    }
     if header {
         field = field.bold();
     }
