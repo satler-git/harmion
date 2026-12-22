@@ -733,20 +733,23 @@ impl FolioState {
             }
             loaded
         };
-        let saved_first_id = if snapshot {
-            None
-        } else {
-            source
-                .session()
-                .and_then(|session| {
-                    session
-                        .windows
-                        .first()
-                        .map(|window| window.id)
-                        .or(if session.tabs.is_empty() { None } else { Some(0) })
-                })
-                .filter(|id| *id != 0)
-        };
+        let saved_first_id =
+            if snapshot {
+                None
+            } else {
+                source
+                    .session()
+                    .and_then(|session| {
+                        session.windows.first().map(|window| window.id).or(
+                            if session.tabs.is_empty() {
+                                None
+                            } else {
+                                Some(0)
+                            },
+                        )
+                    })
+                    .filter(|id| *id != 0)
+            };
         let core = Rc::new(FolioCore {
             source,
             snapshot,
@@ -2020,12 +2023,8 @@ impl FolioState {
         // Reopen in the window it was closed in. If that window is gone, a new
         // window takes its id and receives the tab.
         let origin = entry.window_id;
-        let target = origin.filter(|id| {
-            self.windows
-                .borrow()
-                .iter()
-                .any(|window| window.id == *id)
-        });
+        let target =
+            origin.filter(|id| self.windows.borrow().iter().any(|window| window.id == *id));
         if let Some(window_id) = target {
             if window_id == self.window_id {
                 self.open(&entry.id, &entry.title, &entry.kind, true);
@@ -2173,13 +2172,7 @@ impl FolioState {
     }
 
     /// Builds a window state with one page open and a pending heading fragment.
-    fn new_window_for(
-        &self,
-        id: &str,
-        title: &str,
-        kind: &str,
-        fragment: Option<&str>,
-    ) -> Self {
+    fn new_window_for(&self, id: &str, title: &str, kind: &str, fragment: Option<&str>) -> Self {
         let state = self.window_opening(id, title, kind);
         if let Some(fragment) = fragment {
             state.apply_fragment(id, fragment);
@@ -2750,7 +2743,9 @@ impl FolioState {
                 }
             }
             LinkGesture::Background => self.open(id, title, kind, true),
-            LinkGesture::NewWindow => self.open_in_new_window_with_fragment(id, title, kind, fragment),
+            LinkGesture::NewWindow => {
+                self.open_in_new_window_with_fragment(id, title, kind, fragment)
+            }
         }
     }
 
@@ -16701,10 +16696,7 @@ mod tests {
 
     #[test]
     fn shift_click_keeps_the_heading_fragment_for_the_new_window() {
-        let source = FakeSource::new(&[
-            ("p1", "One", "one"),
-            ("p2", "Two", "## Section\n\nbody"),
-        ]);
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "## Section\n\nbody")]);
         let state = FolioState::new(source, true);
         let window = state.new_window_for("p2", "Two", "page", Some("Section"));
         assert_eq!(
