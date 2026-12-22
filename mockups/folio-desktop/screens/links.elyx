@@ -21,19 +21,19 @@ links = frame {
     left: 0px,
     top: 0px,
     width: 1440px,
-    height: 44px,
+    height: 42px,
     layout: {stack: {justify-content: .space-between, align-items: .center}},
-    padding: [0px, 16px],
+    padding: [2px, 16px, 0px],
     children: [topLeft, statusDot],
 
     topLeft = frame {
-      height: 28px,
+      height: 36px,
       layout: {stack: {align-items: .center, item-gap: 8px}},
       children: [backButton, forwardButton, tabActive, tabOther, tabNew],
 
       backButton = frame {
-        width: 28px,
-        height: 28px,
+        width: 36px,
+        height: 36px,
         layout: {stack: {justify-content: .center, align-items: .center}},
         corner-radius: 6px,
         children: backIcon,
@@ -47,8 +47,8 @@ links = frame {
       }
 
       forwardButton = frame {
-        width: 28px,
-        height: 28px,
+        width: 36px,
+        height: 36px,
         layout: {stack: {justify-content: .center, align-items: .center}},
         corner-radius: 6px,
         children: forwardIcon,
@@ -62,17 +62,20 @@ links = frame {
       }
 
       tabActive = frame {
-        height: 28px,
+        height: 36px,
+        min-width: 100px,
+        max-width: 180px,
         layout: {stack: {align-items: .center, item-gap: 6px}},
         fill: colorTokens.colors.surface-raised,
         corner-radius: 7px,
-        padding: [0px, 8px, 0px, 12px],
+        padding: [0px, 10px, 0px, 12px],
         children: [tabActiveLabel, tabActiveClose],
 
         tabActiveLabel = text {
           fill: colorTokens.colors.text,
           contents: "家計の記録",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          font-style: "SemiBold"
         }
 
         tabActiveClose = asset {
@@ -84,29 +87,27 @@ links = frame {
       }
 
       tabOther = frame {
-        height: 28px,
+        doc: "非アクティブ。× はホバー時のみ表示し、通常はタイトル領域を広く使う。",
+        height: 36px,
+        min-width: 100px,
+        max-width: 180px,
         layout: {stack: {align-items: .center, item-gap: 6px}},
         corner-radius: 7px,
-        padding: [0px, 8px, 0px, 12px],
-        children: [tabOtherLabel, tabOtherClose],
+        padding: [0px, 10px, 0px, 12px],
+        children: [tabOtherLabel],
 
         tabOtherLabel = text {
           fill: colorTokens.colors.text-muted,
           contents: "読み書ノート",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          font-style: "SemiBold"
         }
 
-        tabOtherClose = asset {
-          width: 13px,
-          height: 13px,
-          fill: colorTokens.colors.text-faint,
-          contents: iconClose
-        }
       }
 
       tabNew = frame {
-        width: 28px,
-        height: 28px,
+        width: 36px,
+        height: 36px,
         layout: {stack: {justify-content: .center, align-items: .center}},
         corner-radius: 7px,
         children: tabNewIcon,
@@ -131,9 +132,9 @@ links = frame {
   // ---- 中: 本文末尾・クッション・リンク領域 ----
   scroll = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {direction: .column, align-items: .center}},
     overflow: .clip,
     children: content,
@@ -1107,19 +1108,19 @@ linksOverflow = frame {
     left: 0px,
     top: 0px,
     width: 1440px,
-    height: 44px,
+    height: 42px,
     layout: {stack: {justify-content: .space-between, align-items: .center}},
-    padding: [0px, 16px],
+    padding: [2px, 16px, 0px],
     children: [topLeft, statusDot],
 
     topLeft = frame {
-      height: 28px,
+      height: 36px,
       layout: {stack: {align-items: .center, item-gap: 8px}},
       children: [backButton, forwardButton, tabActive, tabOther, tabNew],
 
       backButton = frame {
-        width: 28px,
-        height: 28px,
+        width: 36px,
+        height: 36px,
         layout: {stack: {justify-content: .center, align-items: .center}},
         corner-radius: 6px,
         children: backIcon,
@@ -1133,8 +1134,8 @@ linksOverflow = frame {
       }
 
       forwardButton = frame {
-        width: 28px,
-        height: 28px,
+        width: 36px,
+        height: 36px,
         layout: {stack: {justify-content: .center, align-items: .center}},
         corner-radius: 6px,
         children: forwardIcon,
@@ -1148,17 +1149,20 @@ linksOverflow = frame {
       }
 
       tabActive = frame {
-        height: 28px,
+        height: 36px,
+        min-width: 100px,
+        max-width: 180px,
         layout: {stack: {align-items: .center, item-gap: 6px}},
         fill: colorTokens.colors.surface-raised,
         corner-radius: 7px,
-        padding: [0px, 8px, 0px, 12px],
+        padding: [0px, 10px, 0px, 12px],
         children: [tabActiveLabel, tabActiveClose],
 
         tabActiveLabel = text {
           fill: colorTokens.colors.text,
           contents: "家計の記録",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          font-style: "SemiBold"
         }
 
         tabActiveClose = asset {
@@ -1170,29 +1174,27 @@ linksOverflow = frame {
       }
 
       tabOther = frame {
-        height: 28px,
+        doc: "非アクティブ。× はホバー時のみ表示し、通常はタイトル領域を広く使う。",
+        height: 36px,
+        min-width: 100px,
+        max-width: 180px,
         layout: {stack: {align-items: .center, item-gap: 6px}},
         corner-radius: 7px,
-        padding: [0px, 8px, 0px, 12px],
-        children: [tabOtherLabel, tabOtherClose],
+        padding: [0px, 10px, 0px, 12px],
+        children: [tabOtherLabel],
 
         tabOtherLabel = text {
           fill: colorTokens.colors.text-muted,
           contents: "読み書ノート",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          font-style: "SemiBold"
         }
 
-        tabOtherClose = asset {
-          width: 13px,
-          height: 13px,
-          fill: colorTokens.colors.text-faint,
-          contents: iconClose
-        }
       }
 
       tabNew = frame {
-        width: 28px,
-        height: 28px,
+        width: 36px,
+        height: 36px,
         layout: {stack: {justify-content: .center, align-items: .center}},
         corner-radius: 7px,
         children: tabNewIcon,
@@ -1216,9 +1218,9 @@ linksOverflow = frame {
 
   scroll = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {direction: .column, align-items: .center}},
     overflow: .clip,
     children: content,

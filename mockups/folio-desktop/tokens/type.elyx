@@ -6,6 +6,6 @@ export typeScale = tokens {
   h3: 16,
   body: 15,
   small: 13,
-  tab: 12,
+  tab: 13,
   label: 11
 }

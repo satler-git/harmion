@@ -21,7 +21,7 @@ palette = frame {
     left: 0px,
     top: 0px,
     width: 1440px,
-    height: 44px,
+    height: 42px,
     children: statusDot,
 
     statusDot = frame {
@@ -37,16 +37,16 @@ palette = frame {
   // ---- 中: パレットの下に残る本文 ----
   document = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {justify-content: .center}},
     overflow: .clip,
     children: column,
 
     column = frame {
       width: 800px,
-      height: 856px,
+      height: 858px,
       layout: {stack: {direction: .column, item-gap: 16px}},
       padding: [56px, 0px, 0px],
       children: [title, paragraph, headingLine, listBlock, tableBlock],
@@ -317,9 +317,9 @@ palette = frame {
   // 本文を沈める。パレットだけが手前に残る。
   scrim = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
   }
 
@@ -499,7 +499,7 @@ paletteNoExact = frame {
     left: 0px,
     top: 0px,
     width: 1440px,
-    height: 44px,
+    height: 42px,
     children: statusDot,
 
     statusDot = frame {
@@ -515,16 +515,16 @@ paletteNoExact = frame {
   // ---- 中: パレットの下に残る本文 ----
   document = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {justify-content: .center}},
     overflow: .clip,
     children: column,
 
     column = frame {
       width: 800px,
-      height: 856px,
+      height: 858px,
       layout: {stack: {direction: .column, item-gap: 16px}},
       padding: [56px, 0px, 0px],
       children: [title, paragraph, headingLine, listBlock, tableBlock],
@@ -795,9 +795,9 @@ paletteNoExact = frame {
   // 本文を沈める。パレットだけが手前に残る。
   scrim = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
   }
 
@@ -1011,7 +1011,7 @@ paletteExact = frame {
     left: 0px,
     top: 0px,
     width: 1440px,
-    height: 44px,
+    height: 42px,
     children: statusDot,
 
     statusDot = frame {
@@ -1027,16 +1027,16 @@ paletteExact = frame {
   // ---- 中: パレットの下に残る本文 ----
   document = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {justify-content: .center}},
     overflow: .clip,
     children: column,
 
     column = frame {
       width: 800px,
-      height: 856px,
+      height: 858px,
       layout: {stack: {direction: .column, item-gap: 16px}},
       padding: [56px, 0px, 0px],
       children: [title, paragraph, headingLine, listBlock, tableBlock],
@@ -1307,9 +1307,9 @@ paletteExact = frame {
   // 本文を沈める。パレットだけが手前に残る。
   scrim = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
   }
 
@@ -1488,7 +1488,7 @@ paletteCommand = frame {
     left: 0px,
     top: 0px,
     width: 1440px,
-    height: 44px,
+    height: 42px,
     children: statusDot,
 
     statusDot = frame {
@@ -1504,16 +1504,16 @@ paletteCommand = frame {
   // ---- 中: パレットの下に残る本文 ----
   document = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {justify-content: .center}},
     overflow: .clip,
     children: column,
 
     column = frame {
       width: 800px,
-      height: 856px,
+      height: 858px,
       layout: {stack: {direction: .column, item-gap: 16px}},
       padding: [56px, 0px, 0px],
       children: [title, paragraph, headingLine, listBlock, tableBlock],
@@ -1784,9 +1784,9 @@ paletteCommand = frame {
   // 本文を沈める。パレットだけが手前に残る。
   scrim = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
   }
 
@@ -1925,7 +1925,7 @@ paletteRecent = frame {
     left: 0px,
     top: 0px,
     width: 1440px,
-    height: 44px,
+    height: 42px,
     children: statusDot,
 
     statusDot = frame {
@@ -1941,16 +1941,16 @@ paletteRecent = frame {
   // ---- 中: パレットの下に残る本文 ----
   document = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {justify-content: .center}},
     overflow: .clip,
     children: column,
 
     column = frame {
       width: 800px,
-      height: 856px,
+      height: 858px,
       layout: {stack: {direction: .column, item-gap: 16px}},
       padding: [56px, 0px, 0px],
       children: [title, paragraph, headingLine, listBlock, tableBlock],
@@ -2221,9 +2221,9 @@ paletteRecent = frame {
   // 本文を沈める。パレットだけが手前に残る。
   scrim = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
   }
 
@@ -2469,7 +2469,7 @@ paletteHeadings = frame {
     left: 0px,
     top: 0px,
     width: 1440px,
-    height: 44px,
+    height: 42px,
     children: statusDot,
 
     statusDot = frame {
@@ -2484,16 +2484,16 @@ paletteHeadings = frame {
 
   document = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {justify-content: .center}},
     overflow: .clip,
     children: column,
 
     column = frame {
       width: 800px,
-      height: 856px,
+      height: 858px,
       layout: {stack: {direction: .column, item-gap: 16px}},
       padding: [56px, 0px, 0px],
       children: [title, paragraph, headingLine, listBlock],
@@ -2645,9 +2645,9 @@ paletteHeadings = frame {
 
   scrim = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
   }
 
@@ -2713,7 +2713,7 @@ paletteHeadings = frame {
       // キーボードで選ばれている見出し。面の差だけで示す。
       head1 = frame {
         width: 100%,
-        height: 40px,
+        height: 42px,
         layout: {stack: {align-items: .center}},
         fill: colorTokens.colors.surface-hover,
         corner-radius: 8px,
@@ -2730,7 +2730,7 @@ paletteHeadings = frame {
 
       head2 = frame {
         width: 100%,
-        height: 40px,
+        height: 42px,
         layout: {stack: {align-items: .center}},
         corner-radius: 8px,
         padding: [0px, 10px, 0px, 36px],
@@ -2745,7 +2745,7 @@ paletteHeadings = frame {
 
       head3 = frame {
         width: 100%,
-        height: 40px,
+        height: 42px,
         layout: {stack: {align-items: .center}},
         corner-radius: 8px,
         padding: [0px, 10px, 0px, 36px],
@@ -2760,7 +2760,7 @@ paletteHeadings = frame {
 
       head4 = frame {
         width: 100%,
-        height: 40px,
+        height: 42px,
         layout: {stack: {align-items: .center}},
         corner-radius: 8px,
         padding: [0px, 10px],
@@ -2776,7 +2776,7 @@ paletteHeadings = frame {
 
       head5 = frame {
         width: 100%,
-        height: 40px,
+        height: 42px,
         layout: {stack: {align-items: .center}},
         corner-radius: 8px,
         padding: [0px, 10px, 0px, 36px],
@@ -2791,7 +2791,7 @@ paletteHeadings = frame {
 
       head6 = frame {
         width: 100%,
-        height: 40px,
+        height: 42px,
         layout: {stack: {align-items: .center}},
         corner-radius: 8px,
         padding: [0px, 10px],

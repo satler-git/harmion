@@ -22,9 +22,9 @@ attachmentInline = frame {
 
   column = frame {
     left: 320px,
-    top: 44px,
+    top: 42px,
     width: 800px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {direction: .column, item-gap: 16px}},
     padding: [56px, 0px, 0px],
     children: [lead, inlineImage, tail],
@@ -85,9 +85,9 @@ attachmentInlineHover = frame {
 
   column = frame {
     left: 320px,
-    top: 44px,
+    top: 42px,
     width: 800px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {direction: .column, item-gap: 16px}},
     padding: [56px, 0px, 0px],
     children: [lead, inlineImage, tail],
@@ -493,9 +493,9 @@ attachmentPending = frame {
 
   column = frame {
     left: 320px,
-    top: 44px,
+    top: 42px,
     width: 800px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {direction: .column, item-gap: 16px}},
     padding: [56px, 0px, 0px],
     children: [lead, pendingBlock, tail],

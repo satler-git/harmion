@@ -20,7 +20,7 @@ calendar = frame {
     left: 0px,
     top: 0px,
     width: 1440px,
-    height: 44px,
+    height: 42px,
     children: statusDot,
 
     statusDot = frame {
@@ -35,16 +35,16 @@ calendar = frame {
 
   document = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     layout: {stack: {justify-content: .center}},
     overflow: .clip,
     children: column,
 
     column = frame {
       width: 800px,
-      height: 856px,
+      height: 858px,
       layout: {stack: {direction: .column, item-gap: 16px}},
       padding: [56px, 0px, 0px],
       children: [title, paragraph, headingLine, listBlock],
@@ -196,9 +196,9 @@ calendar = frame {
 
   scrim = frame {
     left: 0px,
-    top: 44px,
+    top: 42px,
     width: 1440px,
-    height: 856px,
+    height: 858px,
     fill: {color: rgb(5.098%, 5.098%, 6.2745%), opacity: 0.74}
   }
 
