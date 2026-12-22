@@ -241,6 +241,8 @@ pub(crate) struct PageInfo {
     pub(crate) word_count: usize,
     #[serde(default)]
     pub(crate) tags: String,
+    #[serde(default)]
+    pub(crate) attributes: Vec<Attribute>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

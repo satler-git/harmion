@@ -27,6 +27,15 @@ pub(crate) const SYNTAX_STRING: Color = Color::from_rgb(0x94cf9f);
 pub(crate) const SYNTAX_NUMBER: Color = Color::from_rgb(0xe7bc81);
 pub(crate) const SYNTAX_COMMENT: Color = Color::from_rgb(0x6f707d);
 
+// Modal scrims. Elyx draws the calendar/palette scrim at rgb(5.098%, 5.098%,
+// 6.2745%) with opacity 0.74 and the inspector scrim as the bg at 0.5. The
+// existing shell used slightly different values per surface; keep those looks
+// as named tokens instead of hardcoding RGBA in the views.
+pub(crate) const SCRIM: Color = rgba(0x0d0d10bd);
+pub(crate) const SCRIM_SOFT: Color = rgba(0x0c0c0f80);
+pub(crate) const SCRIM_FAINT: Color = rgba(0x08080acc);
+pub(crate) const SCRIM_POPOVER: Color = rgba(0x0c0c0fbf);
+
 /// The AntiWebUI widget theme for the reworked shell, built from the same tokens.
 ///
 /// Legacy widgets read this through [`set_theme`] in the `--folio-shell` branch; the

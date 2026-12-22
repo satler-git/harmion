@@ -512,6 +512,31 @@ fn workspace_keeps_the_gui_contract_shape() {
 }
 
 #[test]
+fn workspace_info_carries_the_page_attributes() {
+    let mut page = Content::fixture("p-attrs", "page", "Attrs", "body\n".to_owned());
+    page.attributes
+        .push(Attribute::new("user", "status", json!("進行中")));
+    page.attributes
+        .push(Attribute::new("user", "due", json!("2026-12-27")));
+    page.attributes
+        .push(Attribute::new("attachment", "hash", json!("deadbeef")));
+    let state = State::from_contents([(page.id.clone(), page)].into_iter().collect());
+    let workspace = state.workspace("p-attrs").unwrap();
+    assert_eq!(
+        workspace.info.attributes,
+        state.open("p-attrs").unwrap().attributes
+    );
+    let value = serde_json::to_value(&workspace).unwrap();
+    let attributes = value["info"]["attributes"].as_array().unwrap();
+    assert_eq!(attributes.len(), 3);
+    assert_eq!(attributes[0]["namespace"], "user");
+    assert_eq!(attributes[0]["key"], "status");
+    assert_eq!(attributes[0]["value"], "進行中");
+    assert_eq!(attributes[1]["key"], "due");
+    assert_eq!(attributes[2]["namespace"], "attachment");
+}
+
+#[test]
 fn search_requires_the_node_backend() {
     let mut state = State::load(None).unwrap();
     let error = state.search("電気").unwrap_err();

@@ -456,6 +456,7 @@ impl State {
                 updated: page.updated_label.clone(),
                 word_count: page.body.split_whitespace().count(),
                 tags,
+                attributes: page.attributes.clone(),
             },
             page,
         })

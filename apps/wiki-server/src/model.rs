@@ -207,6 +207,8 @@ pub struct PageInfo {
     pub updated: String,
     pub word_count: usize,
     pub tags: String,
+    #[serde(default)]
+    pub attributes: Vec<Attribute>,
 }
 
 /// The GUI contract. Keep the key set and value types stable.

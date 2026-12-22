@@ -20,7 +20,8 @@ use crate::editor_proof::{
     embed_has_fragment, embeds_in, hash_of, intrinsic_embed_state, title_set,
 };
 use crate::folio_cards::{
-    LinkRows, PageCard, TwoHopRow, card_grid_with_gesture, dedupe_links, link_region,
+    LinkRows, PageCard, TwoHopRow, card_grid_with_gesture, column_count, dedupe_links, grid_width,
+    link_region,
 };
 use crate::folio_theme::*;
 use crate::source::{attribute as source_attribute, attribute_string};
@@ -30,7 +31,7 @@ use std::ops::Deref;
 use std::time::{SystemTime, UNIX_EPOCH};
 use time::{Date, Month, OffsetDateTime, Weekday};
 
-const TOP_BAR_HEIGHT: f32 = 44.0;
+const TOP_BAR_HEIGHT: f32 = 42.0;
 const BODY_WIDTH: f32 = 800.0;
 const BODY_PADDING: f32 = 24.0;
 /// The widest a breakout block grows past the column on each side. The mockup
@@ -4056,9 +4057,6 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             let state = state.clone();
             move || connection_dot(&state)
         }))
-        // The date display sits below every modal surface: a chooser or
-        // calendar must not be painted over by the date chip.
-        .child(date_overlay(state))
         .child(dyn_view({
             let state = state.clone();
             move || chooser_view(&state)
@@ -4067,6 +4065,9 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             let state = state.clone();
             move || calendar_view(&state)
         }))
+        // The date chip stays above the calendar scrim while the calendar is
+        // open, and is hidden behind the other modal surfaces.
+        .child(date_overlay(state))
         .child(dyn_view({
             let state = state.clone();
             move || palette_view(&state)
@@ -4214,21 +4215,29 @@ fn top_bar(state: &FolioState) -> Div {
         row
     });
     let tab_items = state.clone();
-    let tabs = for_each(
-        move || -> Vec<String> {
-            let tabs = tab_items.tabs.get();
-            if tabs.len() > 1 {
-                tabs.into_iter().map(|tab| tab.id).collect()
-            } else {
-                Vec::new()
-            }
-        },
-        |id: &String| id.clone(),
-        {
-            let state = state.clone();
-            move |id: String| tab_entry(&state, &id)
-        },
-    );
+    let tabs = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(4.0_f32)
+        .flex_1()
+        .min_w(0.0_f32)
+        .overflow_x_scroll()
+        .child(for_each(
+            move || -> Vec<String> {
+                let tabs = tab_items.tabs.get();
+                if tabs.len() > 1 {
+                    tabs.into_iter().map(|tab| tab.id).collect()
+                } else {
+                    Vec::new()
+                }
+            },
+            |id: &String| id.clone(),
+            {
+                let state = state.clone();
+                move |id: String| tab_entry(&state, &id)
+            },
+        ));
     let add_state = state.clone();
     let add = dyn_view(move || {
         if add_state.tabs.get().len() > 1 {
@@ -4287,16 +4296,17 @@ fn top_bar(state: &FolioState) -> Div {
         .flex_row()
         .items_center()
         .px(16.0_f32)
+        .pt(2.0_f32)
         .gap(8.0_f32)
         .on_hover(move |inside| hover_changed(&hover_state, inside))
         .child(nav)
         .child(tabs)
         .child(add)
-        .child(div().flex_1())
         .child(notices)
 }
 
 fn tab_entry(state: &FolioState, id: &str) -> Div {
+    let hovered = signal(false);
     let title_state = state.clone();
     let title_id = id.to_owned();
     let title = text(move || {
@@ -4310,7 +4320,8 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
         truncate_chars(&title, 22)
     })
     .font_family(sans())
-    .text_size(12.0_f32)
+    .text_size(13.0_f32)
+    .font_weight(FontWeight::SEMIBOLD)
     .dyn_style({
         let state = state.clone();
         let id = id.to_owned();
@@ -4321,25 +4332,40 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
     });
     let close_state = state.clone();
     let close_id = id.to_owned();
-    let close = div()
-        .size(20.0_f32)
-        .rounded(4.0_f32)
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor(CursorIcon::Pointer)
-        .hover(|style| style.bg(SURFACE_HOVER))
-        .on_click(move |event| {
-            event.stop_propagation();
-            close_state.close_tab_by_id(&close_id);
-        })
-        .child(icon(icons::CLOSE, 14.0_f32).text_color(TEXT_FAINT));
+    let close_visible_state = state.clone();
+    let close_visible_id = id.to_owned();
+    let close = show(
+        move || {
+            close_visible_state.active_id().as_deref() == Some(close_visible_id.as_str())
+                || hovered.get()
+        },
+        move || {
+            let close_state = close_state.clone();
+            let close_id = close_id.clone();
+            div()
+                .size(28.0_f32)
+                .rounded(6.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    close_state.close_tab_by_id(&close_id);
+                })
+                .child(icon(icons::CLOSE, 15.0_f32).text_color(TEXT_FAINT))
+                .into_view()
+        },
+    );
     let click_state = state.clone();
     let click_id = id.to_owned();
     div()
-        .h(28.0_f32)
+        .h(36.0_f32)
+        .min_w(100.0_f32)
+        .max_w(180.0_f32)
         .pl(12.0_f32)
-        .pr(8.0_f32)
+        .pr(10.0_f32)
         .rounded(7.0_f32)
         .flex()
         .flex_row()
@@ -4347,6 +4373,7 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
         .gap(6.0_f32)
         .cursor(CursorIcon::Pointer)
         .hover(|style| style.bg(SURFACE))
+        .on_hover(move |inside| hovered.set(inside))
         .dyn_style({
             let state = state.clone();
             let id = id.to_owned();
@@ -4370,8 +4397,8 @@ fn icon_button(
     click: impl Fn() + 'static,
 ) -> Div {
     div()
-        .size(28.0_f32)
-        .rounded(6.0_f32)
+        .size(36.0_f32)
+        .rounded(8.0_f32)
         .flex()
         .items_center()
         .justify_center()
@@ -4388,7 +4415,7 @@ fn icon_button(
             }
         })
         .on_click(move |_| click())
-        .child(icon(symbol, 17.0_f32).text_color(if enabled { TEXT_MUTED } else { TEXT_FAINT }))
+        .child(icon(symbol, 18.0_f32).text_color(if enabled { TEXT_MUTED } else { TEXT_FAINT }))
 }
 
 fn hover_changed(state: &FolioState, inside: bool) {
@@ -4700,9 +4727,34 @@ fn home_row(state: &FolioState) -> Div {
     )
 }
 
-fn home_header(state: &FolioState) -> Div {
+fn home_header(state: &FolioState) -> View {
+    let width = signal(0.0_f32);
+    let state = state.clone();
+    div()
+        .w_full()
+        .on_resized(move |w, _| width.set_if_changed(w))
+        .child(dyn_view(move || {
+            let columns = column_count(width.get());
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w(grid_width(columns))
+                        .child(home_header_inner(&state)),
+                )
+                .into_view()
+        }))
+        .into_view()
+}
+
+fn home_header_inner(state: &FolioState) -> Div {
     let sort_group = div()
-        .h(28.0_f32)
+        .h(36.0_f32)
+        .p(2.0_f32)
+        .bg(SURFACE)
+        .rounded(8.0_f32)
         .flex()
         .flex_row()
         .items_center()
@@ -4729,15 +4781,15 @@ fn home_header(state: &FolioState) -> Div {
     let new_state = state.clone();
     let palette_state = state.clone();
     let actions = div()
-        .h(28.0_f32)
+        .h(36.0_f32)
         .flex()
         .flex_row()
         .items_center()
-        .gap(2.0_f32)
+        .gap(8.0_f32)
         .child(
             div()
-                .size(28.0_f32)
-                .rounded(7.0_f32)
+                .size(36.0_f32)
+                .rounded(8.0_f32)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4753,8 +4805,8 @@ fn home_header(state: &FolioState) -> Div {
         )
         .child(
             div()
-                .size(28.0_f32)
-                .rounded(7.0_f32)
+                .size(36.0_f32)
+                .rounded(8.0_f32)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4766,8 +4818,8 @@ fn home_header(state: &FolioState) -> Div {
         )
         .child(
             div()
-                .size(28.0_f32)
-                .rounded(7.0_f32)
+                .size(36.0_f32)
+                .rounded(8.0_f32)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4779,12 +4831,11 @@ fn home_header(state: &FolioState) -> Div {
         );
     div()
         .w_full()
-        .h(28.0_f32)
+        .h(36.0_f32)
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .px(20.0_f32)
         .child(sort_group)
         .child(actions)
 }
@@ -4798,16 +4849,21 @@ fn home_sort_button(
     let click_state = state.clone();
     let style_state = state.clone();
     let icon_state = state.clone();
+    let hovered = signal(false);
     div()
-        .size(28.0_f32)
+        .w(38.0_f32)
+        .h(32.0_f32)
         .rounded(7.0_f32)
         .flex()
         .items_center()
         .justify_center()
         .cursor(CursorIcon::Pointer)
+        .on_hover(move |inside| hovered.set(inside))
         .dyn_style(move |style| {
             if style_state.home_sort.get() == sort {
                 style.bg(SURFACE_RAISED)
+            } else if hovered.get() {
+                style.bg(SURFACE_HOVER)
             } else {
                 style
             }
@@ -6091,7 +6147,7 @@ fn chooser_view(state: &FolioState) -> View {
         .flex()
         .items_center()
         .justify_center()
-        .bg(rgba(0x08080acc))
+        .bg(SCRIM_FAINT)
         .node_ref(overlay)
         .focusable()
         .on_click(move |event| {
@@ -6208,7 +6264,7 @@ fn lightbox_view(state: &FolioState) -> View {
         .items_center()
         .justify_center()
         .gap(16.0_f32)
-        .bg(rgba(0x0d0d10bd))
+        .bg(SCRIM)
         .node_ref(overlay)
         .focusable()
         .on_click(move |event| {
@@ -6247,8 +6303,7 @@ fn lightbox_view(state: &FolioState) -> View {
 }
 
 /// The `Ctrl+I` page info popup (design.md §4, requirements §8.1). It is
-/// read-only and shows only what the local workspace exposes; `user.*`
-/// properties are not available over the local RPC and are omitted.
+/// read-only and shows the workspace metadata plus the `user.*` properties.
 fn info_view(state: &FolioState) -> View {
     if !state.info_open.get() {
         return div().into_view();
@@ -6303,13 +6358,40 @@ fn info_view(state: &FolioState) -> View {
             .map(Summary::kind_label)
             .filter(|kind| !kind.is_empty())
             .unwrap_or_else(|| "page".to_owned());
-        let mut rows = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(6.0_f32)
-            .child(info_field("作成", &created))
+        let properties: Vec<_> = info
+            .attributes
+            .iter()
+            .filter(|attribute| attribute.namespace == "user")
+            .collect();
+        let mut rows = div().w_full().flex().flex_col().gap(6.0_f32);
+        if !properties.is_empty() {
+            rows = rows.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(10.0_f32)
+                    .child(
+                        text("プロパティ")
+                            .font_family(sans())
+                            .text_size(12.0_f32)
+                            .text_color(TEXT_MUTED),
+                    )
+                    .child(div().w_full().flex().flex_col().gap(8.0_f32).children(
+                        properties.iter().map(|attribute| {
+                            info_property_field(
+                                &attribute.key,
+                                &info_attribute_value(&attribute.value),
+                            )
+                        }),
+                    )),
+            );
+        }
+        // The Elyx inspector puts updated/created directly under the
+        // properties and keeps the delete entry at the bottom right.
+        rows = rows
             .child(info_field("更新", &updated))
+            .child(info_field("作成", &created))
             .child(info_field("語数", &info.word_count.to_string()))
             .child(info_field("タグ", &tags));
         if !aliases.trim().is_empty() {
@@ -6387,7 +6469,7 @@ fn info_view(state: &FolioState) -> View {
         .w_full()
         .flex()
         .flex_row()
-        .justify_start()
+        .justify_end()
         .child(delete_action);
     let panel = div()
         .w(520.0_f32)
@@ -6411,7 +6493,7 @@ fn info_view(state: &FolioState) -> View {
         .flex()
         .items_center()
         .justify_center()
-        .bg(rgba(0x0d0d10bd))
+        .bg(SCRIM)
         .node_ref(overlay)
         .focusable()
         .on_click(move |event| {
@@ -6456,6 +6538,51 @@ fn info_field(label: &str, value: &str) -> Div {
                 .text_size(13.0_f32)
                 .text_color(TEXT),
         )
+}
+
+/// One read-only `user.*` property row from `inspector.elyx`: monospace key,
+/// then the value in a raised field. The namespace is not shown.
+fn info_property_field(key: &str, value: &str) -> Div {
+    div()
+        .w_full()
+        .h(32.0_f32)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(12.0_f32)
+        .child(
+            text(key.to_owned())
+                .font_family(mono())
+                .text_size(12.5_f32)
+                .text_color(TEXT_MUTED)
+                .w(120.0_f32),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(0.0_f32)
+                .h(30.0_f32)
+                .px(10.0_f32)
+                .rounded(6.0_f32)
+                .bg(SURFACE_RAISED)
+                .flex()
+                .items_center()
+                .child(
+                    text(value.to_owned())
+                        .font_family(sans())
+                        .text_size(12.5_f32)
+                        .text_color(TEXT),
+                ),
+        )
+}
+
+fn info_attribute_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) if text.is_empty() => "—".to_owned(),
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => "—".to_owned(),
+        other => other.to_string(),
+    }
 }
 
 /// The delete confirmation (design.md §9): one warning icon, the target as a
@@ -6607,7 +6734,7 @@ fn delete_view(state: &FolioState) -> View {
         .flex()
         .items_center()
         .justify_center()
-        .bg(rgba(0x0c0c0f80))
+        .bg(SCRIM_SOFT)
         .node_ref(overlay)
         .focusable()
         .on_click(move |event| {
@@ -6750,7 +6877,7 @@ fn palette_view(state: &FolioState) -> View {
         .justify_center()
         .items_start()
         .pt(160.0_f32)
-        .bg(rgba(0x0d0d10bd))
+        .bg(SCRIM)
         .focusable()
         .on_click(move |event| {
             event.stop_propagation();
@@ -6893,7 +7020,23 @@ fn palette_row(
     }
 }
 
-fn date_overlay(state: &FolioState) -> Div {
+fn date_overlay(state: &FolioState) -> View {
+    let state = state.clone();
+    dyn_view(move || {
+        if state.palette_open.get()
+            || state.chooser.get().is_some()
+            || state.info_open.get()
+            || state.delete_open.get()
+            || state.lightbox.get().is_some()
+        {
+            return div().into_view();
+        }
+        date_overlay_view(&state).into_view()
+    })
+    .into_view()
+}
+
+fn date_overlay_view(state: &FolioState) -> Div {
     let click_state = state.clone();
     let label_state = state.clone();
     let bg_state = state.clone();
@@ -7072,24 +7215,25 @@ fn calendar_view(state: &FolioState) -> View {
                 let has_daily = summaries
                     .iter()
                     .any(|summary| summary.is_page() && summary.title == iso);
-                let num_color = if is_today {
+                // Selected day follows calendar.elyx d23: quiet accent fill,
+                // accent number and dot, SemiBold. Today without selection is
+                // accent text and dot only, with no background.
+                let num_color = if is_selected || is_today {
                     ACCENT
                 } else if !in_month {
                     TEXT_FAINT
                 } else {
                     TEXT_MUTED
                 };
-                let mark_color = if is_today {
+                let mark_color = if is_selected || is_today {
                     ACCENT
                 } else if has_daily {
                     TEXT_FAINT
                 } else {
                     Color::TRANSPARENT
                 };
-                let bg = if is_today {
+                let bg = if is_selected {
                     ACCENT_QUIET
-                } else if is_selected {
-                    SURFACE_HOVER
                 } else {
                     Color::TRANSPARENT
                 };
@@ -7117,7 +7261,7 @@ fn calendar_view(state: &FolioState) -> View {
                             .font_family(sans())
                             .text_size(12.0_f32)
                             .text_color(num_color);
-                        if is_today {
+                        if is_selected {
                             number = number.font_weight(FontWeight::SEMIBOLD);
                         }
                         number
@@ -7152,7 +7296,7 @@ fn calendar_view(state: &FolioState) -> View {
         .right(0.0_f32)
         .top(0.0_f32)
         .bottom(0.0_f32)
-        .bg(rgba(0x0d0d10bd))
+        .bg(SCRIM)
         .node_ref(overlay)
         .focusable()
         .on_click(move |event| {
@@ -7507,6 +7651,10 @@ mod tests {
                     updated_label: String::new(),
                 };
                 summaries.push(Summary::from(&content));
+                let info = PageInfo {
+                    attributes: content.attributes.clone(),
+                    ..Default::default()
+                };
                 workspaces.insert(
                     (*id).to_owned(),
                     Workspace {
@@ -7519,7 +7667,7 @@ mod tests {
                         links: Links::default(),
                         related: Vec::new(),
                         recent: Vec::new(),
-                        info: PageInfo::default(),
+                        info,
                     },
                 );
             }
@@ -7906,6 +8054,10 @@ mod tests {
             self.summaries
                 .borrow_mut()
                 .insert(0, Summary::from(&content));
+            let info = PageInfo {
+                attributes: content.attributes.clone(),
+                ..Default::default()
+            };
             self.workspaces.borrow_mut().insert(
                 id,
                 Workspace {
@@ -7918,7 +8070,7 @@ mod tests {
                     links: Links::default(),
                     related: Vec::new(),
                     recent: Vec::new(),
-                    info: PageInfo::default(),
+                    info,
                 },
             );
             Ok(content)
@@ -9913,6 +10065,250 @@ mod tests {
     }
 
     #[test]
+    fn tabs_and_top_bar_controls_use_the_36px_target() {
+        let long_title = "とても長いタイトルのページでタブの幅を確かめる";
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "first"),
+            ("p2", "Beta", "second"),
+            ("p3", long_title, "third"),
+        ]);
+        let state = FolioState::new(source, true);
+        state.open("p2", "Beta", "page", true);
+        state.open("p3", long_title, "page", true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+
+        let tab_text = find_text_node("Alpha").expect("the tab title is drawn");
+        with_doc(|document| {
+            let mut top = document.nodes[tab_text].parent.expect("tab entry");
+            loop {
+                if document.nodes[top].rect.height == 42 {
+                    break;
+                }
+                top = document.nodes[top].parent.expect("the top bar ancestor");
+            }
+            assert_eq!(document.nodes[top].rect.height, 42, "the top bar is 42px");
+            let layout = document.nodes[top].parent.expect("layout root");
+            let siblings = &document.nodes[layout].children;
+            let index = siblings
+                .iter()
+                .position(|child| *child == top)
+                .expect("the top bar is a layout child");
+            let body = siblings[index + 1];
+            assert_eq!(document.nodes[body].rect.y, 42, "the body starts at 42px");
+            assert_eq!(
+                document.nodes[body].rect.height, 858,
+                "the body is 858px tall"
+            );
+        });
+        let (tab_height, tab_width, tab_x) = with_doc(|document| {
+            let tab = document.nodes[tab_text].parent.expect("tab entry");
+            (
+                document.nodes[tab].rect.height,
+                document.nodes[tab].rect.width,
+                document.nodes[tab].abs.x,
+            )
+        });
+        assert_eq!(tab_height, 36, "tabs are 36px tall");
+        assert_eq!(tab_width, 100, "a short tab takes the 100px minimum");
+        assert_eq!(
+            tab_x, 100,
+            "the tabs follow the 16px padding and the 76px nav pair"
+        );
+        with_doc(|document| {
+            assert_eq!(document.nodes[tab_text].computed.font_size, 13.0);
+            assert_eq!(
+                document.nodes[tab_text].computed.font_weight,
+                FontWeight::SEMIBOLD
+            );
+        });
+
+        let long_text =
+            find_text_node(&truncate_chars(long_title, 22)).expect("the long tab title is drawn");
+        let long_width = with_doc(|document| {
+            document.nodes[document.nodes[long_text].parent.expect("tab entry")]
+                .rect
+                .width
+        });
+        assert!(
+            (100..=180).contains(&long_width),
+            "a long tab stays between 100 and 180px: {long_width}"
+        );
+
+        let close_glyph = icons::CLOSE.ch.to_string();
+        let close_count = || {
+            with_doc(|document| {
+                let mut count = 0;
+                let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+                while let Some(id) = stack.pop() {
+                    if matches!(
+                        &document.nodes[id].kind,
+                        NodeKind::Text(text) if text.text == close_glyph
+                    ) {
+                        count += 1;
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                count
+            })
+        };
+        assert_eq!(
+            close_count(),
+            1,
+            "only the active tab always shows its close button"
+        );
+        let beta = find_text_node("Beta").expect("the inactive tab is drawn");
+        let beta_rect = with_doc(|document| {
+            let tab = document.nodes[beta].parent.expect("tab entry");
+            document.window_rect(tab).expect("laid out")
+        });
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: PointF::new(
+                beta_rect.x as f32 + beta_rect.width as f32 / 2.0,
+                beta_rect.y as f32 + beta_rect.height as f32 / 2.0,
+            ),
+            modifiers: Modifiers::default(),
+        });
+        ui.update();
+        assert_eq!(
+            close_count(),
+            2,
+            "hovering an inactive tab reveals its close button"
+        );
+        ui.handle_event(WindowEvent::PointerLeft);
+        ui.update();
+        assert_eq!(
+            close_count(),
+            1,
+            "leaving hides the inactive close button again"
+        );
+
+        let add = state.add_button.get().expect("the add button is laid out");
+        assert_eq!(
+            with_doc(|document| document.nodes[add].rect.height),
+            36,
+            "the add button is 36px"
+        );
+        let back = find_text_node(&icons::ARROW_BACK.ch.to_string()).expect("the back arrow");
+        let (back_height, back_x) = with_doc(|document| {
+            let icon = document.nodes[back].parent.expect("icon box");
+            let button = document.nodes[icon].parent.expect("back button");
+            (
+                document.nodes[button].rect.height,
+                document.nodes[button].abs.x,
+            )
+        });
+        assert_eq!(back_height, 36, "back/forward are 36px");
+        assert_eq!(back_x, 16, "the top bar keeps its 16px left padding");
+        let close = find_text_node(&close_glyph).expect("the tab close icon");
+        let close_height = with_doc(|document| {
+            let icon = document.nodes[close].parent.expect("icon box");
+            document.nodes[document.nodes[icon].parent.expect("close button")]
+                .rect
+                .height
+        });
+        assert_eq!(
+            close_height, 28,
+            "the tab close target is 28px inside the 36px tab"
+        );
+    }
+
+    #[test]
+    fn home_header_aligns_with_the_centered_card_grid() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source, true);
+        state.open_home();
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1600, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        ui.update();
+
+        let sort_icon = find_text_node(&icons::SORT.ch.to_string()).expect("the sort icon");
+        let (sort_x, sort_width, sort_height, group_height, group_bg, group_padding, group_x) =
+            with_doc(|document| {
+                let icon = document.nodes[sort_icon].parent.expect("icon box");
+                let button = document.nodes[icon].parent.expect("sort button");
+                let group = document.nodes[button].parent.expect("sort group");
+                let rect = document.nodes[button].rect;
+                (
+                    document.nodes[button].abs.x,
+                    rect.width,
+                    rect.height,
+                    document.nodes[group].rect.height,
+                    document.nodes[group].computed.background,
+                    document.nodes[group].computed.padding_left,
+                    document.nodes[group].abs.x,
+                )
+            });
+        assert_eq!(sort_width, 38, "sort buttons are 38px wide");
+        assert_eq!(sort_height, 32, "sort buttons are 32px tall");
+        assert_eq!(group_height, 36, "the sort group is 36px tall");
+        assert_eq!(group_bg, SURFACE, "the sort group sits on a surface fill");
+        assert_eq!(group_padding, 2.0, "the sort group has 2px padding");
+
+        let action_button = |glyph: &str| {
+            let node = find_text_node(glyph).expect("the action icon is drawn");
+            with_doc(|document| {
+                let icon = document.nodes[node].parent.expect("icon box");
+                let button = document.nodes[icon].parent.expect("action button");
+                (
+                    document.nodes[button].abs.x,
+                    document.nodes[button].rect.width,
+                    document.nodes[button].rect.height,
+                )
+            })
+        };
+        let period = action_button(&icons::CALENDAR_TODAY.ch.to_string());
+        let new_page = action_button(&icons::ADD.ch.to_string());
+        let palette = action_button(&icons::SEARCH.ch.to_string());
+        for (name, (_, width, height)) in [
+            ("period", period),
+            ("new page", new_page),
+            ("palette", palette),
+        ] {
+            assert_eq!((width, height), (36, 36), "{name} action is 36x36");
+        }
+        assert_eq!(
+            new_page.0 - period.0,
+            44,
+            "the action buttons are 36px wide with an 8px gap"
+        );
+        assert_eq!(palette.0 - new_page.0, 44);
+
+        let title = find_text_node("Alpha").expect("the card title");
+        let card = with_doc(|document| {
+            let mut id = title;
+            loop {
+                let rect = document.nodes[id].rect;
+                if rect.width == 220 && rect.height == 176 {
+                    return document.nodes[id].abs;
+                }
+                id = document.nodes[id].parent.expect("the card ancestor");
+            }
+        });
+        assert_eq!(
+            card.x, 100,
+            "the 1400px grid is centered in a 1600px window"
+        );
+        assert_eq!(
+            group_x, card.x,
+            "the header segment starts at the grid's left edge"
+        );
+        assert_eq!(
+            sort_x,
+            card.x + 2,
+            "the sort buttons sit inside the segment's 2px padding"
+        );
+    }
+
+    #[test]
     fn folds_live_per_tab_and_reset_when_the_tab_navigates() {
         let source = FakeSource::new(&[
             ("p1", "Alpha", "first"),
@@ -11729,6 +12125,26 @@ mod tests {
                 updated: "2026-12-21 14:31".to_owned(),
                 word_count: 42,
                 tags: "家計, ledger".to_owned(),
+                attributes: vec![
+                    crate::source::Attribute {
+                        namespace: "user".to_owned(),
+                        key: "status".to_owned(),
+                        value: json!("進行中"),
+                        ..Default::default()
+                    },
+                    crate::source::Attribute {
+                        namespace: "user".to_owned(),
+                        key: "due".to_owned(),
+                        value: json!("2026-12-27"),
+                        ..Default::default()
+                    },
+                    crate::source::Attribute {
+                        namespace: "attachment".to_owned(),
+                        key: "hash".to_owned(),
+                        value: json!("deadbeef"),
+                        ..Default::default()
+                    },
+                ],
             };
         }
         let state = FolioState::new(source, true);
@@ -11741,6 +12157,11 @@ mod tests {
         let text = visible_text();
         for expected in [
             "Alpha",
+            "プロパティ",
+            "status",
+            "進行中",
+            "due",
+            "2026-12-27",
             "作成",
             "2026-10-02",
             "更新",
@@ -11757,8 +12178,8 @@ mod tests {
             assert!(text.contains(expected), "missing {expected:?} in {text:?}");
         }
         assert!(
-            !text.contains("プロパティ"),
-            "user.* properties are not available over the local RPC: {text}"
+            !text.contains("attachment") && !text.contains("hash") && !text.contains("deadbeef"),
+            "only user.* properties are listed: {text}"
         );
 
         type_text(&mut ui, "X");
@@ -11774,6 +12195,34 @@ mod tests {
         assert_eq!(focused_node(), buffer_of(&state, "p1").host.get());
         type_text(&mut ui, "X");
         assert_eq!(buffer_of(&state, "p1").text.get_untracked(), "Xbody");
+    }
+
+    #[test]
+    fn ctrl_i_omits_the_properties_section_when_no_user_property_exists() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            workspaces.get_mut("p1").expect("p1").info.attributes =
+                vec![crate::source::Attribute {
+                    namespace: "attachment".to_owned(),
+                    key: "hash".to_owned(),
+                    value: json!("deadbeef"),
+                    ..Default::default()
+                }];
+        }
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "i");
+        ui.update();
+        let text = visible_text();
+        assert!(
+            !text.contains("プロパティ"),
+            "the section is omitted without user.* properties: {text}"
+        );
+        assert!(
+            !text.contains("deadbeef"),
+            "non-user attributes stay hidden: {text}"
+        );
     }
 
     #[test]
@@ -13042,6 +13491,120 @@ mod tests {
             (SURFACE, TEXT_FAINT, TEXT_MUTED),
             "closing the calendar restores the quiet overlay"
         );
+    }
+
+    #[test]
+    fn calendar_selected_day_today_and_month_label_follow_the_mockup() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source, true, today);
+        let mut ui = mount(state.clone());
+        click_text_action(&mut ui, &jp_date(today));
+        ui.update();
+
+        let cell_style = |day: &str| {
+            let number = find_text_node(day).expect("the day number is drawn");
+            with_doc(|document| {
+                let cell = document.nodes[number].parent.expect("the day cell");
+                let dot = document.nodes[cell].children[1];
+                (
+                    document.nodes[cell].computed.background,
+                    document.nodes[number].computed.color,
+                    document.nodes[number].computed.font_weight,
+                    document.nodes[dot].computed.background,
+                )
+            })
+        };
+
+        assert_eq!(
+            cell_style("21"),
+            (ACCENT_QUIET, ACCENT, FontWeight::SEMIBOLD, ACCENT),
+            "the selected day gets the quiet accent fill and SemiBold accent text"
+        );
+
+        press_named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        ui.update();
+        assert_eq!(
+            state.calendar_selected.get_untracked(),
+            Date::from_calendar_date(2026, Month::December, 20).expect("date")
+        );
+        assert_eq!(
+            cell_style("20"),
+            (ACCENT_QUIET, ACCENT, FontWeight::SEMIBOLD, ACCENT),
+            "the newly selected day takes the selected style"
+        );
+        assert_eq!(
+            cell_style("21"),
+            (Color::TRANSPARENT, ACCENT, FontWeight::NORMAL, ACCENT),
+            "today without selection has accent text and dot but no fill"
+        );
+
+        let label = find_text_node("2026年12月").expect("the month label is drawn");
+        let weight = with_doc(|document| document.nodes[label].computed.font_weight);
+        assert_eq!(
+            weight,
+            FontWeight::SEMIBOLD,
+            "the month label stays SemiBold"
+        );
+    }
+
+    #[test]
+    fn date_overlay_sits_above_the_calendar_scrim_and_hides_behind_other_modals() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source, true, today);
+        let mut ui = mount(state.clone());
+        let label = jp_date(today);
+
+        click_text_action(&mut ui, &label);
+        ui.update();
+        assert!(state.calendar_open.get_untracked());
+        let label_node = find_text_node(&label).expect("the date label is drawn");
+        with_doc(|document| {
+            let mut order = Vec::new();
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                order.push(id);
+                stack.extend(document.nodes[id].children.iter().rev().copied());
+            }
+            let position = |id: NodeId| order.iter().position(|candidate| *candidate == id);
+            let calendar = state.calendar_overlay.get().expect("calendar overlay");
+            let date_root = document.nodes[label_node]
+                .parent
+                .expect("date overlay root");
+            assert!(
+                position(date_root) > position(calendar),
+                "the date chip paints above the calendar scrim"
+            );
+        });
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(!state.calendar_open.get_untracked());
+
+        shortcut(&mut ui, "k");
+        ui.update();
+        assert!(state.palette_open.get_untracked());
+        assert!(
+            !visible_text().contains(&label),
+            "the palette hides the date chip"
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+
+        shortcut(&mut ui, "i");
+        ui.update();
+        assert!(state.info_open.get_untracked());
+        assert!(
+            !visible_text().contains(&label),
+            "the inspector hides the date chip"
+        );
+        click_text_action(&mut ui, "ページを削除");
+        ui.update();
+        assert!(state.delete_open.get_untracked());
+        assert!(
+            !visible_text().contains(&label),
+            "delete hides the date chip"
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
     }
 
     #[test]
@@ -14345,7 +14908,43 @@ mod tests {
     }
 
     #[test]
-    fn wide_blocks_break_out_of_the_column_within_the_window_margin() {
+    fn an_interpreter_embed_stays_inside_the_editor_column() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
+        source.set_provider_result("wiki/backlinks", "# Links\n\n- [[Two]]", "text/markdown");
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale(120),
+        });
+        ui.update();
+
+        let host = buffer_of(&state, "p1").host.get().expect("p1 editor");
+        let column_left = with_doc(|document| document.window_rect(host).expect("laid out").x);
+        let provider = find_text_node("wiki").expect("the provider title is drawn");
+        let cap = with_doc(|document| {
+            let mut id = provider;
+            loop {
+                if document.nodes[id].computed.background == SURFACE_RAISED {
+                    return document.window_rect(id).expect("laid out");
+                }
+                id = document.nodes[id]
+                    .parent
+                    .expect("the interpreter cap has a raised background");
+            }
+        });
+        assert_eq!(
+            cap.x, column_left,
+            "the interpreter starts at the column left"
+        );
+        assert_eq!(
+            cap.width, 800,
+            "the interpreter stays within the 800px column"
+        );
+    }
+
+    #[test]
+    fn tables_code_and_embeds_stay_inside_the_editor_column() {
         let body = "intro\n\n| cellA | cellB |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn x() {}\n```\n\n![[id:p2]]\n";
         let source = FakeSource::new(&[("p1", "One", body), ("p2", "Two", "referenced")]);
         let state = FolioState::new(source.clone(), true);
@@ -14411,11 +15010,10 @@ mod tests {
         let embed_cap = ancestor_with_bg("Two", SURFACE_RAISED);
         for (name, rect) in [("code", code), ("table", table), ("embed", embed_cap)] {
             assert_eq!(
-                rect.x,
-                column_left - 80,
-                "{name} extends 80px past the column left"
+                rect.x, column_left,
+                "{name} starts at the editor column's left edge"
             );
-            assert_eq!(rect.width, 960, "{name} is 800 + 2*80 wide");
+            assert_eq!(rect.width, 800, "{name} stays within the 800px column");
         }
         let code_text = find("fn x() {}").expect("the code line is drawn");
         let code_line = with_doc(|document| {
@@ -14429,9 +15027,8 @@ mod tests {
         );
         let cell_padding = with_doc(|document| document.nodes[cell].computed.padding_left);
         assert_eq!(
-            cell_padding,
-            (column_left - table.x) as f32 + 12.0,
-            "the first table cell's inner padding absorbs the breakout"
+            cell_padding, 12.0,
+            "the first table cell keeps its normal padding without a breakout"
         );
         assert_eq!(
             text_rect("Two").x,
@@ -14446,12 +15043,14 @@ mod tests {
         ui.update();
         let column_left = text_rect("intro").x;
         let code = ancestor_with_bg("fn x() {}", CODE_BG);
-        let breakout = column_left - code.x;
-        assert!(
-            breakout > 0 && breakout < 80,
-            "the breakout shrinks to the available margin: {breakout}"
+        assert_eq!(
+            code.x, column_left,
+            "a narrower window keeps the block in the column"
         );
-        assert_eq!(code.width, 800 + 2 * breakout);
+        assert_eq!(
+            code.width, 800,
+            "the code block keeps the 800px column width"
+        );
         let code_text = find("fn x() {}").expect("the code line is drawn");
         let code_line = with_doc(|document| {
             let parent = document.nodes[code_text].parent.expect("the code row");
