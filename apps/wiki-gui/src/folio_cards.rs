@@ -201,6 +201,14 @@ pub(crate) fn column_count(width: f32) -> usize {
     (fit as i64).clamp(1, MAX_COLUMNS as i64) as usize
 }
 
+/// The rendered width of a grid with `columns` cards: the cards plus the gaps
+/// between them. Centering this width leaves equal margins, never less than
+/// [`H_PADDING`] on each side.
+pub(crate) fn grid_width(columns: usize) -> f32 {
+    let columns = columns.clamp(1, MAX_COLUMNS) as f32;
+    columns * CARD_WIDTH + (columns - 1.0) * COLUMN_GAP
+}
+
 /// A full-width card grid. `on_open` is called with the card's index when it is
 /// clicked. The column count follows the grid's own width.
 pub(crate) fn card_grid(cards: Vec<Card>, on_open: impl Fn(usize) + 'static) -> View {
@@ -218,12 +226,15 @@ pub(crate) fn card_grid_with_gesture(
     let on_open: IndexOpener = Rc::new(on_open);
     div()
         .w_full()
-        .px(H_PADDING)
         .on_resized(move |w, _| width.set_if_changed(w))
         .child(dyn_view(move || {
             let cards = cards();
             let columns = column_count(width.get());
-            let mut grid = div().w_full().flex().flex_col().row_gap(ROW_GAP);
+            let mut grid = div()
+                .w(grid_width(columns))
+                .flex()
+                .flex_col()
+                .row_gap(ROW_GAP);
             for (row_index, row) in cards.chunks(columns).enumerate() {
                 let mut line = div().w_full().flex().flex_row().column_gap(COLUMN_GAP);
                 for (offset, card) in row.iter().enumerate() {
@@ -234,7 +245,7 @@ pub(crate) fn card_grid_with_gesture(
                 }
                 grid = grid.child(line);
             }
-            grid
+            div().w_full().flex().justify_center().child(grid)
         }))
         .into_view()
 }
@@ -257,14 +268,15 @@ pub(crate) fn link_region(
                 return div().into_view();
             }
             let columns = column_count(width.get());
+            let grid_width = grid_width(columns);
             let mut region = div()
                 .w_full()
                 .flex()
                 .flex_col()
-                .px(H_PADDING)
+                .items_center()
                 .row_gap(ROW_GAP);
             for chunk in rows.top.chunks(columns) {
-                let mut line = div().w_full().flex().flex_row().column_gap(COLUMN_GAP);
+                let mut line = div().w(grid_width).flex().flex_row().column_gap(COLUMN_GAP);
                 for page in chunk {
                     let on_click = page_click(&on_open, &page.id);
                     line = line.child(card_view(&page.card(), &on_click));
@@ -306,9 +318,10 @@ fn cushion() -> Div {
 /// continue from the second (mockup `linksOverflow`).
 fn two_hop_lines(row: &TwoHopRow, columns: usize, on_open: &PageOpener) -> Vec<Div> {
     let mut lines = Vec::new();
+    let width = grid_width(columns);
     let anchor_click = page_click(on_open, &row.anchor.id);
     let mut first = div()
-        .w_full()
+        .w(width)
         .flex()
         .flex_row()
         .column_gap(COLUMN_GAP)
@@ -327,7 +340,7 @@ fn two_hop_lines(row: &TwoHopRow, columns: usize, on_open: &PageOpener) -> Vec<D
     lines.push(first);
     let per_line = if columns > 1 { columns - 1 } else { 1 };
     for chunk in rest.chunks(per_line) {
-        let mut line = div().w_full().flex().flex_row().column_gap(COLUMN_GAP);
+        let mut line = div().w(width).flex().flex_row().column_gap(COLUMN_GAP);
         if columns > 1 {
             line = line.pl(CARD_WIDTH + COLUMN_GAP);
         }
@@ -782,6 +795,57 @@ mod tests {
             top(first) + CARD_HEIGHT as i32 + ROW_GAP as i32,
             "the seventh card starts a second row"
         );
+    }
+
+    #[test]
+    fn a_grid_centers_its_columns_and_keeps_partial_rows_left_aligned() {
+        let cards: Vec<Card> = (0..2)
+            .map(|index| card(&format!("Card {index}"), ""))
+            .collect();
+        let mut ui = Ui::new(move || card_grid(cards.clone(), |_| {}));
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1600, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        ui.update();
+
+        let first = card_root("Card 0");
+        let second = card_root("Card 1");
+        assert_eq!(grid_width(6), 1400.0);
+        assert_eq!(left(first), 100, "the 1400px grid is centered in 1600px");
+        assert_eq!(
+            left(second),
+            100 + CARD_WIDTH as i32 + COLUMN_GAP as i32,
+            "a partial row stays left-aligned inside the centered grid"
+        );
+    }
+
+    #[test]
+    fn a_link_region_centers_its_grid_like_the_home() {
+        let rows = LinkRows {
+            top: vec![page("t", "Top")],
+            rows: vec![TwoHopRow {
+                anchor: page("via", "Via"),
+                children: vec![page("c", "Child")],
+            }],
+        };
+        let mut ui = Ui::new(move || {
+            let rows = rows.clone();
+            link_region(move || rows.clone(), |_, _| {})
+        });
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1600, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        ui.update();
+        let top = card_root("Top");
+        let anchor = card_root("Via");
+        let child = card_root("Child");
+        assert_eq!(left(top), 100, "the link grid centers in the window");
+        assert_eq!(left(anchor), left(top));
+        assert!(left(child) > left(anchor));
     }
 
     #[test]

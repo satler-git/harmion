@@ -539,6 +539,7 @@ pub(super) fn fixture_home() -> Workspace {
             updated: "14:31".to_owned(),
             word_count: 642,
             tags: "家計, ledger, 毎月".to_owned(),
+            attributes: Vec::new(),
         },
     }
 }
@@ -588,6 +589,7 @@ pub(super) fn publish_reading(mut page: Content) -> Workspace {
             updated: "昨日".to_owned(),
             word_count: 128,
             tags: "note, 読書".to_owned(),
+            attributes: Vec::new(),
         },
     }
 }
@@ -625,6 +627,7 @@ pub(super) fn fixture_rust() -> Workspace {
             updated: "11/20".to_owned(),
             word_count: 96,
             tags: "code, Rust".to_owned(),
+            attributes: Vec::new(),
         },
     }
 }
@@ -665,6 +668,7 @@ pub(super) fn generic_workspace(summary: &Summary) -> Workspace {
             updated: summary.updated_label.clone(),
             word_count: summary.excerpt.split_whitespace().count(),
             tags: summary.kind_label(),
+            attributes: Vec::new(),
         },
     }
 }

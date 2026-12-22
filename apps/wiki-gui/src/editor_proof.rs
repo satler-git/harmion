@@ -16,8 +16,8 @@
 
 use crate::folio_theme::{
     ACCENT, ACCENT_QUIET, BG, CODE_BG, DANGER, ELEVATED, HAIRLINE, HAIRLINE_STRONG, MISSING,
-    SURFACE, SURFACE_HOVER, SURFACE_RAISED, SYNTAX_COMMENT, SYNTAX_KEY, SYNTAX_NUMBER,
-    SYNTAX_STRING, TEXT, TEXT_FAINT, TEXT_MUTED,
+    SCRIM_POPOVER, SURFACE, SURFACE_HOVER, SURFACE_RAISED, SYNTAX_COMMENT, SYNTAX_KEY,
+    SYNTAX_NUMBER, SYNTAX_STRING, TEXT, TEXT_FAINT, TEXT_MUTED,
 };
 use crate::highlight;
 use crate::source::Conflict;
@@ -1582,7 +1582,7 @@ fn decorate_rows(
                 editor,
                 cells.clone(),
                 focus.clone(),
-                breakout,
+                None,
             );
             rows.push(Row::Block {
                 lines: covered,
@@ -1599,7 +1599,7 @@ fn decorate_rows(
                 unreachable!();
             };
             let covered = (block.end_line - block.start_line + 1).min(line_count - line);
-            let widget = code_block_widget(block.start, code.clone(), mono, breakout);
+            let widget = code_block_widget(block.start, code.clone(), mono, None);
             rows.push(Row::Block {
                 lines: covered,
                 style: Some(Rc::new(Style::default().py(6.0_f32))),
@@ -2254,7 +2254,7 @@ fn embed_block_view(
     unlink: Option<EmbedUnlink>,
 ) -> View {
     if matches!(embed, EmbedRef::Interpreter { .. }) {
-        return interpreter_block_view(embed, state, source_text, resolver, breakout, unlink);
+        return interpreter_block_view(embed, state, source_text, resolver, None, unlink);
     }
     let EmbedState::Resolved(content) = state else {
         return unresolved_embed_view(embed, source_text, unlink);
@@ -2263,6 +2263,9 @@ fn embed_block_view(
     if content.kind == "attachment" {
         return attachment_block_view(embed, &content, resolver, breakout);
     }
+    // Only wide attachments break out of the 800px column; tables, code,
+    // embeds and Interpreter stay inside it like Elyx's editor column.
+    let breakout = None;
     // A fragment embed is read-only like depth 3: the preview shows the page
     // but offers no in-place editor, and its nested embeds fall back to links.
     let depth = if embed_has_fragment(embed) {
@@ -2711,7 +2714,7 @@ fn attachment_block_view(
             .justify_center()
             .px(8.0_f32)
             .rounded(6.0_f32)
-            .bg(rgba(0x0c0c0fbf))
+            .bg(SCRIM_POPOVER)
             .child(
                 text(chip_name.clone())
                     .font_family(mono.as_str())
@@ -2725,8 +2728,8 @@ fn attachment_block_view(
         .on_hover(move |value| hovered.set(value))
         .child(picture)
         .child(chip);
-    // An image wider than the 800px column breaks out like a table or embed.
-    // An image that fits the column stays inside it.
+    // An image wider than the 800px column breaks out into the free margin
+    // (attachments.elyx). An image that fits the column stays inside it.
     let wide = attachment.width.is_some_and(|width| width > 800);
     if wide {
         breakout_root(root, breakout).into_view()
