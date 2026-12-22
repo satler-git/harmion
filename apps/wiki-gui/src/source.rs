@@ -278,10 +278,30 @@ pub(crate) struct CacheFile {
     pub(crate) frecency: Vec<FrecencyEntry>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct SessionFile {
     pub(crate) tabs: Vec<SessionTab>,
     pub(crate) active: usize,
+    /// Every open window's tabs (design §3, text-buffer §8). Older cache files
+    /// omit it; `tabs`/`active` then describe the one window.
+    #[serde(default)]
+    pub(crate) windows: Vec<SessionWindow>,
+    /// Tabs closed in any window, oldest first, for `Ctrl+Shift+T`.
+    #[serde(default)]
+    pub(crate) closed_tabs: Vec<SessionClosedTab>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct SessionWindow {
+    pub(crate) tabs: Vec<SessionTab>,
+    pub(crate) active: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SessionClosedTab {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) kind: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
