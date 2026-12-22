@@ -31,8 +31,15 @@ use time::{Date, Month, OffsetDateTime, Weekday};
 const TOP_BAR_HEIGHT: f32 = 44.0;
 const BODY_WIDTH: f32 = 800.0;
 const BODY_PADDING: f32 = 24.0;
+/// The widest a breakout block grows past the column on each side. The mockup
+/// (`attachments.elyx`) puts a 960px block in the 800px column of a 1440px
+/// window, so 80px per side; a narrower window shrinks it to the free margin.
+const BREAKOUT_MAX: f32 = 80.0;
 const AUTOSAVE_DELAY_MS: u64 = 800;
 const MAX_RETRY_DELAY_MS: u64 = 8_000;
+/// How often a deferred external update checks whether the IME composition
+/// that postponed it has ended.
+const PREEDIT_SETTLE_MS: u64 = 50;
 /// The temporary home tab (design §6). The colon makes it impossible to
 /// collide with a ContentId (canonical ids are hex; fixtures use `p-...`).
 const HOME_TAB_ID: &str = "folio:home";
@@ -72,6 +79,20 @@ struct TitleChooser {
     source_id: String,
     /// The clicked link's location, for the "open this page from now on" edit.
     link: Option<LinkClick>,
+}
+
+/// The page waiting for delete confirmation.
+#[derive(Clone)]
+struct DeleteTarget {
+    id: String,
+    title: String,
+}
+
+/// A workspace read that arrived while the buffer's editor was composing. Its
+/// body replacement waits until the composition settles.
+struct PendingWorkspace {
+    workspace: Workspace,
+    reload: bool,
 }
 
 /// The editor handles of one embedded occurrence of a target. Each embed
@@ -151,6 +172,9 @@ struct DocumentBuffer {
     /// The reactive owner for this buffer's nodes, disposed when the buffer is
     /// released so a closed embed target does not leak signals and editors.
     owner: Cell<Option<Owner>>,
+    /// An external workspace update held back while this buffer's editor is in
+    /// an IME composition.
+    pending_workspace: RefCell<Option<PendingWorkspace>>,
 }
 
 impl DocumentBuffer {
@@ -184,6 +208,7 @@ impl DocumentBuffer {
             embed_views: RefCell::new(BTreeMap::new()),
             direct_embeds: RefCell::new(BTreeSet::new()),
             owner: Cell::new(None),
+            pending_workspace: RefCell::new(None),
         }
     }
 
@@ -220,6 +245,18 @@ impl DocumentBuffer {
         for editor in editors {
             editor.redecorate();
         }
+    }
+
+    /// Whether any editor bound to this buffer's text is composing.
+    fn in_preedit(&self) -> bool {
+        let mut editors = vec![self.editor];
+        {
+            let views = self.embed_views.borrow();
+            editors.extend(views.values().map(|view| view.editor));
+        }
+        editors
+            .into_iter()
+            .any(|editor| editor.with(|data| data.preedit.is_some()).unwrap_or(false))
     }
 }
 
@@ -299,6 +336,11 @@ pub(crate) struct FolioState {
     /// `Ctrl+I`: the page info popover is open and owns the keyboard.
     info_open: Signal<bool>,
     info_overlay: NodeRef,
+    /// The delete confirmation dialog and its target.
+    delete_open: Signal<bool>,
+    delete_target: Signal<Option<DeleteTarget>>,
+    delete_error: Signal<Option<String>>,
+    delete_overlay: NodeRef,
     /// `Ctrl+K`: the palette is open and owns the keyboard.
     palette_open: Signal<bool>,
     palette_query: Signal<String>,
@@ -364,6 +406,10 @@ impl FolioState {
             chooser_always: signal(false),
             info_open: signal(false),
             info_overlay: node_ref(),
+            delete_open: signal(false),
+            delete_target: signal(None),
+            delete_error: signal(None),
+            delete_overlay: node_ref(),
             home_sort: signal(HomeSort::Updated),
             palette_open: signal(false),
             palette_query: signal(String::new()),
@@ -788,6 +834,27 @@ impl FolioState {
     /// update without a second RPC.
     fn apply_workspace_to_buffer(&self, id: &str, workspace: Workspace) -> (String, String) {
         let buffer = self.buffer_for(id);
+        if buffer.in_preedit() {
+            // Replacing the bound text would tear down the IME composition in
+            // progress. Hold the whole read and install it once it settles.
+            let result = (
+                workspace.page.title.clone(),
+                workspace.page.content_type.clone(),
+            );
+            *buffer.pending_workspace.borrow_mut() = Some(PendingWorkspace {
+                workspace,
+                reload: false,
+            });
+            self.schedule_pending_workspace(id);
+            return result;
+        }
+        self.install_workspace(id, workspace, false)
+    }
+
+    /// Installs one workspace read into its buffer. `reload` runs the extra
+    /// follow-up a conflict reload needs (embeds, summaries and other tabs).
+    fn install_workspace(&self, id: &str, workspace: Workspace, reload: bool) -> (String, String) {
+        let buffer = self.buffer_for(id);
         let Workspace {
             page,
             links,
@@ -815,8 +882,43 @@ impl FolioState {
         // equals the saved body and does not dirty it.
         buffer.text.set(page.body.clone());
         self.update_tab_meta(id, &page.title, &page.content_type);
+        if reload {
+            self.embed_revs
+                .update(|revs| revs.insert(id.to_owned(), page.rev));
+            self.replace_summary(&page);
+            self.mark_other_buffers_stale(id);
+            self.rebuild_titles();
+            let buffers: Vec<Rc<DocumentBuffer>> =
+                self.buffers.borrow().values().cloned().collect();
+            for other in buffers {
+                other.redecorate_all();
+            }
+        }
         self.status.set(self.source.status());
         (page.title, page.content_type)
+    }
+
+    /// Waits for the composition to end, then installs the held workspace
+    /// read. Timers that outlive a released buffer stop quietly.
+    fn schedule_pending_workspace(&self, id: &str) {
+        let state = self.clone();
+        let id = id.to_owned();
+        set_timeout(Duration::from_millis(PREEDIT_SETTLE_MS), move || {
+            let Some(buffer) = state.buffer(&id) else {
+                return;
+            };
+            if buffer.in_preedit() {
+                state.schedule_pending_workspace(&id);
+                return;
+            }
+            let Some(pending) = buffer.pending_workspace.borrow_mut().take() else {
+                return;
+            };
+            state.install_workspace(&id, pending.workspace, pending.reload);
+            if pending.reload {
+                state.release_buffer_if_unused(&id);
+            }
+        });
     }
 
     fn on_buffer_change(&self, id: &str, text: &str) {
@@ -1110,11 +1212,11 @@ impl FolioState {
         let base = buffer.conflict_base_rev.get();
         match self.source.workspace(id) {
             Ok(workspace) => {
-                let page = workspace.page;
-                if page.rev <= base {
+                let rev = workspace.page.rev;
+                if rev <= base {
                     eprintln!(
                         "wiki-gui: reload after conflict for {id} returned revision {} (not newer than {base})",
-                        page.rev
+                        rev
                     );
                     buffer
                         .save_error
@@ -1122,39 +1224,22 @@ impl FolioState {
                     self.status.set(self.source.status());
                     return;
                 }
-                *buffer.saved_body.borrow_mut() = page.body.clone();
-                *buffer.saved_title.borrow_mut() = page.title.clone();
-                buffer.rev.set(page.rev);
-                buffer.dirty.set(false);
-                buffer.save_error.set(None);
-                buffer.load_error.set(None);
-                buffer.title_error.set(None);
-                buffer.title_draft.set(page.title.clone());
                 buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
-                buffer.conflict.set(None);
-                self.update_summary_counts(id, &workspace.links);
-                buffer.links.set(workspace.links);
-                buffer.outline.set(workspace.outline);
-                buffer.info.set(workspace.info);
-                buffer.loaded.set(true);
-                buffer.meta_stale.set(false);
-                // The saved body and clean flag are set first: the resulting
-                // on_change sees a clean buffer and does not dirty it.
-                buffer.text.set(page.body.clone());
-                self.update_tab_meta(id, &page.title, &page.content_type);
+                if buffer.in_preedit() {
+                    // Do not rewrite the body under an active composition; the
+                    // reloaded copy goes in once it settles.
+                    *buffer.pending_workspace.borrow_mut() = Some(PendingWorkspace {
+                        workspace,
+                        reload: true,
+                    });
+                    self.schedule_pending_workspace(id);
+                    self.status.set(self.source.status());
+                    return;
+                }
                 // Embeds of this page and the summary list must follow the
                 // reloaded revision; otherwise another tab keeps rendering the
                 // pre-conflict revision.
-                self.embed_revs
-                    .update(|revs| revs.insert(id.to_owned(), page.rev));
-                self.replace_summary(&page);
-                self.mark_other_buffers_stale(id);
-                self.rebuild_titles();
-                let buffers: Vec<Rc<DocumentBuffer>> =
-                    self.buffers.borrow().values().cloned().collect();
-                for other in buffers {
-                    other.redecorate_all();
-                }
+                self.install_workspace(id, workspace, true);
                 self.status.set(self.source.status());
                 self.release_buffer_if_unused(id);
             }
@@ -1558,9 +1643,6 @@ impl FolioState {
                 outline: 0,
             })
             .collect();
-        if tabs.is_empty() {
-            return;
-        }
         self.source.store_session(SessionFile {
             tabs,
             active: self.active_index(),
@@ -2239,6 +2321,146 @@ impl FolioState {
         self.focus_active_editor();
     }
 
+    /// Opens the delete confirmation for the active page from the info popup.
+    fn open_delete(&self) {
+        let Some(id) = self.active_id_untracked() else {
+            return;
+        };
+        if id == HOME_TAB_ID {
+            return;
+        }
+        let title = self
+            .tabs
+            .get_untracked()
+            .into_iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| tab.title)
+            .unwrap_or_default();
+        self.info_open.set(false);
+        self.delete_error.set(None);
+        self.delete_target.set(Some(DeleteTarget { id, title }));
+        self.delete_open.set(true);
+    }
+
+    fn close_delete(&self) {
+        self.delete_open.set(false);
+        self.delete_target.set(None);
+        self.delete_error.set(None);
+        self.focus_active_editor();
+    }
+
+    /// Confirms the delete: the server call decides, then the tab and the
+    /// summary go away. A failure keeps the dialog open with a short message.
+    fn confirm_delete(&self) {
+        let Some(target) = self.delete_target.get_untracked() else {
+            return;
+        };
+        let rev = self
+            .buffer(&target.id)
+            .map(|buffer| buffer.rev.get())
+            .unwrap_or(0);
+        match self.source.delete(&target.id, rev) {
+            Ok(()) => {
+                self.delete_open.set(false);
+                self.delete_target.set(None);
+                self.delete_error.set(None);
+                self.summaries
+                    .update(|items| items.retain(|item| item.id != target.id));
+                self.rebuild_titles();
+                // The page is gone: drop any pending autosave and never try to
+                // flush the deleted buffer back to the server.
+                if let Some(buffer) = self.buffer(&target.id) {
+                    buffer.dirty.set(false);
+                    buffer.conflict.set(None);
+                    buffer.save_error.set(None);
+                    buffer
+                        .schedule_token
+                        .set(buffer.schedule_token.get().wrapping_add(1));
+                }
+                self.remove_deleted_tab(&target.id);
+                self.release_buffer_if_unused(&target.id);
+                // Other open pages' link styling and link regions followed the
+                // deleted page's title and link graph.
+                self.mark_other_buffers_stale(&target.id);
+                self.refresh_open_meta();
+                let buffers: Vec<Rc<DocumentBuffer>> =
+                    self.buffers.borrow().values().cloned().collect();
+                for buffer in buffers {
+                    buffer.redecorate_all();
+                }
+                self.persist_session();
+                self.status.set(self.source.status());
+                self.focus_active_editor();
+            }
+            Err(error) => {
+                let message = if let Some(conflict) = error.conflict() {
+                    // The server holds a newer revision: move the buffer to it
+                    // so the next confirm is checked against the current page
+                    // instead of repeating the same 409 forever.
+                    if conflict.current_rev > 0 {
+                        if let Some(buffer) = self.buffer(&target.id) {
+                            buffer.rev.set(conflict.current_rev);
+                        }
+                    } else {
+                        self.refresh_revision(&target.id);
+                    }
+                    "ページが更新されました".to_owned()
+                } else {
+                    "削除できませんでした".to_owned()
+                };
+                self.delete_error.set(Some(message));
+                self.status.set(self.source.status());
+            }
+        }
+    }
+
+    /// Removes the deleted page's tab without flushing it and activates the
+    /// neighbour (or the empty view when it was the last tab).
+    fn remove_deleted_tab(&self, id: &str) {
+        let mut tabs = self.tabs.get_untracked();
+        let Some(index) = tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        let active = self.active_index();
+        tabs.remove(index);
+        // A deleted page must not stay reachable through another tab's back /
+        // forward history.
+        for tab in &mut tabs {
+            if !tab.history.iter().any(|entry| entry == id) {
+                continue;
+            }
+            let old_index = tab.history_index.min(tab.history.len().saturating_sub(1));
+            let removed_before = tab.history[..old_index]
+                .iter()
+                .filter(|entry| *entry == id)
+                .count();
+            tab.history.retain(|entry| entry != id);
+            if tab.history.is_empty() {
+                tab.history.push(tab.id.clone());
+                tab.history_index = 0;
+            } else {
+                tab.history_index = old_index
+                    .saturating_sub(removed_before)
+                    .min(tab.history.len() - 1);
+            }
+        }
+        let new_active = if tabs.is_empty() {
+            0
+        } else if index < active {
+            active - 1
+        } else {
+            active.min(tabs.len() - 1)
+        };
+        self.tabs.set(tabs);
+        self.active.set(new_active);
+        if let Some(next_id) = self.active_id_untracked()
+            && next_id != HOME_TAB_ID
+        {
+            let _ = self.ensure_buffer_loaded(&next_id);
+        }
+        self.prune_interpreter_reruns(&[id.to_owned()]);
+    }
+
     fn close_calendar(&self) {
         self.calendar_open.set(false);
         self.focus_active_editor();
@@ -2753,6 +2975,10 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .child(dyn_view({
             let state = state.clone();
             move || info_view(&state)
+        }))
+        .child(dyn_view({
+            let state = state.clone();
+            move || delete_view(&state)
         }));
     // Focus follows the active document. This is an effect rather than a
     // direct call in the switching event: a new tab's row and editor are
@@ -2815,6 +3041,13 @@ pub(crate) fn layout(state: &FolioState) -> Div {
     effect(move || {
         if info_focus_state.info_open.get() && info_focus_state.info_overlay.get().is_some() {
             info_focus_state.info_overlay.focus();
+        }
+    });
+    let delete_focus_state = state.clone();
+    effect(move || {
+        if delete_focus_state.delete_open.get() && delete_focus_state.delete_overlay.get().is_some()
+        {
+            delete_focus_state.delete_overlay.focus();
         }
     });
     root
@@ -3108,13 +3341,23 @@ fn document_row(state: &FolioState, id: &str) -> Div {
             }
         });
     let chrome = page_chrome(state, id);
-    let editor = editor_area(state, id, buffer.clone());
+    let breakout = signal(0.0_f32);
+    let resize_breakout = breakout;
+    let content = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .on_resized(move |width, _| {
+            let available = ((width - BODY_WIDTH) / 2.0 - BODY_PADDING).max(0.0);
+            let amount = available.min(BREAKOUT_MAX);
+            if (amount - resize_breakout.get_untracked()).abs() > 0.01 {
+                resize_breakout.set(amount);
+            }
+        });
+    let editor = editor_area(state, id, buffer.clone(), breakout);
     let links = link_section(state, buffer);
     row.child(
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
+        content
             .child(
                 div()
                     .w_full()
@@ -3367,7 +3610,12 @@ fn home_pages(state: &FolioState) -> Vec<Summary> {
     pages
 }
 
-fn editor_area(state: &FolioState, id: &str, buffer: Rc<DocumentBuffer>) -> Div {
+fn editor_area(
+    state: &FolioState,
+    id: &str,
+    buffer: Rc<DocumentBuffer>,
+    breakout: Signal<f32>,
+) -> Div {
     let change_state = state.clone();
     let change_id = id.to_owned();
     let resolver: Rc<dyn EmbedResolver> = Rc::new(FolioEmbedResolver {
@@ -3400,6 +3648,7 @@ fn editor_area(state: &FolioState, id: &str, buffer: Rc<DocumentBuffer>) -> Div 
             code: false,
             return_focus: None,
             caret_source_needs_focus: false,
+            breakout: Some(breakout),
         },
     )
     .read_only(false)
@@ -4543,6 +4792,32 @@ fn info_view(state: &FolioState) -> View {
         .gap(12.0_f32)
         .child(title)
         .child(close_button);
+    let delete_state = state.clone();
+    let delete_action = div()
+        .h(28.0_f32)
+        .px(8.0_f32)
+        .rounded(5.0_f32)
+        .flex()
+        .items_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Button).label("削除…"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            delete_state.open_delete();
+        })
+        .child(
+            text("削除…")
+                .font_family(sans())
+                .text_size(12.0_f32)
+                .text_color(TEXT_MUTED),
+        );
+    let delete_row = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .justify_start()
+        .child(delete_action);
     let panel = div()
         .w(480.0_f32)
         .bg(ELEVATED)
@@ -4554,7 +4829,8 @@ fn info_view(state: &FolioState) -> View {
         .gap(16.0_f32)
         .on_click(|event| event.stop_propagation())
         .child(header)
-        .child(content);
+        .child(content)
+        .child(delete_row);
     let view = div()
         .absolute()
         .left(0.0_f32)
@@ -4609,6 +4885,175 @@ fn info_field(label: &str, value: &str) -> Div {
                 .text_size(13.0_f32)
                 .text_color(TEXT),
         )
+}
+
+/// The delete confirmation (design.md §9): one warning icon, the target as a
+/// plain title (never an input), and a modal that owns the keyboard.
+fn delete_view(state: &FolioState) -> View {
+    if !state.delete_open.get() {
+        return div().into_view();
+    }
+    let Some(target) = state.delete_target.get() else {
+        return div().into_view();
+    };
+    let dismiss = state.clone();
+    let scrim_dismiss = state.clone();
+    let key_state = state.clone();
+    let close_state = state.clone();
+    let confirm_state = state.clone();
+    let overlay = state.delete_overlay;
+    let close_button = div()
+        .size(28.0_f32)
+        .rounded(6.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Button).label("閉じる"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            close_state.close_delete();
+        })
+        .child(icon(icons::CLOSE, 14.0_f32).text_color(TEXT_FAINT));
+    let header = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(8.0_f32)
+                .child(icon(icons::WARNING, 16.0_f32).text_color(DANGER))
+                .child(
+                    text("ページを削除")
+                        .font_family(sans())
+                        .text_size(16.0_f32)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT),
+                ),
+        )
+        .child(close_button);
+    let mut content = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(16.0_f32)
+        .child(header)
+        .child(
+            text(target.title)
+                .font_family(sans())
+                .text_size(15.0_f32)
+                .text_color(TEXT),
+        )
+        .child(
+            text("アプリ内では復元できません")
+                .font_family(sans())
+                .text_size(13.0_f32)
+                .text_color(DANGER),
+        );
+    if let Some(error) = state.delete_error.get() {
+        content = content.child(
+            text(error)
+                .font_family(sans())
+                .text_size(12.5_f32)
+                .text_color(DANGER),
+        );
+    }
+    let cancel = div()
+        .h(30.0_f32)
+        .px(14.0_f32)
+        .rounded(6.0_f32)
+        .border(1.0_f32)
+        .border_color(HAIRLINE_STRONG)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Button).label("キャンセル"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            dismiss.close_delete();
+        })
+        .child(
+            text("キャンセル")
+                .font_family(sans())
+                .text_size(13.0_f32)
+                .text_color(TEXT_MUTED),
+        );
+    let confirm = div()
+        .h(30.0_f32)
+        .px(14.0_f32)
+        .rounded(6.0_f32)
+        .bg(DANGER)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .access(|access| access.role(Role::Button).label("削除"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            confirm_state.confirm_delete();
+        })
+        .child(
+            text("削除")
+                .font_family(sans())
+                .text_size(13.0_f32)
+                .text_color(BG),
+        );
+    let buttons = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap(8.0_f32)
+        .child(cancel)
+        .child(confirm);
+    let panel = div()
+        .w(420.0_f32)
+        .bg(ELEVATED)
+        .rounded(12.0_f32)
+        .shadow_lg()
+        .p(20.0_f32)
+        .flex()
+        .flex_col()
+        .gap(16.0_f32)
+        .on_click(|event| event.stop_propagation())
+        .child(content)
+        .child(buttons);
+    let view = div()
+        .absolute()
+        .left(0.0_f32)
+        .right(0.0_f32)
+        .top(0.0_f32)
+        .bottom(0.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x0c0c0f80))
+        .node_ref(overlay)
+        .focusable()
+        .on_click(move |event| {
+            event.stop_propagation();
+            scrim_dismiss.close_delete();
+        })
+        .on_key_down(move |event| {
+            event.stop_propagation();
+            event.prevent_default();
+            if event.key == Key::Named(NamedKey::Escape) {
+                key_state.close_delete();
+            }
+        })
+        .child(panel)
+        .into_view();
+    overlay.focus();
+    view
 }
 
 /// The `Ctrl+K` palette (design.md §7 / D-54): one list, no section headings.
@@ -5128,6 +5573,11 @@ fn palette_handle_key(state: &FolioState, event: &KeyboardEvent) {
     // The palette owns the keyboard while open; typing still reaches the
     // input because only handled keys call `prevent_default`.
     event.stop_propagation();
+    // An active IME composition owns Escape, Enter and the navigation keys;
+    // the palette must not close or execute an item mid-composition.
+    if focused_editor_in_preedit() {
+        return;
+    }
     let primary = event.modifiers.primary();
     match &event.key {
         Key::Named(NamedKey::Escape) => {
@@ -5214,6 +5664,12 @@ fn calendar_handle_key(state: &FolioState, event: &KeyboardEvent) {
 }
 
 fn handle_key(state: &FolioState, event: &KeyboardEvent) {
+    // An IME composition owns its keys: Escape, Enter and the shell shortcuts
+    // must not cancel or steal the unfinished input. This covers every focused
+    // edit/editor (body, embed, table cell, title, palette input).
+    if focused_editor_in_preedit() {
+        return;
+    }
     // The palette and the calendar are modal: while either is open it owns the
     // keyboard and no shell shortcut fires behind it.
     let ctrl = event.modifiers.ctrl;
@@ -5267,6 +5723,13 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         }
         return;
     }
+    if state.delete_open.get_untracked() {
+        event.prevent_default();
+        if event.key == Key::Named(NamedKey::Escape) {
+            state.close_delete();
+        }
+        return;
+    }
     if primary && event.key.is_char('k') {
         event.prevent_default();
         state.open_palette();
@@ -5317,6 +5780,22 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     }
 }
 
+/// Whether the focused node is an edit/editor with an active IME composition.
+/// Inspecting the focused node itself covers the main body, embeds, table
+/// cells, the title field and the palette input alike.
+fn focused_editor_in_preedit() -> bool {
+    anti_webui::core::tree::with_doc(|document| {
+        let Some(node) = document.state.focused.and_then(|id| document.nodes.get(id)) else {
+            return false;
+        };
+        match &node.kind {
+            anti_webui::core::tree::NodeKind::Edit(edit) => edit.preedit.is_some(),
+            anti_webui::core::tree::NodeKind::Editor(editor) => editor.preedit.is_some(),
+            _ => false,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5343,6 +5822,7 @@ mod tests {
         workspaces: RefCell<BTreeMap<String, Workspace>>,
         saves: RefCell<Vec<(String, u64, String)>>,
         title_updates: RefCell<Vec<(String, u64, String)>>,
+        deletes: RefCell<Vec<(String, u64)>>,
         save_attempts: Cell<usize>,
         workspace_calls: Cell<usize>,
         search_calls: RefCell<Vec<String>>,
@@ -5359,6 +5839,8 @@ mod tests {
         fail_create: Cell<bool>,
         fail_title: Cell<bool>,
         conflict_title: Cell<bool>,
+        fail_delete: Cell<bool>,
+        conflict_delete: Cell<bool>,
         /// A body save answers 409 `revision_conflict` with the fields below.
         conflict_save: Cell<bool>,
         conflict_fields: RefCell<Vec<&'static str>>,
@@ -5420,6 +5902,7 @@ mod tests {
                 workspaces: RefCell::new(workspaces),
                 saves: RefCell::new(Vec::new()),
                 title_updates: RefCell::new(Vec::new()),
+                deletes: RefCell::new(Vec::new()),
                 save_attempts: Cell::new(0),
                 workspace_calls: Cell::new(0),
                 search_calls: RefCell::new(Vec::new()),
@@ -5436,6 +5919,8 @@ mod tests {
                 fail_create: Cell::new(false),
                 fail_title: Cell::new(false),
                 conflict_title: Cell::new(false),
+                fail_delete: Cell::new(false),
+                conflict_delete: Cell::new(false),
                 conflict_save: Cell::new(false),
                 conflict_fields: RefCell::new(vec!["body"]),
                 conflict_shape: Cell::new(ConflictShape::Store),
@@ -5726,6 +6211,63 @@ mod tests {
             Ok(content)
         }
 
+        fn delete(&self, id: &str, rev: u64) -> Result<(), SourceError> {
+            if self.fail_delete.get() {
+                self.status.set(Source::Offline);
+                return Err(SourceError::plain("offline delete"));
+            }
+            self.status.set(Source::Server);
+            let server_rev = self
+                .workspaces
+                .borrow()
+                .get(id)
+                .map(|workspace| workspace.page.rev)
+                .unwrap_or(0);
+            // `conflict_delete` models another client updating the page just
+            // before this delete; the real check is always against the rev the
+            // server holds, so a retry with the refreshed rev succeeds.
+            let forced = self.conflict_delete.get() && rev == server_rev;
+            let current_rev = if forced {
+                let next = server_rev + 1;
+                if let Some(workspace) = self.workspaces.borrow_mut().get_mut(id) {
+                    workspace.page.rev = next;
+                }
+                next
+            } else {
+                server_rev
+            };
+            if forced || rev != current_rev {
+                let data = if self.conflict_shape.get() == ConflictShape::NodeBare {
+                    json!({
+                        "type": "revision_conflict",
+                        "id": id,
+                        "field": {"type": "deletion"},
+                        "provided_rev": rev,
+                    })
+                } else {
+                    json!({
+                        "type": "revision_conflict",
+                        "id": id,
+                        "field": {"type": "deletion"},
+                        "provided_rev": rev,
+                        "current_rev": current_rev,
+                        "current_updated_label": "たった今",
+                    })
+                };
+                return Err(SourceError::from_rpc_error(&json!({
+                    "code": 409,
+                    "message": "revision conflict",
+                    "data": data,
+                })));
+            }
+            self.deletes.borrow_mut().push((id.to_owned(), rev));
+            self.summaries
+                .borrow_mut()
+                .retain(|summary| summary.id != id);
+            self.workspaces.borrow_mut().remove(id);
+            Ok(())
+        }
+
         fn provider_call(
             &self,
             provider: &str,
@@ -5806,6 +6348,15 @@ mod tests {
 
     fn advance_ui(ui: &mut Ui, millis: u64) {
         ui.tick(std::time::Instant::now() + std::time::Duration::from_millis(millis));
+        ui.update();
+    }
+
+    fn ime_preedit(ui: &mut Ui, text: Option<&str>) {
+        ui.handle_event(WindowEvent::Ime(ImeUpdate {
+            preedit: text.map(|text| (text.to_owned(), None)),
+            commit: None,
+            delete_surrounding: None,
+        }));
         ui.update();
     }
 
@@ -11260,6 +11811,903 @@ mod tests {
                 .keys()
                 .all(|key| !key.starts_with("p1\0")),
             "closing the tab drops its rerun counters"
+        );
+    }
+
+    #[test]
+    fn ime_preedit_keeps_the_settled_decorations_until_it_ends() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[Two]]\n")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        assert!(
+            visible_text().contains("参照不可"),
+            "the unresolved embed starts as its quiet placeholder: {}",
+            visible_text()
+        );
+        ui.handle_event(WindowEvent::Ime(ImeUpdate {
+            preedit: Some(("にほ".into(), None)),
+            commit: None,
+            delete_surrounding: None,
+        }));
+        ui.update();
+        assert!(
+            buffer_of(&state, "p1")
+                .editor
+                .with(|data| data.preedit.is_some())
+                .unwrap_or(false),
+            "the editor is composing"
+        );
+
+        source
+            .create_page("Two", "referenced")
+            .expect("the target page is created elsewhere");
+        state.refresh_summaries();
+        ui.update();
+        assert!(
+            visible_text().contains("参照不可"),
+            "the composition keeps the previous decoration: {}",
+            visible_text()
+        );
+        assert!(
+            !visible_text().contains("referenced"),
+            "no widget switch happens during composition: {}",
+            visible_text()
+        );
+
+        ui.handle_event(WindowEvent::Ime(ImeUpdate {
+            preedit: None,
+            commit: None,
+            delete_surrounding: None,
+        }));
+        ui.update();
+        assert!(
+            visible_text().contains("referenced"),
+            "the settled decoration reappears once composition ends: {}",
+            visible_text()
+        );
+        assert!(!visible_text().contains("参照不可"));
+    }
+
+    #[test]
+    fn preedit_keys_are_not_taken_by_the_shell_or_embed_escape() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "referenced"),
+            ("p3", "Three", "third"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        state.open("p3", "Three", "page", true);
+        ui.update();
+        let p1 = buffer_of(&state, "p1");
+        let p2 = buffer_of(&state, "p2");
+        let view = embed_view_of(&p2);
+        let body_node = with_doc(|document| {
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && text.text.contains("referenced")
+                {
+                    return Some(id);
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            None
+        })
+        .expect("the embedded body line is drawn");
+        click_node(&mut ui, body_node);
+        assert_eq!(focused_node(), view.host.get());
+        ui.handle_event(WindowEvent::Ime(ImeUpdate {
+            preedit: Some(("にほ".into(), None)),
+            commit: None,
+            delete_surrounding: None,
+        }));
+        ui.update();
+        assert!(
+            view.editor
+                .with(|data| data.preedit.is_some())
+                .unwrap_or(false),
+            "the embedded editor is composing"
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            view.host.get(),
+            "Escape must not leave the embed while composing"
+        );
+        shortcut_with(&mut ui, "w", Modifiers::PRIMARY);
+        assert_eq!(
+            state.tabs.get_untracked().len(),
+            2,
+            "Ctrl+W must not close a tab while composing"
+        );
+        ui.handle_event(WindowEvent::Ime(ImeUpdate {
+            preedit: None,
+            commit: Some("確定".into()),
+            delete_surrounding: None,
+        }));
+        ui.update();
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            p1.host.get(),
+            "Escape returns to the host once composition ends"
+        );
+        shortcut_with(&mut ui, "w", Modifiers::PRIMARY);
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+    }
+
+    #[test]
+    fn deleting_a_page_confirms_then_closes_its_tab_and_saves_the_session() {
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "alpha body"),
+            ("p2", "Beta", "beta body"),
+            ("p3", "Gamma", "gamma body"),
+        ]);
+        let state = FolioState::new(source.clone(), false);
+        state.open("p2", "Beta", "page", true);
+        state.open("p3", "Gamma", "page", true);
+        state.switch_to_id("p2");
+        let mut ui = mount(state.clone());
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+
+        shortcut(&mut ui, "i");
+        ui.update();
+        assert!(state.info_open.get_untracked());
+        click_text_action(&mut ui, "削除…");
+        ui.update();
+        assert!(state.delete_open.get_untracked());
+        assert!(!state.info_open.get_untracked());
+        assert_eq!(focused_node(), state.delete_overlay.get());
+        let text = visible_text();
+        assert!(text.contains("ページを削除"), "{text}");
+        assert!(
+            text.contains("Beta"),
+            "the target title is plain text: {text}"
+        );
+        assert!(text.contains("アプリ内では復元できません"), "{text}");
+        assert!(text.contains("キャンセル"), "{text}");
+        assert!(text.contains("削除"), "{text}");
+
+        type_text(&mut ui, "X");
+        shortcut_with(&mut ui, "w", Modifiers::PRIMARY);
+        assert_eq!(
+            buffer_of(&state, "p2").text.get_untracked(),
+            "beta body",
+            "keys behind the dialog do not edit the body"
+        );
+        assert_eq!(
+            state.tabs.get_untracked().len(),
+            3,
+            "keys behind the dialog do not close a tab"
+        );
+        press_named(&mut ui, NamedKey::Tab, Modifiers::default());
+        assert_eq!(focused_node(), state.delete_overlay.get());
+
+        click_text_action(&mut ui, "削除");
+        ui.update();
+        assert!(!state.delete_open.get_untracked());
+        assert_eq!(source.deletes.borrow().as_slice(), &[("p2".to_owned(), 1)]);
+        let tabs: Vec<String> = state
+            .tabs
+            .get_untracked()
+            .into_iter()
+            .map(|tab| tab.id)
+            .collect();
+        assert_eq!(tabs, vec!["p1".to_owned(), "p3".to_owned()]);
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p3"),
+            "the neighbour tab becomes active"
+        );
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .all(|summary| summary.id != "p2"),
+            "the deleted page leaves the summaries"
+        );
+        assert!(
+            state.buffer("p2").is_none(),
+            "the deleted buffer is released without flushing"
+        );
+        assert_eq!(focused_node(), buffer_of(&state, "p3").host.get());
+        let session = source.session.borrow().clone().expect("session saved");
+        let saved: Vec<String> = session.tabs.into_iter().map(|tab| tab.id).collect();
+        assert_eq!(saved, vec!["p1".to_owned(), "p3".to_owned()]);
+        assert_eq!(session.active, 1);
+    }
+
+    #[test]
+    fn cancelling_or_escaping_the_delete_dialog_keeps_the_page_and_restores_focus() {
+        let source = FakeSource::new(&[("p1", "Alpha", "alpha body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let editor = buffer_of(&state, "p1").host;
+
+        shortcut(&mut ui, "i");
+        click_text_action(&mut ui, "削除…");
+        ui.update();
+        assert!(state.delete_open.get_untracked());
+        click_text_action(&mut ui, "キャンセル");
+        ui.update();
+        assert!(!state.delete_open.get_untracked());
+        assert!(source.deletes.borrow().is_empty());
+        assert_eq!(focused_node(), editor.get());
+
+        shortcut(&mut ui, "i");
+        click_text_action(&mut ui, "削除…");
+        ui.update();
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(!state.delete_open.get_untracked());
+        assert!(source.deletes.borrow().is_empty());
+        assert_eq!(focused_node(), editor.get());
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+
+        shortcut(&mut ui, "i");
+        click_text_action(&mut ui, "削除…");
+        ui.update();
+        click_point(&mut ui, PointF::new(4.0, 4.0));
+        assert!(!state.delete_open.get_untracked());
+        assert_eq!(focused_node(), editor.get());
+    }
+
+    #[test]
+    fn a_failed_delete_keeps_the_dialog_open_with_a_short_message() {
+        let source = FakeSource::new(&[("p1", "Alpha", "alpha body")]);
+        let state = FolioState::new(source.clone(), false);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "i");
+        click_text_action(&mut ui, "削除…");
+        ui.update();
+
+        source.fail_delete.set(true);
+        click_text_action(&mut ui, "削除");
+        ui.update();
+        assert!(state.delete_open.get_untracked());
+        assert!(visible_text().contains("削除できませんでした"));
+        assert_eq!(
+            state.status.get_untracked(),
+            Source::Offline,
+            "a transport failure reaches the shell's status signal"
+        );
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == "p1")
+        );
+
+        source.fail_delete.set(false);
+        source.conflict_delete.set(true);
+        click_text_action(&mut ui, "削除");
+        ui.update();
+        assert!(state.delete_open.get_untracked());
+        assert!(visible_text().contains("ページが更新されました"));
+        assert_eq!(
+            state.status.get_untracked(),
+            Source::Server,
+            "the server's 409 also updates the status signal"
+        );
+        assert_eq!(
+            buffer_of(&state, "p1").rev.get(),
+            2,
+            "the conflict's current_rev is adopted for the retry"
+        );
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        assert!(source.deletes.borrow().is_empty());
+
+        source.conflict_delete.set(false);
+        click_text_action(&mut ui, "削除");
+        ui.update();
+        assert!(!state.delete_open.get_untracked());
+        assert_eq!(source.deletes.borrow().as_slice(), &[("p1".to_owned(), 2)]);
+        assert_eq!(state.status.get_untracked(), Source::Server);
+        assert!(state.tabs.get_untracked().is_empty());
+        let session = source.session.borrow().clone().expect("session saved");
+        assert!(
+            session.tabs.is_empty(),
+            "the deleted last tab is not restored"
+        );
+    }
+
+    #[test]
+    fn wide_blocks_break_out_of_the_column_within_the_window_margin() {
+        let body = "intro\n\n| cellA | cellB |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn x() {}\n```\n\n![[id:p2]]\n";
+        let source = FakeSource::new(&[("p1", "One", body), ("p2", "Two", "referenced")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale(120),
+        });
+        ui.update();
+
+        let find = |wanted: &str| -> Option<NodeId> {
+            with_doc(|document| {
+                let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(text) = &document.nodes[id].kind
+                        && text.text.trim_end() == wanted
+                    {
+                        return Some(id);
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                None
+            })
+        };
+        let text_rect = |wanted: &str| {
+            let node = find(wanted).unwrap_or_else(|| panic!("missing {wanted:?}"));
+            with_doc(|document| document.window_rect(node).expect("laid out"))
+        };
+        let ancestor_with_bg = |wanted: &str, color: Color| {
+            let node = find(wanted).unwrap_or_else(|| panic!("missing {wanted:?}"));
+            with_doc(|document| {
+                let mut id = node;
+                loop {
+                    if document.nodes[id].computed.background == color {
+                        return document.window_rect(id).expect("laid out");
+                    }
+                    id = document.nodes[id]
+                        .parent
+                        .unwrap_or_else(|| panic!("no ancestor with {color:?}"));
+                }
+            })
+        };
+
+        let column_left = text_rect("intro").x;
+        let code = ancestor_with_bg("fn x() {}", CODE_BG);
+        let cell = buffer_of(&state, "p1")
+            .cells
+            .borrow()
+            .first()
+            .and_then(|reference| reference.get())
+            .expect("the first table cell");
+        let table = with_doc(|document| {
+            let mut id = cell;
+            loop {
+                if document.nodes[id].computed.background == HAIRLINE {
+                    return document.window_rect(id).expect("laid out");
+                }
+                id = document.nodes[id]
+                    .parent
+                    .expect("the table grid is an ancestor");
+            }
+        });
+        let embed_cap = ancestor_with_bg("Two", SURFACE_RAISED);
+        for (name, rect) in [("code", code), ("table", table), ("embed", embed_cap)] {
+            assert_eq!(
+                rect.x,
+                column_left - 80,
+                "{name} extends 80px past the column left"
+            );
+            assert_eq!(rect.width, 960, "{name} is 800 + 2*80 wide");
+        }
+        let code_text = find("fn x() {}").expect("the code line is drawn");
+        let code_line = with_doc(|document| {
+            let parent = document.nodes[code_text].parent.expect("the code row");
+            document.window_rect(parent).expect("laid out")
+        });
+        assert_eq!(
+            code_line.x,
+            column_left + 16,
+            "the code line stays on the column left padding"
+        );
+        let cell_padding = with_doc(|document| document.nodes[cell].computed.padding_left);
+        assert_eq!(
+            cell_padding,
+            (column_left - table.x) as f32 + 10.0,
+            "the first table cell's inner padding absorbs the breakout"
+        );
+        assert_eq!(
+            text_rect("Two").x,
+            column_left + 40,
+            "the embed title keeps its column offset"
+        );
+
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(900, 900),
+            scale: Scale(120),
+        });
+        ui.update();
+        let column_left = text_rect("intro").x;
+        let code = ancestor_with_bg("fn x() {}", CODE_BG);
+        let breakout = column_left - code.x;
+        assert!(
+            breakout > 0 && breakout < 80,
+            "the breakout shrinks to the available margin: {breakout}"
+        );
+        assert_eq!(code.width, 800 + 2 * breakout);
+        let code_text = find("fn x() {}").expect("the code line is drawn");
+        let code_line = with_doc(|document| {
+            let parent = document.nodes[code_text].parent.expect("the code row");
+            document.window_rect(parent).expect("laid out")
+        });
+        assert_eq!(
+            code_line.x,
+            column_left + 16,
+            "the code line still lines up with the column at a narrow width"
+        );
+    }
+
+    #[test]
+    fn a_delete_conflict_adopts_the_current_rev_and_the_retry_succeeds() {
+        let source = FakeSource::new(&[("p1", "Alpha", "alpha body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "i");
+        click_text_action(&mut ui, "削除…");
+        ui.update();
+
+        source.external_save("p1", "changed elsewhere");
+        click_text_action(&mut ui, "削除");
+        ui.update();
+        assert!(state.delete_open.get_untracked());
+        assert!(visible_text().contains("ページが更新されました"));
+        assert_eq!(
+            buffer_of(&state, "p1").rev.get(),
+            2,
+            "the buffer adopts conflict.current_rev"
+        );
+        assert!(source.deletes.borrow().is_empty());
+
+        click_text_action(&mut ui, "削除");
+        ui.update();
+        assert!(!state.delete_open.get_untracked());
+        assert_eq!(source.deletes.borrow().as_slice(), &[("p1".to_owned(), 2)]);
+        assert!(state.tabs.get_untracked().is_empty());
+    }
+
+    #[test]
+    fn a_delete_conflict_without_current_rev_reloads_the_workspace_revision() {
+        let source = FakeSource::new(&[("p1", "Alpha", "alpha body")]);
+        source.conflict_shape.set(ConflictShape::NodeBare);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "i");
+        click_text_action(&mut ui, "削除…");
+        ui.update();
+
+        source.external_save("p1", "changed elsewhere");
+        click_text_action(&mut ui, "削除");
+        ui.update();
+        assert!(state.delete_open.get_untracked());
+        assert!(visible_text().contains("ページが更新されました"));
+        assert_eq!(
+            buffer_of(&state, "p1").rev.get(),
+            2,
+            "without a current_rev the workspace read supplies it"
+        );
+        assert!(source.deletes.borrow().is_empty());
+
+        click_text_action(&mut ui, "削除");
+        ui.update();
+        assert!(!state.delete_open.get_untracked());
+        assert_eq!(source.deletes.borrow().as_slice(), &[("p1".to_owned(), 2)]);
+    }
+
+    #[test]
+    fn deleting_a_dirty_page_cancels_its_pending_autosave() {
+        let source = FakeSource::new(&[("p1", "Alpha", "alpha body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        p1.text.set("edited".to_owned());
+        state.on_buffer_change("p1", "edited");
+        assert!(p1.dirty.get());
+
+        shortcut(&mut ui, "i");
+        click_text_action(&mut ui, "削除…");
+        ui.update();
+        click_text_action(&mut ui, "削除");
+        ui.update();
+        assert!(!state.delete_open.get_untracked());
+        assert!(state.buffer("p1").is_none());
+        assert_eq!(source.deletes.borrow().as_slice(), &[("p1".to_owned(), 1)]);
+
+        advance_ui(&mut ui, AUTOSAVE_DELAY_MS * 2);
+        assert!(source.saves.borrow().is_empty());
+        assert_eq!(
+            source.save_attempts.get(),
+            0,
+            "the deleted page's scheduled autosave never reaches the source"
+        );
+    }
+
+    #[test]
+    fn deleting_a_page_redecorates_and_refreshes_other_open_pages() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n[[Two]]\n"),
+            ("p2", "Two", "two body"),
+            ("p3", "Three", "three body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        state.open("p2", "Two", "page", true);
+        let mut ui = mount(state.clone());
+        let link_color = || {
+            let host = buffer_of(&state, "p1").host.get().expect("p1 editor");
+            with_doc(|document| {
+                let mut stack = vec![host];
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(text) = &document.nodes[id].kind
+                        && text.text.trim() == "Two"
+                    {
+                        if let Some(rich) = &text.rich
+                            && let Some(color) = rich.spans.iter().find_map(|span| span.style.color)
+                        {
+                            return color;
+                        }
+                        return document.nodes[id].computed.color;
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                panic!("the body link text is drawn");
+            })
+        };
+        assert_eq!(
+            link_color(),
+            ACCENT,
+            "the link starts resolved against the summary titles"
+        );
+
+        state.switch_to_id("p2");
+        ui.update();
+        let p3 = source.summary("p3");
+        source.set_links(
+            "p1",
+            Links {
+                outgoing: vec![p3],
+                ..Links::default()
+            },
+        );
+        shortcut(&mut ui, "i");
+        click_text_action(&mut ui, "削除…");
+        ui.update();
+        click_text_action(&mut ui, "削除");
+        ui.update();
+
+        assert_eq!(
+            link_color(),
+            MISSING,
+            "the remaining tab redecorates after the title disappears"
+        );
+        let p1 = buffer_of(&state, "p1");
+        let outgoing: Vec<String> = p1
+            .links
+            .get_untracked()
+            .outgoing
+            .into_iter()
+            .map(|summary| summary.id)
+            .collect();
+        assert_eq!(outgoing, vec!["p3".to_owned()]);
+        assert!(
+            visible_text().contains("Three"),
+            "the other page's link region refreshes: {}",
+            visible_text()
+        );
+    }
+
+    #[test]
+    fn deleting_a_page_removes_it_from_other_tabs_history() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "one"),
+            ("p2", "Two", "two"),
+            ("p3", "Three", "three"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        state.open_page("p2", "Two", "page");
+        state.open_page("p3", "Three", "page");
+        state.open("p2", "Two", "page", true);
+        state.switch_to_id("p2");
+        ui.update();
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+
+        shortcut(&mut ui, "i");
+        click_text_action(&mut ui, "削除…");
+        ui.update();
+        click_text_action(&mut ui, "削除");
+        ui.update();
+        let tabs = state.tabs.get_untracked();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, "p3");
+        assert_eq!(
+            tabs[0].history,
+            vec!["p1".to_owned(), "p3".to_owned()],
+            "the deleted id is dropped from the surviving history"
+        );
+        assert_eq!(tabs[0].history_index, 1);
+
+        state.back();
+        ui.update();
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p1"),
+            "back skips the deleted page"
+        );
+    }
+
+    #[test]
+    fn preedit_in_a_table_cell_blocks_shell_shortcuts_and_escape() {
+        let body = "| cellA | cellB |\n| --- | --- |\n| 1 | 2 |\n";
+        let source = FakeSource::new(&[("p1", "One", body), ("p2", "Two", "two")]);
+        let state = FolioState::new(source.clone(), true);
+        state.open("p2", "Two", "page", true);
+        let mut ui = mount(state.clone());
+        let cell = buffer_of(&state, "p1").cells.borrow()[0]
+            .get()
+            .expect("the cell input is mounted");
+        click_node(&mut ui, cell);
+        assert_eq!(focused_node(), Some(cell));
+        ime_preedit(&mut ui, Some("にほ"));
+        assert!(
+            with_doc(|document| matches!(
+                &document.nodes[cell].kind,
+                NodeKind::Edit(edit) if edit.preedit.is_some()
+            )),
+            "the table cell input is composing"
+        );
+
+        shortcut_with(&mut ui, "w", Modifiers::PRIMARY);
+        assert_eq!(
+            state.tabs.get_untracked().len(),
+            2,
+            "Ctrl+W must not close a tab while a cell is composing"
+        );
+        shortcut(&mut ui, "i");
+        assert!(
+            !state.info_open.get_untracked(),
+            "Ctrl+I must not open info while a cell is composing"
+        );
+        shortcut(&mut ui, "k");
+        assert!(
+            !state.palette_open.get_untracked(),
+            "Ctrl+K must not open the palette while a cell is composing"
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            Some(cell),
+            "Escape must not leave the cell while composing"
+        );
+        assert_eq!(
+            buffer_of(&state, "p1").text.get_untracked(),
+            body,
+            "the unfinished cell composition is not committed"
+        );
+
+        ime_preedit(&mut ui, None);
+        shortcut_with(&mut ui, "w", Modifiers::PRIMARY);
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+    }
+
+    #[test]
+    fn preedit_in_the_title_field_blocks_shell_shortcuts() {
+        let source = FakeSource::new(&[("p1", "One", "body"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source.clone(), true);
+        state.open("p2", "Two", "page", true);
+        let mut ui = mount(state.clone());
+        let title = find_edit_node("One").expect("the title input is drawn");
+        with_doc(|document| document.pending_focus = Some(Some(title)));
+        ui.update();
+        assert_eq!(focused_node(), Some(title));
+        ime_preedit(&mut ui, Some("にほ"));
+        assert!(with_doc(|document| matches!(
+            &document.nodes[title].kind,
+            NodeKind::Edit(edit) if edit.preedit.is_some()
+        )));
+
+        shortcut_with(&mut ui, "w", Modifiers::PRIMARY);
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+        shortcut(&mut ui, "i");
+        assert!(!state.info_open.get_untracked());
+        shortcut(&mut ui, "k");
+        assert!(!state.palette_open.get_untracked());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert_eq!(focused_node(), Some(title));
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+    }
+
+    #[test]
+    fn preedit_in_the_palette_blocks_escape_and_shell_shortcuts() {
+        let source = FakeSource::new(&[("p1", "One", "body"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source.clone(), true);
+        state.open("p2", "Two", "page", true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        ui.update();
+        assert!(state.palette_open.get_untracked());
+        state.palette_input.focus();
+        ui.update();
+        let input = state.palette_input.get().expect("the palette input");
+        assert_eq!(focused_node(), Some(input));
+        ime_preedit(&mut ui, Some("にほ"));
+        assert!(with_doc(|document| matches!(
+            &document.nodes[input].kind,
+            NodeKind::Edit(edit) if edit.preedit.is_some()
+        )));
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(
+            state.palette_open.get_untracked(),
+            "Escape must not close the palette while composing"
+        );
+        shortcut_with(&mut ui, "w", Modifiers::PRIMARY);
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+
+        ime_preedit(&mut ui, None);
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(!state.palette_open.get_untracked());
+    }
+
+    #[test]
+    fn an_external_workspace_update_waits_for_the_ime_composition() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "old body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        state.open("p2", "Two", "page", true);
+        let mut ui = mount(state.clone());
+        state.switch_to_id("p2");
+        ui.update();
+        let p2 = buffer_of(&state, "p2");
+        p2.host.focus();
+        ui.update();
+        assert_eq!(focused_node(), p2.host.get());
+        ime_preedit(&mut ui, Some("にほ"));
+        assert!(p2.in_preedit(), "the target buffer is composing");
+
+        source.external_save("p2", "new body");
+        let workspace = source.workspace("p2").expect("the updated workspace");
+        state.apply_workspace_to_buffer("p2", workspace);
+        ui.update();
+        assert_eq!(
+            p2.text.get_untracked(),
+            "old body",
+            "the body is not replaced under the composition"
+        );
+        assert_eq!(p2.rev.get(), 1);
+
+        ime_preedit(&mut ui, None);
+        advance_ui(&mut ui, PREEDIT_SETTLE_MS);
+        assert_eq!(p2.text.get_untracked(), "new body");
+        assert_eq!(p2.rev.get(), 2);
+        assert!(!p2.dirty.get());
+    }
+
+    #[test]
+    fn a_conflict_reload_waits_for_the_ime_composition() {
+        let source = FakeSource::new(&[("p1", "One", "old body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        p1.host.focus();
+        ui.update();
+        assert_eq!(focused_node(), p1.host.get());
+        ime_preedit(&mut ui, Some("にほ"));
+        assert!(p1.in_preedit());
+
+        source.external_save("p1", "new body");
+        p1.conflict_base_rev.set(1);
+        state.reload_document("p1");
+        ui.update();
+        assert_eq!(
+            p1.text.get_untracked(),
+            "old body",
+            "the reloaded body is not installed under the composition"
+        );
+        assert_eq!(p1.rev.get(), 1);
+
+        ime_preedit(&mut ui, None);
+        advance_ui(&mut ui, PREEDIT_SETTLE_MS);
+        assert_eq!(p1.text.get_untracked(), "new body");
+        assert_eq!(p1.rev.get(), 2);
+        assert_eq!(state.embed_revs.get_untracked().get("p1"), Some(&2));
+    }
+
+    #[test]
+    fn a_narrow_window_keeps_wide_blocks_in_the_column_and_cells_clickable() {
+        let body = "intro\n\n| cellA | cellB |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn x() {}\n```\n\n![[id:p2]]\n";
+        let source = FakeSource::new(&[("p1", "One", body), ("p2", "Two", "referenced")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(800, 900),
+            scale: Scale(120),
+        });
+        ui.update();
+
+        let find = |wanted: &str| -> Option<NodeId> {
+            with_doc(|document| {
+                let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(text) = &document.nodes[id].kind
+                        && text.text.trim_end() == wanted
+                    {
+                        return Some(id);
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                None
+            })
+        };
+        let text_rect = |wanted: &str| {
+            let node = find(wanted).unwrap_or_else(|| panic!("missing {wanted:?}"));
+            with_doc(|document| document.window_rect(node).expect("laid out"))
+        };
+        let ancestor_with_bg = |wanted: &str, color: Color| {
+            let node = find(wanted).unwrap_or_else(|| panic!("missing {wanted:?}"));
+            with_doc(|document| {
+                let mut id = node;
+                loop {
+                    if document.nodes[id].computed.background == color {
+                        return document.window_rect(id).expect("laid out");
+                    }
+                    id = document.nodes[id]
+                        .parent
+                        .unwrap_or_else(|| panic!("no ancestor with {color:?}"));
+                }
+            })
+        };
+
+        let column_left = text_rect("intro").x;
+        let host = buffer_of(&state, "p1").host.get().expect("p1 editor");
+        let column_width =
+            with_doc(|document| document.window_rect(host).expect("editor laid out").width);
+        let code = ancestor_with_bg("fn x() {}", CODE_BG);
+        assert_eq!(code.x, column_left);
+        assert_eq!(
+            code.width, column_width,
+            "no breakout room at 800px: the block stays inside the column"
+        );
+        let cell = buffer_of(&state, "p1").cells.borrow()[0]
+            .get()
+            .expect("the cell input is mounted");
+        let table = with_doc(|document| {
+            let mut id = cell;
+            loop {
+                if document.nodes[id].computed.background == HAIRLINE {
+                    return document.window_rect(id).expect("laid out");
+                }
+                id = document.nodes[id]
+                    .parent
+                    .expect("the table grid is an ancestor");
+            }
+        });
+        assert_eq!(table.x, column_left);
+        assert_eq!(table.width, column_width);
+        let embed_cap = ancestor_with_bg("Two", SURFACE_RAISED);
+        assert_eq!(embed_cap.x, column_left);
+        assert_eq!(embed_cap.width, column_width);
+
+        let rect = with_doc(|document| document.window_rect(cell).expect("cell laid out"));
+        click_point(
+            &mut ui,
+            PointF::new(
+                rect.x as f32 + 2.0,
+                rect.y as f32 + rect.height as f32 / 2.0,
+            ),
+        );
+        assert_eq!(
+            focused_node(),
+            Some(cell),
+            "the first cell takes a click in its padding"
+        );
+        type_text(&mut ui, "x");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert!(
+            buffer_of(&state, "p1")
+                .text
+                .get_untracked()
+                .contains("| xcellA | cellB |"),
+            "editing the clicked cell commits to the body"
         );
     }
 }
