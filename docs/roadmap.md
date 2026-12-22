@@ -54,7 +54,7 @@
 | D-39 | ナビゲーション | ページ中心。Android は[タブと下部操作](apps/folio/android-navigation-and-editor.md)を採用。左からのドロワー。ホーム（一覧）は持つ | ホームで一覧できる画面は残す。すべてのページはドロワーの奥 |
 | D-40 | 2-hop | 件数制限なし。共通リンク数で重み付け | 関連はページ本文の下に、スクロールで見える位置に置く。Android は D-47 でリンクパネルに移した |
 | D-41 | テンプレートの用途 | デイリー以外にもテンプレートを作れる。デイリーに使うテンプレートを指定できる | テンプレートはページとして持つ（[daily-note.md](apps/folio/daily-note.md)） |
-| D-42 | 競合の解決 UI | 基盤（Android ノード・管理画面）を充実させ、アプリでは作らない | 解決はノードアプリの競合画面で行い、Folio は「解決」から開く。ノードアプリ側の画面を強化する（C-11）。本文はどれもテキストなので、アプリごとの解決画面は不要（[android-design.md](apps/folio/android-design.md)） |
+| D-42 | 競合の解決 UI | 基盤（Android ノード・管理画面）を充実させ、アプリでは作らない | 解決はノードアプリの競合画面で行い、Android の Folio と Mote は「解決」から開く。ノードアプリ側の画面を強化する（C-11）。本文はどれもテキストなので、アプリごとの解決画面は不要（[android-design.md](apps/folio/android-design.md)）。Folio Desktop は検出と下書きレベルの2操作（読み直す／この端末の下書きで上書き）だけを行い、フィールド単位の解決はしない。Linux にはノードアプリの入口が無いため、Desktop からの競合画面への誘導は未実装（[記録](records/2026-12-22-folio-desktop-conflicts.md)） |
 | D-43 | オフライン | SDK が共通の購読・オフラインキャッシュ API を提供し、各アプリはそれを使う | ノードが落ちていても読み書きを続ける。読み取りキャッシュは Rust SDK の永続化と Android SDK の保存先・認可主体の受け渡しで実装し、Mote は SDK を使う。未送信操作の永続化は未実装。2026-11-30 改訂 |
 | D-44 | 意味検索 | 後回しにする。全文検索を先に完成させ、試作の結果で判断する | C-10 は全文検索のみ（[search.md](core/search.md)） |
 | D-45 | OAuth refresh の再送 | 消費から120秒以内の再送は応答喪失からの再試行として扱い、同じ系列で新しい組を発行する。120秒を超えた再利用は系列を失効させる | HUD の定期 refresh がノード再起動中に応答を取りこぼし、再試行が再利用と判定されて再認証になる事故を防ぐ。盗難検知は最大120秒遅れる（[app-api.md](core/app-api.md#6-oauthとローカル構成)） |
@@ -211,7 +211,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 | C-8 | 複数 Content のバッチ受理（原子性） | L | D-18 | [実装契約と受け入れ条件](core/app-api.md#一括保存)。**全却下**（1件でも競合・権限違反なら何も書かない）。保証はローカル原子性のみ。protocol / node / store / SDK / 仕様 §3.2 と §5.3 の改訂を含む。W-10 の前提。受付ノードの HTTPS API・SQLite での原子保存は実装済み。Rust・Android SDK、Mote の Wiki 転送（HUD・Android）、Folio Android の親本文と埋め込み先の保存に接続済み。Desktop の snippet 変換は W-10 |
 | C-9 | 添付（画像の CAS） | L | — | 既存画像 127件・約45 MB を取り込み、Folio Android の本文中で表示する。各 Content の原本は任意で 1 個。Content は参照、バイト列は SQLite の BLOB。PDF は対象外（[attachments.md](core/attachments.md)） |
 | C-10 | 標準検索 API | L | — | ノードに `search` を1つ足す（D-25・D-48）。契約は [search.md](core/search.md)（2026-12-17）。ノードの `search` API・SQLite FTS5 n-gram 属性キー付き索引・Unicode ケースフォールド・OSA typo・メモリ上の検索セッション・Rust/Android SDK は実装済み（2026-12-18）。Folio（wiki-server のノード接続・wiki-gui・Android、テンプレート選択を含む）と Mote CLI/HUD/Android を接続し、アプリ側のローカル全文検索を削除した |
-| C-11 | ノードアプリの競合解決画面を強化 | M | — | 実装済み（2026-12-11）。フィールドごとの候補選択・差分表示・解決後の再取得。Folio から開ける exported の入口（Intent）を付ける（D-42） |
+| C-11 | ノードアプリの競合解決画面を強化 | M | — | 実装済み（2026-12-11）。フィールドごとの候補選択・差分表示・解決後の再取得。Android の Folio と Mote から開ける exported の入口（Intent）を付けた（D-42）。Linux にはノードアプリの入口が無く、Folio Desktop から開く導線は未実装（[記録](records/2026-12-22-folio-desktop-conflicts.md)） |
 
 ### 4.5 Agent・LLM 基盤（G3）
 
