@@ -72,6 +72,14 @@ struct DocumentBuffer {
     loaded: Cell<bool>,
     load_error: Signal<Option<String>>,
     save_error: Signal<Option<String>>,
+    /// Set when the server answered 409 `revision_conflict`. It stops autosave
+    /// for this Content (D-42/C-11) and drives the quiet conflict notice; Folio
+    /// never resolves the conflict itself.
+    conflict: Signal<Option<Conflict>>,
+    /// The revision the draft was based on when the conflict was recorded. A
+    /// reload only drops the draft when the server hands back something newer
+    /// than this, so a stale snapshot or the offline cache cannot discard it.
+    conflict_base_rev: Cell<u64>,
     /// The page title as edited in place above the body (FR-09). It holds the
     /// typed value across a failed commit; `title_error` reports the failure.
     title_draft: Signal<String>,
@@ -100,6 +108,8 @@ impl DocumentBuffer {
             loaded: Cell::new(false),
             load_error: signal(None),
             save_error: signal(None),
+            conflict: signal(None),
+            conflict_base_rev: Cell::new(0),
             title_draft: signal(String::new()),
             title_error: signal(None),
             save_generation: Cell::new(0),
@@ -314,6 +324,7 @@ impl FolioState {
                 buffer.rev.set(page.rev);
                 buffer.dirty.set(false);
                 buffer.save_error.set(None);
+                buffer.conflict.set(None);
                 buffer.load_error.set(None);
                 buffer.title_error.set(None);
                 buffer.title_draft.set(page.title.clone());
@@ -363,6 +374,12 @@ impl FolioState {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
+        // A conflicted Content does not autosave: retrying would either loop on
+        // the same 409 or overwrite the other device. Only the explicit
+        // 「この端末の下書きで上書き」 action retries.
+        if buffer.conflict.get_untracked().is_some() {
+            return;
+        }
         let token = buffer.schedule_token.get().wrapping_add(1);
         buffer.schedule_token.set(token);
         let state = self.clone();
@@ -379,16 +396,32 @@ impl FolioState {
     }
 
     fn save_document(&self, id: &str) {
+        self.save_document_inner(id, false);
+    }
+
+    /// Saves the buffer's draft. `allow_conflicted` is true only for the
+    /// explicit overwrite action (and Ctrl+S on a conflicted buffer): autosave,
+    /// close and every background path never write over a conflict.
+    fn save_document_inner(&self, id: &str, allow_conflicted: bool) {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
-        if !buffer.dirty.get() {
+        if !buffer.dirty.get() && !allow_conflicted {
+            return;
+        }
+        // Autosave is stopped for a conflicted Content; only the explicit
+        // overwrite action calls through.
+        if !allow_conflicted && buffer.conflict.get_untracked().is_some() {
             return;
         }
         let body = buffer.text.get_untracked();
         let rev = buffer.rev.get();
         let generation = buffer.save_generation.get();
-        if *buffer.saved_body.borrow() == body {
+        // A matching body is clean for every path except the explicit
+        // overwrite, which writes even a body the user reverted to the saved
+        // text: the server holds a newer revision, and the user asked for this
+        // device's content to win.
+        if *buffer.saved_body.borrow() == body && !allow_conflicted {
             buffer.dirty.set(false);
             buffer.save_error.set(None);
             return;
@@ -396,6 +429,7 @@ impl FolioState {
         match self.source.save(id, rev, &body) {
             Ok(content) => {
                 buffer.rev.set(content.rev);
+                buffer.conflict.set(None);
                 *buffer.saved_body.borrow_mut() = content.body.clone();
                 // Embeds of this page re-resolve at the new revision, so the
                 // other views of the same Content update after a save.
@@ -421,17 +455,30 @@ impl FolioState {
                 self.status.set(self.source.status());
             }
             Err(error) => {
+                if let Some(conflict) = error.conflict() {
+                    // The server answered: this is not a transport failure and
+                    // must not become a generic 「保存できません」. Stop the
+                    // retry loop, keep the draft, and show the conflict.
+                    eprintln!("wiki-gui: save conflict for {id}: {error}");
+                    self.note_conflict(id, conflict);
+                    self.status.set(self.source.status());
+                    return;
+                }
                 eprintln!("wiki-gui: save failed for {id}: {error}");
                 buffer.save_error.set(Some("保存できません".to_owned()));
-                // Dirty and the edited body stay; retry with backoff.
-                let delay = buffer
-                    .retry_delay_ms
-                    .get()
-                    .clamp(AUTOSAVE_DELAY_MS, MAX_RETRY_DELAY_MS);
-                buffer
-                    .retry_delay_ms
-                    .set((delay.saturating_mul(2)).min(MAX_RETRY_DELAY_MS));
-                self.schedule_save(id, delay);
+                // Dirty and the edited body stay; retry with backoff. A
+                // conflicted Content must not re-arm the timer: the explicit
+                // overwrite action is the only way past the conflict.
+                if buffer.conflict.get_untracked().is_none() {
+                    let delay = buffer
+                        .retry_delay_ms
+                        .get()
+                        .clamp(AUTOSAVE_DELAY_MS, MAX_RETRY_DELAY_MS);
+                    buffer
+                        .retry_delay_ms
+                        .set((delay.saturating_mul(2)).min(MAX_RETRY_DELAY_MS));
+                    self.schedule_save(id, delay);
+                }
                 self.status.set(self.source.status());
             }
         }
@@ -452,6 +499,16 @@ impl FolioState {
 
     pub(crate) fn save_active(&self) {
         if let Some(id) = self.active_id_untracked() {
+            // Ctrl+S on a conflicted buffer is an explicit save request, so it
+            // routes through the overwrite path instead of silently doing
+            // nothing (autosave stays stopped).
+            if self
+                .buffer(&id)
+                .is_some_and(|buffer| buffer.conflict.get_untracked().is_some())
+            {
+                self.resume_save(&id);
+                return;
+            }
             let _ = self.flush_buffer(&id);
         }
     }
@@ -467,6 +524,128 @@ impl FolioState {
             }
         }
         all_ok
+    }
+
+    /// Records a revision conflict on one Content: autosave stops (FR-25,
+    /// requirements.md §238), the edited text and dirty flag stay, and the
+    /// conflict carries the server's fields and current revision.
+    ///
+    /// `buffer.rev` stays at the draft's base revision. Only the explicit
+    /// overwrite advances it, so while the conflict is set no autosave, close
+    /// or background path can write against the server's current revision —
+    /// otherwise reverting the text would silently overwrite the other device.
+    fn note_conflict(&self, id: &str, conflict: &Conflict) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        buffer.conflict_base_rev.set(buffer.rev.get());
+        // Not a save failure: the server answered, and Folio does not resolve.
+        buffer.save_error.set(None);
+        buffer.title_error.set(None);
+        buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
+        buffer.conflict.set(Some(conflict.clone()));
+    }
+
+    /// The "読み直す" action: replaces the local draft with the server's copy
+    /// after an explicit click (never silently), then clears the conflict and
+    /// lets autosave resume.
+    ///
+    /// The reloaded copy only wins when it is newer than the revision the
+    /// conflict was raised against: the node backend's `workspace` returns its
+    /// startup snapshot and `Offline` returns the cache, so a reload can hand
+    /// back the same or an older revision. In that case the draft and the
+    /// conflict stay and a short message says no newer version was found.
+    fn reload_document(&self, id: &str) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        let base = buffer.conflict_base_rev.get();
+        match self.source.workspace(id) {
+            Ok(workspace) => {
+                let page = workspace.page;
+                if page.rev <= base {
+                    eprintln!(
+                        "wiki-gui: reload after conflict for {id} returned revision {} (not newer than {base})",
+                        page.rev
+                    );
+                    buffer
+                        .save_error
+                        .set(Some("新しい版が見つかりません".to_owned()));
+                    self.status.set(self.source.status());
+                    return;
+                }
+                *buffer.saved_body.borrow_mut() = page.body.clone();
+                buffer.rev.set(page.rev);
+                buffer.dirty.set(false);
+                buffer.save_error.set(None);
+                buffer.load_error.set(None);
+                buffer.title_error.set(None);
+                buffer.title_draft.set(page.title.clone());
+                buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
+                buffer.conflict.set(None);
+                buffer.loaded.set(true);
+                // The saved body and clean flag are set first: the resulting
+                // on_change sees a clean buffer and does not dirty it.
+                buffer.text.set(page.body.clone());
+                self.update_tab_meta(id, &page.title, &page.content_type);
+                self.status.set(self.source.status());
+            }
+            Err(error) => {
+                eprintln!("wiki-gui: reload after conflict failed for {id}: {error}");
+                // Keep the draft and the conflict; surface a short failure.
+                buffer.save_error.set(Some("読み直せません".to_owned()));
+                self.status.set(self.source.status());
+            }
+        }
+    }
+
+    /// The explicit overwrite action: retries the local draft against the
+    /// server's current revision. It never runs on its own, so the other side is
+    /// not overwritten silently; a second conflict re-arms the notice.
+    ///
+    /// The conflict is kept until a write actually succeeds: a transport
+    /// failure must not hide the notice, and a later background save must not
+    /// slip past a conflict that is still unresolved.
+    fn resume_save(&self, id: &str) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        let Some(conflict) = buffer.conflict.get_untracked() else {
+            return;
+        };
+        // The explicit overwrite is the only path that writes against the
+        // server's current revision; every other path stays on the base rev.
+        if conflict.current_rev > 0 {
+            buffer.rev.set(conflict.current_rev);
+        } else if !self.refresh_revision(id) {
+            // Without a revision there is nothing safe to write against.
+            buffer.save_error.set(Some("保存できません".to_owned()));
+            self.status.set(self.source.status());
+            return;
+        }
+        // Write the body when it is a draft, or when a body conflict is being
+        // overwritten with the text the user reverted to. A title-only conflict
+        // must not clobber the body the other device may have changed.
+        let body_overwritten = buffer.dirty.get() || conflict.fields.contains(&ConflictField::Body);
+        if body_overwritten {
+            self.save_document_inner(id, true);
+            if buffer.conflict.get_untracked().is_some() || buffer.dirty.get() {
+                // The body did not go through; the conflict and the draft stay.
+                return;
+            }
+        }
+        // A conflicting title draft is committed through the same path.
+        let draft = buffer.title_draft.get_untracked();
+        let committed = self
+            .tabs
+            .get_untracked()
+            .into_iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| tab.title)
+            .unwrap_or_default();
+        if draft != committed {
+            self.commit_title_inner(id, &draft, true);
+        }
     }
 
     fn switch_tab(&self, index: usize) {
@@ -709,6 +888,7 @@ impl FolioState {
                 buffer.rev.set(content.rev);
                 buffer.dirty.set(false);
                 buffer.save_error.set(None);
+                buffer.conflict.set(None);
                 buffer.load_error.set(None);
                 buffer.title_error.set(None);
                 buffer.title_draft.set(content.title.clone());
@@ -889,6 +1069,12 @@ impl FolioState {
     /// metadata rename uses the revision that save returned. A body save
     /// failure leaves the title alone.
     fn commit_title(&self, id: &str, title: &str) {
+        self.commit_title_inner(id, title, false);
+    }
+
+    /// Commits a title. `allow_conflicted` is true only for the explicit
+    /// overwrite action, which retries a title that was left conflicted.
+    fn commit_title_inner(&self, id: &str, title: &str, allow_conflicted: bool) {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
@@ -905,6 +1091,12 @@ impl FolioState {
             buffer.title_draft.set(current);
             return;
         }
+        if !allow_conflicted && buffer.conflict.get_untracked().is_some() {
+            // The conflict is unresolved: keep the typed value without
+            // committing. Only the explicit overwrite action retries it.
+            buffer.title_draft.set(title.to_owned());
+            return;
+        }
         if title == current {
             buffer.title_draft.set(current);
             buffer.title_error.set(None);
@@ -917,7 +1109,14 @@ impl FolioState {
             // normal save path owns the revision.
             buffer.text.set(renamed.clone());
             self.on_buffer_change(id, &renamed);
-            self.save_document(id);
+            self.save_document_inner(id, allow_conflicted);
+            if buffer.conflict.get_untracked().is_some() {
+                // The body hit a revision conflict. `note_conflict` already
+                // cleared `title_error` and owns the notice, so do not report a
+                // generic title failure or refresh the revision a second time.
+                self.status.set(self.source.status());
+                return;
+            }
             if buffer.dirty.get() {
                 // The body could not be saved; the title stays as it was.
                 buffer
@@ -934,6 +1133,7 @@ impl FolioState {
             Ok(content) => {
                 // update_meta bumps the revision even though the body is unchanged.
                 buffer.rev.set(content.rev);
+                buffer.conflict.set(None);
                 buffer.title_draft.set(content.title.clone());
                 buffer.title_error.set(None);
                 self.update_tab_meta(id, &content.title, &content.content_type);
@@ -946,21 +1146,18 @@ impl FolioState {
                 self.status.set(self.source.status());
             }
             Err(error) => {
-                eprintln!("wiki-gui: title update failed for {id}: {error}");
-                // A revision conflict is recoverable: take the server's current
-                // revision so the next commit can succeed, and keep the draft.
-                if is_revision_conflict(&error) {
-                    let refreshed = self.refresh_revision(id);
-                    buffer.title_error.set(Some(if refreshed {
-                        "タイトルが競合しました。もう一度確定してください".to_owned()
-                    } else {
-                        "タイトルを変更できません".to_owned()
-                    }));
-                } else {
-                    buffer
-                        .title_error
-                        .set(Some("タイトルを変更できません".to_owned()));
+                if let Some(conflict) = error.conflict() {
+                    // Same path as a body conflict: the title draft stays and
+                    // the notice takes over from the inline title error.
+                    eprintln!("wiki-gui: title conflict for {id}: {error}");
+                    self.note_conflict(id, conflict);
+                    self.status.set(self.source.status());
+                    return;
                 }
+                eprintln!("wiki-gui: title update failed for {id}: {error}");
+                buffer
+                    .title_error
+                    .set(Some("タイトルを変更できません".to_owned()));
                 // The typed value stays in `title_draft` so nothing is lost.
                 self.status.set(self.source.status());
             }
@@ -1083,12 +1280,6 @@ fn sync_title_heading(body: &str, old: &str, new: &str) -> Option<String> {
         return Some(out);
     }
     None
-}
-
-/// Whether a title-commit failure is the server's revision conflict, which
-/// [`FolioState::refresh_revision`] can recover from.
-fn is_revision_conflict(error: &str) -> bool {
-    error.contains("revision conflict") || error.contains("revision_conflict")
 }
 
 pub(crate) fn layout(state: &FolioState) -> Div {
@@ -1828,6 +2019,17 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
         }
         column.into_view()
     });
+    let conflict_state = state.clone();
+    let conflict_id = id.to_owned();
+    let conflict_view = dyn_view(move || {
+        let Some(buffer) = conflict_state.buffer(&conflict_id) else {
+            return div().into_view();
+        };
+        let Some(conflict) = buffer.conflict.get() else {
+            return div().into_view();
+        };
+        conflict_notice(&conflict_state, &conflict_id, &conflict).into_view()
+    });
     div()
         .flex()
         .flex_col()
@@ -1835,6 +2037,78 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
         .child(load_view)
         .child(save_view)
         .child(title_view)
+        .child(conflict_view)
+}
+
+/// The quiet revision-conflict notice above the body (FR-25). It is not an
+/// error: the server answered, so no danger color, and Folio does not resolve
+/// the conflict (D-42/C-11) — it only lists the fields and offers the two
+/// explicit actions.
+fn conflict_notice(state: &FolioState, id: &str, conflict: &Conflict) -> Div {
+    let reload_state = state.clone();
+    let reload_id = id.to_owned();
+    let resume_state = state.clone();
+    let resume_id = id.to_owned();
+    let fields = conflict
+        .fields
+        .iter()
+        .map(|field| field.label())
+        .collect::<Vec<_>>()
+        .join("・");
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(10.0_f32)
+        .px(12.0_f32)
+        .py(7.0_f32)
+        .mb(12.0_f32)
+        .rounded(6.0_f32)
+        .bg(SURFACE)
+        .child(
+            text("別の端末で更新されました（解決はノードアプリ）")
+                .font_family(sans())
+                .text_size(12.0_f32)
+                .text_color(TEXT_MUTED),
+        );
+    if !fields.is_empty() {
+        row = row.child(
+            text(format!("競合: {fields}"))
+                .font_family(sans())
+                .text_size(12.0_f32)
+                .text_color(TEXT_FAINT),
+        );
+    }
+    // The safe action (take the server's copy) comes first; the destructive
+    // one names its consequence instead of reading like a retry or a merge.
+    row.child(div().flex_1())
+        .child(conflict_action("読み直す", move || {
+            reload_state.reload_document(&reload_id)
+        }))
+        .child(conflict_action(
+            "この端末の下書きで上書き",
+            move || resume_state.resume_save(&resume_id),
+        ))
+}
+
+/// A quiet text action for the conflict notice; no danger color. The hit area
+/// stays at the 28px minimum even though the label is small (design.md §10.3).
+fn conflict_action(label: &str, click: impl Fn() + 'static) -> Div {
+    div()
+        .h(28.0_f32)
+        .px(8.0_f32)
+        .rounded(5.0_f32)
+        .flex()
+        .items_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .on_click(move |_| click())
+        .child(
+            text(label.to_owned())
+                .font_family(sans())
+                .text_size(12.0_f32)
+                .text_color(TEXT_MUTED),
+        )
 }
 
 fn error_view(title: &str, error: &str) -> Div {
@@ -2041,8 +2315,19 @@ mod tests {
     use anti_webui::core::event::*;
     use anti_webui::core::geometry::{PointF, Scale, SizeI};
     use anti_webui::core::tree::{Document, NodeId, NodeKind, with_doc};
+    use serde_json::{Value, json};
 
     type Normalizer = Box<dyn Fn(&str) -> String>;
+
+    /// The 409 shapes the two backends send: the store's `fields[]`, the node
+    /// backend's `save_body` singular `field`, and the node `update_meta`
+    /// conflict with no `data` at all.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ConflictShape {
+        Store,
+        NodeField,
+        NodeBare,
+    }
 
     struct FakeSource {
         summaries: RefCell<Vec<Summary>>,
@@ -2059,6 +2344,10 @@ mod tests {
         fail_create: Cell<bool>,
         fail_title: Cell<bool>,
         conflict_title: Cell<bool>,
+        /// A body save answers 409 `revision_conflict` with the fields below.
+        conflict_save: Cell<bool>,
+        conflict_fields: RefCell<Vec<&'static str>>,
+        conflict_shape: Cell<ConflictShape>,
         status: Cell<Source>,
         normalize: RefCell<Option<Normalizer>>,
     }
@@ -2115,6 +2404,9 @@ mod tests {
                 fail_create: Cell::new(false),
                 fail_title: Cell::new(false),
                 conflict_title: Cell::new(false),
+                conflict_save: Cell::new(false),
+                conflict_fields: RefCell::new(vec!["body"]),
+                conflict_shape: Cell::new(ConflictShape::Store),
                 status: Cell::new(Source::Server),
                 normalize: RefCell::new(None),
             })
@@ -2141,6 +2433,53 @@ mod tests {
                 .borrow_mut()
                 .retain(|summary| summary.id != id);
             self.workspaces.borrow_mut().remove(id);
+        }
+
+        /// The 409 the server returns. `Store` is `store::save` /
+        /// `store::update_meta`; `NodeField` is the node backend's `save_body`;
+        /// `NodeBare` is the node backend's `update_meta`, which sends no
+        /// `data`.
+        fn conflict_error(&self, id: &str, fields: &[&str]) -> SourceError {
+            let current_rev = self
+                .workspaces
+                .borrow()
+                .get(id)
+                .map(|workspace| workspace.page.rev)
+                .unwrap_or(1);
+            match self.conflict_shape.get() {
+                ConflictShape::Store => {
+                    let fields: Vec<Value> = fields
+                        .iter()
+                        .map(|name| json!({"field": {"type": name}, "current": "", "provided": ""}))
+                        .collect();
+                    SourceError::from_rpc_error(&json!({
+                        "code": 409,
+                        "message": "revision conflict",
+                        "data": {
+                            "type": "revision_conflict",
+                            "id": id,
+                            "current_rev": current_rev,
+                            "current_updated_label": "たった今",
+                            "fields": fields,
+                        }
+                    }))
+                }
+                ConflictShape::NodeField => SourceError::from_rpc_error(&json!({
+                    "code": 409,
+                    "message": "the node Content changed since this snapshot; reload before saving",
+                    "data": {
+                        "type": "revision_conflict",
+                        "id": id,
+                        "field": {"type": fields.first().copied().unwrap_or("body")},
+                        "reason": "node body differs from the local snapshot",
+                        "resolution": "re-open the Content from the node snapshot and merge manually",
+                    }
+                })),
+                ConflictShape::NodeBare => SourceError::from_rpc_error(&json!({
+                    "code": 409,
+                    "message": "the node Content changed since this snapshot",
+                })),
+            }
         }
     }
 
@@ -2184,13 +2523,16 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, String> {
+        fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, SourceError> {
             self.save_attempts.set(self.save_attempts.get() + 1);
             if self.fail_save.get() {
                 self.status.set(Source::Offline);
-                return Err("offline save".to_owned());
+                return Err(SourceError::plain("offline save"));
             }
             self.status.set(Source::Server);
+            if self.conflict_save.get() {
+                return Err(self.conflict_error(id, &self.conflict_fields.borrow()));
+            }
             self.saves
                 .borrow_mut()
                 .push((id.to_owned(), rev, body.to_owned()));
@@ -2201,7 +2543,9 @@ mod tests {
                 .map(|normalize| normalize(body))
                 .unwrap_or_else(|| body.to_owned());
             let mut workspaces = self.workspaces.borrow_mut();
-            let workspace = workspaces.get_mut(id).ok_or_else(|| "missing".to_owned())?;
+            let workspace = workspaces
+                .get_mut(id)
+                .ok_or_else(|| SourceError::plain("missing"))?;
             workspace.page.rev = rev + 1;
             workspace.page.body = stored;
             Ok(workspace.page.clone())
@@ -2252,24 +2596,23 @@ mod tests {
             Ok(content)
         }
 
-        fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, String> {
+        fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError> {
             if self.fail_title.get() {
                 self.status.set(Source::Offline);
-                return Err("offline title".to_owned());
+                return Err(SourceError::plain("offline title"));
             }
             self.status.set(Source::Server);
             if self.conflict_title.get() {
                 // The shape the server returns for a 409 (store::update_meta).
-                return Err(
-                    r#"{"code":409,"message":"revision conflict","data":{"type":"revision_conflict"}}"#
-                        .to_owned(),
-                );
+                return Err(self.conflict_error(id, &["title"]));
             }
             self.title_updates
                 .borrow_mut()
                 .push((id.to_owned(), rev, title.to_owned()));
             let mut workspaces = self.workspaces.borrow_mut();
-            let workspace = workspaces.get_mut(id).ok_or_else(|| "missing".to_owned())?;
+            let workspace = workspaces
+                .get_mut(id)
+                .ok_or_else(|| SourceError::plain("missing"))?;
             workspace.page.rev = rev + 1;
             workspace.page.title = title.to_owned();
             let content = workspace.page.clone();
@@ -2424,6 +2767,21 @@ mod tests {
                 id = document.nodes[id]
                     .parent
                     .expect("the icon sits in a button");
+            }
+            id
+        });
+        click_node(ui, button);
+    }
+
+    /// Clicks the quiet text action whose label is `label`.
+    fn click_text_action(ui: &mut Ui, label: &str) {
+        let text = find_text_node(label).expect("the action is drawn");
+        let button = with_doc(|document| {
+            let mut id = text;
+            while document.nodes[id].listeners.click.is_none() {
+                id = document.nodes[id]
+                    .parent
+                    .expect("the label sits in a button");
             }
             id
         });
@@ -3554,7 +3912,7 @@ mod tests {
     }
 
     #[test]
-    fn a_title_revision_conflict_refreshes_the_revision_and_keeps_the_draft() {
+    fn a_title_revision_conflict_uses_the_shared_conflict_path() {
         let source = FakeSource::new(&[("p1", "Old", "body")]);
         let state = FolioState::new(source.clone(), true);
         let mut ui = mount(state.clone());
@@ -3569,25 +3927,504 @@ mod tests {
         assert_eq!(state.tabs.get_untracked()[0].title, "Old");
         assert_eq!(
             buffer.rev.get(),
-            2,
-            "the revision is refreshed from the server"
+            1,
+            "the base revision is kept until the explicit overwrite"
         );
         assert_eq!(buffer.title_draft.get_untracked(), "New");
-        assert_eq!(
-            buffer.title_error.get_untracked().as_deref(),
-            Some("タイトルが競合しました。もう一度確定してください")
-        );
+        let conflict = buffer
+            .conflict
+            .get_untracked()
+            .expect("a conflict is recorded");
+        assert_eq!(conflict.fields, vec![ConflictField::Title]);
+        assert_eq!(buffer.title_error.get_untracked(), None);
+        let text = visible_text();
+        assert!(text.contains("別の端末で更新されました"), "{text}");
+        assert!(text.contains("タイトル"), "{text}");
+        assert!(!text.contains("保存できません"), "{text}");
 
-        // The next commit uses the refreshed revision and succeeds.
+        // The explicit overwrite retries the draft against the refreshed
+        // revision.
         source.conflict_title.set(false);
-        submit_title(&mut ui, &state, "p1", "New");
+        state.resume_save("p1");
 
         assert_eq!(
             source.title_updates.borrow().as_slice(),
             &[("p1".to_owned(), 2, "New".to_owned())]
         );
         assert_eq!(state.tabs.get_untracked()[0].title, "New");
-        assert_eq!(buffer.title_error.get_untracked(), None);
+        assert_eq!(buffer.conflict.get_untracked(), None);
+    }
+
+    #[test]
+    fn a_conflicting_save_stops_retries_and_shows_the_field_list() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        // Another device moved the page to revision 2.
+        source.external_save("p1", "server body");
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+
+        source.conflict_save.set(true);
+        state.save_active();
+        ui.update();
+
+        assert!(p1.dirty.get(), "the edited body stays dirty");
+        assert_eq!(p1.text.get_untracked(), "local draft");
+        assert_eq!(
+            p1.save_error.get_untracked(),
+            None,
+            "a conflict is not a generic save failure"
+        );
+        let conflict = p1.conflict.get_untracked().expect("a conflict is recorded");
+        assert_eq!(conflict.fields, vec![ConflictField::Body]);
+        assert_eq!(conflict.current_rev, 2);
+        assert_eq!(
+            p1.rev.get(),
+            1,
+            "the draft's base revision is kept until the explicit overwrite"
+        );
+        assert_eq!(source.save_attempts.get(), 1, "the conflict stops retries");
+
+        let text = visible_text();
+        assert!(text.contains("別の端末で更新されました"), "{text}");
+        assert!(text.contains("本文"), "{text}");
+        assert!(!text.contains("保存できません"), "{text}");
+
+        // Autosave stays stopped; only the explicit action retries.
+        state.save_document("p1");
+        assert_eq!(source.save_attempts.get(), 1, "no retry loop");
+    }
+
+    #[test]
+    fn a_conflict_does_not_flip_the_connection_status() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.external_save("p1", "server body");
+        p1.text.set("draft".to_owned());
+        state.on_buffer_change("p1", "draft");
+
+        source.conflict_save.set(true);
+        state.save_active();
+        ui.update();
+
+        assert_eq!(
+            state.status.get_untracked(),
+            Source::Server,
+            "the server answered, so the connection is healthy"
+        );
+        assert_eq!(dot_color(&state), HAIRLINE_STRONG);
+    }
+
+    #[test]
+    fn reloading_after_a_conflict_drops_the_draft_and_clears_it() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.external_save("p1", "server body");
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        source.conflict_save.set(true);
+        state.save_active();
+        ui.update();
+        assert!(p1.conflict.get_untracked().is_some());
+
+        // An explicit click replaces the local draft with the server copy.
+        click_text_action(&mut ui, "読み直す");
+
+        assert_eq!(p1.conflict.get_untracked(), None);
+        assert!(!p1.dirty.get());
+        assert_eq!(p1.text.get_untracked(), "server body");
+        assert_eq!(p1.saved_body.borrow().as_str(), "server body");
+        assert_eq!(p1.rev.get(), 2);
+        ui.update();
+        assert!(
+            !visible_text().contains("別の端末で更新されました"),
+            "{}",
+            visible_text()
+        );
+
+        // Autosave resumes against the refreshed revision.
+        source.conflict_save.set(false);
+        p1.text.set("after reload".to_owned());
+        state.on_buffer_change("p1", "after reload");
+        state.save_active();
+        assert!(!p1.dirty.get());
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 2, "after reload".to_owned())]
+        );
+    }
+
+    #[test]
+    fn the_explicit_resume_saves_the_draft_and_clears_the_conflict() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.external_save("p1", "server body");
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        source.conflict_save.set(true);
+        state.save_active();
+        ui.update();
+        assert!(p1.conflict.get_untracked().is_some());
+
+        // The user resolves elsewhere, then explicitly resumes here.
+        source.conflict_save.set(false);
+        click_text_action(&mut ui, "この端末の下書きで上書き");
+
+        assert_eq!(p1.conflict.get_untracked(), None);
+        assert!(!p1.dirty.get());
+        assert_eq!(p1.save_error.get_untracked(), None);
+        assert_eq!(p1.text.get_untracked(), "local draft");
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 2, "local draft".to_owned())],
+            "the draft is saved against the server's current revision"
+        );
+        ui.update();
+        assert!(!visible_text().contains("別の端末で更新されました"));
+    }
+
+    #[test]
+    fn a_node_backend_singular_field_409_stops_autosave_and_names_the_field() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.conflict_shape.set(ConflictShape::NodeField);
+        source.conflict_save.set(true);
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        state.save_active();
+        ui.update();
+
+        let conflict = p1
+            .conflict
+            .get_untracked()
+            .expect("the singular field is a conflict");
+        assert_eq!(conflict.fields, vec![ConflictField::Body]);
+        assert_eq!(
+            conflict.current_rev, 0,
+            "the node payload carries no revision"
+        );
+        assert!(p1.dirty.get(), "the draft stays");
+        assert_eq!(source.save_attempts.get(), 1, "the conflict stops retries");
+        let text = visible_text();
+        assert!(text.contains("別の端末で更新されました"), "{text}");
+        assert!(text.contains("本文"), "{text}");
+        assert!(!text.contains("保存できません"), "{text}");
+    }
+
+    #[test]
+    fn a_data_less_409_from_the_node_backend_stops_autosave() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.conflict_shape.set(ConflictShape::NodeBare);
+        source.conflict_save.set(true);
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        state.save_active();
+        ui.update();
+
+        let conflict = p1
+            .conflict
+            .get_untracked()
+            .expect("a data-less 409 is a conflict, not a generic error");
+        assert!(conflict.fields.is_empty());
+        assert!(p1.dirty.get(), "the draft stays");
+        assert_eq!(source.save_attempts.get(), 1);
+        // Autosave is stopped: a plain save attempt does nothing.
+        state.save_document("p1");
+        assert_eq!(source.save_attempts.get(), 1, "no retry loop");
+        let text = visible_text();
+        assert!(text.contains("別の端末で更新されました"), "{text}");
+        assert!(!text.contains("保存できません"), "{text}");
+    }
+
+    #[test]
+    fn reloading_without_a_newer_revision_keeps_the_draft_and_the_conflict() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        // No external save: the conflict's current revision is the one the draft
+        // was based on, so the reload (the offline cache or the node startup
+        // snapshot) hands back the same revision.
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        source.conflict_save.set(true);
+        state.save_active();
+        ui.update();
+        assert!(p1.conflict.get_untracked().is_some());
+
+        click_text_action(&mut ui, "読み直す");
+
+        assert!(
+            p1.conflict.get_untracked().is_some(),
+            "the conflict stays without a newer revision"
+        );
+        assert!(p1.dirty.get(), "the draft is not discarded");
+        assert_eq!(p1.text.get_untracked(), "local draft");
+        ui.update();
+        let text = visible_text();
+        assert!(text.contains("新しい版が見つかりません"), "{text}");
+        assert!(text.contains("別の端末で更新されました"), "{text}");
+    }
+
+    #[test]
+    fn resuming_with_a_transport_failure_keeps_the_conflict_and_the_draft() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.external_save("p1", "server body");
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        source.conflict_save.set(true);
+        state.save_active();
+        ui.update();
+        assert!(p1.conflict.get_untracked().is_some());
+
+        // The explicit overwrite now fails at the transport, not with a 409.
+        source.conflict_save.set(false);
+        source.fail_save.set(true);
+        let token = p1.schedule_token.get();
+        state.resume_save("p1");
+
+        assert!(
+            p1.conflict.get_untracked().is_some(),
+            "a transport failure must not hide the conflict"
+        );
+        assert!(p1.dirty.get(), "the draft stays");
+        assert_eq!(p1.text.get_untracked(), "local draft");
+        assert_eq!(
+            p1.schedule_token.get(),
+            token,
+            "the autosave retry timer is not re-armed while conflicted"
+        );
+        assert_eq!(
+            p1.retry_delay_ms.get(),
+            AUTOSAVE_DELAY_MS,
+            "no backoff while the conflict is unresolved"
+        );
+    }
+
+    #[test]
+    fn ctrl_s_on_a_conflicted_buffer_retries_through_the_overwrite_path() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.external_save("p1", "server body");
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        source.conflict_save.set(true);
+        state.save_active();
+        ui.update();
+        let attempts = source.save_attempts.get();
+
+        // The other side resolved; Ctrl+S now explicitly overwrites instead of
+        // silently doing nothing.
+        source.conflict_save.set(false);
+        shortcut(&mut ui, "s");
+
+        assert_eq!(source.save_attempts.get(), attempts + 1, "Ctrl+S retries");
+        assert_eq!(p1.conflict.get_untracked(), None);
+        assert_eq!(
+            source.saves.borrow().last().map(|save| save.2.as_str()),
+            Some("local draft")
+        );
+    }
+
+    #[test]
+    fn reverting_the_draft_to_the_saved_body_keeps_the_conflict_and_blocks_autosave() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.external_save("p1", "server body");
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        source.conflict_save.set(true);
+        state.save_active();
+        ui.update();
+        assert!(p1.conflict.get_untracked().is_some());
+
+        // The user undoes back to the saved text. The server still holds a
+        // newer revision, so the conflict must stay: clearing it here would let
+        // the next autosave write with the conflict's revision and silently
+        // overwrite the other device.
+        p1.text.set("first".to_owned());
+        state.on_buffer_change("p1", "first");
+
+        assert!(!p1.dirty.get());
+        assert!(
+            p1.conflict.get_untracked().is_some(),
+            "the conflict stays until an explicit action"
+        );
+        assert_eq!(
+            p1.rev.get(),
+            1,
+            "the base revision is not advanced while conflicted"
+        );
+
+        // Typing again must not autosave against the conflict's revision.
+        p1.text.set("first again".to_owned());
+        state.on_buffer_change("p1", "first again");
+        let attempts = source.save_attempts.get();
+        state.save_document("p1");
+        assert_eq!(
+            source.save_attempts.get(),
+            attempts,
+            "autosave stays blocked while conflicted"
+        );
+        assert!(p1.dirty.get());
+        assert!(source.saves.borrow().is_empty(), "nothing was written");
+        ui.update();
+        assert!(visible_text().contains("別の端末で更新されました"));
+    }
+
+    #[test]
+    fn a_clean_conflicted_buffer_can_still_be_closed_and_switched() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first"), ("p2", "Beta", "second")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.external_save("p1", "server body");
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        source.conflict_save.set(true);
+        state.save_active();
+        ui.update();
+        assert!(p1.conflict.get_untracked().is_some());
+
+        // Reverting leaves the buffer clean but conflicted: that must not block
+        // closing or switching (flush_buffer returns true for a clean buffer).
+        p1.text.set("first".to_owned());
+        state.on_buffer_change("p1", "first");
+        assert!(!p1.dirty.get());
+        assert!(p1.conflict.get_untracked().is_some());
+        assert!(
+            state.flush_all(),
+            "a clean conflicted buffer does not hang close"
+        );
+
+        // Switching away and back works. Open p2 in the background so p1 keeps
+        // its tab (a plain open navigates the current tab's history).
+        state.open("p2", "Beta", "page", true);
+        ui.update();
+        assert!(state.find_tab("p2").is_some());
+        state.switch_to_id("p2");
+        ui.update();
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+        state.switch_to_id("p1");
+        ui.update();
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+        assert!(
+            p1.conflict.get_untracked().is_some(),
+            "the conflict survives"
+        );
+
+        // Closing p1 keeps its buffer but drops the tab, since it is clean.
+        let index = state.find_tab("p1").expect("p1 has a tab");
+        state.close_tab(index);
+        assert!(state.find_tab("p1").is_none(), "the clean tab closes");
+    }
+
+    #[test]
+    fn the_explicit_overwrite_writes_the_reverted_body_at_the_current_revision() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.external_save("p1", "server body");
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        source.conflict_save.set(true);
+        state.save_active();
+        ui.update();
+        assert!(p1.conflict.get_untracked().is_some());
+
+        // The user reverted the body, then explicitly chooses to overwrite the
+        // other device with what this device holds.
+        p1.text.set("first".to_owned());
+        state.on_buffer_change("p1", "first");
+        assert!(p1.conflict.get_untracked().is_some());
+        source.conflict_save.set(false);
+
+        click_text_action(&mut ui, "この端末の下書きで上書き");
+
+        assert_eq!(p1.conflict.get_untracked(), None);
+        assert!(!p1.dirty.get());
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 2, "first".to_owned())],
+            "the reverted body is written at the server's current revision"
+        );
+        assert_eq!(p1.rev.get(), 3);
+    }
+
+    #[test]
+    fn a_body_conflict_during_a_title_commit_keeps_the_conflict_notice() {
+        let source = FakeSource::new(&[("p1", "Old", "# Old\n\nbody")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        // Another device moved the page on, and the heading sync's body save
+        // then hits a revision conflict.
+        source.external_save("p1", "server body");
+        source.conflict_save.set(true);
+        let refreshes = source.workspace_calls.get();
+
+        submit_title(&mut ui, &state, "p1", "New");
+
+        let conflict = buffer
+            .conflict
+            .get_untracked()
+            .expect("the body conflict is recorded");
+        assert_eq!(conflict.fields, vec![ConflictField::Body]);
+        assert_eq!(
+            buffer.title_error.get_untracked(),
+            None,
+            "the conflict notice owns the state, not a generic title error"
+        );
+        assert_eq!(buffer.title_draft.get_untracked(), "New");
+        assert_eq!(state.tabs.get_untracked()[0].title, "Old");
+        assert!(source.title_updates.borrow().is_empty());
+        assert_eq!(
+            source.workspace_calls.get(),
+            refreshes,
+            "the revision is not refreshed a second time"
+        );
+    }
+
+    #[test]
+    fn the_conflict_overwrite_action_names_its_consequence() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.external_save("p1", "server body");
+        p1.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        source.conflict_save.set(true);
+        state.save_active();
+        ui.update();
+
+        let text = visible_text();
+        assert!(text.contains("この端末の下書きで上書き"), "{text}");
+        assert!(
+            !text.contains("保存を再開"),
+            "the old retry-sounding label is gone: {text}"
+        );
     }
 
     #[test]

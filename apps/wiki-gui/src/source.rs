@@ -229,6 +229,173 @@ pub(crate) fn socket_path() -> String {
     std::env::var("WIKI_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET.to_owned())
 }
 
+/// One field a revision conflict covers, in the server's vocabulary
+/// (`body` | `title` | `tags` | `aliases`). A field this build does not know is
+/// dropped here so a raw payload never reaches the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ConflictField {
+    Body,
+    Title,
+    Tags,
+    Aliases,
+}
+
+impl ConflictField {
+    fn from_wire(name: &str) -> Option<Self> {
+        match name {
+            "body" => Some(Self::Body),
+            "title" => Some(Self::Title),
+            "tags" => Some(Self::Tags),
+            "aliases" => Some(Self::Aliases),
+            _ => None,
+        }
+    }
+
+    /// The short Japanese label shown in the conflict notice (FR-25).
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Body => "本文",
+            Self::Title => "タイトル",
+            Self::Tags => "タグ",
+            Self::Aliases => "別名",
+        }
+    }
+}
+
+/// A revision conflict (JSON-RPC 409): the revision the client wrote against is
+/// no longer current. Folio does not resolve it (D-42/C-11); it stops autosave
+/// for the Content and points at the node app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Conflict {
+    /// The conflicting fields, in payload order and deduplicated. Empty when
+    /// the server sent no field detail (the node `update_meta` conflict).
+    pub(crate) fields: Vec<ConflictField>,
+    /// The revision the server holds now; `0` when the payload omitted it.
+    pub(crate) current_rev: u64,
+    /// The server's label for the current revision, when it sent one.
+    pub(crate) updated_label: String,
+}
+
+/// Why a save or title update failed.
+///
+/// A transport or protocol failure leaves [`SourceError::conflict`] `None` and
+/// the connection unhealthy; a revision conflict carries the server's
+/// structured fields and proves the connection is healthy.
+#[derive(Clone, Debug)]
+pub(crate) struct SourceError {
+    message: String,
+    conflict: Option<Conflict>,
+}
+
+impl SourceError {
+    /// A transport or logical failure with no structured detail.
+    pub(crate) fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            conflict: None,
+        }
+    }
+
+    /// The error a JSON-RPC error response carries. Parsing `code` and `data`
+    /// here keeps the raw payload away from the UI.
+    pub(crate) fn from_rpc_error(error: &Value) -> Self {
+        Self {
+            message: error_message(error),
+            conflict: conflict_from_error(error),
+        }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The revision conflict, when the server answered 409.
+    pub(crate) fn conflict(&self) -> Option<&Conflict> {
+        self.conflict.as_ref()
+    }
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for SourceError {
+    fn from(message: String) -> Self {
+        Self::plain(message)
+    }
+}
+
+/// The human message of a JSON-RPC error object.
+fn error_message(error: &Value) -> String {
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("server error")
+        .to_owned()
+}
+
+/// Reads a revision conflict out of a JSON-RPC error object.
+///
+/// Every 409 the wiki server can answer is a revision or node-change conflict
+/// (`store::save` / `store::update_meta` and the node backend's `save_body` /
+/// `update_meta` all go through `RpcError::conflict`), so the code alone decides
+/// it — a conflict with no `data` is still a conflict. The payload detail is
+/// best effort:
+///
+/// - `store` sends `data.fields[]`, each with `field.type`;
+/// - the node backend's `save_body` sends a singular `data.field`;
+/// - the node backend's `update_meta` sends no `data` at all.
+///
+/// `current_rev` and `current_updated_label` are optional, and a field type
+/// this build does not know is dropped.
+fn conflict_from_error(error: &Value) -> Option<Conflict> {
+    if error.get("code").and_then(Value::as_u64) != Some(409) {
+        return None;
+    }
+    let data = error.get("data");
+    let mut fields: Vec<ConflictField> = Vec::new();
+    if let Some(data) = data {
+        if let Some(items) = data.get("fields").and_then(Value::as_array) {
+            for item in items {
+                let name = item
+                    .get("field")
+                    .and_then(|field| field.get("type"))
+                    .and_then(Value::as_str);
+                push_conflict_field(&mut fields, name);
+            }
+        }
+        // The node backend's `save_body`: one field, not an array.
+        let singular = data
+            .get("field")
+            .and_then(|field| field.get("type"))
+            .and_then(Value::as_str);
+        push_conflict_field(&mut fields, singular);
+    }
+    Some(Conflict {
+        fields,
+        current_rev: data
+            .and_then(|data| data.get("current_rev"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        updated_label: data
+            .and_then(|data| data.get("current_updated_label"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
+/// Appends one known field name, dropping unknown ones and duplicates.
+fn push_conflict_field(fields: &mut Vec<ConflictField>, name: Option<&str>) {
+    if let Some(field) = name.and_then(ConflictField::from_wire)
+        && !fields.contains(&field)
+    {
+        fields.push(field);
+    }
+}
+
 /// Why an RPC did not produce a result.
 ///
 /// A transport or protocol failure means the connection is unhealthy and the source
@@ -238,6 +405,7 @@ pub(crate) fn socket_path() -> String {
 struct RpcFailure {
     affects_status: bool,
     message: String,
+    conflict: Option<Conflict>,
 }
 
 impl RpcFailure {
@@ -245,13 +413,15 @@ impl RpcFailure {
         Self {
             affects_status: true,
             message: message.into(),
+            conflict: None,
         }
     }
 
-    fn server(message: impl Into<String>) -> Self {
+    fn server(error: &Value) -> Self {
         Self {
             affects_status: false,
-            message: message.into(),
+            message: error_message(error),
+            conflict: conflict_from_error(error),
         }
     }
 }
@@ -286,7 +456,7 @@ fn rpc_detailed(method: &str, params: Value) -> Result<Value, RpcFailure> {
     let response: Value =
         serde_json::from_str(&line).map_err(|error| RpcFailure::unhealthy(error.to_string()))?;
     if let Some(error) = response.get("error") {
-        return Err(RpcFailure::server(error.to_string()));
+        return Err(RpcFailure::server(error));
     }
     Ok(response.get("result").cloned().unwrap_or(Value::Null))
 }
@@ -368,11 +538,11 @@ pub(crate) trait WikiSource {
     fn refresh(&self) -> Result<Vec<Summary>, String>;
     fn workspace(&self, id: &str) -> Result<Workspace, String>;
     fn search(&self, query: &str) -> Result<Vec<Summary>, String>;
-    fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, String>;
+    fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, SourceError>;
     fn create_page(&self, title: &str, body: &str) -> Result<Content, String>;
     /// Renames a page through `update_meta`, checked against `rev`. The body is
     /// untouched; the returned `Content` carries the new revision.
-    fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, String>;
+    fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError>;
     fn session(&self) -> Option<SessionFile>;
     fn store_session(&self, session: SessionFile);
 }
@@ -595,16 +765,21 @@ impl WikiSource for LocalSource {
         })
     }
 
-    fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, String> {
+    fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, SourceError> {
         // Saving is the autosave retry path: always try the RPC, even when the
         // cached status is Offline. A successful save (or a JSON-RPC error
         // response) marks the connection as Server again; a transport failure
-        // marks it Offline and the caller's retry backs off.
+        // marks it Offline and the caller's retry backs off. A 409 is a
+        // structured conflict: the connection is healthy and the caller stops
+        // autosave for this Content instead of retrying.
         let value = match rpc_detailed("save", json!({ "id": id, "rev": rev, "body": body })) {
             Ok(value) => value,
             Err(failure) => {
                 let message = self.note_rpc_failure(&failure, "save に失敗しました");
-                return Err(message);
+                return Err(SourceError {
+                    message,
+                    conflict: failure.conflict,
+                });
             }
         };
         self.mark_connected();
@@ -644,8 +819,9 @@ impl WikiSource for LocalSource {
         Ok(content)
     }
 
-    fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, String> {
-        // Like save, a rename may reconnect after an offline spell.
+    fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError> {
+        // Like save, a rename may reconnect after an offline spell; a 409 is a
+        // structured conflict and never an offline transition.
         let value = match rpc_detailed(
             "update_meta",
             json!({ "id": id, "rev": rev, "title": title }),
@@ -653,7 +829,10 @@ impl WikiSource for LocalSource {
             Ok(value) => value,
             Err(failure) => {
                 let message = self.note_rpc_failure(&failure, "タイトルを変更できません");
-                return Err(message);
+                return Err(SourceError {
+                    message,
+                    conflict: failure.conflict,
+                });
             }
         };
         self.mark_connected();
@@ -676,5 +855,120 @@ impl WikiSource for LocalSource {
         if let Err(error) = write_cache(&cache) {
             eprintln!("wiki-gui: session write failed: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_409_revision_conflict_parses_the_fields_and_current_revision() {
+        // The exact shape `store::save` / `store::update_meta` return.
+        let error = json!({
+            "code": 409,
+            "message": "revision conflict",
+            "data": {
+                "type": "revision_conflict",
+                "id": "p1",
+                "provided_rev": 1,
+                "current_rev": 7,
+                "current_updated_label": "たった今",
+                "fields": [
+                    {"field": {"type": "body"}, "current": "a", "provided": "b"},
+                    {"field": {"type": "title"}, "current": "x", "provided": "y"},
+                    {"field": {"type": "unknown"}, "current": 1, "provided": 2},
+                ],
+                "resolution": "review each field",
+                "ancestor_available": false,
+            }
+        });
+        let parsed = SourceError::from_rpc_error(&error);
+        assert_eq!(parsed.message(), "revision conflict");
+        let conflict = parsed.conflict().expect("a revision conflict");
+        assert_eq!(
+            conflict.fields,
+            vec![ConflictField::Body, ConflictField::Title],
+            "known fields in payload order, unknown ones dropped"
+        );
+        assert_eq!(conflict.current_rev, 7);
+        assert_eq!(conflict.updated_label, "たった今");
+    }
+
+    #[test]
+    fn a_node_save_409_parses_the_singular_field_without_a_current_revision() {
+        // The exact shape the node backend's `save_body` returns.
+        let error = json!({
+            "code": 409,
+            "message": "the node Content changed since this snapshot; reload before saving",
+            "data": {
+                "type": "revision_conflict",
+                "id": "p1",
+                "field": {"type": "body"},
+                "reason": "node body differs from the local snapshot",
+                "resolution": "re-open the Content from the node snapshot and merge manually",
+            }
+        });
+        let parsed = SourceError::from_rpc_error(&error);
+        let conflict = parsed.conflict().expect("a revision conflict");
+        assert_eq!(
+            conflict.fields,
+            vec![ConflictField::Body],
+            "the singular field is read"
+        );
+        assert_eq!(
+            conflict.current_rev, 0,
+            "the payload has no current revision"
+        );
+        assert_eq!(conflict.updated_label, "");
+    }
+
+    #[test]
+    fn a_409_without_data_is_still_a_conflict() {
+        // The node backend's `update_meta` conflict: `RpcError::conflict` with
+        // no `data`. It must not read as a generic error, or autosave loops.
+        let error = json!({
+            "code": 409,
+            "message": "the node Content changed since this snapshot",
+        });
+        let parsed = SourceError::from_rpc_error(&error);
+        let conflict = parsed.conflict().expect("a revision conflict");
+        assert!(conflict.fields.is_empty());
+        assert_eq!(conflict.current_rev, 0);
+    }
+
+    #[test]
+    fn any_409_is_a_conflict_even_with_an_unexpected_type() {
+        // Every `RpcError::conflict` site is a revision/node-change conflict,
+        // so an unfamiliar `data.type` must not downgrade it to a plain error.
+        let error = json!({
+            "code": 409,
+            "message": "the node rejected the save",
+            "data": {"type": "something_else", "field": {"type": "unknown"}}
+        });
+        let parsed = SourceError::from_rpc_error(&error);
+        let conflict = parsed.conflict().expect("a revision conflict");
+        assert!(
+            conflict.fields.is_empty(),
+            "unknown field types are dropped"
+        );
+        assert_eq!(parsed.message(), "the node rejected the save");
+    }
+
+    #[test]
+    fn other_errors_carry_no_conflict() {
+        let error = json!({"code": 404, "message": "no such content"});
+        let parsed = SourceError::from_rpc_error(&error);
+        assert!(parsed.conflict().is_none());
+        assert_eq!(parsed.message(), "no such content");
+    }
+
+    #[test]
+    fn conflict_field_labels_are_the_short_japanese_names() {
+        assert_eq!(ConflictField::Body.label(), "本文");
+        assert_eq!(ConflictField::Title.label(), "タイトル");
+        assert_eq!(ConflictField::Tags.label(), "タグ");
+        assert_eq!(ConflictField::Aliases.label(), "別名");
     }
 }
