@@ -1,0 +1,9 @@
+# Unmaintained-only advisories in transitive dependencies we do not use
+# directly. Revisit when the upstream crates move off them.
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono is unmaintained; pulled in by netwatch and wmi, not used directly"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0374"
+reason = "basic-toml is unmaintained; pulled in by askama_derive at build time, not used directly"

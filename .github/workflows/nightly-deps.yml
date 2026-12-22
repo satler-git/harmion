@@ -12,13 +12,6 @@ concurrency:
   group: nightly-deps
   cancel-in-progress: false
 
-permissions:
-  contents: read
-
-env:
-  NIX_CONFIG: |
-    experimental-features = nix-command flakes
-
 jobs:
   # Scan every lockfile OSV-Scanner understands (Cargo.lock, package-lock.json
   # and any future Gradle lockfile) and upload the SARIF report to Code
@@ -33,26 +26,3 @@ jobs:
     uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
     with:
       runs-on: ubuntu-24.04
-
-  # Open or update one PR with the refreshed flake.lock. The default
-  # GITHUB_TOKEN is read-only, so this job raises only what
-  # peter-evans/create-pull-request needs to push the branch and manage the
-  # PR. A PR created with GITHUB_TOKEN does not trigger pull_request
-  # workflows; close and reopen it to run CI.
-  flake-lock:
-    name: update flake.lock
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-        with:
-          extra_nix_config: ${{ env.NIX_CONFIG }}
-      - uses: DeterminateSystems/update-flake-lock@da03c0f078bc4b2c37ee4f7e072d34bf8f188bb3 # v29
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
