@@ -81,6 +81,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | 文書 | 内容 |
 |---|---|
 | [2026-12-22-folio-desktop-ime-delete-attachments.md](records/2026-12-22-folio-desktop-ime-delete-attachments.md) | Folio Desktop の IME preedit 抑制・ブレイクアウト・削除確認・添付画像（2026-12-22） |
+| [2026-12-22-folio-desktop-elyx-comparison.md](records/2026-12-22-folio-desktop-elyx-comparison.md) | Folio Desktop の Elyx モック比較とデザイン寄せ（2026-12-22） |
 | [2026-12-22-folio-desktop-interpreter.md](records/2026-12-22-folio-desktop-interpreter.md) | Folio Desktop の Interpreter 表示と再実行（2026-12-22） |
 | [2026-12-22-folio-desktop-link-dialog-info.md](records/2026-12-22-folio-desktop-link-dialog-info.md) | Folio Desktop の同名リンク正規化と `Ctrl+I` の情報ポップアップ（2026-12-22） |
 | [2026-12-22-folio-desktop-embed-edit-fonts.md](records/2026-12-22-folio-desktop-embed-edit-fonts.md) | Folio Desktop の埋め込みのその場編集とフォント（IBM Plex Sans JP / Monaspace Argon）（2026-12-22） |
