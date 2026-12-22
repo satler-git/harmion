@@ -23,8 +23,10 @@
 //! through the card's [`Interaction`].
 
 use super::*;
+use crate::editor_proof::{LinkGesture, link_gesture};
 use crate::folio_theme::{
-    ACCENT, ACCENT_QUIET, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED,
+    ACCENT, ACCENT_QUIET, HAIRLINE, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT,
+    TEXT_MUTED,
 };
 
 /// Card width from design §6 (`220×176`, column gap 16, row gap 12, 20px sides).
@@ -56,6 +58,10 @@ const FADE_WIDTH: f32 = CARD_WIDTH - 2.0 * CARD_PADDING;
 const IMAGE_HEIGHT: f32 = 88.0;
 const IMAGE_ICON: f32 = 24.0;
 const ANCHOR_GUIDE: f32 = 3.0;
+
+type CardClick = Rc<dyn Fn(LinkGesture)>;
+type IndexOpener = Rc<dyn Fn(usize, LinkGesture)>;
+type PageOpener = Rc<dyn Fn(&str, LinkGesture)>;
 
 /// The image of a card.
 ///
@@ -131,7 +137,12 @@ pub(crate) struct LinkRows {
 /// - direct links and backlinks merge into one flat top row, so a mutual link
 ///   appears once;
 /// - a page used as a 2-hop anchor is not repeated in the top row;
-/// - a page shown in the top row is not shown as a child.
+/// - a page shown in the top row is not shown as a child;
+/// - no page is shown as a child while it is an anchor of any row, so the
+///   same page never appears twice across rows;
+/// - a row whose children were all deduplicated away is dropped, and its
+///   anchor stays in the top row when it was a direct link or backlink (it is
+///   not shown as a via, so the top row is where it belongs).
 ///
 /// The order of the inputs is kept. Duplicate children inside one row are
 /// dropped too.
@@ -148,28 +159,31 @@ pub(crate) fn dedupe_links(
         }
     }
 
-    let anchors: BTreeSet<&str> = two_hop.iter().map(|row| row.anchor.id.as_str()).collect();
-    top.retain(|page| !anchors.contains(page.id.as_str()));
-
+    let anchor_ids: BTreeSet<&str> = two_hop.iter().map(|row| row.anchor.id.as_str()).collect();
     let top_ids: BTreeSet<&str> = top.iter().map(|page| page.id.as_str()).collect();
-    let rows = two_hop
+    let rows: Vec<TwoHopRow> = two_hop
         .iter()
-        .map(|row| {
+        .filter_map(|row| {
             let mut child_seen = BTreeSet::new();
-            let children = row
+            let children: Vec<PageCard> = row
                 .children
                 .iter()
                 .filter(|child| {
-                    !top_ids.contains(child.id.as_str()) && child_seen.insert(child.id.clone())
+                    !top_ids.contains(child.id.as_str())
+                        && !anchor_ids.contains(child.id.as_str())
+                        && child_seen.insert(child.id.clone())
                 })
                 .cloned()
                 .collect();
-            TwoHopRow {
+            (!children.is_empty()).then(|| TwoHopRow {
                 anchor: row.anchor.clone(),
                 children,
-            }
+            })
         })
         .collect();
+
+    let shown_anchors: BTreeSet<&str> = rows.iter().map(|row| row.anchor.id.as_str()).collect();
+    top.retain(|page| !shown_anchors.contains(page.id.as_str()));
 
     LinkRows { top, rows }
 }
@@ -190,19 +204,33 @@ pub(crate) fn column_count(width: f32) -> usize {
 /// A full-width card grid. `on_open` is called with the card's index when it is
 /// clicked. The column count follows the grid's own width.
 pub(crate) fn card_grid(cards: Vec<Card>, on_open: impl Fn(usize) + 'static) -> View {
+    card_grid_with_gesture(move || cards.clone(), move |index, _| on_open(index))
+}
+
+/// A full-width card grid whose cards are rebuilt reactively from `cards`.
+/// `on_open` receives the clicked card's index and the browser-style gesture
+/// from its modifiers (D-52).
+pub(crate) fn card_grid_with_gesture(
+    cards: impl Fn() -> Vec<Card> + 'static,
+    on_open: impl Fn(usize, LinkGesture) + 'static,
+) -> View {
     let width = signal(0.0_f32);
-    let on_open: Rc<dyn Fn(usize)> = Rc::new(on_open);
+    let on_open: IndexOpener = Rc::new(on_open);
     div()
         .w_full()
         .px(H_PADDING)
         .on_resized(move |w, _| width.set_if_changed(w))
         .child(dyn_view(move || {
+            let cards = cards();
             let columns = column_count(width.get());
             let mut grid = div().w_full().flex().flex_col().row_gap(ROW_GAP);
             for (row_index, row) in cards.chunks(columns).enumerate() {
                 let mut line = div().w_full().flex().flex_row().column_gap(COLUMN_GAP);
                 for (offset, card) in row.iter().enumerate() {
-                    line = line.child(card_view(card, row_index * columns + offset, &on_open));
+                    let index = row_index * columns + offset;
+                    let on_open = on_open.clone();
+                    let on_click: CardClick = Rc::new(move |gesture| on_open(index, gesture));
+                    line = line.child(card_view(card, &on_click));
                 }
                 grid = grid.child(line);
             }
@@ -211,13 +239,120 @@ pub(crate) fn card_grid(cards: Vec<Card>, on_open: impl Fn(usize) + 'static) -> 
         .into_view()
 }
 
-fn card_view(card: &Card, index: usize, on_open: &Rc<dyn Fn(usize)>) -> Div {
+/// The body's link and 2-hop region (design §8): a cushion with a 1px rule
+/// followed by the flat top grid and one anchor row per 2-hop via. It renders
+/// nothing (not even the cushion) when there are no links.
+pub(crate) fn link_region(
+    rows: impl Fn() -> LinkRows + 'static,
+    on_open: impl Fn(&str, LinkGesture) + 'static,
+) -> View {
+    let width = signal(0.0_f32);
+    let on_open: PageOpener = Rc::new(on_open);
+    div()
+        .w_full()
+        .on_resized(move |w, _| width.set_if_changed(w))
+        .child(dyn_view(move || {
+            let rows = rows();
+            if rows.top.is_empty() && rows.rows.is_empty() {
+                return div().into_view();
+            }
+            let columns = column_count(width.get());
+            let mut region = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .px(H_PADDING)
+                .row_gap(ROW_GAP);
+            for chunk in rows.top.chunks(columns) {
+                let mut line = div().w_full().flex().flex_row().column_gap(COLUMN_GAP);
+                for page in chunk {
+                    let on_click = page_click(&on_open, &page.id);
+                    line = line.child(card_view(&page.card(), &on_click));
+                }
+                region = region.child(line);
+            }
+            for row in &rows.rows {
+                for line in two_hop_lines(row, columns, &on_open) {
+                    region = region.child(line);
+                }
+            }
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(cushion())
+                .child(region)
+                .into_view()
+        }))
+        .into_view()
+}
+
+/// The blank space between the body's last line and the links: 107px above the
+/// rule and 40px below it (mockup `links.elyx` cushion).
+fn cushion() -> Div {
+    div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .pt(107.0_f32)
+        .pb(40.0_f32)
+        .px(H_PADDING)
+        .child(div().w_full().h(1.0_f32).bg(HAIRLINE))
+}
+
+/// One 2-hop row's lines. The first line holds the anchor and up to
+/// `columns - 1` children; later lines leave the first column empty and
+/// continue from the second (mockup `linksOverflow`).
+fn two_hop_lines(row: &TwoHopRow, columns: usize, on_open: &PageOpener) -> Vec<Div> {
+    let mut lines = Vec::new();
+    let anchor_click = page_click(on_open, &row.anchor.id);
+    let mut first = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .column_gap(COLUMN_GAP)
+        .child(card_view(&row.anchor.anchor_card(), &anchor_click));
+    let first_capacity = columns.saturating_sub(1);
+    let rest = if first_capacity == 0 {
+        &row.children[..]
+    } else {
+        let take = row.children.len().min(first_capacity);
+        for child in &row.children[..take] {
+            let on_click = page_click(on_open, &child.id);
+            first = first.child(card_view(&child.card(), &on_click));
+        }
+        &row.children[take..]
+    };
+    lines.push(first);
+    let per_line = if columns > 1 { columns - 1 } else { 1 };
+    for chunk in rest.chunks(per_line) {
+        let mut line = div().w_full().flex().flex_row().column_gap(COLUMN_GAP);
+        if columns > 1 {
+            line = line.pl(CARD_WIDTH + COLUMN_GAP);
+        }
+        for child in chunk {
+            let on_click = page_click(on_open, &child.id);
+            line = line.child(card_view(&child.card(), &on_click));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+fn page_click(on_open: &PageOpener, id: &str) -> CardClick {
+    let on_open = on_open.clone();
+    let id = id.to_owned();
+    Rc::new(move |gesture| on_open(&id, gesture))
+}
+
+fn card_view(card: &Card, on_click: &CardClick) -> Div {
     if card.anchor {
-        return anchor_card(card, index, on_open);
+        return anchor_card(card, on_click);
     }
 
     let interaction = Interaction::new();
-    let mut root = card_root(card, on_open, index).interaction(interaction);
+    let mut root = card_root(card, on_click).interaction(interaction);
     match &card.image {
         // Title → image slot → excerpt (design §6). The card itself has no
         // padding; each band carries its own.
@@ -260,7 +395,7 @@ fn card_view(card: &Card, index: usize, on_open: &Rc<dyn Fn(usize)>) -> Div {
 
 /// The shared card chrome: fixed size, rounded, `SURFACE` that lifts to
 /// `SURFACE_HOVER`, clickable, and announced as a button named by its title.
-fn card_root(card: &Card, on_open: &Rc<dyn Fn(usize)>, index: usize) -> Div {
+fn card_root(card: &Card, on_click: &CardClick) -> Div {
     div()
         .w(CARD_WIDTH)
         .h(CARD_HEIGHT)
@@ -277,14 +412,14 @@ fn card_root(card: &Card, on_open: &Rc<dyn Fn(usize)>, index: usize) -> Div {
             move |access| access.role(Role::Button).label(title.clone())
         })
         .on_click({
-            let on_open = on_open.clone();
-            move |_| on_open(index)
+            let on_click = on_click.clone();
+            move |event| on_click(link_gesture(event.modifiers))
         })
 }
 
 /// The 2-hop anchor from design §8: no excerpt, no image, the title centered,
 /// `ACCENT_QUIET` with a thin `ACCENT` guide on the left edge.
-fn anchor_card(card: &Card, index: usize, on_open: &Rc<dyn Fn(usize)>) -> Div {
+fn anchor_card(card: &Card, on_click: &CardClick) -> Div {
     div()
         .w(CARD_WIDTH)
         .h(CARD_HEIGHT)
@@ -301,8 +436,8 @@ fn anchor_card(card: &Card, index: usize, on_open: &Rc<dyn Fn(usize)>) -> Div {
             move |access| access.role(Role::Button).label(title.clone())
         })
         .on_click({
-            let on_open = on_open.clone();
-            move |_| on_open(index)
+            let on_click = on_click.clone();
+            move |event| on_click(link_gesture(event.modifiers))
         })
         .child(div().w(ANCHOR_GUIDE).h_full().flex_none().bg(ACCENT))
         .child(
@@ -424,8 +559,8 @@ fn fade_ramp(surface: Color) -> ImageSource {
 mod tests {
     use super::*;
     use anti_webui::core::Ui;
-    use anti_webui::core::event::WindowEvent;
-    use anti_webui::core::geometry::{Scale, SizeI};
+    use anti_webui::core::event::{Modifiers, PointerButton, WindowEvent};
+    use anti_webui::core::geometry::{PointF, Scale, SizeI};
     use anti_webui::core::tree::{NodeId, NodeKind, with_doc};
 
     fn page(id: &str, title: &str) -> PageCard {
@@ -448,6 +583,25 @@ mod tests {
 
     fn mount(cards: Vec<Card>) -> Ui {
         let mut ui = Ui::new(move || card_grid(cards.clone(), |_| {}));
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1440, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        ui.update();
+        ui
+    }
+
+    fn mount_region(rows: LinkRows, on_open: impl Fn(&str, LinkGesture) + 'static) -> Ui {
+        let on_open = Rc::new(on_open);
+        let mut ui = Ui::new(move || {
+            let rows = rows.clone();
+            let on_open = on_open.clone();
+            link_region(
+                move || rows.clone(),
+                move |id, gesture| on_open(id, gesture),
+            )
+        });
         ui.handle_event(WindowEvent::Resized {
             size: SizeI::new(1440, 900),
             scale: Scale::ONE,
@@ -517,6 +671,30 @@ mod tests {
 
     fn top(id: NodeId) -> i32 {
         with_doc(|d| d.nodes[id].abs.y)
+    }
+
+    fn left(id: NodeId) -> i32 {
+        with_doc(|d| d.nodes[id].abs.x)
+    }
+
+    fn click_with(ui: &mut Ui, id: NodeId, modifiers: Modifiers) {
+        let point = with_doc(|document| {
+            let rect = document.window_rect(id).expect("node laid out");
+            PointF::new(
+                rect.x as f32 + rect.width as f32 / 2.0,
+                rect.y as f32 + rect.height as f32 / 2.0,
+            )
+        });
+        for pressed in [true, false] {
+            ui.handle_event(WindowEvent::PointerButton {
+                position: point,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+                time: if pressed { 0 } else { 5 },
+            });
+        }
+        ui.update();
     }
 
     #[test]
@@ -663,5 +841,178 @@ mod tests {
         }];
         let rows = dedupe_links(&[], &[], &two_hop);
         assert_eq!(rows.rows[0].children.len(), 1);
+    }
+
+    #[test]
+    fn dedup_keeps_anchors_out_of_other_rows_children() {
+        let two_hop = vec![
+            TwoHopRow {
+                anchor: page("via", "Via"),
+                children: vec![page("other-via", "Other Via"), page("b", "B")],
+            },
+            TwoHopRow {
+                anchor: page("other-via", "Other Via"),
+                children: vec![page("c", "C")],
+            },
+        ];
+        let rows = dedupe_links(&[], &[], &two_hop);
+        assert_eq!(
+            rows.rows[0]
+                .children
+                .iter()
+                .map(|page| page.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b"],
+            "another row's anchor is not repeated as a child"
+        );
+        assert_eq!(rows.rows[1].children[0].id, "c");
+        assert_eq!(rows.rows.len(), 2);
+    }
+
+    #[test]
+    fn dedup_drops_a_row_with_no_children_and_keeps_its_anchor_in_top() {
+        let direct = vec![page("a", "A"), page("via", "Via")];
+        let two_hop = vec![TwoHopRow {
+            anchor: page("via", "Via"),
+            children: vec![page("a", "A"), page("via", "Via")],
+        }];
+        let rows = dedupe_links(&direct, &[], &two_hop);
+        assert!(rows.rows.is_empty(), "a row with no children is dropped");
+        assert_eq!(
+            rows.top
+                .iter()
+                .map(|page| page.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "via"],
+            "the via is a direct link, so it stays in the top row"
+        );
+    }
+
+    #[test]
+    fn card_clicks_report_the_modifier_gesture() {
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        let mut ui = Ui::new(move || {
+            let sink = sink.clone();
+            card_grid_with_gesture(
+                || vec![card("Alpha", "")],
+                move |index, gesture| sink.borrow_mut().push((index, gesture)),
+            )
+        });
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1440, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        ui.update();
+
+        let card_node = card_root("Alpha");
+        click_with(&mut ui, card_node, Modifiers::default());
+        click_with(&mut ui, card_node, Modifiers::PRIMARY);
+        click_with(&mut ui, card_node, Modifiers::default().with_shift());
+
+        assert_eq!(
+            *opened.borrow(),
+            vec![
+                (0, LinkGesture::Current),
+                (0, LinkGesture::Background),
+                (0, LinkGesture::NewWindow),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_hop_children_wrap_below_the_anchor_with_the_first_column_empty() {
+        let children: Vec<PageCard> = (0..7)
+            .map(|index| page(&format!("c{index}"), &format!("Child {index}")))
+            .collect();
+        let rows = LinkRows {
+            top: vec![page("t", "Top")],
+            rows: vec![TwoHopRow {
+                anchor: page("via", "Via"),
+                children,
+            }],
+        };
+        let _ui = mount_region(rows, |_, _| {});
+
+        let top_card = card_root("Top");
+        let anchor = card_root("Via");
+        let first_child = card_root("Child 0");
+        let fifth_child = card_root("Child 4");
+        let sixth_child = card_root("Child 5");
+        let seventh_child = card_root("Child 6");
+
+        assert_eq!(left(anchor), left(top_card));
+        assert_eq!(
+            top(anchor),
+            top(top_card) + CARD_HEIGHT as i32 + ROW_GAP as i32,
+            "the 2-hop row continues the top grid's rhythm"
+        );
+        assert!(left(first_child) > left(anchor));
+        assert_eq!(
+            top(fifth_child),
+            top(first_child),
+            "five children fill line 1"
+        );
+        assert_eq!(
+            top(sixth_child),
+            top(first_child) + CARD_HEIGHT as i32 + ROW_GAP as i32,
+            "the sixth child starts the wrapped line"
+        );
+        assert_eq!(
+            left(sixth_child),
+            left(first_child),
+            "the wrapped line leaves the anchor's column empty"
+        );
+        assert_eq!(
+            left(seventh_child),
+            left(first_child) + CARD_WIDTH as i32 + COLUMN_GAP as i32
+        );
+        assert_eq!(top(seventh_child), top(sixth_child));
+    }
+
+    #[test]
+    fn an_empty_link_region_renders_nothing() {
+        let _ui = mount_region(
+            LinkRows {
+                top: Vec::new(),
+                rows: Vec::new(),
+            },
+            |_, _| {},
+        );
+        assert!(texts().is_empty(), "{:?}", texts());
+    }
+
+    #[test]
+    fn link_region_clicks_report_the_page_id_and_gesture() {
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        let rows = LinkRows {
+            top: vec![page("top-page", "Top Page")],
+            rows: vec![TwoHopRow {
+                anchor: page("via-page", "Via Page"),
+                children: vec![page("child-page", "Child Page")],
+            }],
+        };
+        let mut ui = mount_region(rows, move |id, gesture| {
+            sink.borrow_mut().push((id.to_owned(), gesture));
+        });
+
+        click_with(&mut ui, card_root("Top Page"), Modifiers::default());
+        click_with(&mut ui, card_root("Via Page"), Modifiers::PRIMARY);
+        click_with(
+            &mut ui,
+            card_root("Child Page"),
+            Modifiers::default().with_shift(),
+        );
+
+        assert_eq!(
+            *opened.borrow(),
+            vec![
+                ("top-page".to_owned(), LinkGesture::Current),
+                ("via-page".to_owned(), LinkGesture::Background),
+                ("child-page".to_owned(), LinkGesture::NewWindow),
+            ]
+        );
     }
 }

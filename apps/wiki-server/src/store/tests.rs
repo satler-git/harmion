@@ -226,6 +226,73 @@ fn create_page_and_snippet() {
 }
 
 #[test]
+fn list_reports_outgoing_and_backlink_counts() {
+    let a = Content::fixture("a", "page", "A", "[[b]] [[b]] [[missing]]\n".to_owned());
+    let b = Content::fixture("b", "page", "B", "[[a]]\n".to_owned());
+    let c = Content::fixture("c", "page", "C", "alone\n".to_owned());
+    let state = State::from_contents(
+        [(a.id.clone(), a), (b.id.clone(), b), (c.id.clone(), c)]
+            .into_iter()
+            .collect(),
+    );
+    let list = state.list();
+    let summary = |id: &str| {
+        list.iter()
+            .find(|summary| summary.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    assert_eq!(
+        (summary("a").outgoing_count, summary("a").backlinks_count),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        (summary("b").outgoing_count, summary("b").backlinks_count),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        (summary("c").outgoing_count, summary("c").backlinks_count),
+        (Some(0), Some(0))
+    );
+}
+
+#[test]
+fn list_counts_title_and_alias_backlinks_once_per_sender() {
+    let mut target = Content::fixture("t", "page", "Target", "target body".to_owned());
+    target.aliases = vec!["別名".to_owned()];
+    let by_title = Content::fixture("a", "page", "A", "[[Target]] [[Target]]\n".to_owned());
+    let by_alias = Content::fixture("b", "page", "B", "[[別名]]\n".to_owned());
+    let state = State::from_contents(
+        [
+            (target.id.clone(), target),
+            (by_title.id.clone(), by_title),
+            (by_alias.id.clone(), by_alias),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let list = state.list();
+    let summary = |id: &str| {
+        list.iter()
+            .find(|summary| summary.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    assert_eq!(
+        (summary("t").outgoing_count, summary("t").backlinks_count),
+        (Some(0), Some(2)),
+        "the title and alias senders both count, once each"
+    );
+    assert_eq!(
+        (summary("a").outgoing_count, summary("a").backlinks_count),
+        (Some(1), Some(0)),
+        "repeated title links resolve to one target"
+    );
+    assert_eq!(
+        (summary("b").outgoing_count, summary("b").backlinks_count),
+        (Some(1), Some(0))
+    );
+}
+
+#[test]
 fn fence_conversion_replaces_host_body_with_canonical_form() {
     let mut state = sample_state();
     let before = state.open("p-test").unwrap().body.clone();

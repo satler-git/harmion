@@ -43,6 +43,8 @@ pub(super) fn fixture_summaries() -> Vec<Summary> {
             created: String::new(),
             updated_label: updated.to_owned(),
             excerpt: excerpt.to_owned(),
+            outgoing_count: None,
+            backlinks_count: None,
             refs: 0,
         });
     };
@@ -189,6 +191,8 @@ pub(super) fn fixture_summaries() -> Vec<Summary> {
             created: String::new(),
             updated_label: updated.to_owned(),
             excerpt: excerpt.to_owned(),
+            outgoing_count: None,
+            backlinks_count: None,
             refs: 0,
         });
     };
@@ -219,6 +223,25 @@ pub(super) fn fixture_summaries() -> Vec<Summary> {
         "10/31",
         "2026-10-31 * 集計",
     );
+    // The fixture's link graph, matching the explicit `Links` of the home,
+    // reading and rust workspaces plus the home's 2-hop rows (via -> target).
+    // Both counts are present so the home's link sort and orphan filter work
+    // without a server `list`.
+    for item in &mut items {
+        let (outgoing, backlinks) = match item.id.as_str() {
+            "p-home" => (3, 3),
+            "p-goals" => (6, 2),
+            "p-receipts" => (4, 1),
+            "p-fixed" => (6, 1),
+            "p-reading" => (2, 1),
+            "p-rust" => (1, 1),
+            "p-household" | "p-review" | "p-savings" | "p-credit" | "p-emoney" | "p-returns"
+            | "p-electricity" | "p-gas" | "p-rent" | "p-phone" | "p-sub" => (0, 1),
+            _ => (0, 0),
+        };
+        item.outgoing_count = Some(outgoing);
+        item.backlinks_count = Some(backlinks);
+    }
     items
 }
 

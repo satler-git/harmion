@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -42,9 +42,36 @@ pub(crate) struct Summary {
     pub(crate) updated_label: String,
     #[serde(default)]
     pub(crate) excerpt: String,
+    /// Distinct outgoing links resolved to existing Content, as reported by
+    /// the server's `list`. Older servers and search results omit it, so the
+    /// GUI treats `None` as "unknown" rather than as zero.
+    #[serde(default)]
+    pub(crate) outgoing_count: Option<usize>,
+    /// Incoming links, as reported by the server's `list`.
+    #[serde(default)]
+    pub(crate) backlinks_count: Option<usize>,
     /// Not on the wire; the fixture uses it for the shelf's reference count.
     #[serde(default)]
     pub(crate) refs: usize,
+}
+
+/// Distinct link counts from one page's workspace links. The server already
+/// deduplicates `list` counts; the workspace link lists can repeat a page, so
+/// the same definition is applied here before updating a summary.
+pub(crate) fn link_counts(links: &Links) -> (usize, usize) {
+    let outgoing = links
+        .outgoing
+        .iter()
+        .map(|summary| summary.id.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let backlinks = links
+        .backlinks
+        .iter()
+        .map(|summary| summary.id.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+    (outgoing, backlinks)
 }
 
 impl Summary {
@@ -58,6 +85,22 @@ impl Summary {
 
     pub(crate) fn kind_label(&self) -> String {
         summary_kind(self)
+    }
+
+    /// The total link count used by the home's "most linked" sort. A payload
+    /// without the wire counts falls back to the fixture-only `refs`.
+    pub(crate) fn link_count(&self) -> usize {
+        if self.outgoing_count.is_none() && self.backlinks_count.is_none() {
+            return self.refs;
+        }
+        self.outgoing_count.unwrap_or(0) + self.backlinks_count.unwrap_or(0)
+    }
+
+    /// Whether the page is isolated: nothing links to it. A payload without
+    /// the wire count is not treated as an orphan, so old caches and search
+    /// results do not fill the orphan view with false positives.
+    pub(crate) fn is_orphan(&self) -> bool {
+        self.backlinks_count == Some(0)
     }
 }
 
@@ -103,6 +146,8 @@ impl From<&Content> for Summary {
             created: content.created.clone(),
             updated_label: content.updated_label.clone(),
             excerpt: crate::fixtures::excerpt(&content.body),
+            outgoing_count: None,
+            backlinks_count: None,
             refs: 0,
         }
     }
@@ -653,7 +698,7 @@ impl LocalSource {
     }
 
     fn remember(&self, content: &Content) {
-        let summary = Summary::from(content);
+        let mut summary = Summary::from(content);
         let mut cache = self.cache.borrow_mut();
         if let Some(workspace) = cache.workspaces.get_mut(&content.id) {
             workspace.page = content.clone();
@@ -663,6 +708,10 @@ impl LocalSource {
             .iter_mut()
             .find(|item| item.id == summary.id)
         {
+            // A save/title response has no link counts. Keep the last known
+            // counts until the next workspace metadata read replaces them.
+            summary.outgoing_count = existing.outgoing_count;
+            summary.backlinks_count = existing.backlinks_count;
             *existing = summary;
         } else {
             cache.summaries.insert(0, summary);
@@ -677,7 +726,16 @@ impl LocalSource {
             Ok(value) => match serde_json::from_value::<Workspace>(value) {
                 Ok(workspace) => {
                     self.mark_connected();
+                    let (outgoing, backlinks) = link_counts(&workspace.links);
                     let mut cache = self.cache.borrow_mut();
+                    if let Some(summary) = cache
+                        .summaries
+                        .iter_mut()
+                        .find(|summary| summary.id == workspace.page.id)
+                    {
+                        summary.outgoing_count = Some(outgoing);
+                        summary.backlinks_count = Some(backlinks);
+                    }
                     cache
                         .workspaces
                         .insert(workspace.page.id.clone(), workspace.clone());

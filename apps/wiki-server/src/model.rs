@@ -94,6 +94,13 @@ pub struct Summary {
     pub created: String,
     pub updated_label: String,
     pub excerpt: String,
+    /// Distinct outgoing links that resolve to existing Content. Only `list`
+    /// fills it; other payloads omit the count rather than claiming zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_count: Option<usize>,
+    /// Pages linking to this Content. Only `list` fills it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backlinks_count: Option<usize>,
 }
 
 impl From<&Content> for Summary {
@@ -111,6 +118,8 @@ impl From<&Content> for Summary {
             created: content.created.clone(),
             updated_label: content.updated_label.clone(),
             excerpt: excerpt(&content.body),
+            outgoing_count: None,
+            backlinks_count: None,
         }
     }
 }
@@ -229,5 +238,9 @@ mod tests {
 
         let json = serde_json::to_value(&summary).expect("summary serializes");
         assert_eq!(json["created"], "2026-01-02");
+        assert!(
+            json.get("outgoing_count").is_none() && json.get("backlinks_count").is_none(),
+            "Summary::from leaves the list-only counts out instead of claiming zero"
+        );
     }
 }

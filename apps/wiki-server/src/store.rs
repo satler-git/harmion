@@ -182,10 +182,49 @@ impl State {
     }
 
     pub fn list(&self) -> Vec<Summary> {
+        // One pass over the bodies: each sender's distinct resolved targets are
+        // its outgoing links, and each resolved target records the distinct
+        // senders linking to it. This replaces building a separate LinkIndex
+        // and parsing every body a second time.
+        let mut outgoing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (id, content) in &self.contents {
+            let mut targets = BTreeSet::new();
+            for link in parse_links(&content.body) {
+                if link.embed {
+                    continue;
+                }
+                if let Some(target) = self.resolve(&link.target) {
+                    targets.insert(target.id.clone());
+                }
+            }
+            for target in &targets {
+                if target != id {
+                    incoming
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(id.clone());
+                }
+            }
+            outgoing.insert(id.clone(), targets);
+        }
         let mut items = self
             .contents
             .values()
-            .map(Summary::from)
+            .map(|content| {
+                let mut summary = Summary::from(content);
+                summary.outgoing_count = Some(
+                    outgoing
+                        .get(&content.id)
+                        .map_or(0, std::collections::BTreeSet::len),
+                );
+                summary.backlinks_count = Some(
+                    incoming
+                        .get(&content.id)
+                        .map_or(0, std::collections::BTreeSet::len),
+                );
+                summary
+            })
             .collect::<Vec<_>>();
         items.sort_by(|a, b| {
             let a_updated = self

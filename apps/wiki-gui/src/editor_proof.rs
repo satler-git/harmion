@@ -56,7 +56,7 @@ pub(crate) type LinkOpener = Rc<dyn Fn(&str, LinkGesture)>;
 /// The gesture a click asks for. The primary modifier (Ctrl/Cmd) wins over
 /// Shift, so Ctrl+Shift+click is a deterministic background tab instead of the
 /// deferred `NewWindow` no-op.
-fn link_gesture(modifiers: Modifiers) -> LinkGesture {
+pub(crate) fn link_gesture(modifiers: Modifiers) -> LinkGesture {
     if modifiers.primary() {
         LinkGesture::Background
     } else if modifiers.shift {

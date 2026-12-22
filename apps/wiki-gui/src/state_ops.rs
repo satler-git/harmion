@@ -187,6 +187,8 @@ impl AppState {
             created: content.created.clone(),
             updated_label: "たった今".to_owned(),
             excerpt: "# 無題のページ".to_owned(),
+            outgoing_count: Some(0),
+            backlinks_count: Some(0),
             refs: 0,
         };
         self.summaries.update(|items| {

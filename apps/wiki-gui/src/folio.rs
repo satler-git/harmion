@@ -18,6 +18,9 @@ use crate::editor_proof::{
     EmbedContent, EmbedRef, EmbedResolver, EmbedState, LinkGesture, LinkOpener, TitleSet,
     editor_view, embed_cache_key, embeds_in, intrinsic_embed_state, title_set,
 };
+use crate::folio_cards::{
+    LinkRows, PageCard, TwoHopRow, card_grid_with_gesture, dedupe_links, link_region,
+};
 use crate::folio_theme::*;
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
@@ -27,6 +30,18 @@ const BODY_WIDTH: f32 = 800.0;
 const BODY_PADDING: f32 = 24.0;
 const AUTOSAVE_DELAY_MS: u64 = 800;
 const MAX_RETRY_DELAY_MS: u64 = 8_000;
+/// The temporary home tab (design §6). The colon makes it impossible to
+/// collide with a ContentId (canonical ids are hex; fixtures use `p-...`).
+const HOME_TAB_ID: &str = "folio:home";
+const HOME_TAB_TITLE: &str = "ホーム";
+
+/// The home's sort mode. The three buttons are icons only (design §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeSort {
+    Updated,
+    Linked,
+    Orphan,
+}
 
 /// The view metadata for one tab. The text and its save state live in the
 /// [`DocumentBuffer`] for [`FolioTab::id`].
@@ -66,6 +81,11 @@ struct DocumentBuffer {
     /// the summary list (or one page read) so an id-only reference shows its
     /// title instead of `id:<hex>`.
     embed_titles: Signal<BTreeMap<String, String>>,
+    /// Workspace metadata for the body's link / 2-hop region. Refreshed after
+    /// saves and list refreshes without touching the editing buffer.
+    links: Signal<Links>,
+    outline: Signal<Vec<OutlineItem>>,
+    info: Signal<PageInfo>,
     saved_body: RefCell<String>,
     rev: Cell<u64>,
     dirty: Cell<bool>,
@@ -93,6 +113,9 @@ struct DocumentBuffer {
     /// Invalidates earlier deferred embed prefetch passes.
     prefetch_token: Cell<u64>,
     retry_delay_ms: Cell<u64>,
+    /// Set when another page's save/rename may have changed this page's links.
+    /// The workspace metadata is re-read the next time the tab is shown.
+    meta_stale: Cell<bool>,
 }
 
 impl DocumentBuffer {
@@ -104,6 +127,9 @@ impl DocumentBuffer {
             cells: Rc::new(RefCell::new(Vec::new())),
             embeds: signal(BTreeMap::new()),
             embed_titles: signal(BTreeMap::new()),
+            links: signal(Links::default()),
+            outline: signal(Vec::new()),
+            info: signal(PageInfo::default()),
             saved_body: RefCell::new(String::new()),
             rev: Cell::new(0),
             dirty: Cell::new(false),
@@ -118,7 +144,18 @@ impl DocumentBuffer {
             schedule_token: Cell::new(0),
             prefetch_token: Cell::new(0),
             retry_delay_ms: Cell::new(AUTOSAVE_DELAY_MS),
+            meta_stale: Cell::new(false),
         }
+    }
+}
+
+fn home_tab() -> FolioTab {
+    FolioTab {
+        id: HOME_TAB_ID.to_owned(),
+        title: HOME_TAB_TITLE.to_owned(),
+        kind: "home".to_owned(),
+        history: vec![HOME_TAB_ID.to_owned()],
+        history_index: 0,
     }
 }
 
@@ -145,6 +182,7 @@ pub(crate) struct FolioState {
     /// The same-title chooser (composition.md §4 / D-58): a link whose title
     /// matches several pages must not silently pick one.
     chooser: Signal<Option<TitleChooser>>,
+    home_sort: Signal<HomeSort>,
     /// The highlighted row of the open `chooser`; reset when it opens.
     chooser_selected: Signal<usize>,
     top_hover: Signal<bool>,
@@ -178,6 +216,7 @@ impl FolioState {
             new_page_error: signal(None),
             chooser: signal(None),
             chooser_selected: signal(0),
+            home_sort: signal(HomeSort::Updated),
             top_hover: signal(false),
             hover_generation: Rc::new(Cell::new(0)),
             status_dot: node_ref(),
@@ -200,6 +239,10 @@ impl FolioState {
             let mut seen = std::collections::BTreeSet::new();
             for saved in session.tabs {
                 if !seen.insert(saved.id.clone()) {
+                    continue;
+                }
+                if saved.id == HOME_TAB_ID {
+                    tabs.push(home_tab());
                     continue;
                 }
                 let summary = self
@@ -313,6 +356,71 @@ impl FolioState {
         });
     }
 
+    /// Loads the workspace metadata for `id` without touching the editor
+    /// buffer. Used after saves and list refreshes so the link region follows
+    /// the server's current link graph while edits stay in place.
+    fn refresh_buffer_meta(&self, id: &str) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        if !buffer.loaded.get() || buffer.load_error.get_untracked().is_some() {
+            return;
+        }
+        match self.source.workspace(id) {
+            Ok(workspace) => {
+                self.update_summary_counts(id, &workspace.links);
+                buffer.links.set(workspace.links);
+                buffer.outline.set(workspace.outline);
+                buffer.info.set(workspace.info);
+                buffer.meta_stale.set(false);
+            }
+            Err(error) => {
+                eprintln!("wiki-gui: metadata refresh failed for {id}: {error}");
+            }
+        }
+    }
+
+    /// Refreshes the link counts on one summary from that page's workspace
+    /// links. The counts are distinct pages, matching the server's `list`.
+    fn update_summary_counts(&self, id: &str, links: &Links) {
+        let (outgoing, backlinks) = link_counts(links);
+        self.summaries.update(|items| {
+            if let Some(summary) = items.iter_mut().find(|summary| summary.id == id) {
+                summary.outgoing_count = Some(outgoing);
+                summary.backlinks_count = Some(backlinks);
+            }
+        });
+    }
+
+    /// Marks every other open buffer's link metadata stale. Saving one page can
+    /// change backlinks elsewhere, but re-reading every open tab on each save
+    /// costs one RPC per tab; the next tab switch refreshes only the one shown.
+    fn mark_other_buffers_stale(&self, saved_id: &str) {
+        for (id, buffer) in self.buffers.borrow().iter() {
+            if id != saved_id {
+                buffer.meta_stale.set(true);
+            }
+        }
+    }
+
+    fn refresh_open_meta(&self) {
+        let ids: Vec<String> = self.buffers.borrow().keys().cloned().collect();
+        for id in ids {
+            self.refresh_buffer_meta(&id);
+        }
+    }
+
+    /// Defers the metadata refresh to the next loop turn so a list refresh does
+    /// not issue one extra workspace read per open page inside the refresh
+    /// itself (the embed prefetch runs on its own effect and already reads the
+    /// changed target once).
+    fn schedule_meta_refresh(&self) {
+        let state = self.clone();
+        set_timeout(Duration::from_millis(0), move || {
+            state.refresh_open_meta();
+        });
+    }
+
     /// Creates and loads the buffer for `id` if it isn't loaded yet. Returns the
     /// content title and kind on success; a load failure is recorded in the
     /// buffer's own `load_error` channel.
@@ -328,7 +436,13 @@ impl FolioState {
         }
         match self.source.workspace(id) {
             Ok(workspace) => {
-                let page = workspace.page;
+                let Workspace {
+                    page,
+                    links,
+                    outline,
+                    info,
+                    ..
+                } = workspace;
                 *buffer.saved_body.borrow_mut() = page.body.clone();
                 buffer.rev.set(page.rev);
                 buffer.dirty.set(false);
@@ -337,7 +451,12 @@ impl FolioState {
                 buffer.load_error.set(None);
                 buffer.title_error.set(None);
                 buffer.title_draft.set(page.title.clone());
+                self.update_summary_counts(id, &links);
+                buffer.links.set(links);
+                buffer.outline.set(outline);
+                buffer.info.set(info);
                 buffer.loaded.set(true);
+                buffer.meta_stale.set(false);
                 // The saved body and clean flag are set first: if an editor is
                 // already mounted, its on_change sees a clean buffer whose text
                 // equals the saved body and does not dirty it.
@@ -461,6 +580,10 @@ impl FolioState {
                     buffer.dirty.set(true);
                     self.schedule_save(id, AUTOSAVE_DELAY_MS);
                 }
+                // The save changed this page's links; re-read only this
+                // page's metadata. Other open tabs are refreshed on switch.
+                self.refresh_buffer_meta(id);
+                self.mark_other_buffers_stale(id);
                 self.status.set(self.source.status());
             }
             Err(error) => {
@@ -592,7 +715,12 @@ impl FolioState {
                 buffer.title_draft.set(page.title.clone());
                 buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
                 buffer.conflict.set(None);
+                self.update_summary_counts(id, &workspace.links);
+                buffer.links.set(workspace.links);
+                buffer.outline.set(workspace.outline);
+                buffer.info.set(workspace.info);
                 buffer.loaded.set(true);
+                buffer.meta_stale.set(false);
                 // The saved body and clean flag are set first: the resulting
                 // on_change sees a clean buffer and does not dirty it.
                 buffer.text.set(page.body.clone());
@@ -603,6 +731,7 @@ impl FolioState {
                 self.embed_revs
                     .update(|revs| revs.insert(id.to_owned(), page.rev));
                 self.replace_summary(&page);
+                self.mark_other_buffers_stale(id);
                 self.rebuild_titles();
                 for other in self.buffers.borrow().values() {
                     other.editor.redecorate();
@@ -677,7 +806,17 @@ impl FolioState {
             let _ = self.flush_buffer(&current.id);
         }
         let target_id = tabs[index].id.clone();
-        let _ = self.ensure_buffer_loaded(&target_id);
+        if target_id != HOME_TAB_ID {
+            let _ = self.ensure_buffer_loaded(&target_id);
+            // Another tab's save/rename may have changed this page's links.
+            // Refresh its metadata only when that tab is actually shown.
+            if self
+                .buffer(&target_id)
+                .is_some_and(|buffer| buffer.meta_stale.get())
+            {
+                self.refresh_buffer_meta(&target_id);
+            }
+        }
         self.active.set(index);
         self.persist_session();
     }
@@ -719,6 +858,22 @@ impl FolioState {
 
     pub(crate) fn open_page(&self, id: &str, title: &str, kind: &str) {
         self.open(id, title, kind, false);
+    }
+
+    /// `Ctrl+T`: open the temporary home tab, or focus the existing one
+    /// (design §6). No fixed home tab is kept.
+    fn open_home(&self) {
+        if let Some(index) = self.find_tab(HOME_TAB_ID) {
+            self.switch_tab(index);
+            return;
+        }
+        if let Some(active) = self.active_id_untracked() {
+            let _ = self.flush_buffer(&active);
+        }
+        let index = self.tabs.get_untracked().len();
+        self.tabs.update(|tabs| tabs.push(home_tab()));
+        self.active.set(index);
+        self.persist_session();
     }
 
     fn open(&self, id: &str, title: &str, kind: &str, background: bool) {
@@ -790,17 +945,25 @@ impl FolioState {
         let (title, kind) = self
             .ensure_buffer_loaded(id)
             .unwrap_or((fallback_title, fallback_kind));
+        let from_home = current_id.as_deref() == Some(HOME_TAB_ID);
         self.tabs.update(|tabs| {
             if let Some(tab) = tabs.get_mut(index) {
-                let mut history = tab.history
-                    [..=tab.history_index.min(tab.history.len().saturating_sub(1))]
-                    .to_vec();
-                history.push(id.to_owned());
                 tab.id = id.to_owned();
                 tab.title = title;
                 tab.kind = kind;
-                tab.history_index = history.len() - 1;
-                tab.history = history;
+                if from_home {
+                    // The temporary home tab is overwritten, not kept in
+                    // history.
+                    tab.history = vec![id.to_owned()];
+                    tab.history_index = 0;
+                } else {
+                    let mut history = tab.history
+                        [..=tab.history_index.min(tab.history.len().saturating_sub(1))]
+                        .to_vec();
+                    history.push(id.to_owned());
+                    tab.history_index = history.len() - 1;
+                    tab.history = history;
+                }
             }
         });
         if let Some(old) = current_id {
@@ -896,7 +1059,9 @@ impl FolioState {
         {
             Ok(content) => {
                 self.new_page_error.set(None);
-                let summary = Summary::from(&content);
+                let mut summary = Summary::from(&content);
+                summary.outgoing_count = Some(0);
+                summary.backlinks_count = Some(0);
                 self.summaries.update(|items| {
                     items.retain(|item| item.id != summary.id);
                     items.insert(0, summary);
@@ -911,6 +1076,9 @@ impl FolioState {
                 buffer.load_error.set(None);
                 buffer.title_error.set(None);
                 buffer.title_draft.set(content.title.clone());
+                buffer.links.set(Links::default());
+                buffer.outline.set(Vec::new());
+                buffer.info.set(PageInfo::default());
                 buffer.loaded.set(true);
                 buffer.text.set(content.body.clone());
                 let tab = FolioTab {
@@ -920,9 +1088,25 @@ impl FolioState {
                     history: vec![content.id.clone()],
                     history_index: 0,
                 };
-                let index = self.tabs.get_untracked().len();
-                self.tabs.update(|tabs| tabs.push(tab));
-                self.active.set(index);
+                let active_index = self.active_index();
+                let from_home = self
+                    .tabs
+                    .get_untracked()
+                    .get(active_index)
+                    .is_some_and(|current| current.id == HOME_TAB_ID);
+                if from_home {
+                    // Opening a new page from the temporary home overwrites it.
+                    self.tabs.update(|tabs| {
+                        if let Some(current) = tabs.get_mut(active_index) {
+                            *current = tab;
+                        }
+                    });
+                    self.active.set(active_index);
+                } else {
+                    let index = self.tabs.get_untracked().len();
+                    self.tabs.update(|tabs| tabs.push(tab));
+                    self.active.set(index);
+                }
                 self.status.set(self.source.status());
                 self.persist_session();
             }
@@ -1051,6 +1235,21 @@ impl FolioState {
         }
     }
 
+    /// Opens a card's page with the gesture its click asked for. Home cards
+    /// overwrite the temporary home tab for a plain click; link cards use the
+    /// same rules as body links.
+    fn open_card(&self, id: &str, gesture: LinkGesture) {
+        let summary = self
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == id);
+        let (title, kind) = summary
+            .map(|summary| (summary.title, summary.content_type))
+            .unwrap_or_else(|| (String::new(), "page".to_owned()));
+        self.open_with_gesture(id, &title, &kind, gesture);
+    }
+
     /// Creates the page a title link points at and opens it. A failure keeps the
     /// body unchanged and surfaces a short error.
     fn create_and_open(&self, title: &str, gesture: LinkGesture) {
@@ -1170,6 +1369,8 @@ impl FolioState {
                 self.update_tab_meta(id, &content.title, &content.content_type);
                 self.replace_summary(&content);
                 self.rebuild_titles();
+                self.refresh_buffer_meta(id);
+                self.mark_other_buffers_stale(id);
                 // Link styling depends on the known titles.
                 for other in self.buffers.borrow().values() {
                     other.editor.redecorate();
@@ -1205,6 +1406,11 @@ impl FolioState {
         match self.source.workspace(id) {
             Ok(workspace) => {
                 buffer.rev.set(workspace.page.rev);
+                self.update_summary_counts(id, &workspace.links);
+                buffer.links.set(workspace.links);
+                buffer.outline.set(workspace.outline);
+                buffer.info.set(workspace.info);
+                buffer.meta_stale.set(false);
                 true
             }
             Err(_) => false,
@@ -1229,11 +1435,15 @@ impl FolioState {
         }
     }
 
-    /// Replaces one summary in place, preserving the list order.
+    /// Replaces one summary in place, preserving the list order and the link
+    /// counts. `Summary::from` has no counts; losing the existing ones would
+    /// break the home's link sort and orphan filter until the next `list`.
     fn replace_summary(&self, content: &Content) {
-        let summary = Summary::from(content);
+        let mut summary = Summary::from(content);
         self.summaries.update(|items| {
             if let Some(existing) = items.iter_mut().find(|item| item.id == summary.id) {
+                summary.outgoing_count = existing.outgoing_count;
+                summary.backlinks_count = existing.backlinks_count;
                 *existing = summary;
             } else {
                 items.insert(0, summary);
@@ -1292,6 +1502,7 @@ impl FolioState {
                 for id in retry {
                     let _ = self.ensure_buffer_loaded(&id);
                 }
+                self.schedule_meta_refresh();
                 self.refresh_error.set(None);
                 self.status.set(self.source.status());
             }
@@ -1672,6 +1883,9 @@ fn body_area(state: &FolioState) -> Div {
 }
 
 fn document_row(state: &FolioState, id: &str) -> Div {
+    if id == HOME_TAB_ID {
+        return home_row(state);
+    }
     let Some(buffer) = state.buffer(id) else {
         return div().hidden();
     };
@@ -1692,25 +1906,231 @@ fn document_row(state: &FolioState, id: &str) -> Div {
             }
         });
     let chrome = page_chrome(state, id);
-    let editor = editor_area(state, id, buffer);
+    let editor = editor_area(state, id, buffer.clone());
+    let links = link_section(state, buffer);
     row.child(
         div()
             .w_full()
             .flex()
-            .justify_center()
-            .px(BODY_PADDING)
+            .flex_col()
             .child(
                 div()
                     .w_full()
-                    .max_w(BODY_WIDTH)
-                    .pt(12.0_f32)
-                    .pb(120.0_f32)
                     .flex()
-                    .flex_col()
-                    .child(chrome)
-                    .child(editor),
-            ),
+                    .justify_center()
+                    .px(BODY_PADDING)
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(BODY_WIDTH)
+                            .pt(12.0_f32)
+                            .flex()
+                            .flex_col()
+                            .child(chrome)
+                            .child(editor),
+                    ),
+            )
+            .child(links)
+            .child(div().w_full().h(120.0_f32).flex_none()),
     )
+}
+
+/// The links and 2-hop region under the body (design §8). The card click uses
+/// the same gesture rules as body links.
+fn link_section(state: &FolioState, buffer: Rc<DocumentBuffer>) -> View {
+    let open_state = state.clone();
+    link_region(
+        move || link_rows(&buffer.links.get()),
+        move |target: &str, gesture: LinkGesture| open_state.open_card(target, gesture),
+    )
+}
+
+fn page_card(summary: &Summary) -> PageCard {
+    PageCard {
+        id: summary.id.clone(),
+        title: summary.title.clone(),
+        excerpt: summary.excerpt.clone(),
+        // No image pipeline yet; cards with images are not known here.
+        image: None,
+    }
+}
+
+/// Builds the deduplicated link rows from one page's workspace links. 2-hop
+/// targets are grouped by the page they were reached through, keeping the
+/// server's order.
+fn link_rows(links: &Links) -> LinkRows {
+    let direct: Vec<PageCard> = links.outgoing.iter().map(page_card).collect();
+    let backlinks: Vec<PageCard> = links.backlinks.iter().map(page_card).collect();
+    let mut rows: Vec<TwoHopRow> = Vec::new();
+    for hop in &links.two_hop {
+        if let Some(row) = rows.iter_mut().find(|row| row.anchor.id == hop.via.id) {
+            row.children.push(page_card(&hop.target));
+        } else {
+            rows.push(TwoHopRow {
+                anchor: page_card(&hop.via),
+                children: vec![page_card(&hop.target)],
+            });
+        }
+    }
+    dedupe_links(&direct, &backlinks, &rows)
+}
+
+fn home_row(state: &FolioState) -> Div {
+    let active_state = state.clone();
+    let active_id = HOME_TAB_ID.to_owned();
+    let row = div()
+        .w_full()
+        .flex_1()
+        .min_h(0.0_f32)
+        .overflow_y_scroll()
+        .dyn_style(move |style| {
+            if active_state.active_id().as_deref() == Some(active_id.as_str()) {
+                style
+            } else {
+                let mut hidden = style;
+                hidden.display = Some(Display::None);
+                hidden
+            }
+        });
+    let page_ids = Rc::new(RefCell::new(Vec::<String>::new()));
+    let cards_state = state.clone();
+    let cards_ids = page_ids.clone();
+    let cards = move || {
+        let pages = home_pages(&cards_state);
+        *cards_ids.borrow_mut() = pages.iter().map(|summary| summary.id.clone()).collect();
+        pages
+            .iter()
+            .map(|summary| page_card(summary).card())
+            .collect::<Vec<_>>()
+    };
+    let open_state = state.clone();
+    let open_ids = page_ids;
+    let grid = card_grid_with_gesture(cards, move |index, gesture| {
+        let id = open_ids.borrow().get(index).cloned();
+        if let Some(id) = id {
+            open_state.open_card(&id, gesture);
+        }
+    });
+    row.child(
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .pt(16.0_f32)
+            .pb(120.0_f32)
+            .gap(16.0_f32)
+            .child(home_header(state))
+            .child(grid),
+    )
+}
+
+fn home_header(state: &FolioState) -> Div {
+    let sort_group = div()
+        .h(28.0_f32)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(2.0_f32)
+        .child(home_sort_button(
+            state,
+            HomeSort::Updated,
+            icons::SORT,
+            "更新順",
+        ))
+        .child(home_sort_button(
+            state,
+            HomeSort::Linked,
+            icons::LINK_2,
+            "リンクが多い順",
+        ))
+        .child(home_sort_button(
+            state,
+            HomeSort::Orphan,
+            icons::BLOCK,
+            "孤立ページ",
+        ));
+    let new_state = state.clone();
+    let actions = div()
+        .h(28.0_f32)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(2.0_f32)
+        .child(
+            div()
+                .size(28.0_f32)
+                .rounded(7.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.role(Role::Button).label("新しいページ"))
+                .on_click(move |_| new_state.new_page())
+                .child(icon(icons::ADD, 15.0_f32).text_color(TEXT_MUTED)),
+        );
+    div()
+        .w_full()
+        .h(28.0_f32)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(20.0_f32)
+        .child(sort_group)
+        .child(actions)
+}
+
+fn home_sort_button(
+    state: &FolioState,
+    sort: HomeSort,
+    symbol: &'static anti_webui_symbols_outlined::Symbol,
+    label: &'static str,
+) -> Div {
+    let click_state = state.clone();
+    let style_state = state.clone();
+    let icon_state = state.clone();
+    div()
+        .size(28.0_f32)
+        .rounded(7.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .dyn_style(move |style| {
+            if style_state.home_sort.get() == sort {
+                style.bg(SURFACE_RAISED)
+            } else {
+                style
+            }
+        })
+        .access(move |access| access.role(Role::Button).label(label))
+        .on_click(move |_| click_state.home_sort.set(sort))
+        .child(icon(symbol, 16.0_f32).dyn_style(move |style| {
+            style.text_color(if icon_state.home_sort.get() == sort {
+                TEXT
+            } else {
+                TEXT_MUTED
+            })
+        }))
+}
+
+/// The home's pages in the selected order. Updated keeps the server's
+/// newest-first list order; linked sorts by total link count; orphan keeps
+/// only pages with no backlinks.
+fn home_pages(state: &FolioState) -> Vec<Summary> {
+    let mut pages: Vec<Summary> = state
+        .summaries
+        .get()
+        .into_iter()
+        .filter(|summary| summary.is_page())
+        .collect();
+    match state.home_sort.get() {
+        HomeSort::Updated => {}
+        HomeSort::Linked => pages.sort_by_key(|summary| std::cmp::Reverse(summary.link_count())),
+        HomeSort::Orphan => pages.retain(|summary| summary.is_orphan()),
+    }
+    pages
 }
 
 fn editor_area(state: &FolioState, id: &str, buffer: Rc<DocumentBuffer>) -> Div {
@@ -2384,6 +2804,9 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     } else if ctrl && event.key.is_char('n') {
         event.prevent_default();
         state.new_page();
+    } else if ctrl && event.key.is_char('t') {
+        event.prevent_default();
+        state.open_home();
     } else if ctrl && event.key.is_char('r') {
         event.prevent_default();
         state.refresh_summaries();
@@ -2517,6 +2940,33 @@ mod tests {
                 .borrow_mut()
                 .retain(|summary| summary.id != id);
             self.workspaces.borrow_mut().remove(id);
+        }
+
+        fn summary(&self, id: &str) -> Summary {
+            self.summaries
+                .borrow()
+                .iter()
+                .find(|summary| summary.id == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing summary {id}"))
+        }
+
+        fn set_links(&self, id: &str, links: Links) {
+            self.workspaces
+                .borrow_mut()
+                .get_mut(id)
+                .expect("the page exists")
+                .links = links;
+        }
+
+        fn set_summary_counts(&self, id: &str, outgoing: usize, backlinks: usize) {
+            let mut summaries = self.summaries.borrow_mut();
+            let summary = summaries
+                .iter_mut()
+                .find(|summary| summary.id == id)
+                .unwrap_or_else(|| panic!("missing summary {id}"));
+            summary.outgoing_count = Some(outgoing);
+            summary.backlinks_count = Some(backlinks);
         }
 
         /// The 409 the server returns. `Store` is `store::save` /
@@ -2728,6 +3178,34 @@ mod tests {
         }
     }
 
+    fn fixture_source() -> Rc<FakeSource> {
+        let source = FakeSource::new(&[("p-home", "家計の記録", "body")]);
+        *source.summaries.borrow_mut() = crate::fixtures::fixture_summaries();
+        let summaries = source.summaries.borrow();
+        let summary = |id: &str| {
+            summaries
+                .iter()
+                .find(|summary| summary.id == id)
+                .expect("fixture summary")
+                .clone()
+        };
+        let links = vec![
+            summary("p-goals"),
+            summary("p-receipts"),
+            summary("p-fixed"),
+        ];
+        source.set_links(
+            "p-home",
+            Links {
+                outgoing: links.clone(),
+                backlinks: links,
+                ..Links::default()
+            },
+        );
+        drop(summaries);
+        source
+    }
+
     fn mount(state: FolioState) -> Ui {
         let mut ui = Ui::new(move || layout(&state));
         ui.handle_event(WindowEvent::Resized {
@@ -2832,6 +3310,10 @@ mod tests {
     }
 
     fn click_node(ui: &mut Ui, id: NodeId) {
+        click_node_with(ui, id, Modifiers::default());
+    }
+
+    fn click_node_with(ui: &mut Ui, id: NodeId, modifiers: Modifiers) {
         let point = with_doc(|document| {
             let rect = document.window_rect(id).expect("node laid out");
             PointF::new(
@@ -2844,16 +3326,21 @@ mod tests {
                 position: point,
                 button: PointerButton::Primary,
                 pressed,
-                modifiers: Modifiers::default(),
+                modifiers,
                 time: 0,
             });
         }
         ui.update();
     }
 
-    fn click_icon_button(ui: &mut Ui, glyph: &str) {
+    fn click_text_with(ui: &mut Ui, label: &str, modifiers: Modifiers) {
+        let node = find_text_node(label).unwrap_or_else(|| panic!("no text node {label:?}"));
+        click_node_with(ui, node, modifiers);
+    }
+
+    fn click_icon_button_node(glyph: &str) -> NodeId {
         let icon = find_text_node(glyph).expect("the icon is drawn");
-        let button = with_doc(|document| {
+        with_doc(|document| {
             let mut id = icon;
             while document.nodes[id].listeners.click.is_none() {
                 id = document.nodes[id]
@@ -2861,8 +3348,43 @@ mod tests {
                     .expect("the icon sits in a button");
             }
             id
-        });
-        click_node(ui, button);
+        })
+    }
+
+    fn click_icon_button(ui: &mut Ui, glyph: &str) {
+        click_node(ui, click_icon_button_node(glyph));
+    }
+
+    fn has_cushion_rule() -> bool {
+        with_doc(|document| {
+            let Some(root) = document.root else {
+                return false;
+            };
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                let node = &document.nodes[id];
+                if node.visible && node.rect.height == 1 && node.computed.background == HAIRLINE {
+                    return true;
+                }
+                stack.extend(node.children.iter().copied());
+            }
+            false
+        })
+    }
+
+    fn order_of<'a>(text: &str, needles: &[&'a str]) -> Vec<&'a str> {
+        let mut positions: Vec<(usize, &'a str)> = needles
+            .iter()
+            .map(|needle| {
+                (
+                    text.find(needle)
+                        .unwrap_or_else(|| panic!("missing {needle:?} in {text:?}")),
+                    *needle,
+                )
+            })
+            .collect();
+        positions.sort_by_key(|(position, _)| *position);
+        positions.into_iter().map(|(_, needle)| needle).collect()
     }
 
     /// Clicks the quiet text action whose label is `label`.
@@ -4945,5 +5467,477 @@ mod tests {
             buffer_of(&state, "p1").host.get(),
             "focus returns to the body from the root handler too"
         );
+    }
+
+    #[test]
+    fn the_link_region_shows_deduped_links_and_two_hop_cards() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "body"),
+            ("p2", "Two", "two"),
+            ("p3", "Three", "three"),
+            ("via", "Via", "via"),
+            ("child", "Child", "child"),
+        ]);
+        let p2 = source.summary("p2");
+        let p3 = source.summary("p3");
+        let via = source.summary("via");
+        let child = source.summary("child");
+        source.set_links(
+            "p1",
+            Links {
+                outgoing: vec![p2.clone()],
+                backlinks: vec![p2, p3],
+                two_hop: vec![TwoHop {
+                    via,
+                    target: child,
+                    reason: String::new(),
+                }],
+            },
+        );
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        let text = visible_text();
+        assert_eq!(text.matches("Two").count(), 1, "{text}");
+        assert!(text.contains("Three"), "{text}");
+        assert!(text.contains("Via"), "{text}");
+        assert!(text.contains("Child"), "{text}");
+        assert!(has_cushion_rule());
+
+        state.open_page("p2", "Two", "page");
+        ui.update();
+        let text = visible_text();
+        assert!(!text.contains("Via"), "{text}");
+        assert!(!text.contains("Child"), "{text}");
+        assert!(
+            !has_cushion_rule(),
+            "a page with no links draws no cushion rule"
+        );
+    }
+
+    #[test]
+    fn link_cards_open_pages_with_the_click_gesture() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "body"),
+            ("p2", "Two", "two"),
+            ("p3", "Three", "three"),
+            ("via", "Via", "via"),
+        ]);
+        let p2 = source.summary("p2");
+        let p3 = source.summary("p3");
+        let via = source.summary("via");
+        source.set_links(
+            "p1",
+            Links {
+                outgoing: vec![p2],
+                backlinks: Vec::new(),
+                two_hop: vec![TwoHop {
+                    via,
+                    target: p3,
+                    reason: String::new(),
+                }],
+            },
+        );
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        click_text_with(&mut ui, "Two", Modifiers::default());
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+
+        state.open_page("p1", "One", "page");
+        ui.update();
+        click_text_with(&mut ui, "Via", Modifiers::default());
+        assert_eq!(
+            state.active_id().as_deref(),
+            Some("via"),
+            "the anchor card opens the via page"
+        );
+
+        state.open_page("p1", "One", "page");
+        ui.update();
+        click_text_with(&mut ui, "Three", Modifiers::PRIMARY);
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+        assert_eq!(state.tabs.get_untracked()[1].id, "p3");
+    }
+
+    #[test]
+    fn each_tab_shows_its_own_link_region() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "body1"),
+            ("p2", "Two", "body2"),
+            ("a", "Alpha", "alpha body"),
+            ("b", "Beta", "beta body"),
+        ]);
+        let alpha = source.summary("a");
+        let beta = source.summary("b");
+        source.set_links(
+            "p1",
+            Links {
+                outgoing: vec![alpha],
+                ..Links::default()
+            },
+        );
+        source.set_links(
+            "p2",
+            Links {
+                outgoing: vec![beta],
+                ..Links::default()
+            },
+        );
+        let state = FolioState::new(source, true);
+        state.open("p2", "Two", "page", true);
+        let mut ui = mount(state.clone());
+
+        let text = visible_text();
+        assert!(text.contains("Alpha"), "{text}");
+        assert!(!text.contains("Beta"), "{text}");
+
+        state.switch_to_id("p2");
+        ui.update();
+        let text = visible_text();
+        assert!(text.contains("Beta"), "{text}");
+        assert!(!text.contains("Alpha"), "{text}");
+    }
+
+    #[test]
+    fn saving_and_refreshing_update_the_open_pages_link_region() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "body"),
+            ("p2", "Two", "two"),
+            ("p3", "Three", "three"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        assert!(!visible_text().contains("Two"));
+
+        let p2 = source.summary("p2");
+        source.set_links(
+            "p1",
+            Links {
+                outgoing: vec![p2],
+                ..Links::default()
+            },
+        );
+        state.refresh_summaries();
+        ui.tick(std::time::Instant::now() + std::time::Duration::from_millis(1));
+        ui.update();
+        assert!(
+            visible_text().contains("Two"),
+            "refresh updates the link region: {}",
+            visible_text()
+        );
+
+        let p3 = source.summary("p3");
+        source.set_links(
+            "p1",
+            Links {
+                outgoing: vec![p3],
+                ..Links::default()
+            },
+        );
+        let buffer = buffer_of(&state, "p1");
+        buffer.text.set("changed".to_owned());
+        state.on_buffer_change("p1", "changed");
+        state.save_document("p1");
+        ui.update();
+
+        let text = visible_text();
+        assert!(text.contains("Three"), "{text}");
+        assert!(!text.contains("Two"), "{text}");
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "changed",
+            "a metadata refresh never overwrites the edited body"
+        );
+    }
+
+    #[test]
+    fn saving_refreshes_only_the_saved_pages_metadata_and_switching_refreshes_the_other() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "body"),
+            ("p2", "Two", "two"),
+            ("p3", "Three", "three"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        state.open("p2", "Two", "page", true);
+        let mut ui = mount(state.clone());
+        let p3 = source.summary("p3");
+        source.set_links(
+            "p2",
+            Links {
+                outgoing: vec![p3],
+                ..Links::default()
+            },
+        );
+        let calls = source.workspace_calls.get();
+        let p1 = buffer_of(&state, "p1");
+        p1.text.set("changed".to_owned());
+        state.on_buffer_change("p1", "changed");
+        state.save_document("p1");
+        assert_eq!(
+            source.workspace_calls.get(),
+            calls + 1,
+            "a save re-reads only the saved page's metadata, not every open tab"
+        );
+
+        state.switch_to_id("p2");
+        ui.update();
+        assert_eq!(
+            source.workspace_calls.get(),
+            calls + 2,
+            "the stale tab refreshes once when it is shown"
+        );
+        assert!(
+            visible_text().contains("Three"),
+            "the other tab's link region updates on switch: {}",
+            visible_text()
+        );
+
+        state.switch_to_id("p1");
+        assert_eq!(
+            source.workspace_calls.get(),
+            calls + 2,
+            "switching to a fresh tab costs no metadata read"
+        );
+    }
+
+    #[test]
+    fn saving_and_renaming_update_and_keep_summary_link_counts() {
+        let source = FakeSource::new(&[("p1", "Old", "body"), ("p2", "Two", "two")]);
+        source.set_summary_counts("p1", 7, 8);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p2 = source.summary("p2");
+        source.set_links(
+            "p1",
+            Links {
+                outgoing: vec![p2.clone(), p2.clone()],
+                backlinks: vec![p2],
+                ..Links::default()
+            },
+        );
+        let p1 = buffer_of(&state, "p1");
+        p1.text.set("changed".to_owned());
+        state.on_buffer_change("p1", "changed");
+        state.save_document("p1");
+        let counts = |state: &FolioState| {
+            let summary = state
+                .summaries
+                .get_untracked()
+                .into_iter()
+                .find(|summary| summary.id == "p1")
+                .expect("p1 summary");
+            (summary.outgoing_count, summary.backlinks_count)
+        };
+        assert_eq!(
+            counts(&state),
+            (Some(1), Some(1)),
+            "a save updates the counts from deduplicated workspace links"
+        );
+
+        submit_title(&mut ui, &state, "p1", "New");
+        assert_eq!(
+            counts(&state),
+            (Some(1), Some(1)),
+            "a rename keeps the counts instead of replacing them with None"
+        );
+    }
+
+    #[test]
+    fn replacing_a_summary_keeps_its_existing_link_counts() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        state.summaries.update(|items| {
+            let summary = items
+                .iter_mut()
+                .find(|summary| summary.id == "p1")
+                .expect("p1 summary");
+            summary.outgoing_count = Some(4);
+            summary.backlinks_count = Some(5);
+        });
+        let content = source.workspace("p1").unwrap().page;
+        state.replace_summary(&content);
+        let summary = state
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == "p1")
+            .expect("p1 summary");
+        assert_eq!(
+            (summary.outgoing_count, summary.backlinks_count),
+            (Some(4), Some(5)),
+            "Summary::from has no counts, so replace_summary must keep the old ones"
+        );
+    }
+
+    #[test]
+    fn fixture_home_sorts_by_fixture_link_counts() {
+        let source = fixture_source();
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "t");
+        state.close_tab_by_id("p-home");
+        ui.update();
+
+        click_icon_button(&mut ui, &icons::LINK_2.ch.to_string());
+        ui.update();
+        let text = visible_text();
+        let expected = [
+            "2026年の目標",
+            "固定費の見直し",
+            "レシート処理",
+            "読書ノート",
+            "Rustのメモ",
+        ];
+        assert_eq!(order_of(&text, &expected), expected, "{text}");
+
+        click_icon_button(&mut ui, &icons::BLOCK.ch.to_string());
+        ui.update();
+        let text = visible_text();
+        assert!(text.contains("日記 11/22"), "{text}");
+        assert!(!text.contains("2026年の目標"), "{text}");
+        assert!(!text.contains("家計の記録"), "{text}");
+    }
+
+    #[test]
+    fn ctrl_t_opens_a_temporary_home_tab_and_focuses_it() {
+        let source = FakeSource::new(&[("p1", "One", "body"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+
+        shortcut(&mut ui, "t");
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+        assert_eq!(state.active_id().as_deref(), Some(HOME_TAB_ID));
+        assert!(visible_text().contains("Two"));
+
+        shortcut(&mut ui, "t");
+        assert_eq!(
+            state.tabs.get_untracked().len(),
+            2,
+            "Ctrl+T focuses the existing home tab"
+        );
+        assert_eq!(state.active_id().as_deref(), Some(HOME_TAB_ID));
+
+        click_text_with(&mut ui, "Two", Modifiers::default());
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+        assert!(
+            state
+                .tabs
+                .get_untracked()
+                .iter()
+                .all(|tab| tab.id != HOME_TAB_ID),
+            "opening a page overwrites the temporary home tab"
+        );
+        assert_eq!(state.tabs.get_untracked()[0].id, "p1");
+    }
+
+    #[test]
+    fn home_sorts_by_updated_links_and_orphans_with_icon_only_buttons() {
+        let source = FakeSource::new(&[
+            ("a", "Alpha", "ex-alpha"),
+            ("b", "Beta", "ex-beta"),
+            ("c", "Gamma", "ex-gamma"),
+        ]);
+        source.set_summary_counts("a", 0, 0);
+        source.set_summary_counts("b", 3, 1);
+        source.set_summary_counts("c", 1, 2);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "t");
+        state.close_tab_by_id("a");
+        ui.update();
+
+        let text = visible_text();
+        assert_eq!(
+            order_of(&text, &["Alpha", "Beta", "Gamma"]),
+            vec!["Alpha", "Beta", "Gamma"],
+            "updated keeps the server's newest-first order"
+        );
+        assert!(!text.contains("更新順"), "sort buttons carry no labels");
+
+        click_icon_button(&mut ui, &icons::LINK_2.ch.to_string());
+        ui.update();
+        let text = visible_text();
+        assert_eq!(
+            order_of(&text, &["Alpha", "Beta", "Gamma"]),
+            vec!["Beta", "Gamma", "Alpha"]
+        );
+
+        click_icon_button(&mut ui, &icons::BLOCK.ch.to_string());
+        ui.update();
+        let text = visible_text();
+        assert!(text.contains("Alpha"), "{text}");
+        assert!(!text.contains("Beta"), "{text}");
+        assert!(!text.contains("Gamma"), "{text}");
+
+        let selected = click_icon_button_node(&icons::BLOCK.ch.to_string());
+        with_doc(|document| {
+            assert_eq!(document.nodes[selected].computed.background, SURFACE_RAISED)
+        });
+        let other = click_icon_button_node(&icons::SORT.ch.to_string());
+        with_doc(|document| assert_ne!(document.nodes[other].computed.background, SURFACE_RAISED));
+    }
+
+    #[test]
+    fn the_home_new_page_button_creates_a_page_and_overwrites_the_home_tab() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "t");
+        state.close_tab_by_id("p1");
+        ui.update();
+
+        click_icon_button(&mut ui, &icons::ADD.ch.to_string());
+        let tabs = state.tabs.get_untracked();
+        assert_eq!(tabs.len(), 1);
+        assert_ne!(tabs[0].id, HOME_TAB_ID);
+        assert_eq!(tabs[0].title, "無題のページ");
+        assert_eq!(state.active_id().as_deref(), Some(tabs[0].id.as_str()));
+        let summary = state
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == tabs[0].id)
+            .expect("the new page's summary");
+        assert_eq!(
+            (summary.outgoing_count, summary.backlinks_count),
+            (Some(0), Some(0)),
+            "a new page is known to have no links"
+        );
+    }
+
+    #[test]
+    fn session_restore_keeps_a_home_tab_without_loading_it() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        *source.session.borrow_mut() = Some(SessionFile {
+            tabs: vec![
+                SessionTab {
+                    id: HOME_TAB_ID.to_owned(),
+                    title: HOME_TAB_TITLE.to_owned(),
+                    kind: "home".to_owned(),
+                    scroll: 0.0,
+                    outline: 0,
+                },
+                SessionTab {
+                    id: "p1".to_owned(),
+                    title: "One".to_owned(),
+                    kind: "page".to_owned(),
+                    scroll: 0.0,
+                    outline: 0,
+                },
+            ],
+            active: 0,
+        });
+        let state = FolioState::new(source.clone(), false);
+        let tabs = state.tabs.get_untracked();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].id, HOME_TAB_ID);
+        assert_eq!(tabs[1].id, "p1");
+        assert_eq!(source.workspace_calls.get(), 1, "only the page is loaded");
+        assert_eq!(state.active_id().as_deref(), Some(HOME_TAB_ID));
     }
 }
