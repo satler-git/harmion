@@ -40,7 +40,6 @@ Android の文書エディタは同じ規則の多くを既に実装している
 - **面ごとの状態**: fold はタブ固有の Signal、埋め込みの折りたたみは widget ローカル。`redecorate_all` / `in_preedit` / `clear_history` は全ビューを走査する。`all_view_handles` は `views` に登録中のものだけを返す。
 - **ライフサイクル**: ウィンドウ／タブを閉じると、その view_id のハンドルと `@{view_id}/` の埋め込みビューだけを破棄し、他ウィンドウが参照する `DocumentBuffer` は残す。`discard_view` は全 buffer の views/embed_views から `@{view_id}/` を除去する。削除は全ウィンドウのタブ・履歴・`closed_tabs`・view に波及する。`document_row` のタブ不在フォールバックは view を登録しない。
 - **Undo/Redo の残差**: 下記 §6 のとおり、共有 `DocumentBuffer` 側の文書全体の Undo は未実装である。anti-webui の Undo 履歴は `text_editor` ノード（`EditorRef`）単位で、`EditorData.undo` は private、公開 API は `set_text` / `replace` のみで非記録 setter がない。共有 Signal に束縛された各エディタは他面の編集を programmatic sync として undo 履歴に記録するため、未編集の別ウィンドウで `Ctrl+Z` すると他ウィンドウの編集が戻る。`on_change` の重複通知自体は `DocumentBuffer.last_change` で処理を1回に抑えた（フレームワークの callback は発火する）。`DocumentBuffer` 側の共有 Undo は `Ctrl+Z` 横取り＋per-view undo 実装が必要で未実装。
-- **カーソル写像の残差**: anti-webui の `replace` は置換範囲内／末尾を挿入末尾へ寄せ、`set_text` の差分境界は char boundary 丸め（書記素クラスタ境界ではない）。削除・範囲置換・末尾追加・結合文字／絵文字の実挙動はテストで固定した（§4.1 の理想との差）。
 
 ### 3.1 未変換の `!` フェンスの遷移（W-10・C-8）
 
@@ -66,11 +65,9 @@ snippet へ変換される前のフェンスの本文はホストの本文の一
 |---|---|
 | `pos <= start` | `pos` |
 | `pos >= end` | `pos + delta` |
-| `start < pos < end` | `start` にクランプ |
+| `start < pos < end` | `start + new_len`（挿入末尾。削除なら `start` と一致） |
 
-最終位置は必ず本文の有効範囲内に収め、**書記素クラスタの境界へ丸める**。
-
-実装（W-12）の残差: anti-webui の `replace` は置換範囲内／末尾を挿入末尾へ寄せ、`set_text` の差分境界は char boundary 丸め（書記素クラスタ境界ではない）。たとえば置換範囲の内側にいるカーソルは、仕様では `start` にクランプされるが、実装は挿入末尾（`start + new_len`）へ移動する。削除では両者とも `start` で一致し、挿入／置換で差が出る。丸めは char boundary で、書記素クラスタ境界ではない。削除・範囲置換・末尾追加・結合文字／絵文字の実挙動はテストで固定した。
+最終位置は必ず本文の有効範囲内に収め、**書記素クラスタの境界へ丸める**。2026-12-23 に `third_party/anti-webui-core` の写像を書記素クラスタ境界対応にした（結合文字や絵文字の途中にカーソルは入らない）。
 
 ### 4.2 IME 変換中の保護
 
@@ -112,7 +109,7 @@ snippet へ変換される前のフェンスの本文はホストの本文の一
 - 別ウィンドウで開いた場合は、**新しい `ViewState` を作って同じ `DocumentBuffer` に紐づける**。
 - タブやウィンドウを閉じるときは、その `ViewState`（`BufferView` と `@{view_id}/` の埋め込みビュー）だけを破棄する。
 - `DocumentBuffer` の参照カウント（紐づく `ViewState` と埋め込み表示を含む）が 0 になっても、**未保存の変更や送信待ちがある間は破棄しない**。フラッシュ（保存、またはローカル下書きの永続化）が完了してから解放する。
-- 起動時は最後のウィンドウを復元し、閉じたタブとウィンドウの履歴（`Ctrl+Shift+T`）を永続化する。復元の単位は `ViewState` であり、`DocumentBuffer` は必要になった時点で作る。W-12 で `SessionFile.windows`（複数ウィンドウ）と `closed_tabs`（上限50件）を永続化し、旧 `tabs`/`active` も後方互換で読む。最初のウィンドウは同期復元、残りは layout 内で `open_window` して復元する。`SessionWindow` は安定した `id: u64` を持ち、`SessionClosedTab` / `ClosedTab` は `window_id: Option<u64>` を永続化する。旧シェルの `tabs`/`active` は保存時に最初の保存済みウィンドウへ書き込み（`windows` が空なら `id: 0` の1ウィンドウとして保存）、他のウィンドウと `closed_tabs` は保持する。
+- 起動時は最後のウィンドウを復元し、閉じたタブとウィンドウの履歴（`Ctrl+Shift+T`）を永続化する。復元の単位は `ViewState` であり、`DocumentBuffer` は必要になった時点で作る。W-12 で `SessionFile.windows`（複数ウィンドウ）と `closed_tabs`（上限50件）を永続化し、旧 `tabs`/`active` も後方互換で読む。最初のウィンドウは同期復元、残りは layout 内で `open_window` して復元する。`SessionWindow` は安定した `id: u64` を持ち、`SessionClosedTab` / `ClosedTab` は `window_id: Option<u64>` を永続化する。旧シェルの保存は互換を取らず、`SessionFile` の旧 `tabs`/`active` だけを保存する（新シェルの `windows`/`closed_tabs` は上書きされる）。
 - ウィンドウは閉じる順序を問わず独立して閉じられ、最後のウィンドウを閉じるとアプリが終了する。`anti-webui-app` 0.1.0 を `third_party/anti-webui-app` に vendoring し、workspace の `[patch."https://github.com/bea4dev/AntiWebUI"]` で差し替えて、最初のウィンドウの終了で全ウィンドウを閉じる runner の特別扱いを削除した。非最後のウィンドウは自分のタブと到達可能な埋め込みだけを flush し、最後のウィンドウは全 buffer を flush する。
 - `Ctrl+Shift+T` は閉じたタブを元のウィンドウへ戻す。元のウィンドウがまだ開いていればそのウィンドウのタブとして復元してフォーカスし（別ウィンドウならそのウィンドウの tabs/active signal を更新）、元のウィンドウが存在しなければ同じ `window_id` で新しいウィンドウを作って復元する。古いキャッシュの `window_id` なしエントリは現在のウィンドウに戻す。
 - `Shift`＋クリック（`LinkGesture::NewWindow`）でも heading fragment を適用する。`open_with_gesture_fragment` が Current と NewWindow の両方で `#fragment` を適用し、新ウィンドウは `pending_fragment` に設定してレイアウト／エディタのマウント後にジャンプする。同名リンクの chooser も fragment を保持し、選択後に適用する。

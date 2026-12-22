@@ -70,3 +70,9 @@ Folio Desktop の新シェル（`--folio-shell`）と Elyx モック（[mockups/
 - 設計: [design.md](../apps/folio/design.md) §4・§5.1・§5.3・§5.4・§9・§10
 - 計画と決定: [roadmap.md](../roadmap.md)（W-11）
 - モック: [mockups/folio-desktop](../../mockups/folio-desktop)
+
+## 8. 2026-12-23 の更新（W-12 完了と残差）
+
+W-12 の複数ウィンドウ・`ViewState` 分離・`Ctrl+Shift+T` の閉じたタブ履歴・起動時の複数ウィンドウ復元は実装済み（マージ 9fd1870、残制限の修正 0c85941・7690b7f）。`Shift`＋クリックの新ウィンドウ、任意の順序で閉じられるウィンドウ、元のウィンドウへの `Ctrl+Shift+T` 復元（元が無ければ再作成）、NewWindow の heading fragment も入った。`anti-webui-app` と `anti-webui-core` は `third_party/` に vendoring し、workspace の `[patch."https://github.com/bea4dev/AntiWebUI"]` で差し替えている。カーソル写像は書記素クラスタ境界へ丸める。
+
+残っている Elyx 比較の差分は §4 のとおり（`Ctrl+E` キーヒント、未作成リンクの破線下線、パレット／カレンダーのスクリム、カードサムネイル、`Ctrl+V` 画像、SVG 寸法、node backend の添付、Interpreter の loading/timeout/stale、フォントの1ウェイト、入れ子キャップ 40px、snippet のシンタックスハイライトなし等）。W-12 の残りは共有 Undo/Redo のみ。

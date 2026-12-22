@@ -16522,7 +16522,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_mapping_rounds_to_char_boundaries_not_grapheme_clusters() {
+    fn cursor_mapping_rounds_to_grapheme_cluster_boundaries() {
         let source = FakeSource::new(&[("p1", "One", "e\u{301}x")]);
         let state1 = FolioState::new(source.clone(), true);
         let mut ui1 = mount(state1.clone());
@@ -16534,16 +16534,16 @@ mod tests {
         view.editor.select(1, 1);
         assert_eq!(
             view.editor.with(|editor| (editor.anchor, editor.focus)),
-            Some((1, 1)),
-            "a caret may sit between a base character and its combining mark"
+            Some((0, 0)),
+            "a caret inside a combining sequence snaps to the grapheme start"
         );
         buffer.text.set("e\u{302}x".to_owned());
         ui1.update();
         ui2.update();
         assert_eq!(
             view.editor.with(|editor| (editor.anchor, editor.focus)),
-            Some((1, 1)),
-            "the caret stays at that char boundary instead of snapping to the grapheme start"
+            Some((0, 0)),
+            "the mapped caret stays on a grapheme boundary"
         );
 
         buffer.text.set("👍🏽x".to_owned());
@@ -16552,16 +16552,16 @@ mod tests {
         view.editor.select(4, 4);
         assert_eq!(
             view.editor.with(|editor| (editor.anchor, editor.focus)),
-            Some((4, 4)),
-            "a caret may sit between an emoji and its modifier"
+            Some((0, 0)),
+            "a caret inside an emoji sequence snaps to the grapheme start"
         );
         buffer.text.set("😁🏽x".to_owned());
         ui1.update();
         ui2.update();
         assert_eq!(
             view.editor.with(|editor| (editor.anchor, editor.focus)),
-            Some((4, 4)),
-            "a diff is rounded to a char boundary before the caret is mapped"
+            Some((0, 0)),
+            "the mapped caret never enters the middle of a grapheme cluster"
         );
     }
 

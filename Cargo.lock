@@ -185,7 +185,6 @@ dependencies = [
 [[package]]
 name = "anti-webui-core"
 version = "0.1.0"
-source = "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#6908e3119db4ecf7080f57de59870e083f2cbc98"
 dependencies = [
  "anti-webui-style",
  "icu_properties",

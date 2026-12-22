@@ -110,3 +110,10 @@ Folio Desktop の新シェルに W-12（複数ウィンドウと本文バッフ�
 - `harmion-wiki-server` 90・`harmion-wiki-core` 115・`harmion-folio-ffi` 17 は変更なし（222 passed / 0 skipped）。
 - 実機（Wayland/niri）の2ウィンドウ probe で、修正前は最初のウィンドウを閉じると残りも終了し、修正後は残ることを確認した。
 - `perl scripts/check-doc-links.pl` でリンク切れが無いことを確認した。
+
+## 8. 2026-12-23 の追加修正（旧シェル互換の削除とカーソル写像）
+
+- 旧シェル互換のコードは削除した。`state_ops::save_session` は `SessionFile` の旧 `tabs`/`active` だけを保存し、新シェルの `windows`/`closed_tabs` を保持・更新しない。複数ウィンドウのセッションを旧シェルと共有するためのコードは持たない。
+- カーソル写像の丸めを修正した。`anti-webui-core` 0.1.0 を `third_party/anti-webui-core` に vendoring し、`EditorData::select` と `replace`／Undo 後の選択写像を書記素クラスタ境界へ丸めるようにした。結合文字や絵文字の途中にカーソルは入らない（`third_party/anti-webui-core/README.md`）。`EditorData::clamp` は範囲置換の端点に使うため char boundary のままにしている。
+- 置換範囲の内側にいるカーソルの写像は、実装に合わせて「挿入末尾（`start + new_len`、削除なら `start`）」を正本の規則とした（[text-buffer.md](../apps/folio/text-buffer.md) §4.1）。削除では従来のクランプと同じ結果になる。
+- 残制限: 共有 Undo/Redo は未実装（他面の programmatic sync が各面の Undo に積まれる）。旧シェルの保存は新シェルのセッションを上書きする。
