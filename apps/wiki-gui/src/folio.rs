@@ -90,6 +90,8 @@ struct DocumentBuffer {
     save_generation: Cell<u64>,
     /// Invalidates earlier debounce/retry timers.
     schedule_token: Cell<u64>,
+    /// Invalidates earlier deferred embed prefetch passes.
+    prefetch_token: Cell<u64>,
     retry_delay_ms: Cell<u64>,
 }
 
@@ -114,6 +116,7 @@ impl DocumentBuffer {
             title_error: signal(None),
             save_generation: Cell::new(0),
             schedule_token: Cell::new(0),
+            prefetch_token: Cell::new(0),
             retry_delay_ms: Cell::new(AUTOSAVE_DELAY_MS),
         }
     }
@@ -131,6 +134,9 @@ pub(crate) struct FolioState {
     /// The newest revision this session wrote for a `ContentId`. An in-app save
     /// bumps it so embeds of that page re-resolve before the next list refresh.
     embed_revs: Signal<BTreeMap<String, u64>>,
+    /// Bumped when a prefetch pass stops at its fetch budget so the effect runs
+    /// another pass until every target is resolved.
+    prefetch_pass: Signal<u64>,
     titles: TitleSet,
     /// A failed `list` refresh. Kept separate from a document's save error.
     refresh_error: Signal<Option<String>>,
@@ -154,7 +160,9 @@ pub(crate) struct FolioState {
 impl FolioState {
     pub(crate) fn new(source: Rc<dyn WikiSource>, snapshot: bool) -> Self {
         let summaries = source.summaries();
-        let titles = title_set(summaries.iter().map(|summary| summary.title.clone()));
+        let titles = title_set(summaries.iter().flat_map(|summary| {
+            std::iter::once(summary.title.clone()).chain(summary.aliases.iter().cloned())
+        }));
         let state = Self {
             source,
             snapshot,
@@ -164,6 +172,7 @@ impl FolioState {
             active: signal(0),
             buffers: Rc::new(RefCell::new(BTreeMap::new())),
             embed_revs: signal(BTreeMap::new()),
+            prefetch_pass: signal(0),
             titles,
             refresh_error: signal(None),
             new_page_error: signal(None),
@@ -588,6 +597,16 @@ impl FolioState {
                 // on_change sees a clean buffer and does not dirty it.
                 buffer.text.set(page.body.clone());
                 self.update_tab_meta(id, &page.title, &page.content_type);
+                // Embeds of this page and the summary list must follow the
+                // reloaded revision; otherwise another tab keeps rendering the
+                // pre-conflict revision.
+                self.embed_revs
+                    .update(|revs| revs.insert(id.to_owned(), page.rev));
+                self.replace_summary(&page);
+                self.rebuild_titles();
+                for other in self.buffers.borrow().values() {
+                    other.editor.redecorate();
+                }
                 self.status.set(self.source.status());
             }
             Err(error) => {
@@ -643,7 +662,7 @@ impl FolioState {
             .find(|tab| tab.id == id)
             .map(|tab| tab.title)
             .unwrap_or_default();
-        if draft != committed {
+        if draft != committed || buffer.conflict.get_untracked().is_some() {
             self.commit_title_inner(id, &draft, true);
         }
     }
@@ -1097,34 +1116,46 @@ impl FolioState {
             buffer.title_draft.set(title.to_owned());
             return;
         }
-        if title == current {
+        let title_changed = title != current;
+        if !title_changed && !(allow_conflicted && buffer.conflict.get_untracked().is_some()) {
             buffer.title_draft.set(current);
             buffer.title_error.set(None);
             return;
         }
 
-        let body = buffer.text.get_untracked();
-        if let Some(renamed) = sync_title_heading(&body, &current, title) {
-            // One undoable step: the signal feeds the editor's history, and the
-            // normal save path owns the revision.
-            buffer.text.set(renamed.clone());
-            self.on_buffer_change(id, &renamed);
-            self.save_document_inner(id, allow_conflicted);
-            if buffer.conflict.get_untracked().is_some() {
-                // The body hit a revision conflict. `note_conflict` already
-                // cleared `title_error` and owns the notice, so do not report a
-                // generic title failure or refresh the revision a second time.
-                self.status.set(self.source.status());
-                return;
-            }
-            if buffer.dirty.get() {
-                // The body could not be saved; the title stays as it was.
-                buffer
-                    .title_error
-                    .set(Some("本文を保存できないため変更できません".to_owned()));
-                self.refresh_revision(id);
-                self.status.set(self.source.status());
-                return;
+        if title_changed {
+            let body = buffer.text.get_untracked();
+            if let Some(renamed) = sync_title_heading(&body, &current, title) {
+                // One undoable step: the signal feeds the editor's history, and
+                // the normal save path owns the revision.
+                buffer.text.set(renamed.clone());
+                self.on_buffer_change(id, &renamed);
+                self.save_document_inner(id, allow_conflicted);
+                if buffer.conflict.get_untracked().is_some() {
+                    // The body hit a revision conflict. `note_conflict` already
+                    // cleared `title_error` and owns the notice, so do not report
+                    // a generic title failure or refresh the revision a second
+                    // time.
+                    self.status.set(self.source.status());
+                    return;
+                }
+                if buffer.dirty.get() {
+                    // The body could not be saved. Cancel the autosave the
+                    // heading rewrite scheduled and put the old heading back, so
+                    // a later retry cannot save the new heading while the title
+                    // metadata stays old. The revision is left alone: the retry
+                    // must still see a concurrent update as a conflict.
+                    let token = buffer.schedule_token.get().wrapping_add(1);
+                    buffer.schedule_token.set(token);
+                    buffer.text.set(body.clone());
+                    self.on_buffer_change(id, &body);
+                    buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
+                    buffer
+                        .title_error
+                        .set(Some("本文を保存できないため変更できません".to_owned()));
+                    self.status.set(self.source.status());
+                    return;
+                }
             }
         }
 
@@ -1215,17 +1246,36 @@ impl FolioState {
         let summaries = self.summaries.get_untracked();
         let mut titles = self.titles.borrow_mut();
         titles.clear();
-        titles.extend(summaries.iter().map(|summary| summary.title.clone()));
+        titles.extend(summaries.iter().flat_map(|summary| {
+            std::iter::once(summary.title.clone()).chain(summary.aliases.iter().cloned())
+        }));
     }
 
     fn refresh_summaries(&self) {
         match self.source.refresh() {
             Ok(summaries) => {
-                self.titles.borrow_mut().clear();
-                self.titles
-                    .borrow_mut()
-                    .extend(summaries.iter().map(|summary| summary.title.clone()));
                 self.summaries.set(summaries);
+                self.rebuild_titles();
+                // An external rename is reflected in the open tabs. A typed
+                // title draft that differs from the old committed title is
+                // never overwritten.
+                let summaries = self.summaries.get_untracked();
+                for tab in self.tabs.get_untracked() {
+                    let Some(summary) = summaries.iter().find(|summary| summary.id == tab.id)
+                    else {
+                        continue;
+                    };
+                    if summary.title != tab.title || summary.content_type != tab.kind {
+                        if let Some(buffer) = self.buffer(&tab.id)
+                            && buffer.conflict.get_untracked().is_none()
+                            && buffer.title_draft.get_untracked() == tab.title
+                        {
+                            buffer.title_draft.set(summary.title.clone());
+                            buffer.title_error.set(None);
+                        }
+                        self.update_tab_meta(&tab.id, &summary.title, &summary.content_type);
+                    }
+                }
                 for buffer in self.buffers.borrow().values() {
                     buffer.editor.redecorate();
                 }
@@ -1268,7 +1318,7 @@ fn sync_title_heading(body: &str, old: &str, new: &str) -> Option<String> {
             start += line.len();
             continue;
         }
-        if content.trim() != heading {
+        if content != heading {
             return None;
         }
         let mut out = String::with_capacity(body.len() + new.len());
@@ -1692,8 +1742,26 @@ fn editor_area(state: &FolioState, id: &str, buffer: Rc<DocumentBuffer>) -> Div 
     let prefetch_state = state.clone();
     let prefetch_buffer = buffer.clone();
     effect(move || {
-        if prefetch_embeds(&prefetch_state, &prefetch_buffer) {
+        let _pass = prefetch_state.prefetch_pass.get();
+        let (changed, deferred) = prefetch_embeds(&prefetch_state, &prefetch_buffer);
+        if changed {
             prefetch_buffer.editor.redecorate();
+        }
+        if deferred {
+            // The pass stopped at its fetch budget. Schedule another pass so a
+            // document with more embeds than the budget still resolves them all.
+            let token = prefetch_buffer.prefetch_token.get().wrapping_add(1);
+            prefetch_buffer.prefetch_token.set(token);
+            let state = prefetch_state.clone();
+            let buffer = prefetch_buffer.clone();
+            set_timeout(Duration::from_millis(0), move || {
+                if buffer.prefetch_token.get() != token {
+                    return;
+                }
+                state
+                    .prefetch_pass
+                    .update(|pass| *pass = pass.wrapping_add(1));
+            });
         }
     });
     let visible_state = state.clone();
@@ -1767,8 +1835,8 @@ const MAX_PREFETCH_FETCHES: usize = 64;
 /// reports a revision the cache has not seen, so a decorate never costs an RPC
 /// and an unchanged target is not read again. Nested embeds go to depth 3;
 /// depth 4 gets a title for its link fallback. Returns whether the cache
-/// changed.
-fn prefetch_embeds(state: &FolioState, buffer: &Rc<DocumentBuffer>) -> bool {
+/// changed and whether the fetch budget deferred more targets to a later pass.
+fn prefetch_embeds(state: &FolioState, buffer: &Rc<DocumentBuffer>) -> (bool, bool) {
     // Tracked reads: the effect re-runs on a body edit, a list refresh, or an
     // in-app save of an embedded page.
     let body = buffer.text.get();
@@ -1779,6 +1847,7 @@ fn prefetch_embeds(state: &FolioState, buffer: &Rc<DocumentBuffer>) -> bool {
     let mut cache: BTreeMap<String, EmbedEntry> = BTreeMap::new();
     let mut titles: BTreeMap<String, String> = BTreeMap::new();
     let mut budget = MAX_PREFETCH_FETCHES;
+    let mut deferred = false;
     let mut seen = std::collections::BTreeSet::new();
     let mut queue: VecDeque<(EmbedRef, usize)> = embeds_in(&body)
         .into_iter()
@@ -1806,11 +1875,17 @@ fn prefetch_embeds(state: &FolioState, buffer: &Rc<DocumentBuffer>) -> bool {
                             .ok()
                             .map(|workspace| workspace.page.title)
                     }
+                    Some(_) => {
+                        deferred = true;
+                        None
+                    }
                     _ => None,
                 },
             };
             if let Some(title) = title.filter(|title| !title.is_empty()) {
                 titles.insert(key, title);
+            } else if deferred && let Some(old_title) = old_titles.get(&key) {
+                titles.insert(key, old_title.clone());
             }
             continue;
         }
@@ -1839,6 +1914,12 @@ fn prefetch_embeds(state: &FolioState, buffer: &Rc<DocumentBuffer>) -> bool {
                     continue;
                 };
                 if budget == 0 {
+                    deferred = true;
+                    // Keep the previous resolution visible until the next pass
+                    // replaces it with the newer revision.
+                    if let Some(entry) = old.get(&key) {
+                        cache.insert(key, entry.clone());
+                    }
                     continue;
                 }
                 budget -= 1;
@@ -1870,7 +1951,7 @@ fn prefetch_embeds(state: &FolioState, buffer: &Rc<DocumentBuffer>) -> bool {
         buffer.embed_titles.set_if_changed(titles);
         changed = true;
     }
-    changed
+    (changed, deferred)
 }
 
 /// The summary a page or snippet reference points at, when the list knows it.
@@ -2275,6 +2356,7 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     if state.chooser.get_untracked().is_some() && event.key == Key::Named(NamedKey::Escape) {
         event.prevent_default();
         state.chooser.set(None);
+        state.focus_active_editor();
     } else if ctrl && event.key.is_char('w') {
         event.prevent_default();
         state.close_tab(state.active_index());
@@ -4457,8 +4539,101 @@ mod tests {
         );
         assert_eq!(
             buffer.text.get_untracked(),
-            "# New\n\nbody",
-            "the rewrite stays as an unsaved draft"
+            "# Old\n\nbody",
+            "the heading is restored instead of staying as an unsaved draft"
+        );
+        assert!(
+            !buffer.dirty.get(),
+            "the cancelled rewrite leaves no dirty body"
+        );
+        assert_eq!(
+            buffer.rev.get(),
+            1,
+            "a transport failure keeps the revision"
+        );
+        // The autosave the rewrite scheduled was cancelled: advancing the timer
+        // must not save the heading while the title stays old.
+        let token = buffer.schedule_token.get();
+        ui.tick(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        ui.update();
+        assert_eq!(buffer.schedule_token.get(), token);
+        assert!(source.saves.borrow().is_empty());
+        assert!(source.title_updates.borrow().is_empty());
+        assert_eq!(state.tabs.get_untracked()[0].title, "Old");
+        assert_eq!(buffer.text.get_untracked(), "# Old\n\nbody");
+    }
+
+    #[test]
+    fn a_non_conflict_body_save_failure_during_a_title_commit_keeps_the_revision() {
+        let source = FakeSource::new(&[("p1", "Old", "# Old\n\nbody")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        // Another device moved the page to revision 2.
+        source.external_save("p1", "server body");
+        source.fail_save.set(true);
+        let refreshes = source.workspace_calls.get();
+
+        submit_title(&mut ui, &state, "p1", "New");
+
+        assert_eq!(
+            buffer.rev.get(),
+            1,
+            "a non-conflict failure must not adopt the server's current revision"
+        );
+        assert_eq!(
+            source.workspace_calls.get(),
+            refreshes,
+            "the revision is not refreshed after a non-conflict failure"
+        );
+        assert_eq!(buffer.text.get_untracked(), "# Old\n\nbody");
+        assert!(!buffer.dirty.get());
+        assert!(source.saves.borrow().is_empty());
+
+        // Retrying with the kept revision must detect the concurrent update.
+        source.fail_save.set(false);
+        source.conflict_save.set(true);
+        submit_title(&mut ui, &state, "p1", "New");
+
+        let conflict = buffer
+            .conflict
+            .get_untracked()
+            .expect("the retry reports the revision conflict");
+        assert_eq!(conflict.fields, vec![ConflictField::Body]);
+        assert_eq!(buffer.rev.get(), 1);
+        assert!(source.saves.borrow().is_empty());
+    }
+
+    #[test]
+    fn explicit_overwrite_clears_a_title_only_conflict_after_the_draft_is_reverted() {
+        let source = FakeSource::new(&[("p1", "Old", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        source.external_save("p1", "external");
+        source.conflict_title.set(true);
+        submit_title(&mut ui, &state, "p1", "New");
+        assert_eq!(
+            buffer
+                .conflict
+                .get_untracked()
+                .expect("the title conflict is recorded")
+                .fields,
+            vec![ConflictField::Title]
+        );
+
+        // The user edits the title field back to the committed title.
+        buffer.title_draft.set("Old".to_owned());
+        ui.update();
+        source.conflict_title.set(false);
+        state.resume_save("p1");
+
+        assert_eq!(buffer.conflict.get_untracked(), None);
+        assert_eq!(state.tabs.get_untracked()[0].title, "Old");
+        assert_eq!(
+            source.title_updates.borrow().as_slice(),
+            &[("p1".to_owned(), 2, "Old".to_owned())],
+            "the explicit overwrite writes the reverted title at the current revision"
         );
     }
 
@@ -4578,6 +4753,197 @@ mod tests {
             buffer_of(&state, &active).text.get_untracked(),
             "# Dup\n\n",
             "the page is created instead"
+        );
+    }
+
+    #[test]
+    fn reloading_after_a_conflict_refreshes_embeds_and_the_summary() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "old body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        assert!(visible_text().contains("old body"), "{}", visible_text());
+        state.open("p2", "Two", "page", true);
+        let p2 = buffer_of(&state, "p2");
+        source.external_save("p2", "new body");
+        p2.conflict_base_rev.set(1);
+
+        state.reload_document("p2");
+        ui.update();
+
+        assert_eq!(p2.rev.get(), 2);
+        assert_eq!(
+            state.embed_revs.get_untracked().get("p2"),
+            Some(&2),
+            "embeds of the reloaded page follow its revision"
+        );
+        let summary = state
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == "p2")
+            .expect("the summary is present");
+        assert_eq!(summary.rev, 2, "the summary is replaced");
+        assert!(
+            visible_text().contains("new body"),
+            "the other tab's embed updates: {}",
+            visible_text()
+        );
+        assert!(!visible_text().contains("old body"), "{}", visible_text());
+    }
+
+    #[test]
+    fn prefetch_resolves_more_targets_than_the_budget_in_later_passes() {
+        let mut body = String::from("intro\n\n");
+        let mut pages: Vec<(String, String, String)> =
+            vec![("p1".to_owned(), "One".to_owned(), String::new())];
+        for number in 2..=66 {
+            body.push_str(&format!("![[id:p{number}]]\n\n"));
+        }
+        pages[0].2 = body;
+        for number in 2..=66 {
+            pages.push((
+                format!("p{number}"),
+                format!("Page {number}"),
+                format!("body {number}"),
+            ));
+        }
+        let refs: Vec<(&str, &str, &str)> = pages
+            .iter()
+            .map(|(id, title, body)| (id.as_str(), title.as_str(), body.as_str()))
+            .collect();
+        let source = FakeSource::new(&refs);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        assert_eq!(
+            source.workspace_calls.get(),
+            1 + MAX_PREFETCH_FETCHES,
+            "the first pass reads the page plus the fetch budget"
+        );
+        let buffer = buffer_of(&state, "p1");
+        let embeds = embeds_in(&buffer.text.get_untracked());
+        let last_key = embed_cache_key(embeds.last().expect("the last embed"));
+        assert_eq!(buffer.embeds.get_untracked().len(), 64);
+        assert!(
+            !buffer.embeds.get_untracked().contains_key(&last_key),
+            "the last target is deferred past the budget"
+        );
+
+        ui.tick(std::time::Instant::now() + std::time::Duration::from_millis(1));
+        ui.update();
+
+        assert_eq!(
+            source.workspace_calls.get(),
+            1 + 65,
+            "the deferred pass resolves the remaining target"
+        );
+        assert!(
+            buffer.embeds.get_untracked().contains_key(&last_key),
+            "the last embed resolves on the next pass"
+        );
+        assert_eq!(buffer.embeds.get_untracked().len(), 65);
+    }
+
+    #[test]
+    fn refresh_summaries_reflects_an_external_rename_in_open_tabs() {
+        let source = FakeSource::new(&[("p1", "Old", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+
+        source
+            .summaries
+            .borrow_mut()
+            .iter_mut()
+            .find(|summary| summary.id == "p1")
+            .expect("p1")
+            .title = "Renamed".to_owned();
+        state.refresh_summaries();
+        ui.update();
+
+        assert_eq!(state.tabs.get_untracked()[0].title, "Renamed");
+        assert_eq!(buffer.title_draft.get_untracked(), "Renamed");
+
+        // A typed title draft is not overwritten by a later external rename.
+        buffer.title_draft.set("Typed".to_owned());
+        source
+            .summaries
+            .borrow_mut()
+            .iter_mut()
+            .find(|summary| summary.id == "p1")
+            .expect("p1")
+            .title = "Other".to_owned();
+        state.refresh_summaries();
+        ui.update();
+
+        assert_eq!(state.tabs.get_untracked()[0].title, "Other");
+        assert_eq!(buffer.title_draft.get_untracked(), "Typed");
+    }
+
+    #[test]
+    fn known_link_titles_include_aliases() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        source.summaries.borrow_mut()[0]
+            .aliases
+            .push("別名".to_owned());
+        let state = FolioState::new(source.clone(), true);
+        assert!(state.titles.borrow().contains("別名"));
+
+        source.summaries.borrow_mut()[0].aliases = vec!["新別名".to_owned()];
+        state.refresh_summaries();
+        assert!(state.titles.borrow().contains("新別名"));
+        assert!(!state.titles.borrow().contains("別名"));
+    }
+
+    #[test]
+    fn heading_sync_requires_the_exact_first_nonempty_line() {
+        assert_eq!(
+            sync_title_heading("# Old\nbody", "Old", "New"),
+            Some("# New\nbody".to_owned())
+        );
+        assert_eq!(
+            sync_title_heading("\n\n# Old\nbody", "Old", "New"),
+            Some("\n\n# New\nbody".to_owned())
+        );
+        assert_eq!(
+            sync_title_heading("  # Old\nbody", "Old", "New"),
+            None,
+            "leading whitespace is not an exact heading match"
+        );
+        assert_eq!(
+            sync_title_heading("# Old \nbody", "Old", "New"),
+            None,
+            "trailing whitespace is not an exact heading match"
+        );
+        assert_eq!(sync_title_heading("body", "Old", "New"), None);
+    }
+
+    #[test]
+    fn root_escape_handler_also_returns_focus_from_the_chooser() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Dup]]"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+        ui.update();
+        assert!(state.chooser.get_untracked().is_some());
+
+        // Focus the editor directly so the root handler, not the overlay
+        // handler, receives Escape.
+        buffer_of(&state, "p1").host.focus();
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+
+        assert!(state.chooser.get_untracked().is_none());
+        assert_eq!(
+            focused_node(),
+            buffer_of(&state, "p1").host.get(),
+            "focus returns to the body from the root handler too"
         );
     }
 }

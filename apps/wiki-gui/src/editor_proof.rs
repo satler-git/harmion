@@ -76,6 +76,18 @@ fn link_at(text: &str, at: usize) -> Option<String> {
         .filter(|target| !target.trim().is_empty())
 }
 
+/// Whether a wiki link target names a page the title set does not know. `id:`
+/// targets name a Content and cannot be proven missing; a `#fragment` is not
+/// part of the page title. The title set holds both titles and aliases.
+fn link_is_missing(target: &str, titles: &BTreeSet<String>) -> bool {
+    let target = target.trim();
+    if target.starts_with("id:") {
+        return false;
+    }
+    let title = target.split('#').next().unwrap_or(target).trim();
+    !titles.contains(title)
+}
+
 pub(crate) const SAMPLE: &str = "# Folio の編集
 
 **強調** と *斜体* と `code`、[[Folio]] と [[未作成]]。
@@ -438,12 +450,10 @@ fn decorate_rows(
                 }
                 InlineKind::Link | InlineKind::WebLink => {
                     let missing = matches!(span.kind, InlineKind::Link)
-                        && span.target.as_deref().is_some_and(|target| {
-                            // An `id:` target names a Content, not a title, so
-                            // a title set cannot prove it missing.
-                            let target = target.trim();
-                            !target.starts_with("id:") && !titles.borrow().contains(target)
-                        });
+                        && span
+                            .target
+                            .as_deref()
+                            .is_some_and(|target| link_is_missing(target, &titles.borrow()));
                     let style = if missing {
                         Style::default().text_color(MISSING)
                     } else {
@@ -1032,13 +1042,18 @@ fn embed_block_view(
         .w_full()
         .child(cap)
         .child(body)
-        .child(
-            div()
-                .w_full()
-                .h(1.0_f32)
-                .bg(HAIRLINE_STRONG)
-                .rounded_b(10.0_f32),
-        )
+        .child(dyn_view(move || {
+            if collapsed.get() {
+                div().into_view()
+            } else {
+                div()
+                    .w_full()
+                    .h(1.0_f32)
+                    .bg(HAIRLINE_STRONG)
+                    .rounded_b(10.0_f32)
+                    .into_view()
+            }
+        }))
         .into_view()
 }
 
@@ -1761,6 +1776,21 @@ mod tests {
                 stack.extend(d.nodes[id].children.iter().copied());
             }
             texts
+        })
+    }
+
+    fn hairline_bottom_lines(proof: &Proof) -> usize {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let mut count = 0;
+            let mut stack = vec![host];
+            while let Some(id) = stack.pop() {
+                if d.nodes[id].computed.background == HAIRLINE_STRONG {
+                    count += 1;
+                }
+                stack.extend(d.nodes[id].children.iter().copied());
+            }
+            count
         })
     }
 
@@ -2794,6 +2824,28 @@ mod tests {
     }
 
     #[test]
+    fn collapsing_an_embed_drops_the_bottom_closing_line() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:p2]]\n".to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("p2"), resolved("p2", "Two", "body text"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        assert_eq!(hairline_bottom_lines(&proof), 1, "expanded shows the line");
+
+        click_text_node(&mut ui, &proof, &icons::EXPAND_MORE.ch.to_string());
+
+        assert_eq!(
+            hairline_bottom_lines(&proof),
+            0,
+            "a collapsed embed keeps only the title row"
+        );
+    }
+
+    #[test]
     fn the_open_button_asks_the_resolver_to_open_the_target() {
         let proof = Proof::new();
         proof.source.set("intro\n\n![[id:p2]]\n".to_owned());
@@ -2859,6 +2911,17 @@ mod tests {
             "a web link is not a wiki link"
         );
         assert_eq!(link_at("[[  ]]", 2), None, "an empty target");
+    }
+
+    #[test]
+    fn link_decoration_resolves_aliases_and_heading_fragments() {
+        let titles = title_set(["Folio".to_owned(), "別名".to_owned()]);
+        let titles = titles.borrow();
+        assert!(!link_is_missing("Folio", &titles));
+        assert!(!link_is_missing("Folio#節", &titles));
+        assert!(!link_is_missing("別名#節", &titles));
+        assert!(!link_is_missing("id:abc#節", &titles));
+        assert!(link_is_missing("未作成", &titles));
     }
 
     #[test]
