@@ -1,6 +1,6 @@
 # Folio Desktop の複数ウィンドウと本文バッファ（W-12）（2026-12-22）
 
-状態: 記録 / 対象: Folio Desktop GUI（複数ウィンドウ・本文バッファ・ViewState） / 最終更新: 2026-12-22
+状態: 記録 / 対象: Folio Desktop GUI（複数ウィンドウ・本文バッファ・ViewState） / 最終更新: 2026-12-23
 正となる実装: [apps/wiki-gui](../../apps/wiki-gui)
 
 ## 1. 変更
@@ -86,3 +86,27 @@ Folio Desktop の新シェルに W-12（複数ウィンドウと本文バッフ�
 - 本文バッファ: [text-buffer.md](../apps/folio/text-buffer.md) §2–§8
 - 計画と決定: [roadmap.md](../roadmap.md)（D-52・W-11・W-12）
 - 先行記録: [2026-12-22-folio-desktop-integrated-review.md](2026-12-22-folio-desktop-integrated-review.md)
+
+## 7. 追記: 残制限の修正（2026-12-23、コミット 0c85941・7690b7f）
+
+### 7.1 変更
+
+- **anti-webui runner のウィンドウ終了制約**: 「最初のウィンドウを閉じると残りの全ウィンドウも閉じて終了する」ことを実機で確認した（2ウィンドウの probe を Wayland/niri 上で起動し、`niri msg` で最初のウィンドウを閉じると残りも消えてプロセスが終了することを確認）。修正のため `anti-webui-app` 0.1.0 を `third_party/anti-webui-app` に vendoring し、workspace の `Cargo.toml` の `[patch."https://github.com/bea4dev/AntiWebUI"]` で差し替えた。変更は runner のウィンドウ終了処理のみで、最初のウィンドウの終了で全ウィンドウを閉じる特別扱いを削除し、最後のウィンドウが閉じたときにスレッドを終える。`Command::Close` も最初のウィンドウを含め通常のウィンドウとして閉じる。vendored crate の `README.md` に upstream rev `6908e3119db4ecf7080f57de59870e083f2cbc98`・MIT OR Apache-2.0・変更点を記載した。修正後、同じ probe で最初のウィンドウを閉じても2つ目のウィンドウとプロセスが残ることを確認し（2つ目を閉じると終了）、任意の順序でウィンドウを閉じられるようになった。
+- **`Ctrl+Shift+T` の元ウィンドウ復元**: `SessionWindow` に安定した `id: u64`、`SessionClosedTab` / `ClosedTab` に `window_id: Option<u64>` を追加して永続化した。元のウィンドウがまだ開いていればそのウィンドウのタブとして復元してフォーカスし（別ウィンドウならそのウィンドウの tabs/active signal を更新）、元のウィンドウが存在しなければ同じ `window_id` で新しいウィンドウを作って復元する。古いキャッシュの `window_id` なしエントリは現在のウィンドウに戻す。
+- **`Shift`＋クリック（NewWindow）の heading fragment**: `open_with_gesture_fragment` を追加し、Current と NewWindow で `#fragment` を適用するようにした。NewWindow は新しいウィンドウの状態に `pending_fragment` を設定し、レイアウト／エディタのマウント後にジャンプする（未マウント時に `apply_fragment` が早期 return していた問題も修正）。同名リンク選択の chooser にも fragment を保持し、選んだ後に適用する。
+- **旧シェル（`state_ops.rs`）の session 互換**: `save_session` は `windows` を保持するだけでなく、旧シェルの `tabs`/`active` を保存済みの最初のウィンドウに書き込む（`windows` が空なら `id: 0` の1ウィンドウとして保存）。新シェルの `windows` 優先復元で旧シェルのタブが無視される互換差を解消した。他のウィンドウと `closed_tabs` は保持される。
+- **テスト追加**: `ctrl_shift_t_reopens_a_closed_tab_in_its_original_window` / `ctrl_shift_t_creates_a_window_when_the_origin_window_is_gone` / `shift_click_keeps_the_heading_fragment_for_the_new_window` を追加した。既存の `closed_tabs_are_shared_across_windows` は現在ウィンドウへ戻す旧仕様を期待していたため、元ウィンドウへ戻す新仕様に合わせて bb5ab7a で更新した。既存の W-12 テストを含む全テストが通過することを確認した。
+
+### 7.2 残制限（更新後）
+
+- **Undo/Redo（[text-buffer.md](../apps/folio/text-buffer.md) §6）は未達**: anti-webui の Undo 履歴は `text_editor` ノード（`EditorRef`）単位で、`EditorData.undo` は private、公開 API は `set_text` / `replace` のみで非記録 setter がない。共有 Signal に束縛された各エディタは他面の編集を programmatic sync として undo 履歴に記録するため、未編集の別ウィンドウで `Ctrl+Z` すると他ウィンドウの編集が戻る。`on_change` の重複通知自体は `DocumentBuffer.last_change` で処理を1回に抑えたが、フレームワークの callback は発火する。`DocumentBuffer` 側の共有 Undo は `Ctrl+Z` 横取り＋per-view undo 実装が必要で未実装。
+- **カーソル写像（§4.1）の残差**: anti-webui の `replace` は置換範囲内／末尾を挿入末尾へ寄せ、`set_text` の差分境界は char boundary 丸め（書記素クラスタ境界ではない）。置換範囲の内側にいるカーソルは、仕様では `start` にクランプされるが実装は挿入末尾（`start + new_len`）へ移動する。削除なら両者とも `start` で一致し、挿入／置換で差が出る。削除・範囲置換・末尾追加・結合文字／絵文字の実挙動はテストで固定した。
+- **旧シェルとの session 併存**: 旧シェル保存時は `windows` の最初のウィンドウを旧シェルの `tabs`/`active` で更新するが、複数ウィンドウの他のウィンドウは保持される。旧シェルで開いていたタブは最初のウィンドウに反映される。
+- **範囲外**: W-4 購読は別項目で未着手。W-10/C-8 の未変換フェンス遷移は範囲外。
+
+### 7.3 確認
+
+- `nix develop --command cargo nextest run -p harmion-wiki-gui --locked --no-fail-fast`: gui 330 passed / 1 skipped。
+- `harmion-wiki-server` 90・`harmion-wiki-core` 115・`harmion-folio-ffi` 17 は変更なし（222 passed / 0 skipped）。
+- 実機（Wayland/niri）の2ウィンドウ probe で、修正前は最初のウィンドウを閉じると残りも終了し、修正後は残ることを確認した。
+- `perl scripts/check-doc-links.pl` でリンク切れが無いことを確認した。
