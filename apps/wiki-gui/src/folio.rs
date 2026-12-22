@@ -26,6 +26,7 @@ use crate::folio_theme::*;
 use crate::source::{attribute as source_attribute, attribute_string};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Deref;
 use std::time::{SystemTime, UNIX_EPOCH};
 use time::{Date, Month, OffsetDateTime, Weekday};
 
@@ -46,6 +47,8 @@ const PREEDIT_SETTLE_MS: u64 = 50;
 /// collide with a ContentId (canonical ids are hex; fixtures use `p-...`).
 const HOME_TAB_ID: &str = "folio:home";
 const HOME_TAB_TITLE: &str = "ホーム";
+/// How many closed tabs are kept for `Ctrl+Shift+T`. Oldest entries fall off.
+const MAX_CLOSED_TABS: usize = 50;
 
 /// The home's sort mode. The three buttons are icons only (design §6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +72,10 @@ struct FolioTab {
     kind: String,
     history: Vec<String>,
     history_index: usize,
+    /// This tab's view identity. The shared `DocumentBuffer` keys the tab
+    /// body's editor handles by it, so two windows showing the same page have
+    /// separate editors over one text signal.
+    view_id: String,
     /// Folded list-item line starts for this tab's view of the document.
     /// Folding is view state: it is not persisted and not part of undo.
     folded: Signal<Vec<usize>>,
@@ -123,16 +130,45 @@ struct EmbedView {
     cells: Rc<RefCell<Vec<NodeRef>>>,
 }
 
+/// The view-local editor handles of one surface (a tab body or an embed
+/// occurrence) showing a document. The text, revision and save state stay in
+/// the shared [`DocumentBuffer`]; these handles are per surface.
+#[derive(Clone)]
+struct BufferView {
+    editor: EditorRef,
+    host: NodeRef,
+    cells: Rc<RefCell<Vec<NodeRef>>>,
+}
+
+impl BufferView {
+    fn new() -> Self {
+        Self {
+            editor: editor_ref(),
+            host: node_ref(),
+            cells: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+}
+
 /// The editing state of one open `ContentId`.
 ///
 /// The `Signal<String>` is bound to a dedicated `text_editor` node so that
 /// undo history, the bound text and the save state belong to the document,
-/// not to whichever tab happens to be active.
+/// not to whichever tab happens to be active. The body's editor handles are
+/// per tab/window view (`ViewState`); the first view registered for a buffer
+/// is also exposed through `Deref` as the buffer's primary handles so a single
+/// window keeps its existing shape.
 struct DocumentBuffer {
     text: Signal<String>,
-    editor: EditorRef,
-    host: NodeRef,
-    cells: Rc<RefCell<Vec<NodeRef>>>,
+    /// The handles of the first view that mounted this buffer. Every other
+    /// window/tab showing the same document gets its own [`BufferView`].
+    primary: Rc<BufferView>,
+    /// View handles keyed by the tab's view id.
+    views: RefCell<BTreeMap<String, Rc<BufferView>>>,
+    /// Whether the primary handles have been given to the first mounting view.
+    /// After that, a buffer with no views left (e.g. a pinned dirty buffer)
+    /// gives the next view fresh handles instead of reusing disposed ones.
+    primary_assigned: Cell<bool>,
     /// Resolved embed targets, filled by the prefetch effect so the decorator
     /// never starts an RPC. Keyed by [`embed_cache_key`]; each entry carries the
     /// source revision it was read at so an edit or a deletion is noticed
@@ -152,6 +188,9 @@ struct DocumentBuffer {
     /// an embed-only buffer too, so conflict overwrite compares against the
     /// real committed title instead of an empty tab lookup.
     saved_title: RefCell<String>,
+    /// The committed content type of this Content, used to restore a tab's kind
+    /// when a loaded buffer is opened in a window that has no tab for it yet.
+    saved_kind: RefCell<String>,
     rev: Cell<u64>,
     dirty: Cell<bool>,
     loaded: Cell<bool>,
@@ -194,15 +233,29 @@ struct DocumentBuffer {
     /// An external workspace update held back while this buffer's editor is in
     /// an IME composition.
     pending_workspace: RefCell<Option<PendingWorkspace>>,
+    /// The last text passed to `on_buffer_change`. A programmatic sync from
+    /// another view re-fires the editor's `on_change` with the same text; the
+    /// duplicate callback is ignored so one edit advances the save generation
+    /// once. (The anti-webui bound-signal effect still records an undo step in
+    /// the other editor; see the cursor/undo tests.)
+    last_change: RefCell<Option<String>>,
+}
+
+impl Deref for DocumentBuffer {
+    type Target = BufferView;
+
+    fn deref(&self) -> &BufferView {
+        &self.primary
+    }
 }
 
 impl DocumentBuffer {
     fn new() -> Self {
         Self {
             text: signal(String::new()),
-            editor: editor_ref(),
-            host: node_ref(),
-            cells: Rc::new(RefCell::new(Vec::new())),
+            primary: Rc::new(BufferView::new()),
+            views: RefCell::new(BTreeMap::new()),
+            primary_assigned: Cell::new(false),
             embeds: signal(BTreeMap::new()),
             embed_titles: signal(BTreeMap::new()),
             links: signal(Links::default()),
@@ -210,6 +263,7 @@ impl DocumentBuffer {
             info: signal(PageInfo::default()),
             saved_body: RefCell::new(String::new()),
             saved_title: RefCell::new(String::new()),
+            saved_kind: RefCell::new(String::new()),
             rev: Cell::new(0),
             dirty: Cell::new(false),
             loaded: Cell::new(false),
@@ -228,6 +282,7 @@ impl DocumentBuffer {
             direct_embeds: RefCell::new(BTreeSet::new()),
             owner: Cell::new(None),
             pending_workspace: RefCell::new(None),
+            last_change: RefCell::new(None),
         }
     }
 
@@ -237,8 +292,47 @@ impl DocumentBuffer {
         self.owner.get().is_some_and(|owner| owner.is_alive())
     }
 
+    /// The editor handles for one tab/window view of this document. The first
+    /// view registered uses the primary handles; every further view gets its
+    /// own so two windows never share an editor node.
+    fn view(&self, view_id: &str) -> Rc<BufferView> {
+        let mut views = self.views.borrow_mut();
+        if let Some(view) = views.get(view_id) {
+            return view.clone();
+        }
+        let view = if !self.primary_assigned.get() {
+            self.primary_assigned.set(true);
+            self.primary.clone()
+        } else {
+            // The view's NodeRef/EditorRef signals must belong to the buffer's
+            // own owner, not to whichever effect happened to ask for them
+            // (the focus effect, a jump, a drop handler). Otherwise a rerun of
+            // that effect disposes the editor handles while the tab stays open.
+            let create = || Rc::new(BufferView::new());
+            match self.owner.get() {
+                Some(owner) => owner.with(create),
+                None => create(),
+            }
+        };
+        views.insert(view_id.to_owned(), view.clone());
+        view
+    }
+
+    /// Every live view's editor handles. Only views still registered in
+    /// `views` are included: a disposed primary view must not be handed out
+    /// again after its window closed.
+    fn all_view_handles(&self) -> Vec<(EditorRef, NodeRef)> {
+        self.views
+            .borrow()
+            .values()
+            .map(|view| (view.editor, view.host))
+            .collect()
+    }
+
     /// The view handles for one embedded occurrence. The same occurrence keeps
-    /// its handles across decorations so focus and selection survive.
+    /// its handles across decorations so focus and selection survive. The
+    /// occurrence path includes the view id, so occurrences in different
+    /// windows do not collide.
     fn embed_view(&self, path: &str) -> EmbedView {
         self.embed_views
             .borrow_mut()
@@ -251,13 +345,17 @@ impl DocumentBuffer {
             .clone()
     }
 
-    /// Asks the tab editor and every embedded occurrence to decorate again.
-    /// The handles are collected first and the borrow is dropped before any
-    /// decorate runs: a self or cyclic embed re-enters `embed_view` from
+    /// Asks every view's body editor and every embedded occurrence to decorate
+    /// again. The handles are collected first and the borrow is dropped before
+    /// any decorate runs: a self or cyclic embed re-enters `embed_view` from
     /// `decorate_rows`, which would otherwise panic on `borrow_mut`.
     fn redecorate_all(&self) {
         self.prune_embed_views();
-        let mut editors = vec![self.editor];
+        let mut editors: Vec<EditorRef> = self
+            .all_view_handles()
+            .into_iter()
+            .map(|(editor, _)| editor)
+            .collect();
         {
             let views = self.embed_views.borrow();
             editors.extend(views.values().map(|view| view.editor));
@@ -269,7 +367,11 @@ impl DocumentBuffer {
 
     /// Whether any editor bound to this buffer's text is composing.
     fn in_preedit(&self) -> bool {
-        let mut editors = vec![self.editor];
+        let mut editors: Vec<EditorRef> = self
+            .all_view_handles()
+            .into_iter()
+            .map(|(editor, _)| editor)
+            .collect();
         {
             let views = self.embed_views.borrow();
             editors.extend(views.values().map(|view| view.editor));
@@ -285,7 +387,11 @@ impl DocumentBuffer {
     /// editor data through the host node.
     fn clear_history(&self) {
         anti_webui::core::reactive::untrack(|| {
-            let mut hosts = vec![self.host];
+            let mut hosts: Vec<NodeRef> = self
+                .all_view_handles()
+                .into_iter()
+                .map(|(_, host)| host)
+                .collect();
             {
                 let views = self.embed_views.borrow();
                 hosts.extend(views.values().map(|view| view.host));
@@ -311,15 +417,59 @@ impl DocumentBuffer {
             .borrow_mut()
             .retain(|_, view| view.editor.with(|_| ()).is_some());
     }
+
+    /// Drops the view-local handles of one tab/window view. Called when a tab
+    /// or window closes: the shared document buffer stays for any other view.
+    fn discard_view(&self, view_id: &str) {
+        self.views.borrow_mut().remove(view_id);
+        let marker = format!("@{view_id}/");
+        self.embed_views
+            .borrow_mut()
+            .retain(|path, _| !path.contains(&marker));
+    }
 }
 
-fn home_tab() -> FolioTab {
+fn session_tab(tab: &FolioTab) -> SessionTab {
+    SessionTab {
+        id: tab.id.clone(),
+        title: tab.title.clone(),
+        kind: tab.kind.clone(),
+        scroll: 0.0,
+        outline: 0,
+    }
+}
+
+/// Removes a deleted page's id from one tab's history and keeps the history
+/// cursor on the same neighbour. Returns whether the history changed.
+fn purge_history(tab: &mut FolioTab, id: &str) -> bool {
+    if !tab.history.iter().any(|entry| entry == id) {
+        return false;
+    }
+    let old_index = tab.history_index.min(tab.history.len().saturating_sub(1));
+    let removed_before = tab.history[..old_index]
+        .iter()
+        .filter(|entry| *entry == id)
+        .count();
+    tab.history.retain(|entry| entry != id);
+    if tab.history.is_empty() {
+        tab.history.push(tab.id.clone());
+        tab.history_index = 0;
+    } else {
+        tab.history_index = old_index
+            .saturating_sub(removed_before)
+            .min(tab.history.len() - 1);
+    }
+    true
+}
+
+fn home_tab(view_id: String) -> FolioTab {
     FolioTab {
         id: HOME_TAB_ID.to_owned(),
         title: HOME_TAB_TITLE.to_owned(),
         kind: "home".to_owned(),
         history: vec![HOME_TAB_ID.to_owned()],
         history_index: 0,
+        view_id,
         folded: signal(Vec::new()),
     }
 }
@@ -356,14 +506,34 @@ struct PaletteItem {
     nested: bool,
 }
 
+/// A tab that was closed in any window, kept for `Ctrl+Shift+T` (design §3,
+/// text-buffer §8). Shared by every window and persisted with the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClosedTab {
+    id: String,
+    title: String,
+    kind: String,
+}
+
+/// One open window's reactive tab state, registered with the shared core so
+/// buffer reachability is process-wide.
 #[derive(Clone)]
-pub(crate) struct FolioState {
+struct WindowRegistry {
+    id: u64,
+    tabs: Signal<Vec<FolioTab>>,
+    active: Signal<usize>,
+}
+
+/// The state shared by every window in the process: the data source, the
+/// document buffers (the single source of truth per `ContentId`), and the
+/// caches derived from them (design §3, text-buffer §2). A window never owns
+/// any of this; it only points at a `ContentId`.
+#[derive(Clone)]
+pub(crate) struct FolioCore {
     source: Rc<dyn WikiSource>,
     snapshot: bool,
     summaries: Signal<Vec<Summary>>,
     status: Signal<Source>,
-    tabs: Signal<Vec<FolioTab>>,
-    active: Signal<usize>,
     buffers: Rc<RefCell<BTreeMap<String, Rc<DocumentBuffer>>>>,
     /// The newest revision this session wrote for a `ContentId`. An in-app save
     /// bumps it so embeds of that page re-resolve before the next list refresh.
@@ -375,6 +545,76 @@ pub(crate) struct FolioState {
     /// this map; a rerun bumps its key so the interpreter is called again.
     interpreter_reruns: Signal<BTreeMap<String, u64>>,
     titles: TitleSet,
+    /// Frecency per `ContentId` (D-54), kept in memory and written to the cache.
+    frecency: Signal<Vec<FrecencyEntry>>,
+    /// Local date for "today", refreshed at use and at local midnight. A signal
+    /// so tests can pin it through the injected clock.
+    today: Signal<Date>,
+    clock: TodayClock,
+    /// Closed-tab history shared by every window (`Ctrl+Shift+T`).
+    closed_tabs: Signal<Vec<ClosedTab>>,
+    /// The tabs signals of every open window, used to decide whether a buffer
+    /// is still reachable (and therefore whether its `ViewState` can be freed).
+    windows: RefCell<Vec<WindowRegistry>>,
+    next_window_id: Cell<u64>,
+    next_view_id: Cell<u64>,
+    /// Prevents recursive buffer release while a release pass is flushing or
+    /// disposing buffers.
+    releasing: Cell<bool>,
+}
+
+impl FolioCore {
+    fn register_window(&self, id: u64, tabs: Signal<Vec<FolioTab>>, active: Signal<usize>) {
+        self.windows
+            .borrow_mut()
+            .push(WindowRegistry { id, tabs, active });
+    }
+
+    fn unregister_window(&self, id: u64) {
+        self.windows.borrow_mut().retain(|window| window.id != id);
+    }
+
+    /// The tabs of every open window, in window creation order.
+    fn all_tabs(&self) -> Vec<FolioTab> {
+        let signals: Vec<Signal<Vec<FolioTab>>> = self
+            .windows
+            .borrow()
+            .iter()
+            .map(|window| window.tabs)
+            .collect();
+        signals
+            .into_iter()
+            .flat_map(|tabs| tabs.get_untracked())
+            .collect()
+    }
+
+    fn next_window_id(&self) -> u64 {
+        let id = self.next_window_id.get();
+        self.next_window_id.set(id + 1);
+        id
+    }
+
+    /// A fresh view identity for a tab or an embed occurrence. Keeping the view
+    /// id in the editor path lets the same document be mounted in several
+    /// places without their editor handles colliding.
+    fn next_view_id(&self) -> String {
+        let id = self.next_view_id.get();
+        self.next_view_id.set(id + 1);
+        format!("v{id}")
+    }
+
+    /// Whether any window still exists.
+    fn has_windows(&self) -> bool {
+        !self.windows.borrow().is_empty()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FolioState {
+    core: Rc<FolioCore>,
+    window_id: u64,
+    tabs: Signal<Vec<FolioTab>>,
+    active: Signal<usize>,
     /// A failed `list` refresh. Kept separate from a document's save error.
     refresh_error: Signal<Option<String>>,
     /// A failed `create_page`. Kept separate from a document's save error.
@@ -408,8 +648,6 @@ pub(crate) struct FolioState {
     palette_input: NodeRef,
     /// Invalidates an earlier debounced palette search.
     palette_search_token: Rc<Cell<u64>>,
-    /// Frecency per `ContentId` (D-54), kept in memory and written to the cache.
-    frecency: Signal<Vec<FrecencyEntry>>,
     /// The calendar overlay under the date display.
     calendar_open: Signal<bool>,
     calendar_month: Signal<Date>,
@@ -417,10 +655,6 @@ pub(crate) struct FolioState {
     calendar_overlay: NodeRef,
     /// The attachment shown in the full-screen viewer, if any.
     lightbox: Signal<Option<LightboxImage>>,
-    /// Local date for "today", refreshed at use and at local midnight. A signal
-    /// so tests can pin it through the injected clock.
-    today: Signal<Date>,
-    clock: TodayClock,
     top_hover: Signal<bool>,
     hover_generation: Rc<Cell<u64>>,
     status_dot: NodeRef,
@@ -435,9 +669,17 @@ pub(crate) struct FolioState {
     last_editor_focus: Rc<RefCell<Option<(String, EditorRef, NodeRef)>>>,
     /// A link fragment waiting for its target tab's editor to mount.
     pending_fragment: Rc<RefCell<Option<(String, String)>>>,
-    /// Prevents recursive buffer release while a release pass is flushing or
-    /// disposing buffers.
-    releasing: Cell<bool>,
+    /// Additional windows saved in the session, opened once the first
+    /// window's root is built.
+    pending_windows: Rc<RefCell<Vec<SessionWindow>>>,
+}
+
+impl Deref for FolioState {
+    type Target = FolioCore;
+
+    fn deref(&self) -> &FolioCore {
+        &self.core
+    }
 }
 
 impl FolioState {
@@ -457,18 +699,67 @@ impl FolioState {
                     std::iter::once(summary.title.clone()).chain(summary.aliases.iter().cloned())
                 }),
         );
-        let state = Self {
+        let closed_tabs = if snapshot {
+            Vec::new()
+        } else {
+            let mut loaded: Vec<ClosedTab> = source
+                .session()
+                .map(|session| {
+                    session
+                        .closed_tabs
+                        .into_iter()
+                        .map(|tab| ClosedTab {
+                            id: tab.id,
+                            title: tab.title,
+                            kind: tab.kind,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if loaded.len() > MAX_CLOSED_TABS {
+                loaded.drain(0..loaded.len() - MAX_CLOSED_TABS);
+            }
+            loaded
+        };
+        let core = Rc::new(FolioCore {
             source,
             snapshot,
             summaries: signal(summaries),
             status: signal(Source::Empty),
-            tabs: signal(Vec::new()),
-            active: signal(0),
             buffers: Rc::new(RefCell::new(BTreeMap::new())),
             embed_revs: signal(BTreeMap::new()),
             prefetch_pass: signal(0),
             interpreter_reruns: signal(BTreeMap::new()),
             titles,
+            frecency: signal(frecency),
+            today: signal(today),
+            clock,
+            closed_tabs: signal(closed_tabs),
+            windows: RefCell::new(Vec::new()),
+            next_window_id: Cell::new(0),
+            next_view_id: Cell::new(0),
+            releasing: Cell::new(false),
+        });
+        core.status.set(core.source.status());
+        let state = Self::new_window_state(core);
+        state.restore_initial();
+        state.schedule_midnight_refresh();
+        state
+    }
+
+    /// Builds the per-window state for a fresh window attached to the shared
+    /// core. Its tabs, history, modals and focus are its own.
+    fn new_window_state(core: Rc<FolioCore>) -> Self {
+        let window_id = core.next_window_id();
+        let today = core.today.get_untracked();
+        let tabs = signal(Vec::new());
+        let active = signal(0);
+        core.register_window(window_id, tabs, active);
+        Self {
+            core,
+            window_id,
+            tabs,
+            active,
             refresh_error: signal(None),
             new_page_error: signal(None),
             attachment_error: signal(None),
@@ -491,14 +782,11 @@ impl FolioState {
             palette_notice: signal(None),
             palette_input: node_ref(),
             palette_search_token: Rc::new(Cell::new(0)),
-            frecency: signal(frecency),
             calendar_open: signal(false),
             calendar_month: signal(first_of_month(today)),
             calendar_selected: signal(today),
             calendar_overlay: node_ref(),
             lightbox: signal(None),
-            today: signal(today),
-            clock,
             top_hover: signal(false),
             hover_generation: Rc::new(Cell::new(0)),
             status_dot: node_ref(),
@@ -507,12 +795,8 @@ impl FolioState {
             focused_document: Rc::new(RefCell::new(None)),
             last_editor_focus: Rc::new(RefCell::new(None)),
             pending_fragment: Rc::new(RefCell::new(None)),
-            releasing: Cell::new(false),
-        };
-        state.status.set(state.source.status());
-        state.restore_initial();
-        state.schedule_midnight_refresh();
-        state
+            pending_windows: Rc::new(RefCell::new(Vec::new())),
+        }
     }
 
     /// Recomputes today from the injected clock. Called whenever a date-based
@@ -541,46 +825,19 @@ impl FolioState {
         if !self.snapshot
             && let Some(session) = self.source.session()
         {
-            let mut tabs: Vec<FolioTab> = Vec::new();
-            let mut seen = std::collections::BTreeSet::new();
-            for saved in session.tabs {
-                if !seen.insert(saved.id.clone()) {
-                    continue;
-                }
-                if saved.id == HOME_TAB_ID {
-                    tabs.push(home_tab());
-                    continue;
-                }
-                let summary = self
-                    .summaries
-                    .get_untracked()
-                    .into_iter()
-                    .find(|summary| summary.id == saved.id);
-                let fallback_title = summary
-                    .as_ref()
-                    .map(|summary| summary.title.clone())
-                    .unwrap_or(saved.title);
-                let fallback_kind = summary
-                    .as_ref()
-                    .map(|summary| summary.content_type.clone())
-                    .unwrap_or(saved.kind);
-                let (title, kind) = self
-                    .ensure_buffer_loaded(&saved.id)
-                    .unwrap_or((fallback_title, fallback_kind));
-                tabs.push(FolioTab {
-                    id: saved.id.clone(),
-                    title,
-                    kind,
-                    history: vec![saved.id],
-                    history_index: 0,
-                    folded: signal(Vec::new()),
+            let mut windows = session.windows;
+            if windows.is_empty() && !session.tabs.is_empty() {
+                windows.push(SessionWindow {
+                    tabs: session.tabs,
+                    active: session.active,
                 });
             }
-            if !tabs.is_empty() {
-                let active = session.active.min(tabs.len() - 1);
-                self.tabs.set(tabs);
-                self.active.set(active);
-                return;
+            let mut pending = windows.into_iter();
+            while let Some(window) = pending.next() {
+                if self.restore_window(window) {
+                    *self.pending_windows.borrow_mut() = pending.collect();
+                    return;
+                }
             }
         }
         let first = self
@@ -599,12 +856,61 @@ impl FolioState {
                 kind,
                 history: vec![summary.id],
                 history_index: 0,
+                view_id: self.next_view_id(),
                 folded: signal(Vec::new()),
             };
             self.tabs.set(vec![tab]);
             self.active.set(0);
             self.persist_session();
         }
+    }
+
+    /// Restores one saved window's tabs into this window. Returns false when
+    /// the saved window had no tabs.
+    fn restore_window(&self, window: SessionWindow) -> bool {
+        let mut tabs: Vec<FolioTab> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for saved in window.tabs {
+            if !seen.insert(saved.id.clone()) {
+                continue;
+            }
+            if saved.id == HOME_TAB_ID {
+                tabs.push(home_tab(self.next_view_id()));
+                continue;
+            }
+            let summary = self
+                .summaries
+                .get_untracked()
+                .into_iter()
+                .find(|summary| summary.id == saved.id);
+            let fallback_title = summary
+                .as_ref()
+                .map(|summary| summary.title.clone())
+                .unwrap_or(saved.title);
+            let fallback_kind = summary
+                .as_ref()
+                .map(|summary| summary.content_type.clone())
+                .unwrap_or(saved.kind);
+            let (title, kind) = self
+                .ensure_buffer_loaded(&saved.id)
+                .unwrap_or((fallback_title, fallback_kind));
+            tabs.push(FolioTab {
+                id: saved.id.clone(),
+                title,
+                kind,
+                history: vec![saved.id],
+                history_index: 0,
+                view_id: self.next_view_id(),
+                folded: signal(Vec::new()),
+            });
+        }
+        if tabs.is_empty() {
+            return false;
+        }
+        let active = window.active.min(tabs.len() - 1);
+        self.tabs.set(tabs);
+        self.active.set(active);
+        true
     }
 
     fn active_index(&self) -> usize {
@@ -631,6 +937,40 @@ impl FolioState {
             .get_untracked()
             .iter()
             .position(|tab| tab.id == id)
+    }
+
+    /// The tab in this window showing `id`, if any.
+    fn tab_for(&self, id: &str) -> Option<FolioTab> {
+        self.tabs
+            .get_untracked()
+            .into_iter()
+            .find(|tab| tab.id == id)
+    }
+
+    /// The buffer and the editor handles of this window's view of `id`.
+    /// Window-specific actions must use these instead of the buffer's primary
+    /// view, which belongs to whichever window mounted it first.
+    fn view_for_id(&self, id: &str) -> Option<(Rc<DocumentBuffer>, Rc<BufferView>)> {
+        let tab = self.tab_for(id)?;
+        let buffer = self.buffer(id)?;
+        let view = buffer.view(&tab.view_id);
+        Some((buffer, view))
+    }
+
+    /// The buffer and view handles of this window's active tab.
+    fn active_view(&self) -> Option<(String, Rc<DocumentBuffer>, Rc<BufferView>)> {
+        let id = self.active_id_untracked()?;
+        let (buffer, view) = self.view_for_id(&id)?;
+        Some((id, buffer, view))
+    }
+
+    /// Drops a tab/window view's handles from every buffer. Embed occurrences
+    /// are keyed by the owner tab's view id, so a view's embed handles can live
+    /// in a buffer other than the one the tab itself shows.
+    fn discard_view(&self, view_id: &str) {
+        for buffer in self.buffers.borrow().values() {
+            buffer.discard_view(view_id);
+        }
     }
 
     fn buffer(&self, id: &str) -> Option<Rc<DocumentBuffer>> {
@@ -685,7 +1025,9 @@ impl FolioState {
     }
 
     fn reachable_from_tabs(&self) -> BTreeSet<String> {
-        self.reachable_buffers(self.tabs.get_untracked().into_iter().map(|tab| tab.id))
+        // Reachability is process-wide: a buffer open in another window is
+        // still in use even when this window closes its last reference.
+        self.reachable_buffers(self.all_tabs().into_iter().map(|tab| tab.id))
     }
 
     /// Finds the tab whose tree (the tab itself and its editable embeds)
@@ -734,8 +1076,7 @@ impl FolioState {
             }
         }
         let roots: Vec<String> = self
-            .tabs
-            .get_untracked()
+            .all_tabs()
             .into_iter()
             .map(|tab| tab.id)
             .chain(pinned)
@@ -899,7 +1240,32 @@ impl FolioState {
                 let tab = &tabs[index];
                 return Some((tab.title.clone(), tab.kind.clone()));
             }
-            return Some((id.to_owned(), "page".to_owned()));
+            // Loaded already but not shown in this window (a new window, a
+            // restored window, or a background open): take the metadata from
+            // the summary list, then the buffer's committed metadata, instead
+            // of reporting the ContentId as the title and `page` as the kind.
+            if let Some(summary) = self
+                .summaries
+                .get_untracked()
+                .into_iter()
+                .find(|summary| summary.id == id)
+            {
+                return Some((summary.title, summary.content_type));
+            }
+            let title = buffer.saved_title.borrow().clone();
+            let kind = buffer.saved_kind.borrow().clone();
+            return Some((
+                if title.is_empty() {
+                    id.to_owned()
+                } else {
+                    title
+                },
+                if kind.is_empty() {
+                    "page".to_owned()
+                } else {
+                    kind
+                },
+            ));
         }
         match self.source.workspace(id) {
             Ok(workspace) => Some(self.apply_workspace_to_buffer(id, workspace)),
@@ -951,6 +1317,7 @@ impl FolioState {
         } = workspace;
         *buffer.saved_body.borrow_mut() = page.body.clone();
         *buffer.saved_title.borrow_mut() = page.title.clone();
+        *buffer.saved_kind.borrow_mut() = page.content_type.clone();
         buffer.rev.set(page.rev);
         buffer.dirty.set(false);
         buffer.save_error.set(None);
@@ -1026,17 +1393,14 @@ impl FolioState {
         id: &str,
         paths: &[std::path::PathBuf],
         offset: Option<usize>,
+        editor: EditorRef,
     ) {
-        let Some(buffer) = self.buffer(id) else {
+        if self.buffer(id).is_none() {
             return;
-        };
+        }
         self.attachment_error.set(None);
-        let mut offset = offset.unwrap_or_else(|| {
-            buffer
-                .editor
-                .with(|editor| editor.focus)
-                .unwrap_or_default()
-        });
+        let mut offset =
+            offset.unwrap_or_else(|| editor.with(|editor| editor.focus).unwrap_or_default());
         for path in paths {
             let (name, media_type, bytes) = match read_image_attachment(path) {
                 Ok(read) => read,
@@ -1055,10 +1419,10 @@ impl FolioState {
             };
             self.replace_summary(&content);
             self.status.set(self.source.status());
-            let body = buffer.editor.text();
+            let body = editor.text();
             let at = clamp_offset(&body, offset);
             let (range, insertion) = attachment_markup(&body, at, &content.id);
-            buffer.editor.replace(range.clone(), &insertion);
+            editor.replace(range.clone(), &insertion);
             offset = range.start + insertion.len();
         }
     }
@@ -1067,6 +1431,10 @@ impl FolioState {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
+        if buffer.last_change.borrow().as_deref() == Some(text) {
+            return;
+        }
+        *buffer.last_change.borrow_mut() = Some(text.to_owned());
         let matches_saved = *buffer.saved_body.borrow() == text;
         if matches_saved {
             // Either the user reverted the buffer to its saved text or this is
@@ -1187,6 +1555,7 @@ impl FolioState {
                 buffer.conflict.set(None);
                 *buffer.saved_body.borrow_mut() = content.body.clone();
                 *buffer.saved_title.borrow_mut() = content.title.clone();
+                *buffer.saved_kind.borrow_mut() = content.content_type.clone();
                 // Embeds of this page re-resolve at the new revision, so the
                 // other views of the same Content update after a save.
                 self.embed_revs
@@ -1365,6 +1734,32 @@ impl FolioState {
         all_ok
     }
 
+    /// Flushes this window's tabs and the editable embeds reachable from them.
+    /// Used when closing one window while another stays open: a failed save in
+    /// another window's document must not keep this window from closing.
+    fn flush_window_tabs(&self) -> bool {
+        let roots = self
+            .tabs
+            .get_untracked()
+            .into_iter()
+            .filter(|tab| tab.id != HOME_TAB_ID)
+            .map(|tab| tab.id);
+        let ids = self.reachable_buffers(roots);
+        let mut all_ok = true;
+        for id in ids {
+            if !self.flush_title_draft(&id) {
+                all_ok = false;
+                self.show_save_failure(&id);
+            }
+            if self.buffer(&id).is_some_and(|buffer| buffer.dirty.get()) && !self.flush_buffer(&id)
+            {
+                all_ok = false;
+                self.show_save_failure(&id);
+            }
+        }
+        all_ok
+    }
+
     /// Records a revision conflict on one Content: autosave stops (FR-25,
     /// requirements.md §238), the edited text and dirty flag stay, and the
     /// conflict carries the server's fields and current revision.
@@ -1535,12 +1930,20 @@ impl FolioState {
             return;
         }
         let active = self.active_index();
-        tabs.remove(index);
+        let closed = tabs.remove(index);
         let new_active = if index < active {
             active - 1
         } else {
             active.min(tabs.len() - 1)
         };
+        if closed.id != HOME_TAB_ID {
+            self.push_closed_tab(ClosedTab {
+                id: closed.id.clone(),
+                title: closed.title.clone(),
+                kind: closed.kind.clone(),
+            });
+        }
+        self.discard_view(&closed.view_id);
         self.tabs.set(tabs);
         self.active.set(new_active);
         self.release_buffer_if_unused(&id);
@@ -1552,6 +1955,110 @@ impl FolioState {
         if let Some(index) = self.find_tab(id) {
             self.close_tab(index);
         }
+    }
+
+    /// Records a closed tab for `Ctrl+Shift+T` (design §3). The newest closed
+    /// tab is restored first; a repeat entry moves to the end.
+    fn push_closed_tab(&self, tab: ClosedTab) {
+        let id = tab.id.clone();
+        self.closed_tabs.update(|tabs| {
+            tabs.retain(|entry| entry.id != id);
+            tabs.push(tab);
+            if tabs.len() > MAX_CLOSED_TABS {
+                tabs.drain(0..tabs.len() - MAX_CLOSED_TABS);
+            }
+        });
+    }
+
+    /// `Ctrl+Shift+T`: reopen the most recently closed tab, or focus it when
+    /// this window already shows it.
+    fn reopen_closed_tab(&self) {
+        let Some(entry) = self.closed_tabs.get_untracked().last().cloned() else {
+            return;
+        };
+        self.closed_tabs.update(|tabs| {
+            tabs.pop();
+        });
+        if let Some(index) = self.find_tab(&entry.id) {
+            self.switch_tab(index);
+            self.persist_session();
+            return;
+        }
+        // Restoring a closed tab adds a tab; it must not overwrite the current
+        // one the way a plain navigation would.
+        self.open(&entry.id, &entry.title, &entry.kind, true);
+        if let Some(index) = self.find_tab(&entry.id) {
+            self.switch_tab(index);
+        }
+    }
+
+    /// Flushes this window's dirty documents and discards only its own
+    /// `ViewState`. Returns false when a save failed, so the window stays open
+    /// (the same rule as `on_close_request`'s flush). Buffers still reachable
+    /// from another window keep their shared `DocumentBuffer`.
+    fn close_window(&self) -> bool {
+        let is_last = self.windows.borrow().len() <= 1;
+        // Closing one of several windows flushes only this window's tabs and
+        // their embeds. Closing the last window ends the process (the runner
+        // closes the remaining windows with it), so every buffer is flushed
+        // then, including a pinned embed target with no tab of its own.
+        let flushed = if is_last {
+            self.flush_all()
+        } else {
+            self.flush_window_tabs()
+        };
+        if !flushed {
+            return false;
+        }
+        let tabs = self.tabs.get_untracked();
+        let fallback = (
+            tabs.iter().map(session_tab).collect::<Vec<_>>(),
+            self.active_index(),
+        );
+        for tab in &tabs {
+            if tab.id != HOME_TAB_ID {
+                self.push_closed_tab(ClosedTab {
+                    id: tab.id.clone(),
+                    title: tab.title.clone(),
+                    kind: tab.kind.clone(),
+                });
+            }
+        }
+        for tab in &tabs {
+            self.discard_view(&tab.view_id);
+        }
+        self.unregister_window(self.window_id);
+        self.release_unreachable_buffers();
+        if is_last {
+            // No window remains registered, so `windows` would be empty and the
+            // next launch would restore nothing. Save this window's tabs as the
+            // SessionFile fallback.
+            self.persist_session_with(Some(fallback));
+        } else {
+            self.persist_session();
+        }
+        true
+    }
+
+    /// Opens a page in a new window that shares this process's core. The new
+    /// window gets its own tabs, history, modals and focus; the document
+    /// buffer is shared through the core.
+    fn open_in_new_window(&self, id: &str, title: &str, kind: &str) {
+        let state = self.window_opening(id, title, kind);
+        open_window(
+            WindowOptions::new()
+                .title("Folio")
+                .size(1600, 1000)
+                .top_level(),
+            move || layout(&state),
+        );
+    }
+
+    /// Builds a fresh window state over the shared core with one page open.
+    fn window_opening(&self, id: &str, title: &str, kind: &str) -> Self {
+        let state = Self::new_window_state(self.core.clone());
+        state.open(id, title, kind, false);
+        state
     }
 
     pub(crate) fn open_page(&self, id: &str, title: &str, kind: &str) {
@@ -1569,7 +2076,8 @@ impl FolioState {
             let _ = self.flush_buffer(&active);
         }
         let index = self.tabs.get_untracked().len();
-        self.tabs.update(|tabs| tabs.push(home_tab()));
+        let view_id = self.next_view_id();
+        self.tabs.update(|tabs| tabs.push(home_tab(view_id)));
         self.active.set(index);
         self.persist_session();
     }
@@ -1604,6 +2112,7 @@ impl FolioState {
                 kind,
                 history: vec![id.to_owned()],
                 history_index: 0,
+                view_id: self.next_view_id(),
                 folded: signal(Vec::new()),
             };
             self.tabs.update(|tabs| tabs.push(tab));
@@ -1620,6 +2129,7 @@ impl FolioState {
                 kind,
                 history: vec![id.to_owned()],
                 history_index: 0,
+                view_id: self.next_view_id(),
                 folded: signal(Vec::new()),
             };
             self.tabs.set(vec![tab]);
@@ -1628,11 +2138,8 @@ impl FolioState {
             return;
         }
         let index = self.active_index();
-        let current_id = self
-            .tabs
-            .get_untracked()
-            .get(index)
-            .map(|tab| tab.id.clone());
+        let current = self.tabs.get_untracked().get(index).cloned();
+        let current_id = current.as_ref().map(|tab| tab.id.clone());
         if current_id.as_deref() == Some(id) {
             return;
         }
@@ -1668,6 +2175,13 @@ impl FolioState {
             }
         });
         if let Some(old) = current_id {
+            if old != id
+                && let Some(view_id) = current.as_ref().map(|tab| tab.view_id.as_str())
+            {
+                // The same tab view now mounts another document; drop its old
+                // handles so the previous buffer does not keep a disposed view.
+                self.discard_view(view_id);
+            }
             self.release_buffer_if_unused(&old);
         }
         self.persist_session();
@@ -1753,6 +2267,7 @@ impl FolioState {
                 tab.folded.set(Vec::new());
             }
         });
+        self.discard_view(&tab.view_id);
         self.release_buffer_if_unused(&old_id);
         self.persist_session();
     }
@@ -1778,6 +2293,7 @@ impl FolioState {
                 let buffer = self.buffer_for(&content.id);
                 *buffer.saved_body.borrow_mut() = content.body.clone();
                 *buffer.saved_title.borrow_mut() = content.title.clone();
+                *buffer.saved_kind.borrow_mut() = content.content_type.clone();
                 buffer.rev.set(content.rev);
                 buffer.dirty.set(false);
                 buffer.save_error.set(None);
@@ -1796,6 +2312,7 @@ impl FolioState {
                     kind: content.content_type.clone(),
                     history: vec![content.id.clone()],
                     history_index: 0,
+                    view_id: self.next_view_id(),
                     folded: signal(Vec::new()),
                 };
                 let active_index = self.active_index();
@@ -1836,24 +2353,50 @@ impl FolioState {
     }
 
     fn persist_session(&self) {
+        self.persist_session_with(None);
+    }
+
+    fn persist_session_with(&self, fallback: Option<(Vec<SessionTab>, usize)>) {
         if self.snapshot {
             return;
         }
-        let tabs: Vec<SessionTab> = self
-            .tabs
-            .get_untracked()
+        let windows_state: Vec<(Signal<Vec<FolioTab>>, Signal<usize>)> = self
+            .windows
+            .borrow()
             .iter()
-            .map(|tab| SessionTab {
-                id: tab.id.clone(),
-                title: tab.title.clone(),
-                kind: tab.kind.clone(),
-                scroll: 0.0,
-                outline: 0,
+            .map(|window| (window.tabs, window.active))
+            .collect();
+        let mut windows: Vec<SessionWindow> = Vec::new();
+        for (tabs_signal, active_signal) in windows_state {
+            let tabs = tabs_signal.get_untracked();
+            let active = active_signal
+                .get_untracked()
+                .min(tabs.len().saturating_sub(1));
+            windows.push(SessionWindow {
+                tabs: tabs.iter().map(session_tab).collect(),
+                active,
+            });
+        }
+        let closed_tabs: Vec<SessionClosedTab> = self
+            .closed_tabs
+            .get_untracked()
+            .into_iter()
+            .map(|tab| SessionClosedTab {
+                id: tab.id,
+                title: tab.title,
+                kind: tab.kind,
             })
             .collect();
+        let (tabs, active) = windows
+            .first()
+            .map(|window| (window.tabs.clone(), window.active))
+            .or(fallback)
+            .unwrap_or_default();
         self.source.store_session(SessionFile {
             tabs,
-            active: self.active_index(),
+            active,
+            windows,
+            closed_tabs,
         });
     }
 
@@ -1878,11 +2421,6 @@ impl FolioState {
         let source_id = activation.source_id.as_str();
         let target = raw.trim();
         if target.is_empty() {
-            return;
-        }
-        // A deferred gesture (Shift+click new window) has no side effects: it
-        // must not create missing pages or open a chooser either.
-        if gesture == LinkGesture::NewWindow {
             return;
         }
         let fragment = target
@@ -2060,12 +2598,7 @@ impl FolioState {
         match gesture {
             LinkGesture::Current => self.open_page(id, title, kind),
             LinkGesture::Background => self.open(id, title, kind, true),
-            LinkGesture::NewWindow => {
-                // D-52's Shift+click window is deferred. One `App` owns one
-                // `FolioState`, so a second window needs the per-window
-                // `ViewState` split from the shared `DocumentBuffer` (W-12);
-                // opening the page here instead would fake the gesture.
-            }
+            LinkGesture::NewWindow => self.open_in_new_window(id, title, kind),
         }
     }
 
@@ -2480,17 +3013,14 @@ impl FolioState {
     /// Scrolls the active page to the heading named by a link's `#fragment`.
     /// A missing heading leaves the page at its current position.
     fn jump_to_fragment(&self, fragment: &str) {
-        let Some(id) = self.active_id_untracked() else {
-            return;
-        };
-        let Some(buffer) = self.buffer(&id) else {
+        let Some((id, _buffer, view)) = self.active_view() else {
             return;
         };
         let fragment = fragment.trim().trim_start_matches('#');
         if fragment.is_empty() {
             return;
         }
-        if buffer.host.get().is_none() {
+        if view.host.get().is_none() {
             *self.pending_fragment.borrow_mut() = Some((id, fragment.to_owned()));
             return;
         }
@@ -2501,6 +3031,9 @@ impl FolioState {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
+        let Some(view) = self.view_for_id(id).map(|(_, view)| view) else {
+            return;
+        };
         let text = buffer.text.get_untracked();
         let Some(item) = harmion_wiki_core::outline(&text)
             .into_iter()
@@ -2508,7 +3041,7 @@ impl FolioState {
         else {
             return;
         };
-        if buffer.host.get().is_none() {
+        if view.host.get().is_none() {
             *self.pending_fragment.borrow_mut() = Some((id.to_owned(), fragment.to_owned()));
             return;
         }
@@ -2529,19 +3062,16 @@ impl FolioState {
     }
 
     fn jump_to_heading(&self, line: usize) {
-        let Some(id) = self.active_id_untracked() else {
-            return;
-        };
-        let Some(buffer) = self.buffer(&id) else {
+        let Some((id, buffer, view)) = self.active_view() else {
             return;
         };
         let text = buffer.text.get_untracked();
         let offset = line_start_offset(&text, line).min(text.len());
-        buffer.editor.select(offset, offset);
+        view.editor.select(offset, offset);
         // `OutlineItem::line` is 1-based; the editor's top line is 0-based.
-        buffer.editor.scroll_to_line(heading_scroll_line(line));
-        if buffer.host.get().is_some() {
-            buffer.host.focus();
+        view.editor.scroll_to_line(heading_scroll_line(line));
+        if view.host.get().is_some() {
+            view.host.focus();
             *self.focused_document.borrow_mut() = Some(id);
         }
     }
@@ -2695,48 +3225,55 @@ impl FolioState {
         }
     }
 
-    /// Removes the deleted page's tab without flushing it and activates the
-    /// neighbour (or the empty view when it was the last tab).
+    /// Removes the deleted page from every window's tabs and history, from the
+    /// shared closed-tab history, and drops every view showing it. A page open
+    /// in another window must not survive a delete made from this one.
     fn remove_deleted_tab(&self, id: &str) {
-        let mut tabs = self.tabs.get_untracked();
-        let Some(index) = tabs.iter().position(|tab| tab.id == id) else {
-            return;
-        };
-        let active = self.active_index();
-        tabs.remove(index);
-        // A deleted page must not stay reachable through another tab's back /
-        // forward history.
-        for tab in &mut tabs {
-            if !tab.history.iter().any(|entry| entry == id) {
-                continue;
+        let windows: Vec<WindowRegistry> = self.windows.borrow().clone();
+        let mut discarded_views = Vec::new();
+        let mut ensure_ids = Vec::new();
+        for window in windows {
+            let mut tabs = window.tabs.get_untracked();
+            let active = window
+                .active
+                .get_untracked()
+                .min(tabs.len().saturating_sub(1));
+            let mut changed = false;
+            if let Some(index) = tabs.iter().position(|tab| tab.id == id) {
+                let removed = tabs.remove(index);
+                discarded_views.push(removed.view_id);
+                let new_active = if tabs.is_empty() {
+                    0
+                } else if index < active {
+                    active - 1
+                } else {
+                    active.min(tabs.len() - 1)
+                };
+                window.active.set(new_active);
+                if let Some(next) = tabs.get(new_active)
+                    && next.id != HOME_TAB_ID
+                {
+                    ensure_ids.push(next.id.clone());
+                }
+                changed = true;
             }
-            let old_index = tab.history_index.min(tab.history.len().saturating_sub(1));
-            let removed_before = tab.history[..old_index]
-                .iter()
-                .filter(|entry| *entry == id)
-                .count();
-            tab.history.retain(|entry| entry != id);
-            if tab.history.is_empty() {
-                tab.history.push(tab.id.clone());
-                tab.history_index = 0;
-            } else {
-                tab.history_index = old_index
-                    .saturating_sub(removed_before)
-                    .min(tab.history.len() - 1);
+            // A deleted page must not stay reachable through any tab's back /
+            // forward history in any window.
+            for tab in &mut tabs {
+                if purge_history(tab, id) {
+                    changed = true;
+                }
+            }
+            if changed {
+                window.tabs.set(tabs);
             }
         }
-        let new_active = if tabs.is_empty() {
-            0
-        } else if index < active {
-            active - 1
-        } else {
-            active.min(tabs.len() - 1)
-        };
-        self.tabs.set(tabs);
-        self.active.set(new_active);
-        if let Some(next_id) = self.active_id_untracked()
-            && next_id != HOME_TAB_ID
-        {
+        self.closed_tabs
+            .update(|tabs| tabs.retain(|entry| entry.id != id));
+        for view_id in discarded_views {
+            self.discard_view(&view_id);
+        }
+        for next_id in ensure_ids {
             let _ = self.ensure_buffer_loaded(&next_id);
         }
         self.prune_interpreter_reruns(&[id.to_owned()]);
@@ -2865,6 +3402,7 @@ impl FolioState {
                 buffer.rev.set(content.rev);
                 buffer.conflict.set(None);
                 *buffer.saved_title.borrow_mut() = content.title.clone();
+                *buffer.saved_kind.borrow_mut() = content.content_type.clone();
                 buffer.title_draft.set(content.title.clone());
                 buffer.title_error.set(None);
                 self.update_tab_meta(id, &content.title, &content.content_type);
@@ -2963,7 +3501,7 @@ impl FolioState {
         let Some(id) = self.active_id_untracked() else {
             return;
         };
-        let Some(buffer) = self.buffer(&id) else {
+        let Some((buffer, view)) = self.view_for_id(&id) else {
             return;
         };
         let last = self.last_editor_focus.borrow().clone();
@@ -2971,7 +3509,7 @@ impl FolioState {
             && self.buffer(&last_id).is_some()
             && editor.with(|_| ()).is_some()
             && host.get().is_some()
-            && let Some(active_host) = buffer.host.get()
+            && let Some(active_host) = view.host.get()
             && anti_webui::core::tree::with_doc(|document| {
                 let mut current = host.get();
                 while let Some(node) = current {
@@ -2990,8 +3528,8 @@ impl FolioState {
         if buffer.load_error.get_untracked().is_some() {
             return;
         }
-        if buffer.host.get().is_some() {
-            buffer.host.focus();
+        if view.host.get().is_some() {
+            view.host.focus();
             *self.focused_document.borrow_mut() = Some(id);
         }
     }
@@ -3056,6 +3594,7 @@ impl FolioState {
                             && buffer.title_draft.get_untracked() == tab.title
                         {
                             *buffer.saved_title.borrow_mut() = summary.title.clone();
+                            *buffer.saved_kind.borrow_mut() = summary.content_type.clone();
                             buffer.title_draft.set(summary.title.clone());
                             buffer.title_error.set(None);
                         }
@@ -3342,9 +3881,10 @@ pub(crate) fn layout(state: &FolioState) -> Div {
     let key_state = state.clone();
     let close_state = state.clone();
     on_close_request(move |request| {
-        // Flush every dirty document before the window goes away. If any save
-        // fails the window stays open and that document's error is shown.
-        if !close_state.flush_all() {
+        // Flush this window's dirty documents and discard only its ViewState.
+        // If any save fails the window stays open and that document's error is
+        // shown.
+        if !close_state.close_window() {
             request.prevent();
         }
     });
@@ -3406,7 +3946,7 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         if focus_state.focused_document.borrow().as_deref() == Some(id.as_str()) {
             return;
         }
-        let Some(buffer) = focus_state.buffer(&id) else {
+        let Some((buffer, view)) = focus_state.view_for_id(&id) else {
             if focus_state.root.get().is_some() {
                 focus_state.root.blur();
             }
@@ -3420,8 +3960,8 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             *focus_state.focused_document.borrow_mut() = None;
             return;
         }
-        if buffer.host.get().is_some() {
-            buffer.host.focus();
+        if view.host.get().is_some() {
+            view.host.focus();
             focus_state.apply_pending_fragment(&id);
             *focus_state.focused_document.borrow_mut() = Some(id);
         } else {
@@ -3464,6 +4004,27 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             delete_focus_state.delete_overlay.focus();
         }
     });
+    // Restore the other saved windows (design §3). Each opens with its own
+    // window state over the shared core; the document buffers are created on
+    // demand when their tabs mount.
+    let pending: Vec<SessionWindow> = std::mem::take(&mut *state.pending_windows.borrow_mut());
+    if !pending.is_empty() {
+        for window in pending {
+            let new_state = FolioState::new_window_state(state.core.clone());
+            if new_state.restore_window(window) {
+                open_window(
+                    WindowOptions::new()
+                        .title("Folio")
+                        .size(1600, 1000)
+                        .top_level(),
+                    move || layout(&new_state),
+                );
+            } else {
+                new_state.unregister_window(new_state.window_id);
+            }
+        }
+        state.persist_session();
+    }
     root
 }
 
@@ -3777,14 +4338,20 @@ fn document_row(state: &FolioState, id: &str) -> Div {
                 resize_breakout.set(amount);
             }
         });
-    let folded = state
+    let Some(tab) = state
         .tabs
         .get_untracked()
         .into_iter()
         .find(|tab| tab.id == id)
-        .map(|tab| tab.folded)
-        .unwrap_or_else(|| signal(Vec::new()));
-    let editor = editor_area(state, id, buffer.clone(), breakout, folded);
+    else {
+        // The row outlived its tab for one reactive batch. Do not mint a view
+        // id or register handles for a row that is about to disappear.
+        return div().hidden();
+    };
+    let folded = tab.folded;
+    let view_id = tab.view_id;
+    let view = buffer.view(&view_id);
+    let editor = editor_area(state, id, buffer.clone(), view, view_id, breakout, folded);
     let links = link_section(state, buffer);
     row.child(
         content
@@ -4123,10 +4690,13 @@ fn home_pages(state: &FolioState) -> Vec<Summary> {
     pages
 }
 
+#[allow(clippy::too_many_arguments)]
 fn editor_area(
     state: &FolioState,
     id: &str,
     buffer: Rc<DocumentBuffer>,
+    view: Rc<BufferView>,
+    view_id: String,
     breakout: Signal<f32>,
     folded: Signal<Vec<usize>>,
 ) -> Div {
@@ -4143,22 +4713,21 @@ fn editor_area(
         link_state.activate_link(activation);
     });
     let focus_state = state.clone();
-    let focus_editor = buffer.editor;
-    let focus_host = buffer.host;
+    let focus_editor = view.editor;
+    let focus_host = view.host;
     let focus_id = id.to_owned();
     let on_focus: Rc<dyn Fn()> = Rc::new(move || {
         *focus_state.last_editor_focus.borrow_mut() =
             Some((focus_id.clone(), focus_editor, focus_host));
     });
-    // A tab body's links belong to this tab's buffer id. An editable embed
-    // (not in this worktree) passes its target buffer id here instead and its
-    // own occurrence editor; the click carries that editor so normalization
-    // edits the right one.
+    // The occurrence path starts at this view, not just the ContentId, so two
+    // windows showing the same page keep separate embed editor handles.
+    let view_path = format!("{id}@{view_id}");
     let editor = editor_view(
         buffer.text,
-        buffer.editor,
-        buffer.host,
-        buffer.cells.clone(),
+        view.editor,
+        view.host,
+        view.cells.clone(),
         state.titles.clone(),
         resolver,
         opener,
@@ -4166,7 +4735,7 @@ fn editor_area(
         sans(),
         EditorOptions {
             base_depth: 1,
-            path: id.to_owned(),
+            path: view_path,
             code: false,
             return_focus: None,
             caret_source_needs_focus: false,
@@ -4213,7 +4782,7 @@ fn editor_area(
     let visible_id = id.to_owned();
     let drop_state = state.clone();
     let drop_id = id.to_owned();
-    let drop_buffer = buffer.clone();
+    let drop_editor = view.editor;
     div()
         .dyn_style(move |style| {
             let hidden = visible_state
@@ -4228,8 +4797,8 @@ fn editor_area(
             }
         })
         .on_drop_files(move |paths, event| {
-            let offset = drop_buffer.editor.offset_at(event.position);
-            drop_state.insert_attachment_files(&drop_id, paths, offset);
+            let offset = drop_editor.offset_at(event.position);
+            drop_state.insert_attachment_files(&drop_id, paths, offset, drop_editor);
         })
         .child(editor)
 }
@@ -6667,6 +7236,9 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     } else if ctrl && event.key.is_char('n') {
         event.prevent_default();
         state.new_page();
+    } else if ctrl && event.modifiers.shift && event.key.is_char('t') {
+        event.prevent_default();
+        state.reopen_closed_tab();
     } else if ctrl && event.key.is_char('t') {
         event.prevent_default();
         state.open_home();
@@ -7506,6 +8078,16 @@ mod tests {
 
     fn buffer_of(state: &FolioState, id: &str) -> Rc<DocumentBuffer> {
         state.buffer(id).expect("buffer")
+    }
+
+    fn second_view(buffer: &Rc<DocumentBuffer>) -> Rc<BufferView> {
+        buffer
+            .views
+            .borrow()
+            .values()
+            .find(|view| !Rc::ptr_eq(view, &buffer.primary))
+            .cloned()
+            .expect("second view")
     }
 
     fn embed_view_of(buffer: &Rc<DocumentBuffer>) -> EmbedView {
@@ -9425,6 +10007,7 @@ mod tests {
                 outline: 0,
             }],
             active: 0,
+            ..Default::default()
         });
 
         let snapshot = FolioState::new(source.clone(), true);
@@ -12036,6 +12619,7 @@ mod tests {
                 },
             ],
             active: 0,
+            ..Default::default()
         });
         let state = FolioState::new(source.clone(), false);
         let tabs = state.tabs.get_untracked();
@@ -14422,7 +15006,12 @@ mod tests {
         let body = buffer.text.get_untracked();
         let path = write_temp_png("receipt.png", &tiny_png(2, 2));
 
-        state.insert_attachment_files("p1", std::slice::from_ref(&path), Some(body.len()));
+        state.insert_attachment_files(
+            "p1",
+            std::slice::from_ref(&path),
+            Some(body.len()),
+            buffer.primary.editor,
+        );
         ui.update();
         assert_eq!(
             source.attachment_puts.borrow().as_slice()[0].0,
@@ -14520,7 +15109,12 @@ mod tests {
         let big = write_temp_png("big.png", &[]);
         let file = std::fs::OpenOptions::new().write(true).open(&big).unwrap();
         file.set_len(MAX_ATTACHMENT_BYTES as u64 + 1).unwrap();
-        state.insert_attachment_files("p1", std::slice::from_ref(&big), Some(body.len()));
+        state.insert_attachment_files(
+            "p1",
+            std::slice::from_ref(&big),
+            Some(body.len()),
+            buffer.primary.editor,
+        );
         ui.update();
         assert!(source.attachment_puts.borrow().is_empty());
         assert_eq!(
@@ -14532,7 +15126,12 @@ mod tests {
 
         // Unsupported format.
         let text = write_temp_png("note.txt", b"hello");
-        state.insert_attachment_files("p1", std::slice::from_ref(&text), Some(body.len()));
+        state.insert_attachment_files(
+            "p1",
+            std::slice::from_ref(&text),
+            Some(body.len()),
+            buffer.primary.editor,
+        );
         ui.update();
         assert!(source.attachment_puts.borrow().is_empty());
         assert_eq!(
@@ -14545,7 +15144,12 @@ mod tests {
         // Upload failure.
         source.fail_attachment_put.set(true);
         let png = write_temp_png("failed.png", &tiny_png(2, 2));
-        state.insert_attachment_files("p1", std::slice::from_ref(&png), Some(body.len()));
+        state.insert_attachment_files(
+            "p1",
+            std::slice::from_ref(&png),
+            Some(body.len()),
+            buffer.primary.editor,
+        );
         ui.update();
         assert_eq!(
             state.attachment_error.get_untracked().as_deref(),
@@ -14937,10 +15541,11 @@ mod tests {
     }
 
     #[test]
-    fn shift_click_on_an_unresolved_link_creates_nothing() {
+    fn shift_click_on_an_unresolved_link_opens_a_new_window_with_the_created_page() {
         let source = FakeSource::new(&[("p1", "One", "[[Missing]]")]);
         let state = FolioState::new(source.clone(), true);
         let mut ui = mount(state.clone());
+        let _ = anti_webui::core::window::take_opens();
         click_editor_text(
             &mut ui,
             &state,
@@ -14953,13 +15558,65 @@ mod tests {
             },
         );
         ui.update();
+        // The current window is unchanged; the link opened in a new window.
         assert_eq!(state.tabs.get_untracked().len(), 1);
-        assert_eq!(
-            source.summaries.borrow().len(),
-            1,
-            "a deferred gesture has no side effects"
+        assert_eq!(state.tabs.get_untracked()[0].id, "p1");
+        assert_eq!(source.summaries.borrow().len(), 2);
+        let opens = anti_webui::core::window::take_opens();
+        assert_eq!(opens.len(), 1, "Shift+click asks for one new window");
+        assert_eq!(opens[0].options.title, "Folio");
+        assert!(
+            opens[0].options.top_level,
+            "the new window outlives its opener"
         );
+        let all_tabs = state.all_tabs();
+        assert_eq!(all_tabs.len(), 2, "the new window has its own tab");
+        assert!(all_tabs.iter().any(|tab| tab.id == "p1"));
+        let created = source
+            .summaries
+            .borrow()
+            .iter()
+            .find(|summary| summary.title == "Missing")
+            .cloned()
+            .expect("the link created a page");
+        let created_tab = all_tabs
+            .iter()
+            .find(|tab| tab.id == created.id)
+            .expect("the new window shows the created page");
+        assert_eq!(created_tab.title, "Missing");
+        assert_eq!(created_tab.kind, "page");
         assert!(state.chooser.get_untracked().is_none());
+    }
+
+    #[test]
+    fn shift_click_on_a_resolved_link_opens_it_in_a_new_window_without_moving_the_current_one() {
+        let source = FakeSource::new(&[("p1", "One", "[[Two]]"), ("p2", "Two", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let _ = anti_webui::core::window::take_opens();
+        click_editor_text(
+            &mut ui,
+            &state,
+            "p1",
+            0,
+            "Two",
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+        let opens = anti_webui::core::window::take_opens();
+        assert_eq!(opens.len(), 1);
+        let all = state.all_tabs();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|tab| tab.id == "p2"));
+        assert!(
+            all.iter().any(|tab| tab.id == "p1"),
+            "the opener window keeps its own tab"
+        );
     }
 
     #[test]
@@ -15053,5 +15710,777 @@ mod tests {
             find_image_node().is_none(),
             "bytes whose binding does not match the Content are rejected"
         );
+    }
+    #[test]
+    fn two_windows_share_one_document_buffer_and_edits_reach_both() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let state1 = FolioState::new(source.clone(), true);
+        let mut ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let mut ui2 = mount(state2.clone());
+        let b1 = buffer_of(&state1, "p1");
+        let b2 = buffer_of(&state2, "p1");
+        assert!(Rc::ptr_eq(&b1, &b2), "one DocumentBuffer per ContentId");
+        assert_eq!(b1.views.borrow().len(), 2, "each window has its own view");
+        assert_ne!(
+            b1.primary.host,
+            b2.views.borrow().values().last().unwrap().host,
+            "the two windows use different editor nodes"
+        );
+        // Type in window 1 through its primary editor.
+        b1.editor.select(0, 0);
+        b1.host.focus();
+        ui1.update();
+        type_text(&mut ui1, "X");
+        ui1.update();
+        assert_eq!(b2.text.get_untracked(), "Xbody");
+        ui2.update();
+        let second = b2
+            .views
+            .borrow()
+            .values()
+            .find(|view| !Rc::ptr_eq(view, &b2.primary))
+            .cloned()
+            .expect("second view");
+        assert_eq!(
+            second
+                .editor
+                .with(|editor| (*editor.text).clone())
+                .as_deref(),
+            Some("Xbody"),
+            "the other window's editor shows the shared edit immediately"
+        );
+    }
+
+    #[test]
+    fn windows_keep_independent_tabs_history_and_modals() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state1 = FolioState::new(source.clone(), true);
+        let mut ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let _ui2 = mount(state2.clone());
+        state1.open("p2", "Two", "page", true);
+        ui1.update();
+        assert_eq!(state1.tabs.get_untracked().len(), 2);
+        assert_eq!(
+            state2.tabs.get_untracked().len(),
+            1,
+            "the other window's tabs are its own"
+        );
+        assert_eq!(state2.tabs.get_untracked()[0].id, "p1");
+        state1.open("p2", "Two", "page", false);
+        ui1.update();
+        assert_eq!(state1.active_id_untracked().as_deref(), Some("p2"));
+        assert_eq!(
+            state2.active_id_untracked().as_deref(),
+            Some("p1"),
+            "switching tabs in one window does not move the other"
+        );
+        state1.open_palette();
+        ui1.update();
+        assert!(state1.palette_open.get_untracked());
+        assert!(!state2.palette_open.get_untracked());
+        state2.open_calendar();
+        assert!(state2.calendar_open.get_untracked());
+        assert!(!state1.calendar_open.get_untracked());
+    }
+
+    #[test]
+    fn ctrl_shift_t_restores_a_closed_tab_and_focuses_an_open_one() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        state.open("p2", "Two", "page", true);
+        ui.update();
+        let index = state.find_tab("p2").expect("p2 tab");
+        state.close_tab(index);
+        ui.update();
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        shortcut_with(
+            &mut ui,
+            "t",
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        let tabs = state.tabs.get_untracked();
+        assert_eq!(tabs.len(), 2, "Ctrl+Shift+T restores the closed tab");
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+        // Restoring again while it is open focuses the existing tab instead.
+        shortcut_with(
+            &mut ui,
+            "t",
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+    }
+
+    #[test]
+    fn closed_tabs_are_shared_across_windows() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state1 = FolioState::new(source.clone(), true);
+        let _ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let _ui2 = mount(state2.clone());
+        state1.open("p2", "Two", "page", true);
+        let index = state1.find_tab("p2").expect("p2 tab");
+        state1.close_tab(index);
+        assert_eq!(state2.tabs.get_untracked().len(), 1);
+        state2.reopen_closed_tab();
+        let tabs = state2.tabs.get_untracked();
+        assert_eq!(tabs.len(), 2, "a tab closed in another window comes back");
+        assert_eq!(state2.active_id_untracked().as_deref(), Some("p2"));
+    }
+
+    #[test]
+    fn closing_one_window_keeps_the_other_windows_view_state() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let state1 = FolioState::new(source.clone(), false);
+        let _ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let mut ui2 = mount(state2.clone());
+        let buffer = buffer_of(&state1, "p1");
+        let second_view = buffer
+            .views
+            .borrow()
+            .values()
+            .find(|view| !Rc::ptr_eq(view, &buffer.primary))
+            .cloned()
+            .expect("second window's view");
+        assert!(state1.close_window());
+        assert_eq!(state1.core.windows.borrow().len(), 1);
+        let session = source.session().expect("session after closing one window");
+        assert_eq!(session.windows.len(), 1, "the surviving window is saved");
+        assert_eq!(session.windows[0].tabs.len(), 1);
+        assert_eq!(session.windows[0].tabs[0].id, "p1");
+        assert_eq!(state2.tabs.get_untracked().len(), 1);
+        assert!(Rc::ptr_eq(&buffer_of(&state2, "p1"), &buffer));
+        assert!(
+            buffer
+                .views
+                .borrow()
+                .values()
+                .any(|view| view.host == second_view.host),
+            "the remaining window's editor handles stay attached"
+        );
+        let handles = buffer.all_view_handles();
+        assert_eq!(handles.len(), 1);
+        assert!(
+            handles.iter().all(|(_, host)| *host != buffer.primary.host),
+            "the disposed primary view is no longer handed out"
+        );
+        // The surviving window still edits through its own UI editor.
+        second_view.editor.select(0, 0);
+        second_view.host.focus();
+        ui2.update();
+        type_text(&mut ui2, "X");
+        ui2.update();
+        assert_eq!(buffer.text.get_untracked(), "Xbody");
+        assert_eq!(
+            second_view
+                .editor
+                .with(|editor| (*editor.text).clone())
+                .as_deref(),
+            Some("Xbody")
+        );
+        // Closing the last window leaves no windows registered (the app ends).
+        assert!(state2.close_window());
+        assert_eq!(state2.core.windows.borrow().len(), 0);
+        let session = source
+            .session()
+            .expect("session after closing the last window");
+        assert!(session.windows.is_empty());
+        assert_eq!(
+            session.tabs.len(),
+            1,
+            "the last window's tabs are kept as the session fallback"
+        );
+        assert_eq!(session.tabs[0].id, "p1");
+        assert!(
+            source
+                .saves
+                .borrow()
+                .iter()
+                .any(|(id, _, body)| id == "p1" && body == "Xbody"),
+            "the last window close flushes its dirty edit"
+        );
+        let restored = FolioState::new(source.clone(), false);
+        assert_eq!(restored.tabs.get_untracked().len(), 1);
+        assert_eq!(restored.tabs.get_untracked()[0].id, "p1");
+    }
+
+    #[test]
+    fn an_edit_in_one_window_maps_the_other_windows_cursor() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let state1 = FolioState::new(source.clone(), true);
+        let mut ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let mut ui2 = mount(state2.clone());
+        let buffer = buffer_of(&state1, "p1");
+        let second_view = buffer
+            .views
+            .borrow()
+            .values()
+            .find(|view| !Rc::ptr_eq(view, &buffer.primary))
+            .cloned()
+            .expect("second view");
+        // Select in window 2 while window 2 is the current document, then type
+        // into window 1. The shared signal's bound editors map their own caret
+        // per text-buffer §4.1 without stealing focus or scroll.
+        second_view.editor.select(2, 2);
+        assert_eq!(
+            second_view
+                .editor
+                .with(|editor| (editor.anchor, editor.focus)),
+            Some((2, 2))
+        );
+        buffer.host.focus();
+        ui1.update();
+        type_text(&mut ui1, "X");
+        ui1.update();
+        ui2.update();
+        assert_eq!(buffer.text.get_untracked(), "Xbody", "typed");
+        let (anchor, focus) = second_view
+            .editor
+            .with(|editor| (editor.anchor, editor.focus))
+            .expect("second editor");
+        assert_eq!(
+            (anchor, focus),
+            (3, 3),
+            "the other view's caret follows the insertion"
+        );
+        assert_eq!(
+            focused_node(),
+            buffer.primary.host.get(),
+            "the other window's focus is not stolen"
+        );
+    }
+
+    #[test]
+    fn session_restore_reopens_every_saved_window() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state1 = FolioState::new(source.clone(), false);
+        let _ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p2", "Two", "page");
+        let _ui2 = mount(state2.clone());
+        state1.persist_session();
+        let _ = anti_webui::core::window::take_opens();
+        let restored = FolioState::new(source.clone(), false);
+        assert_eq!(restored.tabs.get_untracked().len(), 1);
+        assert_eq!(restored.tabs.get_untracked()[0].id, "p1");
+        let mut ui = mount(restored.clone());
+        ui.update();
+        let opens = anti_webui::core::window::take_opens();
+        assert_eq!(opens.len(), 1, "the second saved window is reopened");
+        let all = restored.all_tabs();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|tab| tab.id == "p2"));
+    }
+
+    #[test]
+    fn a_second_window_focuses_and_jumps_with_its_own_view() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "# Top\n\ntext\n\n# Sec\n\nend"),
+            ("p2", "Two", "two body"),
+        ]);
+        let state1 = FolioState::new(source.clone(), true);
+        let mut ui1 = mount(state1.clone());
+        state1.open("p2", "Two", "page", true);
+        ui1.update();
+        let state2 = state1.window_opening("p1", "One", "page");
+        let mut ui2 = mount(state2.clone());
+        state2.open("p2", "Two", "page", true);
+        ui2.update();
+
+        let p1 = buffer_of(&state1, "p1");
+        let p1_second = second_view(&p1);
+        let p2 = buffer_of(&state1, "p2");
+        let p2_second = second_view(&p2);
+        assert_ne!(p1_second.host, p1.primary.host);
+        assert_ne!(p2_second.host, p2.primary.host);
+        let sec = p1.text.get_untracked().find("# Sec").expect("heading");
+
+        state2.focus_active_editor();
+        ui2.update();
+        assert_eq!(focused_node(), p1_second.host.get());
+
+        state2.jump_to_fragment("Sec");
+        ui2.update();
+        assert_eq!(
+            p1_second.editor.with(|editor| editor.focus),
+            Some(sec),
+            "the heading jump selects in this window's editor"
+        );
+        assert_eq!(focused_node(), p1_second.host.get());
+
+        // Switching the active tab in window 2 focuses window 2's view of p2,
+        // not the view window 1 mounted first.
+        let p2_index = state2.find_tab("p2").expect("p2 tab");
+        state2.switch_tab(p2_index);
+        ui2.update();
+        assert_eq!(focused_node(), p2_second.host.get());
+        let p1_index = state2.find_tab("p1").expect("p1 tab");
+        state2.switch_tab(p1_index);
+        ui2.update();
+        assert_eq!(focused_node(), p1_second.host.get());
+
+        // Closing window 1 disposes the primary handles; window 2 still focuses
+        // and jumps through its own view.
+        assert!(state1.close_window());
+        assert!(
+            !p1.views
+                .borrow()
+                .values()
+                .any(|view| view.host == p1.primary.host),
+            "the closed window's primary view is discarded"
+        );
+        state2.root.blur();
+        ui2.update();
+        state2.focus_active_editor();
+        ui2.update();
+        assert_eq!(focused_node(), p1_second.host.get());
+        p1_second.editor.select(0, 0);
+        state2.jump_to_fragment("Sec");
+        ui2.update();
+        assert_eq!(p1_second.editor.with(|editor| editor.focus), Some(sec));
+        assert_eq!(focused_node(), p1_second.host.get());
+    }
+
+    #[test]
+    fn a_second_window_inserts_attachments_through_its_own_editor() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let state1 = FolioState::new(source.clone(), true);
+        let _ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let mut ui2 = mount(state2.clone());
+        let buffer = buffer_of(&state1, "p1");
+        let view = second_view(&buffer);
+        let first = write_temp_png("first.png", &tiny_png(2, 2));
+        state2.insert_attachment_files(
+            "p1",
+            std::slice::from_ref(&first),
+            Some(buffer.text.get_untracked().len()),
+            view.editor,
+        );
+        ui2.update();
+        assert!(buffer.text.get_untracked().contains("![[id:att-0]]"));
+        assert_eq!(
+            view.editor.with(|editor| (*editor.text).clone()).as_deref(),
+            Some(buffer.text.get_untracked().as_str())
+        );
+
+        assert!(state1.close_window());
+        let second = write_temp_png("second.png", &tiny_png(2, 2));
+        let end = view.editor.text().len();
+        state2.insert_attachment_files("p1", std::slice::from_ref(&second), Some(end), view.editor);
+        ui2.update();
+        assert!(
+            buffer.text.get_untracked().contains("![[id:att-1]]"),
+            "the remaining window still inserts after the first closes"
+        );
+        assert_eq!(
+            view.editor.with(|editor| (*editor.text).clone()).as_deref(),
+            Some(buffer.text.get_untracked().as_str())
+        );
+        let _ = std::fs::remove_dir_all(first.parent().unwrap());
+        let _ = std::fs::remove_dir_all(second.parent().unwrap());
+    }
+
+    #[test]
+    fn a_loaded_page_keeps_its_title_and_kind_in_a_new_window_and_restore() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        {
+            let mut summaries = source.summaries.borrow_mut();
+            summaries
+                .iter_mut()
+                .find(|summary| summary.id == "p1")
+                .unwrap()
+                .content_type = "note".to_owned();
+        }
+        source
+            .workspaces
+            .borrow_mut()
+            .get_mut("p1")
+            .unwrap()
+            .page
+            .content_type = "note".to_owned();
+        let state1 = FolioState::new(source.clone(), true);
+        let _ui1 = mount(state1.clone());
+        assert!(buffer_of(&state1, "p1").loaded.get());
+
+        let new_window = state1.window_opening("p1", "WRONG", "snippet");
+        let tab = &new_window.tabs.get_untracked()[0];
+        assert_eq!(tab.title, "One", "not the ContentId");
+        assert_eq!(tab.kind, "note", "not the fallback page kind");
+
+        let opened = FolioState::new_window_state(state1.core.clone());
+        opened.open("p1", "WRONG", "snippet", false);
+        let tab = &opened.tabs.get_untracked()[0];
+        assert_eq!(tab.title, "One");
+        assert_eq!(tab.kind, "note");
+
+        let restored = FolioState::new_window_state(state1.core.clone());
+        assert!(restored.restore_window(SessionWindow {
+            tabs: vec![SessionTab {
+                id: "p1".to_owned(),
+                title: "WRONG".to_owned(),
+                kind: "snippet".to_owned(),
+                scroll: 0.0,
+                outline: 0,
+            }],
+            active: 0,
+        }));
+        let tab = &restored.tabs.get_untracked()[0];
+        assert_eq!(tab.title, "One");
+        assert_eq!(tab.kind, "note");
+    }
+
+    #[test]
+    fn deleting_a_page_removes_it_from_every_window_and_closed_tabs() {
+        let source = FakeSource::new(&[("p1", "One", "body"), ("p2", "Two", "other")]);
+        let state1 = FolioState::new(source.clone(), true);
+        let mut ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let mut ui2 = mount(state2.clone());
+
+        // Window 2 has p2 with p1 in its history and another p1 tab active.
+        state2.open("p2", "Two", "page", false);
+        ui2.update();
+        state2.open("p1", "One", "page", true);
+        ui2.update();
+        state2.switch_to_id("p1");
+        ui2.update();
+        assert_eq!(state2.active_id_untracked().as_deref(), Some("p1"));
+
+        // Window 1 keeps p2 and records p1 as closed.
+        state1.open("p2", "Two", "page", true);
+        ui1.update();
+        let p1_in_state1 = state1.find_tab("p1").expect("p1 tab");
+        state1.close_tab(p1_in_state1);
+        ui1.update();
+        assert!(
+            state1
+                .closed_tabs
+                .get_untracked()
+                .iter()
+                .any(|tab| tab.id == "p1")
+        );
+
+        state2.open_delete();
+        state2.confirm_delete();
+        ui2.update();
+
+        assert_eq!(source.deletes.borrow().as_slice()[0].0, "p1");
+        assert!(state1.find_tab("p1").is_none());
+        assert!(state2.find_tab("p1").is_none());
+        assert_eq!(state2.active_id_untracked().as_deref(), Some("p2"));
+        assert!(
+            state2
+                .tabs
+                .get_untracked()
+                .iter()
+                .all(|tab| !tab.history.iter().any(|entry| entry == "p1")),
+            "no window's history keeps the deleted id"
+        );
+        assert!(
+            state1
+                .tabs
+                .get_untracked()
+                .iter()
+                .all(|tab| !tab.history.iter().any(|entry| entry == "p1"))
+        );
+        assert!(
+            !state1
+                .closed_tabs
+                .get_untracked()
+                .iter()
+                .any(|tab| tab.id == "p1"),
+            "closed-tab history drops the deleted page"
+        );
+        assert!(state1.buffer("p1").is_none());
+        assert!(state2.buffer("p1").is_none());
+        assert!(state1.buffer("p2").is_some());
+        assert!(state2.buffer("p2").is_some());
+    }
+
+    #[test]
+    fn discarding_a_view_cleans_embed_handles_in_other_buffers() {
+        let source = FakeSource::new(&[
+            ("p1", "Host One", "intro\n\n![[id:p2]]\n"),
+            ("p3", "Host Three", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Target", "target body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        state.open("p3", "Host Three", "page", true);
+        ui.update();
+        let p2 = buffer_of(&state, "p2");
+        let view1 = state
+            .tabs
+            .get_untracked()
+            .iter()
+            .find(|tab| tab.id == "p1")
+            .expect("p1 tab")
+            .view_id
+            .clone();
+        let view3 = state
+            .tabs
+            .get_untracked()
+            .iter()
+            .find(|tab| tab.id == "p3")
+            .expect("p3 tab")
+            .view_id
+            .clone();
+        assert_eq!(
+            p2.embed_views.borrow().len(),
+            2,
+            "each host tab's view has its own embed handles"
+        );
+        assert!(
+            p2.embed_views
+                .borrow()
+                .keys()
+                .any(|path| path.contains(&format!("@{view1}/")))
+        );
+
+        let p1_index = state.find_tab("p1").expect("p1 tab");
+        state.close_tab(p1_index);
+        ui.update();
+        let paths: Vec<String> = p2.embed_views.borrow().keys().cloned().collect();
+        assert!(
+            paths
+                .iter()
+                .all(|path| !path.contains(&format!("@{view1}/"))),
+            "the closed tab's embed handles are removed from the target buffer"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains(&format!("@{view3}/"))),
+            "the surviving tab's embed handles stay"
+        );
+    }
+
+    #[test]
+    fn foreign_sync_is_ignored_for_on_change_but_stays_in_undo() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let state1 = FolioState::new(source.clone(), true);
+        let mut ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let mut ui2 = mount(state2.clone());
+        let buffer = buffer_of(&state1, "p1");
+        let view = second_view(&buffer);
+
+        buffer.primary.host.focus();
+        ui1.update();
+        type_text(&mut ui1, "X");
+        ui1.update();
+        ui2.update();
+        assert_eq!(buffer.text.get_untracked(), "Xbody");
+        assert_eq!(
+            buffer.save_generation.get(),
+            1,
+            "the synced view's duplicate on_change does not advance the generation again"
+        );
+
+        // anti-webui's bound-signal effect calls set_text on the other editor,
+        // which records an undo step there. Undo in the untouched window
+        // therefore reverts the edit made in the first window.
+        view.host.focus();
+        ui2.update();
+        shortcut(&mut ui2, "z");
+        ui2.update();
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "body",
+            "the programmatic sync is recorded in the other view's undo history"
+        );
+    }
+
+    #[test]
+    fn cursor_mapping_covers_deletions_replacements_and_appends() {
+        let source = FakeSource::new(&[("p1", "One", "abcdef")]);
+        let state1 = FolioState::new(source.clone(), true);
+        let mut ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let mut ui2 = mount(state2.clone());
+        let buffer = buffer_of(&state1, "p1");
+        let view = second_view(&buffer);
+
+        view.editor.select(3, 3);
+        buffer.primary.editor.replace(1..2, "");
+        ui1.update();
+        ui2.update();
+        assert_eq!(buffer.text.get_untracked(), "acdef");
+        assert_eq!(
+            view.editor.with(|editor| (editor.anchor, editor.focus)),
+            Some((2, 2)),
+            "a caret after a deletion shifts left"
+        );
+
+        view.editor.select(2, 2);
+        buffer.primary.editor.replace(1..2, "");
+        ui1.update();
+        ui2.update();
+        assert_eq!(buffer.text.get_untracked(), "adef");
+        assert_eq!(
+            view.editor.with(|editor| (editor.anchor, editor.focus)),
+            Some((1, 1)),
+            "a caret at the end of a deleted range lands at the deletion point"
+        );
+
+        view.editor.select(2, 2);
+        buffer.primary.editor.replace(1..3, "XY");
+        ui1.update();
+        ui2.update();
+        assert_eq!(buffer.text.get_untracked(), "aXYf");
+        assert_eq!(
+            view.editor.with(|editor| (editor.anchor, editor.focus)),
+            Some((3, 3)),
+            "a caret inside a replaced range moves to the insertion end"
+        );
+
+        view.editor.select(4, 4);
+        buffer.primary.editor.replace(4..4, "Z");
+        ui1.update();
+        ui2.update();
+        assert_eq!(buffer.text.get_untracked(), "aXYfZ");
+        assert_eq!(
+            view.editor.with(|editor| (editor.anchor, editor.focus)),
+            Some((5, 5)),
+            "a caret at the end follows an append"
+        );
+    }
+
+    #[test]
+    fn cursor_mapping_rounds_to_char_boundaries_not_grapheme_clusters() {
+        let source = FakeSource::new(&[("p1", "One", "e\u{301}x")]);
+        let state1 = FolioState::new(source.clone(), true);
+        let mut ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let mut ui2 = mount(state2.clone());
+        let buffer = buffer_of(&state1, "p1");
+        let view = second_view(&buffer);
+
+        view.editor.select(1, 1);
+        assert_eq!(
+            view.editor.with(|editor| (editor.anchor, editor.focus)),
+            Some((1, 1)),
+            "a caret may sit between a base character and its combining mark"
+        );
+        buffer.text.set("e\u{302}x".to_owned());
+        ui1.update();
+        ui2.update();
+        assert_eq!(
+            view.editor.with(|editor| (editor.anchor, editor.focus)),
+            Some((1, 1)),
+            "the caret stays at that char boundary instead of snapping to the grapheme start"
+        );
+
+        buffer.text.set("👍🏽x".to_owned());
+        ui1.update();
+        ui2.update();
+        view.editor.select(4, 4);
+        assert_eq!(
+            view.editor.with(|editor| (editor.anchor, editor.focus)),
+            Some((4, 4)),
+            "a caret may sit between an emoji and its modifier"
+        );
+        buffer.text.set("😁🏽x".to_owned());
+        ui1.update();
+        ui2.update();
+        assert_eq!(
+            view.editor.with(|editor| (editor.anchor, editor.focus)),
+            Some((4, 4)),
+            "a diff is rounded to a char boundary before the caret is mapped"
+        );
+    }
+
+    #[test]
+    fn closed_tabs_survive_restart_and_reopen_with_ctrl_shift_t() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source.clone(), false);
+        let mut ui = mount(state.clone());
+        state.open("p2", "Two", "page", true);
+        ui.update();
+        let index = state.find_tab("p2").expect("p2 tab");
+        state.close_tab(index);
+        ui.update();
+        assert_eq!(state.closed_tabs.get_untracked().len(), 1);
+
+        let restored = FolioState::new(source.clone(), false);
+        let mut ui2 = mount(restored.clone());
+        ui2.update();
+        assert_eq!(
+            restored.closed_tabs.get_untracked().len(),
+            1,
+            "closed-tab history is restored from the session"
+        );
+        shortcut_with(
+            &mut ui2,
+            "t",
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui2.update();
+        assert_eq!(restored.tabs.get_untracked().len(), 2);
+        assert_eq!(restored.active_id_untracked().as_deref(), Some("p2"));
+    }
+
+    #[test]
+    fn closed_tab_history_is_capped() {
+        let source = FakeSource::new(&[("p1", "One", "one")]);
+        let state = FolioState::new(source, true);
+        for index in 0..MAX_CLOSED_TABS + 5 {
+            state.push_closed_tab(ClosedTab {
+                id: format!("p{index}"),
+                title: format!("Page {index}"),
+                kind: "page".to_owned(),
+            });
+        }
+        let tabs = state.closed_tabs.get_untracked();
+        assert_eq!(tabs.len(), MAX_CLOSED_TABS);
+        assert_eq!(tabs.first().unwrap().id, "p5");
+        assert_eq!(tabs.last().unwrap().id, format!("p{}", MAX_CLOSED_TABS + 4));
+    }
+
+    #[test]
+    fn closing_one_window_ignores_another_windows_save_failure() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state1 = FolioState::new(source.clone(), true);
+        let _ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let _ui2 = mount(state2.clone());
+        state2.open("p2", "Two", "page", true);
+        let p2 = buffer_of(&state2, "p2");
+        p2.text.set("draft".to_owned());
+        state2.on_buffer_change("p2", "draft");
+        source.fail_save.set(true);
+
+        assert!(
+            state1.close_window(),
+            "a failing save in another window does not block this window"
+        );
+        assert_eq!(state1.core.windows.borrow().len(), 1);
+        assert!(p2.dirty.get());
+        assert!(
+            !state2.close_window(),
+            "the last window still flushes every buffer before closing"
+        );
+        assert_eq!(state2.core.windows.borrow().len(), 1);
+        source.fail_save.set(false);
+        assert!(state2.close_window());
     }
 }

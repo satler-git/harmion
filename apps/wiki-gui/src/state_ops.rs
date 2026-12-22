@@ -104,9 +104,21 @@ impl AppState {
         if tabs.is_empty() {
             return;
         }
+        // The old shell only owns one window's tabs. Keep the multi-window
+        // layout and closed-tab history written by the new shell instead of
+        // overwriting them with empty defaults.
+        let (windows, closed_tabs) = self
+            .cache
+            .borrow()
+            .session
+            .as_ref()
+            .map(|session| (session.windows.clone(), session.closed_tabs.clone()))
+            .unwrap_or_default();
         let session = SessionFile {
             tabs,
             active: self.active_index(),
+            windows,
+            closed_tabs,
         };
         let mut cache = self.cache.borrow_mut();
         cache.session = Some(session);
