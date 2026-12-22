@@ -93,3 +93,15 @@ Folio Desktop 新シェル（`--folio-shell`）に、IME preedit 中の再装飾
 - 実装状況: [status.md](../apps/folio/status.md) §1・§2・§3・§5
 - 設計: [design.md](../apps/folio/design.md) §4・§5.1・§5.4・§9
 - 計画と決定: [roadmap.md](../roadmap.md)（D-57・W-5・W-11）
+
+## 7. 追記（2026-12-22 統合レビュー後の訂正）
+
+統合レビューの修正（マージ 24562a8・e4b79fe、コミット a7c646a・6d7444f。詳細は [2026-12-22-folio-desktop-integrated-review.md](2026-12-22-folio-desktop-integrated-review.md)）で、この記録の次の記述は現状と異なる。
+
+- preedit 中の外部更新・reload の保留は、install 時に dirty／`save_generation` を確認し、保留中の編集があれば破棄して上書きしない（`on_buffer_change` で `pending_workspace` を無効化する）。「preedit 確定と外部更新の競合はクリーンバッファ更新として保留分を反映する」は当時の記述で、現在は保留中の編集を守る。
+- 添付は原本の CAS 登録と Content 作成を分離した。同一 hash でも既存 Content を再利用せず別 Content を作る。「同一 hash は既存 Content を再利用する」は当時の記述。寸法は実バイトから導出し、クライアント指定の `width` / `height` を無視する。
+- CAS の I/O・hash・base64 は state mutex の外で行う（lock 内は Content の読み書きと永続化のみ）。「base64 の encode/decode も lock 内」は誤りで、decode も lock 外。CAS は hash 形式検証・小文字化・bytes の hash 一致検証・既存ファイルのサイズ／hash 検証と破損置換・ディレクトリ 0700・トラバーサル拒否を行う。
+- `attachment_gc` RPC と CLI `wiki-server attachment_gc` を追加した（Content の `attachment.hash` 参照を走査し、未参照 hash のみ削除。即時削除はしない）。node backend の添付は `attachment_put` / `attachment_get` / `attachment_gc` が 501。
+- GUI の添付キャッシュは hash 単独ではなく `(ContentId, hash)` キー＋LRU 上限8件にし、`resolve_embed` で bytes の SHA-256 と `attachment.binding` を検証する。一時読込失敗は rev=None でキャッシュし、status 復帰／refresh で再試行する。
+- 幅広画像のブレイクアウトはその後実装済み（intrinsic width > 800px で最大 80px/側、狭い窓では縮小）。
+- テスト数は gui 308 passed / 1 skipped、server/core/ffi 222 passed（server 90、core 115、ffi 17。2026-12-22、[status.md](../apps/folio/status.md) §7）。

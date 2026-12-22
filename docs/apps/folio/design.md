@@ -77,9 +77,10 @@
 実装メモ（2026-12-22）:
 
 - IME preedit 中は `decorate_rows` が直前の Row 列キャッシュを返し、再解析・再装飾しない。preedit 終了後に再解析する。フォーカス中の Edit/Editor の preedit を共通判定し、表セル・タイトル・パレットの変換中もシェルショートカットと Escape の戻りを抑止する。
-- preedit 中の外部更新・reload は `pending_workspace` に保留し、50ms の settle タイマーで終了を待って install する。最大約50ms遅延し、preedit 確定との競合はクリーンバッファ更新として反映する（明示的コンフリクトにしない）。
+- preedit 中の外部更新・reload は `pending_workspace` に保留し、50ms の settle タイマーで終了を待って install する。最大約50ms遅延する。install 時は dirty／`save_generation` を確認し、保留中の編集があれば破棄して上書きしない。`on_buffer_change` で `pending_workspace` を無効化する。
+- 外部更新・競合リロードのクリーン install は `EditorData::clear_history` を直接呼んで Undo 履歴をクリアする。`Ctrl+R` の `refresh_summaries` は rev が異なる clean・非 preedit・非 conflict の開きタブ本文を workspace から install する（dirty は保持し、rev 一致時は余分な RPC を呼ばない）。`flush_all` は全 buffers を対象にし、pin された dirty／競合も保存して失敗で close を prevent する（clean な conflicted は従来どおり閉じられる）。`save_active` / `close_tab` / `flush_all` は未確定の `title_draft` を commit してから flush する。
 - 表セルは 13px `text-muted`（フォーカス中は `text`）、ヘッダは SemiBold。解決済みリンクは `accent`・下線なし、未作成リンクは `missing` 色＋下線（AntiWebUI の `LineLook` は bool underline のみで破線を持たないため実線で代替）。本文タイポグラフィは §4 の実装メモのとおり。
-- 箇条書きガター・折りたたみ・タスクリスト・インデントガイドは、Android の規則を `crates/wiki-core/src/list_controls.rs` に移して Desktop と共有する（[記録](../../records/2026-12-22-folio-desktop-list-controls.md)）。非アクティブ行は箇条書きを 18px 枠内 5px ドット、タスクを 16px チェックボックス（完了は `accent` 面＋チェック＋本文取り消し線）で描き、カーソル行はソース記号を淡色のまま残す。チェックボックス／左ガターのシェブロンはクリックで編集・fold（1回の undo、キャレット保持）、`Ctrl+Enter` はキャレット行のタスク切替。隠れた行は高さ0に畳み、折りたたみ行末に控えめな「 …」を非編集ウィジェットで出す。`↑`/`↓` は隠れ行をスキップし、キャレットが隠れ行へ入ると展開する。ガイドは実線 2px・破線 3px on/6px off、本文行高 15px×1.75 から導出して隣接行で連続させる。fold はタブごとの ViewState（`FolioTab` の Signal、Undo 対象外・永続化なし・タブ遷移でリセット）。Code/Table/Embed 内の行にはガター・ガイドを出さず、そのブロックを跨ぐ fold を拒否する。残制限: 折り返し行は最初の視覚行のみ、PageUp/PageDown は隠れ行をスキップしない、Code/Table/Embed を子に含む項目は fold 不可、埋め込み内エディタは fold なし、ガイド x はスペース幅×インデントバイト列（タブ/スペース混在でずれ得る）、ヒットエリアはチェック 16px / シェブロン 18×22px、省略記号は非編集ウィジェット。
+- 箇条書きガター・折りたたみ・タスクリスト・インデントガイドは、Android の規則を `crates/wiki-core/src/list_controls.rs` に移して Desktop と共有する（[記録](../../records/2026-12-22-folio-desktop-list-controls.md)）。非アクティブ行は箇条書きを 18px 枠内 5px ドット、タスクを 16px チェックボックス（完了は `accent` 面＋チェック＋本文取り消し線）で描き、カーソル行はソース記号を淡色のまま残す。チェックボックス／左ガターのシェブロンはクリックで編集・fold（1回の undo、キャレット保持）、`Ctrl+Enter` はキャレット行のタスク切替。隠れた行は高さ0に畳み、折りたたみ行末に控えめな「 …」を非編集ウィジェットで出す。`↑`/`↓` は隠れ行をスキップし、キャレットが隠れ行へ入ると展開する。ガイドは実線 2px・破線 3px on/6px off、本文行高 15px×1.75 から導出して隣接行で連続させる。fold 位置は編集でずれたとき `TextEdit(start/old_end/new_end)` で写像してから `retain_folds` する（折りたたみ行より上の編集に追従）。fold はタブごとの ViewState（`FolioTab` の Signal、Undo 対象外・永続化なし・タブ遷移でリセット）。Code/Table/Embed 内の行にはガター・ガイドを出さず、そのブロックを跨ぐ fold を拒否する。残制限: 折り返し行は最初の視覚行のみ、PageUp/PageDown は隠れ行をスキップしない、Code/Table/Embed を子に含む項目は fold 不可、埋め込み内エディタは fold なし、ガイド x はスペース幅×インデントバイト列（タブ/スペース混在でずれ得る）、ヒットエリアはチェック 16px / シェブロン 18×22px、省略記号は非編集ウィジェット。
 
 ### 5.2 書式（auto-surround）
 
@@ -97,7 +98,7 @@
 実装メモ（2026-12-22）:
 
 - 解決済み埋め込みの `⋯` は「編集」「ページで開く」「リンク解除」。編集はメニューを閉じて展開し、埋め込みのエディタへフォーカスする。Interpreter のメニューは「参照をコピー」を維持したまま「リンク解除」を追加する。未解決の非 Interpreter 埋め込みの既存メニューにも「リンク解除」を追加する。
-- 「リンク解除」は上キャップの `⋯` から行い、Android（[android-design.md](android-design.md) §10）と同じ単純解除にする（[記録](../../records/2026-12-22-folio-desktop-unlink.md)）。ページ埋め込みは行頭の空白を保ち最初の `!` だけを外して `[[...]]` に戻し（target/label/fragment 保持）、`!` フェンス・`!{{ }}` クエリ・Interpreter はその行（複数行フェンスはブロック全体）を改行ごと削除する。解除は編集欄の1回の undo 可能な編集で、ホスト本文は dirty になり自動保存に乗る。ネスト埋め込みは編集対象バッファを編集しホストは変えない。範囲が変わっていた／見つからない場合は何もしない。要件 §5.3 の2択確認ダイアログ（本文を残して独立した Content にする／参照だけを外す）は実装しない（Android と同じ単純解除。独立 Content 作成・本文参照置換の意味論が未決のため）。
+- 「リンク解除」は上キャップの `⋯` から行い、Android（[android-design.md](android-design.md) §10）と同じ単純解除にする（[記録](../../records/2026-12-22-folio-desktop-unlink.md)）。ページ埋め込みは行頭の空白を保ち最初の `!` だけを外して `[[...]]` に戻し（target/label/fragment 保持）、`!` フェンス・`!{{ }}` クエリ・Interpreter はその行（複数行フェンスはブロック全体）を改行ごと削除する。解除は編集欄の1回の undo 可能な編集で、ホスト本文は dirty になり自動保存に乗る。ネスト埋め込みは編集対象バッファを編集しホストは変えない。範囲が変わっていた／見つからない場合は何もしない。要件 §5.3 は単純解除に合わせて更新済みで、2択確認ダイアログ（本文を残して独立した Content にする／参照だけを外す）は将来の検討とする（独立 Content 作成・本文参照置換の意味論が未決のため）。
 - snippet の埋め込みはキャップ高さ 30・`code-bg` の本文・タイトルなし・言語ラベル（`text-muted`、等幅 11px）・右にコピーと `⋯`（開くボタンなし）で、下端の閉じ線を出さない。本文は行番号付きで、プレビューは複数桁対応の右揃え、編集時は gutter を出す。
 - 編集可能な埋め込み（表セルを含む子孫）にフォーカスすると、キャップに `accent` 1.5px の枠・`Esc` キーチップ・`accent-quiet` の完了チェックを出す。
 - 残制限: リンク解除は単純解除のみで、2択確認ダイアログ（本文を残して独立 Content にする／参照だけを外す）は無い。フラグメント付き埋め込み・深さ3はメニューを出さないため解除不可。深さ4以上のリンクフォールバックにもメニューなし。読み取り専用プレビュー内のネスト埋め込みは解除メニューなし。未解決 Interpreter・未接続／エラーは解除不可（再実行のみ）。フォーカス時の `Ctrl+E` キーヒントは、キー処理を配線しないヒントは誤誘導になるため表示しない。snippet プレビューのシンタックスハイライトは無い。入れ子のキャップ高さは 40px のまま。箇条書きガター/折りたたみ・タスクリスト・インデントガイドは実装済み（残制限は §5.1 の実装メモ）。
@@ -116,6 +117,7 @@
 - 解決先が `kind=attachment` の `![[id:<hex>]]` を、キャップ・閉じ線なしのインライン画像として描く（`ImageSource::Bytes`、基本はカラム幅、幅広はブレイクアウト、`aspect_ratio` は属性 `width` / `height` から）。クリックで全画面ライトボックス（スクリム・画像・ファイル名・閉じる。Esc／スクリム／閉じるボタンのみで閉じ、画像・ファイル名クリックでは閉じない。閉じるとフォーカス復帰）。平常時はファイル名を出さず、ホバー時のみ画像内側左下に出す。原本未到着はファイル名と再読み込みアイコンのみ。
 - ファイルのドラッグ＆ドロップで `attachment_put` し、ドロップ位置に `![[id:<hex>]]` を1回の undo 可能な編集で挿入する（行中なら前後に改行を補ってブロック化）。10 MiB 超は metadata で先に判定し、失敗はトップバーに短いエラーを出す。添付は編集バッファ化しない。
 - 幅広画像は intrinsic width が 800px を超えるとき最大 80px/側までブレイクアウトし、狭い窓では縮小する。
+- 添付キャッシュは `(ContentId, hash)` キーで LRU 上限8件にし、`resolve_embed` で bytes の SHA-256 と `attachment.binding` を検証する。
 - 残制限: `Ctrl+V` の画像貼り付けは AntiWebUI に画像 clipboard API が無く不可。生 `image/*` MIME のドロップは未配線（`text/uri-list` のファイルパスのみ）。SVG の `width` / `height` なし。node backend の添付未対応。GUI の添付キャッシュはメモリのみ。カードサムネイル未設定（`Summary` からページ→画像の対応が取れない）。ドロップ中オーバーレイ「離すと挿入」は AntiWebUI に外部ドラッグ中の状態通知が無いため未実装。ライトボックスの Esc キーチップなし。スクリム濃度はモックと差がある。カードのフェードは `home.elyx` と `links.elyx` で値が異なるため `links` 側に統一した。
 
 ### 5.5 Interpreter（`![provider(...)]`）
@@ -128,6 +130,7 @@
 - 上キャップは登録名を最後の `/` で provider 名と種別に分け（スラッシュなしは名前のみ）、`partial` なら小さく「一部」を添える。折りたたみは持たない。本体は `display` を角丸の面に出し、`text/markdown` もリッチ描画せずプレーンテキストにする。
 - エラーは日本語見出し「実行できませんでした」に code と message を控えめに添え、未接続は「未接続」。どちらも再実行だけを置き、詳細は stderr に出す。
 - 深さ4以上はクリック不可のプレーンテキスト（`LINK_OFF` アイコンと `provider(args)`）。未解決の間は provider 分割表示と「参照不可」の専用プレースホルダを出す。
+- 埋め込み出現のキャッシュキーは `block.start` ではなく `ordinal:embed_cache_key` を使い、無効な `EmbedView` を剪定する。埋め込み先の一時読込失敗は rev=None でキャッシュし、status 復帰／refresh で再試行する。`refresh_buffer_meta` の失敗時は status を同期する。`prefetch_one` の clone は借用にした（summaries Vec の clone は残る）。
 - ローカル `provider_call` は `wiki/backlinks`・`wiki/outline`・`wiki/transclude` のみ。args は生のまま送り `depth: N` だけを解釈する。timeout・capacity・loading 表示・stale キャッシュ・取得時刻表示・ストリーミングは未対応（[記録](../../records/2026-12-22-folio-desktop-interpreter.md)）。
 
 ### 5.6 競合
@@ -230,6 +233,10 @@
 - **枠線で囲わない**。面の明度差（`bg` → `surface` → `surface-raised`）と余白で分ける。境界が要る場所だけ `hairline` を 1px。
 - 余白のリズム: セクション間は広く（24〜32px）、要素内は狭く（6〜10px）。
 - 件数・バッジ・内部用語を画面に出さない。操作はアイコンにし、**ヒットエリアは 28px 以上**（見た目は 14〜17px）。
+
+実装メモ（2026-12-22）:
+
+- 新シェルのコードブロックは `highlight::line` と `SYNTAX_*` トークン（`syntax-key` / `syntax-string` / `syntax-number` / `syntax-comment`）で着色する。対応言語（ledger/rust/json）のみで、それ以外はプレーン表示。
 
 モック間の不整合の正本判断（2026-12-22）:
 
