@@ -1,0 +1,667 @@
+//! The shared card grid of the Folio shell: the home cards (design §6) and the
+//! link / 2-hop cards under the body (design §8).
+//!
+//! The module is self-contained by design. It takes plain data plus an index
+//! callback and never reads `FolioState`, so the home and links units can both
+//! build it from whatever they hold.
+//!
+//! ## Images
+//!
+//! There is no image pipeline yet. [`CardImage`] carries the identity a future
+//! loader will resolve, and a card with an image renders the design's empty slot
+//! — an 88px `SURFACE_RAISED` band with a faint image glyph — instead of pixels.
+//! The layout is the one the mockup gives (`home.elyx` `card4`), so dropping the
+//! bytes in later changes only [`image_slot`].
+//!
+//! ## The excerpt fade
+//!
+//! AntiWebUI backgrounds are a single [`Color`], and its SVG gradients
+//! interpolate a fully transparent stop as black, which draws a dark band over
+//! the surface. The fade is therefore a small absolutely positioned RGBA image:
+//! transparent for the first four lines and the card surface at the bottom, so
+//! only the fifth line is dissolved. Its colour follows the card's hover surface
+//! through the card's [`Interaction`].
+
+use super::*;
+use crate::folio_theme::{
+    ACCENT, ACCENT_QUIET, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED,
+};
+
+/// Card width from design §6 (`220×176`, column gap 16, row gap 12, 20px sides).
+pub(crate) const CARD_WIDTH: f32 = 220.0;
+/// Card height from design §6.
+pub(crate) const CARD_HEIGHT: f32 = 176.0;
+/// Gap between cards of one row.
+pub(crate) const COLUMN_GAP: f32 = 16.0;
+/// Gap between rows.
+pub(crate) const ROW_GAP: f32 = 12.0;
+/// Padding on the left and right of the grid.
+pub(crate) const H_PADDING: f32 = 20.0;
+/// The design is a six-column grid at full width; narrow windows drop columns.
+pub(crate) const MAX_COLUMNS: usize = 6;
+
+const CARD_PADDING: f32 = 18.0;
+const CARD_RADIUS: f32 = 12.0;
+const TITLE_SIZE: f32 = 16.0;
+const TITLE_LINE: f32 = TITLE_SIZE * 1.4;
+const EXCERPT_SIZE: f32 = 11.5;
+const EXCERPT_HEIGHT: f32 = 84.0;
+/// The fade covers the fifth line only: four lines of `11.5 × 1.45 ≈ 16.7` are
+/// intact, and the ramp holds at zero until 35% of its height, which is exactly
+/// where the fifth line starts.
+const FADE_TOP: f32 = 58.0;
+const FADE_HEIGHT: f32 = 26.0;
+const FADE_HOLD: f32 = 0.35;
+const FADE_WIDTH: f32 = CARD_WIDTH - 2.0 * CARD_PADDING;
+const IMAGE_HEIGHT: f32 = 88.0;
+const IMAGE_ICON: f32 = 24.0;
+const ANCHOR_GUIDE: f32 = 3.0;
+
+/// The image of a card.
+///
+/// No image pipeline exists yet, so the id is only carried for the loader that
+/// will resolve it; the card renders the empty slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CardImage {
+    /// Identifies the image for a future loader. `None` when the page is known
+    /// to have an image but its attachment id is not resolved yet.
+    pub(crate) id: Option<String>,
+}
+
+/// One card's data. `anchor` selects the 2-hop variant from design §8.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Card {
+    pub(crate) title: String,
+    pub(crate) excerpt: String,
+    pub(crate) image: Option<CardImage>,
+    pub(crate) anchor: bool,
+}
+
+/// A page as the link region sees it: identity plus what a card shows.
+///
+/// Kept separate from [`Card`] so the dedup below can key on the id while the
+/// renderer never has to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PageCard {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) excerpt: String,
+    pub(crate) image: Option<CardImage>,
+}
+
+impl PageCard {
+    /// The normal card for this page.
+    pub(crate) fn card(&self) -> Card {
+        Card {
+            title: self.title.clone(),
+            excerpt: self.excerpt.clone(),
+            image: self.image.clone(),
+            anchor: false,
+        }
+    }
+
+    /// The 2-hop anchor card for this page. Anchors show a title only.
+    pub(crate) fn anchor_card(&self) -> Card {
+        Card {
+            title: self.title.clone(),
+            excerpt: String::new(),
+            image: None,
+            anchor: true,
+        }
+    }
+}
+
+/// One 2-hop row: the page it was reached through, then its children.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TwoHopRow {
+    pub(crate) anchor: PageCard,
+    pub(crate) children: Vec<PageCard>,
+}
+
+/// What the links region shows after deduplication: the flat top row and the
+/// 2-hop rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkRows {
+    pub(crate) top: Vec<PageCard>,
+    pub(crate) rows: Vec<TwoHopRow>,
+}
+
+/// Applies the deduplication rules of design §8:
+///
+/// - direct links and backlinks merge into one flat top row, so a mutual link
+///   appears once;
+/// - a page used as a 2-hop anchor is not repeated in the top row;
+/// - a page shown in the top row is not shown as a child.
+///
+/// The order of the inputs is kept. Duplicate children inside one row are
+/// dropped too.
+pub(crate) fn dedupe_links(
+    direct: &[PageCard],
+    backlinks: &[PageCard],
+    two_hop: &[TwoHopRow],
+) -> LinkRows {
+    let mut seen = BTreeSet::new();
+    let mut top = Vec::new();
+    for page in direct.iter().chain(backlinks) {
+        if seen.insert(page.id.clone()) {
+            top.push(page.clone());
+        }
+    }
+
+    let anchors: BTreeSet<&str> = two_hop.iter().map(|row| row.anchor.id.as_str()).collect();
+    top.retain(|page| !anchors.contains(page.id.as_str()));
+
+    let top_ids: BTreeSet<&str> = top.iter().map(|page| page.id.as_str()).collect();
+    let rows = two_hop
+        .iter()
+        .map(|row| {
+            let mut child_seen = BTreeSet::new();
+            let children = row
+                .children
+                .iter()
+                .filter(|child| {
+                    !top_ids.contains(child.id.as_str()) && child_seen.insert(child.id.clone())
+                })
+                .cloned()
+                .collect();
+            TwoHopRow {
+                anchor: row.anchor.clone(),
+                children,
+            }
+        })
+        .collect();
+
+    LinkRows { top, rows }
+}
+
+/// How many `CARD_WIDTH` cards fit in `width`, capped at [`MAX_COLUMNS`].
+///
+/// `width` is the grid's own width, padding included. An unknown (zero or
+/// non-finite) width falls back to one column until the first resize.
+pub(crate) fn column_count(width: f32) -> usize {
+    if !width.is_finite() || width <= 0.0 {
+        return 1;
+    }
+    let usable = width - 2.0 * H_PADDING;
+    let fit = ((usable + COLUMN_GAP) / (CARD_WIDTH + COLUMN_GAP)).floor();
+    (fit as i64).clamp(1, MAX_COLUMNS as i64) as usize
+}
+
+/// A full-width card grid. `on_open` is called with the card's index when it is
+/// clicked. The column count follows the grid's own width.
+pub(crate) fn card_grid(cards: Vec<Card>, on_open: impl Fn(usize) + 'static) -> View {
+    let width = signal(0.0_f32);
+    let on_open: Rc<dyn Fn(usize)> = Rc::new(on_open);
+    div()
+        .w_full()
+        .px(H_PADDING)
+        .on_resized(move |w, _| width.set_if_changed(w))
+        .child(dyn_view(move || {
+            let columns = column_count(width.get());
+            let mut grid = div().w_full().flex().flex_col().row_gap(ROW_GAP);
+            for (row_index, row) in cards.chunks(columns).enumerate() {
+                let mut line = div().w_full().flex().flex_row().column_gap(COLUMN_GAP);
+                for (offset, card) in row.iter().enumerate() {
+                    line = line.child(card_view(card, row_index * columns + offset, &on_open));
+                }
+                grid = grid.child(line);
+            }
+            grid
+        }))
+        .into_view()
+}
+
+fn card_view(card: &Card, index: usize, on_open: &Rc<dyn Fn(usize)>) -> Div {
+    if card.anchor {
+        return anchor_card(card, index, on_open);
+    }
+
+    let interaction = Interaction::new();
+    let mut root = card_root(card, on_open, index).interaction(interaction);
+    match &card.image {
+        // Title → image slot → excerpt (design §6). The card itself has no
+        // padding; each band carries its own.
+        Some(_) => {
+            root = root
+                .gap(8.0_f32)
+                .child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .pt(CARD_PADDING)
+                        .px(CARD_PADDING)
+                        .child(card_title(card)),
+                )
+                .child(image_slot());
+            if !card.excerpt.is_empty() {
+                root = root.child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .px(CARD_PADDING)
+                        .child(excerpt_text(&card.excerpt)),
+                );
+            }
+        }
+        // Title then excerpt; an empty page is the title only.
+        None => {
+            root = root.p(CARD_PADDING).gap(6.0_f32).child(card_title(card));
+            if !card.excerpt.is_empty() {
+                root = root.child(excerpt_body(&card.excerpt, interaction));
+            }
+        }
+    }
+    root
+}
+
+/// The shared card chrome: fixed size, rounded, `SURFACE` that lifts to
+/// `SURFACE_HOVER`, clickable, and announced as a button named by its title.
+fn card_root(card: &Card, on_open: &Rc<dyn Fn(usize)>, index: usize) -> Div {
+    div()
+        .w(CARD_WIDTH)
+        .h(CARD_HEIGHT)
+        .flex_none()
+        .flex()
+        .flex_col()
+        .rounded(CARD_RADIUS)
+        .overflow_clip()
+        .bg(SURFACE)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .cursor(CursorIcon::Pointer)
+        .access({
+            let title = card.title.clone();
+            move |access| access.role(Role::Button).label(title.clone())
+        })
+        .on_click({
+            let on_open = on_open.clone();
+            move |_| on_open(index)
+        })
+}
+
+/// The 2-hop anchor from design §8: no excerpt, no image, the title centered,
+/// `ACCENT_QUIET` with a thin `ACCENT` guide on the left edge.
+fn anchor_card(card: &Card, index: usize, on_open: &Rc<dyn Fn(usize)>) -> Div {
+    div()
+        .w(CARD_WIDTH)
+        .h(CARD_HEIGHT)
+        .flex_none()
+        .flex()
+        .flex_row()
+        .rounded(CARD_RADIUS)
+        .overflow_clip()
+        .bg(ACCENT_QUIET)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .cursor(CursorIcon::Pointer)
+        .access({
+            let title = card.title.clone();
+            move |access| access.role(Role::Button).label(title.clone())
+        })
+        .on_click({
+            let on_open = on_open.clone();
+            move |_| on_open(index)
+        })
+        .child(div().w(ANCHOR_GUIDE).h_full().flex_none().bg(ACCENT))
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .px(15.0_f32)
+                .py(14.0_f32)
+                .child(
+                    card_title(card)
+                        .text_align(TextAlign::Center)
+                        .max_h(TITLE_LINE * 2.0)
+                        .overflow_clip(),
+                ),
+        )
+}
+
+/// A title at the top of the card: SemiBold `TEXT`, at most two lines.
+///
+/// There is no line clamp in AntiWebUI, so the two-line limit is the title's own
+/// height; a longer title is clipped at the second line instead of pushing the
+/// excerpt out of the fixed card.
+fn card_title(card: &Card) -> Text {
+    ui_text(card.title.clone(), TITLE_SIZE, TEXT)
+        .w_full()
+        .font_weight(FontWeight::SEMIBOLD)
+        .line_height(LineHeight::Relative(1.4))
+        .max_h(TITLE_LINE * 2.0)
+        .overflow_clip()
+}
+
+/// The placeholder band for a card that has an image. See the module docs.
+fn image_slot() -> Div {
+    div()
+        .w_full()
+        .h(IMAGE_HEIGHT)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(SURFACE_RAISED)
+        .child(icon(icons::PHOTO, IMAGE_ICON).text_color(TEXT_FAINT))
+}
+
+fn excerpt_text(excerpt: &str) -> Text {
+    ui_text(excerpt, EXCERPT_SIZE, TEXT_MUTED)
+        .w_full()
+        .line_height(LineHeight::Relative(1.45))
+}
+
+/// The excerpt box of a text card: a fixed five-line height, clipped, with the
+/// fade over its last line.
+fn excerpt_body(excerpt: &str, interaction: Interaction) -> Div {
+    div()
+        .w_full()
+        .h(EXCERPT_HEIGHT)
+        .flex_none()
+        .overflow_clip()
+        .relative()
+        .child(excerpt_text(excerpt))
+        .child(dyn_view(move || fade(interaction.hovered())))
+}
+
+/// A transparent-to-surface ramp over the fifth line of the excerpt.
+///
+/// AntiWebUI's SVG gradients interpolate the fully transparent stop as black, so
+/// the fade is an in-memory RGBA image instead: every row is the card surface
+/// with an alpha that holds at zero for the first four lines and reaches one at
+/// the bottom. The image is built once and shared by every card.
+fn fade(hovered: bool) -> Div {
+    div()
+        .absolute()
+        .left(0.0_f32)
+        .top(FADE_TOP)
+        .w(FADE_WIDTH)
+        .h(FADE_HEIGHT)
+        .pointer_events_none()
+        .bg_image(fade_image(hovered))
+        .bg_size(BackgroundSize::Size(
+            Length::Percent(100.0),
+            Length::Percent(100.0),
+        ))
+        .bg_repeat(BackgroundRepeat::NoRepeat)
+}
+
+fn fade_image(hovered: bool) -> ImageSource {
+    static REST: OnceLock<ImageSource> = OnceLock::new();
+    static HOVER: OnceLock<ImageSource> = OnceLock::new();
+    let surface = if hovered { SURFACE_HOVER } else { SURFACE };
+    if hovered {
+        HOVER.get_or_init(|| fade_ramp(surface)).clone()
+    } else {
+        REST.get_or_init(|| fade_ramp(surface)).clone()
+    }
+}
+
+/// One row per pixel of the fade: the surface with a held then rising alpha.
+fn fade_ramp(surface: Color) -> ImageSource {
+    let rows = FADE_HEIGHT as u32;
+    let mut pixels = Vec::with_capacity((rows * 4) as usize);
+    for y in 0..rows {
+        let t = y as f32 / (rows - 1) as f32;
+        let alpha = ((t - FADE_HOLD) / (1.0 - FADE_HOLD)).clamp(0.0, 1.0);
+        pixels.extend_from_slice(&[
+            (surface.r * 255.0).round() as u8,
+            (surface.g * 255.0).round() as u8,
+            (surface.b * 255.0).round() as u8,
+            (alpha * 255.0).round() as u8,
+        ]);
+    }
+    ImageSource::rgba(1, rows, pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anti_webui::core::Ui;
+    use anti_webui::core::event::WindowEvent;
+    use anti_webui::core::geometry::{Scale, SizeI};
+    use anti_webui::core::tree::{NodeId, NodeKind, with_doc};
+
+    fn page(id: &str, title: &str) -> PageCard {
+        PageCard {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            excerpt: format!("{title} の抜粋"),
+            image: None,
+        }
+    }
+
+    fn card(title: &str, excerpt: &str) -> Card {
+        Card {
+            title: title.to_owned(),
+            excerpt: excerpt.to_owned(),
+            image: None,
+            anchor: false,
+        }
+    }
+
+    fn mount(cards: Vec<Card>) -> Ui {
+        let mut ui = Ui::new(move || card_grid(cards.clone(), |_| {}));
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1440, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        ui.update();
+        ui
+    }
+
+    /// Every text node under the root, in tree order.
+    fn texts() -> Vec<String> {
+        with_doc(|d| {
+            let mut out = Vec::new();
+            let Some(root) = d.root else {
+                return out;
+            };
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                let node = &d.nodes[id];
+                if let NodeKind::Text(text) = &node.kind {
+                    out.push(text.text.trim_end().to_owned());
+                }
+                stack.extend(node.children.iter().rev().copied());
+            }
+            out
+        })
+    }
+
+    fn find_text(wanted: &str) -> NodeId {
+        with_doc(|d| {
+            let root = d.root.expect("root");
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                let node = &d.nodes[id];
+                if let NodeKind::Text(text) = &node.kind
+                    && text.text.trim_end() == wanted
+                {
+                    return id;
+                }
+                stack.extend(node.children.iter().copied());
+            }
+            panic!("no text node {wanted:?}");
+        })
+    }
+
+    /// The fixed-size card that holds `title`.
+    fn card_root(title: &str) -> NodeId {
+        let mut id = find_text(title);
+        with_doc(|d| {
+            loop {
+                let node = &d.nodes[id];
+                if node.rect.width == CARD_WIDTH as i32 && node.rect.height == CARD_HEIGHT as i32 {
+                    return id;
+                }
+                id = node.parent.expect("a card around the title");
+            }
+        })
+    }
+
+    fn children(id: NodeId) -> Vec<NodeId> {
+        with_doc(|d| d.nodes[id].children.clone())
+    }
+
+    fn height(id: NodeId) -> i32 {
+        with_doc(|d| d.nodes[id].rect.height)
+    }
+
+    fn top(id: NodeId) -> i32 {
+        with_doc(|d| d.nodes[id].abs.y)
+    }
+
+    #[test]
+    fn a_grid_renders_every_card_and_title() {
+        let _ui = mount(vec![
+            card("Alpha", "one"),
+            card("Beta", "two"),
+            card("Gamma", "three"),
+        ]);
+        let texts = texts();
+        let titles: Vec<&String> = texts
+            .iter()
+            .filter(|text| matches!(text.as_str(), "Alpha" | "Beta" | "Gamma"))
+            .collect();
+        assert_eq!(titles, vec!["Alpha", "Beta", "Gamma"]);
+        assert_eq!(
+            texts.iter().filter(|text| **text == "one").count(),
+            1,
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_grid_renders_nothing() {
+        let _ui = mount(Vec::new());
+        assert!(texts().is_empty(), "{:?}", texts());
+    }
+
+    #[test]
+    fn an_image_card_puts_the_slot_between_title_and_excerpt() {
+        let _ui = mount(vec![Card {
+            title: "写真".to_owned(),
+            excerpt: "短い抜粋".to_owned(),
+            image: Some(CardImage {
+                id: Some("a-1".to_owned()),
+            }),
+            anchor: false,
+        }]);
+        let root = card_root("写真");
+        let kids = children(root);
+        assert_eq!(kids.len(), 3, "title, image slot, excerpt");
+        let slot = kids[1];
+        assert_eq!(height(slot), IMAGE_HEIGHT as i32);
+        assert!(top(slot) > top(find_text("写真")));
+        assert!(top(slot) < top(find_text("短い抜粋")));
+    }
+
+    #[test]
+    fn an_empty_excerpt_card_renders_only_the_title() {
+        let _ui = mount(vec![card("空ページ", "")]);
+        let root = card_root("空ページ");
+        assert_eq!(children(root), vec![find_text("空ページ")]);
+    }
+
+    #[test]
+    fn an_anchor_card_has_no_excerpt_and_keeps_its_guide() {
+        let _ui = mount(vec![Card {
+            title: "固定費の見直し".to_owned(),
+            excerpt: "これは出てはいけない".to_owned(),
+            image: Some(CardImage { id: None }),
+            anchor: true,
+        }]);
+        let root = card_root("固定費の見直し");
+        let kids = children(root);
+        assert_eq!(kids.len(), 2, "guide then centered title");
+        with_doc(|d| {
+            assert_eq!(d.nodes[kids[0]].rect.width, ANCHOR_GUIDE as i32);
+        });
+        assert!(
+            !texts().iter().any(|text| text == "これは出てはいけない"),
+            "the anchor must not show an excerpt"
+        );
+    }
+
+    #[test]
+    fn a_grid_wraps_after_the_six_columns_of_a_full_width_window() {
+        let cards = (0..7)
+            .map(|index| card(&format!("Card {index}"), ""))
+            .collect();
+        let _ui = mount(cards);
+        let first = card_root("Card 0");
+        let seventh = card_root("Card 6");
+        assert_eq!(
+            top(seventh),
+            top(first) + CARD_HEIGHT as i32 + ROW_GAP as i32,
+            "the seventh card starts a second row"
+        );
+    }
+
+    #[test]
+    fn column_count_caps_at_six_and_drops_when_narrow() {
+        assert_eq!(column_count(1440.0), 6);
+        assert_eq!(column_count(4000.0), 6);
+        assert_eq!(column_count(1200.0), 4);
+        assert_eq!(column_count(700.0), 2);
+        assert_eq!(column_count(200.0), 1);
+        assert_eq!(column_count(0.0), 1);
+    }
+
+    #[test]
+    fn dedup_merges_mutual_links() {
+        let direct = vec![page("a", "A"), page("b", "B")];
+        let backlinks = vec![page("b", "B"), page("c", "C")];
+        let rows = dedupe_links(&direct, &backlinks, &[]);
+        let ids: Vec<&str> = rows.top.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+        assert!(rows.rows.is_empty());
+    }
+
+    #[test]
+    fn dedup_keeps_anchors_out_of_the_top_row() {
+        let direct = vec![page("a", "A"), page("via", "Via")];
+        let two_hop = vec![TwoHopRow {
+            anchor: page("via", "Via"),
+            children: vec![page("child", "Child")],
+        }];
+        let rows = dedupe_links(&direct, &[], &two_hop);
+        let ids: Vec<&str> = rows.top.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["a"]);
+        assert_eq!(rows.rows[0].anchor.id, "via");
+    }
+
+    #[test]
+    fn dedup_keeps_top_row_pages_out_of_the_children() {
+        let direct = vec![page("a", "A")];
+        let two_hop = vec![TwoHopRow {
+            anchor: page("via", "Via"),
+            children: vec![page("a", "A"), page("b", "B")],
+        }];
+        let rows = dedupe_links(&direct, &[], &two_hop);
+        let ids: Vec<&str> = rows.rows[0]
+            .children
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["b"]);
+    }
+
+    #[test]
+    fn dedup_drops_a_repeated_child() {
+        let two_hop = vec![TwoHopRow {
+            anchor: page("via", "Via"),
+            children: vec![page("b", "B"), page("b", "B")],
+        }];
+        let rows = dedupe_links(&[], &[], &two_hop);
+        assert_eq!(rows.rows[0].children.len(), 1);
+    }
+}

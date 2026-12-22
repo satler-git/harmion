@@ -183,6 +183,10 @@ pub(crate) struct CacheFile {
     pub(crate) workspaces: BTreeMap<String, Workspace>,
     #[serde(default)]
     pub(crate) session: Option<SessionFile>,
+    /// Palette frecency per `ContentId` (D-54). It lives beside the session so
+    /// one cache write carries both.
+    #[serde(default)]
+    pub(crate) frecency: Vec<FrecencyEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -198,6 +202,20 @@ pub(crate) struct SessionTab {
     pub(crate) kind: String,
     pub(crate) scroll: f32,
     pub(crate) outline: usize,
+}
+
+/// How often one page was opened from the palette and when it was last opened.
+///
+/// The empty palette orders pages by frequency × recency (design.md §7 / D-54).
+/// The `list` wire carries no timestamp for a `Summary` — only the
+/// human-readable `updated_label` — so this is the only ordering source there
+/// is; a page with no entry keeps the server's newest-first list order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FrecencyEntry {
+    pub(crate) id: String,
+    pub(crate) count: u32,
+    /// Unix seconds of the last open.
+    pub(crate) last_open: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -545,6 +563,10 @@ pub(crate) trait WikiSource {
     fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError>;
     fn session(&self) -> Option<SessionFile>;
     fn store_session(&self, session: SessionFile);
+    /// The palette frecency recorded in the cache (D-54).
+    fn frecency(&self) -> Vec<FrecencyEntry>;
+    /// Replaces the cached palette frecency.
+    fn store_frecency(&self, entries: Vec<FrecencyEntry>);
 }
 
 pub(crate) struct LocalSource {
@@ -854,6 +876,18 @@ impl WikiSource for LocalSource {
         cache.session = Some(session);
         if let Err(error) = write_cache(&cache) {
             eprintln!("wiki-gui: session write failed: {error}");
+        }
+    }
+
+    fn frecency(&self) -> Vec<FrecencyEntry> {
+        self.cache.borrow().frecency.clone()
+    }
+
+    fn store_frecency(&self, entries: Vec<FrecencyEntry>) {
+        let mut cache = self.cache.borrow_mut();
+        cache.frecency = entries;
+        if let Err(error) = write_cache(&cache) {
+            eprintln!("wiki-gui: frecency write failed: {error}");
         }
     }
 }

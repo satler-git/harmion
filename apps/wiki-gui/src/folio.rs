@@ -2338,6 +2338,7 @@ mod tests {
         workspace_calls: Cell<usize>,
         next_page: Cell<usize>,
         session: RefCell<Option<SessionFile>>,
+        frecency: RefCell<Vec<FrecencyEntry>>,
         fail_save: Cell<bool>,
         fail_load: Cell<bool>,
         fail_refresh: Cell<bool>,
@@ -2398,6 +2399,7 @@ mod tests {
                 workspace_calls: Cell::new(0),
                 next_page: Cell::new(0),
                 session: RefCell::new(None),
+                frecency: RefCell::new(Vec::new()),
                 fail_save: Cell::new(false),
                 fail_load: Cell::new(false),
                 fail_refresh: Cell::new(false),
@@ -2633,6 +2635,14 @@ mod tests {
 
         fn store_session(&self, session: SessionFile) {
             *self.session.borrow_mut() = Some(session);
+        }
+
+        fn frecency(&self) -> Vec<FrecencyEntry> {
+            self.frecency.borrow().clone()
+        }
+
+        fn store_frecency(&self, entries: Vec<FrecencyEntry>) {
+            *self.frecency.borrow_mut() = entries;
         }
     }
 

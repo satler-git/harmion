@@ -13,6 +13,7 @@
 mod editor_proof;
 mod fixtures;
 mod folio;
+mod folio_cards;
 mod folio_theme;
 #[cfg(test)]
 mod gui_markdown_tests;
