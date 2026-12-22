@@ -15987,9 +15987,17 @@ mod tests {
         state1.close_tab(index);
         assert_eq!(state2.tabs.get_untracked().len(), 1);
         state2.reopen_closed_tab();
-        let tabs = state2.tabs.get_untracked();
-        assert_eq!(tabs.len(), 2, "a tab closed in another window comes back");
-        assert_eq!(state2.active_id_untracked().as_deref(), Some("p2"));
+        assert_eq!(
+            state1.tabs.get_untracked().len(),
+            2,
+            "a tab closed in another window returns to that window"
+        );
+        assert_eq!(state1.active_id_untracked().as_deref(), Some("p2"));
+        assert_eq!(
+            state2.tabs.get_untracked().len(),
+            1,
+            "the window that pressed Ctrl+Shift+T does not keep the tab"
+        );
     }
 
     #[test]
