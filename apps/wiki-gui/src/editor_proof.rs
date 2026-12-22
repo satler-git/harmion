@@ -16,8 +16,10 @@
 
 use crate::folio_theme::{
     ACCENT, ACCENT_QUIET, BG, CODE_BG, DANGER, ELEVATED, HAIRLINE, HAIRLINE_STRONG, MISSING,
-    SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED,
+    SURFACE, SURFACE_HOVER, SURFACE_RAISED, SYNTAX_COMMENT, SYNTAX_KEY, SYNTAX_NUMBER,
+    SYNTAX_STRING, TEXT, TEXT_FAINT, TEXT_MUTED,
 };
+use crate::highlight;
 use crate::source::Conflict;
 use crate::ui::icon;
 use anti_webui::prelude::*;
@@ -453,6 +455,9 @@ pub(crate) struct EditorOptions {
     /// Folded list-item line starts, kept by the tab's view state rather than
     /// the document buffer. Folding is local and is not part of undo.
     pub(crate) folded: Option<Signal<Vec<usize>>>,
+    /// Called when this editor receives focus. The shell keeps the handle so a
+    /// modal can return focus to an in-place embed editor as well as the tab body.
+    pub(crate) on_focus: Option<Rc<dyn Fn()>>,
 }
 
 impl Default for EditorOptions {
@@ -466,6 +471,7 @@ impl Default for EditorOptions {
             breakout: None,
             focus: None,
             folded: None,
+            on_focus: None,
         }
     }
 }
@@ -492,6 +498,7 @@ pub(crate) fn editor_view(
     let breakout = options.breakout;
     let focus_signal = options.focus;
     let folded = options.folded;
+    let on_focus = options.on_focus;
     let last_rows: Rc<RefCell<Option<Vec<Row>>>> = Rc::new(RefCell::new(None));
     let focus = match focus_signal {
         Some(signal) => CellFocus::new().with_subtree_focus(signal, host),
@@ -513,18 +520,27 @@ pub(crate) fn editor_view(
         .text_color(TEXT)
         .line_height(LineHeight::Relative(body_height))
         .w_full();
-    if focus_signal.is_some() {
+    if focus_signal.is_some() || on_focus.is_some() {
         let focus = focus.clone();
-        editor_widget = editor_widget.on_focus_change(move |_| focus.sync_subtree_focus());
+        let has_focus_signal = focus_signal.is_some();
+        editor_widget = editor_widget.on_focus_change(move |focused| {
+            if has_focus_signal {
+                focus.sync_subtree_focus();
+            }
+            if focused && let Some(callback) = &on_focus {
+                callback();
+            }
+        });
     }
     if let Some(fold_signal) = folded {
         let edit_editor = editor;
-        editor_widget = editor_widget.on_edit(move |_| {
+        editor_widget = editor_widget.on_edit(move |edit| {
             let Some(text) = edit_editor.with(|data| data.text.to_string()) else {
                 return;
             };
             let current = fold_signal.get_untracked();
-            let next = retain_folds(&text, &current);
+            let mapped = map_folds_after_edit(&current, edit);
+            let next = retain_folds(&text, &mapped);
             if next != current {
                 fold_signal.set(next);
             }
@@ -615,6 +631,26 @@ pub(crate) fn editor_view(
             auto_surround(editor, host, event);
         }
     })
+}
+
+/// Maps folded line-start offsets across one edit so an edit above a fold
+/// shifts it instead of silently dropping it. A fold whose own line was
+/// replaced is clamped to the start of the replacement and `retain_folds`
+/// drops it if it is no longer a list item with children.
+fn map_folds_after_edit(folds: &[usize], edit: &TextEdit) -> Vec<usize> {
+    let delta = edit.new_end as isize - edit.old_end as isize;
+    folds
+        .iter()
+        .map(|&start| {
+            if start < edit.start {
+                start
+            } else if start >= edit.old_end {
+                (start as isize + delta).max(0) as usize
+            } else {
+                edit.start + (start - edit.start).min(edit.new_end - edit.start)
+            }
+        })
+        .collect()
 }
 
 /// Vertical arrow movement skips a folded subtree's hidden row instead of
@@ -1516,6 +1552,7 @@ fn decorate_rows(
 
     let mut rows = Vec::with_capacity(line_count);
     let mut line = 0usize;
+    let mut embed_ordinal = 0usize;
     while line < line_count {
         if hidden_lines.contains(&line) {
             // Folded descendants become one zero-height row, so their lines
@@ -1581,7 +1618,9 @@ fn decorate_rows(
             let source_text = cx.text[block.start..block.end]
                 .trim_end_matches('\n')
                 .to_owned();
-            let occurrence = format!("{path}/{}", block.start);
+            let key = embed_cache_key(&request);
+            let occurrence = embed_occurrence(&path, embed_ordinal, &key);
+            embed_ordinal += 1;
             let widget = embed_block_widget(
                 block.start,
                 request,
@@ -1647,6 +1686,36 @@ fn breakout_popup_right(div: Div, breakout: Option<Signal<f32>>) -> Div {
     }
 }
 
+/// One line of a closed code block, coloured with the shell's syntax tokens.
+fn code_line_view(line: &str, language: &str, mono: &str) -> RichText {
+    let tokens = highlight::line(line, language);
+    if tokens.len() == 1 && tokens[0].class == highlight::Class::Plain {
+        return rich_text(vec![span(tokens[0].text.clone()).text_color(TEXT_MUTED)])
+            .font_family(mono)
+            .text_size(12.5_f32)
+            .line_height(LineHeight::Relative(1.45_f32));
+    }
+    let runs = tokens
+        .into_iter()
+        .map(|token| {
+            let color = match token.class {
+                highlight::Class::Keyword | highlight::Class::Key => SYNTAX_KEY,
+                highlight::Class::String => SYNTAX_STRING,
+                highlight::Class::Number | highlight::Class::Amount | highlight::Class::Bool => {
+                    SYNTAX_NUMBER
+                }
+                highlight::Class::Comment => SYNTAX_COMMENT,
+                _ => TEXT_MUTED,
+            };
+            span(token.text).text_color(color)
+        })
+        .collect::<Vec<_>>();
+    rich_text(runs)
+        .font_family(mono)
+        .text_size(12.5_f32)
+        .line_height(LineHeight::Relative(1.45_f32))
+}
+
 fn code_block_widget(
     start: usize,
     code: CodeBlock,
@@ -1665,6 +1734,7 @@ fn code_block_widget(
         } else {
             code.language.clone()
         };
+        let highlight_language = language.clone();
         let body = code.text.clone();
         let mut rows = breakout_padding(
             div().flex().flex_col().w_full().pb(14.0_f32).gap(3.0_f32),
@@ -1689,13 +1759,7 @@ fn code_block_widget(
                             .text_align(TextAlign::Right)
                             .w(number_width),
                     )
-                    .child(
-                        text((*line).to_owned())
-                            .font_family(mono.as_str())
-                            .text_size(12.5_f32)
-                            .line_height(LineHeight::Relative(1.45_f32))
-                            .text_color(TEXT_MUTED),
-                    ),
+                    .child(code_line_view(line, &highlight_language, mono.as_str())),
             );
         }
         let copy_button = move || {
@@ -1772,6 +1836,8 @@ pub(crate) struct AttachmentContent {
     pub(crate) name: String,
     pub(crate) media_type: String,
     pub(crate) hash: String,
+    /// Domain-separated proof that this Content references these bytes.
+    pub(crate) binding: String,
     pub(crate) width: Option<u32>,
     pub(crate) height: Option<u32>,
     pub(crate) bytes: Option<Arc<[u8]>>,
@@ -1794,6 +1860,7 @@ pub(crate) struct EmbedContent {
 
 /// What a resolver knows about one embed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum EmbedState {
     Resolved(EmbedContent),
     Unresolved,
@@ -1830,6 +1897,8 @@ pub(crate) struct EmbedEdit {
     /// overwrite paths.
     pub(crate) reload: Rc<dyn Fn()>,
     pub(crate) resume: Rc<dyn Fn()>,
+    /// Called when this occurrence's editor receives focus.
+    pub(crate) on_focus: Option<Rc<dyn Fn()>>,
 }
 
 /// Resolves embed targets for the decorator.
@@ -1963,6 +2032,14 @@ pub(crate) fn embed_cache_key(embed: &EmbedRef) -> String {
         EmbedRef::Query { text } => format!("query:{text}"),
         EmbedRef::Interpreter { provider, args } => format!("interpreter:{provider}:{args}"),
     }
+}
+
+/// Identifies one embed occurrence inside an editor independently of its byte
+/// offset: the ordinal among the editor's embed blocks plus the target key.
+/// Editing above an embed keeps the occurrence, so its editor handles (focus,
+/// selection, undo) survive the redecorate.
+fn embed_occurrence(parent: &str, ordinal: usize, key: &str) -> String {
+    format!("{parent}/{ordinal}:{key}")
 }
 
 /// The state a resolver can answer without a lookup: an authored `!` fence keeps
@@ -2734,6 +2811,7 @@ fn embed_body_view(
             conflict,
             reload,
             resume,
+            on_focus,
         } = edit;
         let error_sans = sans.clone();
         let mut editor_widget = editor_view(
@@ -2755,6 +2833,7 @@ fn embed_body_view(
                 breakout: None,
                 focus: Some(focused),
                 folded: None,
+                on_focus,
             },
         )
         .read_only(false)
@@ -2834,6 +2913,7 @@ fn embed_body_view(
         16.0_f32,
     );
     let mut line = 0usize;
+    let mut embed_ordinal = 0usize;
     while line < lines.len() {
         if let Some(index) = block_at[line] {
             let block = &document.as_ref().expect("embed requires a document").blocks[index];
@@ -2845,6 +2925,8 @@ fn embed_body_view(
                     .to_owned();
                 let nested_depth = depth + 1;
                 let state = resolver.resolve(&request, nested_depth);
+                let occurrence = embed_occurrence(&path, embed_ordinal, &embed_cache_key(&request));
+                embed_ordinal += 1;
                 let nested = if nested_depth >= 4 {
                     embed_link_view(&request, &state, resolver.clone())
                 } else {
@@ -2859,7 +2941,7 @@ fn embed_body_view(
                             nested_depth,
                             &source_text,
                             resolver.clone(),
-                            format!("{path}/{}", block.start),
+                            occurrence,
                             parent_host,
                             None,
                             None,
@@ -4747,6 +4829,7 @@ mod tests {
                 name: name.to_owned(),
                 media_type: "image/png".to_owned(),
                 hash: format!("{:064x}", 1),
+                binding: String::new(),
                 width: Some(4),
                 height: Some(3),
                 bytes: bytes.map(|bytes| Arc::from(bytes.into_boxed_slice())),
@@ -6417,5 +6500,30 @@ mod tests {
         let chevron = row_clickable_rect(&proof, 1).expect("active line chevron");
         click(&mut ui, at(chevron, 0.5, 0.5), 20);
         assert!(proof.folded.get_untracked().is_empty());
+    }
+
+    #[test]
+    fn fold_offsets_follow_edits_above_them() {
+        let insert_above = TextEdit {
+            start: 0,
+            old_end: 0,
+            new_end: 3,
+            start_point: (0, 0),
+            old_end_point: (0, 0),
+            new_end_point: (0, 3),
+        };
+        assert_eq!(
+            map_folds_after_edit(&[0, 6, 10], &insert_above),
+            vec![3, 9, 13]
+        );
+        let delete_above = TextEdit {
+            start: 0,
+            old_end: 2,
+            new_end: 0,
+            start_point: (0, 0),
+            old_end_point: (0, 2),
+            new_end_point: (0, 0),
+        };
+        assert_eq!(map_folds_after_edit(&[6, 10], &delete_above), vec![4, 8]);
     }
 }

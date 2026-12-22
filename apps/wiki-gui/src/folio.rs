@@ -100,6 +100,10 @@ struct DeleteTarget {
 struct PendingWorkspace {
     workspace: Workspace,
     reload: bool,
+    /// The buffer's edit generation when the read was held. Any edit while it
+    /// waits invalidates the held body so a late install cannot erase what the
+    /// user typed after the composition settled.
+    generation: u64,
 }
 /// One attachment opened in the full-screen viewer.
 #[derive(Clone, Debug)]
@@ -252,6 +256,7 @@ impl DocumentBuffer {
     /// decorate runs: a self or cyclic embed re-enters `embed_view` from
     /// `decorate_rows`, which would otherwise panic on `borrow_mut`.
     fn redecorate_all(&self) {
+        self.prune_embed_views();
         let mut editors = vec![self.editor];
         {
             let views = self.embed_views.borrow();
@@ -272,6 +277,39 @@ impl DocumentBuffer {
         editors
             .into_iter()
             .any(|editor| editor.with(|data| data.preedit.is_some()).unwrap_or(false))
+    }
+
+    /// Forgets every editor handle's undo/redo history. A clean install from an
+    /// external update or a conflict reload must not leave the previous body
+    /// one Ctrl+Z away, and `EditorRef` has no clear method, so this reaches the
+    /// editor data through the host node.
+    fn clear_history(&self) {
+        anti_webui::core::reactive::untrack(|| {
+            let mut hosts = vec![self.host];
+            {
+                let views = self.embed_views.borrow();
+                hosts.extend(views.values().map(|view| view.host));
+            }
+            for host in hosts {
+                let Some(node) = host.get() else {
+                    continue;
+                };
+                anti_webui::core::tree::with_doc(|document| {
+                    if let Some(editor) = document.get_mut(node).and_then(|node| node.editor_mut())
+                    {
+                        editor.clear_history();
+                    }
+                });
+            }
+        });
+    }
+
+    /// Drops embed occurrence handles whose editor node no longer exists, so an
+    /// embed removed from the body does not leak handles or stale history.
+    fn prune_embed_views(&self) {
+        self.embed_views
+            .borrow_mut()
+            .retain(|_, view| view.editor.with(|_| ()).is_some());
     }
 }
 
@@ -346,6 +384,7 @@ pub(crate) struct FolioState {
     /// The same-title chooser (composition.md §4 / D-58): a link whose title
     /// matches several pages must not silently pick one.
     chooser: Signal<Option<TitleChooser>>,
+    chooser_overlay: NodeRef,
     home_sort: Signal<HomeSort>,
     /// The highlighted row of the open `chooser`; reset when it opens.
     chooser_selected: Signal<usize>,
@@ -390,6 +429,12 @@ pub(crate) struct FolioState {
     /// The active document whose editor already received focus from the
     /// focus effect. Used so tab title changes do not steal focus again.
     focused_document: Rc<RefCell<Option<String>>>,
+    /// The editor handle (tab body or an in-place embed occurrence) that last
+    /// held focus, so closing a modal returns to it instead of always jumping to
+    /// the tab body.
+    last_editor_focus: Rc<RefCell<Option<(String, EditorRef, NodeRef)>>>,
+    /// A link fragment waiting for its target tab's editor to mount.
+    pending_fragment: Rc<RefCell<Option<(String, String)>>>,
     /// Prevents recursive buffer release while a release pass is flushing or
     /// disposing buffers.
     releasing: Cell<bool>,
@@ -404,9 +449,14 @@ impl FolioState {
         let summaries = source.summaries();
         let frecency = source.frecency();
         let today = clock();
-        let titles = title_set(summaries.iter().flat_map(|summary| {
-            std::iter::once(summary.title.clone()).chain(summary.aliases.iter().cloned())
-        }));
+        let titles = title_set(
+            summaries
+                .iter()
+                .filter(|summary| summary.is_page())
+                .flat_map(|summary| {
+                    std::iter::once(summary.title.clone()).chain(summary.aliases.iter().cloned())
+                }),
+        );
         let state = Self {
             source,
             snapshot,
@@ -423,6 +473,7 @@ impl FolioState {
             new_page_error: signal(None),
             attachment_error: signal(None),
             chooser: signal(None),
+            chooser_overlay: node_ref(),
             chooser_selected: signal(0),
             chooser_always: signal(false),
             info_open: signal(false),
@@ -454,6 +505,8 @@ impl FolioState {
             root: node_ref(),
             add_button: node_ref(),
             focused_document: Rc::new(RefCell::new(None)),
+            last_editor_focus: Rc::new(RefCell::new(None)),
+            pending_fragment: Rc::new(RefCell::new(None)),
             releasing: Cell::new(false),
         };
         state.status.set(state.source.status());
@@ -708,6 +761,14 @@ impl FolioState {
         for owner in disposed {
             owner.dispose();
         }
+        if self
+            .last_editor_focus
+            .borrow()
+            .as_ref()
+            .is_some_and(|(id, _, _)| released.contains(id))
+        {
+            *self.last_editor_focus.borrow_mut() = None;
+        }
         self.prune_interpreter_reruns(&released);
         self.releasing.set(false);
     }
@@ -744,6 +805,7 @@ impl FolioState {
             }
             Err(error) => {
                 eprintln!("wiki-gui: metadata refresh failed for {id}: {error}");
+                self.status.set(self.source.status());
             }
         }
     }
@@ -868,6 +930,7 @@ impl FolioState {
             *buffer.pending_workspace.borrow_mut() = Some(PendingWorkspace {
                 workspace,
                 reload: false,
+                generation: buffer.save_generation.get(),
             });
             self.schedule_pending_workspace(id);
             return result;
@@ -905,6 +968,10 @@ impl FolioState {
         // already mounted, its on_change sees a clean buffer whose text
         // equals the saved body and does not dirty it.
         buffer.text.set(page.body.clone());
+        // A clean install replaces the document; the previous text must not be
+        // one Ctrl+Z away. This covers loads, external updates, embed refreshes
+        // and conflict reloads, since they all install through here.
+        buffer.clear_history();
         self.update_tab_meta(id, &page.title, &page.content_type);
         if reload {
             self.embed_revs
@@ -938,6 +1005,12 @@ impl FolioState {
             let Some(pending) = buffer.pending_workspace.borrow_mut().take() else {
                 return;
             };
+            // Any edit or save generation advance while the read waited means
+            // the user kept typing after the composition settled. Installing
+            // the old read would erase that text, so drop the held update.
+            if buffer.dirty.get() || buffer.save_generation.get() != pending.generation {
+                return;
+            }
             state.install_workspace(&id, pending.workspace, pending.reload);
             if pending.reload {
                 state.release_buffer_if_unused(&id);
@@ -1003,14 +1076,18 @@ impl FolioState {
                 buffer.save_error.set(None);
             }
             self.redecorate_embed_hosts_of(id);
+            self.prune_stale_embed_views();
             return;
         }
         buffer.dirty.set(true);
+        // An edit invalidates an external read held across an IME composition.
+        buffer.pending_workspace.borrow_mut().take();
         buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
         let generation = buffer.save_generation.get().wrapping_add(1);
         buffer.save_generation.set(generation);
         self.schedule_save(id, AUTOSAVE_DELAY_MS);
         self.redecorate_embed_hosts_of(id);
+        self.prune_stale_embed_views();
     }
 
     /// A read-only preview renders the cached `EmbedContent.body`. When the
@@ -1036,6 +1113,15 @@ impl FolioState {
             if let Some(buffer) = self.buffer(&host) {
                 buffer.redecorate_all();
             }
+        }
+        self.prune_stale_embed_views();
+    }
+
+    /// Drops embed occurrence handles whose editor node disappeared after a
+    /// host body edit removed or moved the occurrence.
+    fn prune_stale_embed_views(&self) {
+        for buffer in self.buffers.borrow().values() {
+            buffer.prune_embed_views();
         }
     }
 
@@ -1106,6 +1192,8 @@ impl FolioState {
                 self.embed_revs
                     .update(|revs| revs.insert(id.to_owned(), content.rev));
                 self.update_tab_meta(id, &content.title, &content.content_type);
+                // The summary's excerpt and revision follow the saved body.
+                self.replace_summary(&content);
                 buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
                 if buffer.save_generation.get() == generation {
                     buffer.dirty.set(false);
@@ -1174,10 +1262,35 @@ impl FolioState {
         !buffer.dirty.get()
     }
 
+    /// Commits an uncommitted title draft before a save, close or window close
+    /// flushes the body. An empty title follows the existing rule (the field
+    /// returns to the committed title); a failed commit keeps the draft and
+    /// returns false so the caller can keep the tab open.
+    fn flush_title_draft(&self, id: &str) -> bool {
+        let Some(buffer) = self.buffer(id) else {
+            return true;
+        };
+        let draft = buffer.title_draft.get_untracked();
+        let committed = buffer.saved_title.borrow().clone();
+        if draft == committed {
+            return true;
+        }
+        if draft.trim().is_empty() {
+            self.commit_title_inner(id, &draft, false);
+            return true;
+        }
+        self.commit_title_inner(id, &draft, false);
+        let Some(buffer) = self.buffer(id) else {
+            return true;
+        };
+        buffer.title_draft.get_untracked() == *buffer.saved_title.borrow()
+    }
+
     pub(crate) fn save_active(&self) {
         let Some(id) = self.active_id_untracked() else {
             return;
         };
+        let _ = self.flush_title_draft(&id);
         // Ctrl+S on a conflicted buffer is an explicit save request, so it
         // routes through the overwrite path instead of silently doing
         // nothing (autosave stays stopped).
@@ -1229,17 +1342,24 @@ impl FolioState {
     }
 
     fn flush_all(&self) -> bool {
-        let tabs = self.tabs.get_untracked();
+        // Flush every buffer, not only those reachable from a tab: a pinned
+        // embed target (dirty or conflicted) has no tab of its own, and closing
+        // the window must not drop its edits or hide its conflict.
+        let buffers: Vec<(String, Rc<DocumentBuffer>)> = self
+            .buffers
+            .borrow()
+            .iter()
+            .map(|(id, buffer)| (id.clone(), buffer.clone()))
+            .collect();
         let mut all_ok = true;
-        for (index, tab) in tabs.iter().enumerate() {
-            if !self.flush_reachable_from(&tab.id) {
+        for (id, buffer) in buffers {
+            if !self.flush_title_draft(&id) {
                 all_ok = false;
-                if self
-                    .buffer(&tab.id)
-                    .is_some_and(|buffer| buffer.dirty.get())
-                {
-                    self.active.set(index);
-                }
+                self.show_save_failure(&id);
+            }
+            if buffer.dirty.get() && !self.flush_buffer(&id) {
+                all_ok = false;
+                self.show_save_failure(&id);
             }
         }
         all_ok
@@ -1300,6 +1420,7 @@ impl FolioState {
                     *buffer.pending_workspace.borrow_mut() = Some(PendingWorkspace {
                         workspace,
                         reload: true,
+                        generation: buffer.save_generation.get(),
                     });
                     self.schedule_pending_workspace(id);
                     self.status.set(self.source.status());
@@ -1345,10 +1466,14 @@ impl FolioState {
             self.status.set(self.source.status());
             return;
         }
+        // Capture the conflict fields before the body save clears the conflict:
+        // a simultaneous body+title conflict must still retry the title even
+        // when its draft happens to equal the old committed title.
+        let conflict_fields = conflict.fields.clone();
         // Write the body when it is a draft, or when a body conflict is being
         // overwritten with the text the user reverted to. A title-only conflict
         // must not clobber the body the other device may have changed.
-        let body_overwritten = buffer.dirty.get() || conflict.fields.contains(&ConflictField::Body);
+        let body_overwritten = buffer.dirty.get() || conflict_fields.contains(&ConflictField::Body);
         if body_overwritten {
             self.save_document_inner(id, true);
             if buffer.conflict.get_untracked().is_some() || buffer.dirty.get() {
@@ -1362,10 +1487,7 @@ impl FolioState {
         // the draft changed or the conflict actually names the title.
         let draft = buffer.title_draft.get_untracked();
         let committed = buffer.saved_title.borrow().clone();
-        let title_conflict = buffer
-            .conflict
-            .get_untracked()
-            .is_some_and(|conflict| conflict.fields.contains(&ConflictField::Title));
+        let title_conflict = conflict_fields.contains(&ConflictField::Title);
         if draft != committed || title_conflict {
             self.commit_title_inner(id, &draft, true);
         }
@@ -1408,7 +1530,7 @@ impl FolioState {
             return;
         }
         let id = tabs[index].id.clone();
-        if !self.flush_buffer(&id) {
+        if !self.flush_title_draft(&id) || !self.flush_buffer(&id) {
             // Keep the tab (and its buffer) so the edits are not dropped.
             return;
         }
@@ -1590,6 +1712,13 @@ impl FolioState {
         }
         if let Some(other) = self.find_tab(&id) {
             if other != index {
+                // The history position still advances in the tab the user came
+                // from, then the existing tab is focused.
+                self.tabs.update(|tabs| {
+                    if let Some(tab) = tabs.get_mut(index) {
+                        tab.history_index = position;
+                    }
+                });
                 // Keep the one-tab-per-ContentId invariant: focus the existing tab.
                 self.switch_tab(other);
             }
@@ -1646,7 +1775,6 @@ impl FolioState {
                     items.retain(|item| item.id != summary.id);
                     items.insert(0, summary);
                 });
-                self.titles.borrow_mut().insert(content.title.clone());
                 let buffer = self.buffer_for(&content.id);
                 *buffer.saved_body.borrow_mut() = content.body.clone();
                 *buffer.saved_title.borrow_mut() = content.title.clone();
@@ -1688,6 +1816,12 @@ impl FolioState {
                     let index = self.tabs.get_untracked().len();
                     self.tabs.update(|tabs| tabs.push(tab));
                     self.active.set(index);
+                }
+                self.rebuild_titles();
+                let buffers: Vec<Rc<DocumentBuffer>> =
+                    self.buffers.borrow().values().cloned().collect();
+                for buffer in buffers {
+                    buffer.redecorate_all();
                 }
                 self.status.set(self.source.status());
                 self.persist_session();
@@ -1746,6 +1880,15 @@ impl FolioState {
         if target.is_empty() {
             return;
         }
+        // A deferred gesture (Shift+click new window) has no side effects: it
+        // must not create missing pages or open a chooser either.
+        if gesture == LinkGesture::NewWindow {
+            return;
+        }
+        let fragment = target
+            .split_once('#')
+            .map(|(_, fragment)| fragment.trim())
+            .filter(|fragment| !fragment.is_empty());
         if let Some(id) = target.strip_prefix("id:") {
             // A heading fragment is not part of the id.
             let id = id.split('#').next().unwrap_or(id).trim();
@@ -1765,6 +1908,11 @@ impl FolioState {
                     gesture,
                 ),
                 None => self.open_with_gesture(id, "", "page", gesture),
+            }
+            if gesture == LinkGesture::Current
+                && let Some(fragment) = fragment
+            {
+                self.jump_to_fragment(fragment);
             }
             return;
         }
@@ -1786,10 +1934,17 @@ impl FolioState {
             })
             .collect();
         match candidates.len() {
-            0 => self.create_and_open(title, gesture),
+            0 => {
+                self.create_and_open(title, gesture);
+            }
             1 => {
                 let summary = candidates.remove(0);
                 self.open_with_gesture(&summary.id, &summary.title, &summary.content_type, gesture);
+                if gesture == LinkGesture::Current
+                    && let Some(fragment) = fragment
+                {
+                    self.jump_to_fragment(fragment);
+                }
             }
             _ => {
                 // D-58: created-oldest first, ContentId ascending on a tie.
@@ -2322,6 +2477,57 @@ impl FolioState {
             .collect()
     }
 
+    /// Scrolls the active page to the heading named by a link's `#fragment`.
+    /// A missing heading leaves the page at its current position.
+    fn jump_to_fragment(&self, fragment: &str) {
+        let Some(id) = self.active_id_untracked() else {
+            return;
+        };
+        let Some(buffer) = self.buffer(&id) else {
+            return;
+        };
+        let fragment = fragment.trim().trim_start_matches('#');
+        if fragment.is_empty() {
+            return;
+        }
+        if buffer.host.get().is_none() {
+            *self.pending_fragment.borrow_mut() = Some((id, fragment.to_owned()));
+            return;
+        }
+        self.apply_fragment(&id, fragment);
+    }
+
+    fn apply_fragment(&self, id: &str, fragment: &str) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        let text = buffer.text.get_untracked();
+        let Some(item) = harmion_wiki_core::outline(&text)
+            .into_iter()
+            .find(|item| item.title == fragment)
+        else {
+            return;
+        };
+        if buffer.host.get().is_none() {
+            *self.pending_fragment.borrow_mut() = Some((id.to_owned(), fragment.to_owned()));
+            return;
+        }
+        if let Some(index) = self.find_tab(id) {
+            self.active.set(index);
+        }
+        self.jump_to_heading(item.line);
+    }
+
+    fn apply_pending_fragment(&self, id: &str) {
+        let pending = self.pending_fragment.borrow().clone();
+        if let Some((pending_id, fragment)) = pending
+            && pending_id == id
+        {
+            self.pending_fragment.borrow_mut().take();
+            self.apply_fragment(id, &fragment);
+        }
+    }
+
     fn jump_to_heading(&self, line: usize) {
         let Some(id) = self.active_id_untracked() else {
             return;
@@ -2607,7 +2813,10 @@ impl FolioState {
             return;
         }
         let title_changed = title != current;
-        if !title_changed && !(allow_conflicted && buffer.conflict.get_untracked().is_some()) {
+        // The explicit overwrite (`allow_conflicted`) may be retrying a title
+        // whose draft equals the committed title after the body save already
+        // cleared the conflict, so it must still write the title.
+        if !title_changed && !allow_conflicted {
             buffer.title_draft.set(current);
             buffer.title_error.set(None);
             return;
@@ -2712,15 +2921,72 @@ impl FolioState {
         }
     }
 
-    /// Returns keyboard focus to the active document's editor. The chooser is
-    /// removed when it closes, so focus must not stay on it.
+    /// Returns keyboard focus after a modal closes. The modal stack is checked
+    /// first so closing one surface never focuses an editor behind another
+    /// still-open modal; otherwise focus returns to the last editor handle
+    /// (tab body or an in-place embed occurrence) and falls back to the active
+    /// document's body editor.
     fn focus_active_editor(&self) {
+        if self.palette_open.get_untracked() {
+            if self.palette_input.get().is_some() {
+                self.palette_input.focus();
+            }
+            return;
+        }
+        if self.calendar_open.get_untracked() {
+            if self.calendar_overlay.get().is_some() {
+                self.calendar_overlay.focus();
+            }
+            return;
+        }
+        if self.chooser.get_untracked().is_some() {
+            if self.chooser_overlay.get().is_some() {
+                self.chooser_overlay.focus();
+            }
+            return;
+        }
+        if self.info_open.get_untracked() {
+            if self.info_overlay.get().is_some() {
+                self.info_overlay.focus();
+            }
+            return;
+        }
+        if self.delete_open.get_untracked() {
+            if self.delete_overlay.get().is_some() {
+                self.delete_overlay.focus();
+            }
+            return;
+        }
+        if self.lightbox.get_untracked().is_some() {
+            return;
+        }
         let Some(id) = self.active_id_untracked() else {
             return;
         };
         let Some(buffer) = self.buffer(&id) else {
             return;
         };
+        let last = self.last_editor_focus.borrow().clone();
+        if let Some((last_id, editor, host)) = last
+            && self.buffer(&last_id).is_some()
+            && editor.with(|_| ()).is_some()
+            && host.get().is_some()
+            && let Some(active_host) = buffer.host.get()
+            && anti_webui::core::tree::with_doc(|document| {
+                let mut current = host.get();
+                while let Some(node) = current {
+                    if node == active_host {
+                        return true;
+                    }
+                    current = document.get(node).and_then(|node| node.parent);
+                }
+                false
+            })
+        {
+            host.focus();
+            *self.focused_document.borrow_mut() = Some(id);
+            return;
+        }
         if buffer.load_error.get_untracked().is_some() {
             return;
         }
@@ -2760,9 +3026,14 @@ impl FolioState {
         let summaries = self.summaries.get_untracked();
         let mut titles = self.titles.borrow_mut();
         titles.clear();
-        titles.extend(summaries.iter().flat_map(|summary| {
-            std::iter::once(summary.title.clone()).chain(summary.aliases.iter().cloned())
-        }));
+        titles.extend(
+            summaries
+                .iter()
+                .filter(|summary| summary.is_page())
+                .flat_map(|summary| {
+                    std::iter::once(summary.title.clone()).chain(summary.aliases.iter().cloned())
+                }),
+        );
     }
 
     fn refresh_summaries(&self) {
@@ -2806,6 +3077,58 @@ impl FolioState {
                     .collect();
                 for id in retry {
                     let _ = self.ensure_buffer_loaded(&id);
+                }
+                // Ctrl+R follows external body changes in the open tabs too.
+                // A dirty draft, an unresolved conflict or an active IME
+                // composition keeps its text; only a clean buffer is installed.
+                let open_ids: Vec<String> = self
+                    .tabs
+                    .get_untracked()
+                    .into_iter()
+                    .map(|tab| tab.id)
+                    .filter(|id| *id != HOME_TAB_ID)
+                    .collect();
+                for id in open_ids {
+                    let Some(buffer) = self.buffer(&id) else {
+                        continue;
+                    };
+                    if !buffer.loaded.get()
+                        || buffer.load_error.get_untracked().is_some()
+                        || buffer.dirty.get()
+                        || buffer.conflict.get_untracked().is_some()
+                        || buffer.in_preedit()
+                    {
+                        continue;
+                    }
+                    // The list carries each page's revision. When it matches
+                    // the buffer, the body is already current and no extra
+                    // workspace read is needed.
+                    let Some(summary) = self
+                        .summaries
+                        .get_untracked()
+                        .into_iter()
+                        .find(|summary| summary.id == id)
+                    else {
+                        continue;
+                    };
+                    if summary.rev == buffer.rev.get() {
+                        continue;
+                    }
+                    let Ok(workspace) = self.source.workspace(&id) else {
+                        self.status.set(self.source.status());
+                        continue;
+                    };
+                    if workspace.page.rev == buffer.rev.get()
+                        && workspace.page.body == *buffer.saved_body.borrow()
+                    {
+                        continue;
+                    }
+                    let draft = buffer.title_draft.get_untracked();
+                    let title_dirty = draft != *buffer.saved_title.borrow();
+                    self.install_workspace(&id, workspace, true);
+                    if title_dirty && let Some(buffer) = self.buffer(&id) {
+                        buffer.title_draft.set(draft);
+                    }
                 }
                 self.schedule_meta_refresh();
                 self.refresh_error.set(None);
@@ -3043,6 +3366,9 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             let state = state.clone();
             move || connection_dot(&state)
         }))
+        // The date display sits below every modal surface: a chooser or
+        // calendar must not be painted over by the date chip.
+        .child(date_overlay(state))
         .child(dyn_view({
             let state = state.clone();
             move || chooser_view(&state)
@@ -3051,7 +3377,6 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             let state = state.clone();
             move || calendar_view(&state)
         }))
-        .child(date_overlay(state))
         .child(dyn_view({
             let state = state.clone();
             move || palette_view(&state)
@@ -3097,6 +3422,7 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         }
         if buffer.host.get().is_some() {
             buffer.host.focus();
+            focus_state.apply_pending_fragment(&id);
             *focus_state.focused_document.borrow_mut() = Some(id);
         } else {
             // The row is not mounted yet; clear the previous hidden editor's
@@ -3816,6 +4142,14 @@ fn editor_area(
     let opener: LinkOpener = Rc::new(move |activation: &LinkActivation| {
         link_state.activate_link(activation);
     });
+    let focus_state = state.clone();
+    let focus_editor = buffer.editor;
+    let focus_host = buffer.host;
+    let focus_id = id.to_owned();
+    let on_focus: Rc<dyn Fn()> = Rc::new(move || {
+        *focus_state.last_editor_focus.borrow_mut() =
+            Some((focus_id.clone(), focus_editor, focus_host));
+    });
     // A tab body's links belong to this tab's buffer id. An editable embed
     // (not in this worktree) passes its target buffer id here instead and its
     // own occurrence editor; the click carries that editor so normalization
@@ -3839,6 +4173,7 @@ fn editor_area(
             breakout: Some(breakout),
             focus: None,
             folded: Some(folded),
+            on_focus: Some(on_focus),
         },
     )
     .read_only(false)
@@ -4023,6 +4358,14 @@ impl EmbedResolver for FolioEmbedResolver {
         let reload_id = id.to_owned();
         let resume_state = self.state.clone();
         let resume_id = id.to_owned();
+        let focus_state = self.state.clone();
+        let focus_editor = view.editor;
+        let focus_host = view.host;
+        let focus_id = id.to_owned();
+        let on_focus: Rc<dyn Fn()> = Rc::new(move || {
+            *focus_state.last_editor_focus.borrow_mut() =
+                Some((focus_id.clone(), focus_editor, focus_host));
+        });
         Some(EmbedEdit {
             source: buffer.text,
             editor: view.editor,
@@ -4036,6 +4379,7 @@ impl EmbedResolver for FolioEmbedResolver {
             conflict: buffer.conflict,
             reload: Rc::new(move || reload_state.reload_document(&reload_id)),
             resume: Rc::new(move || resume_state.resume_save(&resume_id)),
+            on_focus: Some(on_focus),
         })
     }
 
@@ -4142,6 +4486,10 @@ fn prefetch_tree(
         prefetch_one(state, owner_id, buffer, buffer_depth, ancestors, budget);
     if changed {
         buffer.redecorate_all();
+    } else {
+        // A host edit can drop or move an occurrence without changing this
+        // target's own cache; prune handles whose editor node is gone.
+        buffer.prune_embed_views();
     }
     let mut any = changed;
     // A target embedded at host depth 1–2 is editable and recursed into; a
@@ -4185,10 +4533,9 @@ fn prefetch_one(
     // in-app save of an embedded page.
     let body = buffer.text.get();
     let summaries = state.summaries.get();
-    let in_app = state.embed_revs.get();
-    let reruns = state.interpreter_reruns.get();
-    let old = buffer.embeds.get_untracked();
-    let old_titles = buffer.embed_titles.get_untracked();
+    // Track the connection state so a target that failed while offline is
+    // retried once the source recovers, without waiting for a body edit.
+    let _connection = state.status.get();
     let mut cache: BTreeMap<String, EmbedEntry> = BTreeMap::new();
     let mut titles: BTreeMap<String, String> = BTreeMap::new();
     let mut direct_targets = BTreeSet::new();
@@ -4220,22 +4567,31 @@ fn prefetch_one(
             // but reuses the cache, while a save, an external list update, a
             // deletion, or a manual rerun changes the fingerprint and calls
             // the provider again.
-            let nonce = reruns
-                .get(&interpreter_rerun_key(owner_id, &embed))
-                .copied()
+            let nonce = state
+                .interpreter_reruns
+                .with(|reruns| {
+                    reruns
+                        .get(&interpreter_rerun_key(owner_id, &embed))
+                        .copied()
+                })
                 .unwrap_or(0);
-            let fingerprint = interpreter_fingerprint(nonce, buffer.rev.get(), &summaries, &in_app);
-            let reuse = old
-                .get(&key)
+            let fingerprint = state.embed_revs.with(|in_app| {
+                interpreter_fingerprint(nonce, buffer.rev.get(), &summaries, in_app)
+            });
+            let reuse = buffer
+                .embeds
+                .with_untracked(|old| old.get(&key).cloned())
                 .filter(|entry| entry.rev == Some(fingerprint))
-                .map(|entry| entry.state.clone());
+                .map(|entry| entry.state);
             let resolved = match reuse {
                 Some(resolved) => resolved,
                 None => {
                     if *budget == 0 {
                         deferred = true;
-                        if let Some(entry) = old.get(&key) {
-                            cache.insert(key.clone(), entry.clone());
+                        if let Some(entry) =
+                            buffer.embeds.with_untracked(|old| old.get(&key).cloned())
+                        {
+                            cache.insert(key.clone(), entry);
                         }
                         continue;
                     }
@@ -4274,15 +4630,18 @@ fn prefetch_one(
             };
             if let Some(title) = title.filter(|title| !title.is_empty()) {
                 titles.insert(key, title);
-            } else if deferred && let Some(old_title) = old_titles.get(&key) {
-                titles.insert(key, old_title.clone());
+            } else if deferred
+                && let Some(old_title) =
+                    buffer.embed_titles.with_untracked(|t| t.get(&key).cloned())
+            {
+                titles.insert(key, old_title);
             }
             continue;
         }
         let rev = summary.map(|summary| {
-            in_app
-                .get(&summary.id)
-                .copied()
+            state
+                .embed_revs
+                .with(|in_app| in_app.get(&summary.id).copied())
                 .map_or(summary.rev, |rev| rev.max(summary.rev))
         });
         // A fragment embed is read-only, and a target that is an ancestor (self
@@ -4307,10 +4666,13 @@ fn prefetch_one(
         let reuse = if editable && !loaded_target {
             None
         } else {
-            old.get(&key)
+            buffer
+                .embeds
+                .with_untracked(|old| old.get(&key).cloned())
                 .filter(|entry| entry.rev == rev)
-                .map(|entry| entry.state.clone())
+                .map(|entry| entry.state)
         };
+        let mut failed_read = false;
         let resolved = match reuse {
             Some(resolved) => resolved,
             None => {
@@ -4329,13 +4691,19 @@ fn prefetch_one(
                     deferred = true;
                     // Keep the previous resolution visible until the next pass
                     // replaces it with the newer revision.
-                    if let Some(entry) = old.get(&key) {
-                        cache.insert(key, entry.clone());
+                    if let Some(entry) = buffer.embeds.with_untracked(|old| old.get(&key).cloned())
+                    {
+                        cache.insert(key, entry);
                     }
                     continue;
                 }
                 *budget -= 1;
-                let resolved = resolve_embed(state, &embed, &id, editable);
+                let (resolved, resolved_ok) = resolve_embed(state, &embed, &id, editable);
+                // A temporary read failure is not a resolution: cache it with
+                // no revision so the next pass (or reconnection) retries it.
+                if !resolved_ok {
+                    failed_read = true;
+                }
                 // A target that just became an editable buffer changes what
                 // this editor can render even when the cached content is the
                 // same, so ask the editor to decorate again.
@@ -4381,17 +4749,17 @@ fn prefetch_one(
             key,
             EmbedEntry {
                 state: resolved,
-                rev,
+                rev: if failed_read { None } else { rev },
             },
         );
     }
     // Rebuilding from scratch also prunes targets that are no longer referenced.
     let mut changed = editability_changed;
-    if cache != old {
+    if buffer.embeds.with_untracked(|old| *old != cache) {
         buffer.embeds.set_if_changed(cache);
         changed = true;
     }
-    if titles != old_titles {
+    if buffer.embed_titles.with_untracked(|old| *old != titles) {
         buffer.embed_titles.set_if_changed(titles);
         changed = true;
     }
@@ -4502,7 +4870,12 @@ fn resolve_interpreter(
 /// Reads one embed through the source. Runs from the prefetch effect only.
 /// Only an editable depth 1–2 target installs or refreshes a buffer; a
 /// read-only preview stays in the cache.
-fn resolve_embed(state: &FolioState, embed: &EmbedRef, id: &str, editable: bool) -> EmbedState {
+fn resolve_embed(
+    state: &FolioState,
+    embed: &EmbedRef,
+    id: &str,
+    editable: bool,
+) -> (EmbedState, bool) {
     match state.source.workspace(id) {
         Ok(workspace) => {
             let mut content = embed_content(&workspace.page);
@@ -4512,7 +4885,20 @@ fn resolve_embed(state: &FolioState, embed: &EmbedRef, id: &str, editable: bool)
                     .as_ref()
                     .map(|attachment| attachment.hash.clone())
                     .unwrap_or_default();
-                let bytes = state.source.attachment_get(id, &hash).ok();
+                let binding = content
+                    .attachment
+                    .as_ref()
+                    .map(|attachment| attachment.binding.clone())
+                    .unwrap_or_default();
+                let mut bytes = state.source.attachment_get(id, &hash).ok();
+                if let Some(data) = &bytes {
+                    let hash_ok = hash.is_empty() || crate::source::sha256_hex(data) == hash;
+                    let binding_ok = binding.is_empty()
+                        || crate::source::attachment_binding(id, data) == binding;
+                    if !hash_ok || !binding_ok {
+                        bytes = None;
+                    }
+                }
                 if let Some(attachment) = content.attachment.as_mut() {
                     attachment.bytes = bytes.map(Arc::from);
                 }
@@ -4534,9 +4920,9 @@ fn resolve_embed(state: &FolioState, embed: &EmbedRef, id: &str, editable: bool)
                     state.apply_workspace_to_buffer(id, workspace);
                 }
             }
-            EmbedState::Resolved(content)
+            (EmbedState::Resolved(content), true)
         }
-        Err(_) => EmbedState::Unresolved,
+        Err(_) => (EmbedState::Unresolved, false),
     }
 }
 
@@ -4549,6 +4935,7 @@ fn embed_content(page: &Content) -> EmbedContent {
         media_type: attribute_string(&page.attributes, "attachment", "media_type")
             .unwrap_or_default(),
         hash: attribute_string(&page.attributes, "attachment", "hash").unwrap_or_default(),
+        binding: attribute_string(&page.attributes, "attachment", "binding").unwrap_or_default(),
         width: source_attribute(&page.attributes, "attachment", "width")
             .and_then(Value::as_u64)
             .map(|value| value as u32),
@@ -4623,7 +5010,6 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
             return div().into_view();
         }
         let draft = buffer.title_draft;
-        let error = buffer.title_error;
         let commit_state = title_state.clone();
         let commit_id = title_id.clone();
         let blur_state = title_state.clone();
@@ -4653,17 +5039,32 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
                     blur_state.commit_title(&blur_id, &text);
                 }
             });
-        let mut column = div().flex().flex_col().w_full().mb(18.0_f32).child(input);
-        if let Some(message) = error.get() {
-            column = column.child(
-                text(message)
-                    .font_family(sans())
-                    .text_size(12.0_f32)
-                    .text_color(DANGER)
-                    .mt(6.0_f32),
-            );
-        }
-        column.into_view()
+        // Only the error row is reactive: a title error appearing or clearing
+        // must not rebuild the input and steal its focus.
+        let error_state = title_state.clone();
+        let error_id = title_id.clone();
+        let error_view = dyn_view(move || {
+            let Some(buffer) = error_state.buffer(&error_id) else {
+                return div().into_view();
+            };
+            let Some(message) = buffer.title_error.get() else {
+                return div().into_view();
+            };
+            text(message)
+                .font_family(sans())
+                .text_size(12.0_f32)
+                .text_color(DANGER)
+                .mt(6.0_f32)
+                .into_view()
+        });
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .mb(18.0_f32)
+            .child(input)
+            .child(error_view)
+            .into_view()
     });
     let conflict_state = state.clone();
     let conflict_id = id.to_owned();
@@ -4959,7 +5360,7 @@ fn chooser_view(state: &FolioState) -> View {
     let footer = div().w_full().flex().flex_row().child(checkbox);
     let dismiss = state.clone();
     let key_state = state.clone();
-    let overlay = node_ref();
+    let overlay = state.chooser_overlay;
     let count = chooser.candidates.len();
     let view = div()
         .absolute()
@@ -6159,6 +6560,11 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         return;
     }
     if state.palette_open.get_untracked() {
+        // If focus fell outside the modal, keys bring focus back to its input
+        // instead of being swallowed by the root branch.
+        if state.palette_input.get().is_some() {
+            state.palette_input.focus();
+        }
         if event.key == Key::Named(NamedKey::Tab)
             || event.key == Key::Named(NamedKey::Enter)
             || event.key == Key::Named(NamedKey::Space)
@@ -6172,6 +6578,9 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         return;
     }
     if state.calendar_open.get_untracked() {
+        if state.calendar_overlay.get().is_some() {
+            state.calendar_overlay.focus();
+        }
         if event.key == Key::Named(NamedKey::Tab)
             || event.key == Key::Named(NamedKey::Enter)
             || event.key == Key::Named(NamedKey::Space)
@@ -6185,6 +6594,10 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         return;
     }
     if state.chooser.get_untracked().is_some() {
+        // Focus returns to the chooser overlay so its own handler takes over.
+        if state.chooser_overlay.get().is_some() {
+            state.chooser_overlay.focus();
+        }
         if event.key == Key::Named(NamedKey::Tab)
             || event.key == Key::Named(NamedKey::Enter)
             || event.key == Key::Named(NamedKey::Space)
@@ -6493,7 +6906,10 @@ mod tests {
             bytes: Option<&[u8]>,
         ) -> Content {
             let size = bytes.map_or(0, |bytes| bytes.len());
-            let hash = format!("{:064x}", size);
+            let hash = bytes.map(crate::source::sha256_hex).unwrap_or_default();
+            let binding = bytes
+                .map(|bytes| crate::source::attachment_binding(id, bytes))
+                .unwrap_or_default();
             let content = Content {
                 id: id.to_owned(),
                 content_type: "attachment".to_owned(),
@@ -6509,6 +6925,12 @@ mod tests {
                         namespace: "attachment".to_owned(),
                         key: "hash".to_owned(),
                         value: json!(hash),
+                        extra: BTreeMap::new(),
+                    },
+                    Attribute {
+                        namespace: "attachment".to_owned(),
+                        key: "binding".to_owned(),
+                        value: json!(binding),
                         extra: BTreeMap::new(),
                     },
                     Attribute {
@@ -6718,7 +7140,19 @@ mod tests {
                 .ok_or_else(|| SourceError::plain("missing"))?;
             workspace.page.rev = rev + 1;
             workspace.page.body = stored;
-            Ok(workspace.page.clone())
+            let content = workspace.page.clone();
+            if let Some(existing) = self
+                .summaries
+                .borrow_mut()
+                .iter_mut()
+                .find(|summary| summary.id == id)
+            {
+                let mut updated = Summary::from(&content);
+                updated.outgoing_count = existing.outgoing_count;
+                updated.backlinks_count = existing.backlinks_count;
+                *existing = updated;
+            }
+            Ok(content)
         }
 
         fn create_page(&self, title: &str, body: &str) -> Result<Content, String> {
@@ -6825,7 +7259,10 @@ mod tests {
                 .iter_mut()
                 .find(|summary| summary.id == id)
             {
-                *existing = Summary::from(&content);
+                let mut updated = Summary::from(&content);
+                updated.outgoing_count = existing.outgoing_count;
+                updated.backlinks_count = existing.backlinks_count;
+                *existing = updated;
             }
             Ok(content)
         }
@@ -14121,5 +14558,500 @@ mod tests {
         let _ = std::fs::remove_dir_all(big.parent().unwrap());
         let _ = std::fs::remove_dir_all(text.parent().unwrap());
         let _ = std::fs::remove_dir_all(png.parent().unwrap());
+    }
+
+    #[test]
+    fn an_external_update_clears_undo_history() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        type_text(&mut ui, "x");
+        let buffer = buffer_of(&state, "p1");
+        assert_eq!(buffer.text.get_untracked(), "xfirst");
+        state.save_active();
+        ui.update();
+        assert!(!buffer.dirty.get());
+
+        source.external_save("p1", "server");
+        state.refresh_summaries();
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "server");
+
+        shortcut(&mut ui, "z");
+        ui.update();
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "server",
+            "undo must not bring back the pre-update body"
+        );
+    }
+
+    #[test]
+    fn a_held_external_update_is_dropped_when_the_user_edits_during_preedit() {
+        let source = FakeSource::new(&[("p1", "Alpha", "old body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        ui.update();
+        ime_preedit(&mut ui, Some("にほ"));
+
+        let workspace = source.workspace("p1").expect("workspace");
+        state.apply_workspace_to_buffer("p1", workspace);
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "old body");
+
+        // The composition settles and the user keeps typing before the deferred
+        // install runs: the old read must not overwrite the new text.
+        ime_preedit(&mut ui, None);
+        type_text(&mut ui, "x");
+        advance_ui(&mut ui, PREEDIT_SETTLE_MS);
+        assert_eq!(buffer.text.get_untracked(), "xold body");
+    }
+
+    #[test]
+    fn editing_above_a_fold_keeps_the_fold_on_the_same_line() {
+        let source = FakeSource::new(&[("p1", "Alpha", "intro\n- a\n  - b\n")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let folded = state.tabs.get_untracked()[0].folded;
+        folded.set(vec![6]);
+        let buffer = buffer_of(&state, "p1");
+        buffer.editor.select(0, 0);
+        ui.update();
+        type_text(&mut ui, "X");
+        assert_eq!(buffer.text.get_untracked(), "Xintro\n- a\n  - b\n");
+        assert_eq!(
+            folded.get_untracked(),
+            vec![7],
+            "the fold follows its line after an edit above it"
+        );
+    }
+
+    #[test]
+    fn flush_all_saves_pinned_buffers_outside_any_tab() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first"), ("p2", "Beta", "old")]);
+        let state = FolioState::new(source.clone(), true);
+        let buffer = state.buffer_for("p2");
+        *buffer.saved_body.borrow_mut() = "old".to_owned();
+        buffer.loaded.set(true);
+        buffer.rev.set(1);
+        buffer.text.set("draft".to_owned());
+        state.on_buffer_change("p2", "draft");
+        assert!(buffer.dirty.get());
+
+        assert!(state.flush_all());
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p2".to_owned(), 1, "draft".to_owned())],
+            "window close flushes a buffer no tab reaches"
+        );
+
+        let buffer = state.buffer_for("p2");
+        *buffer.saved_body.borrow_mut() = "draft".to_owned();
+        buffer.loaded.set(true);
+        buffer.rev.set(2);
+        buffer.text.set("again".to_owned());
+        state.on_buffer_change("p2", "again");
+        source.fail_save.set(true);
+        assert!(!state.flush_all(), "a failed save prevents close");
+    }
+
+    #[test]
+    fn a_temporary_embed_failure_is_retried_after_the_source_recovers() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        source.external_save("p2", "new body");
+        source.fail_load.set(true);
+        state.refresh_summaries();
+        ui.update();
+        let entry = p1
+            .embeds
+            .get_untracked()
+            .get("page:id:p2")
+            .cloned()
+            .expect("the failed target is still cached");
+        assert_eq!(entry.state, EmbedState::Unresolved);
+        assert_eq!(entry.rev, None, "a failed read carries no revision");
+
+        source.fail_load.set(false);
+        state.refresh_summaries();
+        ui.update();
+        let entry = p1
+            .embeds
+            .get_untracked()
+            .get("page:id:p2")
+            .cloned()
+            .expect("the recovered target is cached");
+        assert!(
+            matches!(entry.state, EmbedState::Resolved(_)),
+            "the target resolves again after recovery"
+        );
+    }
+
+    #[test]
+    fn closing_the_calendar_does_not_steal_focus_from_the_chooser() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Dup]]"),
+            ("a", "Dup", "alpha"),
+            ("b", "Dup", "beta"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+        ui.update();
+        assert!(state.chooser.get_untracked().is_some());
+        let chooser_focus = focused_node();
+
+        state.open_calendar();
+        ui.update();
+        state.close_calendar();
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            chooser_focus,
+            "the still-open chooser keeps focus"
+        );
+        assert_ne!(focused_node(), buffer_of(&state, "p1").host.get());
+    }
+
+    #[test]
+    fn save_and_close_flush_an_uncommitted_title_draft() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first"), ("p2", "Beta", "second")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        p1.title_draft.set("New".to_owned());
+        state.save_active();
+        ui.update();
+        assert_eq!(
+            source.title_updates.borrow().as_slice(),
+            &[("p1".to_owned(), 1, "New".to_owned())]
+        );
+        assert_eq!(state.tabs.get_untracked()[0].title, "New");
+
+        state.open("p2", "Beta", "page", true);
+        ui.update();
+        let p2 = buffer_of(&state, "p2");
+        p2.title_draft.set("Renamed".to_owned());
+        state.close_tab(1);
+        ui.update();
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        assert_eq!(
+            source.title_updates.borrow().last(),
+            Some(&("p2".to_owned(), 1, "Renamed".to_owned()))
+        );
+    }
+
+    #[test]
+    fn refresh_summaries_updates_a_clean_open_tab_body_but_keeps_a_draft() {
+        let source = FakeSource::new(&[("p1", "Alpha", "old body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        source.external_save("p1", "external body");
+        state.refresh_summaries();
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "external body");
+        assert_eq!(buffer.rev.get(), 2);
+
+        source.external_save("p1", "newer external");
+        buffer.text.set("draft".to_owned());
+        state.on_buffer_change("p1", "draft");
+        state.refresh_summaries();
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "draft");
+    }
+
+    #[test]
+    fn saving_updates_the_summary_excerpt_and_revision_and_keeps_counts() {
+        let source = FakeSource::new(&[("p1", "Alpha", "old")]);
+        let base = source.summary("p1");
+        let linked = |id: &str| Summary {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            ..base.clone()
+        };
+        source.set_links(
+            "p1",
+            Links {
+                outgoing: vec![linked("o1"), linked("o2"), linked("o3")],
+                backlinks: vec![linked("i1"), linked("i2"), linked("i3"), linked("i4")],
+                ..Links::default()
+            },
+        );
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.text.set("fresh body text".to_owned());
+        state.on_buffer_change("p1", "fresh body text");
+        state.save_active();
+        ui.update();
+        let summary = state
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == "p1")
+            .expect("summary");
+        assert_eq!(summary.rev, 2);
+        assert!(summary.excerpt.contains("fresh body text"));
+        assert_eq!(summary.outgoing_count, Some(3));
+        assert_eq!(summary.backlinks_count, Some(4));
+    }
+
+    #[test]
+    fn an_embed_occurrence_survives_an_edit_above_and_is_pruned_when_removed() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n\n![[id:p2]]\n"),
+            ("p2", "Two", "body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        let p2 = buffer_of(&state, "p2");
+        let keys_before: Vec<String> = p2.embed_views.borrow().keys().cloned().collect();
+        assert_eq!(keys_before.len(), 2);
+
+        p1.editor.select(0, 0);
+        ui.update();
+        type_text(&mut ui, "X");
+        ui.update();
+        let keys_after: Vec<String> = p2.embed_views.borrow().keys().cloned().collect();
+        assert_eq!(
+            keys_after, keys_before,
+            "editing above keeps the occurrences"
+        );
+
+        p1.text.set("intro\n\n![[id:p2]]\n".to_owned());
+        state.on_buffer_change("p1", "intro\n\n![[id:p2]]\n");
+        ui.update();
+        assert_eq!(
+            p2.embed_views.borrow().len(),
+            1,
+            "a removed occurrence's view handles are pruned"
+        );
+    }
+
+    #[test]
+    fn a_title_error_does_not_rebuild_the_title_input() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let input = find_edit_node("Alpha").expect("title input");
+        with_doc(|document| document.pending_focus = Some(Some(input)));
+        ui.update();
+        buffer
+            .title_error
+            .set(Some("タイトルを変更できません".to_owned()));
+        ui.update();
+        assert_eq!(find_edit_node("Alpha"), Some(input));
+        assert_eq!(focused_node(), Some(input));
+    }
+
+    #[test]
+    fn closing_a_modal_returns_focus_to_the_embed_editor() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p2 = buffer_of(&state, "p2");
+        let view = embed_view_of(&p2);
+        view.host.focus();
+        ui.update();
+        assert_eq!(focused_node(), view.host.get());
+
+        shortcut(&mut ui, "k");
+        ui.update();
+        assert!(state.palette_open.get_untracked());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            view.host.get(),
+            "focus returns to the embed occurrence, not the tab body"
+        );
+    }
+
+    #[test]
+    fn a_body_and_title_conflict_overwrites_the_title_even_when_unchanged() {
+        let source = FakeSource::new(&[("p1", "Old", "old body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.text.set("local draft".to_owned());
+        state.on_buffer_change("p1", "local draft");
+        source.external_save("p1", "server body");
+        *source.conflict_fields.borrow_mut() = vec!["body", "title"];
+        source.conflict_save.set(true);
+        state.save_document("p1");
+        ui.update();
+        assert!(buffer.conflict.get_untracked().is_some());
+
+        source.conflict_save.set(false);
+        state.resume_save("p1");
+        ui.update();
+        assert_eq!(buffer.conflict.get_untracked(), None);
+        assert_eq!(
+            source.title_updates.borrow().as_slice(),
+            &[("p1".to_owned(), 3, "Old".to_owned())],
+            "the title is written even when its draft equals the committed title"
+        );
+    }
+
+    #[test]
+    fn link_titles_ignore_snippets_and_attachments() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let base = source.summary("p1");
+        source.summaries.borrow_mut().push(Summary {
+            id: "s1".to_owned(),
+            content_type: "snippet".to_owned(),
+            title: "SnippetTitle".to_owned(),
+            aliases: vec!["SnippetAlias".to_owned()],
+            ..base
+        });
+        let state = FolioState::new(source.clone(), true);
+        assert!(state.titles.borrow().contains("One"));
+        assert!(!state.titles.borrow().contains("SnippetTitle"));
+        assert!(!state.titles.borrow().contains("SnippetAlias"));
+    }
+
+    #[test]
+    fn new_page_rebuilds_the_known_titles() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        state.new_page();
+        ui.update();
+        assert!(
+            state.titles.borrow().contains("無題のページ"),
+            "the new page's title is immediately known to link decoration"
+        );
+    }
+
+    #[test]
+    fn shift_click_on_an_unresolved_link_creates_nothing() {
+        let source = FakeSource::new(&[("p1", "One", "[[Missing]]")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        click_editor_text(
+            &mut ui,
+            &state,
+            "p1",
+            0,
+            "Missing",
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        assert_eq!(
+            source.summaries.borrow().len(),
+            1,
+            "a deferred gesture has no side effects"
+        );
+        assert!(state.chooser.get_untracked().is_none());
+    }
+
+    #[test]
+    fn go_history_to_a_tab_already_open_still_advances_the_source_history_index() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "one"),
+            ("p2", "Two", "two"),
+            ("p3", "Three", "three"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        state.open("p2", "Two", "page", false);
+        state.open("p3", "Three", "page", false);
+        state.open("p2", "Two", "page", true);
+        state.switch_tab(0);
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p3"));
+        assert_eq!(state.tabs.get_untracked()[0].history_index, 2);
+
+        state.go_history(0, 1);
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+        assert_eq!(
+            state.tabs.get_untracked()[0].history_index,
+            1,
+            "the tab the user came from advances its history index"
+        );
+    }
+
+    #[test]
+    fn a_failed_metadata_refresh_syncs_the_connection_status() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let _ui = mount(state.clone());
+        source.fail_load.set(true);
+        state.refresh_buffer_meta("p1");
+        assert_eq!(state.status.get_untracked(), Source::Offline);
+    }
+
+    #[test]
+    fn a_fragment_link_scrolls_to_the_named_heading() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Two#Sec]]"),
+            ("p2", "Two", "# Top\n\ntext\n\n# Sec\n\nend"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        click_editor_text(&mut ui, &state, "p1", 0, "Two#Sec", Modifiers::default());
+        ui.update();
+        let p2 = buffer_of(&state, "p2");
+        let focus = p2.editor.with(|editor| editor.focus).expect("editor");
+        assert_eq!(
+            focus, 13,
+            "the caret lands on the start of the `# Sec` heading line"
+        );
+    }
+
+    #[test]
+    fn modal_keys_work_even_when_focus_fell_outside_the_palette() {
+        let source = FakeSource::new(&[("p1", "One", "body"), ("p2", "Two", "other")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        state.open_palette();
+        ui.update();
+        assert!(state.palette_items.get_untracked().len() > 1);
+        buffer_of(&state, "p1").host.focus();
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            state.palette_input.get(),
+            "a key brings focus back into the open modal"
+        );
+    }
+
+    #[test]
+    fn an_attachment_with_a_mismatched_binding_does_not_render() {
+        let source = FakeSource::new(&[("p1", "One", "![[id:att-1]]\n")]);
+        source.add_attachment("att-1", "pic.png", "image/png", Some(&tiny_png(4, 3)));
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            let page = &mut workspaces.get_mut("att-1").expect("attachment").page;
+            let binding = page
+                .attributes
+                .iter_mut()
+                .find(|attribute| attribute.namespace == "attachment" && attribute.key == "binding")
+                .expect("binding attribute");
+            binding.value = json!("00".repeat(32));
+        }
+        let state = FolioState::new(source.clone(), true);
+        let _ui = mount(state.clone());
+        assert!(
+            find_image_node().is_none(),
+            "bytes whose binding does not match the Content are rejected"
+        );
     }
 }

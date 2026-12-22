@@ -336,13 +336,49 @@ pub(crate) fn socket_path() -> String {
     std::env::var("WIKI_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET.to_owned())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+
+/// Domain-separated proof that a Content references these attachment bytes
+/// (mirrors the wiki server's `attachments::binding`).
+pub(crate) fn attachment_binding(content_id: &str, bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"harmion/original-reference/v1\0");
+    let raw_id =
+        if content_id.len() == 64 && content_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            content_id
+                .as_bytes()
+                .chunks(2)
+                .map(|pair| {
+                    let hi = (pair[0] as char).to_digit(16).unwrap_or(0) as u8;
+                    let lo = (pair[1] as char).to_digit(16).unwrap_or(0) as u8;
+                    (hi << 4) | lo
+                })
+                .collect::<Vec<u8>>()
+        } else {
+            content_id.as_bytes().to_vec()
+        };
+    digest.update(&raw_id);
+    digest.update(bytes);
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// How many verified attachment originals the GUI keeps in memory. Each is at
+/// most `MAX_ATTACHMENT_BYTES`, so the cache stays bounded.
+const MAX_ATTACHMENT_CACHE_ENTRIES: usize = 8;
+
+/// One verified original keyed by `(ContentId, SHA-256)` with its LRU stamp.
+type AttachmentCache = BTreeMap<(String, String), (u64, Vec<u8>)>;
 
 /// One field a revision conflict covers, in the server's vocabulary
 /// (`body` | `title` | `tags` | `aliases`). A field this build does not know is
@@ -734,10 +770,13 @@ pub(crate) trait WikiSource {
 pub(crate) struct LocalSource {
     snapshot: bool,
     cache: RefCell<CacheFile>,
-    /// Attachment originals already fetched in this process, keyed by their
-    /// verified SHA-256. The server owns the durable CAS; the GUI verifies the
-    /// bytes against the Content's hash before caching them.
-    attachment_cache: RefCell<BTreeMap<String, Vec<u8>>>,
+    /// Attachment originals already fetched in this process, keyed by
+    /// `(ContentId, verified SHA-256)` and used as an LRU so a hit never serves
+    /// another Content's bytes and the cache stays bounded. The server owns the
+    /// durable CAS; the GUI verifies the bytes against the Content's hash
+    /// before caching them.
+    attachment_cache: RefCell<AttachmentCache>,
+    attachment_clock: Cell<u64>,
     socket: String,
     status: Cell<Source>,
     boot_error: RefCell<Option<String>>,
@@ -771,9 +810,36 @@ impl LocalSource {
             snapshot,
             cache: RefCell::new(cached),
             attachment_cache: RefCell::new(BTreeMap::new()),
+            attachment_clock: Cell::new(0),
             socket,
             status: Cell::new(status),
             boot_error: RefCell::new(boot_error),
+        }
+    }
+
+    fn attachment_clock_tick(&self) -> u64 {
+        let next = self.attachment_clock.get().wrapping_add(1);
+        self.attachment_clock.set(next);
+        next
+    }
+
+    /// Stores one verified original under `(id, hash)` and evicts the least
+    /// recently used entry when the cache exceeds its bound.
+    fn cache_attachment(&self, id: &str, hash: &str, bytes: &[u8]) {
+        let tick = self.attachment_clock_tick();
+        let mut cache = self.attachment_cache.borrow_mut();
+        cache.insert((id.to_owned(), hash.to_owned()), (tick, bytes.to_vec()));
+        while cache.len() > MAX_ATTACHMENT_CACHE_ENTRIES {
+            let oldest = cache
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    cache.remove(&key);
+                }
+                None => break,
+            }
         }
     }
 
@@ -1054,16 +1120,24 @@ impl WikiSource for LocalSource {
         if let Some(hash) = attribute_string(&content.attributes, "attachment", "hash")
             && sha256_hex(bytes) == hash
         {
-            self.attachment_cache
-                .borrow_mut()
-                .insert(hash, bytes.to_vec());
+            self.cache_attachment(&content.id, &hash, bytes);
         }
         self.remember(&content);
         Ok(content)
     }
 
     fn attachment_get(&self, id: &str, hash: &str) -> Result<Vec<u8>, String> {
-        if let Some(bytes) = self.attachment_cache.borrow().get(hash).cloned() {
+        let key = (id.to_owned(), hash.to_owned());
+        let tick = self.attachment_clock_tick();
+        let hit = self
+            .attachment_cache
+            .borrow_mut()
+            .get_mut(&key)
+            .map(|(stamp, bytes)| {
+                *stamp = tick;
+                bytes.clone()
+            });
+        if let Some(bytes) = hit {
             return Ok(bytes);
         }
         let value = match rpc_detailed_at(&self.socket, "attachment_get", json!({ "id": id })) {
@@ -1084,9 +1158,7 @@ impl WikiSource for LocalSource {
         if sha256_hex(&bytes) != hash {
             return Err("添付の hash が一致しません".to_owned());
         }
-        self.attachment_cache
-            .borrow_mut()
-            .insert(hash.to_owned(), bytes.clone());
+        self.cache_attachment(id, hash, &bytes);
         Ok(bytes)
     }
 
@@ -1436,6 +1508,7 @@ mod tests {
             snapshot: false,
             cache: RefCell::new(CacheFile::default()),
             attachment_cache: RefCell::new(BTreeMap::new()),
+            attachment_clock: Cell::new(0),
             socket: socket.to_owned(),
             status: Cell::new(Source::Server),
             boot_error: RefCell::new(None),
@@ -1485,5 +1558,56 @@ mod tests {
         assert_eq!(interpreter_depth(""), None);
         assert_eq!(interpreter_depth("a: depth"), None);
         assert_eq!(interpreter_depth("depth: x"), None);
+    }
+
+    #[test]
+    fn attachment_cache_is_keyed_by_id_and_hash_and_bounded() {
+        let source = test_local_source("unused");
+        let data = b"attachment bytes";
+        let hash = sha256_hex(data);
+        source.cache_attachment("att-1", &hash, data);
+        assert!(
+            source
+                .attachment_cache
+                .borrow()
+                .contains_key(&("att-1".to_owned(), hash.clone())),
+            "the cache key includes the ContentId"
+        );
+        assert!(
+            !source
+                .attachment_cache
+                .borrow()
+                .contains_key(&("att-2".to_owned(), hash.clone())),
+            "the same hash under another ContentId is a different entry"
+        );
+        for index in 0..(MAX_ATTACHMENT_CACHE_ENTRIES + 3) {
+            source.cache_attachment(&format!("att-{index}"), &hash, data);
+        }
+        let cache = source.attachment_cache.borrow();
+        assert_eq!(cache.len(), MAX_ATTACHMENT_CACHE_ENTRIES);
+        assert!(
+            !cache.contains_key(&("att-1".to_owned(), hash.clone())),
+            "the least recently used entry is evicted"
+        );
+        assert!(cache.contains_key(&(
+            format!("att-{}", MAX_ATTACHMENT_CACHE_ENTRIES + 2),
+            hash.clone()
+        )));
+    }
+
+    #[test]
+    fn attachment_binding_depends_on_both_id_and_bytes() {
+        assert_ne!(
+            attachment_binding("att-1", b"bytes"),
+            attachment_binding("att-2", b"bytes")
+        );
+        assert_ne!(
+            attachment_binding("att-1", b"bytes"),
+            attachment_binding("att-1", b"other")
+        );
+        assert_eq!(
+            attachment_binding("att-1", b"bytes"),
+            attachment_binding("att-1", b"bytes")
+        );
     }
 }
