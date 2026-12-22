@@ -4,7 +4,11 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let mut generated = String::new();
-    for (name, variable) in [("SANS", "WIKI_SANS_FONT"), ("MONO", "WIKI_MONO_FONT")] {
+    for (name, variable) in [
+        ("SANS", "WIKI_SANS_FONT"),
+        ("SANS_SEMIBOLD", "WIKI_SANS_SEMIBOLD_FONT"),
+        ("MONO", "WIKI_MONO_FONT"),
+    ] {
         println!("cargo:rerun-if-env-changed={variable}");
         let path = env::var(variable)
             .ok()

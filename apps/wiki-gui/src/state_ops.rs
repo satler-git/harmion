@@ -191,6 +191,7 @@ impl AppState {
             excerpt: "# 無題のページ".to_owned(),
             outgoing_count: Some(0),
             backlinks_count: Some(0),
+            thumbnail: None,
             refs: 0,
         };
         self.summaries.update(|items| {

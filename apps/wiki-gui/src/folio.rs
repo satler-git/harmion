@@ -3033,6 +3033,13 @@ impl FolioState {
                             if results.is_empty() && !settings && exact_page.is_none() {
                                 notice = Some("見つかりません".to_owned());
                             }
+                            let needle_lower = needle.to_lowercase();
+                            let mut results = results;
+                            results.sort_by_key(|summary| {
+                                let title_match =
+                                    summary.title.to_lowercase().contains(&needle_lower);
+                                if title_match { 0 } else { 1 }
+                            });
                             for summary in results {
                                 if !seen_ids.insert(summary.id.clone()) {
                                     continue;
@@ -4214,6 +4221,19 @@ fn top_bar(state: &FolioState) -> Div {
         }
         row
     });
+    let add_state = state.clone();
+    let add = dyn_view(move || {
+        if add_state.tabs.get().len() > 1 {
+            icon_button(icons::ADD, true, {
+                let state = add_state.clone();
+                move || state.new_page()
+            })
+            .node_ref(add_state.add_button)
+            .into_view()
+        } else {
+            div().into_view()
+        }
+    });
     let tab_items = state.clone();
     let tabs = div()
         .flex()
@@ -4237,20 +4257,8 @@ fn top_bar(state: &FolioState) -> Div {
                 let state = state.clone();
                 move |id: String| tab_entry(&state, &id)
             },
-        ));
-    let add_state = state.clone();
-    let add = dyn_view(move || {
-        if add_state.tabs.get().len() > 1 {
-            icon_button(icons::ADD, true, {
-                let state = add_state.clone();
-                move || state.new_page()
-            })
-            .node_ref(add_state.add_button)
-            .into_view()
-        } else {
-            div().into_view()
-        }
-    });
+        ))
+        .child(add);
     let notice_state = state.clone();
     let notices = dyn_view(move || {
         let refresh = notice_state.refresh_error.get();
@@ -4301,7 +4309,6 @@ fn top_bar(state: &FolioState) -> Div {
         .on_hover(move |inside| hover_changed(&hover_state, inside))
         .child(nav)
         .child(tabs)
-        .child(add)
         .child(notices)
 }
 
@@ -4653,8 +4660,12 @@ fn page_card(summary: &Summary) -> PageCard {
         id: summary.id.clone(),
         title: summary.title.clone(),
         excerpt: summary.excerpt.clone(),
-        // No image pipeline yet; cards with images are not known here.
-        image: None,
+        image: summary
+            .thumbnail
+            .as_ref()
+            .map(|id| crate::folio_cards::CardImage {
+                id: Some(id.clone()),
+            }),
     }
 }
 
@@ -4768,7 +4779,7 @@ fn home_header_inner(state: &FolioState) -> Div {
         .child(home_sort_button(
             state,
             HomeSort::Linked,
-            icons::LINK_2,
+            icons::LINK,
             "リンクが多い順",
         ))
         .child(home_sort_button(
@@ -4795,13 +4806,13 @@ fn home_header_inner(state: &FolioState) -> Div {
                 .justify_center()
                 .cursor(CursorIcon::Pointer)
                 .hover(|style| style.bg(SURFACE_HOVER))
-                .access(|access| access.role(Role::Button).label("今日のデイリー"))
+                .access(|access| access.role(Role::Button).label("定期ノート"))
                 .on_click(move |_| {
                     period_state.refresh_today();
                     let date = iso_date(period_state.today.get_untracked());
                     period_state.open_daily_page(&date, LinkGesture::Current);
                 })
-                .child(icon(icons::CALENDAR_TODAY, 15.0_f32).text_color(TEXT_MUTED)),
+                .child(icon(icons::SCHEDULE, 15.0_f32).text_color(TEXT_MUTED)),
         )
         .child(
             div()
@@ -6321,43 +6332,6 @@ fn info_view(state: &FolioState) -> View {
             return div().into_view();
         };
         let info = buffer.info.get();
-        let summary = content_state
-            .summaries
-            .get()
-            .into_iter()
-            .find(|summary| summary.id == id);
-        let created = if info.created.trim().is_empty() {
-            "—".to_owned()
-        } else {
-            info.created.clone()
-        };
-        let updated = if info.updated.trim().is_empty() {
-            "—".to_owned()
-        } else {
-            info.updated.clone()
-        };
-        let tags = if info.tags.trim().is_empty() {
-            summary
-                .as_ref()
-                .map(|summary| summary.tags.join(", "))
-                .unwrap_or_default()
-        } else {
-            info.tags.clone()
-        };
-        let tags = if tags.trim().is_empty() {
-            "—".to_owned()
-        } else {
-            tags
-        };
-        let aliases = summary
-            .as_ref()
-            .map(|summary| summary.aliases.join(", "))
-            .unwrap_or_default();
-        let kind = summary
-            .as_ref()
-            .map(Summary::kind_label)
-            .filter(|kind| !kind.is_empty())
-            .unwrap_or_else(|| "page".to_owned());
         let properties: Vec<_> = info
             .attributes
             .iter()
@@ -6387,17 +6361,7 @@ fn info_view(state: &FolioState) -> View {
                     )),
             );
         }
-        // The Elyx inspector puts updated/created directly under the
-        // properties and keeps the delete entry at the bottom right.
-        rows = rows
-            .child(info_field("更新", &updated))
-            .child(info_field("作成", &created))
-            .child(info_field("語数", &info.word_count.to_string()))
-            .child(info_field("タグ", &tags));
-        if !aliases.trim().is_empty() {
-            rows = rows.child(info_field("別名", &aliases));
-        }
-        rows.child(info_field("種類", &kind)).into_view()
+        rows.into_view()
     });
     let close_button = div()
         .size(28.0_f32)
@@ -6465,11 +6429,42 @@ fn info_view(state: &FolioState) -> View {
                 .text_size(12.0_f32)
                 .text_color(DANGER),
         );
-    let delete_row = div()
+    let meta_state = state.clone();
+    let meta = dyn_view(move || {
+        let Some(id) = meta_state.active_id() else {
+            return div().into_view();
+        };
+        let Some(buffer) = meta_state.buffer(&id) else {
+            return div().into_view();
+        };
+        let info = buffer.info.get();
+        let updated = if info.updated.trim().is_empty() {
+            "—".to_owned()
+        } else {
+            info.updated.clone()
+        };
+        let created = if info.created.trim().is_empty() {
+            "—".to_owned()
+        } else {
+            info.created.clone()
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(14.0_f32)
+            .child(info_meta_item(icons::ACCESS_TIME, "更新", &updated))
+            .child(info_meta_item(icons::CALENDAR_MONTH, "作成", &created))
+            .into_view()
+    });
+    let footer = div()
         .w_full()
         .flex()
         .flex_row()
-        .justify_end()
+        .items_center()
+        .justify_between()
+        .gap(12.0_f32)
+        .child(meta)
         .child(delete_action);
     let panel = div()
         .w(520.0_f32)
@@ -6483,7 +6478,7 @@ fn info_view(state: &FolioState) -> View {
         .on_click(|event| event.stop_propagation())
         .child(header)
         .child(content)
-        .child(delete_row);
+        .child(footer);
     let view = div()
         .absolute()
         .left(0.0_f32)
@@ -6491,8 +6486,9 @@ fn info_view(state: &FolioState) -> View {
         .top(0.0_f32)
         .bottom(0.0_f32)
         .flex()
-        .items_center()
+        .items_start()
         .justify_center()
+        .pt(180.0_f32)
         .bg(SCRIM)
         .node_ref(overlay)
         .focusable()
@@ -6516,6 +6512,25 @@ fn info_view(state: &FolioState) -> View {
         .into_view();
     overlay.focus();
     view
+}
+
+fn info_meta_item(
+    icon_glyph: &'static anti_webui_symbols_outlined::Symbol,
+    label: &str,
+    value: &str,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(6.0_f32)
+        .child(icon(icon_glyph, 13.0_f32).text_color(TEXT_MUTED))
+        .child(
+            text(format!("{label} {value}"))
+                .font_family(sans())
+                .text_size(12.0_f32)
+                .text_color(TEXT_MUTED),
+        )
 }
 
 fn info_field(label: &str, value: &str) -> Div {
@@ -7147,7 +7162,7 @@ fn calendar_view(state: &FolioState) -> View {
             today_state.calendar_month.set(first_of_month(today));
             today_state.calendar_selected.set(today);
         })
-        .child(icon(icons::TODAY, 15.0_f32).text_color(TEXT_MUTED));
+        .child(icon(icons::SCHEDULE, 15.0_f32).text_color(TEXT_MUTED));
     let header = div()
         .w_full()
         .h(32.0_f32)
@@ -10265,7 +10280,7 @@ mod tests {
                 )
             })
         };
-        let period = action_button(&icons::CALENDAR_TODAY.ch.to_string());
+        let period = action_button(&icons::SCHEDULE.ch.to_string());
         let new_page = action_button(&icons::ADD.ch.to_string());
         let palette = action_button(&icons::SEARCH.ch.to_string());
         for (name, (_, width, height)) in [
@@ -12166,14 +12181,6 @@ mod tests {
             "2026-10-02",
             "更新",
             "2026-12-21 14:31",
-            "語数",
-            "42",
-            "タグ",
-            "家計, ledger",
-            "別名",
-            "別名A",
-            "種類",
-            "note",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in {text:?}");
         }
@@ -12226,7 +12233,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_i_toggles_and_scrim_click_closes_with_summary_tag_fallback() {
+    fn ctrl_i_toggles_and_scrim_click_closes() {
         let source = FakeSource::new(&[("p1", "Alpha", "body")]);
         {
             let mut summaries = source.summaries.borrow_mut();
@@ -12242,10 +12249,9 @@ mod tests {
         shortcut(&mut ui, "i");
         ui.update();
         assert!(state.info_open.get_untracked());
-        assert!(visible_text().contains("fallback-tag"));
         assert!(
-            !visible_text().contains("別名"),
-            "an empty alias list is omitted"
+            !visible_text().contains("fallback-tag"),
+            "tags are not part of the inspector"
         );
         shortcut(&mut ui, "i");
         ui.update();
@@ -12839,7 +12845,7 @@ mod tests {
         state.close_tab_by_id("p-home");
         ui.update();
 
-        click_icon_button(&mut ui, &icons::LINK_2.ch.to_string());
+        click_icon_button(&mut ui, &icons::LINK.ch.to_string());
         ui.update();
         let text = visible_text();
         let expected = [
@@ -12917,7 +12923,7 @@ mod tests {
         );
         assert!(!text.contains("更新順"), "sort buttons carry no labels");
 
-        click_icon_button(&mut ui, &icons::LINK_2.ch.to_string());
+        click_icon_button(&mut ui, &icons::LINK.ch.to_string());
         ui.update();
         let text = visible_text();
         assert_eq!(
@@ -13172,7 +13178,7 @@ mod tests {
         state.close_tab_by_id("p1");
         ui.update();
 
-        click_icon_button(&mut ui, &icons::CALENDAR_TODAY.ch.to_string());
+        click_icon_button(&mut ui, &icons::SCHEDULE.ch.to_string());
         let today = iso_date(state.today.get_untracked());
         let active = state.active_id().expect("active page");
         let tabs = state.tabs.get_untracked();
@@ -13632,7 +13638,7 @@ mod tests {
             state.calendar_month.get_untracked(),
             Date::from_calendar_date(2026, Month::November, 1).expect("date")
         );
-        click_icon_button(&mut ui, &icons::TODAY.ch.to_string());
+        click_icon_button(&mut ui, &icons::SCHEDULE.ch.to_string());
         assert_eq!(state.calendar_month.get_untracked(), first_of_month(today));
         assert_eq!(state.calendar_selected.get_untracked(), today);
 
@@ -14999,7 +15005,7 @@ mod tests {
         let table = with_doc(|document| {
             let mut id = cell;
             loop {
-                if document.nodes[id].computed.background == HAIRLINE {
+                if document.nodes[id].computed.background == BG {
                     return document.window_rect(id).expect("laid out");
                 }
                 id = document.nodes[id]
@@ -15500,7 +15506,7 @@ mod tests {
         let table = with_doc(|document| {
             let mut id = cell;
             loop {
-                if document.nodes[id].computed.background == HAIRLINE {
+                if document.nodes[id].computed.background == BG {
                     return document.window_rect(id).expect("laid out");
                 }
                 id = document.nodes[id]

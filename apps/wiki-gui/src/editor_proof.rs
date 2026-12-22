@@ -894,6 +894,17 @@ fn list_dot_view(metrics: ListMetrics) -> View {
         .into_view()
 }
 
+/// Fixed-width indentation for a nested list line, so the proportional body
+/// font's narrow spaces do not collapse the hierarchy.
+fn indent_view(width: f32, metrics: ListMetrics) -> View {
+    div()
+        .w(width)
+        .h(metrics.line_height)
+        .flex_none()
+        .mb(-metrics.descent())
+        .into_view()
+}
+
 /// A GFM task checkbox on an inactive line. Clicking toggles the source as one
 /// undoable edit without moving the caret; the click listener also stops the
 /// editor from placing the caret on the widget.
@@ -904,20 +915,27 @@ fn task_checkbox_view(
     metrics: ListMetrics,
 ) -> View {
     let mut root = div()
+        .w(26.0_f32)
+        .h(16.0_f32)
+        .flex()
+        .items_center()
+        .justify_start()
+        .mb(metrics.centered_margin(16.0))
+        .cursor(CursorIcon::Pointer);
+    let mut box_view = div()
         .size(16.0_f32)
         .flex()
         .items_center()
         .justify_center()
-        .rounded(4.0_f32)
-        .mb(metrics.centered_margin(16.0))
-        .cursor(CursorIcon::Pointer);
+        .rounded(4.0_f32);
     if checked {
-        root = root
+        box_view = box_view
             .bg(ACCENT)
             .child(icon(icons::CHECK, 11.0_f32).text_color(BG));
     } else {
-        root = root.border(1.5_f32).border_color(HAIRLINE_STRONG);
+        box_view = box_view.border(1.5_f32).border_color(HAIRLINE_STRONG);
     }
+    root = root.child(box_view);
     root.on_click(move |_| {
         let Some((text, anchor, focus)) = editor.with(|e| (e.text.to_string(), e.anchor, e.focus))
         else {
@@ -1343,6 +1361,20 @@ fn decorate_rows(
                                 Rc::new(Style::default().text_color(TEXT_FAINT)),
                             ));
                         } else {
+                            if start > 0 {
+                                let indent = line[..start]
+                                    .bytes()
+                                    .take_while(|byte| *byte == b' ' || *byte == b'\t')
+                                    .count();
+                                let levels = (indent / 2).max(1) as f32;
+                                let key = hash_of(&format!("indent {first}"));
+                                look.replace.push((
+                                    0..start,
+                                    Some(Widget::new(key, move || {
+                                        indent_view(levels * 33.0, metrics)
+                                    })),
+                                ));
+                            }
                             let key = hash_of(&format!(
                                 "task {first} {} {}",
                                 task.checked, task.marker_start
@@ -1395,6 +1427,20 @@ fn decorate_rows(
                                     Rc::new(Style::default().text_color(TEXT_FAINT)),
                                 ));
                             } else {
+                                if start > 0 {
+                                    let indent = line[..start]
+                                        .bytes()
+                                        .take_while(|byte| *byte == b' ' || *byte == b'\t')
+                                        .count();
+                                    let levels = (indent / 2).max(1) as f32;
+                                    let key = hash_of(&format!("indent {first}"));
+                                    look.replace.push((
+                                        0..start,
+                                        Some(Widget::new(key, move || {
+                                            indent_view(levels * 33.0, metrics)
+                                        })),
+                                    ));
+                                }
                                 match marker {
                                     ListMarker::Bullet(_) => {
                                         let key = hash_of(&format!("list {first} dot"));
@@ -1699,7 +1745,8 @@ fn code_line_view(line: &str, language: &str, mono: &str) -> RichText {
         .into_iter()
         .map(|token| {
             let color = match token.class {
-                highlight::Class::Keyword | highlight::Class::Key => SYNTAX_KEY,
+                highlight::Class::Keyword => TEXT_MUTED,
+                highlight::Class::Key | highlight::Class::Func => SYNTAX_KEY,
                 highlight::Class::String => SYNTAX_STRING,
                 highlight::Class::Number | highlight::Class::Amount | highlight::Class::Bool => {
                     SYNTAX_NUMBER
@@ -1725,7 +1772,6 @@ fn code_block_widget(
     let key = hash_of(&format!("code {start}"));
     let mono = mono.to_owned();
     Widget::new(key, move || {
-        let hovered = signal(false);
         let lines: Vec<&str> = code.text.lines().collect();
         let digits = lines.len().max(1).to_string().len();
         let number_width = (digits as f32 * 7.5_f32).max(12.0_f32);
@@ -1785,8 +1831,7 @@ fn code_block_widget(
                 .flex_col()
                 .rounded(10.0_f32)
                 .bg(CODE_BG)
-                .overflow_hidden()
-                .on_hover(move |inside| hovered.set(inside)),
+                .overflow_hidden(),
             breakout,
         )
         .child(
@@ -1808,7 +1853,7 @@ fn code_block_widget(
                     .text_size(11.0_f32)
                     .text_color(TEXT_FAINT),
             )
-            .child(show(move || hovered.get(), copy_button)),
+            .child(copy_button()),
         )
         .child(rows)
         .into_view()
@@ -3674,10 +3719,17 @@ fn table_widget(
     let key = hash_of(&format!("table {start}"));
     Widget::new(key, move || {
         cells.borrow_mut().clear();
-        let mut grid = breakout_root(div().flex().flex_col().gap(1.0_f32).bg(HAIRLINE), breakout);
+        let mut grid = breakout_root(div().flex().flex_col().bg(BG), breakout);
         let mut index = 0usize;
         for (row_index, row) in table.rows.iter().enumerate() {
-            let mut row_div = div().flex().flex_row().w_full().gap(1.0_f32);
+            let mut row_div = div().flex().flex_row().w_full();
+            if row_index > 0 {
+                row_div = row_div.dyn_style(|mut style| {
+                    style.border_top_width = Some(1.0);
+                    style.border_color = Some(HAIRLINE);
+                    style
+                });
+            }
             let last = row.cells.len().saturating_sub(1);
             for (cell_index, cell) in row.cells.iter().enumerate() {
                 row_div = row_div.child(cell_field(
@@ -3751,7 +3803,11 @@ fn cell_field(
         .w_full()
         .px(12.0_f32)
         .py(8.0_f32)
-        .bg(if header { SURFACE_RAISED } else { SURFACE })
+        .bg(if header {
+            SURFACE_RAISED
+        } else {
+            Color::TRANSPARENT
+        })
         .text_color(TEXT_MUTED)
         .text_size(13.0_f32)
         .focused(|style| style.text_color(TEXT))
@@ -3782,7 +3838,11 @@ fn cell_field(
     let view = div()
         .flex_1()
         .min_w(0.0_f32)
-        .bg(if header { SURFACE_RAISED } else { SURFACE })
+        .bg(if header {
+            SURFACE_RAISED
+        } else {
+            Color::TRANSPARENT
+        })
         .child(field)
         .into_view();
     focus.register(key, reference);
@@ -4745,7 +4805,7 @@ mod tests {
     }
 
     #[test]
-    fn code_block_copy_button_is_hover_only_and_copies_the_body() {
+    fn code_block_copy_button_is_always_visible_and_copies_the_body() {
         let proof = Proof::new();
         let source = "intro\n\n```rust\nfn main() {}\nlet x = 1;\n```\n\nafter\n";
         proof.source.set(source.to_owned());
@@ -4755,13 +4815,8 @@ mod tests {
         ui.update();
 
         let copy_icon = icons::CONTENT_COPY.ch.to_string();
-        assert!(
-            find_text_node(&proof, &copy_icon).is_none(),
-            "the copy button is hidden without hover"
-        );
-        let block = row_rect(&proof, 2);
-        hover_at(&mut ui, at(block, 0.25, 0.8));
-        let icon_node = find_text_node(&proof, &copy_icon).expect("copy icon appears on hover");
+        let icon_node =
+            find_text_node(&proof, &copy_icon).expect("copy icon is visible without hover");
         let button_rect = with_doc(|d| {
             let mut id = icon_node;
             while d.nodes[id].listeners.click.is_none() {
@@ -4770,7 +4825,6 @@ mod tests {
             d.window_rect(id).expect("copy button laid out")
         });
         let point = at(button_rect, 0.5, 0.5);
-        hover_at(&mut ui, point);
         ui.take_requests();
         click(&mut ui, point, 10);
 
@@ -4793,8 +4847,8 @@ mod tests {
 
         leave(&mut ui);
         assert!(
-            find_text_node(&proof, &copy_icon).is_none(),
-            "the copy button hides when the pointer leaves"
+            find_text_node(&proof, &copy_icon).is_some(),
+            "the copy button stays visible when the pointer leaves"
         );
     }
 
@@ -6135,8 +6189,8 @@ mod tests {
         ui.update();
         let rows = displayed_rows(&proof);
         assert_eq!(rows[1], "parent");
-        assert_eq!(rows[2], "  child1");
-        assert_eq!(rows[3], "  child2");
+        assert_eq!(rows[2], "child1");
+        assert_eq!(rows[3], "child2");
         assert_eq!(rows[4], "sibling");
 
         let chevron = row_clickable_rect(&proof, 1).expect("fold chevron is clickable");

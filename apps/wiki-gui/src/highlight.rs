@@ -215,6 +215,24 @@ fn rust(line: &str) -> Vec<Token> {
                 Class::Keyword
             } else if matches!(word, "true" | "false") {
                 Class::Bool
+            } else if after.starts_with("::") {
+                // A module path such as `hledger::parse` is one highlighted
+                // call, as the editor mockup shows it.
+                let mut path_end = end;
+                while line[path_end..].starts_with("::") {
+                    let rest = &line[path_end + 2..];
+                    let len = rest
+                        .bytes()
+                        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                        .count();
+                    if len == 0 {
+                        break;
+                    }
+                    path_end += 2 + len;
+                }
+                tokens.push(Token::new(&line[index..path_end], Class::Func));
+                index = path_end;
+                continue;
             } else if after.starts_with('!') || (after.starts_with('(') && !word.is_empty()) {
                 Class::Func
             } else if word.chars().next().is_some_and(char::is_uppercase) {

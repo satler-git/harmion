@@ -46,6 +46,7 @@ pub(super) fn fixture_summaries() -> Vec<Summary> {
             excerpt: excerpt.to_owned(),
             outgoing_count: None,
             backlinks_count: None,
+            thumbnail: None,
             refs: 0,
         });
     };
@@ -195,6 +196,7 @@ pub(super) fn fixture_summaries() -> Vec<Summary> {
             excerpt: excerpt.to_owned(),
             outgoing_count: None,
             backlinks_count: None,
+            thumbnail: None,
             refs: 0,
         });
     };

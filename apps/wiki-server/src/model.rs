@@ -146,6 +146,10 @@ pub struct Summary {
     /// Pages linking to this Content. Only `list` fills it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backlinks_count: Option<usize>,
+    /// The first attachment embedded by this page, when `list` finds one. The
+    /// home cards use it as a thumbnail placeholder until bytes are loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
 }
 
 impl From<&Content> for Summary {
@@ -166,6 +170,7 @@ impl From<&Content> for Summary {
             excerpt: excerpt(&content.body),
             outgoing_count: None,
             backlinks_count: None,
+            thumbnail: None,
         }
     }
 }

@@ -200,6 +200,7 @@ impl State {
                 let mut summary = Summary::from(content);
                 summary.outgoing_count = Some(links.outgoing(&content.id).len());
                 summary.backlinks_count = Some(links.backlinks(&content.id).len());
+                summary.thumbnail = links.thumbnail(&content.id).map(str::to_owned);
                 summary
             })
             .collect::<Vec<_>>();
@@ -383,15 +384,20 @@ impl State {
         let snippet = embeds.first().map(|embed| embed.snippet.clone());
 
         let links = LinkView::new(&self.contents);
+        let with_thumbnail = |content: &Content| {
+            let mut summary = Summary::from(content);
+            summary.thumbnail = links.thumbnail(&content.id).map(str::to_owned);
+            summary
+        };
         let outgoing = links
             .outgoing(id)
             .iter()
-            .filter_map(|id| self.contents.get(id).map(Summary::from))
+            .filter_map(|id| self.contents.get(id).map(with_thumbnail))
             .collect::<Vec<_>>();
         let backlinks = links
             .backlinks(id)
             .iter()
-            .filter_map(|id| self.contents.get(id).map(Summary::from))
+            .filter_map(|id| self.contents.get(id).map(with_thumbnail))
             .collect::<Vec<_>>();
         let two_hop = links
             .two_hop(id)
@@ -400,8 +406,8 @@ impl State {
                 let via = self.contents.get(&hop.via)?;
                 let target = self.contents.get(&hop.target)?;
                 Some(TwoHopView {
-                    via: Summary::from(via),
-                    target: Summary::from(target),
+                    via: with_thumbnail(via),
+                    target: with_thumbnail(target),
                     reason: excerpt(&target.body),
                 })
             })

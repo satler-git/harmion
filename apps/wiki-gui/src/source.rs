@@ -83,6 +83,10 @@ pub(crate) struct Summary {
     pub(crate) updated_label: String,
     #[serde(default)]
     pub(crate) excerpt: String,
+    /// The first attachment embedded by this page, when `list` reports one.
+    /// The home cards show the existing image placeholder slot for it.
+    #[serde(default)]
+    pub(crate) thumbnail: Option<String>,
     /// Distinct outgoing links resolved to existing Content, as reported by
     /// the server's `list`. Older servers and search results omit it, so the
     /// GUI treats `None` as "unknown" rather than as zero.
@@ -192,6 +196,7 @@ impl From<&Content> for Summary {
             excerpt: crate::fixtures::excerpt(&content.body),
             outgoing_count: None,
             backlinks_count: None,
+            thumbnail: None,
             refs: 0,
         }
     }

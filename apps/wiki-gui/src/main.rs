@@ -98,20 +98,17 @@ fn fonts() -> &'static (String, String) {
         // The design language is IBM Plex Sans JP for body/UI and Monaspace Argon for code
         // (D-59); Noto Serif is the display face. The fonts are installed with the Nix
         // devShell, and the bundled font wins when set.
-        let mut sans = "IBM Plex Sans JP".to_owned();
+        let sans = "IBM Plex Sans JP".to_owned();
         let mut mono = "Monaspace Argon".to_owned();
         if !bundled::SANS.is_empty() {
-            match register_font(bundled::SANS) {
-                Ok(names) => {
-                    if let Some(name) = names
-                        .iter()
-                        .find(|name| name.contains("JP"))
-                        .or_else(|| names.first())
-                    {
-                        sans = name.clone();
-                    }
-                }
+            match register_font_as(bundled::SANS, "IBM Plex Sans JP") {
+                Ok(_) => {}
                 Err(error) => eprintln!("wiki-gui: sans font failed: {error}"),
+            }
+        }
+        if !bundled::SANS_SEMIBOLD.is_empty() {
+            if let Err(error) = register_font_as(bundled::SANS_SEMIBOLD, "IBM Plex Sans JP") {
+                eprintln!("wiki-gui: sans semibold font failed: {error}");
             }
         }
         if !bundled::MONO.is_empty() {

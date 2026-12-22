@@ -147,6 +147,7 @@ pub struct LinkView<'a> {
     _resolver: LinkResolver<'a>,
     outgoing: BTreeMap<String, Vec<String>>,
     incoming: BTreeMap<String, Vec<String>>,
+    thumbnails: BTreeMap<String, String>,
 }
 
 impl<'a> LinkView<'a> {
@@ -154,10 +155,17 @@ impl<'a> LinkView<'a> {
         let resolver = LinkResolver::new(contents);
         let mut outgoing: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut incoming: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut thumbnails: BTreeMap<String, String> = BTreeMap::new();
         for (id, content) in contents {
             let mut targets = Vec::new();
             for link in parse_links(&content.body) {
                 if link.embed {
+                    if !thumbnails.contains_key(id)
+                        && let Some(target) = resolver.resolve(&link.target)
+                        && target.kinds.iter().any(|kind| kind == "attachment")
+                    {
+                        thumbnails.insert(id.clone(), target.id.clone());
+                    }
                     continue;
                 }
                 let Some(target) = resolver.resolve(&link.target) else {
@@ -182,6 +190,7 @@ impl<'a> LinkView<'a> {
             _resolver: resolver,
             outgoing,
             incoming,
+            thumbnails,
         }
     }
 
@@ -194,6 +203,11 @@ impl<'a> LinkView<'a> {
     /// Distinct senders that link to `id`. A page is never its own backlink.
     pub fn backlinks(&self, id: &str) -> &[String] {
         self.incoming.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The first attachment this page embeds, if any.
+    pub fn thumbnail(&self, id: &str) -> Option<&str> {
+        self.thumbnails.get(id).map(String::as_str)
     }
 
     /// Pages reachable from a backlink, excluding the page itself and its

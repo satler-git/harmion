@@ -145,6 +145,7 @@
               export __EGL_VENDOR_LIBRARY_FILENAMES="/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json''${__EGL_VENDOR_LIBRARY_FILENAMES:+:$__EGL_VENDOR_LIBRARY_FILENAMES}"
             fi
             export WIKI_SANS_FONT="${pkgs.ibm-plex.sans-jp}/share/fonts/opentype/IBMPlexSansJP-Regular.otf"
+            export WIKI_SANS_SEMIBOLD_FONT="${pkgs.ibm-plex.sans-jp}/share/fonts/opentype/IBMPlexSansJP-SemiBold.otf"
             export WIKI_MONO_FONT="${pkgs.monaspace}/share/fonts/opentype/MonaspaceArgon-Regular.otf"
           '';
         in
