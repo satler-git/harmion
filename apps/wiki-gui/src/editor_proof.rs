@@ -31,6 +31,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 const KNOWN_TITLES: &[&str] = &["Folio", "今日のデイリー"];
 
@@ -1029,6 +1030,19 @@ pub(crate) enum EmbedRef {
     Interpreter { provider: String, args: String },
 }
 
+/// An attachment original's display data. The bytes are `None` until the
+/// original arrives (or when it could not be read); the filename and metadata
+/// still come from the Content attributes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AttachmentContent {
+    pub(crate) name: String,
+    pub(crate) media_type: String,
+    pub(crate) hash: String,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) bytes: Option<Arc<[u8]>>,
+}
+
 /// The content an embed points at.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EmbedContent {
@@ -1040,6 +1054,8 @@ pub(crate) struct EmbedContent {
     pub(crate) body: String,
     /// An Interpreter answer that only covers part of the requested result.
     pub(crate) partial: bool,
+    /// Attachment metadata and bytes when `kind == "attachment"`.
+    pub(crate) attachment: Option<AttachmentContent>,
 }
 
 /// What a resolver knows about one embed.
@@ -1109,6 +1125,19 @@ pub(crate) trait EmbedResolver {
     /// resolver has no provider); the shell invalidates its cache entry and
     /// lets the prefetch effect call the provider again.
     fn rerun(&self, _embed: &EmbedRef) {}
+
+    /// Opens an attachment image in the shell's full-screen viewer.
+    fn open_attachment(
+        &self,
+        _name: &str,
+        _bytes: &Arc<[u8]>,
+        _width: Option<u32>,
+        _height: Option<u32>,
+    ) {
+    }
+
+    /// Retries reading a missing attachment original.
+    fn retry_attachment(&self, _embed: &EmbedRef) {}
 }
 
 /// An in-memory resolver: the proof fills it directly, the shell backs it with a
@@ -1117,6 +1146,8 @@ pub(crate) trait EmbedResolver {
 pub(crate) struct StaticEmbedResolver {
     entries: Rc<RefCell<HashMap<String, EmbedState>>>,
     opened: Rc<RefCell<Vec<(String, String, String)>>>,
+    opened_attachments: Rc<RefCell<Vec<String>>>,
+    retried_attachments: Rc<RefCell<Vec<String>>>,
 }
 
 impl StaticEmbedResolver {
@@ -1128,6 +1159,14 @@ impl StaticEmbedResolver {
 
     pub(crate) fn opened(&self) -> Vec<(String, String, String)> {
         self.opened.borrow().clone()
+    }
+
+    pub(crate) fn opened_attachments(&self) -> Vec<String> {
+        self.opened_attachments.borrow().clone()
+    }
+
+    pub(crate) fn retried_attachments(&self) -> Vec<String> {
+        self.retried_attachments.borrow().clone()
     }
 }
 
@@ -1147,6 +1186,22 @@ impl EmbedResolver for StaticEmbedResolver {
         self.opened
             .borrow_mut()
             .push((id.to_owned(), title.to_owned(), kind.to_owned()));
+    }
+
+    fn open_attachment(
+        &self,
+        name: &str,
+        _bytes: &Arc<[u8]>,
+        _width: Option<u32>,
+        _height: Option<u32>,
+    ) {
+        self.opened_attachments.borrow_mut().push(name.to_owned());
+    }
+
+    fn retry_attachment(&self, embed: &EmbedRef) {
+        self.retried_attachments
+            .borrow_mut()
+            .push(embed_cache_key(embed));
     }
 }
 
@@ -1279,6 +1334,21 @@ fn embed_block_widget(
             "{:?}:{:?}:{:?}:{:?}",
             content.id, content.title, content.kind, content.language
         ),
+        (EmbedState::Resolved(content), false) if content.kind == "attachment" => {
+            // Never format the original bytes into the widget key.
+            let attachment = content.attachment.as_ref();
+            format!(
+                "attachment:{:?}:{:?}:{}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                content.id,
+                content.title,
+                attachment.map_or("", |a| a.hash.as_str()),
+                attachment.is_some_and(|a| a.bytes.is_some()),
+                attachment.map_or("", |a| a.name.as_str()),
+                attachment.map_or("", |a| a.media_type.as_str()),
+                attachment.and_then(|a| a.width),
+                attachment.and_then(|a| a.height),
+            )
+        }
         _ => format!("{state:?}"),
     };
     let key = hash_of(&format!("embed {start} {depth} {state_key} {source_text}"));
@@ -1313,6 +1383,9 @@ fn embed_block_view(
         return unresolved_embed_view(embed, source_text);
     };
     let content = content.clone();
+    if content.kind == "attachment" {
+        return attachment_block_view(embed, &content, resolver);
+    }
     // A fragment embed is read-only like depth 3: the preview shows the page
     // but offers no in-place editor, and its nested embeds fall back to links.
     let depth = if embed_has_fragment(embed) {
@@ -1575,6 +1648,136 @@ fn embed_menu_item(label: &str, sans: &str, action: impl Fn() + 'static) -> Div 
                 .text_size(12.5_f32)
                 .text_color(TEXT),
         )
+}
+
+/// An attachment image is inline: no cap, no frame, no closing line. The
+/// filename is hidden until hover; a missing original shows the filename and a
+/// quiet retry icon instead.
+fn attachment_block_view(
+    embed: &EmbedRef,
+    content: &EmbedContent,
+    resolver: Rc<dyn EmbedResolver>,
+) -> View {
+    let (_sans, mono) = super::fonts();
+    let attachment = content.attachment.clone().unwrap_or_default();
+    let name = if attachment.name.is_empty() {
+        content.title.clone()
+    } else {
+        attachment.name.clone()
+    };
+    let Some(bytes) = attachment.bytes.clone() else {
+        return pending_attachment_view(embed, &name, mono, resolver);
+    };
+    let is_image = attachment.media_type.starts_with("image/");
+    if !is_image {
+        return div()
+            .w_full()
+            .h(120.0_f32)
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(SURFACE)
+            .rounded(8.0_f32)
+            .child(
+                text(name)
+                    .font_family(mono.as_str())
+                    .text_size(12.0_f32)
+                    .text_color(TEXT_FAINT),
+            )
+            .into_view();
+    }
+    let hovered = signal(false);
+    let open_resolver = resolver.clone();
+    let open_name = name.clone();
+    let open_bytes = bytes.clone();
+    let open_width = attachment.width;
+    let open_height = attachment.height;
+    let mut picture = img(ImageSource::Bytes(bytes))
+        .w_full()
+        .rounded(8.0_f32)
+        .cursor(CursorIcon::Pointer)
+        .on_click(move |event| {
+            event.stop_propagation();
+            open_resolver.open_attachment(&open_name, &open_bytes, open_width, open_height);
+        });
+    if let (Some(width), Some(height)) = (attachment.width, attachment.height)
+        && width > 0
+        && height > 0
+    {
+        picture = picture.aspect_ratio(width as f32 / height as f32);
+    }
+    let chip_name = name.clone();
+    let chip = dyn_view(move || {
+        if !hovered.get() {
+            return div().into_view();
+        }
+        div()
+            .absolute()
+            .left(16.0_f32)
+            .bottom(16.0_f32)
+            .h(24.0_f32)
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(8.0_f32)
+            .rounded(6.0_f32)
+            .bg(rgba(0x0c0c0fbf))
+            .child(
+                text(chip_name.clone())
+                    .font_family(mono.as_str())
+                    .text_size(11.0_f32)
+                    .text_color(TEXT_MUTED),
+            )
+            .into_view()
+    });
+    div()
+        .w_full()
+        .relative()
+        .on_hover(move |value| hovered.set(value))
+        .child(picture)
+        .child(chip)
+        .into_view()
+}
+
+fn pending_attachment_view(
+    embed: &EmbedRef,
+    name: &str,
+    mono: &str,
+    resolver: Rc<dyn EmbedResolver>,
+) -> View {
+    let retry_embed = embed.clone();
+    let retry = div()
+        .size(28.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(6.0_f32)
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Button).label("再読み込み"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            resolver.retry_attachment(&retry_embed);
+        })
+        .child(icon(icons::REFRESH, 15.0_f32).text_color(TEXT_FAINT));
+    div()
+        .w_full()
+        .h(120.0_f32)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(10.0_f32)
+        .bg(SURFACE)
+        .rounded(8.0_f32)
+        .child(
+            text(name.to_owned())
+                .font_family(mono)
+                .text_size(12.0_f32)
+                .text_color(TEXT_FAINT),
+        )
+        .child(retry)
+        .into_view()
 }
 
 /// The referenced body. At depth 1–2 a resolved target is an editor bound to
@@ -3413,6 +3616,49 @@ mod tests {
             language: String::new(),
             body: body.to_owned(),
             partial: false,
+            attachment: None,
+        })
+    }
+
+    fn attachment_embed(id: &str, name: &str, bytes: Option<Vec<u8>>) -> EmbedState {
+        EmbedState::Resolved(EmbedContent {
+            id: id.to_owned(),
+            title: name.to_owned(),
+            kind: "attachment".to_owned(),
+            language: String::new(),
+            body: String::new(),
+            partial: false,
+            attachment: Some(AttachmentContent {
+                name: name.to_owned(),
+                media_type: "image/png".to_owned(),
+                hash: format!("{:064x}", 1),
+                width: Some(4),
+                height: Some(3),
+                bytes: bytes.map(|bytes| Arc::from(bytes.into_boxed_slice())),
+            }),
+        })
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        let mut png = vec![0u8; 33];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&4u32.to_be_bytes());
+        png[20..24].copy_from_slice(&3u32.to_be_bytes());
+        png
+    }
+
+    fn image_node(proof: &Proof) -> Option<anti_webui::core::tree::NodeId> {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let mut stack = vec![host];
+            while let Some(id) = stack.pop() {
+                if matches!(d.nodes[id].kind, NodeKind::Image(_)) {
+                    return Some(id);
+                }
+                stack.extend(d.nodes[id].children.iter().copied());
+            }
+            None
         })
     }
 
@@ -3489,6 +3735,7 @@ mod tests {
                 language: "ledger".to_owned(),
                 body: "2026-11-16 買い物".to_owned(),
                 partial: false,
+                attachment: None,
             }),
         );
         let mut ui = mount(proof.clone());
@@ -3650,6 +3897,7 @@ mod tests {
                 language: "ledger".to_owned(),
                 body: "2026-11-16 買い物".to_owned(),
                 partial: false,
+                attachment: None,
             }),
         );
         let mut ui = mount(proof.clone());
@@ -4020,6 +4268,7 @@ mod tests {
                 language: "text/plain".to_owned(),
                 body: "linked pages".to_owned(),
                 partial: false,
+                attachment: None,
             }),
         );
         let mut ui = mount(proof.clone());
@@ -4035,5 +4284,152 @@ mod tests {
                 "the interpreter body's bottom corners are rounded"
             );
         });
+    }
+
+    #[test]
+    fn an_attachment_embed_is_an_inline_image_without_a_cap_or_filename() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:att]]\n".to_owned());
+        proof.resolver.insert(
+            &page_embed("att"),
+            attachment_embed("att", "receipt.png", Some(tiny_png())),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        assert!(image_node(&proof).is_some(), "the image is drawn");
+        let texts = text_nodes(&proof);
+        assert!(
+            !texts.iter().any(|text| text == "receipt.png"),
+            "the filename is hidden without hover: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| *text == icons::OPEN_IN_NEW.ch.to_string()),
+            "an attachment has no cap or open button: {texts:?}"
+        );
+        assert_eq!(
+            hairline_bottom_lines(&proof),
+            0,
+            "an attachment has no closing line"
+        );
+    }
+
+    #[test]
+    fn an_attachment_filename_appears_only_while_hovered() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:att]]\n".to_owned());
+        proof.resolver.insert(
+            &page_embed("att"),
+            attachment_embed("att", "receipt.png", Some(tiny_png())),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let image = image_node(&proof).expect("the image is drawn");
+        let rect = with_doc(|d| d.window_rect(image).expect("image laid out"));
+
+        hover_at(&mut ui, at(rect, 0.5, 0.5));
+        let texts = text_nodes(&proof);
+        assert!(
+            texts.iter().any(|text| text == "receipt.png"),
+            "hover shows the filename: {texts:?}"
+        );
+
+        leave(&mut ui);
+        let texts = text_nodes(&proof);
+        assert!(
+            !texts.iter().any(|text| text == "receipt.png"),
+            "the filename hides again: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_attachment_shows_its_filename_and_a_quiet_retry() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:att]]\n".to_owned());
+        proof.resolver.insert(
+            &page_embed("att"),
+            attachment_embed("att", "receipt.png", None),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        assert!(image_node(&proof).is_none(), "no image before bytes arrive");
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "receipt.png"), "{texts:?}");
+        let refresh = icons::REFRESH.ch.to_string();
+        assert!(texts.contains(&refresh), "{texts:?}");
+        click_text_node(&mut ui, &proof, &refresh);
+        assert_eq!(
+            proof.resolver.retried_attachments(),
+            vec!["page:id:att".to_owned()]
+        );
+    }
+
+    #[test]
+    fn clicking_an_attachment_image_asks_to_open_it() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:att]]\n".to_owned());
+        proof.resolver.insert(
+            &page_embed("att"),
+            attachment_embed("att", "receipt.png", Some(tiny_png())),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let image = image_node(&proof).expect("the image is drawn");
+        let rect = with_doc(|d| d.window_rect(image).expect("image laid out"));
+        click(&mut ui, at(rect, 0.5, 0.5), 0);
+        assert_eq!(
+            proof.resolver.opened_attachments(),
+            vec!["receipt.png".to_owned()]
+        );
+    }
+
+    #[test]
+    fn attachment_widget_key_tracks_metadata_changes() {
+        fn widget_key(state: EmbedState) -> u64 {
+            let resolver: Rc<dyn EmbedResolver> = Rc::new(StaticEmbedResolver::default());
+            embed_block_widget(
+                0,
+                page_embed("att"),
+                state,
+                3,
+                "![[id:att]]".to_owned(),
+                resolver,
+                "doc".to_owned(),
+                node_ref(),
+            )
+            .key
+        }
+        let base = attachment_embed("att", "receipt.png", Some(tiny_png()));
+        let base_key = widget_key(base.clone());
+        assert_eq!(widget_key(base.clone()), base_key);
+        let changed = |mutate: fn(&mut AttachmentContent)| {
+            let mut state = base.clone();
+            let EmbedState::Resolved(content) = &mut state else {
+                panic!("resolved attachment");
+            };
+            mutate(content.attachment.as_mut().expect("attachment"));
+            widget_key(state)
+        };
+        assert_ne!(
+            changed(|attachment| attachment.name = "other.png".to_owned()),
+            base_key
+        );
+        assert_ne!(
+            changed(|attachment| attachment.media_type = "image/jpeg".to_owned()),
+            base_key
+        );
+        assert_ne!(changed(|attachment| attachment.width = Some(99)), base_key);
+        assert_ne!(changed(|attachment| attachment.height = Some(99)), base_key);
     }
 }

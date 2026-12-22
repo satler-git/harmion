@@ -28,7 +28,7 @@ use serde_json::json;
 
 use crate::auth::{self, Credentials};
 use crate::error::{RpcError, RpcResult};
-use crate::model::Content;
+use crate::model::{Attribute, Content};
 
 pub struct NodeAdapter {
     dir: PathBuf,
@@ -650,6 +650,22 @@ pub(crate) fn content_from_view(view: &Json) -> Option<Content> {
     };
     let content_type = attr_string("type").unwrap_or_else(|| "page".to_owned());
     let title = attr_string("title").unwrap_or_else(|| id.clone());
+    // Keep non-wiki attributes (attachment metadata and future namespaces).
+    let attributes = attributes
+        .iter()
+        .filter_map(|entry| {
+            let namespace = entry.get("namespace")?.as_str()?;
+            if namespace == "wiki" {
+                return None;
+            }
+            Some(Attribute {
+                namespace: namespace.to_owned(),
+                key: entry.get("key")?.as_str()?.to_owned(),
+                value: entry.get("value")?.clone(),
+                extra: std::collections::BTreeMap::new(),
+            })
+        })
+        .collect();
     Some(Content {
         id,
         content_type,
@@ -660,6 +676,8 @@ pub(crate) fn content_from_view(view: &Json) -> Option<Content> {
         kinds,
         tags: attr_strings("tags"),
         aliases: attr_strings("aliases"),
+        attributes,
+        extra: std::collections::BTreeMap::new(),
         // The node has edit tokens, not local revisions. Reads are snapshot
         // only, so every loaded Content starts at revision 1.
         rev: 1,
@@ -715,6 +733,8 @@ mod tests {
             kinds: vec!["wiki".into(), "ledger".into()],
             tags: vec!["money".into()],
             aliases: vec![],
+            attributes: vec![],
+            extra: std::collections::BTreeMap::new(),
             rev: 1,
             created: "2026-11-23".into(),
             updated_at: 5,

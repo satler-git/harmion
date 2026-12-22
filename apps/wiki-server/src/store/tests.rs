@@ -1,4 +1,6 @@
 use super::*;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use std::os::unix::fs::PermissionsExt;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -656,4 +658,337 @@ fn status_counts_all_content_types() {
     assert_eq!(status["contents"]["pages"], 1);
     assert_eq!(status["contents"]["snippets"], 0);
     assert!(status["version"].as_str().unwrap().contains('.'));
+}
+
+fn tiny_png(width: u32, height: u32) -> Vec<u8> {
+    let mut png = vec![0u8; 33];
+    png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    png[12..16].copy_from_slice(b"IHDR");
+    png[16..20].copy_from_slice(&width.to_be_bytes());
+    png[20..24].copy_from_slice(&height.to_be_bytes());
+    png
+}
+
+#[test]
+fn attachment_put_get_attributes_and_dedupe() {
+    let dir = temp_dir("attachments");
+    let path = dir.join("wiki.json");
+    let mut state = State::load(Some(path.clone())).unwrap();
+    let png = tiny_png(320, 200);
+    let created = state
+        .attachment_put("receipt.png", "image/png", &png, None, None)
+        .unwrap();
+    assert_eq!(created.content_type, "attachment");
+    assert!(created.kinds.iter().any(|kind| kind == "attachment"));
+    assert_eq!(created.body, "");
+    assert_eq!(created.title, "receipt.png");
+    let attr = |key: &str| {
+        created
+            .attributes
+            .iter()
+            .find(|attribute| attribute.namespace == "attachment" && attribute.key == key)
+            .map(|attribute| attribute.value.clone())
+            .unwrap_or_panic(key)
+    };
+    let hash = crate::attachments::sha256_hex(&png);
+    assert_eq!(attr("hash"), json!(hash));
+    assert_eq!(attr("name"), json!("receipt.png"));
+    assert_eq!(attr("media_type"), json!("image/png"));
+    assert_eq!(attr("size"), json!(png.len()));
+    assert_eq!(attr("width"), json!(320));
+    assert_eq!(attr("height"), json!(200));
+    assert!(
+        attr("binding")
+            .as_str()
+            .is_some_and(|value| value.len() == 64)
+    );
+
+    // The bytes are in CAS and come back verified.
+    assert_eq!(state.attachment_get(&created.id).unwrap(), png);
+    let cas_path = dir.join("attachments").join(&hash);
+    assert!(cas_path.exists(), "CAS file is written beside the store");
+    assert_eq!(fs::read(&cas_path).unwrap(), png);
+
+    // The same bytes reuse the same attachment Content and one CAS file.
+    let again = state
+        .attachment_put("renamed.png", "image/png", &png, None, None)
+        .unwrap();
+    assert_eq!(again.id, created.id);
+    assert_eq!(again.title, "renamed.png");
+    assert_eq!(again.rev, created.rev + 1);
+    assert_eq!(
+        again
+            .attributes
+            .iter()
+            .find(|attribute| attribute.namespace == "attachment" && attribute.key == "name")
+            .and_then(|attribute| attribute.value.as_str()),
+        Some("renamed.png"),
+        "the reused Content refreshes its display name"
+    );
+    let files = fs::read_dir(dir.join("attachments"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .count();
+    assert_eq!(files, 1);
+
+    // Attributes and the CAS survive a restart against the same data file.
+    drop(state);
+    let state = State::load(Some(path)).unwrap();
+    let reopened = state.open(&created.id).unwrap();
+    assert_eq!(reopened.attributes.len(), created.attributes.len());
+    assert_eq!(state.attachment_get(&created.id).unwrap(), png);
+    let summary = state
+        .list()
+        .into_iter()
+        .find(|summary| summary.id == created.id)
+        .unwrap();
+    assert!(
+        summary
+            .attributes
+            .iter()
+            .any(|attribute| attribute.key == "hash")
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn attachment_put_reusing_hash_refreshes_metadata_but_keeps_identity() {
+    let dir = temp_dir("attachment-metadata");
+    let path = dir.join("wiki.json");
+    let mut state = State::load(Some(path)).unwrap();
+    let png = tiny_png(10, 20);
+    let created = state
+        .attachment_put("first.png", "image/png", &png, Some(10), Some(20))
+        .unwrap();
+    let binding = created
+        .attributes
+        .iter()
+        .find(|attribute| attribute.key == "binding")
+        .and_then(|attribute| attribute.value.as_str())
+        .unwrap()
+        .to_owned();
+    // Same bytes, different display metadata and explicit dimensions.
+    let reused = state
+        .attachment_put("second.jpg", "image/jpeg", &png, Some(5), Some(6))
+        .unwrap();
+    assert_eq!(reused.id, created.id);
+    assert_eq!(reused.content_type, "attachment");
+    assert_eq!(reused.kinds, created.kinds);
+    assert_eq!(reused.body, created.body);
+    assert_eq!(reused.title, "second.jpg");
+    assert_eq!(reused.rev, created.rev + 1);
+    let attr = |content: &Content, key: &str| {
+        content
+            .attributes
+            .iter()
+            .find(|attribute| attribute.namespace == "attachment" && attribute.key == key)
+            .map(|attribute| attribute.value.clone())
+    };
+    assert_eq!(attr(&reused, "name"), Some(json!("second.jpg")));
+    assert_eq!(attr(&reused, "media_type"), Some(json!("image/jpeg")));
+    assert_eq!(attr(&reused, "width"), Some(json!(5)));
+    assert_eq!(attr(&reused, "height"), Some(json!(6)));
+    assert_eq!(attr(&reused, "binding"), Some(json!(binding)));
+    assert_eq!(state.attachment_get(&created.id).unwrap(), png);
+    let summary = state
+        .list()
+        .into_iter()
+        .find(|summary| summary.id == created.id)
+        .unwrap();
+    assert!(
+        summary
+            .attributes
+            .iter()
+            .any(|attribute| attribute.key == "name" && attribute.value == json!("second.jpg"))
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+trait UnwrapOrPanic<T> {
+    fn unwrap_or_panic(self, key: &str) -> T;
+}
+
+impl<T> UnwrapOrPanic<T> for Option<T> {
+    fn unwrap_or_panic(self, key: &str) -> T {
+        self.unwrap_or_else(|| panic!("missing attachment attribute {key}"))
+    }
+}
+
+#[test]
+fn attachment_put_enforces_the_10_mib_limit() {
+    let mut state = State::load(None).unwrap();
+    let exact = vec![7u8; MAX_ATTACHMENT_BYTES];
+    let accepted = state
+        .attachment_put("exact.bin", "application/octet-stream", &exact, None, None)
+        .unwrap();
+    assert_eq!(
+        state.attachment_get(&accepted.id).unwrap().len(),
+        MAX_ATTACHMENT_BYTES
+    );
+    let over = vec![7u8; MAX_ATTACHMENT_BYTES + 1];
+    let error = state
+        .attachment_put("over.bin", "application/octet-stream", &over, None, None)
+        .unwrap_err();
+    assert_eq!(error.code, 413);
+    assert!(error.message.contains("10 MiB"), "{}", error.message);
+}
+
+#[test]
+fn attachment_get_rejects_missing_non_attachment_and_corrupt_bytes() {
+    let dir = temp_dir("attachment-errors");
+    let path = dir.join("wiki.json");
+    let mut state = State::load(Some(path)).unwrap();
+    assert_eq!(state.attachment_get("missing").unwrap_err().code, 404);
+    let page = state.open("p-home").unwrap();
+    let error = state.attachment_get(&page.id).unwrap_err();
+    assert_eq!(error.code, 400);
+    assert!(error.message.contains("attachment.hash"));
+
+    let png = tiny_png(1, 1);
+    let created = state
+        .attachment_put("a.png", "image/png", &png, None, None)
+        .unwrap();
+    let hash = crate::attachments::sha256_hex(&png);
+    fs::write(dir.join("attachments").join(&hash), b"corrupt").unwrap();
+    let error = state.attachment_get(&created.id).unwrap_err();
+    assert_eq!(error.code, 500);
+    assert!(error.message.contains("hash verification"));
+    fs::remove_file(dir.join("attachments").join(&hash)).unwrap();
+    let error = state.attachment_get(&created.id).unwrap_err();
+    assert_eq!(error.code, 404);
+    assert!(error.message.contains("not available"));
+
+    // A content with attachment kind but no hash attribute is rejected.
+    let mut broken = created.clone();
+    broken.id = "broken".to_owned();
+    broken.attributes.clear();
+    state
+        .mutate(|contents| {
+            contents.insert(broken.id.clone(), broken.clone());
+            Ok(())
+        })
+        .unwrap();
+    let error = state.attachment_get("broken").unwrap_err();
+    assert_eq!(error.code, 400);
+    assert!(error.message.contains("attachment.hash"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn attachment_get_requires_a_matching_binding_and_a_valid_hash() {
+    let dir = temp_dir("attachment-binding");
+    let path = dir.join("wiki.json");
+    let mut state = State::load(Some(path)).unwrap();
+    let png = tiny_png(3, 4);
+    let created = state
+        .attachment_put("a.png", "image/png", &png, None, None)
+        .unwrap();
+
+    // Any kind may own an original: removing kind=attachment does not hide it.
+    let mut page = created.clone();
+    page.kinds = vec!["wiki".to_owned()];
+    page.content_type = "page".to_owned();
+    state
+        .mutate(|contents| {
+            contents.insert(page.id.clone(), page.clone());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(state.attachment_get(&created.id).unwrap(), png);
+
+    // A copied hash without the matching binding is rejected.
+    let mut wrong_binding = page.clone();
+    for attribute in &mut wrong_binding.attributes {
+        if attribute.key == "binding" {
+            attribute.value = json!("00".repeat(32));
+        }
+    }
+    state
+        .mutate(|contents| {
+            contents.insert(wrong_binding.id.clone(), wrong_binding.clone());
+            Ok(())
+        })
+        .unwrap();
+    let error = state.attachment_get(&created.id).unwrap_err();
+    assert_eq!(error.code, 500);
+    assert!(error.message.contains("binding verification"));
+
+    // A malformed attachment.hash is rejected.
+    let mut bad_hash = page.clone();
+    for attribute in &mut bad_hash.attributes {
+        if attribute.key == "hash" {
+            attribute.value = json!("not-a-hash");
+        }
+    }
+    state
+        .mutate(|contents| {
+            contents.insert(bad_hash.id.clone(), bad_hash.clone());
+            Ok(())
+        })
+        .unwrap();
+    let error = state.attachment_get(&created.id).unwrap_err();
+    assert_eq!(error.code, 500);
+    assert!(error.message.contains("invalid hash"));
+
+    // A valid hash whose bytes are absent is not found.
+    let mut missing = page.clone();
+    for attribute in &mut missing.attributes {
+        if attribute.key == "hash" {
+            attribute.value = json!("11".repeat(32));
+        }
+    }
+    state
+        .mutate(|contents| {
+            contents.insert(missing.id.clone(), missing.clone());
+            Ok(())
+        })
+        .unwrap();
+    let error = state.attachment_get(&created.id).unwrap_err();
+    assert_eq!(error.code, 404);
+    assert!(error.message.contains("not available"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn attachment_put_rpc_round_trip_via_dispatch() {
+    let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+    let png = tiny_png(16, 9);
+    let data = BASE64.encode(&png);
+    let put = crate::serve::Request {
+        id: 1,
+        method: "attachment_put".to_owned(),
+        params: json!({
+            "name": "rpc.png",
+            "media_type": "image/png",
+            "data": data,
+        }),
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let response = crate::serve::dispatch(&state, put, &stop);
+    let result = response
+        .get("result")
+        .cloned()
+        .expect("attachment_put result");
+    assert_eq!(result["type"], "attachment");
+    assert!(
+        result["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|attribute| attribute["key"] == "width")
+    );
+    let id = result["id"].as_str().unwrap().to_owned();
+    let get = crate::serve::Request {
+        id: 2,
+        method: "attachment_get".to_owned(),
+        params: json!({"id": id}),
+    };
+    let response = crate::serve::dispatch(&state, get, &stop);
+    let result = response
+        .get("result")
+        .cloned()
+        .expect("attachment_get result");
+    assert_eq!(result["data"], data);
+    assert_eq!(result["media_type"], "image/png");
 }
