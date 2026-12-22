@@ -15,8 +15,8 @@
 //! its current behaviour until the rework replaces it.
 
 use crate::folio_theme::{
-    ACCENT, BG, CODE_BG, DANGER, ELEVATED, HAIRLINE, HAIRLINE_STRONG, MISSING, SURFACE,
-    SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED,
+    ACCENT, ACCENT_QUIET, BG, CODE_BG, DANGER, ELEVATED, HAIRLINE, HAIRLINE_STRONG, MISSING,
+    SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED,
 };
 use crate::source::Conflict;
 use crate::ui::icon;
@@ -32,6 +32,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 const KNOWN_TITLES: &[&str] = &["Folio", "今日のデイリー"];
 
@@ -218,6 +219,10 @@ struct CellKey {
 struct CellFocus {
     refs: Rc<RefCell<HashMap<CellKey, NodeRef>>>,
     restore: Rc<Cell<Option<CellKey>>>,
+    /// The embedded editor subtree's focus signal and host. A table cell is a
+    /// separate input below the host, so focus moving to it still counts as
+    /// focus in the embedded target.
+    subtree_focus: Option<(Signal<bool>, NodeRef)>,
 }
 
 impl CellFocus {
@@ -225,7 +230,36 @@ impl CellFocus {
         Self {
             refs: Rc::new(RefCell::new(HashMap::new())),
             restore: Rc::new(Cell::new(None)),
+            subtree_focus: None,
         }
+    }
+
+    fn with_subtree_focus(mut self, focus: Signal<bool>, host: NodeRef) -> Self {
+        self.subtree_focus = Some((focus, host));
+        self
+    }
+
+    /// Updates the embedded target's focus signal from the actual focused
+    /// node, counting any descendant of the editor host (a table cell, for
+    /// example) as focused.
+    fn sync_subtree_focus(&self) {
+        let Some((focus, host)) = self.subtree_focus else {
+            return;
+        };
+        let Some(host) = host.get() else {
+            focus.set(false);
+            return;
+        };
+        focus.set(anti_webui::core::tree::with_doc(|document| {
+            let mut current = document.state.focused;
+            while let Some(id) = current {
+                if id == host {
+                    return true;
+                }
+                current = document.nodes.get(id).and_then(|node| node.parent);
+            }
+            false
+        }));
     }
 
     fn register(&self, key: CellKey, reference: NodeRef) {
@@ -401,6 +435,9 @@ pub(crate) struct EditorOptions {
     /// How far a wide block (table, code block, embed) may extend past the
     /// body column on each side. `None` keeps blocks inside the column.
     pub(crate) breakout: Option<Signal<f32>>,
+    /// Set while this editor (an in-place embedded target) has focus, so its
+    /// cap can show the focus border and the key that ends editing.
+    pub(crate) focus: Option<Signal<bool>>,
 }
 
 impl Default for EditorOptions {
@@ -412,6 +449,7 @@ impl Default for EditorOptions {
             return_focus: None,
             caret_source_needs_focus: false,
             breakout: None,
+            focus: None,
         }
     }
 }
@@ -436,14 +474,18 @@ pub(crate) fn editor_view(
     let return_focus = options.return_focus;
     let caret_source_needs_focus = options.caret_source_needs_focus;
     let breakout = options.breakout;
+    let focus_signal = options.focus;
     let last_rows: Rc<RefCell<Option<Vec<Row>>>> = Rc::new(RefCell::new(None));
-    let focus = CellFocus::new();
+    let focus = match focus_signal {
+        Some(signal) => CellFocus::new().with_subtree_focus(signal, host),
+        None => CellFocus::new(),
+    };
     let click_links = links.clone();
     let source_id = source_id.to_owned();
     let (body_font, body_size, body_height) = if code {
         (super::fonts().1.clone(), 13.5_f32, 1.55_f32)
     } else {
-        (sans.to_owned(), 16.0_f32, 1.65_f32)
+        (sans.to_owned(), 15.0_f32, 1.75_f32)
     };
     let mut editor_widget = text_editor()
         .value(source)
@@ -454,6 +496,10 @@ pub(crate) fn editor_view(
         .text_color(TEXT)
         .line_height(LineHeight::Relative(body_height))
         .w_full();
+    if focus_signal.is_some() {
+        let focus = focus.clone();
+        editor_widget = editor_widget.on_focus_change(move |_| focus.sync_subtree_focus());
+    }
     if !code {
         let decorate_path = path.clone();
         let decorate_rows_cache = last_rows.clone();
@@ -684,10 +730,14 @@ fn decorate_rows(
                             .target
                             .as_deref()
                             .is_some_and(|target| link_is_missing(target, &titles.borrow()));
+                    // Resolved links are accent without an underline; an
+                    // unresolved title keeps the missing color. LineLook only
+                    // supports a solid underline, so the mockup's dashed
+                    // underline falls back to a solid one.
                     let style = if missing {
-                        Style::default().text_color(MISSING)
+                        Style::default().text_color(MISSING).underline()
                     } else {
-                        Style::default().text_color(ACCENT).underline()
+                        Style::default().text_color(ACCENT)
                     };
                     let style = if span.bold { style.bold() } else { style };
                     let style = if span.italic { style.italic() } else { style };
@@ -725,11 +775,11 @@ fn decorate_rows(
                 }
                 BlockKind::Heading { level, .. } => {
                     let look = &mut looks[first];
+                    // typeScale: h1 24 / h2 19 / h3 16; level 4 shares h3.
                     let size = match level {
-                        1 => 30.0_f32,
-                        2 => 24.0_f32,
-                        3 => 20.0_f32,
-                        _ => 17.0_f32,
+                        1 => 24.0_f32,
+                        2 => 19.0_f32,
+                        _ => 16.0_f32,
                     };
                     look.style = Some(Rc::new(
                         Style::default().bold().text_size(size).text_color(TEXT),
@@ -1467,7 +1517,7 @@ fn embed_block_view(
     };
     let content = content.clone();
     if content.kind == "attachment" {
-        return attachment_block_view(embed, &content, resolver);
+        return attachment_block_view(embed, &content, resolver, breakout);
     }
     // A fragment embed is read-only like depth 3: the preview shows the page
     // but offers no in-place editor, and its nested embeds fall back to links.
@@ -1478,14 +1528,18 @@ fn embed_block_view(
     };
     let collapsed = signal(false);
     let menu = signal(false);
+    let focused = signal(false);
+    let is_snippet = content.kind == "snippet";
     let cap = embed_cap(
         embed,
         &content,
         depth,
         collapsed,
         menu,
-        source_text,
+        focused,
         resolver.clone(),
+        path.clone(),
+        parent_host,
         breakout,
     );
     let body_embed = embed.clone();
@@ -1504,6 +1558,7 @@ fn embed_block_view(
                 body_path.clone(),
                 parent_host,
                 breakout,
+                focused,
             )
         }
     });
@@ -1511,7 +1566,7 @@ fn embed_block_view(
         .child(cap)
         .child(body)
         .child(dyn_view(move || {
-            if collapsed.get() {
+            if collapsed.get() || is_snippet {
                 div().into_view()
             } else {
                 div()
@@ -1532,15 +1587,18 @@ fn embed_cap(
     depth: usize,
     collapsed: Signal<bool>,
     menu: Signal<bool>,
-    source_text: &str,
+    focused: Signal<bool>,
     resolver: Rc<dyn EmbedResolver>,
+    path: String,
+    parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
 ) -> Div {
     let (sans, mono) = super::fonts();
     let title = content.title.clone();
+    let is_snippet = content.kind == "snippet";
     // A snippet shows its language/format whether it is transcluded with
     // `![[id]]` or authored as a `!` fence; a page shows none.
-    let label = if content.kind == "snippet" || matches!(embed, EmbedRef::Fence { .. }) {
+    let label = if is_snippet || matches!(embed, EmbedRef::Fence { .. }) {
         content.language.clone()
     } else {
         String::new()
@@ -1573,7 +1631,7 @@ fn embed_cap(
                 } else {
                     icons::EXPAND_MORE
                 };
-                icon(symbol, 16.0_f32).text_color(TEXT_FAINT)
+                icon(symbol, 15.0_f32).text_color(TEXT_FAINT)
             }))
     };
     let mut left = div()
@@ -1582,7 +1640,7 @@ fn embed_cap(
         .items_center()
         .gap(8.0_f32)
         .min_w(0.0_f32);
-    if !title.is_empty() {
+    if !title.is_empty() && !is_snippet {
         left = left.child(
             text(title.clone())
                 .font_family(sans.as_str())
@@ -1597,7 +1655,7 @@ fn embed_cap(
             text(label)
                 .font_family(mono.as_str())
                 .text_size(11.0_f32)
-                .text_color(TEXT_FAINT),
+                .text_color(if is_snippet { TEXT_MUTED } else { TEXT_FAINT }),
         );
     }
     let mut actions = div()
@@ -1607,7 +1665,7 @@ fn embed_cap(
         .gap(2.0_f32)
         .flex_none();
     let id = content.id.clone();
-    if !id.is_empty() {
+    if !id.is_empty() && !is_snippet {
         let open_resolver = resolver.clone();
         let open_id = id.clone();
         let open_title = title.clone();
@@ -1630,6 +1688,74 @@ fn embed_cap(
                 .child(icon(icons::OPEN_IN_NEW, 15.0_f32).text_color(TEXT_FAINT)),
         );
     }
+    if is_snippet {
+        let copy_body = content.body.clone();
+        actions = actions.child(
+            div()
+                .size(28.0_f32)
+                .flex_none()
+                .rounded(6.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.label("コードをコピー"))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    set_clipboard(ClipboardKind::Clipboard, copy_body.clone());
+                })
+                .child(icon(icons::CONTENT_COPY, 14.0_f32).text_color(TEXT_MUTED)),
+        );
+    }
+    // While the target is being edited in place, the cap shows the key that
+    // ends editing and a check button that returns to the host editor.
+    actions = actions.child(dyn_view(move || {
+        if !focused.get() {
+            return div().into_view();
+        }
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(6.0_f32)
+            .child(
+                div()
+                    .h(20.0_f32)
+                    .px(6.0_f32)
+                    .rounded(4.0_f32)
+                    .bg(SURFACE_HOVER)
+                    .border(1.0_f32)
+                    .border_color(HAIRLINE_STRONG)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text("Esc")
+                            .font_family(mono.as_str())
+                            .text_size(11.0_f32)
+                            .text_color(TEXT_MUTED),
+                    ),
+            )
+            .child(
+                div()
+                    .size(28.0_f32)
+                    .flex_none()
+                    .rounded(6.0_f32)
+                    .bg(ACCENT_QUIET)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorIcon::Pointer)
+                    .access(|access| access.label("編集を終える"))
+                    .on_click(move |event| {
+                        event.stop_propagation();
+                        parent_host.focus();
+                    })
+                    .child(icon(icons::CHECK, 15.0_f32).text_color(ACCENT)),
+            )
+            .into_view()
+    }));
     // Depth 3 is read-only: it offers open only, no menu.
     if !read_only {
         actions = actions.child(
@@ -1652,10 +1778,13 @@ fn embed_cap(
     }
     let popup = {
         let menu_resolver = resolver.clone();
+        let menu_edit_embed = embed.clone();
+        let menu_edit_path = path;
+        let menu_edit_id = id.clone();
+        let menu_edit_resolver = resolver.clone();
         let menu_id = id.clone();
         let menu_title = title.clone();
         let menu_kind = content.kind.clone();
-        let menu_copy = source_text.to_owned();
         let menu_sans = sans.clone();
         dyn_view(move || {
             if !menu.get() {
@@ -1674,6 +1803,25 @@ fn embed_cap(
                     .rounded(8.0_f32),
                 breakout,
             );
+            if !menu_edit_id.is_empty()
+                && menu_edit_resolver.is_editable(&menu_edit_embed, &menu_edit_id, depth)
+            {
+                let edit_resolver = menu_edit_resolver.clone();
+                let edit_embed = menu_edit_embed.clone();
+                let edit_id = menu_edit_id.clone();
+                let edit_path = menu_edit_path.clone();
+                items = items.child(embed_menu_item("編集", &menu_sans, move || {
+                    menu.set(false);
+                    collapsed.set(false);
+                    if let Some(edit) = edit_resolver.edit(&edit_embed, &edit_id, depth, &edit_path)
+                    {
+                        let host = edit.host;
+                        // Focus after the next update: uncollapsing or the
+                        // focus-state rebuild may mount a fresh editor node.
+                        set_timeout(Duration::from_millis(0), move || host.focus());
+                    }
+                }));
+            }
             if !menu_id.is_empty() {
                 let open_resolver = menu_resolver.clone();
                 let open_id = menu_id.clone();
@@ -1687,37 +1835,36 @@ fn embed_cap(
                     },
                 ));
             }
-            let copy_text = menu_copy.clone();
-            items = items.child(embed_menu_item(
-                "参照をコピー",
-                &menu_sans,
-                move || {
-                    set_clipboard(ClipboardKind::Clipboard, copy_text.clone());
-                },
-            ));
             items.into_view()
         })
     };
-    breakout_padding(
-        div()
-            .flex()
-            .flex_row()
-            .w_full()
-            .h(40.0_f32)
-            .items_center()
-            .gap(6.0_f32)
-            .bg(SURFACE_RAISED)
-            .rounded_t(10.0_f32)
-            .relative(),
-        breakout,
-        6.0_f32,
-        6.0_f32,
-    )
-    .child(toggle)
-    .child(left)
-    .child(div().flex_1())
-    .child(actions)
-    .child(popup)
+    let horizontal = if is_snippet { 8.0_f32 } else { 6.0_f32 };
+    let cap = div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .h(if is_snippet { 30.0_f32 } else { 40.0_f32 })
+        .items_center()
+        .gap(6.0_f32)
+        .bg(if is_snippet { CODE_BG } else { SURFACE_RAISED })
+        .rounded_t(10.0_f32)
+        .relative()
+        .dyn_style(move |mut style| {
+            if focused.get() {
+                style.border_top_width = Some(1.5);
+                style.border_right_width = Some(1.5);
+                style.border_bottom_width = Some(1.5);
+                style.border_left_width = Some(1.5);
+                style.border_color = Some(ACCENT);
+            }
+            style
+        });
+    breakout_padding(cap, breakout, horizontal, horizontal)
+        .child(toggle)
+        .child(left)
+        .child(div().flex_1())
+        .child(actions)
+        .child(popup)
 }
 
 fn embed_menu_item(label: &str, sans: &str, action: impl Fn() + 'static) -> Div {
@@ -1746,6 +1893,7 @@ fn attachment_block_view(
     embed: &EmbedRef,
     content: &EmbedContent,
     resolver: Rc<dyn EmbedResolver>,
+    breakout: Option<Signal<f32>>,
 ) -> View {
     let (_sans, mono) = super::fonts();
     let attachment = content.attachment.clone().unwrap_or_default();
@@ -1819,13 +1967,19 @@ fn attachment_block_view(
             )
             .into_view()
     });
-    div()
-        .w_full()
+    let root = div()
         .relative()
         .on_hover(move |value| hovered.set(value))
         .child(picture)
-        .child(chip)
-        .into_view()
+        .child(chip);
+    // An image wider than the 800px column breaks out like a table or embed.
+    // An image that fits the column stays inside it.
+    let wide = attachment.width.is_some_and(|width| width > 800);
+    if wide {
+        breakout_root(root, breakout).into_view()
+    } else {
+        root.w_full().into_view()
+    }
 }
 
 fn pending_attachment_view(
@@ -1873,6 +2027,7 @@ fn pending_attachment_view(
 /// its own buffer; otherwise it is a read-only preview. Nested embeds are drawn
 /// with a left guide line; depth 4 and beyond fall back to a link instead of a
 /// block.
+#[allow(clippy::too_many_arguments)]
 fn embed_body_view(
     embed: &EmbedRef,
     content: EmbedContent,
@@ -1881,6 +2036,7 @@ fn embed_body_view(
     path: String,
     parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
+    focused: Signal<bool>,
 ) -> View {
     let (sans, mono) = super::fonts();
     let code = content.kind == "snippet" || !content.language.trim().is_empty();
@@ -1904,7 +2060,7 @@ fn embed_body_view(
             resume,
         } = edit;
         let error_sans = sans.clone();
-        let widget = editor_view(
+        let mut editor_widget = editor_view(
             source,
             editor,
             host,
@@ -1921,10 +2077,25 @@ fn embed_body_view(
                 return_focus: Some(parent_host),
                 caret_source_needs_focus: true,
                 breakout: None,
+                focus: Some(focused),
             },
         )
         .read_only(false)
         .on_change(move |text| on_change(text));
+        if code {
+            editor_widget = editor_widget.gutter(Gutter {
+                style: Rc::new(
+                    Style::default()
+                        .font_family(mono.as_str())
+                        .text_size(12.0_f32)
+                        .line_height(LineHeight::Relative(1.45_f32))
+                        .text_color(TEXT_FAINT),
+                ),
+                current: None,
+                digits: 1,
+                padding: (0.0, 14.0),
+            });
+        }
         let error_view = dyn_view(move || match save_error.get() {
             Some(message) => text(message)
                 .font_family(error_sans.as_str())
@@ -1949,7 +2120,7 @@ fn embed_body_view(
             16.0_f32,
             16.0_f32,
         )
-        .child(widget)
+        .child(editor_widget)
         .child(conflict_view)
         .child(error_view)
         .into_view();
@@ -1960,6 +2131,8 @@ fn embed_body_view(
     let body = content.body.clone();
     let document = parse_document(&body).ok();
     let lines: Vec<String> = body.lines().map(str::to_owned).collect();
+    let digits = lines.len().max(1).to_string().len();
+    let number_width = (digits as f32 * 7.5_f32).max(12.0_f32);
     let mut block_at: Vec<Option<usize>> = vec![None; lines.len()];
     if let Some(document) = &document {
         for (index, block) in document.blocks.iter().enumerate() {
@@ -2020,13 +2193,40 @@ fn embed_body_view(
                 continue;
             }
         }
-        column = column.child(
-            text(lines[line].clone())
-                .font_family(if code { mono.as_str() } else { sans.as_str() })
-                .text_size(if code { 12.5_f32 } else { 14.0_f32 })
-                .line_height(LineHeight::Relative(if code { 1.5_f32 } else { 1.6_f32 }))
-                .text_color(TEXT_MUTED),
-        );
+        if code {
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .items_center()
+                    .gap(14.0_f32)
+                    .child(
+                        text((line + 1).to_string())
+                            .font_family(mono.as_str())
+                            .text_size(12.0_f32)
+                            .line_height(LineHeight::Relative(1.45_f32))
+                            .text_color(TEXT_FAINT)
+                            .text_align(TextAlign::Right)
+                            .w(number_width),
+                    )
+                    .child(
+                        text(lines[line].clone())
+                            .font_family(mono.as_str())
+                            .text_size(12.5_f32)
+                            .line_height(LineHeight::Relative(1.45_f32))
+                            .text_color(TEXT_MUTED),
+                    ),
+            );
+        } else {
+            column = column.child(
+                text(lines[line].clone())
+                    .font_family(sans.as_str())
+                    .text_size(14.0_f32)
+                    .line_height(LineHeight::Relative(1.6_f32))
+                    .text_color(TEXT_MUTED),
+            );
+        }
         line += 1;
     }
     column.into_view()
@@ -2765,11 +2965,12 @@ fn cell_field(
         .value(draft)
         .node_ref(reference)
         .w_full()
-        .px(10.0_f32)
+        .px(12.0_f32)
         .py(8.0_f32)
         .bg(if header { SURFACE_RAISED } else { SURFACE })
-        .text_color(TEXT)
-        .text_size(14.0_f32)
+        .text_color(TEXT_MUTED)
+        .text_size(13.0_f32)
+        .focused(|style| style.text_color(TEXT))
         .on_submit(move |text| submit(text, true))
         .on_focus_change(move |focused| {
             if focused {
@@ -2777,21 +2978,22 @@ fn cell_field(
             } else {
                 blur(&draft.get_untracked(), false);
             }
+            field_focus.sync_subtree_focus();
         });
     if extra_left || extra_right {
         field = field.dyn_style(move |mut style| {
             let amount = breakout.map(|signal| signal.get()).unwrap_or(0.0);
             if extra_left {
-                style.padding_left = Some(10.0 + amount);
+                style.padding_left = Some(12.0 + amount);
             }
             if extra_right {
-                style.padding_right = Some(10.0 + amount);
+                style.padding_right = Some(12.0 + amount);
             }
             style
         });
     }
     if header {
-        field = field.bold();
+        field = field.font_weight(FontWeight::SEMIBOLD);
     }
     let view = div()
         .flex_1()
@@ -2810,7 +3012,7 @@ mod tests {
     use anti_webui::core::Ui;
     use anti_webui::core::event::*;
     use anti_webui::core::geometry::{PointF, RectI, Scale, SizeI};
-    use anti_webui::core::tree::{NodeKind, with_doc};
+    use anti_webui::core::tree::{NodeId, NodeKind, with_doc};
 
     fn mount(proof: Proof) -> Ui {
         let mut ui = Ui::new(move || proof_layout(proof.clone()));
@@ -3349,6 +3551,56 @@ mod tests {
     }
 
     #[test]
+    fn table_cells_use_muted_text_and_semibold_headers() {
+        let proof = Proof::new();
+        let mut ui = mount(proof.clone());
+        ui.update();
+        let cells: Vec<NodeId> = proof
+            .cells
+            .borrow()
+            .iter()
+            .filter_map(|reference| reference.get())
+            .collect();
+        assert_eq!(cells.len(), 6, "SAMPLE has a 2-column, 3-row table");
+        with_doc(|document| {
+            for &cell in &cells[..2] {
+                assert_eq!(
+                    document.nodes[cell].computed.color, TEXT_MUTED,
+                    "header text is muted like the mockup"
+                );
+                assert_eq!(
+                    document.nodes[cell].computed.font_weight,
+                    FontWeight::SEMIBOLD,
+                    "the header row is semibold"
+                );
+                assert_eq!(document.nodes[cell].computed.font_size, 13.0);
+            }
+            for &cell in &cells[2..] {
+                assert_eq!(
+                    document.nodes[cell].computed.color, TEXT_MUTED,
+                    "body cell text is muted like the mockup"
+                );
+                assert_eq!(
+                    document.nodes[cell].computed.font_weight,
+                    FontWeight::NORMAL
+                );
+                assert_eq!(document.nodes[cell].computed.font_size, 13.0);
+            }
+        });
+
+        click(&mut ui, cell_center(&proof, 3), 0);
+        ui.update();
+        let focused_cell = proof.cells.borrow()[3].get().expect("body cell");
+        with_doc(|document| {
+            assert_eq!(document.state.focused, Some(focused_cell));
+            assert_eq!(
+                document.nodes[focused_cell].computed.color, TEXT,
+                "the focused cell keeps readable text"
+            );
+        });
+    }
+
+    #[test]
     fn japanese_ime_in_a_cell_commits_to_the_buffer() {
         let proof = Proof::new();
         let mut ui = mount(proof.clone());
@@ -3558,6 +3810,40 @@ mod tests {
                 .get_untracked()
                 .contains("| 新しい日本 | 目標 |")
         );
+    }
+
+    #[test]
+    fn body_and_headings_follow_the_mockups_type_scale() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n\n# H1\n\n## H2\n\n### H3\n\n#### H4\n\nbody".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let size = |wanted: &str| {
+            let host = proof.host.get().expect("editor node");
+            with_doc(|d| {
+                let mut stack = vec![host];
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(t) = &d.nodes[id].kind
+                        && t.text.trim_end() == wanted
+                    {
+                        return d.nodes[id].computed.font_size;
+                    }
+                    stack.extend(d.nodes[id].children.iter().copied());
+                }
+                panic!("{wanted} drawn");
+            })
+        };
+        assert_eq!(size("intro"), 15.0, "body is 15px");
+        assert_eq!(size("body"), 15.0, "body is 15px");
+        assert_eq!(size("H1"), 24.0, "h1 is 24px");
+        assert_eq!(size("H2"), 19.0, "h2 is 19px");
+        assert_eq!(size("H3"), 16.0, "h3 is 16px");
+        assert_eq!(size("H4"), 16.0, "level 4 shares h3");
     }
 
     #[test]
@@ -3875,12 +4161,24 @@ mod tests {
         let texts = text_nodes(&proof);
         assert!(texts.iter().any(|text| text == "ledger"), "{texts:?}");
         assert!(
-            texts.iter().any(|text| text == "買い物ジャーナル"),
-            "{texts:?}"
+            !texts.iter().any(|text| text == "買い物ジャーナル"),
+            "a snippet fence has no title in its cap: {texts:?}"
         );
         assert!(
             texts.iter().any(|text| text == "2026-11-16 買い物"),
             "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == icons::CONTENT_COPY.ch.to_string()),
+            "a snippet cap offers copy: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| *text == icons::OPEN_IN_NEW.ch.to_string()),
+            "a snippet cap has no open button: {texts:?}"
         );
 
         let proof = Proof::new();
@@ -4015,7 +4313,7 @@ mod tests {
     }
 
     #[test]
-    fn a_page_transclusion_of_a_snippet_shows_its_language_label() {
+    fn a_page_transclusion_of_a_snippet_shows_its_language_label_and_line_numbers() {
         let proof = Proof::new();
         proof.source.set("intro\n\n![[id:s1]]\n".to_owned());
         proof.resolver.insert(
@@ -4037,9 +4335,68 @@ mod tests {
         let texts = text_nodes(&proof);
         assert!(texts.iter().any(|text| text == "ledger"), "{texts:?}");
         assert!(
-            texts.iter().any(|text| text == "買い物ジャーナル"),
-            "{texts:?}"
+            !texts.iter().any(|text| text == "買い物ジャーナル"),
+            "a snippet has no title in its cap: {texts:?}"
         );
+        assert!(texts.iter().any(|text| text == "1"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_multi_digit_snippet_preview_keeps_line_numbers_aligned() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:s1]]\n".to_owned());
+        let body = (1..=12)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        proof.resolver.insert(
+            &page_embed("s1"),
+            EmbedState::Resolved(EmbedContent {
+                id: "s1".to_owned(),
+                title: "Journal".to_owned(),
+                kind: "snippet".to_owned(),
+                language: "ledger".to_owned(),
+                body,
+                partial: false,
+                attachment: None,
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let texts = text_nodes(&proof);
+        for wanted in ["1", "9", "10", "11", "12"] {
+            assert!(
+                texts.iter().any(|text| text == wanted),
+                "missing line number {wanted}: {texts:?}"
+            );
+        }
+        let one = find_text_node(&proof, "1").expect("line 1");
+        let ten = find_text_node(&proof, "10").expect("line 10");
+        with_doc(|document| {
+            assert_eq!(
+                document.nodes[one].computed.text_align,
+                TextAlign::Right,
+                "line numbers are right aligned"
+            );
+            assert_eq!(
+                document.nodes[ten].computed.text_align,
+                TextAlign::Right,
+                "multi-digit line numbers are right aligned"
+            );
+            let one_width = document.window_rect(one).expect("line 1 laid out").width;
+            let ten_width = document.window_rect(ten).expect("line 10 laid out").width;
+            assert!(
+                one_width > 12,
+                "two-digit snippets widen the line-number box past the old 12px: {one_width}"
+            );
+            assert_eq!(
+                ten_width, one_width,
+                "every line number shares the same box width"
+            );
+        });
     }
 
     #[test]
@@ -4124,7 +4481,7 @@ mod tests {
     }
 
     #[test]
-    fn the_embed_menu_offers_open_and_copy_reference() {
+    fn the_embed_menu_offers_open_and_no_reference_copy() {
         let proof = Proof::new();
         proof.source.set("intro\n\n![[id:p2]]\n".to_owned());
         proof
@@ -4143,7 +4500,10 @@ mod tests {
 
         let texts = text_nodes(&proof);
         assert!(texts.iter().any(|text| text == "ページで開く"), "{texts:?}");
-        assert!(texts.iter().any(|text| text == "参照をコピー"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text == "参照をコピー"),
+            "the embed menu follows the mockup and drops the copy item: {texts:?}"
+        );
     }
 
     #[test]

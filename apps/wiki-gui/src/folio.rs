@@ -76,6 +76,8 @@ struct FolioTab {
 #[derive(Clone)]
 struct TitleChooser {
     gesture: LinkGesture,
+    /// The linked page name shown as the dialog title.
+    title: String,
     candidates: Vec<Summary>,
     /// The host body document the clicked link came from.
     source_id: String,
@@ -1785,6 +1787,7 @@ impl FolioState {
                 self.chooser_always.set(false);
                 self.chooser.set(Some(TitleChooser {
                     gesture,
+                    title: title.to_owned(),
                     candidates,
                     source_id: source_id.to_owned(),
                     link: activation.click.clone(),
@@ -3234,8 +3237,8 @@ fn top_bar(state: &FolioState) -> Div {
         .flex()
         .flex_row()
         .items_center()
-        .px(12.0_f32)
-        .gap(4.0_f32)
+        .px(16.0_f32)
+        .gap(8.0_f32)
         .on_hover(move |inside| hover_changed(&hover_state, inside))
         .child(nav)
         .child(tabs)
@@ -3258,7 +3261,7 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
         truncate_chars(&title, 22)
     })
     .font_family(sans())
-    .text_size(12.5_f32)
+    .text_size(12.0_f32)
     .dyn_style({
         let state = state.clone();
         let id = id.to_owned();
@@ -3270,8 +3273,8 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
     let close_state = state.clone();
     let close_id = id.to_owned();
     let close = div()
-        .size(28.0_f32)
-        .rounded(5.0_f32)
+        .size(20.0_f32)
+        .rounded(4.0_f32)
         .flex()
         .items_center()
         .justify_center()
@@ -3285,14 +3288,14 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
     let click_state = state.clone();
     let click_id = id.to_owned();
     div()
-        .h(30.0_f32)
-        .pl(9.0_f32)
-        .pr(2.0_f32)
-        .rounded(6.0_f32)
+        .h(28.0_f32)
+        .pl(12.0_f32)
+        .pr(8.0_f32)
+        .rounded(7.0_f32)
         .flex()
         .flex_row()
         .items_center()
-        .gap(4.0_f32)
+        .gap(6.0_f32)
         .cursor(CursorIcon::Pointer)
         .hover(|style| style.bg(SURFACE))
         .dyn_style({
@@ -3359,8 +3362,8 @@ fn connection_dot(state: &FolioState) -> Div {
     div()
         .node_ref(state.status_dot)
         .absolute()
-        .right(16.0_f32)
-        .top(15.0_f32)
+        .right(26.0_f32)
+        .top(19.0_f32)
         .size(6.0_f32)
         .rounded(3.0_f32)
         .bg(if connected { HAIRLINE_STRONG } else { DANGER })
@@ -3451,7 +3454,7 @@ fn document_row(state: &FolioState, id: &str) -> Div {
                         div()
                             .w_full()
                             .max_w(BODY_WIDTH)
-                            .pt(12.0_f32)
+                            .pt(56.0_f32)
                             .flex()
                             .flex_col()
                             .child(chrome)
@@ -3815,6 +3818,7 @@ fn editor_area(
             return_focus: None,
             caret_source_needs_focus: false,
             breakout: Some(breakout),
+            focus: None,
         },
     )
     .read_only(false)
@@ -4772,9 +4776,10 @@ fn chooser_view(state: &FolioState) -> View {
     let Some(chooser) = state.chooser.get() else {
         return div().into_view();
     };
+    let (sans_family, mono_family) = super::fonts();
     let selected = state.chooser_selected.get();
     let always = state.chooser_always.get();
-    let mut rows = div().flex().flex_col().w_full().p(6.0_f32).gap(2.0_f32);
+    let mut rows = div().flex().flex_col().w_full().gap(8.0_f32);
     for (index, summary) in chooser.candidates.iter().enumerate() {
         let open_state = state.clone();
         let is_selected = index == selected;
@@ -4783,31 +4788,115 @@ fn chooser_view(state: &FolioState) -> View {
         } else {
             summary.excerpt.clone()
         };
+        // Snippet/code candidates use the mono face with tight line boxes;
+        // prose pages use the body face with the mockup's taller line boxes.
+        let is_code = summary.is_snippet()
+            || summary.content_type == "code"
+            || summary
+                .kinds
+                .iter()
+                .any(|kind| kind == "snippet" || kind == "code")
+            || summary
+                .format
+                .as_deref()
+                .is_some_and(|format| !format.trim().is_empty())
+            || summary
+                .language
+                .as_deref()
+                .is_some_and(|language| !language.trim().is_empty());
+        let (family, line_height) = if is_code {
+            (mono_family.as_str(), LineHeight::Px(17.0_f32))
+        } else {
+            (sans_family.as_str(), LineHeight::Px(24.0_f32))
+        };
+        let mut preview = div().flex().flex_col().w_full().gap(3.0_f32);
+        for (line_index, line) in excerpt.lines().take(3).enumerate() {
+            preview = preview.child(
+                text(line.to_owned())
+                    .font_family(family)
+                    .text_size(12.0_f32)
+                    .line_height(line_height)
+                    .text_color(if line_index == 0 { TEXT } else { TEXT_MUTED }),
+            );
+        }
         rows = rows.child(
             div()
                 .w_full()
                 .px(12.0_f32)
-                .py(10.0_f32)
-                .rounded(6.0_f32)
+                .py(12.0_f32)
+                .rounded(8.0_f32)
+                .border(1.5_f32)
+                .border_color(if is_selected {
+                    ACCENT
+                } else {
+                    Color::TRANSPARENT
+                })
                 .bg(if is_selected {
                     SURFACE_HOVER
                 } else {
-                    rgba(0x00000000)
+                    Color::TRANSPARENT
                 })
                 .cursor(CursorIcon::Pointer)
-                .hover(|style| style.bg(SURFACE_HOVER))
+                .hover(move |style| {
+                    if is_selected {
+                        style.bg(SURFACE_HOVER)
+                    } else {
+                        style.bg(SURFACE_RAISED)
+                    }
+                })
                 .on_click(move |event| {
                     event.stop_propagation();
                     open_state.choose_candidate(index);
                 })
-                .child(
-                    text(excerpt)
-                        .font_family(sans())
-                        .text_size(13.0_f32)
-                        .text_color(TEXT_MUTED),
-                ),
+                .child(preview),
         );
     }
+    let dismiss_close = state.clone();
+    let close = div()
+        .size(28.0_f32)
+        .flex_none()
+        .rounded(6.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Button).label("閉じる"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            dismiss_close.chooser.set(None);
+            dismiss_close.chooser_always.set(false);
+            dismiss_close.focus_active_editor();
+        })
+        .child(icon(icons::CLOSE, 14.0_f32).text_color(TEXT_FAINT));
+    let head = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(6.0_f32)
+        .child(
+            div()
+                .w_full()
+                .h(28.0_f32)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("同名のページがあります")
+                        .font_family(sans_family.as_str())
+                        .text_size(12.0_f32)
+                        .text_color(TEXT_MUTED),
+                )
+                .child(close),
+        )
+        .child(
+            text(chooser.title.clone())
+                .font_family(sans_family.as_str())
+                .text_size(19.0_f32)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT),
+        );
     let toggle_state = state.clone();
     let checkbox = div()
         .flex()
@@ -4843,17 +4932,11 @@ fn chooser_view(state: &FolioState) -> View {
         )
         .child(
             text("今後もこのページを開く")
-                .font_family(sans())
+                .font_family(sans_family.as_str())
                 .text_size(12.0_f32)
                 .text_color(TEXT_MUTED),
         );
-    let footer = div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .px(6.0_f32)
-        .pb(6.0_f32)
-        .child(checkbox);
+    let footer = div().w_full().flex().flex_row().child(checkbox);
     let dismiss = state.clone();
     let key_state = state.clone();
     let overlay = node_ref();
@@ -4912,10 +4995,15 @@ fn chooser_view(state: &FolioState) -> View {
         })
         .child(
             div()
-                .w(420.0_f32)
+                .w(560.0_f32)
                 .bg(ELEVATED)
-                .rounded(10.0_f32)
+                .rounded(12.0_f32)
+                .p(20.0_f32)
+                .flex()
+                .flex_col()
+                .gap(16.0_f32)
                 .on_click(|event| event.stop_propagation())
+                .child(head)
                 .child(rows)
                 .child(footer),
         )
@@ -5137,19 +5225,22 @@ fn info_view(state: &FolioState) -> View {
         .px(8.0_f32)
         .rounded(5.0_f32)
         .flex()
+        .flex_row()
         .items_center()
+        .gap(8.0_f32)
         .cursor(CursorIcon::Pointer)
         .hover(|style| style.bg(SURFACE_HOVER))
-        .access(|access| access.role(Role::Button).label("削除…"))
+        .access(|access| access.role(Role::Button).label("ページを削除"))
         .on_click(move |event| {
             event.stop_propagation();
             delete_state.open_delete();
         })
+        .child(icon(icons::DELETE, 15.0_f32).text_color(DANGER))
         .child(
-            text("削除…")
+            text("ページを削除")
                 .font_family(sans())
                 .text_size(12.0_f32)
-                .text_color(TEXT_MUTED),
+                .text_color(DANGER),
         );
     let delete_row = div()
         .w_full()
@@ -5158,7 +5249,7 @@ fn info_view(state: &FolioState) -> View {
         .justify_start()
         .child(delete_action);
     let panel = div()
-        .w(480.0_f32)
+        .w(520.0_f32)
         .bg(ELEVATED)
         .rounded(12.0_f32)
         .shadow_lg()
@@ -5664,6 +5755,10 @@ fn palette_row(
 fn date_overlay(state: &FolioState) -> Div {
     let click_state = state.clone();
     let label_state = state.clone();
+    let bg_state = state.clone();
+    let icon_state = state.clone();
+    let text_state = state.clone();
+    let hovered = signal(false);
     div()
         .absolute()
         .left(20.0_f32)
@@ -5671,20 +5766,42 @@ fn date_overlay(state: &FolioState) -> Div {
         .h(30.0_f32)
         .px(10.0_f32)
         .rounded(8.0_f32)
-        .bg(SURFACE_RAISED)
+        .dyn_style(move |style| {
+            style.bg(if bg_state.calendar_open.get() {
+                SURFACE_RAISED
+            } else if hovered.get() {
+                SURFACE_HOVER
+            } else {
+                SURFACE
+            })
+        })
         .flex()
         .flex_row()
         .items_center()
         .gap(8.0_f32)
         .cursor(CursorIcon::Pointer)
-        .hover(|style| style.bg(SURFACE_HOVER))
+        .on_hover(move |inside| hovered.set(inside))
         .on_click(move |_| click_state.toggle_calendar())
-        .child(icon(icons::CALENDAR_MONTH, 14.0_f32).text_color(ACCENT))
+        .child(
+            icon(icons::CALENDAR_MONTH, 14.0_f32).dyn_style(move |style| {
+                style.text_color(if icon_state.calendar_open.get() {
+                    ACCENT
+                } else {
+                    TEXT_FAINT
+                })
+            }),
+        )
         .child(
             text(move || jp_date(label_state.today.get()))
                 .font_family(sans())
                 .text_size(13.0_f32)
-                .text_color(TEXT),
+                .dyn_style(move |style| {
+                    style.text_color(if text_state.calendar_open.get() {
+                        TEXT
+                    } else {
+                        TEXT_MUTED
+                    })
+                }),
         )
 }
 
@@ -7583,6 +7700,110 @@ mod tests {
             state.active_id().as_deref(),
             Some("p2"),
             "open page navigates the current tab"
+        );
+    }
+
+    #[test]
+    fn the_embed_menu_edit_focuses_the_target_and_shows_the_focus_cap() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "referenced"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        let p2 = buffer_of(&state, "p2");
+        let view = embed_view_of(&p2);
+        ui.update();
+
+        click_icon_button(&mut ui, &icons::MORE_HORIZ.ch.to_string());
+        ui.update();
+        assert!(visible_text().contains("編集"), "{}", visible_text());
+        click_text_action(&mut ui, "編集");
+        advance_ui(&mut ui, 1);
+        assert!(
+            !visible_text().contains("編集"),
+            "the edit action closes the menu: {}",
+            visible_text()
+        );
+        assert_eq!(
+            focused_node(),
+            view.host.get(),
+            "編集 focuses the embedded target editor"
+        );
+        let text = visible_text();
+        assert!(text.contains("Esc"), "the focused cap shows the Esc hint");
+        assert!(
+            text.contains(icons::CHECK.ch),
+            "the focused cap shows the done check button"
+        );
+
+        click_icon_button(&mut ui, &icons::CHECK.ch.to_string());
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            p1.host.get(),
+            "the done button ends embed editing and returns to the host"
+        );
+    }
+
+    #[test]
+    fn focusing_a_table_cell_in_an_embed_keeps_the_focus_cap() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "| A | B |\n| --- | --- |\n| 1 | 2 |\n"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        let p2 = buffer_of(&state, "p2");
+        let view = embed_view_of(&p2);
+        ui.update();
+
+        let cell = view.cells.borrow()[0]
+            .get()
+            .expect("the embedded table cell is mounted");
+        click_node(&mut ui, cell);
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            Some(cell),
+            "the table cell inside the embed takes focus"
+        );
+        let text = visible_text();
+        assert!(
+            text.contains("Esc"),
+            "the focused cap shows the Esc hint: {text}"
+        );
+        assert!(
+            text.contains(icons::CHECK.ch),
+            "the focused cap shows the done check: {text}"
+        );
+        let title = find_text_node("Two").expect("the embed title is drawn");
+        let accent_border = with_doc(|document| {
+            let mut id = title;
+            loop {
+                if document.nodes[id].computed.border_color == ACCENT {
+                    return true;
+                }
+                match document.nodes[id].parent {
+                    Some(parent) => id = parent,
+                    None => return false,
+                }
+            }
+        });
+        assert!(
+            accent_border,
+            "the focused embed cap is outlined in the accent color"
+        );
+
+        p1.host.focus();
+        ui.update();
+        let text = visible_text();
+        assert!(!text.contains("Esc"), "leaving the embed clears the cap");
+        assert!(
+            !text.contains(icons::CHECK.ch),
+            "leaving the embed hides the done check"
         );
     }
 
@@ -9984,6 +10205,11 @@ mod tests {
         ]);
         let state = FolioState::new(source, true);
         let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale(120),
+        });
+        ui.update();
         click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
         ui.update();
         assert!(state.chooser.get_untracked().is_some());
@@ -10011,6 +10237,105 @@ mod tests {
             "a click in the panel padding stays inside the chooser"
         );
         assert_eq!(state.active_id().as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn chooser_shows_the_mockup_header_title_and_close_button() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Dup]]"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "beta body"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale(120),
+        });
+        ui.update();
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+        ui.update();
+
+        let text = visible_text();
+        assert!(text.contains("同名のページがあります"), "{text}");
+        assert!(text.contains("Dup"), "the linked page name is the title");
+        assert!(
+            find_text_node("alpha body").is_some(),
+            "the excerpt preview is drawn"
+        );
+
+        let label = find_text_node("今後もこのページを開く").expect("the checkbox label");
+        let panel = with_doc(|document| {
+            let mut id = label;
+            loop {
+                let node = &document.nodes[id];
+                if node.listeners.click.is_some() && node.rect.width > 300 {
+                    return document.window_rect(id).expect("panel laid out");
+                }
+                id = node.parent.expect("the panel ancestor");
+            }
+        });
+        assert_eq!(panel.width, 560, "the chooser is 560px wide: {panel:?}");
+
+        click_icon_button(&mut ui, &icons::CLOSE.ch.to_string());
+        ui.update();
+        assert!(state.chooser.get_untracked().is_none());
+        assert_eq!(
+            focused_node(),
+            buffer_of(&state, "p1").host.get(),
+            "closing returns focus to the body"
+        );
+    }
+
+    #[test]
+    fn chooser_previews_use_the_body_face_for_prose_and_mono_for_code() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Dup]]"),
+            ("a", "Dup", "alpha body"),
+            ("b", "Dup", "2026-11-16 * 買い物"),
+        ]);
+        for summary in source.summaries.borrow_mut().iter_mut() {
+            if summary.id == "b" {
+                summary.kinds = vec!["wiki".to_owned(), "code".to_owned()];
+            }
+        }
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale(120),
+        });
+        ui.update();
+        click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+        ui.update();
+
+        let (sans, mono) = crate::fonts();
+        let prose = find_text_node("alpha body").expect("the prose preview is drawn");
+        let code = find_text_node("2026-11-16 * 買い物").expect("the code preview is drawn");
+        with_doc(|document| {
+            assert_eq!(
+                document.nodes[prose].computed.font_family.0.to_string(),
+                sans.as_str(),
+                "prose candidates use the body face"
+            );
+            assert_eq!(document.nodes[prose].computed.font_size, 12.0);
+            assert_eq!(
+                document.nodes[prose].computed.line_height,
+                LineHeight::Px(24.0),
+                "prose preview lines use the mockup's taller line box"
+            );
+            assert_eq!(
+                document.nodes[code].computed.font_family.0.to_string(),
+                mono.as_str(),
+                "code candidates use the mono face"
+            );
+            assert_eq!(document.nodes[code].computed.font_size, 12.0);
+            assert_eq!(
+                document.nodes[code].computed.line_height,
+                LineHeight::Px(17.0),
+                "code preview lines use the mockup's tight line box"
+            );
+        });
     }
 
     #[test]
@@ -11321,17 +11646,71 @@ mod tests {
         let (state, _) = state_with_today(source, true, today);
         let mut ui = mount(state.clone());
         let label = jp_date(today);
+        let overlay_colors = || {
+            with_doc(|document| {
+                let mut label_node = None;
+                let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(text) = &document.nodes[id].kind
+                        && text.text == label
+                    {
+                        label_node = Some(id);
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                let label_node = label_node.expect("the date label is drawn");
+                let root = document.nodes[label_node]
+                    .parent
+                    .expect("the date overlay wraps the label");
+                let glyph = icons::CALENDAR_MONTH.ch.to_string();
+                let mut stack = vec![root];
+                let mut icon_node = None;
+                while let Some(id) = stack.pop() {
+                    if matches!(
+                        &document.nodes[id].kind,
+                        NodeKind::Text(text) if text.text == glyph
+                    ) {
+                        icon_node = Some(id);
+                        break;
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                let icon_node = icon_node.expect("the calendar icon is drawn");
+                (
+                    document.nodes[root].computed.background,
+                    document.nodes[icon_node].computed.color,
+                    document.nodes[label_node].computed.color,
+                )
+            })
+        };
 
         assert!(visible_text().contains(&label));
+        assert_eq!(
+            overlay_colors(),
+            (SURFACE, TEXT_FAINT, TEXT_MUTED),
+            "the closed overlay stays quiet like editor.elyx"
+        );
         click_text_action(&mut ui, &label);
         assert!(state.calendar_open.get_untracked());
         assert_eq!(state.calendar_month.get_untracked(), first_of_month(today));
         assert_eq!(focused_node(), state.calendar_overlay.get());
         assert!(visible_text().contains("2026年12月"));
+        assert_eq!(
+            overlay_colors(),
+            (SURFACE_RAISED, ACCENT, TEXT),
+            "the open overlay follows calendar.elyx"
+        );
 
         press_named(&mut ui, NamedKey::Escape, Modifiers::default());
         assert!(!state.calendar_open.get_untracked());
         assert_eq!(focused_node(), buffer_of(&state, "p1").host.get());
+        ui.handle_event(WindowEvent::PointerLeft);
+        ui.update();
+        assert_eq!(
+            overlay_colors(),
+            (SURFACE, TEXT_FAINT, TEXT_MUTED),
+            "closing the calendar restores the quiet overlay"
+        );
     }
 
     #[test]
@@ -12473,7 +12852,7 @@ mod tests {
         shortcut(&mut ui, "i");
         ui.update();
         assert!(state.info_open.get_untracked());
-        click_text_action(&mut ui, "削除…");
+        click_text_action(&mut ui, "ページを削除");
         ui.update();
         assert!(state.delete_open.get_untracked());
         assert!(!state.info_open.get_untracked());
@@ -12546,7 +12925,7 @@ mod tests {
         let editor = buffer_of(&state, "p1").host;
 
         shortcut(&mut ui, "i");
-        click_text_action(&mut ui, "削除…");
+        click_text_action(&mut ui, "ページを削除");
         ui.update();
         assert!(state.delete_open.get_untracked());
         click_text_action(&mut ui, "キャンセル");
@@ -12556,7 +12935,7 @@ mod tests {
         assert_eq!(focused_node(), editor.get());
 
         shortcut(&mut ui, "i");
-        click_text_action(&mut ui, "削除…");
+        click_text_action(&mut ui, "ページを削除");
         ui.update();
         press_named(&mut ui, NamedKey::Escape, Modifiers::default());
         ui.update();
@@ -12566,7 +12945,7 @@ mod tests {
         assert_eq!(state.tabs.get_untracked().len(), 1);
 
         shortcut(&mut ui, "i");
-        click_text_action(&mut ui, "削除…");
+        click_text_action(&mut ui, "ページを削除");
         ui.update();
         click_point(&mut ui, PointF::new(4.0, 4.0));
         assert!(!state.delete_open.get_untracked());
@@ -12579,7 +12958,7 @@ mod tests {
         let state = FolioState::new(source.clone(), false);
         let mut ui = mount(state.clone());
         shortcut(&mut ui, "i");
-        click_text_action(&mut ui, "削除…");
+        click_text_action(&mut ui, "ページを削除");
         ui.update();
 
         source.fail_delete.set(true);
@@ -12720,7 +13099,7 @@ mod tests {
         let cell_padding = with_doc(|document| document.nodes[cell].computed.padding_left);
         assert_eq!(
             cell_padding,
-            (column_left - table.x) as f32 + 10.0,
+            (column_left - table.x) as f32 + 12.0,
             "the first table cell's inner padding absorbs the breakout"
         );
         assert_eq!(
@@ -12760,7 +13139,7 @@ mod tests {
         let state = FolioState::new(source.clone(), true);
         let mut ui = mount(state.clone());
         shortcut(&mut ui, "i");
-        click_text_action(&mut ui, "削除…");
+        click_text_action(&mut ui, "ページを削除");
         ui.update();
 
         source.external_save("p1", "changed elsewhere");
@@ -12789,7 +13168,7 @@ mod tests {
         let state = FolioState::new(source.clone(), true);
         let mut ui = mount(state.clone());
         shortcut(&mut ui, "i");
-        click_text_action(&mut ui, "削除…");
+        click_text_action(&mut ui, "ページを削除");
         ui.update();
 
         source.external_save("p1", "changed elsewhere");
@@ -12821,7 +13200,7 @@ mod tests {
         assert!(p1.dirty.get());
 
         shortcut(&mut ui, "i");
-        click_text_action(&mut ui, "削除…");
+        click_text_action(&mut ui, "ページを削除");
         ui.update();
         click_text_action(&mut ui, "削除");
         ui.update();
@@ -12885,7 +13264,7 @@ mod tests {
             },
         );
         shortcut(&mut ui, "i");
-        click_text_action(&mut ui, "削除…");
+        click_text_action(&mut ui, "ページを削除");
         ui.update();
         click_text_action(&mut ui, "削除");
         ui.update();
@@ -12928,7 +13307,7 @@ mod tests {
         assert_eq!(state.tabs.get_untracked().len(), 2);
 
         shortcut(&mut ui, "i");
-        click_text_action(&mut ui, "削除…");
+        click_text_action(&mut ui, "ページを削除");
         ui.update();
         click_text_action(&mut ui, "削除");
         ui.update();
@@ -13228,6 +13607,88 @@ mod tests {
                 .contains("| xcellA | cellB |"),
             "editing the clicked cell commits to the body"
         );
+    }
+
+    #[test]
+    fn a_wide_attachment_breaks_out_and_a_narrow_one_stays_in_the_column() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
+        source.add_attachment("att-1", "wide.png", "image/png", Some(&tiny_png(4, 3)));
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            let page = &mut workspaces.get_mut("att-1").expect("attachment page").page;
+            for attribute in &mut page.attributes {
+                match attribute.key.as_str() {
+                    "width" => attribute.value = json!(2400),
+                    "height" => attribute.value = json!(1250),
+                    _ => {}
+                }
+            }
+        }
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale(120),
+        });
+        ui.update();
+        let find_text = |wanted: &str| -> NodeId {
+            with_doc(|document| {
+                let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(text) = &document.nodes[id].kind
+                        && text.text.trim_end() == wanted
+                    {
+                        return id;
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                panic!("missing {wanted:?}");
+            })
+        };
+        let intro = find_text("intro");
+        let column_left =
+            with_doc(|document| document.window_rect(intro).expect("intro laid out").x);
+        let image = find_image_node().expect("the wide image is drawn");
+        let rect = with_doc(|document| document.window_rect(image).expect("image laid out"));
+        assert_eq!(
+            rect.x,
+            column_left - 80,
+            "a wide image breaks out 80px past the column (column {column_left}, rect {rect:?})"
+        );
+        assert_eq!(rect.width, 960, "a wide image is 800 + 2*80 wide");
+        ui.update();
+        click_point(
+            &mut ui,
+            PointF::new(
+                rect.x as f32 + 2.0,
+                rect.y as f32 + rect.height as f32 / 2.0,
+            ),
+        );
+        assert!(
+            state.lightbox.get_untracked().is_some(),
+            "clicking the wide image's breakout edge opens the lightbox"
+        );
+
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
+        source.add_attachment("att-1", "narrow.png", "image/png", Some(&tiny_png(4, 3)));
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale(120),
+        });
+        ui.update();
+        let intro = find_text("intro");
+        let column_left =
+            with_doc(|document| document.window_rect(intro).expect("intro laid out").x);
+        let image = find_image_node().expect("the narrow image is drawn");
+        let rect = with_doc(|document| document.window_rect(image).expect("image laid out"));
+        assert_eq!(
+            rect.x, column_left,
+            "an image that fits stays in the column"
+        );
+        assert_eq!(rect.width, 800, "an image that fits keeps the column width");
+        ui.update();
     }
 
     #[test]
