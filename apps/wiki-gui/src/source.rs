@@ -469,6 +469,8 @@ struct RpcFailure {
     affects_status: bool,
     message: String,
     conflict: Option<Conflict>,
+    /// The JSON-RPC error code, when the server answered with an error.
+    code: Option<i64>,
 }
 
 impl RpcFailure {
@@ -477,6 +479,7 @@ impl RpcFailure {
             affects_status: true,
             message: message.into(),
             conflict: None,
+            code: None,
         }
     }
 
@@ -485,6 +488,7 @@ impl RpcFailure {
             affects_status: false,
             message: error_message(error),
             conflict: conflict_from_error(error),
+            code: error.get("code").and_then(Value::as_i64),
         }
     }
 }
@@ -532,6 +536,21 @@ pub(crate) fn rpc(method: &str, params: Value) -> Result<Value, String> {
 pub(crate) fn save_content(id: &str, rev: u64, body: &str) -> Result<Content, String> {
     let value = rpc("save", json!({ "id": id, "rev": rev, "body": body }))?;
     serde_json::from_value(value).map_err(|error| format!("save の解釈に失敗: {error}"))
+}
+
+/// The minimal argument interpretation the local providers support:
+/// `depth: N` for `wiki/transclude`. Full query/argument parsing is not
+/// implemented yet.
+pub(crate) fn interpreter_depth(args: &str) -> Option<u64> {
+    args.split(',')
+        .find_map(|part| {
+            let (key, value) = part.split_once(':')?;
+            if key.trim() != "depth" {
+                return None;
+            }
+            value.trim().parse::<u64>().ok()
+        })
+        .map(|depth| depth.min(3))
 }
 
 pub(crate) fn load_providers() -> Vec<String> {
@@ -594,6 +613,29 @@ pub(crate) fn load_summaries() -> Result<Vec<Summary>, String> {
 // WikiSource
 // ---------------------------------------------------------------------------
 
+/// The display payload of one Interpreter call (`provider_call`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProviderCallResult {
+    pub(crate) display: String,
+    pub(crate) media_type: String,
+    pub(crate) data: Value,
+    pub(crate) partial: bool,
+}
+
+/// Why an Interpreter call did not produce a display. The provider being
+/// unreachable is distinct from a provider error: the former shows 「未接続」,
+/// the latter its short message. Neither is a connection failure of the wiki
+/// server itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProviderCallError {
+    /// The provider could not be reached (transport failure or 503).
+    Unavailable(String),
+    /// The provider answered with a JSON-RPC error. `code` is the server's
+    /// error code when it sent one; the message is kept for the quiet inline
+    /// detail and the stderr log.
+    Failed { code: Option<i64>, message: String },
+}
+
 pub(crate) trait WikiSource {
     fn status(&self) -> Source;
     fn boot_error(&self) -> Option<String>;
@@ -606,6 +648,16 @@ pub(crate) trait WikiSource {
     /// Renames a page through `update_meta`, checked against `rev`. The body is
     /// untouched; the returned `Content` carries the new revision.
     fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError>;
+    /// Calls one Interpreter provider for the page `id` with its raw `args`.
+    /// The local providers use `id`; the raw args are forwarded for future
+    /// providers (only a `depth:` argument is interpreted locally, for
+    /// `wiki/transclude`).
+    fn provider_call(
+        &self,
+        provider: &str,
+        id: &str,
+        args: &str,
+    ) -> Result<ProviderCallResult, ProviderCallError>;
     fn session(&self) -> Option<SessionFile>;
     fn store_session(&self, session: SessionFile);
     /// The palette frecency recorded in the cache (D-54).
@@ -925,6 +977,74 @@ impl WikiSource for LocalSource {
         Ok(content)
     }
 
+    fn provider_call(
+        &self,
+        provider: &str,
+        id: &str,
+        args: &str,
+    ) -> Result<ProviderCallResult, ProviderCallError> {
+        let mut params = json!({
+            "name": provider,
+            "id": id,
+            "args": args,
+        });
+        if let Some(depth) = interpreter_depth(args) {
+            params["depth"] = json!(depth);
+        }
+        match rpc_detailed("provider_call", params) {
+            Ok(value) => {
+                self.mark_connected();
+                let display = value
+                    .get("display")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let media_type = value
+                    .get("media_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("text/plain")
+                    .to_owned();
+                let data = value.get("data").cloned().unwrap_or(Value::Null);
+                let partial = value
+                    .get("partial")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Ok(ProviderCallResult {
+                    display,
+                    media_type,
+                    data,
+                    partial,
+                })
+            }
+            Err(failure) => {
+                let message = failure.message.clone();
+                eprintln!("wiki-gui: provider_call failed: {message}");
+                if failure.affects_status {
+                    // A transport failure is scoped to this provider call: the
+                    // provider call is secondary to the page, so leave the
+                    // source status alone rather than marking the whole wiki
+                    // offline. The Interpreter shows 「未接続」/unavailable on
+                    // its own and the next successful call syncs the status.
+                    Err(ProviderCallError::Unavailable(message))
+                } else {
+                    // A JSON-RPC error is a healthy server answering. 503 means
+                    // the provider is not connected; any other error is the
+                    // provider's own short message (for example an unknown
+                    // provider name) with its code.
+                    self.mark_connected();
+                    if failure.code == Some(503) {
+                        Err(ProviderCallError::Unavailable(message))
+                    } else {
+                        Err(ProviderCallError::Failed {
+                            code: failure.code,
+                            message,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
     fn session(&self) -> Option<SessionFile> {
         self.cache.borrow().session.clone()
     }
@@ -1062,5 +1182,20 @@ mod tests {
         assert_eq!(ConflictField::Title.label(), "タイトル");
         assert_eq!(ConflictField::Tags.label(), "タグ");
         assert_eq!(ConflictField::Aliases.label(), "別名");
+    }
+
+    #[test]
+    fn interpreter_depth_accepts_spaces_around_the_colon_and_ignores_other_args() {
+        assert_eq!(interpreter_depth("depth: 2"), Some(2));
+        assert_eq!(interpreter_depth("a: 1, depth: 2"), Some(2));
+        assert_eq!(
+            interpreter_depth("depth:9"),
+            Some(3),
+            "depth is clamped to 3"
+        );
+        assert_eq!(interpreter_depth("depth: 2, b: 3"), Some(2));
+        assert_eq!(interpreter_depth(""), None);
+        assert_eq!(interpreter_depth("a: depth"), None);
+        assert_eq!(interpreter_depth("depth: x"), None);
     }
 }

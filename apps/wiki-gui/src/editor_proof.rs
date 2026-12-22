@@ -199,7 +199,7 @@ let x = 1;
 ```
 ";
 
-fn hash_of(s: &str) -> u64 {
+pub(crate) fn hash_of(s: &str) -> u64 {
     let mut h = DefaultHasher::new();
     s.hash(&mut h);
     h.finish()
@@ -1026,7 +1026,7 @@ pub(crate) enum EmbedRef {
     Page(LinkTarget),
     Fence { spec: FenceSpec, body: String },
     Query { text: String },
-    Interpreter { provider: String },
+    Interpreter { provider: String, args: String },
 }
 
 /// The content an embed points at.
@@ -1038,6 +1038,8 @@ pub(crate) struct EmbedContent {
     /// The syntax highlighting language; the cap shows it for snippet embeds only.
     pub(crate) language: String,
     pub(crate) body: String,
+    /// An Interpreter answer that only covers part of the requested result.
+    pub(crate) partial: bool,
 }
 
 /// What a resolver knows about one embed.
@@ -1045,6 +1047,14 @@ pub(crate) struct EmbedContent {
 pub(crate) enum EmbedState {
     Resolved(EmbedContent),
     Unresolved,
+    /// An Interpreter provider could not be reached (not connected, transport
+    /// failure). Shown as a quiet one-line placeholder, not a danger state.
+    InterpreterUnavailable,
+    /// An Interpreter provider answered with an error code and message.
+    InterpreterError {
+        code: Option<i64>,
+        message: String,
+    },
 }
 
 /// The view handles for editing one embedded target in place. The target's
@@ -1094,6 +1104,11 @@ pub(crate) trait EmbedResolver {
     fn edit(&self, _embed: &EmbedRef, _id: &str, _depth: usize, _path: &str) -> Option<EmbedEdit> {
         None
     }
+
+    /// Re-runs an Interpreter embed. The default does nothing (the proof
+    /// resolver has no provider); the shell invalidates its cache entry and
+    /// lets the prefetch effect call the provider again.
+    fn rerun(&self, _embed: &EmbedRef) {}
 }
 
 /// An in-memory resolver: the proof fills it directly, the shell backs it with a
@@ -1157,13 +1172,14 @@ pub(crate) fn embed_cache_key(embed: &EmbedRef) -> String {
             None => format!("snippet:{}:{:x}", spec.preset, hash_of(body)),
         },
         EmbedRef::Query { text } => format!("query:{text}"),
-        EmbedRef::Interpreter { provider } => format!("interpreter:{provider}"),
+        EmbedRef::Interpreter { provider, args } => format!("interpreter:{provider}:{args}"),
     }
 }
 
 /// The state a resolver can answer without a lookup: an authored `!` fence keeps
-/// its body in the source, and a query or interpreter embed has no referenced
-/// content yet, so only its own expression is shown.
+/// its body in the source, and a query embed has no referenced content yet, so
+/// only its own expression is shown. An interpreter embed needs a provider
+/// call, so it is resolved by the shell's prefetch cache instead.
 pub(crate) fn intrinsic_embed_state(embed: &EmbedRef) -> Option<EmbedState> {
     match embed {
         EmbedRef::Fence { spec, body } if spec.id.is_none() => {
@@ -1182,11 +1198,6 @@ pub(crate) fn intrinsic_embed_state(embed: &EmbedRef) -> Option<EmbedState> {
         EmbedRef::Query { text } => Some(EmbedState::Resolved(EmbedContent {
             kind: "query".to_owned(),
             title: text.clone(),
-            ..EmbedContent::default()
-        })),
-        EmbedRef::Interpreter { provider } => Some(EmbedState::Resolved(EmbedContent {
-            kind: "interpreter".to_owned(),
-            title: provider.clone(),
             ..EmbedContent::default()
         })),
         _ => None,
@@ -1217,8 +1228,9 @@ fn embed_ref(embed: &Embed) -> EmbedRef {
             body: body.clone(),
         },
         Embed::Query { text, .. } => EmbedRef::Query { text: text.clone() },
-        Embed::Interpreter { provider, .. } => EmbedRef::Interpreter {
+        Embed::Interpreter { provider, args } => EmbedRef::Interpreter {
             provider: provider.clone(),
+            args: args.clone(),
         },
     }
 }
@@ -1238,7 +1250,7 @@ fn embed_fallback_title(embed: &EmbedRef) -> String {
             }
         }
         EmbedRef::Query { text } => text.clone(),
-        EmbedRef::Interpreter { provider } => provider.clone(),
+        EmbedRef::Interpreter { provider, .. } => provider.clone(),
     }
 }
 
@@ -1294,6 +1306,9 @@ fn embed_block_view(
     path: String,
     parent_host: NodeRef,
 ) -> View {
+    if matches!(embed, EmbedRef::Interpreter { .. }) {
+        return interpreter_block_view(embed, state, source_text, resolver);
+    }
     let EmbedState::Resolved(content) = state else {
         return unresolved_embed_view(embed, source_text);
     };
@@ -1779,6 +1794,31 @@ fn embed_conflict_action(label: &str, click: impl Fn() + 'static) -> Div {
 
 /// The depth fallback: a normal link, with a quiet icon showing it came from an embed.
 fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedResolver>) -> View {
+    if let EmbedRef::Interpreter { provider, args } = embed {
+        // An Interpreter has no target page to open, so its depth-4 fallback is
+        // plain non-clickable text instead of a link.
+        let sans = super::fonts().0.as_str();
+        let args = args.trim();
+        let label = if args.is_empty() {
+            provider.clone()
+        } else {
+            format!("{provider}({args})")
+        };
+        return div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(6.0_f32)
+            .py(2.0_f32)
+            .child(icon(icons::LINK_OFF, 12.0_f32).text_color(TEXT_FAINT))
+            .child(
+                text(label)
+                    .font_family(sans)
+                    .text_size(13.0_f32)
+                    .text_color(TEXT_MUTED),
+            )
+            .into_view();
+    }
     let sans = super::fonts().0.as_str();
     let (title, id, kind) = match state {
         EmbedState::Resolved(content) => {
@@ -1789,7 +1829,7 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
             };
             (title, content.id.clone(), content.kind.clone())
         }
-        EmbedState::Unresolved => (embed_fallback_title(embed), String::new(), String::new()),
+        _ => (embed_fallback_title(embed), String::new(), String::new()),
     };
     let open_title = title.clone();
     div()
@@ -1931,6 +1971,400 @@ fn unresolved_embed_view(embed: &EmbedRef, source_text: &str) -> View {
                 .rounded_b(10.0_f32),
         )
         .into_view()
+}
+
+/// The Interpreter frame: the same quiet cap and closing line as an embed,
+/// with the provider name and kind on the left and rerun/menu on the right.
+/// Its body is the provider's `display` text (no markdown formatting is
+/// applied in this proof surface).
+fn interpreter_block_view(
+    embed: &EmbedRef,
+    state: &EmbedState,
+    source_text: &str,
+    resolver: Rc<dyn EmbedResolver>,
+) -> View {
+    let EmbedRef::Interpreter { provider, .. } = embed else {
+        return unresolved_embed_view(embed, source_text);
+    };
+    match state {
+        EmbedState::Resolved(content) => {
+            let cap = interpreter_cap(
+                embed,
+                provider,
+                source_text,
+                resolver.clone(),
+                content.partial,
+            );
+            let body = if content.body.trim().is_empty() {
+                div().into_view()
+            } else {
+                interpreter_body_view(content)
+            };
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .child(cap)
+                .child(body)
+                .child(
+                    div()
+                        .w_full()
+                        .h(1.0_f32)
+                        .bg(HAIRLINE_STRONG)
+                        .rounded_b(10.0_f32),
+                )
+                .into_view()
+        }
+        EmbedState::InterpreterUnavailable => {
+            interpreter_line_view(embed, provider, icons::LINK_OFF, "未接続", None, resolver)
+        }
+        EmbedState::InterpreterError { code, message } => interpreter_line_view(
+            embed,
+            provider,
+            icons::WARNING,
+            "実行できませんでした",
+            Some(interpreter_error_detail(*code, message)),
+            resolver,
+        ),
+        EmbedState::Unresolved => interpreter_unresolved_view(provider),
+    }
+}
+
+/// Splits a registered provider name into its provider part and kind for the
+/// cap (for example `wiki/backlinks` shows `wiki` and `backlinks`, matching
+/// the mockup's two labels). A name without `/` shows only itself.
+fn interpreter_labels(provider: &str) -> (String, String) {
+    match provider.rsplit_once('/') {
+        Some((name, kind)) if !name.is_empty() && !kind.is_empty() => {
+            (name.to_owned(), kind.to_owned())
+        }
+        _ => (provider.to_owned(), String::new()),
+    }
+}
+
+/// The quiet inline error detail: the server's code (when it sent one) and
+/// its short message. The full error is already logged to stderr.
+fn interpreter_error_detail(code: Option<i64>, message: &str) -> String {
+    let message = short_interpreter_error(message);
+    match code {
+        Some(code) => format!("{code} {message}"),
+        None => message,
+    }
+}
+
+fn short_interpreter_error(message: &str) -> String {
+    let line = message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if line.is_empty() {
+        return "実行できませんでした".to_owned();
+    }
+    let mut short: String = line.chars().take(120).collect();
+    if line.chars().count() > 120 {
+        short.push('…');
+    }
+    short
+}
+
+fn interpreter_icon_action(
+    symbol: &'static anti_webui_symbols_outlined::Symbol,
+    label: &'static str,
+    color: Color,
+    click: impl Fn() + 'static,
+) -> Div {
+    div()
+        .size(28.0_f32)
+        .flex_none()
+        .rounded(6.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(move |access| access.label(label))
+        .on_click(move |event| {
+            event.stop_propagation();
+            click();
+        })
+        .child(icon(symbol, 15.0_f32).text_color(color))
+}
+
+fn interpreter_cap(
+    embed: &EmbedRef,
+    provider: &str,
+    source_text: &str,
+    resolver: Rc<dyn EmbedResolver>,
+    partial: bool,
+) -> Div {
+    let (sans, mono) = super::fonts();
+    let (title, kind) = interpreter_labels(provider);
+    let menu = signal(false);
+    let mut left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(8.0_f32)
+        .min_w(0.0_f32)
+        .child(
+            text(title)
+                .font_family(sans.as_str())
+                .text_size(13.0_f32)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT)
+                .max_w(480.0_f32),
+        );
+    if !kind.is_empty() {
+        left = left.child(
+            text(kind)
+                .font_family(mono.as_str())
+                .text_size(11.0_f32)
+                .text_color(TEXT_FAINT),
+        );
+    }
+    if partial {
+        left = left.child(
+            text("一部")
+                .font_family(sans.as_str())
+                .text_size(11.0_f32)
+                .text_color(TEXT_FAINT),
+        );
+    }
+    let rerun_embed = embed.clone();
+    let rerun_resolver = resolver.clone();
+    let refresh = interpreter_icon_action(icons::REFRESH, "再実行", TEXT_MUTED, move || {
+        rerun_resolver.rerun(&rerun_embed);
+    });
+    let more = interpreter_icon_action(icons::MORE_HORIZ, "メニュー", TEXT_MUTED, move || {
+        menu.update(|value| *value = !*value);
+    });
+    let copy_text = source_text.to_owned();
+    let popup = dyn_view(move || {
+        if !menu.get() {
+            return div().into_view();
+        }
+        let copy = copy_text.clone();
+        div()
+            .absolute()
+            .right(6.0_f32)
+            .top(38.0_f32)
+            .z_index(30)
+            .flex()
+            .flex_col()
+            .p(4.0_f32)
+            .gap(2.0_f32)
+            .bg(ELEVATED)
+            .rounded(8.0_f32)
+            .child(embed_menu_item(
+                "参照をコピー",
+                sans.as_str(),
+                move || {
+                    set_clipboard(ClipboardKind::Clipboard, copy.clone());
+                },
+            ))
+            .into_view()
+    });
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .h(36.0_f32)
+        .pl(16.0_f32)
+        .pr(6.0_f32)
+        .items_center()
+        .gap(8.0_f32)
+        .bg(SURFACE_RAISED)
+        .rounded_t(10.0_f32)
+        .relative()
+        .child(left)
+        .child(div().flex_1())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(2.0_f32)
+                .flex_none()
+                .child(refresh)
+                .child(more),
+        )
+        .child(popup)
+}
+
+/// One quiet line for an Interpreter error or unavailable provider. Only the
+/// rerun icon is offered; no danger color and no menu.
+fn interpreter_line_view(
+    embed: &EmbedRef,
+    provider: &str,
+    symbol: &'static anti_webui_symbols_outlined::Symbol,
+    heading: &str,
+    detail: Option<String>,
+    resolver: Rc<dyn EmbedResolver>,
+) -> View {
+    let (sans, mono) = super::fonts();
+    let (title, kind) = interpreter_labels(provider);
+    let rerun_embed = embed.clone();
+    let refresh = interpreter_icon_action(icons::REFRESH, "再実行", TEXT_FAINT, move || {
+        resolver.rerun(&rerun_embed);
+    });
+    let mut left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(8.0_f32)
+        .min_w(0.0_f32)
+        .flex_1()
+        .child(icon(symbol, 15.0_f32).text_color(TEXT_FAINT))
+        .child(
+            text(title)
+                .font_family(sans.as_str())
+                .text_size(13.0_f32)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT_MUTED)
+                .flex_none(),
+        );
+    if !kind.is_empty() {
+        left = left.child(
+            text(kind)
+                .font_family(mono.as_str())
+                .text_size(11.0_f32)
+                .text_color(TEXT_FAINT)
+                .flex_none(),
+        );
+    }
+    left = left.child(
+        text(heading.to_owned())
+            .font_family(sans.as_str())
+            .text_size(13.0_f32)
+            .text_color(TEXT_FAINT)
+            .flex_none(),
+    );
+    if let Some(detail) = detail {
+        left = left.child(
+            text(detail)
+                .font_family(sans.as_str())
+                .text_size(12.0_f32)
+                .text_color(TEXT_FAINT)
+                .max_w(420.0_f32),
+        );
+    }
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .min_h(40.0_f32)
+        .pl(16.0_f32)
+        .pr(6.0_f32)
+        .py(4.0_f32)
+        .items_center()
+        .gap(8.0_f32)
+        .bg(SURFACE_RAISED)
+        .rounded(10.0_f32)
+        .child(left)
+        .child(refresh)
+        .into_view()
+}
+
+/// The Interpreter target is not resolved yet (or is beyond the depth limit):
+/// a quiet placeholder with no menu and no action.
+fn interpreter_unresolved_view(provider: &str) -> View {
+    let (sans, mono) = super::fonts();
+    let (title, kind) = interpreter_labels(provider);
+    let mut left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(8.0_f32)
+        .min_w(0.0_f32)
+        .flex_1()
+        .child(icon(icons::LINK_OFF, 15.0_f32).text_color(TEXT_FAINT))
+        .child(
+            text(title)
+                .font_family(sans.as_str())
+                .text_size(13.0_f32)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT_MUTED)
+                .flex_none(),
+        );
+    if !kind.is_empty() {
+        left = left.child(
+            text(kind)
+                .font_family(mono.as_str())
+                .text_size(11.0_f32)
+                .text_color(TEXT_FAINT)
+                .flex_none(),
+        );
+    }
+    left = left.child(
+        text("参照不可")
+            .font_family(sans.as_str())
+            .text_size(13.0_f32)
+            .text_color(TEXT_FAINT)
+            .flex_none(),
+    );
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .min_h(40.0_f32)
+        .pl(16.0_f32)
+        .pr(6.0_f32)
+        .py(4.0_f32)
+        .items_center()
+        .gap(8.0_f32)
+        .bg(SURFACE_RAISED)
+        .rounded(10.0_f32)
+        .child(left)
+        .into_view()
+}
+
+/// The Interpreter display text. `text/markdown` is shown as plain text in
+/// this proof surface rather than pulling in the markdown renderer; JSON is
+/// monospace; any other media type is prefixed with its type name.
+fn interpreter_body_view(content: &EmbedContent) -> View {
+    let (sans, mono) = super::fonts();
+    let media_type = content.language.trim();
+    let is_json = media_type == "application/json";
+    let known = matches!(
+        media_type,
+        "" | "text/markdown" | "text/plain" | "application/json"
+    );
+    let font = if is_json {
+        mono.as_str()
+    } else {
+        sans.as_str()
+    };
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .bg(SURFACE)
+        .rounded_b(10.0_f32)
+        .px(16.0_f32)
+        .pt(10.0_f32)
+        .pb(12.0_f32)
+        .gap(3.0_f32);
+    if !known {
+        column = column.child(
+            text(media_type.to_owned())
+                .font_family(mono.as_str())
+                .text_size(11.0_f32)
+                .text_color(TEXT_FAINT),
+        );
+    }
+    for line in content.body.split('\n') {
+        let line = line.trim_end_matches('\r');
+        let shown = if line.is_empty() { " " } else { line };
+        column = column.child(
+            text(shown.to_owned())
+                .font_family(font)
+                .text_size(if is_json { 12.5_f32 } else { 14.0_f32 })
+                .line_height(LineHeight::Relative(1.6_f32))
+                .text_color(TEXT_MUTED),
+        );
+    }
+    column.into_view()
 }
 
 fn table_widget(
@@ -2978,6 +3412,7 @@ mod tests {
             kind: "page".to_owned(),
             language: String::new(),
             body: body.to_owned(),
+            partial: false,
         })
     }
 
@@ -3053,6 +3488,7 @@ mod tests {
                 kind: "snippet".to_owned(),
                 language: "ledger".to_owned(),
                 body: "2026-11-16 買い物".to_owned(),
+                partial: false,
             }),
         );
         let mut ui = mount(proof.clone());
@@ -3213,6 +3649,7 @@ mod tests {
                 kind: "snippet".to_owned(),
                 language: "ledger".to_owned(),
                 body: "2026-11-16 買い物".to_owned(),
+                partial: false,
             }),
         );
         let mut ui = mount(proof.clone());
@@ -3494,5 +3931,109 @@ mod tests {
             "middle click must not navigate: {:?}",
             proof.links.borrow()
         );
+    }
+
+    fn interpreter_embed(provider: &str, args: &str) -> EmbedRef {
+        EmbedRef::Interpreter {
+            provider: provider.to_owned(),
+            args: args.to_owned(),
+        }
+    }
+
+    #[test]
+    fn an_unresolved_interpreter_has_a_quiet_placeholder_without_a_menu() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n\n![wiki/backlinks()]\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "参照不可"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "wiki"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "backlinks"), "{texts:?}");
+        assert!(
+            !texts
+                .iter()
+                .any(|text| *text == icons::MORE_HORIZ.ch.to_string()),
+            "an unresolved interpreter offers no menu: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| *text == icons::REFRESH.ch.to_string()),
+            "an unresolved interpreter offers no rerun: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn an_interpreter_depth_four_fallback_is_plain_text_not_a_link() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:p2#sec]]\n".to_owned());
+        proof.resolver.insert(
+            &EmbedRef::Page(LinkTarget {
+                raw: "id:p2#sec".to_owned(),
+                id: Some("p2".to_owned()),
+                title: None,
+                fragment: Some("sec".to_owned()),
+                label: None,
+            }),
+            resolved("p2", "Two", "body\n\n![wiki/foo()]\n"),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let node = find_text_node(&proof, "wiki/foo").expect("the fallback text is drawn");
+        with_doc(|document| {
+            let color = document.nodes[node].computed.color;
+            assert_eq!(
+                color, TEXT_MUTED,
+                "the fallback is quiet text, not an accent link"
+            );
+            let parent = document.nodes[node]
+                .parent
+                .expect("the fallback text has a wrapper");
+            assert!(
+                document.nodes[parent].listeners.click.is_none(),
+                "the fallback wrapper does not open anything"
+            );
+        });
+    }
+
+    #[test]
+    fn an_interpreter_block_has_a_rounded_bottom_body() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n\n![wiki/backlinks()]\n".to_owned());
+        proof.resolver.insert(
+            &interpreter_embed("wiki/backlinks", ""),
+            EmbedState::Resolved(EmbedContent {
+                id: String::new(),
+                title: "wiki/backlinks".to_owned(),
+                kind: "interpreter".to_owned(),
+                language: "text/plain".to_owned(),
+                body: "linked pages".to_owned(),
+                partial: false,
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let node = find_text_node(&proof, "linked pages").expect("the display is drawn");
+        with_doc(|document| {
+            let parent = document.nodes[node].parent.expect("body text has a parent");
+            assert_eq!(
+                document.nodes[parent].computed.radius_bottom_right, 10.0,
+                "the interpreter body's bottom corners are rounded"
+            );
+        });
     }
 }

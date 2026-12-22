@@ -376,12 +376,8 @@ pub(super) fn render_interpreter(
         "name": provider,
         "id": workspace.page.id,
     });
-    if let Some(depth) = args
-        .split([',', ' '])
-        .find_map(|part| part.strip_prefix("depth:"))
-        && let Ok(depth) = depth.trim().parse::<u64>()
-    {
-        params["depth"] = json!(depth.min(3));
+    if let Some(depth) = crate::source::interpreter_depth(args) {
+        params["depth"] = json!(depth);
     }
     let display = if matches!(state.source.get_untracked(), Source::Server) {
         rpc("provider_call", params).ok().and_then(|value| {
