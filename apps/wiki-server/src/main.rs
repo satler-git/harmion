@@ -241,6 +241,12 @@ enum Command {
         #[arg(long, default_value = SOCKET_DEFAULT)]
         socket: PathBuf,
     },
+    /// Remove CAS originals that no Content references. Never runs automatically.
+    #[command(name = "attachment_gc")]
+    AttachmentGc {
+        #[arg(long, default_value = SOCKET_DEFAULT)]
+        socket: PathBuf,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -382,6 +388,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Delete { id, rev, socket } => {
             print_call(&socket, "delete", json!({ "id": id, "rev": rev }))
         }
+        Command::AttachmentGc { socket } => print_call(&socket, "attachment_gc", json!({})),
     }
 }
 

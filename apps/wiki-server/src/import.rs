@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::model::{Content, with_wiki_kind};
+use crate::attachments::{Cas, sha256_hex, valid_hash};
+use crate::model::{Attribute, Content, with_wiki_kind};
 use crate::store::{new_content_id, now_micros, today_utc};
 use harmion_wiki_core::normalize_body;
 
@@ -17,10 +18,24 @@ pub struct ImportReport {
     pub imported: usize,
     pub updated: usize,
     pub skipped: usize,
+    pub originals: usize,
     pub files: Vec<String>,
 }
 
+#[cfg(test)]
 pub fn import(
+    contents: &mut BTreeMap<String, Content>,
+    dir: &Path,
+    cas: &Cas,
+) -> Result<ImportReport, String> {
+    let mut report = import_contents(contents, dir)?;
+    report.originals = restore_originals(dir, cas)?;
+    Ok(report)
+}
+
+/// Import the Markdown Content files without touching the CAS. Originals are
+/// restored separately so the caller can do CAS I/O outside the store lock.
+pub(crate) fn import_contents(
     contents: &mut BTreeMap<String, Content>,
     dir: &Path,
 ) -> Result<ImportReport, String> {
@@ -42,7 +57,12 @@ pub fn import(
         };
         let path_string = path.display().to_string();
         report.files.push(path_string);
-        if contents.contains_key(&parsed.id) {
+        let mut parsed = parsed;
+        if let Some(existing) = contents.get(&parsed.id) {
+            // Re-importing over an existing store updates content without
+            // resetting its revision history or creation date.
+            parsed.rev = existing.rev;
+            parsed.created = existing.created.clone();
             report.updated += 1;
         } else {
             report.imported += 1;
@@ -50,6 +70,42 @@ pub fn import(
         contents.insert(parsed.id.clone(), parsed);
     }
     Ok(report)
+}
+
+/// Restore `originals/<hash>` files into the CAS, verifying each hash.
+pub(crate) fn restore_originals(dir: &Path, cas: &Cas) -> Result<usize, String> {
+    let originals = dir.join("originals");
+    let entries = match fs::read_dir(&originals) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("read {}: {error}", originals.display())),
+    };
+    let mut restored = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read {}: {error}", originals.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !valid_hash(name) {
+            continue;
+        }
+        let hash = name.to_ascii_lowercase();
+        let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+        if sha256_hex(&bytes) != hash {
+            return Err(format!(
+                "original {} does not match its hash",
+                path.display()
+            ));
+        }
+        cas.write(&hash, &bytes)
+            .map_err(|error| format!("store original {hash}: {error}"))?;
+        restored += 1;
+    }
+    Ok(restored)
 }
 
 fn collect(dir: &Path, files: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
@@ -85,6 +141,11 @@ fn parse(raw: &str, path: &Path) -> Option<Content> {
     let mut format = None::<String>;
     let mut language = None::<String>;
     let mut kinds = Vec::new();
+    let mut attributes = Vec::new();
+    let mut created = None::<String>;
+    let mut rev = None::<u64>;
+    let mut updated_at = None::<i64>;
+    let mut updated_label = None::<String>;
     let mut body_start = 0usize;
     if let Some(rest) = raw.strip_prefix("---\n")
         && let Some(end) = rest.find("\n---\n")
@@ -94,37 +155,49 @@ fn parse(raw: &str, path: &Path) -> Option<Content> {
             let Some((key, value)) = line.split_once(':') else {
                 continue;
             };
-            let value = value.trim().trim_matches('"').trim_matches('\'').to_owned();
+            let value = value.trim();
             match key.trim() {
-                "id" | "harmion_id" if !value.is_empty() => id = Some(value),
-                "title" => title = value,
-                "type" => content_type = value,
-                "tags" => tags = list(&value),
-                "aliases" => aliases = list(&value),
-                "format" | "snippet_format" => format = Some(value),
-                "language" | "snippet_language" => language = Some(value),
-                "kinds" | "snippet_kinds" => kinds = list(&value),
+                "id" | "harmion_id" if !value.is_empty() => {
+                    id = Some(unquote(value));
+                }
+                "title" => title = unquote(value),
+                "type" => content_type = unquote(value),
+                "tags" => tags = string_list(value),
+                "aliases" => aliases = string_list(value),
+                "format" | "snippet_format" => format = Some(unquote(value)),
+                "language" | "snippet_language" => language = Some(unquote(value)),
+                "kinds" | "snippet_kinds" => kinds = string_list(value),
+                "attributes" => {
+                    if let Ok(parsed) = serde_json::from_str::<Vec<Attribute>>(value) {
+                        attributes = parsed;
+                    }
+                }
+                "created_at" => created = Some(unquote(value)),
+                "rev" => rev = value.parse().ok(),
+                "updated_at" => updated_at = value.parse().ok(),
+                "updated_label" => updated_label = Some(unquote(value)),
                 _ => {}
             }
         }
         body_start = 4 + end + 5;
     }
     let body = raw.get(body_start..).unwrap_or(raw).to_owned();
-    if body.trim().is_empty() {
+    let is_attachment = content_type == "attachment";
+    if body.trim().is_empty() && !is_attachment {
         return None;
     }
     let id = id.unwrap_or_else(new_content_id);
-    let content_type = if content_type == "snippet" {
-        "snippet"
-    } else {
-        "page"
+    let content_type = match content_type.as_str() {
+        "snippet" => "snippet",
+        "attachment" => "attachment",
+        _ => "page",
     };
-    let kinds = if content_type == "snippet" {
-        with_wiki_kind(kinds)
+    let kinds = with_wiki_kind(kinds);
+    let body = if is_attachment && body.trim().is_empty() {
+        String::new()
     } else {
-        vec!["wiki".to_owned()]
+        normalize_body(&body)
     };
-    let body = normalize_body(&body);
     Some(Content {
         id,
         content_type: content_type.to_owned(),
@@ -135,13 +208,27 @@ fn parse(raw: &str, path: &Path) -> Option<Content> {
         kinds,
         tags,
         aliases,
-        attributes: Vec::new(),
+        attributes,
         extra: std::collections::BTreeMap::new(),
-        rev: 1,
-        created: today_utc(),
-        updated_at: now_micros(),
-        updated_label: "取り込み".to_owned(),
+        rev: rev.unwrap_or(1),
+        created: created.unwrap_or_else(today_utc),
+        updated_at: updated_at.unwrap_or_else(now_micros),
+        updated_label: updated_label.unwrap_or_else(|| "取り込み".to_owned()),
     })
+}
+
+fn unquote(value: &str) -> String {
+    let value = value.trim();
+    if value.starts_with('"')
+        && let Ok(parsed) = serde_json::from_str::<String>(value)
+    {
+        return parsed;
+    }
+    value.trim_matches('\'').to_owned()
+}
+
+fn string_list(value: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(value).unwrap_or_else(|_| list(value))
 }
 
 fn list(value: &str) -> Vec<String> {
@@ -171,7 +258,7 @@ mod tests {
         )
         .unwrap();
         let mut contents = BTreeMap::new();
-        let report = import(&mut contents, &dir).unwrap();
+        let report = import(&mut contents, &dir, &Cas::memory()).unwrap();
         assert_eq!(report.imported, 1);
         let content = contents.values().next().unwrap();
         assert_eq!(content.title, "Home");

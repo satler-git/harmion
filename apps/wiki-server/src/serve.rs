@@ -200,36 +200,93 @@ pub(super) struct Request {
     pub(crate) params: Value,
 }
 
+/// A 10 MiB attachment is about 13.3 MiB as base64 plus the JSON envelope.
+pub(super) const MAX_REQUEST_LINE: usize = 16 * 1024 * 1024;
+
+enum BoundedLine {
+    Line,
+    Eof,
+    TooLong,
+}
+
+/// Read one newline-terminated request into `out` without ever buffering more
+/// than `max` bytes. The old `read_line` check only ran after the whole line
+/// had already been allocated, so an oversized request could exhaust memory.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max: usize,
+    out: &mut Vec<u8>,
+) -> std::io::Result<BoundedLine> {
+    out.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if out.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line
+            });
+        }
+        if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
+            if out.len() + position + 1 > max {
+                return Ok(BoundedLine::TooLong);
+            }
+            out.extend_from_slice(&available[..=position]);
+            reader.consume(position + 1);
+            return Ok(BoundedLine::Line);
+        }
+        if out.len() + available.len() > max {
+            return Ok(BoundedLine::TooLong);
+        }
+        let len = available.len();
+        out.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+fn write_response(stream: &mut UnixStream, response: &Value) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(response).expect("response serializes");
+    bytes.push(b'\n');
+    stream.write_all(&bytes)?;
+    stream.flush()
+}
+
 pub(super) fn handle_client(
     mut stream: UnixStream,
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+        match read_bounded_line(&mut reader, MAX_REQUEST_LINE, &mut line)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                write_response(
+                    &mut stream,
+                    &json!({
+                        "id": null,
+                        "error": { "code": 413, "message": "request line exceeds 16 MiB" }
+                    }),
+                )?;
+                break;
+            }
+            BoundedLine::Line => {}
         }
-        // A 10 MiB attachment is about 13.3 MiB as base64 plus the JSON
-        // envelope. The old 2 MiB line cap could not carry one at all.
-        const MAX_REQUEST_LINE: usize = 16 * 1024 * 1024;
-        if line.len() > MAX_REQUEST_LINE {
-            let response = json!({
-                "id": null,
-                "error": { "code": 413, "message": "request line exceeds 16 MiB" }
-            });
-            let mut bytes = serde_json::to_vec(&response).expect("response serializes");
-            bytes.push(b'\n');
-            stream.write_all(&bytes)?;
-            stream.flush()?;
-            break;
-        }
+        let Ok(line) = std::str::from_utf8(&line) else {
+            write_response(
+                &mut stream,
+                &json!({
+                    "id": null,
+                    "error": { "code": 400, "message": "invalid request: invalid UTF-8" }
+                }),
+            )?;
+            continue;
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Request>(&line) {
+        let response = match serde_json::from_str::<Request>(line) {
             Ok(request) => dispatch(&state, request, &stop),
             Err(error) => json!({
                 "id": null,
@@ -241,10 +298,7 @@ pub(super) fn handle_client(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let mut bytes = serde_json::to_vec(&response).expect("response serializes");
-        bytes.push(b'\n');
-        stream.write_all(&bytes)?;
-        stream.flush()?;
+        write_response(&mut stream, &response)?;
     }
     Ok(())
 }
@@ -407,26 +461,38 @@ pub(super) fn dispatch_result(
             let name = required_str(params, "name")?;
             let media_type = required_str(params, "media_type")?;
             let data = required_str(params, "data")?;
-            let width = optional_u64(params, "width")?;
-            let height = optional_u64(params, "height")?;
+            // Client-supplied dimensions are accepted for compatibility but
+            // ignored: metadata is derived from the actual bytes.
+            let _width = optional_u64(params, "width")?;
+            let _height = optional_u64(params, "height")?;
             let bytes = BASE64
                 .decode(data.as_bytes())
                 .map_err(|error| RpcError::bad_request(format!("invalid base64 data: {error}")))?;
+            // Hash, validation and CAS I/O happen outside the store lock so a
+            // 10 MiB attachment does not block watch/list/save.
+            let prepared = crate::store::prepare_attachment(&name, &media_type, &bytes)?;
+            let cas = {
+                let state = state.lock().expect("state lock");
+                state.ensure_writable("attachment_put")?;
+                state.cas_handle()
+            };
+            cas.write(&prepared.hash, &bytes)
+                .map_err(RpcError::internal)?;
             let mut state = state.lock().expect("state lock");
-            Ok(serde_json::to_value(state.attachment_put(
-                &name,
-                &media_type,
-                &bytes,
-                width,
-                height,
-            )?)
-            .expect("content serializes"))
+            Ok(
+                serde_json::to_value(state.attachment_create(prepared, &bytes)?)
+                    .expect("content serializes"),
+            )
         }
         "attachment_get" => {
             let id = required_str(params, "id")?;
-            let state = state.lock().expect("state lock");
-            let content = state.open(&id)?;
-            let bytes = state.attachment_get(&id)?;
+            let (cas, content) = {
+                let state = state.lock().expect("state lock");
+                state.attachment_source(&id)?
+            };
+            // CAS read, hash/binding verification and base64 run without the
+            // store lock.
+            let bytes = crate::store::attachment_bytes(&cas, &content)?;
             let attr = |key: &str| {
                 content
                     .attributes
@@ -443,6 +509,13 @@ pub(super) fn dispatch_result(
                 "data": BASE64.encode(&bytes),
             }))
         }
+        "attachment_gc" => {
+            let (cas, referenced) = {
+                let state = state.lock().expect("state lock");
+                state.attachment_gc_inputs()?
+            };
+            crate::store::gc_cas(&cas, &referenced)
+        }
         "transclude" => {
             let id = required_str(params, "id")?;
             let depth = optional_u64(params, "depth")?.unwrap_or(1);
@@ -455,14 +528,30 @@ pub(super) fn dispatch_result(
         "export" => {
             let raw = optional_bool(params, "raw")?.unwrap_or(false);
             let dir = optional_str(params, "dir")?;
-            let state = state.lock().expect("state lock");
-            Ok(state.export(raw, dir.as_deref().map(Path::new))?)
+            // Snapshot under the lock, then read Content and CAS originals
+            // without blocking watch/list/save.
+            let (contents, cas) = {
+                let state = state.lock().expect("state lock");
+                state.export_inputs()
+            };
+            crate::export::export(&contents, raw, dir.as_deref().map(Path::new), &cas)
         }
         "import" => {
             let dir = required_str(params, "dir")?;
+            let dir = Path::new(&dir);
+            // Restore originals outside the store lock, then apply the Content
+            // changes under it.
+            let cas = {
+                let state = state.lock().expect("state lock");
+                state.ensure_writable("import")?;
+                state.cas_handle()
+            };
+            let originals =
+                crate::import::restore_originals(dir, &cas).map_err(RpcError::bad_request)?;
             let mut state = state.lock().expect("state lock");
-            Ok(serde_json::to_value(state.import_dir(Path::new(&dir))?)
-                .expect("import report serializes"))
+            let mut report = state.import_dir_contents(dir)?;
+            report.originals = originals;
+            Ok(serde_json::to_value(report).expect("import report serializes"))
         }
         "watch" => {
             let since = optional_u64(params, "since")?.unwrap_or(0);
@@ -499,5 +588,57 @@ pub(super) fn dispatch_result(
             state.conflicts(&id)
         }
         other => Err(RpcError::new(404, format!("unknown method {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_lines_without_buffering_them() {
+        let mut out = Vec::new();
+        let mut cursor = std::io::Cursor::new(b"{\"id\":1}\nnext\n".to_vec());
+        assert!(matches!(
+            read_bounded_line(&mut cursor, 64, &mut out).unwrap(),
+            BoundedLine::Line
+        ));
+        assert_eq!(out, b"{\"id\":1}\n");
+
+        let mut oversized = std::io::Cursor::new(vec![b'x'; 65]);
+        assert!(matches!(
+            read_bounded_line(&mut oversized, 64, &mut out).unwrap(),
+            BoundedLine::TooLong
+        ));
+        assert!(out.len() <= 64);
+
+        let mut eof = std::io::Cursor::new(Vec::new());
+        assert!(matches!(
+            read_bounded_line(&mut eof, 64, &mut out).unwrap(),
+            BoundedLine::Eof
+        ));
+    }
+
+    #[test]
+    fn oversized_request_gets_413_over_the_socket() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = thread::spawn(move || handle_client(server, state, stop));
+        let payload = vec![b'x'; MAX_REQUEST_LINE + 1];
+        let _ = client.write_all(&payload);
+        let _ = client.shutdown(Shutdown::Write);
+        let mut reader = BufReader::new(client);
+        let mut response = String::new();
+        reader.read_line(&mut response).unwrap();
+        handle.join().unwrap().unwrap();
+        let value: Value = serde_json::from_str(response.trim()).unwrap();
+        assert_eq!(value["error"]["code"], 413);
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("16 MiB")
+        );
     }
 }

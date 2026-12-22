@@ -654,6 +654,9 @@ impl LinkIndex {
         for (id, body) in documents {
             let mut seen = std::collections::BTreeSet::new();
             for link in parse_links(&body) {
+                if link.embed {
+                    continue;
+                }
                 let target = normalize_target(&link.target);
                 if target.is_empty() || !seen.insert(target.to_owned()) {
                     continue;
@@ -780,6 +783,14 @@ mod link_tests {
         assert_eq!(index.backlinks("b"), ["a"]);
         assert_eq!(index.outgoing_links("a"), ["b"]);
         assert_eq!(normalize_target(" id:b#x "), "b");
+    }
+
+    #[test]
+    fn embeds_are_not_links() {
+        let index = LinkIndex::from_documents([("a".to_owned(), "[[b]] ![[b]] ![[c]]".to_owned())]);
+        assert_eq!(index.outgoing_links("a"), ["b"]);
+        assert_eq!(index.backlinks("b"), ["a"]);
+        assert!(index.backlinks("c").is_empty());
     }
 
     #[test]

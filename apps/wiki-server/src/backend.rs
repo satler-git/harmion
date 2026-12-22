@@ -379,6 +379,7 @@ impl NodeAdapter {
                     "reads are a startup snapshot; no subscribe/resume catch-up",
                     "update_meta has no node-backed metadata editor",
                     "conflict resolution is not exposed to apps",
+                    "attachment originals have no node-backed byte transfer; attachment_put/get/gc are local only",
                 ],
             }),
         )
@@ -536,7 +537,40 @@ fn create_fields(content: &Content) -> RpcResult<BTreeMap<Field, Value>> {
         "updated_label",
         AttributeValue::String(content.updated_label.clone()),
     );
+    // Carry every stored attribute, including non-wiki namespaces such as
+    // `attachment.*` and future namespaces. Fields already mapped above win.
+    for stored in &content.attributes {
+        let field = Field::Attribute {
+            namespace: stored.namespace.clone(),
+            key: stored.key.clone(),
+        };
+        fields
+            .entry(field)
+            .or_insert_with(|| Value::Attribute(attribute_value_from_json(&stored.value)));
+    }
     Ok(fields)
+}
+
+/// Convert a JSON attribute value into the node's typed attribute value.
+fn attribute_value_from_json(value: &Json) -> AttributeValue {
+    match value {
+        Json::Null => AttributeValue::Null,
+        Json::Bool(value) => AttributeValue::Bool(*value),
+        Json::Number(number) => number
+            .to_string()
+            .parse::<Number>()
+            .map(AttributeValue::Number)
+            .unwrap_or_else(|_| AttributeValue::String(number.to_string())),
+        Json::String(value) => AttributeValue::String(value.clone()),
+        Json::Array(items) => {
+            AttributeValue::Array(items.iter().map(attribute_value_from_json).collect())
+        }
+        Json::Object(map) => AttributeValue::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), attribute_value_from_json(value)))
+                .collect(),
+        ),
+    }
 }
 
 fn parse_content_id(id: &str) -> RpcResult<[u8; 32]> {
@@ -658,11 +692,21 @@ pub(crate) fn content_from_view(view: &Json) -> Option<Content> {
             if namespace == "wiki" {
                 return None;
             }
+            let extra = entry
+                .as_object()
+                .map(|object| {
+                    object
+                        .iter()
+                        .filter(|(key, _)| !matches!(key.as_str(), "namespace" | "key" | "value"))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
             Some(Attribute {
                 namespace: namespace.to_owned(),
                 key: entry.get("key")?.as_str()?.to_owned(),
                 value: entry.get("value")?.clone(),
-                extra: std::collections::BTreeMap::new(),
+                extra,
             })
         })
         .collect();
@@ -705,7 +749,7 @@ mod tests {
                     {"namespace": "wiki", "key": "language", "value": "ledger"},
                     {"namespace": "wiki", "key": "tags", "value": ["money"]},
                     {"namespace": "wiki", "key": "updated_at", "value": 123},
-                    {"namespace": "other", "key": "title", "value": "ignored"}
+                    {"namespace": "other", "key": "title", "value": "kept", "future": 7}
                 ]
             },
             "edit_token": "00",
@@ -719,6 +763,14 @@ mod tests {
         assert_eq!(content.tags, ["money"]);
         assert_eq!(content.kinds, ["wiki", "ledger"]);
         assert_eq!(content.updated_at, 123);
+        let other = content
+            .attributes
+            .iter()
+            .find(|attribute| attribute.namespace == "other")
+            .expect("non-wiki attribute survives the read view");
+        assert_eq!(other.key, "title");
+        assert_eq!(other.value, json!("kept"));
+        assert_eq!(other.extra["future"], json!(7));
     }
 
     #[test]
@@ -761,6 +813,57 @@ mod tests {
                 "money".into()
             )]))
         );
+    }
+
+    #[test]
+    fn create_fields_carry_non_wiki_attributes() {
+        let content = Content {
+            id: "3f2a9c1e00000000000000000000000000000000000000000000000000000001".into(),
+            content_type: "attachment".into(),
+            title: "photo.png".into(),
+            body: String::new(),
+            format: None,
+            language: None,
+            kinds: vec!["wiki".into(), "attachment".into()],
+            tags: vec![],
+            aliases: vec![],
+            attributes: vec![
+                Attribute {
+                    namespace: "attachment".into(),
+                    key: "size".into(),
+                    value: json!(3),
+                    extra: std::collections::BTreeMap::from([("future".into(), json!(1))]),
+                },
+                Attribute {
+                    namespace: "attachment".into(),
+                    key: "meta".into(),
+                    value: json!({"nested": [true, null]}),
+                    extra: std::collections::BTreeMap::new(),
+                },
+            ],
+            extra: std::collections::BTreeMap::new(),
+            rev: 1,
+            created: "2026-11-23".into(),
+            updated_at: 5,
+            updated_label: "now".into(),
+        };
+        let fields = create_fields(&content).unwrap();
+        let size = Field::Attribute {
+            namespace: "attachment".into(),
+            key: "size".into(),
+        };
+        assert_eq!(
+            fields[&size],
+            Value::Attribute(AttributeValue::Number(3u64.into()))
+        );
+        let meta = Field::Attribute {
+            namespace: "attachment".into(),
+            key: "meta".into(),
+        };
+        assert!(matches!(
+            fields[&meta],
+            Value::Attribute(AttributeValue::Object(_))
+        ));
     }
 
     #[test]

@@ -35,56 +35,33 @@ internal fun listControlForLine(
     line: String,
     lineStart: Int,
     foldedStarts: Set<Int>,
-): ListControl? {
-    val item = outlineItemAt(source, lineStart)
-    val hasChildren = item != null && outlineHasChildren(source, item)
-    TASK_ITEM.find(line)?.let { task ->
-        return ListControl(
-            lineStart = lineStart,
-            markerStart = lineStart + task.groups[2]!!.range.first,
-            markerEnd = lineStart + task.range.last + 1,
-            checked = task.groupValues[3].equals("x", ignoreCase = true),
-            hasChildren = hasChildren,
-            folded = lineStart in foldedStarts,
-        )
-    }
-    if (!hasChildren) return null
-    val markerStart =
-        LIST_BULLET.find(line)?.groups?.get(2)?.range?.first
-            ?: LIST_ORDERED.find(line)?.groups?.get(2)?.range?.first
-            ?: return null
-    val markerEnd = lineStart + line.length
-    return ListControl(
-        lineStart = lineStart,
-        markerStart = lineStart + markerStart,
-        markerEnd = markerEnd,
-        checked = null,
-        hasChildren = true,
-        folded = lineStart in foldedStarts,
-    )
-}
+): ListControl? =
+    FolioDocuments
+        .listControlForLine(source, lineStart, foldedStarts)
+        ?.let { control ->
+            ListControl(
+                lineStart = control.lineStart,
+                markerStart = control.markerStart,
+                markerEnd = control.markerEnd,
+                checked = control.checked,
+                hasChildren = control.hasChildren,
+                folded = control.folded,
+            )
+        }
 
 /** List controls visible on inactive lines, in source order. */
 internal fun visibleListControls(
     source: String,
     activeLines: Set<Int>,
     foldedStarts: Set<Int>,
-): List<ListControl> {
-    if (source.isEmpty()) return emptyList()
-    val hidden = if (foldedStarts.isEmpty()) emptySet() else hiddenLineIndices(source, foldedStarts)
-    val out = ArrayList<ListControl>()
-    var lineStart = 0
-    var lineIndex = 0
-    while (lineStart <= source.length) {
-        val newline = source.indexOf('\n', lineStart)
-        val lineEnd = if (newline < 0) source.length else newline
-        if (lineIndex !in hidden && lineIndex !in activeLines) {
-            val line = source.substring(lineStart, lineEnd)
-            listControlForLine(source, line, lineStart, foldedStarts)?.let(out::add)
-        }
-        if (newline < 0) break
-        lineStart = newline + 1
-        lineIndex++
+): List<ListControl> =
+    FolioDocuments.visibleListControls(source, activeLines, foldedStarts).map { control ->
+        ListControl(
+            lineStart = control.lineStart,
+            markerStart = control.markerStart,
+            markerEnd = control.markerEnd,
+            checked = control.checked,
+            hasChildren = control.hasChildren,
+            folded = control.folded,
+        )
     }
-    return out
-}

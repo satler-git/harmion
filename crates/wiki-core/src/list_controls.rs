@@ -68,10 +68,24 @@ fn parse_task_line(text: &str, start: usize, end: usize) -> Option<TaskItem> {
     })
 }
 
-/// The task item on the line containing `offset`.
+/// The task item on the line containing `offset`. Task lines inside code,
+/// table and embed blocks are not interactive.
 pub fn task_item_at(text: &str, offset: usize) -> Option<TaskItem> {
     let start = line_start_at(text, offset);
     let end = line_end_at(text, start);
+    let protected = protected_block_lines(text);
+    task_item_at_with(text, start, end, &protected)
+}
+
+fn task_item_at_with(
+    text: &str,
+    start: usize,
+    end: usize,
+    protected: &BTreeSet<usize>,
+) -> Option<TaskItem> {
+    if protected.contains(&line_index_of(text, start)) {
+        return None;
+    }
     parse_task_line(text, start, end)
 }
 
@@ -159,7 +173,7 @@ fn list_control_for_line_with(
         return None;
     }
     let has_children = fold_range_with(text, &item, protected).is_some();
-    if let Some(task) = task_item_at(text, start) {
+    if let Some(task) = task_item_at_with(text, start, item.end, protected) {
         return Some(ListControl {
             line_start: start,
             marker_start: task.marker_start,
@@ -586,5 +600,30 @@ mod tests {
         assert_eq!(guide_offset_em(0), 0.0);
         assert_eq!(guide_offset_em(1), 1.0 / 3.0);
         assert_eq!(guide_offset_em(2), 2.0 / 3.0 + 0.28);
+    }
+    #[test]
+    fn task_lines_inside_code_table_and_embeds_are_not_interactive() {
+        let code = "- [ ] real\n```\n- [ ] fake\n```\n";
+        assert!(task_item_at(code, 0).is_some());
+        let fake = code.find("- [ ] fake").unwrap();
+        assert!(task_item_at(code, fake).is_none());
+        assert!(toggle_task_at(code, fake).is_none());
+        assert!(toggle_task(code, fake).is_none());
+
+        let table = "- [ ] real\n| a | b |\n| - | - |\n| - [ ] fake | x |\n";
+        let fake = table.find("- [ ] fake").unwrap();
+        assert!(task_item_at(table, fake).is_none());
+        assert!(toggle_task_at(table, fake).is_none());
+
+        let embed = "- [ ] real\n![[- [ ] fake]]\n";
+        let fake = embed.find("- [ ] fake").unwrap();
+        assert!(task_item_at(embed, fake).is_none());
+        assert!(toggle_task_at(embed, fake).is_none());
+
+        // A temporarily invalid canonical fence still protects its body.
+        let invalid = "- [ ] real\n!```hledger||bad\n- [ ] fake\n```\n";
+        let fake = invalid.find("- [ ] fake").unwrap();
+        assert!(task_item_at(invalid, fake).is_none());
+        assert!(toggle_task_at(invalid, fake).is_none());
     }
 }

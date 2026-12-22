@@ -16,6 +16,15 @@ fn temp_dir(name: &str) -> PathBuf {
     path
 }
 
+fn read_dir_names(dir: PathBuf) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
 fn sample_state() -> State {
     let mut page = Content::fixture(
         "p-test",
@@ -709,28 +718,34 @@ fn attachment_put_get_attributes_and_dedupe() {
     assert!(cas_path.exists(), "CAS file is written beside the store");
     assert_eq!(fs::read(&cas_path).unwrap(), png);
 
-    // The same bytes reuse the same attachment Content and one CAS file.
+    // The same bytes create a separate attachment Content while sharing one
+    // CAS original: the original is deduplicated, the reference is not.
     let again = state
         .attachment_put("renamed.png", "image/png", &png, None, None)
         .unwrap();
-    assert_eq!(again.id, created.id);
+    assert_ne!(again.id, created.id);
     assert_eq!(again.title, "renamed.png");
-    assert_eq!(again.rev, created.rev + 1);
+    assert_eq!(again.rev, 1);
     assert_eq!(
         again
             .attributes
             .iter()
             .find(|attribute| attribute.namespace == "attachment" && attribute.key == "name")
             .and_then(|attribute| attribute.value.as_str()),
-        Some("renamed.png"),
-        "the reused Content refreshes its display name"
+        Some("renamed.png")
     );
-    let files = fs::read_dir(dir.join("attachments"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-        .count();
-    assert_eq!(files, 1);
+    assert_eq!(state.attachment_get(&created.id).unwrap(), png);
+    assert_eq!(state.attachment_get(&again.id).unwrap(), png);
+    let files = read_dir_names(dir.join("attachments"));
+    assert_eq!(files.len(), 1, "the CAS keeps one original per hash");
+    assert_eq!(
+        fs::metadata(dir.join("attachments"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
 
     // Attributes and the CAS survive a restart against the same data file.
     drop(state);
@@ -753,13 +768,15 @@ fn attachment_put_get_attributes_and_dedupe() {
 }
 
 #[test]
-fn attachment_put_reusing_hash_refreshes_metadata_but_keeps_identity() {
+fn attachment_put_with_same_hash_creates_separate_contents_and_derives_dimensions() {
     let dir = temp_dir("attachment-metadata");
     let path = dir.join("wiki.json");
     let mut state = State::load(Some(path)).unwrap();
     let png = tiny_png(10, 20);
+    // Client-supplied dimensions disagree with the actual PNG header and must
+    // be ignored.
     let created = state
-        .attachment_put("first.png", "image/png", &png, Some(10), Some(20))
+        .attachment_put("first.png", "image/png", &png, Some(999), Some(888))
         .unwrap();
     let binding = created
         .attributes
@@ -768,16 +785,15 @@ fn attachment_put_reusing_hash_refreshes_metadata_but_keeps_identity() {
         .and_then(|attribute| attribute.value.as_str())
         .unwrap()
         .to_owned();
-    // Same bytes, different display metadata and explicit dimensions.
-    let reused = state
+    let second = state
         .attachment_put("second.jpg", "image/jpeg", &png, Some(5), Some(6))
         .unwrap();
-    assert_eq!(reused.id, created.id);
-    assert_eq!(reused.content_type, "attachment");
-    assert_eq!(reused.kinds, created.kinds);
-    assert_eq!(reused.body, created.body);
-    assert_eq!(reused.title, "second.jpg");
-    assert_eq!(reused.rev, created.rev + 1);
+    assert_ne!(second.id, created.id);
+    assert_eq!(second.content_type, "attachment");
+    assert_eq!(second.kinds, created.kinds);
+    assert_eq!(second.body, created.body);
+    assert_eq!(second.title, "second.jpg");
+    assert_eq!(second.rev, 1);
     let attr = |content: &Content, key: &str| {
         content
             .attributes
@@ -785,24 +801,171 @@ fn attachment_put_reusing_hash_refreshes_metadata_but_keeps_identity() {
             .find(|attribute| attribute.namespace == "attachment" && attribute.key == key)
             .map(|attribute| attribute.value.clone())
     };
-    assert_eq!(attr(&reused, "name"), Some(json!("second.jpg")));
-    assert_eq!(attr(&reused, "media_type"), Some(json!("image/jpeg")));
-    assert_eq!(attr(&reused, "width"), Some(json!(5)));
-    assert_eq!(attr(&reused, "height"), Some(json!(6)));
-    assert_eq!(attr(&reused, "binding"), Some(json!(binding)));
+    for content in [&created, &second] {
+        assert_eq!(attr(content, "width"), Some(json!(10)));
+        assert_eq!(attr(content, "height"), Some(json!(20)));
+    }
+    assert_eq!(attr(&second, "name"), Some(json!("second.jpg")));
+    assert_eq!(attr(&second, "media_type"), Some(json!("image/jpeg")));
+    assert_eq!(attr(&created, "binding"), Some(json!(binding)));
+    assert_ne!(attr(&created, "binding"), attr(&second, "binding"));
     assert_eq!(state.attachment_get(&created.id).unwrap(), png);
-    let summary = state
-        .list()
-        .into_iter()
-        .find(|summary| summary.id == created.id)
-        .unwrap();
-    assert!(
-        summary
-            .attributes
-            .iter()
-            .any(|attribute| attribute.key == "name" && attribute.value == json!("second.jpg"))
-    );
+    assert_eq!(state.attachment_get(&second.id).unwrap(), png);
+    // One CAS file backs both Contents.
+    assert_eq!(read_dir_names(dir.join("attachments")).len(), 1);
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn attachment_gc_removes_only_unreferenced_originals() {
+    let dir = temp_dir("attachment-gc");
+    let path = dir.join("wiki.json");
+    let mut state = State::load(Some(path.clone())).unwrap();
+    let kept = tiny_png(3, 3);
+    let orphan = tiny_png(4, 4);
+    let kept_content = state
+        .attachment_put("kept.png", "image/png", &kept, None, None)
+        .unwrap();
+    let orphan_content = state
+        .attachment_put("orphan.png", "image/png", &orphan, None, None)
+        .unwrap();
+    let kept_hash = crate::attachments::sha256_hex(&kept);
+    let orphan_hash = crate::attachments::sha256_hex(&orphan);
+    state.delete(&orphan_content.id).unwrap();
+    // Deleting a Content never removes its original by itself.
+    assert!(dir.join("attachments").join(&orphan_hash).exists());
+
+    let report = state.attachment_gc().unwrap();
+    assert_eq!(report["removed"], json!([orphan_hash]));
+    assert_eq!(report["kept"], json!(1));
+    assert!(dir.join("attachments").join(&kept_hash).exists());
+    assert!(!dir.join("attachments").join(&orphan_hash).exists());
+    assert_eq!(state.attachment_get(&kept_content.id).unwrap(), kept);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn export_import_round_trips_attachments_attributes_and_originals() {
+    let dir = temp_dir("attachment-roundtrip");
+    let path = dir.join("wiki.json");
+    let mut state = State::load(Some(path)).unwrap();
+    let png = tiny_png(12, 7);
+    let attachment = state
+        .attachment_put("photo.png", "image/png", &png, None, None)
+        .unwrap();
+    let hash = crate::attachments::sha256_hex(&png);
+    let mut page = Content::fixture(
+        "p-attrs",
+        "page",
+        "Attrs",
+        format!("# Attrs\n\n![[{}]]\n", attachment.id),
+    );
+    page.attributes = vec![Attribute::new("future", "flag", json!({"nested": [1, 2]}))];
+    page.rev = 5;
+    page.created = "2020-01-02".to_owned();
+    state
+        .mutate(|contents| {
+            contents.insert(page.id.clone(), page.clone());
+            Ok(())
+        })
+        .unwrap();
+
+    let export_dir = dir.join("export");
+    state.export(true, Some(&export_dir)).unwrap();
+    let original = export_dir.join("originals").join(&hash);
+    assert_eq!(fs::read(&original).unwrap(), png);
+    let attachment_file = fs::read_dir(export_dir.join("attachments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let attachment_md = fs::read_to_string(attachment_file).unwrap();
+    assert!(attachment_md.contains("attachment"));
+    assert!(attachment_md.contains(&hash));
+
+    let mut target = State::from_contents(BTreeMap::new());
+    let report = target.import_dir(&export_dir).unwrap();
+    assert_eq!(report.originals, 1);
+    let restored = target.open(&attachment.id).unwrap();
+    assert_eq!(restored.attributes, attachment.attributes);
+    assert_eq!(target.attachment_get(&attachment.id).unwrap(), png);
+    let restored_page = target.open("p-attrs").unwrap();
+    assert_eq!(restored_page.attributes, page.attributes);
+    assert_eq!(restored_page.rev, 5);
+    assert_eq!(restored_page.created, "2020-01-02");
+
+    // Re-importing over an existing Content keeps its rev and created date.
+    let mut existing = Content::fixture("p-attrs", "page", "Old", "old\n".to_owned());
+    existing.rev = 9;
+    existing.created = "2001-02-03".to_owned();
+    let mut target = State::from_contents([(existing.id.clone(), existing)].into_iter().collect());
+    target.import_dir(&export_dir).unwrap();
+    let kept = target.open("p-attrs").unwrap();
+    assert_eq!(kept.rev, 9);
+    assert_eq!(kept.created, "2001-02-03");
+    assert_eq!(kept.attributes, page.attributes);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn list_and_workspace_share_resolved_link_counts() {
+    let mut target = Content::fixture("t", "page", "Target", "target\n".to_owned());
+    target.aliases = vec!["別名".to_owned()];
+    let by_title = Content::fixture(
+        "a",
+        "page",
+        "A",
+        "[[Target#sec]] [[Target]] ![[t]]\n".to_owned(),
+    );
+    let by_alias = Content::fixture("b", "page", "B", "[[別名]]\n".to_owned());
+    let self_link = Content::fixture("s", "page", "Self", "[[s]]\n".to_owned());
+    let ambiguous_one = Content::fixture("d1", "page", "Dup", "\n".to_owned());
+    let ambiguous_two = Content::fixture("d2", "page", "Dup", "\n".to_owned());
+    let to_ambiguous = Content::fixture("e", "page", "E", "[[Dup]]\n".to_owned());
+    let state = State::from_contents(
+        [
+            (target.id.clone(), target),
+            (by_title.id.clone(), by_title),
+            (by_alias.id.clone(), by_alias),
+            (self_link.id.clone(), self_link),
+            (ambiguous_one.id.clone(), ambiguous_one),
+            (ambiguous_two.id.clone(), ambiguous_two),
+            (to_ambiguous.id.clone(), to_ambiguous),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let list = state.list();
+    for summary in &list {
+        let workspace = state.workspace(&summary.id).unwrap();
+        assert_eq!(
+            summary.outgoing_count,
+            Some(workspace.links.outgoing.len()),
+            "outgoing mismatch for {}",
+            summary.id
+        );
+        assert_eq!(
+            summary.backlinks_count,
+            Some(workspace.links.backlinks.len()),
+            "backlink mismatch for {}",
+            summary.id
+        );
+    }
+    let summary = |id: &str| list.iter().find(|item| item.id == id).unwrap();
+    // Title, alias and `#fragment` all resolve; the embed does not count.
+    assert_eq!(summary("t").backlinks_count, Some(2));
+    assert_eq!(summary("a").outgoing_count, Some(1));
+    // A self-link is outgoing but never a backlink.
+    assert_eq!(summary("s").outgoing_count, Some(1));
+    assert_eq!(summary("s").backlinks_count, Some(0));
+    // An ambiguous title resolves to nothing.
+    assert_eq!(summary("e").outgoing_count, Some(0));
+    assert_eq!(summary("d1").backlinks_count, Some(0));
+
+    // The provider reads the same workspace links.
+    let value = crate::provider::call(&state, "wiki/backlinks", &json!({"id": "t"})).unwrap();
+    assert_eq!(value["data"].as_array().unwrap().len(), 2);
 }
 
 trait UnwrapOrPanic<T> {
@@ -991,4 +1154,46 @@ fn attachment_put_rpc_round_trip_via_dispatch() {
         .expect("attachment_get result");
     assert_eq!(result["data"], data);
     assert_eq!(result["media_type"], "image/png");
+}
+
+#[test]
+fn attachment_gc_rpc_via_dispatch() {
+    let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+    let png = tiny_png(5, 5);
+    let put = crate::serve::Request {
+        id: 1,
+        method: "attachment_put".to_owned(),
+        params: json!({
+            "name": "rpc.png",
+            "media_type": "image/png",
+            "data": BASE64.encode(&png),
+        }),
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let response = crate::serve::dispatch(&state, put, &stop);
+    let result = response
+        .get("result")
+        .cloned()
+        .expect("attachment_put result");
+    let id = result["id"].as_str().unwrap().to_owned();
+    let delete = crate::serve::Request {
+        id: 2,
+        method: "delete".to_owned(),
+        params: json!({"id": id}),
+    };
+    crate::serve::dispatch(&state, delete, &stop);
+    let gc = crate::serve::Request {
+        id: 3,
+        method: "attachment_gc".to_owned(),
+        params: json!({}),
+    };
+    let response = crate::serve::dispatch(&state, gc, &stop);
+    let result = response
+        .get("result")
+        .cloned()
+        .expect("attachment_gc result");
+    assert_eq!(
+        result["removed"],
+        json!([crate::attachments::sha256_hex(&png)])
+    );
 }

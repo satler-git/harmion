@@ -11,6 +11,8 @@ import org.harmion.folio.core.canMoveOutlineItem as coreCanMoveOutlineItem
 import org.harmion.folio.core.foldRange as coreFoldRange
 import org.harmion.folio.core.hiddenLineIndices as coreHiddenLineIndices
 import org.harmion.folio.core.lineIndexOf as coreLineIndexOf
+import org.harmion.folio.core.listControlForLine as coreListControlForLine
+import org.harmion.folio.core.visibleListControls as coreVisibleListControls
 import org.harmion.folio.core.moveOutlineItem as coreMoveOutlineItem
 import org.harmion.folio.core.outlineHasChildren as coreOutlineHasChildren
 import org.harmion.folio.core.outlineItemAt as coreOutlineItemAt
@@ -70,6 +72,20 @@ object FolioDocuments {
     ): EditResult? = coreContinueList(old, newText, caret, composing, unit)?.toResult()
 
     private fun CoreEdit.toResult() = EditResult(text, start, end)
+
+    fun listControlForLine(
+        text: String,
+        lineStart: Int,
+        foldedStarts: Set<Int>,
+    ): org.harmion.folio.core.ListControl? =
+        coreListControlForLine(text, lineStart, foldedStarts.toList())
+
+    fun visibleListControls(
+        text: String,
+        activeLines: Set<Int>,
+        foldedStarts: Set<Int>,
+    ): List<org.harmion.folio.core.ListControl> =
+        coreVisibleListControls(text, activeLines.toList(), foldedStarts.toList())
 
     fun parseLinks(text: String): List<Link> = coreParseLinks(text).map { Link(it.raw) }
 

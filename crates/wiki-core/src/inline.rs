@@ -443,6 +443,11 @@ fn web_link(
         if !matches!(chars[i].ch, 'h' | 'H') {
             return None;
         }
+        // A bare URL starts at a word boundary: `foohttps://...` and
+        // `x_https://...` stay plain text.
+        if i > 0 && (chars[i - 1].ch.is_ascii_alphanumeric() || chars[i - 1].ch == '_') {
+            return None;
+        }
         (i, i)
     };
     let tail = &line.as_bytes()[chars[start].byte..];
@@ -719,6 +724,28 @@ mod embed_link_tests {
 #[cfg(test)]
 mod web_link_tests {
     use super::*;
+
+    #[test]
+    fn bare_urls_only_start_at_a_word_boundary() {
+        let links = |text: &str| {
+            inline_spans(text)
+                .into_iter()
+                .filter(|span| span.kind == InlineKind::WebLink)
+                .map(|span| text[span.start..span.end].to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            links("see https://example.org/x"),
+            vec!["https://example.org/x"]
+        );
+        assert_eq!(
+            links("(https://example.org/x)"),
+            vec!["https://example.org/x"]
+        );
+        assert!(links("foohttps://example.org/x").is_empty());
+        assert!(links("x_https://example.org/x").is_empty());
+        assert!(links("1https://example.org/x").is_empty());
+    }
 
     #[test]
     fn links_preserve_labels_unicode_offsets_and_code() {

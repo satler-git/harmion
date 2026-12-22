@@ -38,3 +38,33 @@ fn outline_offsets_inside_a_character_do_not_panic() {
     assert_eq!(outline_subtree_end(text.clone(), item.clone()), 2);
     assert!(fold_range(text, item).is_none());
 }
+
+#[test]
+fn list_controls_share_protected_block_rules() {
+    // A list item whose only children are inside a protected code block has no
+    // fold control, matching `fold_range` returning None.
+    let code = "- parent\n  ```\n  - fake\n  ```\n- after\n".to_owned();
+    let controls = visible_list_controls(code.clone(), vec![], vec![]);
+    assert!(controls.iter().all(|control| !control.has_children));
+    assert!(!controls.iter().any(|control| control.line_start == 0));
+    // Task lines inside code/table/embed blocks are not task controls.
+    let task = "- parent\n  ```\n  - [ ] fake\n  ```\n".to_owned();
+    let controls = visible_list_controls(task.clone(), vec![], vec![]);
+    assert!(controls.iter().all(|control| control.checked.is_none()));
+    assert!(
+        list_control_for_line(task, 0, vec![]).is_none(),
+        "the parent has only protected children"
+    );
+}
+
+#[test]
+fn list_controls_use_utf16_offsets() {
+    let text = "- あ\n  - い\n".to_owned();
+    let controls = visible_list_controls(text.clone(), vec![], vec![]);
+    assert_eq!(controls.len(), 1);
+    assert_eq!(controls[0].line_start, 0);
+    assert_eq!(controls[0].marker_start, 0);
+    // `- あ\n` is 5 UTF-16 code units; the second line starts at 5.
+    let child = list_control_for_line(text, 5, vec![]);
+    assert!(child.is_none());
+}

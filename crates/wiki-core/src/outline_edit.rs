@@ -141,10 +141,14 @@ pub fn outline_has_children(text: &str, item: &OutlineEditItem) -> bool {
 
 /// Zero-based line indices covered by code, table and embed blocks. List
 /// controls and folds never draw or hide inside these blocks.
+///
+/// While the author is mid-edit a canonical `!` fence can be temporarily
+/// invalid, making `parse_document` fail. Protection must not disappear in
+/// that moment, so a conservative fence/table/embed line scan takes over.
 pub(crate) fn protected_block_lines(text: &str) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     let Ok(document) = parse_document(text) else {
-        return out;
+        return protected_block_lines_fallback(text);
     };
     for block in document.blocks {
         if matches!(
@@ -154,6 +158,48 @@ pub(crate) fn protected_block_lines(text: &str) -> BTreeSet<usize> {
             for line in block.start_line.saturating_sub(1)..block.end_line {
                 out.insert(line);
             }
+        }
+    }
+    out
+}
+
+fn fallback_closing_fence(content: &str, ch: char, len: usize) -> bool {
+    let trimmed = content.trim_start_matches([' ', '\t']).trim_end();
+    let count = trimmed.chars().take_while(|c| *c == ch).count();
+    count >= len && trimmed[count..].trim().is_empty()
+}
+
+/// Conservative protected-line scan used when the document does not parse:
+/// every fenced code/embed line (through the closing fence, or EOF when
+/// unclosed), whole-line embeds, and table rows.
+fn protected_block_lines_fallback(text: &str) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    let mut fence: Option<(char, usize)> = None;
+    for (index, raw) in text.split('\n').enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some((ch, len)) = fence {
+            out.insert(index);
+            if fallback_closing_fence(line, ch, len) {
+                fence = None;
+            }
+            continue;
+        }
+        let rest = trimmed.strip_prefix('!').unwrap_or(trimmed);
+        if let Some(ch) = rest.chars().next().filter(|c| *c == '`' || *c == '~') {
+            let len = rest.chars().take_while(|c| *c == ch).count();
+            if len >= 3 {
+                out.insert(index);
+                fence = Some((ch, len));
+                continue;
+            }
+        }
+        if trimmed.starts_with("![[")
+            || trimmed.starts_with("!{{")
+            || (trimmed.starts_with("![") && trimmed.trim_end().ends_with(")]"))
+            || trimmed.starts_with('|')
+        {
+            out.insert(index);
         }
     }
     out
@@ -520,5 +566,34 @@ mod tests {
         let item = outline_item_at(text, 0).unwrap();
         assert_eq!(item.indent, 2);
         assert!(!outline_has_children(text, &item));
+    }
+    #[test]
+    fn protected_lines_survive_a_temporarily_invalid_document() {
+        use super::*;
+        // An invalid canonical id makes `parse_document` fail; code, table and
+        // embed protection must still hold while the author is editing.
+        let invalid = "- a\n  !```hledger||not-a-valid-id\n  - inside\n  ```\n- b\n";
+        assert!(parse_document(invalid).is_err());
+        let protected = protected_block_lines(invalid);
+        assert!(protected.contains(&1));
+        assert!(protected.contains(&2));
+        assert!(protected.contains(&3));
+        assert_eq!(toggle_fold(invalid, &[], 0), Vec::<usize>::new());
+        assert!(hidden_line_indices(invalid, &[0]).is_empty());
+        assert!(retain_folds(invalid, &[0]).is_empty());
+
+        // An unclosed fence protects through EOF.
+        let unclosed = "- a\n  ```\n  - inside\n";
+        let protected = protected_block_lines(unclosed);
+        assert!(protected.contains(&1));
+        assert!(protected.contains(&2));
+        assert_eq!(toggle_fold(unclosed, &[], 0), Vec::<usize>::new());
+
+        // A table row and a whole-line embed are protected even when the
+        // document has a broken embed elsewhere.
+        let broken = "- a\n  | x | y |\n  ![[Page]]\n  !```bad||bad\n";
+        let protected = protected_block_lines(broken);
+        assert!(protected.contains(&1));
+        assert!(protected.contains(&2));
     }
 }

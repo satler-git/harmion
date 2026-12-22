@@ -9,6 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
@@ -18,9 +19,11 @@ pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 /// Where the original bytes live. The JSON store keeps them in an
 /// `attachments/` directory beside the store file; the in-memory server keeps
 /// them in memory so tests and fixture runs do not write to the user's cache.
-#[derive(Debug)]
+///
+/// The handle is cheap to clone so CAS I/O can run outside the store lock.
+#[derive(Debug, Clone)]
 pub enum Cas {
-    Memory(BTreeMap<String, Vec<u8>>),
+    Memory(Arc<Mutex<BTreeMap<String, Vec<u8>>>>),
     Files(PathBuf),
 }
 
@@ -30,27 +33,41 @@ impl Cas {
     }
 
     pub fn memory() -> Self {
-        Self::Memory(BTreeMap::new())
+        Self::Memory(Arc::new(Mutex::new(BTreeMap::new())))
     }
 
-    /// Store bytes under `hash`. An existing entry is reused (the bytes are
-    /// immutable and content-addressed).
-    pub fn write(&mut self, hash: &str, bytes: &[u8]) -> Result<(), String> {
+    /// Store bytes under `hash`. The hash is validated and normalized to
+    /// lowercase, and the bytes must hash to it. An existing file is verified;
+    /// a missing, truncated or corrupt entry is replaced.
+    pub fn write(&self, hash: &str, bytes: &[u8]) -> Result<(), String> {
+        let hash = normalize_hash(hash)?;
+        if sha256_hex(bytes) != hash {
+            return Err(format!("attachment bytes do not match hash {hash}"));
+        }
         match self {
             Self::Memory(map) => {
-                map.entry(hash.to_owned()).or_insert_with(|| bytes.to_vec());
+                let mut map = map
+                    .lock()
+                    .map_err(|_| "attachment memory store lock poisoned".to_owned())?;
+                map.insert(hash, bytes.to_vec());
                 Ok(())
             }
-            Self::Files(root) => write_file(root, hash, bytes),
+            Self::Files(root) => write_file(root, &hash, bytes),
         }
     }
 
     /// Read bytes for `hash`, or `None` when this node does not have them.
     pub fn read(&self, hash: &str) -> Result<Option<Vec<u8>>, String> {
+        let hash = normalize_hash(hash)?;
         match self {
-            Self::Memory(map) => Ok(map.get(hash).cloned()),
+            Self::Memory(map) => {
+                let map = map
+                    .lock()
+                    .map_err(|_| "attachment memory store lock poisoned".to_owned())?;
+                Ok(map.get(&hash).cloned())
+            }
             Self::Files(root) => {
-                let path = root.join(hash);
+                let path = root.join(&hash);
                 match fs::read(&path) {
                     Ok(bytes) => Ok(Some(bytes)),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -59,16 +76,92 @@ impl Cas {
             }
         }
     }
+
+    /// Every stored hash, sorted. Non-hash files (temp files, foreign names)
+    /// are ignored.
+    pub fn list(&self) -> Result<Vec<String>, String> {
+        match self {
+            Self::Memory(map) => {
+                let map = map
+                    .lock()
+                    .map_err(|_| "attachment memory store lock poisoned".to_owned())?;
+                Ok(map.keys().cloned().collect())
+            }
+            Self::Files(root) => {
+                let entries = match fs::read_dir(root) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Vec::new());
+                    }
+                    Err(error) => {
+                        return Err(format!("cannot read {}: {error}", root.display()));
+                    }
+                };
+                let mut out = Vec::new();
+                for entry in entries {
+                    let entry = entry
+                        .map_err(|error| format!("cannot read {}: {error}", root.display()))?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
+                        continue;
+                    };
+                    if valid_hash(name) && entry.path().is_file() {
+                        out.push(name.to_ascii_lowercase());
+                    }
+                }
+                out.sort();
+                out.dedup();
+                Ok(out)
+            }
+        }
+    }
+
+    /// Remove one stored hash. Returns whether it existed.
+    pub fn remove(&self, hash: &str) -> Result<bool, String> {
+        let hash = normalize_hash(hash)?;
+        match self {
+            Self::Memory(map) => {
+                let mut map = map
+                    .lock()
+                    .map_err(|_| "attachment memory store lock poisoned".to_owned())?;
+                Ok(map.remove(&hash).is_some())
+            }
+            Self::Files(root) => {
+                let path = root.join(&hash);
+                match fs::remove_file(&path) {
+                    Ok(()) => Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
+                }
+            }
+        }
+    }
+}
+
+fn normalize_hash(hash: &str) -> Result<String, String> {
+    if !valid_hash(hash) {
+        return Err(format!("invalid attachment hash {hash:?}"));
+    }
+    Ok(hash.to_ascii_lowercase())
 }
 
 fn write_file(root: &Path, hash: &str, bytes: &[u8]) -> Result<(), String> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = root.join(hash);
-    if path.exists() {
+    if let Ok(existing) = fs::read(&path)
+        && existing.len() == bytes.len()
+        && sha256_hex(&existing) == hash
+    {
         return Ok(());
     }
     fs::create_dir_all(root)
         .map_err(|error| format!("cannot create {}: {error}", root.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("cannot restrict {}: {error}", root.display()))?;
+    }
     let temp = root.join(format!(
         ".{hash}.tmp.{}.{}",
         std::process::id(),
@@ -340,5 +433,69 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         assert_eq!(binding(&id, b"abc"), expected);
+    }
+    #[test]
+    fn cas_validates_normalizes_and_replaces_corrupt_files() {
+        let root = std::env::temp_dir().join(format!(
+            "wiki-cas-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cas = Cas::files(root.clone());
+        let bytes = b"original bytes";
+        let hash = sha256_hex(bytes);
+
+        // A malformed hash, including a traversal attempt, is rejected by both
+        // read and write before touching the filesystem.
+        assert!(cas.write("../escape", bytes).is_err());
+        assert!(cas.read("../escape").is_err());
+        assert!(cas.write("not-a-hash", bytes).is_err());
+        assert!(cas.write(&hash, b"different bytes").is_err());
+
+        // An uppercase hash is accepted and normalized to lowercase.
+        cas.write(&hash.to_ascii_uppercase(), bytes).unwrap();
+        assert!(root.join(&hash).is_file());
+        assert_eq!(
+            cas.read(&hash.to_ascii_uppercase()).unwrap().unwrap(),
+            bytes
+        );
+        assert_eq!(cas.list().unwrap(), vec![hash.clone()]);
+
+        // A corrupt existing file is detected and replaced.
+        std::fs::write(root.join(&hash), b"corrupt").unwrap();
+        cas.write(&hash, bytes).unwrap();
+        assert_eq!(std::fs::read(root.join(&hash)).unwrap(), bytes);
+
+        // The directory is owner-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+
+        assert!(cas.remove(&hash).unwrap());
+        assert!(!cas.remove(&hash).unwrap());
+        assert!(cas.list().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn memory_cas_dedupes_and_rejects_bad_hashes() {
+        let cas = Cas::memory();
+        let hash = sha256_hex(b"abc");
+        cas.write(&hash, b"abc").unwrap();
+        cas.write(&hash, b"abc").unwrap();
+        assert_eq!(cas.list().unwrap(), vec![hash.clone()]);
+        assert_eq!(cas.read(&hash).unwrap().unwrap(), b"abc");
+        assert!(cas.read("../x").is_err());
+        assert!(cas.write("../x", b"abc").is_err());
+        assert!(cas.remove(&hash).unwrap());
+        assert!(cas.read(&hash).unwrap().is_none());
     }
 }
