@@ -3,7 +3,7 @@
 状態: 実装済み / 対象: Folio（Desktop GUI・Android・共有基盤） / 最終更新: 2026-12-22
 正となる実装: [android/folio](../../../android/folio)、[apps/wiki-gui](../../../apps/wiki-gui)、[apps/wiki-server](../../../apps/wiki-server)、[crates/wiki-core](../../../crates/wiki-core)、[apps/wiki-lsp](../../../apps/wiki-lsp)、[apps/wiki/nvim](../../../apps/wiki/nvim)
 
-Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は旧シェルが閲覧と外部 Neovim での編集、Android は本文と取り込み先のその場編集（全ページエディタ）まで実装済み。Desktop の作り直しは土台を `--folio-shell` の背後に実装中で、旧シェルが既定のまま。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は Desktop の作り直しの残り（W-11）、snippet 変換の1回保存化（W-10）、購読の追従（W-4）。標準検索 API への Folio と Mote の接続も完了した。
+Folio は、読む・書く・参照するが一通り動く段階にある。Desktop GUI は旧シェルが閲覧と外部 Neovim での編集、Android は本文と取り込み先のその場編集（全ページエディタ）まで実装済み。Desktop の作り直しは新シェルに編集面・添付・削除・IME 対応まで入ったが、旧シェルが既定のまま。W-11 の残りは W-12 相当（複数ウィンドウ・`ViewState`）と W-4（Subscribe）。リンク・取り込み・スニペット・解釈・検索の共有基盤も動く。残りの中心は W-12、snippet 変換の1回保存化（W-10）、購読の追従（W-4）。標準検索 API への Folio と Mote の接続も完了した。
 
 この文書が Folio の実装状況の唯一の場所。要件は [requirements.md](requirements.md)、Desktop の設計は [design.md](design.md)、Android の設計は [android-design.md](android-design.md)、取り込みと合成の整理は [composition.md](composition.md)、デイリーは [daily-note.md](daily-note.md) を参照する。
 
@@ -14,7 +14,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 | `crates/wiki-core` | 実装済み | リンク・`!` フェンス・取り込み・見出し・正規形・文書ブロックの解析 | UI を持たない |
 | `apps/wiki-server` | 実装済み | ローカル JSON-RPC、保存、スニペット変換、取り込み、解釈、検索（ノード接続時）、エクスポート | `import` を除くノード書き込みは動く。原子保存なし。検索はノード接続時のみ |
 | Desktop GUI | 実装済み（閲覧） | シェル、検索、タブ、目次、ページ情報、2-hop、Markdown、Neovim 連携、オフラインキャッシュ | **本文のインライン編集は無い**（W-11 で作り直す） |
-| Desktop GUI（作り直し） | 一部実装（`--folio-shell`。旧シェルが既定） | 常設クロームなし、800px 本文、44px 上端予約、複数タブとタブごとの履歴、`ContentId` ごとのバッファ、800ms 自動保存と再試行、ウィンドウ終了時の保存、表セルのその場編集、auto-surround、コードブロックのクローム、埋め込みの表示と深さ1–2のその場編集、Interpreter（`![provider(args)]`）の表示と再実行、本文リンクの遷移、同名リンク選択の「今後もこのページを開く」によるリンク正規化、`Ctrl+I` のメタ情報・プロパティ、タイトル編集、競合の検出と下書きの2操作（読み直す／この端末の下書きで上書き）、ホーム（`Ctrl+T` の一時タブと6列カード）、本文下のリンク・2-hop 領域、コマンドパレット（`Ctrl+K`）、日付オーバーレイとカレンダー、`Ctrl+D` の今日のデイリー、21 色トークンのテーマ、フォント（IBM Plex Sans JP / Monaspace Argon） | W-11 の残りは添付画像（W-5）・削除の確認ダイアログ・IME preedit 抑制・広い要素のブレイクアウト。フォントは Regular 1ウェイトのみ同梱で、SemiBold 等は合成／代替になる可能性がある。ホームの画像カードは未実装。デイリーは ISO タイトルと本文だけの暫定（`wiki.period` / `wiki.date` / `wiki.template` とテンプレート生成は無し）。設定はタイトル「設定」のページを開く暫定。単一ウィンドウ、`WikiSource` は同期 RPC のまま。競合の解決はノードアプリで、Linux に入口が無いため Desktop からの誘導は未実装 |
+| Desktop GUI（作り直し） | 一部実装（`--folio-shell`。旧シェルが既定） | 常設クロームなし、800px 本文、44px 上端予約、複数タブとタブごとの履歴、`ContentId` ごとのバッファ、800ms 自動保存と再試行、ウィンドウ終了時の保存、表セルのその場編集、auto-surround、コードブロックのクローム、埋め込みの表示と深さ1–2のその場編集、Interpreter（`![provider(args)]`）の表示と再実行、本文リンクの遷移、同名リンク選択の「今後もこのページを開く」によるリンク正規化、`Ctrl+I` のメタ情報・プロパティ、タイトル編集、競合の検出と下書きの2操作（読み直す／この端末の下書きで上書き）、ホーム（`Ctrl+T` の一時タブと6列カード）、本文下のリンク・2-hop 領域、コマンドパレット（`Ctrl+K`）、日付オーバーレイとカレンダー、`Ctrl+D` の今日のデイリー、21 色トークンのテーマ、フォント（IBM Plex Sans JP / Monaspace Argon）、IME preedit 中の再装飾・ショートカット抑止、表・コード・埋め込み・Interpreter のブレイクアウト、`Ctrl+I` からの削除確認ダイアログ、添付画像のインライン表示と全画面ライトボックス・ドラッグ＆ドロップ挿入 | W-11 の残りは W-12 相当（複数ウィンドウ・`ViewState`）と W-4（Subscribe）。添付は Ctrl+V の画像貼り付け・生 image/* MIME ドロップ・幅広画像のブレイクアウト・SVG の寸法・ホームのカードサムネイル・node backend が未対応。IME の保留は最大約50ms遅延し、preedit 確定と外部更新の競合はクリーンバッファ更新になる。削除の入口は `Ctrl+I` のアクティブページのみ。フォントは Regular 1ウェイトのみ同梱で、SemiBold 等は合成／代替になる可能性がある。ホームの画像カードは未実装。デイリーは ISO タイトルと本文だけの暫定（`wiki.period` / `wiki.date` / `wiki.template` とテンプレート生成は無し）。設定はタイトル「設定」のページを開く暫定。単一ウィンドウ、`WikiSource` は同期 RPC のまま。競合の解決はノードアプリで、Linux に入口が無いため Desktop からの誘導は未実装 |
 | Android | 実装済み（編集） | ホーム、一覧、検索、ページ面（本文、リンクパネル）、デイリー生成と前日/翌日、タイトル変更、プロパティ、本文編集、本文リンクのタップ、折りたたみ・上下移動、undo/redo、表、埋め込み、collection、下書き、下部ナビのメニュー（ページ操作・移動）、IME 中の戻る・メニュー、タスクリスト・取り消し線、行末タップ、検索欄の安定したカーソル、frecency 候補と今日のデイリー、読み取り面の取り消し線・タスク、クラスタ同期のデイリーテンプレート、collection 条件編集、表のセル直接編集と IME 上の表ツールバー | ドラッグ並べ替え・競合解決の入口などが未 |
 | `apps/wiki-lsp` | 実装済み | 診断・定義・参照・補完・hover | 書き込みをしない |
 | `apps/wiki/nvim` | 実装済み | `wiki://` バッファ、保存、自動保存、LSP 起動 | 位置同期は GUI → Neovim の一方向 |
@@ -43,14 +43,15 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 
 ### `apps/wiki-server`
 
-- Unix socket の JSON-RPC。`list` / `open` / `workspace` / `search` / `save` / `status` / `create_page` / `create_snippet` / `convert_fence` / `delete` / `update_meta` / `transclude` / `export` / `import` / `conflicts` / `provider_list` / `provider_call`。
+- Unix socket の JSON-RPC。`list` / `open` / `workspace` / `search` / `save` / `status` / `create_page` / `create_snippet` / `convert_fence` / `delete` / `update_meta` / `transclude` / `export` / `import` / `conflicts` / `provider_list` / `provider_call` / `attachment_put` / `attachment_get`。ソケットの1行上限は 16 MiB。
 - 取り込みは深さ3と循環打ち切りを検査し、見出しと正規形フェンスを展開する。表示できる範囲はノードのスナップショット（アプリに見える Content）に従う。
 - `!` フェンスは保存時に snippet へ抽出し、ホストを正規形へ置き換える。`save --auto-convert` は複数のフェンスを順に処理する。
 - `wiki/backlinks` / `wiki/outline` / `wiki/transclude` をローカル provider として実装。プラットフォームへの登録は接続時に別途行う。
 - OAuth の統合接続、refresh token のローテーション、`<node>/credentials.json`（0600）への保存。`serve --node` はノードのスナップショットを使い、`save` は本文が変わっていないときだけ通す。
 - 検索は `serve --node` のノードバックエンドで標準の Search API を使う。`fields` はタイトル・別名・タグ・形式・言語・本文、`filter` は `kind=wiki`。JSON/メモリの開発用バックエンドではローカル検索を持たず、`search` は 503 を返す（2026-12-18、C-10）。
 - `list` の `Summary` に `outgoing_count` / `backlinks_count`（`Option`。`list` だけが `Some`、`workspace` 等の他の payload では省略）。`list` は1パスで非 embed リンクを解決し、送信元ごとに重複排除した outgoing と解決先ごとの incoming を集計する（タイトル・別名リンクも解決し、自分自身へのリンクは incoming に数えない）。
-- 70 テストが通る（2026-12-22）。
+- `Content` と `Summary` に `attributes`（`namespace` / `key` / `value`、値は任意 JSON、未知フィールドは保持、空なら省略）を追加した。`attachment_put` は `name` / `media_type` / base64 の `data` を受け取り、SHA-256 で CAS に保存して `kind` に `attachment` を含む Content を作る（属性 `attachment.hash` / `binding` / `name` / `media_type` / `size`、PNG/GIF/JPEG/WebP は `width` / `height`、上限 10 MiB）。同一 hash は既存 Content を再利用し `name` / `media_type` / `size` / `width` / `height` / `title` を更新する。`attachment_get` は `attachment.hash` の有無で判定し、CAS から読み出して SHA-256 と `attachment.binding` を検証し base64 で返す。JSON ストアの CAS は `<store>/attachments/<hash>`（0600、原子的書き込み）、メモリ backend はメモリ内、node backend は未対応。
+- 80 テストが通る（2026-12-22）。
 - 既存4ソースの一回限りの移行は [`apps/notes-import`](../../../apps/notes-import) で完了した（W-1b）。停止した `main` へ1030ページ・106画像を取り込んだ。`wiki-server import` の node 対応（W-1a）は別に残る。
 - 制約:
   - `import` はノード backend の書き込み許可リスト外で 501（W-1a）。
@@ -59,6 +60,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
   - アプリからの kind / 削除競合の解決はできない（所有者・管理のみ）。
   - node backend の実書き込みはコード上は動くが、実ノードでの回帰テストが無い。
   - 読みは起動時スナップショット。変更の通知は `watch` の long-poll で、Subscribe の追従は未接続（W-4）。
+  - 添付の node backend は `attachment_put` / `attachment_get` が未対応エラーになる。CAS の書き込みは store の lock を保持したまま fsync し、RPC は base64 の encode/decode も lock 内で行う。ソケット行上限 16 MiB は1リクエストのメモリと lock 保持時間に影響する。
 
 ### `apps/wiki-lsp` と `apps/wiki/nvim`
 
@@ -86,6 +88,8 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - 本文は `text_editor` の `LineLook` で wiki 記法を decorate する。フォーカス行では記号を `text-faint` で出し、他の行では隠す。表はセルをその場で編集でき、Enter とフォーカス喪失で確定する。確定はセル範囲を検証し、表セル内の `|` と末尾の `\` を escape する。再構築後はフォーカスを戻すが、カーソル位置は 0 に戻る（既知の制限）。
 - 本文の選択中に `*` / `` ` `` / `[` を入力すると、選択を `*sel*` / `` `sel` `` / `[[sel]]` で囲む（auto-surround）。`Ctrl+B` は太字。カーソルは閉じ記号の内側に畳み、1回の undo で戻る。日本語など複数バイト文字でも同じ。選択が無いときはそのまま文字を入力し、表セルのキー入力では発動しない。新シェルと `--line-look-proof` の共有 `editor_view` で動く。
 - 閉じたコードフェンスは、カーソルと選択が外にあるとき1つのブロックとして描く。言語ラベル（空なら `text`）、行番号、等幅の本文を持ち、コピーアイコンはホバー時だけ出す。コピーはフェンスを含まない本文だけをクリップボードへ入れる。クリックするとブロックの先頭にカーソルを置いて元のフェンス付きのソース編集に入り、カーソルまたは選択が中にある間は等幅のソース行を編集する。閉じていないフェンスはソースのまま。新シェルと `--line-look-proof` の共有 `editor_view` で動く。
+- IME preedit 中は再解析と再装飾を止める。各 `editor_view` が直前の decorate 済み Row 列を保持し、preedit 中は `decorate_rows` がキャッシュを返す。preedit が終わると再解析・再装飾する。フォーカス中の Edit/Editor の preedit を共通判定（`focused_editor_in_preedit`）し、本文・埋め込み・表セル・タイトル・パレットの変換中はシェルのショートカットと Escape（埋め込みからの戻りを含む）を抑止する。preedit 中の外部更新・reload は workspace の写しを `pending_workspace` に保留し、50ms の settle タイマーで preedit 終了を待ってから install する。
+- 本文カラムを超える要素は左右へ広げる（ブレイクアウト）。`document_row` の全幅ラッパの `on_resized` が `breakout = min(80, max(0, (幅-800)/2 - 24))` を計算し、main editor のみ表・コード・埋め込み・Interpreter のブロックルートに負マージンと内側パディングを適用する。テキストの左端は 800px カラムを維持し、狭い窓では余白まで縮小する（上限 80px/側、960px）。内容幅ではなく要素の型で固定する。幅広画像は対象外（カラム幅）。
 - カーソルと選択が外にあるとき、`![[...]]`・閉じた `!` フェンス・`!{{ query }}`・解釈の埋め込みは1つのブロックとして描く。上キャップに折りたたみの矢印・タイトル・snippet の言語ラベル・ページで開く・`⋯` を置き、本文は `code-bg` の面、下端は 1px の閉じ線だけ（入れ子でも空帯を作らない）。折りたたむとタイトル行だけを残す。カーソルまたは選択が中にある間は元のソース行を編集する。snippet の埋め込み（`!` フェンス、または snippet の `![[id]]` 取り込み）には言語ラベルを出す。`⋯` は「ページで開く」「参照をコピー」。
 - 未解決の参照先は、危険色を使わない静かな「参照不可」のキャップと行（小さな警告アイコン）で示す。深さ1–2は展開し、深さ3は読み取り専用で展開する（タイトルを `text-muted` にし、開くだけ）。深さ4以上は控えめなアイコン付きの通常のリンクへフォールバックする（クリックで開ける）。
 - 深さ1–2のページ埋め込みと snippet 埋め込みは、本文を参照先 `ContentId` の `DocumentBuffer` に直接バインドしてその場で編集する。ホストの本文は dirty にならず、タブと埋め込みは同じ `DocumentBuffer` を共有する。上キャップの折りたたみ・ページで開く・メニューは維持し、`Esc` で親エディタへ戻る。保存に失敗した埋め込み先は埋め込み内に「保存できません」、競合は埋め込み内に既存の通知文言と「読み直す」「この端末の下書きで上書き」を出す。終了時と `Ctrl+S` はタブから到達可能な編集可能な埋め込み先も flush する。
@@ -95,6 +99,8 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - 本文の描画済みリンクは、通常クリックで現在のタブに開く。`Ctrl`/`Cmd`＋クリックは同じウィンドウの裏タブに開き、フォーカスを奪わない。`[[id:...]]` は id（フラグメントを除く）、`[[title]]`・`[[title|label]]` はタイトルまたは別名で解決し、ページだけを対象にする。未解決のタイトルリンクはページを作成して開く。作成に失敗したらホスト本文を変えず「リンク先を作成できません」と出す。
 - 同名のリンク先は、抜粋だけを出す選択オーバーレイを開く。候補行はページ名を出さず本文の先頭で見分け、並びは作成が古い順（同時刻は Content ID 昇順、D-58）。行のクリック／`Enter` で開く。footer のチェックボックス1つ「今後もこのページを開く」を `Space`／クリックで切り替え、開くたびにリセットする。チェック付きで開くと、クリックした本文リンクを `[[id:<hex>|<label>]]` に正規化する（見出しフラグメントは `id:<hex>#fragment` に保持し、ラベルは元の表示名を維持、空ラベル `[[Dup|]]` も対応）。1回の undo で戻り、dirty になって自動保存に乗る。範囲がずれている・char 境界外・既に `id:`・コード／埋め込みブロック内では何もしない。`LinkActivation` は `source_id` とクリック元のエディタを持ち、埋め込み先のエディタからのリンクも正しいバッファ／エディタを編集する。コード／埋め込み内のリンクはクリックしても chooser を開かない。パネル余白クリックで閉じず、chooser は全キーを `prevent_default` する。`↑`/`↓`/`Enter`/`Esc` とスクリムで操作でき、キーボードを閉じ込め、閉じるとエディタへフォーカスを戻す。
 - `Ctrl+I` は常設クロームを持たないメタ情報・プロパティのモーダルをトグルする（design §4・requirements §8.1）。表示は読み取り専用で、タイトル・作成・更新・語数・タグ（`PageInfo.tags`、空なら `Summary.tags`）・別名（非空時のみ）・種類（`Summary::kind_label`）。`user.*` プロパティはローカルサーバの workspace RPC に露出が無く取得できないため、セクションごと省略する。`Esc`・スクリム／外クリックで閉じ、フォーカスをエディタへ戻す。モーダル中は全キーを `prevent_default` して背面の本文・タブ操作へ漏らさない。ホームタブやアクティブページが無いときは開かない。既存の chooser／palette／calendar と優先順位を維持する。
+- ページ削除は `Ctrl+I` の情報ポップアップ下部の控えめな「削除…」から開く 420px のモーダル確認で行う。警告アイコン1つ、「ページを削除」、対象タイトルは素のテキスト、「アプリ内では復元できません」、キャンセル/削除、×を置く。Esc・スクリムで閉じてフォーカスを戻し、背面のキーを遮断する。`WikiSource::delete(id, rev)` を追加し、`LocalSource` は `delete` RPC を呼ぶ。成功時は summaries から除去・titles 再構築・dirty/競合/保存予約の無効化、flush なしでタブ削除、隣タブへ切替、buffer 解放、session 保存、他タブの履歴から削除 id を掃除、全 buffer の redecorate とメタ更新、フォーカス復帰を行う。409 は `current_rev` を採用し、無ければ workspace で rev を再取得して再試行できる（ダイアログは開いたまま「ページが更新されました」）。その他の失敗は「削除できませんでした」をダイアログ内に出す。
+- 添付画像（W-5）は、wiki-server の `Content` / `Summary` に `attributes`（`namespace` / `key` / `value`、任意 JSON、未知フィールド保持、空は省略）を追加し、`attachment_put` / `attachment_get` RPC を足した。`attachment_put` は `name` / `media_type` / base64 の `data` を SHA-256 CAS に保存し、`kind` に `attachment` を含む Content（属性 `attachment.hash` / `binding` / `name` / `media_type` / `size`、PNG/GIF/JPEG/WebP の `width` / `height`）を作る。上限は 10 MiB、同一 hash は既存 Content を再利用して `name` / `media_type` / `size` / `width` / `height` / `title` を更新する。`attachment_get` は `attachment.hash` の有無で判定し、CAS を読み出して SHA-256 と `attachment.binding` を検証し base64 で返す。CAS は JSON ストアでは `<store>/attachments/<hash>`（0600、原子的書き込み）、メモリ backend はメモリ内、node backend は未対応。ソケットの行上限は 16 MiB。GUI は `WikiSource::attachment_put` / `attachment_get(id, expected_hash)` を追加し、受信バイトの SHA-256 を検証して不一致はキャッシュせず失敗する。`![[id:<hex>]]` の解決先が `kind` attachment ならキャップ・閉じ線なしのインライン画像（`ImageSource::Bytes`、カラム幅、`aspect_ratio` は属性 `width` / `height` から）として描く。クリックで全画面ライトボックス（スクリム・画像・ファイル名・閉じる、Esc/スクリム/閉じるボタンのみで閉じ、画像・ファイル名クリックでは閉じない、閉じたらフォーカス復帰）。平常時はファイル名非表示、ホバー時のみ画像内側左下にファイル名を出す。原本未到着はファイル名と再読み込みアイコンのみで、再試行できる。ファイルのドラッグ＆ドロップで `attachment_put` し、ドロップ位置に `![[id:<hex>]]` を1回の undo 可能な編集で挿入する（行中なら前後に改行を補ってブロック化）。失敗時はトップバーに短いエラー（「10 MiB を超えています」「対応していないファイルです」「ファイルを読み込めません」「添付を保存できません」）を出し、10 MiB 超は metadata で先に判定する。添付は編集バッファ化しない。
 - タイトルは本文の上に常に表示される編集欄（30px の表示サイズ）。`Enter` またはフォーカス喪失で確定し、`update_meta` を呼ぶ。本文の最初の非空行が正確に `# <旧タイトル>` のときは、同じ確定で本文の見出しも書き換え（1回の undo で戻る）、その保存が返した revision でメタデータを更新する。空のタイトルは拒否する。失敗時は前のタイトルと入力中の下書きを残して短いメッセージを出す。revision が競合したら本文と同じ競合の経路に入り、自動保存を止めて項目一覧と下書きの2操作を出す（明示の上書きでタイトルの下書きも確定する）。
 - 保存・タイトル更新の 409 `revision_conflict` を構造化して検出する（項目と現在の revision。項目は `body` / `title` / `tags` / `aliases` をサーバの語彙のまま取り、未知の項目は捨てる）。競合した Content の自動保存とバックグラウンド保存・終了時保存を止め、下書きと dirty を残す。接続状態は失敗にしない。本文の上に危険色を使わない短い通知を出し、項目一覧（本文・タイトル・タグ・別名）と2操作を置く。「読み直す」はサーバの写しで下書きを置き換える（競合時点より新しい revision のときだけ。古い版や同じ版なら下書きと競合を残して「新しい版が見つかりません」、RPC 失敗なら「読み直せません」）。「この端末の下書きで上書き」はサーバの現在の revision に対してこの端末の下書きを明示的に書く（本文は dirty か本文の競合のときだけ書き、タイトルだけの競合で本文を上書きしない。再び競合したら通知を出し直す。通信失敗では競合と下書きを残す）。競合中の `Ctrl+S` は上書き経路へ回る。フィールド単位のマージや解決 UI は持たず、正となる解決はノードアプリの画面（D-42・C-11）。Linux にはノードアプリの入口が無いため、Folio Desktop からノードアプリの競合画面へ誘導する導線は未実装。
 - ホームは `Ctrl+T` の一時タブ（sentinel `folio:home`。既存ならフォーカス、ページを開く／新規作成するとそのタブを上書きし、履歴に残さない。セッション復元ではホームタブをページとして読み込まずに戻す）。全幅6列のカードグリッド（`folio_cards`）。カードはタイトル・抜粋で、画像はまだ `None`（画像パイプライン未実装）。ソートはアイコンのみの3ボタン（更新順・リンクが多い順・孤立ページ）。更新順は list 順、リンク数はサーバ `list` の `outgoing_count` と `backlinks_count` の合計、孤立は `backlinks_count == 0`。件数が無い旧キャッシュや検索結果は `refs` にフォールバックし、孤立扱いしない。ヘッダに今日のデイリー・新規作成・コマンドパレットのアイコンを置く。
@@ -140,7 +146,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - Desktop の 2-hop は共通リンク数で重み付けしない（D-40 の重み付けは Android のみ）。
 - 1万ページ・50MB の実測（起動・表示・検索）は未実施。
 - Linux のスクリーンリーダーは AccessKit / AT-SPI のブリッジが要る。
-- 221 テストが通り、1件（実 Neovide を開く）は skipped（2026-12-22、`nix develop --command cargo nextest run -p harmion-wiki-gui --locked`）。旧シェルの Markdown・ハイライト・Neovide 起動に加え、新シェルのタブ・履歴・バッファ分離・保存失敗の保持と RPC の再試行・接続点・タブ切り替え／新規ページのフォーカス、編集面の wiki 装飾・表セル編集・auto-surround・コードブロックの表示と編集・埋め込みの表示とその場編集（深さ1–2・共有バッファ・深さ3・フラグメント・自己／循環・保存失敗・競合・終了時と `Ctrl+S` の flush・到達可能性による解放・前読み予算）・Interpreter の表示と再実行（キャッシュ・エラー／未接続・partial・再実行の掃除・未解決プレースホルダ・深さ4の非クリック・depth 引数の空白）・本文リンクの解決と遷移・同名リンクの選択とチェックボックスによる正規化（フラグメント・空ラベル・1回の undo・自動保存・コード／埋め込み内の除外・パネル余白）・`Ctrl+I` の表示とフォーカス／キー隔離・タイトル編集・競合の検出と項目表示・読み直し・上書き・カードグリッド、ホームの一時タブと並び替え、本文下のリンク・2-hop、コマンドパレット（空入力・検索・作成・設定・見出しジャンプ・修飾クリック）、日付オーバーレイとカレンダー、`Ctrl+D` のデイリー、frecency の記録と復元をテストする。旧シェルの UI はスナップショットで確認している。
+- 432 テストが通り、1件（実 Neovide を開く）は skipped（2026-12-22、`nix develop --command cargo nextest run -p harmion-wiki-gui -p harmion-wiki-server -p harmion-wiki-core --locked`。gui 252、server 80、core 100）。旧シェルの Markdown・ハイライト・Neovide 起動に加え、新シェルのタブ・履歴・バッファ分離・保存失敗の保持と RPC の再試行・接続点・タブ切り替え／新規ページのフォーカス、編集面の wiki 装飾・表セル編集・auto-surround・コードブロックの表示と編集・埋め込みの表示とその場編集（深さ1–2・共有バッファ・深さ3・フラグメント・自己／循環・保存失敗・競合・終了時と `Ctrl+S` の flush・到達可能性による解放・前読み予算）・Interpreter の表示と再実行（キャッシュ・エラー／未接続・partial・再実行の掃除・未解決プレースホルダ・深さ4の非クリック・depth 引数の空白）・本文リンクの解決と遷移・同名リンクの選択とチェックボックスによる正規化（フラグメント・空ラベル・1回の undo・自動保存・コード／埋め込み内の除外・パネル余白）・`Ctrl+I` の表示とフォーカス／キー隔離・タイトル編集・競合の検出と項目表示・読み直し・上書き・カードグリッド、ホームの一時タブと並び替え、本文下のリンク・2-hop、コマンドパレット（空入力・検索・作成・設定・見出しジャンプ・修飾クリック）、日付オーバーレイとカレンダー、`Ctrl+D` のデイリー、frecency の記録と復元・IME preedit の装飾キャッシュと表セル／タイトル／パレットのキー抑止・ブレイクアウトの幅計算と狭い窓での縮小・削除確認の表示／キャンセル／失敗／409 の rev 回復・削除後の履歴掃除・添付のインライン表示とホバー名・未到着の再試行・ライトボックス・ドロップ挿入と失敗表示・hash 不一致の拒否をテストする。旧シェルの UI はスナップショットで確認している。
 
 ### 新シェルの制限（`--folio-shell`、W-11 の残り）
 
@@ -149,13 +155,13 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 - `ContentId` ごとの `DocumentBuffer` はプロセス／ウィンドウ内のローカルで、複数ウィンドウ・複数の面で共有しない（W-12）。`ViewState` の分離も未実装。
 - 保存の再試行は同じ `rev` のまま。競合は検出・表示して自動保存を止めるが、フィールド単位のマージと解決 UI は持たない。提供するのは下書きレベルの2操作（読み直す／この端末の下書きで上書き）だけで、正となる解決はノードアプリの画面（D-42・C-11）。Linux にはノードアプリの入口が無いため、競合画面への誘導は未実装。
 - 埋め込みのその場編集は深さ1–2まで。深さ3は読み取り専用、深さ4以上は通常のリンク、フラグメント付き・自己・循環は読み取り専用。`編集`・`リンク解除` のメニュー項目、フラグメント（`#heading`）の切り出し、循環の表示、snippet プレビューのシンタックスハイライトと行番号、埋め込みの同名選択は無い（フラグメント埋め込みのプレビューはページ全体のまま、snippet は等幅プレーンのみ）。入れ子のキャップの高さは 40px のまま。
-- 埋め込み先の Undo は `text_editor` ノード単位でタブ／埋め込み箇所ごとに独立し、共有バッファの文書全体の履歴にはならない（W-12 待ち）。埋め込み先のタイトル編集は対象外。Write 権限なしの読み取り専用＋ロック表示は未対応（`WikiSource` に権限情報が無い）。IME 変換中の `Esc` は composing フラグが無く判別できない。参照が外れた埋め込み先の保存失敗はバッファを保持して再試行するが、ホスト画面への通知は無い。
+- 埋め込み先の Undo は `text_editor` ノード単位でタブ／埋め込み箇所ごとに独立し、共有バッファの文書全体の履歴にはならない（W-12 待ち）。埋め込み先のタイトル編集は対象外。Write 権限なしの読み取り専用＋ロック表示は未対応（`WikiSource` に権限情報が無い）。参照が外れた埋め込み先の保存失敗はバッファを保持して再試行するが、ホスト画面への通知は無い。
 - Interpreter の残制限: ローカル `provider_call` は wiki provider（`wiki/backlinks`・`wiki/outline`・`wiki/transclude`）のみで、node 接続先の他 provider と遠隔 provider は未対応。args は生のまま送り、`depth: N` のみ変換する（query 引数の完全解釈・default query 合成は未実装）。timeout・capacity・loading 表示・stale キャッシュ・取得時刻表示・ストリーミングは未対応。同期 RPC のため保存確定・refresh・他ページ更新のたびに同期呼び出しする。fingerprint が他ページの版一覧を含むため、無関係なページの更新でも再実行され得る。`text/markdown` はリッチ描画せずプレーンテキスト表示。ページ内から Interpreter 埋め込みを削除しても再実行カウンタはそのページのタブ終了／buffer 解放まで残る。`Unresolved` プレースホルダは prefetch 完了まで一時的に表示される。
-- 添付画像（W-5）とページ削除の確認ダイアログは未実装（新シェルに削除操作が無い）。ローカル wiki-server に添付の RPC が無いため、Desktop の添付表示はサーバ側の RPC 待ちの可能性がある。ホームのカード画像は画像パイプラインが無いため未実装（画像は常に `None`）。アイコンとアンカーの見た目は Material Symbols の近似。
-- IME 変換中の再解析・装飾の切り替え・キー処理の抑制は、anti-webui の `DecorateContext` と `KeyboardEvent` に preedit 情報が無いため未実装。`Esc` の判別もできない。
-- 表・コード・幅広の画像・`!{{ }}` の合成ブロックを中央カラムから左右へ広げるブレイクアウトは未実装。
+- 添付画像の残制限: `Ctrl+V` の画像貼り付けは AntiWebUI に画像 clipboard API が無く不可（`WindowEvent::Paste` / `PlatformRequest::Paste` はテキストのみ）。生 `image/*` MIME のドロップは未配線（`text/uri-list` のファイルパスのみ）。幅広画像のブレイクアウトは未実装でカラム幅に収める。ホームのカードサムネイルは未設定（`Summary` からページ→画像の対応が取れない）。SVG の `width` / `height` は無し。node backend の添付は未対応（`attachment_put` / `attachment_get` は未対応エラー）。GUI の添付キャッシュはメモリのみ。ソケット行上限 16 MiB のメモリ／ロック影響がある。モックのドロップ中オーバーレイと Esc ヒントは未実装。D-20 は SQLite BLOB だがローカル wiki-server は `attachments/<hash>` ディレクトリ CAS（差として記録）。ホームのカード画像は画像パイプラインが無いため未実装（画像は常に `None`）。アイコンとアンカーの見た目は Material Symbols の近似。
+- IME preedit 中の外部更新／reload の保留は 50ms のタイマー待ちで最大約50ms遅延する。preedit 確定と外部更新が競合した場合はクリーンバッファ更新として保留分が確定後に反映され、明示的コンフリクトにはしない。
+- ブレイクアウトは表・コード・埋め込み・Interpreter のブロックルートのみで、幅広画像と `!{{ }}` の合成ブロックは未実装（カラム幅）。内容幅ではなく型ベースの固定で、狭い窓では余白まで縮む。
+- 削除の入口は `Ctrl+I` のアクティブページのみ。最後の1タブを削除すると空のセッションを保存するが、次回起動は先頭ページを開く。
 - パレットの空入力は Frecency 上位20件まで。今日のページがその一覧に含まれるときは末尾のデイリー行を出さない（design §7 の「末尾にデイリー行」との差分）。
-- パレットは `KeyboardEvent` に composing フラグが無いため、IME 変換中の Enter・矢印キーをパレットが先に処理する可能性がある。
 - デイリーは ISO 日付タイトルと `# YYYY-MM-DD\n\n` の本文だけの暫定。`wiki.period` / `wiki.date` / `wiki.template` を設定できず、テンプレート生成も無い。既存デイリーとカレンダーの印も ISO タイトル一致だけで判定する（[daily-note.md](daily-note.md) §8 Must / FR-56 との乖離）。
 - 設定コマンドはタイトル「設定」のページを開く／作る暫定（Desktop に設定画面が無いため）。
 - auto-surround はキー入力だけが対象。IME の確定経路を通った記号は文字として入る（制限）。
@@ -267,11 +273,11 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 |---|---|---|
 | W-9 | 領域つきエディタで複数 Content を1枚として編集する | Android の文書エディタと取り込み先のその場編集（深さ2、本文・タイトル・プロパティ・表）は実装済み。フラグメント付き取り込みと競合時の取り込み UI が残る。**Desktop のインライン編集は W-11 で実装する**（この項目では追わない） |
 | W-10 | snippet 変換の1回保存化 | 未着手。C-8 の後 |
-| W-11 | Desktop の作り直し（シェル・視覚言語・編集面） | 一部実装（土台）。`--folio-shell` で新シェル（常設クロームなし・タブと履歴・`ContentId` ごとのバッファ・自動保存・表セルのその場編集・auto-surround・コードブロックのクローム・埋め込みの表示と深さ1–2のその場編集・Interpreter の表示と再実行・本文リンクの遷移・同名リンクのチェックボックスによる正規化・`Ctrl+I` のメタ情報・プロパティ・タイトル編集・競合の検出と下書きの2操作・ホーム・本文下のリンクと2-hop・コマンドパレット・日付オーバーレイとカレンダー・`Ctrl+D` のデイリー・IBM Plex Sans JP / Monaspace Argon のフォント）、`--line-look-proof` で編集面の実証。旧シェルが既定。デイリーは ISO タイトルと本文だけの暫定で、設定は「設定」ページを開く暫定。残りは添付画像（W-5）・削除の確認ダイアログ・IME preedit 抑制・広い要素のブレイクアウト（前提: D-51〜D-59）。正本は [design.md](design.md) |
+| W-11 | Desktop の作り直し（シェル・視覚言語・編集面） | 一部実装（土台）。`--folio-shell` で新シェル（常設クロームなし・タブと履歴・`ContentId` ごとのバッファ・自動保存・表セルのその場編集・auto-surround・コードブロックのクローム・埋め込みの表示と深さ1–2のその場編集・Interpreter の表示と再実行・本文リンクの遷移・同名リンクのチェックボックスによる正規化・`Ctrl+I` のメタ情報・プロパティ・タイトル編集・競合の検出と下書きの2操作・ホーム・本文下のリンクと2-hop・コマンドパレット・日付オーバーレイとカレンダー・`Ctrl+D` のデイリー・IBM Plex Sans JP / Monaspace Argon のフォント・IME preedit 抑制・ブレイクアウト・削除確認・添付画像）、`--line-look-proof` で編集面の実証。旧シェルが既定。デイリーは ISO タイトルと本文だけの暫定で、設定は「設定」ページを開く暫定。W-11 の残りは W-12 相当（複数ウィンドウ・`ViewState`）と W-4（Subscribe）（前提: D-51〜D-59）。正本は [design.md](design.md) |
 | W-12 | Desktop の複数ウィンドウと本文バッファ | 一部。新シェル（`--folio-shell`）は `ContentId` ごとの `DocumentBuffer` を単一ウィンドウ内に持つ。複数ウィンドウと面をまたぐ共有、`ViewState` の分離、カーソル写像・Undo の帰属・未変換フェンスの遷移は未着手。正本は [text-buffer.md](text-buffer.md) |
 | C-8 | 複数 Content のバッチ受理（原子性） | 実装済み。Android は未保存の親本文と埋め込み先の編集を一括保存。応答喪失時は下書きに保存した要求を元の認可先で再開する。画像登録は専用の原子的保存を使う。Desktop の snippet 変換は W-10 |
 | W-4 | 起動時スナップショットをやめ、Subscribe に繋ぐ | Desktop は `watch` の long-poll のまま。Android は SDK の購読を使う |
-| W-5 | 添付画像・SVG の埋め込み表示 | Android は実装済み。Desktop は未対応 |
+| W-5 | 添付画像・SVG の埋め込み表示 | Android は実装済み。Desktop も 2026-12-22 に対応済み（制限付き: `Ctrl+V` の画像貼り付け・生 `image/*` MIME ドロップ・幅広画像のブレイクアウト・SVG の寸法・ホームのカードサムネイル・node backend の添付が未対応） |
 | W-6 | 3-way マージ、アプリからの kind/delete 競合解決 | 未着手 |
 | C-10 | 標準検索 API | 実装済み（2026-12-18）。ノードの `search` API・SQLite FTS5 n-gram 索引・メモリ上の検索セッション・App HTTPS・Rust/Android SDK。Folio（wiki-server のノードバックエンド・wiki-gui・Android）と Mote CLI/HUD/Android を接続し、アプリ側のローカル全文検索を削除した。Mote Android の検索 UI は 2026-12-19 に実装した（M-3） |
 | C-11 | ノードアプリの競合解決画面 | 実装済み。ノードアプリの全画面フローと、Folio/Mote の「解決」から content_id 付きで開く入口がある |
@@ -308,7 +314,7 @@ nix develop .#android --command bash -lc \
 ```
 
 - 2026-12-01: core 81、folio-ffi 12、server 66 + 4、SDK native 14、Android 209 が通る。Mote の APK に `libfolio_core.so` と JNA が入らないことを確認。
-- 2026-12-22: `harmion-wiki-gui` は 221 passed / 1 skipped、`harmion-wiki-server` は 70 passed、`harmion-wiki-core` は 100 passed（`cargo nextest`）。clippy と rustfmt はクリーン。ネイティブ Wayland での起動を確認した。旧シェルが既定で、旧シェルのテストとスナップショットも通る。
+- 2026-12-22: `harmion-wiki-gui` は 252 passed / 1 skipped、`harmion-wiki-server` は 80 passed、`harmion-wiki-core` は 100 passed（合計 432 passed / 1 skipped、`nix develop --command cargo nextest run -p harmion-wiki-gui -p harmion-wiki-server -p harmion-wiki-core --locked`）。clippy と rustfmt はクリーン。ネイティブ Wayland での起動を確認した。旧シェルが既定で、旧シェルのテストとスナップショットも通る。
 
 ## 初回 UX 指摘の状態（2026-12-01）
 
