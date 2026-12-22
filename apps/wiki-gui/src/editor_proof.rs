@@ -28,6 +28,7 @@ use harmion_wiki_core::{
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 
 const KNOWN_TITLES: &[&str] = &["Folio", "今日のデイリー"];
@@ -50,8 +51,42 @@ pub(crate) enum LinkGesture {
     NewWindow,
 }
 
-/// Opens a body link. `target` is the raw `[[...]]` target, the part before `|`.
-pub(crate) type LinkOpener = Rc<dyn Fn(&str, LinkGesture)>;
+/// Where the clicked link sits in the host body, when the click came from the
+/// body itself. The chooser uses this to normalize the clicked link to an
+/// `id:` reference without touching a stale or shifted range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkClick {
+    /// The editor the click came from. A tab body and an in-place embed each
+    /// have their own editor, so normalization edits this one, not the tab's.
+    pub(crate) editor: EditorRef,
+    /// Byte range of the whole `[[...]]` link.
+    pub(crate) range: Range<usize>,
+    /// The raw `[[...]]` target, the part before `|`.
+    pub(crate) target: String,
+    /// The displayed label: the authored label, or the target when unlabelled.
+    pub(crate) label: String,
+    /// The link source exactly as it was clicked.
+    pub(crate) source: String,
+}
+
+/// One body link activation: the target, the click gesture and, for host-body
+/// links, the clicked source location.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkActivation {
+    /// The document buffer the clicked link belongs to. A tab body passes the
+    /// tab's buffer id; an editable embed passes the target buffer's id (the
+    /// embedding side wires this when it builds its `editor_view` call).
+    pub(crate) source_id: String,
+    /// The raw `[[...]]` target, the part before `|`.
+    pub(crate) target: String,
+    pub(crate) gesture: LinkGesture,
+    pub(crate) click: Option<LinkClick>,
+}
+
+/// Opens a body link. The activation carries the source buffer id and, for a
+/// host-body click, the clicked editor and link location, so the shell can
+/// normalize the link in the right buffer and editor.
+pub(crate) type LinkOpener = Rc<dyn Fn(&LinkActivation)>;
 
 /// The gesture a click asks for. The primary modifier (Ctrl/Cmd) wins over
 /// Shift, so Ctrl+Shift+click is a deterministic background tab instead of the
@@ -66,10 +101,68 @@ pub(crate) fn link_gesture(modifiers: Modifiers) -> LinkGesture {
     }
 }
 
-/// The wiki link target at a byte of the text, from the inline spans. A web
-/// link, a non-link byte or a link without a target returns `None`.
+/// The wiki link at a byte of the text, from the inline spans. A web link, a
+/// non-link byte or a link without a target returns `None`.
+fn link_hit_at(text: &str, at: usize, editor: EditorRef) -> Option<LinkClick> {
+    let spans = inline_spans(text);
+    let index = spans
+        .iter()
+        .position(|span| span.kind == InlineKind::Link && (span.start..span.end).contains(&at))?;
+    let span = &spans[index];
+    let target = span
+        .target
+        .as_ref()
+        .filter(|target| !target.trim().is_empty())?
+        .clone();
+    let label = span.label.clone().unwrap_or_else(|| target.clone());
+    let mut start = span.start;
+    let mut end = span.end;
+    // A labelled link has its target hidden before the label; the syntax
+    // markers are `[[` and `]]`. Adjacent bold/italic markers are not part of
+    // the link.
+    if index > 0 {
+        let hidden = &spans[index - 1];
+        if hidden.kind == InlineKind::Hidden && hidden.end == start {
+            start = hidden.start;
+        }
+    }
+    if let Some(marker) = spans.iter().rev().find(|candidate| {
+        candidate.kind == InlineKind::Marker
+            && candidate.end == start
+            && text.get(candidate.start..candidate.end) == Some("[[")
+    }) {
+        start = marker.start;
+    }
+    // An empty label (`[[target|]]`) has a `|` marker between the link span
+    // and `]]`; include it so the whole source is replaced.
+    if let Some(marker) = spans.iter().find(|candidate| {
+        candidate.kind == InlineKind::Marker
+            && candidate.start == end
+            && text.get(candidate.start..candidate.end) == Some("|")
+    }) {
+        end = marker.end;
+    }
+    if let Some(marker) = spans.iter().find(|candidate| {
+        candidate.kind == InlineKind::Marker
+            && candidate.start == end
+            && text.get(candidate.start..candidate.end) == Some("]]")
+    }) {
+        end = marker.end;
+    }
+    Some(LinkClick {
+        editor,
+        range: start..end,
+        target,
+        label,
+        source: text.get(start..end)?.to_owned(),
+    })
+}
+
+/// The wiki link target at a byte of the text. A web link, a non-link byte or
+/// a link without a target returns `None`.
 fn link_at(text: &str, at: usize) -> Option<String> {
-    inline_spans(text)
+    let spans = inline_spans(text);
+    spans
         .into_iter()
         .find(|span| span.kind == InlineKind::Link && (span.start..span.end).contains(&at))
         .and_then(|span| span.target)
@@ -203,7 +296,7 @@ pub(crate) struct Proof {
     pub(crate) cells: Rc<RefCell<Vec<NodeRef>>>,
     pub(crate) resolver: Rc<StaticEmbedResolver>,
     /// Body links the proof was asked to open, in click order.
-    pub(crate) links: Rc<RefCell<Vec<(String, LinkGesture)>>>,
+    pub(crate) links: Rc<RefCell<Vec<LinkActivation>>>,
 }
 
 impl Proof {
@@ -237,8 +330,8 @@ pub(crate) fn proof_layout(proof: Proof) -> impl IntoView {
     let decorated_cells = cells.clone();
     let titles = title_set(KNOWN_TITLES.iter().map(|title| (*title).to_owned()));
     let opened = links.clone();
-    let opener: LinkOpener = Rc::new(move |target: &str, gesture: LinkGesture| {
-        opened.borrow_mut().push((target.to_owned(), gesture));
+    let opener: LinkOpener = Rc::new(move |activation: &LinkActivation| {
+        opened.borrow_mut().push(activation.clone());
     });
 
     div()
@@ -263,6 +356,7 @@ pub(crate) fn proof_layout(proof: Proof) -> impl IntoView {
                     titles,
                     resolver,
                     opener,
+                    "proof",
                     sans.as_str(),
                 )),
         )
@@ -293,10 +387,12 @@ pub(crate) fn editor_view(
     titles: TitleSet,
     embeds: Rc<dyn EmbedResolver>,
     links: LinkOpener,
+    source_id: &str,
     sans: &str,
 ) -> TextEditor {
     let focus = CellFocus::new();
     let click_links = links.clone();
+    let source_id = source_id.to_owned();
     text_editor()
         .value(source)
         .editor_ref(editor)
@@ -325,19 +421,45 @@ pub(crate) fn editor_view(
         // middle-click navigation would therefore paste into the body as a side
         // effect, so middle click is left alone.
         .on_click(move |event| {
-            let Some(target) = link_at_click(editor, event) else {
+            let Some(activation) = link_at_click(editor, &source_id, event) else {
                 return;
             };
-            click_links(&target, link_gesture(event.modifiers));
+            click_links(&activation);
         })
         .on_key_down(move |event| auto_surround(editor, host, event))
 }
 
-/// The link target under a pointer event, from the current text.
-fn link_at_click(editor: EditorRef, event: &PointerEvent) -> Option<String> {
-    editor
-        .offset_at(event.position)
-        .and_then(|at| link_at(&editor.text(), at))
+/// The link under a pointer event, from the current text. Links inside a code
+/// or embed block are not activatable (requirements §5.2: コード/埋め込み内は
+/// 対象外), so a click there never opens a page or the chooser.
+fn link_at_click(
+    editor: EditorRef,
+    source_id: &str,
+    event: &PointerEvent,
+) -> Option<LinkActivation> {
+    let at = editor.offset_at(event.position)?;
+    let text = editor.text();
+    if link_is_in_code_or_embed(&text, at) {
+        return None;
+    }
+    let click = link_hit_at(&text, at, editor)?;
+    Some(LinkActivation {
+        source_id: source_id.to_owned(),
+        target: click.target.clone(),
+        gesture: link_gesture(event.modifiers),
+        click: Some(click),
+    })
+}
+
+/// Whether a byte sits inside a code or embed block.
+fn link_is_in_code_or_embed(text: &str, at: usize) -> bool {
+    parse_document(text).is_ok_and(|document| {
+        document.blocks.iter().any(|block| {
+            block.start <= at
+                && at < block.end
+                && matches!(block.kind, BlockKind::Code(_) | BlockKind::Embed(_))
+        })
+    })
 }
 
 /// Types around the selection: `*`, `` ` `` and `[` wrap it instead of replacing it, and
@@ -2911,6 +3033,54 @@ mod tests {
             "a web link is not a wiki link"
         );
         assert_eq!(link_at("[[  ]]", 2), None, "an empty target");
+
+        let editor = editor_ref();
+        let hit = link_hit_at(text, 5, editor).expect("a wiki link");
+        assert_eq!(hit.range, 2..11);
+        assert_eq!(hit.target, "Folio");
+        assert_eq!(hit.label, "Folio");
+        assert_eq!(hit.source, "[[Folio]]");
+        assert_eq!(hit.editor, editor, "the click keeps its source editor");
+
+        let labelled = "a [[Folio|表示名]] b";
+        let label = labelled.find("表示名").unwrap();
+        let hit = link_hit_at(labelled, label + 1, editor).expect("a labelled wiki link");
+        assert_eq!(hit.range, 2..labelled.find("]]").unwrap() + 2);
+        assert_eq!(hit.target, "Folio");
+        assert_eq!(hit.label, "表示名");
+        assert_eq!(hit.source, "[[Folio|表示名]]");
+
+        let bold = "**[[Folio]]**";
+        let hit = link_hit_at(bold, 5, editor).expect("a link inside bold text");
+        assert_eq!(hit.range, 2..11);
+        assert_eq!(hit.source, "[[Folio]]");
+
+        let empty_label = "a [[Folio|]] b";
+        let hit = link_hit_at(empty_label, 5, editor).expect("an empty-label link");
+        assert_eq!(
+            hit.range,
+            2..empty_label.find("]]").unwrap() + 2,
+            "the empty-label pipe is part of the link range"
+        );
+        assert_eq!(hit.label, "Folio");
+        assert_eq!(hit.source, "[[Folio|]]");
+
+        let fragment = "a [[Dup#節]] b";
+        let hit = link_hit_at(fragment, 5, editor).expect("a fragment link");
+        assert_eq!(hit.target, "Dup#節");
+        assert_eq!(hit.source, "[[Dup#節]]");
+    }
+
+    #[test]
+    fn links_in_code_and_embed_blocks_are_not_activatable() {
+        let code = "intro\n\n```rust\nlet link = \"[[Dup]]\";\n```\n";
+        let at = code.find("[[Dup]]").unwrap() + 2;
+        assert!(link_is_in_code_or_embed(code, at));
+        assert!(!link_is_in_code_or_embed(code, code.find("intro").unwrap()));
+
+        let embed = "![[Dup]]\n";
+        let at = embed.find("[[Dup]]").unwrap() + 2;
+        assert!(link_is_in_code_or_embed(embed, at));
     }
 
     #[test]
@@ -2935,11 +3105,15 @@ mod tests {
 
         let link = point_in_line_range(&proof, 0, 2..7);
         click(&mut ui, link, 0);
-        assert_eq!(
-            proof.links.borrow().as_slice(),
-            &[("Folio".to_owned(), LinkGesture::Current)],
-            "a plain click opens in the current tab"
-        );
+        let opened = proof.links.borrow();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].target, "Folio");
+        assert_eq!(opened[0].gesture, LinkGesture::Current);
+        let clicked = opened[0].click.as_ref().expect("host body link location");
+        assert_eq!(clicked.range, 0..9);
+        assert_eq!(clicked.label, "Folio");
+        assert_eq!(clicked.source, "[[Folio]]");
+        drop(opened);
 
         proof.links.borrow_mut().clear();
         click_with(
@@ -2949,11 +3123,9 @@ mod tests {
             Modifiers::PRIMARY,
             100,
         );
-        assert_eq!(
-            proof.links.borrow().as_slice(),
-            &[("Folio".to_owned(), LinkGesture::Background)],
-            "the primary modifier opens a background tab"
-        );
+        assert_eq!(proof.links.borrow().len(), 1);
+        assert_eq!(proof.links.borrow()[0].target, "Folio");
+        assert_eq!(proof.links.borrow()[0].gesture, LinkGesture::Background);
 
         // Ctrl+Shift is defined as the background tab, not the deferred
         // NewWindow no-op.
@@ -2965,11 +3137,8 @@ mod tests {
             Modifiers::PRIMARY.with_shift(),
             200,
         );
-        assert_eq!(
-            proof.links.borrow().as_slice(),
-            &[("Folio".to_owned(), LinkGesture::Background)],
-            "Ctrl+Shift resolves deterministically to a background tab"
-        );
+        assert_eq!(proof.links.borrow().len(), 1);
+        assert_eq!(proof.links.borrow()[0].gesture, LinkGesture::Background);
 
         proof.links.borrow_mut().clear();
         click(&mut ui, point_in_line_range(&proof, 1, 10..15), 300);
