@@ -39,11 +39,22 @@
 ## 3. ウィンドウとタブ
 
 - 単一プロセスで複数ウィンドウを管理する。同じ `ContentId` を複数の面で開ける（[text-buffer.md](text-buffer.md)）。
-- ページを開く操作は3系統。そのままクリック／`Enter` は現在のタブ、`Ctrl`/`Cmd`＋クリックは現在のウィンドウの裏タブ、`Shift`＋クリックは新しいウィンドウ（ウィンドウごとの `ViewState` 分割は W-12 まで保留で、今は何もしない）。中クリックは X11 のプライマリ選択の貼り付けに任せる（AntiWebUI が中押しで貼り付けるため）。「既に開いている別ウィンドウへタブを積む」操作は持たない。
+- ページを開く操作は3系統。そのままクリック／`Enter` は現在のタブ、`Ctrl`/`Cmd`＋クリックは現在のウィンドウの裏タブ、`Shift`＋クリックは新しいウィンドウ（`LinkGesture::NewWindow` → `open_window`。W-12 で実装済み）。中クリックは X11 のプライマリ選択の貼り付けに任せる（AntiWebUI が中押しで貼り付けるため）。「既に開いている別ウィンドウへタブを積む」操作は持たない。
 - タブが1枚のときは**タブバー・戻る/進む・`+` を描かない**。高さ（44px）は予約し、レイアウトシフトを起こさない。上端の予約領域にポインタが乗ったときだけ戻る/進むを出し、外れてから 0.5 秒は残す。
 - 同じウィンドウで既に開いているページを開いた場合は既存タブへフォーカスを移す。
 - 起動時は最後のウィンドウを復元する。閉じたタブとウィンドウの履歴（`Ctrl+Shift+T`）は永続化し、順に閉じた場合でも戻せる。
 - 画面分割はアプリ内に持たず、タイル型 WM（niri）に委ねる。
+
+実装メモ（2026-12-22、W-12。マージ 9fd1870・コミット a09ac70）:
+
+- **状態の分離**: プロセス共有の `FolioCore`（`Rc`）が source・snapshot・summaries・status・titles・buffers・embed_revs・frecency・today/clock・interpreter_reruns・prefetch_pass・closed_tabs・全ウィンドウの tabs/active レジストリ・releasing を持つ。ウィンドウごとの `FolioState` は tabs/active、chooser/palette/calendar/info/delete/lightbox、home_sort、focus/last_editor_focus/pending_fragment、root/status_dot/add_button、エラー signal、pending_windows を持ち、`Rc<FolioCore>` を `Deref` して既存の参照を維持する。`FolioState::new_window_state(core)` が独立ウィンドウを作る。詳細は [text-buffer.md](text-buffer.md) §2・§8。
+- **本文バッファとビュー**: `DocumentBuffer` は本文の `text` Signal・rev/dirty/save/conflict・links/outline/info・embed 解決キャッシュ・embed_views だけを持つ。本文エディタのハンドルは `BufferView { editor, host, cells }` として view_id（タブごと）で `views` に保持し、最初のビューを primary として既存の `buffer.host/editor/cells` に残す。2つ目以降のウィンドウは別ハンドルを使い、埋め込み出現のパスは `{owner}@{view_id}/...` になる。fold はタブ固有の Signal、埋め込みの折りたたみは widget ローカル。`redecorate_all` / `in_preedit` / `clear_history` は全ビューを走査する。
+- **複数ウィンドウ**: `Shift`＋クリック（`LinkGesture::NewWindow`）は新しいウィンドウを開く。新ウィンドウは独立したタブ・履歴・モーダル・フォーカスを持ち、`DocumentBuffer` は共有する。未解決リンクは新ウィンドウで作成し、同名候補は chooser の gesture を維持する。
+- **閉じたタブ履歴**: `ClosedTab { id, title, kind }` を core 共有の `closed_tabs` に持ち、`SessionFile.closed_tabs` に上限50件で永続化する。`Ctrl+Shift+T` は現在のウィンドウで新しいタブとして復元し、既に開いていればそのタブへフォーカスする。別ウィンドウで閉じたタブも戻せる（フォーカス移動はせず、現在のウィンドウに開く）。
+- **起動時復元**: `SessionFile` に `windows: Vec<SessionWindow>` を追加し、旧 `tabs`/`active` も後方互換で読む。最初のウィンドウは同期復元し、残りは layout 内で `open_window` して復元する。`closed_tabs` も復元する。snapshot モードは従来どおりセッションを無視する。最後のウィンドウを閉じるときは、そのウィンドウのタブを `SessionFile` のフォールバックとして保存する。
+- **ウィンドウの close**: `on_close_request` → `close_window`。非最後のウィンドウは自分のタブと到達可能な埋め込みだけを flush し、他ウィンドウの保存失敗で閉じられない。最後のウィンドウは全 buffer を flush する（runner が残りウィンドウを伴って終了する制約）。閉じたウィンドウのタブは `closed_tabs` に記録し、その view のハンドルを破棄して core から登録解除し、到達不能なバッファを解放してセッションを保存する。最後のウィンドウを閉じるとアプリが終了する。
+- **バッファの到達可能性と削除**: バッファを解放してよいかは `FolioCore` の全ウィンドウの tabs から判定する。ウィンドウ／タブを閉じると、その view_id のハンドルと `@{view_id}/` の埋め込みビューだけを破棄し、他ウィンドウが参照する `DocumentBuffer` は残す。削除は全ウィンドウのタブ・履歴・`closed_tabs`・view に波及し、`discard_view` は全 buffer の views/embed_views から `@{view_id}/` を除去する。`all_view_handles` は views に登録中のものだけを返し、`document_row` のタブ不在フォールバックは view を登録しない。旧シェル `state_ops` は既存 session の `windows`/`closed_tabs` を保持して保存する。
+- **残制限**: Undo/Redo の共有は未達（[text-buffer.md](text-buffer.md) §6）。カーソル写像の残差（§4.1）、anti-webui runner の「最初のウィンドウが閉じると残りも閉じる」制約（コード内コメントの主張で実機未検証）、`Shift`＋クリックの heading fragment ジャンプは Current のみ適用、別ウィンドウで開いているタブを `Ctrl+Shift+T` で戻すときはフォーカス移動をしない、旧シェル保存時は `tabs`/`active` が新シェルの `windows` 優先復元に負ける場合がある、W-4 購読は未着手、W-10/C-8 の未変換フェンス遷移は範囲外。詳細は [記録](../../records/2026-12-22-folio-desktop-w12.md)。
 
 ## 4. 画面骨格
 

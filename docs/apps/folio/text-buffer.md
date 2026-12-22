@@ -1,7 +1,7 @@
 # テキストバッファとビューの設計
 
 状態: 設計 / 対象: Folio Desktop（本文エディタ・マルチウィンドウ・合成編集） / 最終更新: 2026-12-22
-正となる実装: [apps/wiki-gui](../../../apps/wiki-gui)（`ContentId` ごとの `DocumentBuffer` は [folio.rs](../../../apps/wiki-gui/src/folio.rs) に単一ウィンドウで実装済み。深さ1–2の埋め込みのその場編集と共有バッファも実装済み。`ViewState` の分離と複数ウィンドウ、Undo の共有は未実装で W-12）
+正となる実装: [apps/wiki-gui](../../../apps/wiki-gui)（`ContentId` ごとの `DocumentBuffer`、複数ウィンドウ、`ViewState` の分離は [folio.rs](../../../apps/wiki-gui/src/folio.rs) に実装済み（W-12。マージ 9fd1870・コミット a09ac70）。深さ1–2の埋め込みのその場編集と共有バッファも実装済み。共有 Undo/Redo とカーソル写像の一部は残る）
 
 この文書は、Folio Desktop で「同じ Content が複数の面に同時に開かれ得る」ことを前提に、**本文テキストの正本をどこに置き、表示と編集の状態をどう分けるか**を決める。対象はネイティブの複数ウィンドウ、1ウィンドウ内のタブ、合成編集（埋め込みのその場編集）である。
 
@@ -30,7 +30,17 @@ Android の文書エディタは同じ規則の多くを既に実装している
 - 表のセル編集、アウトライナー操作、埋め込みの解除などは、すべて同一の `DocumentBuffer` に対する**テキスト範囲の更新**として反映し、同一の Undo/Redo 履歴に積む。折りたたみ状態とスクロール位置は Undo の対象外。
 - 埋め込み（`![[...]]` と `!` フェンス）の中身は、ホストページの `DocumentBuffer` に複製せず、**参照先 `ContentId` の `DocumentBuffer` へ直接バインドする**。埋め込み先を編集してもホスト側のバッファは dirty にならず、ホスト本文の保存も起こらない（D-19）。
 
-現状（2026-12-22）: Desktop の新シェル（`--folio-shell`）は深さ1–2のページ・snippet 埋め込みでこの規則を実装している。タブと埋め込みは同じ `DocumentBuffer` を共有する。深さ3・フラグメント・自己／循環の埋め込みは読み取り専用で、深さ4以上は通常のリンクへフォールバックする。バッファはタブからの到達可能性で解放し、循環していても参照が 0 になれば解放する。ただし `ViewState` の分離（カーソル・選択・スクロールの面ごとの保持と写像）は W-12 で、現状の編集ビューは `text_editor` ノード単位である。
+現状（2026-12-22、W-12）: Desktop の新シェル（`--folio-shell`）は深さ1–2のページ・snippet 埋め込みでこの規則を実装している。タブと埋め込みは同じ `DocumentBuffer` を共有する。深さ3・フラグメント・自己／循環の埋め込みは読み取り専用で、深さ4以上は通常のリンクへフォールバックする。バッファは全ウィンドウのタブからの到達可能性で解放し、循環していても参照が 0 になれば解放する。
+
+実装の形（W-12）:
+
+- **`FolioCore` と `FolioState`**: プロセス共有の `FolioCore`（`Rc`）が source・summaries・status・titles・buffers・embed_revs・frecency・today/clock・interpreter_reruns・prefetch_pass・`closed_tabs`・全ウィンドウの tabs/active レジストリ・releasing を持つ。ウィンドウごとの `FolioState` は tabs/active・モーダル群・home_sort・フォーカス・エラー signal を持ち、`Rc<FolioCore>` を `Deref` する。`FolioState::new_window_state(core)` が独立したウィンドウ状態を作る。
+- **`DocumentBuffer`**: 本文の `text` Signal・rev/dirty/save/conflict・links/outline/info・embed 解決キャッシュ・embed_views だけを持つ。本文エディタのハンドルは持たない。
+- **`BufferView`**: `{ editor, host, cells }`。view_id（タブごと）で `DocumentBuffer.views` に保持し、最初のビューを primary として既存の `buffer.host/editor/cells` に残す（`Deref` で単一ウィンドウの既存の形を維持）。2つ目以降のウィンドウは別ハンドルを使う。埋め込み出現のパスは `{owner}@{view_id}/...` で、ウィンドウ間で衝突しない。
+- **面ごとの状態**: fold はタブ固有の Signal、埋め込みの折りたたみは widget ローカル。`redecorate_all` / `in_preedit` / `clear_history` は全ビューを走査する。`all_view_handles` は `views` に登録中のものだけを返す。
+- **ライフサイクル**: ウィンドウ／タブを閉じると、その view_id のハンドルと `@{view_id}/` の埋め込みビューだけを破棄し、他ウィンドウが参照する `DocumentBuffer` は残す。`discard_view` は全 buffer の views/embed_views から `@{view_id}/` を除去する。削除は全ウィンドウのタブ・履歴・`closed_tabs`・view に波及する。`document_row` のタブ不在フォールバックは view を登録しない。
+- **Undo/Redo の残差**: 下記 §6 のとおり、共有 `DocumentBuffer` 側の文書全体の Undo は未実装である。anti-webui の Undo 履歴は `text_editor` ノード（`EditorRef`）単位で、`EditorData.undo` は private、公開 API は `set_text` / `replace` のみで非記録 setter がない。共有 Signal に束縛された各エディタは他面の編集を programmatic sync として undo 履歴に記録するため、未編集の別ウィンドウで `Ctrl+Z` すると他ウィンドウの編集が戻る。`on_change` の重複通知自体は `DocumentBuffer.last_change` で処理を1回に抑えた（フレームワークの callback は発火する）。`DocumentBuffer` 側の共有 Undo は `Ctrl+Z` 横取り＋per-view undo 実装が必要で未実装。
+- **カーソル写像の残差**: anti-webui の `replace` は置換範囲内／末尾を挿入末尾へ寄せ、`set_text` の差分境界は char boundary 丸め（書記素クラスタ境界ではない）。削除・範囲置換・末尾追加・結合文字／絵文字の実挙動はテストで固定した（§4.1 の理想との差）。
 
 ### 3.1 未変換の `!` フェンスの遷移（W-10・C-8）
 
@@ -60,6 +70,8 @@ snippet へ変換される前のフェンスの本文はホストの本文の一
 
 最終位置は必ず本文の有効範囲内に収め、**書記素クラスタの境界へ丸める**。
 
+実装（W-12）の残差: anti-webui の `replace` は置換範囲内／末尾を挿入末尾へ寄せ、`set_text` の差分境界は char boundary 丸め（書記素クラスタ境界ではない）。削除・範囲置換・末尾追加・結合文字／絵文字の実挙動はテストで固定した。
+
 ### 4.2 IME 変換中の保護
 
 ある面で IME 変換が進行している（preedit 中）間は、その面で再解析と装飾の切り替えによるテキストの書き換えを行わない（[android-design.md](android-design.md) §13）。変換中の範囲は素のまま描き、同じ行の確定済みの文字の見た目も変えない。
@@ -86,7 +98,7 @@ snippet へ変換される前のフェンスの本文はホストの本文の一
 - 面 B で Undo して面 A の編集を取り消す場合、**面 B のカーソルをその復元位置へ移して変化を視認できるようにする**。他の面のフォーカスとスクロールは奪わない。
 - 参照カウントが 0 になり、フラッシュが完了してバッファを解放するときは **Undo 履歴も破棄する**。タブの復帰はタブ履歴（`Ctrl+Shift+T`）で扱い、Undo 履歴の復元はしない。
 
-現状（2026-12-22）の差分: Desktop の Undo は `text_editor` ノード単位で、タブと埋め込み箇所ごとに独立している。共有 `DocumentBuffer` の文書全体の履歴にはならず、同じ `ContentId` を複数の面で開いても Undo は面をまたがない（この文書の理想は W-12 待ち）。埋め込み先のタイトル編集は Undo の対象外。
+現状（2026-12-22、W-12）の差分: Desktop の Undo は依然として `text_editor` ノード単位で、タブと埋め込み箇所ごとに独立している。共有 `DocumentBuffer` の文書全体の履歴にはならず、同じ `ContentId` を複数の面で開いても Undo は面をまたがない。anti-webui の Undo 履歴は `EditorRef` 単位で、`EditorData.undo` は private、公開 API は `set_text` / `replace` のみで非記録 setter がない。共有 Signal に束縛された各エディタは他面の編集を programmatic sync として undo 履歴に記録するため、未編集の別ウィンドウで `Ctrl+Z` すると他ウィンドウの編集が戻る。`on_change` の重複通知自体は `DocumentBuffer.last_change` で処理を1回に抑えた（フレームワークの callback は発火する）。共有 Undo は `Ctrl+Z` 横取り＋per-view undo 実装が必要で未実装。埋め込み先のタイトル編集は Undo の対象外。
 
 ## 7. スレッドモデル
 
@@ -98,9 +110,9 @@ snippet へ変換される前のフェンスの本文はホストの本文の一
 
 - 同じウィンドウ内で既に開いているページへのリンクを開いた場合は、**既存のタブへフォーカスを移す**。
 - 別ウィンドウで開いた場合は、**新しい `ViewState` を作って同じ `DocumentBuffer` に紐づける**。
-- タブやウィンドウを閉じるときは、その `ViewState` だけを破棄する。
+- タブやウィンドウを閉じるときは、その `ViewState`（`BufferView` と `@{view_id}/` の埋め込みビュー）だけを破棄する。
 - `DocumentBuffer` の参照カウント（紐づく `ViewState` と埋め込み表示を含む）が 0 になっても、**未保存の変更や送信待ちがある間は破棄しない**。フラッシュ（保存、またはローカル下書きの永続化）が完了してから解放する。
-- 起動時は最後のウィンドウを復元し、閉じたタブとウィンドウの履歴（`Ctrl+Shift+T`）を永続化する。復元の単位は `ViewState` であり、`DocumentBuffer` は必要になった時点で作る。
+- 起動時は最後のウィンドウを復元し、閉じたタブとウィンドウの履歴（`Ctrl+Shift+T`）を永続化する。復元の単位は `ViewState` であり、`DocumentBuffer` は必要になった時点で作る。W-12 で `SessionFile.windows`（複数ウィンドウ）と `closed_tabs`（上限50件）を永続化し、旧 `tabs`/`active` も後方互換で読む。最初のウィンドウは同期復元、残りは layout 内で `open_window` して復元する。
 
 ## 9. Android との関係
 
