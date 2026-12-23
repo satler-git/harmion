@@ -39,8 +39,7 @@ pub(super) fn truncate_chars(text: &str, max: usize) -> String {
 }
 
 pub(super) fn excerpt_of(body: &str) -> String {
-    let line = body
-        .lines()
+    body.lines()
         .map(str::trim)
         .find(|line| {
             !line.is_empty()
@@ -49,8 +48,8 @@ pub(super) fn excerpt_of(body: &str) -> String {
                 && !line.starts_with("```")
                 && !line.starts_with("関連:")
         })
-        .unwrap_or_default();
-    truncate_chars(line, 80)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 pub(super) fn class_color(class: highlight::Class) -> Color {
@@ -160,4 +159,16 @@ pub(super) fn code_block(lines: &[&str], language: &str) -> View {
         }
         block
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excerpt_of_keeps_the_first_prose_line_without_a_hard_cut() {
+        let line =
+            "長い行をカードのフェードで自然に処理するために、ハードカットと省略記号を付けない。";
+        assert_eq!(excerpt_of(&format!("# 見出し\n\n{line}\n\n次の段落")), line);
+    }
 }

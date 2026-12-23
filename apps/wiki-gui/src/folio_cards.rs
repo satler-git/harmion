@@ -29,14 +29,17 @@ use crate::folio_theme::{
     TEXT_MUTED,
 };
 
-/// Card width from design §6 (`220×176`, column gap 16, row gap 12, 20px sides).
+/// Card width from design §6 (`220×176`, 16px gaps, 20px sides).
 pub(crate) const CARD_WIDTH: f32 = 220.0;
 /// Card height from design §6.
 pub(crate) const CARD_HEIGHT: f32 = 176.0;
 /// Gap between cards of one row.
 pub(crate) const COLUMN_GAP: f32 = 16.0;
-/// Gap between rows.
-pub(crate) const ROW_GAP: f32 = 12.0;
+/// Gap between rows of the same group: equal to [`COLUMN_GAP`].
+pub(crate) const ROW_GAP: f32 = 16.0;
+/// Gap between groups of different origin (top links vs 2-hop, and one via's
+/// 2-hop group vs the next).
+pub(crate) const GROUP_GAP: f32 = 32.0;
 /// Padding on the left and right of the grid.
 pub(crate) const H_PADDING: f32 = 20.0;
 /// The design is a six-column grid at full width; narrow windows drop columns.
@@ -47,15 +50,15 @@ const CARD_RADIUS: f32 = 12.0;
 const TITLE_SIZE: f32 = 16.0;
 const TITLE_LINE: f32 = TITLE_SIZE * 1.4;
 const EXCERPT_SIZE: f32 = 11.5;
-const EXCERPT_HEIGHT: f32 = 84.0;
-/// The fade covers the fifth line only: four lines of `11.5 × 1.45 ≈ 16.7` are
-/// intact, and the ramp holds at zero until 35% of its height, which is exactly
-/// where the fifth line starts.
-const FADE_TOP: f32 = 58.0;
+/// The fade at the bottom of the excerpt area: transparent at the top and the
+/// card surface at the bottom. The ramp holds transparent for its first 35%.
 const FADE_HEIGHT: f32 = 26.0;
 const FADE_HOLD: f32 = 0.35;
 const FADE_WIDTH: f32 = CARD_WIDTH - 2.0 * CARD_PADDING;
 const IMAGE_HEIGHT: f32 = 88.0;
+/// The image band gives space back to the excerpt until the excerpt fits, but
+/// never shrinks below this.
+const IMAGE_MIN_HEIGHT: f32 = 48.0;
 const IMAGE_ICON: f32 = 24.0;
 const ANCHOR_GUIDE: f32 = 3.0;
 
@@ -251,8 +254,10 @@ pub(crate) fn card_grid_with_gesture(
 }
 
 /// The body's link and 2-hop region (design §8): a cushion with a 1px rule
-/// followed by the flat top grid and one anchor row per 2-hop via. It renders
-/// nothing (not even the cushion) when there are no links.
+/// followed by the flat top grid and one group per 2-hop via. Cards inside one
+/// group use equal row and column gaps; groups of different origin are
+/// separated by the wider [`GROUP_GAP`]. It renders nothing (not even the
+/// cushion) when there are no links.
 pub(crate) fn link_region(
     rows: impl Fn() -> LinkRows + 'static,
     on_open: impl Fn(&str, LinkGesture) + 'static,
@@ -269,24 +274,32 @@ pub(crate) fn link_region(
             }
             let columns = column_count(width.get());
             let grid_width = grid_width(columns);
-            let mut region = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .row_gap(ROW_GAP);
-            for chunk in rows.top.chunks(columns) {
-                let mut line = div().w(grid_width).flex().flex_row().column_gap(COLUMN_GAP);
-                for page in chunk {
-                    let on_click = page_click(&on_open, &page.id);
-                    line = line.child(card_view(&page.card(), &on_click));
+            let mut groups: Vec<Div> = Vec::new();
+            if !rows.top.is_empty() {
+                let mut group = div().w(grid_width).flex().flex_col().row_gap(ROW_GAP);
+                for chunk in rows.top.chunks(columns) {
+                    let mut line = div().w(grid_width).flex().flex_row().column_gap(COLUMN_GAP);
+                    for page in chunk {
+                        let on_click = page_click(&on_open, &page.id);
+                        line = line.child(card_view(&page.card(), &on_click));
+                    }
+                    group = group.child(line);
                 }
-                region = region.child(line);
+                groups.push(group);
             }
             for row in &rows.rows {
+                let mut group = div().w(grid_width).flex().flex_col().row_gap(ROW_GAP);
                 for line in two_hop_lines(row, columns, &on_open) {
-                    region = region.child(line);
+                    group = group.child(line);
                 }
+                groups.push(group);
+            }
+            let mut region = div().w_full().flex().flex_col().items_center();
+            for (index, group) in groups.into_iter().enumerate() {
+                if index > 0 {
+                    region = region.child(div().w_full().h(GROUP_GAP).flex_none());
+                }
+                region = region.child(group);
             }
             div()
                 .w_full()
@@ -365,45 +378,108 @@ fn card_view(card: &Card, on_click: &CardClick) -> Div {
     }
 
     let interaction = Interaction::new();
-    let mut root = card_root(card, on_click).interaction(interaction);
+    let mut root = card_root(card, on_click)
+        .interaction(interaction)
+        .p(CARD_PADDING)
+        .gap(6.0_f32);
+    root = root.child(card_title(card));
     match &card.image {
-        // Title → image slot → excerpt (design §6). The card itself has no
-        // padding; each band carries its own.
+        // Title → full-bleed image band → excerpt. The excerpt keeps the same
+        // four-side padding as a text card; when it needs more lines than the
+        // remaining space the image band gives height back (down to
+        // `IMAGE_MIN_HEIGHT`) so the fade only covers text that is clipped.
         Some(_) => {
-            root = root
-                .gap(8.0_f32)
-                .child(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .pt(CARD_PADDING)
-                        .px(CARD_PADDING)
-                        .child(card_title(card)),
-                )
+            let image_height = signal(IMAGE_HEIGHT);
+            let sizing = image_height.clone();
+            let excerpt = excerpt_area(&card.excerpt, interaction, move |text_h, box_h| {
+                let current = sizing.get_untracked();
+                if current <= IMAGE_MIN_HEIGHT {
+                    return;
+                }
+                let deficit = text_h - box_h;
+                if deficit > 0.5 {
+                    sizing.set_if_changed((current - deficit).max(IMAGE_MIN_HEIGHT));
+                }
+            });
+            let band = div()
+                .w(CARD_WIDTH)
+                .ml(-CARD_PADDING)
+                .mr(-CARD_PADDING)
+                .flex_none()
+                .dyn_style(move |mut style| {
+                    style.height = Some(Length::Px(image_height.get()));
+                    style
+                })
                 .child(image_slot());
+            root = root.child(band);
             if !card.excerpt.is_empty() {
-                root = root.child(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .px(CARD_PADDING)
-                        .child(excerpt_text(&card.excerpt)),
-                );
+                root = root.child(excerpt);
             }
         }
-        // Title then excerpt; an empty page is the title only.
+        // Title then excerpt; the excerpt fills the rest of the padded content
+        // area and fades at its bottom edge.
         None => {
-            root = root.p(CARD_PADDING).gap(6.0_f32).child(card_title(card));
             if !card.excerpt.is_empty() {
-                root = root.child(excerpt_body(&card.excerpt, interaction));
+                root = root.child(excerpt_area(&card.excerpt, interaction, |_, _| {}));
             }
         }
     }
     root
+}
+
+/// The excerpt region: it fills the remaining content height, clips, and shows
+/// the fade at its own bottom edge only while the text actually overflows.
+fn excerpt_area(
+    excerpt: &str,
+    interaction: Interaction,
+    on_measure: impl Fn(f32, f32) + 'static,
+) -> Div {
+    if excerpt.is_empty() {
+        return div().flex_1().min_h(0.0_f32);
+    }
+    let text_height = signal(0.0_f32);
+    let box_height = signal(0.0_f32);
+    let overflow = signal(false);
+    let on_measure = Rc::new(on_measure);
+    let refresh = {
+        let text_height = text_height.clone();
+        let box_height = box_height.clone();
+        let overflow = overflow.clone();
+        Rc::new(move |text: Option<f32>, box_h: Option<f32>| {
+            if let Some(h) = text {
+                text_height.set_if_changed(h);
+            }
+            if let Some(h) = box_h {
+                box_height.set_if_changed(h);
+            }
+            let t = text_height.get_untracked();
+            let b = box_height.get_untracked();
+            overflow.set_if_changed(b > 0.0 && t > b + 0.5);
+            on_measure(t, b);
+        })
+    };
+    let text_refresh = refresh.clone();
+    let box_refresh = refresh;
+    div()
+        .w_full()
+        .flex_1()
+        .min_h(0.0_f32)
+        .overflow_clip()
+        .relative()
+        .on_resized(move |_, h| box_refresh(None, Some(h)))
+        .child(
+            div()
+                .w_full()
+                .on_resized(move |_, h| text_refresh(Some(h), None))
+                .child(excerpt_text(excerpt)),
+        )
+        .child(dyn_view(move || {
+            if overflow.get() {
+                fade(interaction.hovered()).into_view()
+            } else {
+                div().into_view()
+            }
+        }))
 }
 
 /// The shared card chrome: fixed size, rounded, `SURFACE` that lifts to
@@ -441,6 +517,8 @@ fn anchor_card(card: &Card, on_click: &CardClick) -> Div {
         .flex_row()
         .rounded(CARD_RADIUS)
         .overflow_clip()
+        .border_l(ANCHOR_GUIDE)
+        .border_color(ACCENT)
         .bg(ACCENT_QUIET)
         .hover(|style| style.bg(SURFACE_HOVER))
         .cursor(CursorIcon::Pointer)
@@ -452,7 +530,6 @@ fn anchor_card(card: &Card, on_click: &CardClick) -> Div {
             let on_click = on_click.clone();
             move |event| on_click(link_gesture(event.modifiers))
         })
-        .child(div().w(ANCHOR_GUIDE).h_full().flex_none().bg(ACCENT))
         .child(
             div()
                 .flex_1()
@@ -490,8 +567,7 @@ fn card_title(card: &Card) -> Text {
 fn image_slot() -> Div {
     div()
         .w_full()
-        .h(IMAGE_HEIGHT)
-        .flex_none()
+        .h_full()
         .flex()
         .items_center()
         .justify_center()
@@ -505,19 +581,6 @@ fn excerpt_text(excerpt: &str) -> Text {
         .line_height(LineHeight::Relative(1.45))
 }
 
-/// The excerpt box of a text card: a fixed five-line height, clipped, with the
-/// fade over its last line.
-fn excerpt_body(excerpt: &str, interaction: Interaction) -> Div {
-    div()
-        .w_full()
-        .h(EXCERPT_HEIGHT)
-        .flex_none()
-        .overflow_clip()
-        .relative()
-        .child(excerpt_text(excerpt))
-        .child(dyn_view(move || fade(interaction.hovered())))
-}
-
 /// A transparent-to-surface ramp over the fifth line of the excerpt.
 ///
 /// AntiWebUI's SVG gradients interpolate the fully transparent stop as black, so
@@ -528,7 +591,7 @@ fn fade(hovered: bool) -> Div {
     div()
         .absolute()
         .left(0.0_f32)
-        .top(FADE_TOP)
+        .bottom(0.0_f32)
         .w(FADE_WIDTH)
         .h(FADE_HEIGHT)
         .pointer_events_none()
@@ -755,6 +818,43 @@ mod tests {
         assert!(top(slot) < top(find_text("短い抜粋")));
     }
 
+    fn backend_fade_nodes(root: NodeId) -> Vec<anti_webui::core::geometry::RectI> {
+        with_doc(|d| {
+            let mut out = Vec::new();
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                let node = &d.nodes[id];
+                if node.computed.background_image.is_some()
+                    && let Some(rect) = d.window_rect(id)
+                {
+                    out.push(rect);
+                }
+                stack.extend(node.children.iter().copied());
+            }
+            out
+        })
+    }
+
+    #[test]
+    fn the_fade_sits_at_the_bottom_of_the_content_only_when_the_excerpt_overflows() {
+        let _short = mount(vec![card("短い", "短い抜粋")]);
+        let short_root = card_root("短い");
+        assert!(backend_fade_nodes(short_root).is_empty());
+
+        let long_text =
+            "長い抜粋の文章を何度も繰り返してカードの高さを超えるようにする。".repeat(4);
+        let _long = mount(vec![card("長い", &long_text)]);
+        let long_root = card_root("長い");
+        let fades = backend_fade_nodes(long_root);
+        assert_eq!(fades.len(), 1, "one fade for a clipped excerpt");
+        let root_rect = with_doc(|d| d.window_rect(long_root).expect("card rect"));
+        assert_eq!(
+            fades[0].bottom(),
+            root_rect.bottom() - CARD_PADDING as i32,
+            "the fade ends at the content area's bottom edge, above the card padding"
+        );
+    }
+
     #[test]
     fn an_empty_excerpt_card_renders_only_the_title() {
         let _ui = mount(vec![card("空ページ", "")]);
@@ -772,9 +872,12 @@ mod tests {
         }]);
         let root = card_root("固定費の見直し");
         let kids = children(root);
-        assert_eq!(kids.len(), 2, "guide then centered title");
+        assert_eq!(kids.len(), 1, "centered title only");
         with_doc(|d| {
-            assert_eq!(d.nodes[kids[0]].rect.width, ANCHOR_GUIDE as i32);
+            let node = &d.nodes[root];
+            assert_eq!(node.computed.border_left_width, ANCHOR_GUIDE);
+            assert_eq!(node.computed.border_color, ACCENT);
+            assert_eq!(node.computed.radius_top_left, CARD_RADIUS);
         });
         assert!(
             !texts().iter().any(|text| text == "これは出てはいけない"),
@@ -1009,8 +1112,8 @@ mod tests {
         assert_eq!(left(anchor), left(top_card));
         assert_eq!(
             top(anchor),
-            top(top_card) + CARD_HEIGHT as i32 + ROW_GAP as i32,
-            "the 2-hop row continues the top grid's rhythm"
+            top(top_card) + CARD_HEIGHT as i32 + GROUP_GAP as i32,
+            "the 2-hop group is separated from the top links by the wider group gap"
         );
         assert!(left(first_child) > left(anchor));
         assert_eq!(

@@ -828,7 +828,12 @@ fn auto_surround(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) {
 const BODY_TEXT_SIZE: f32 = 15.0;
 const BODY_LINE_HEIGHT: f32 = 1.75;
 const LIST_GUTTER: f32 = 18.0;
+const LIST_INDENT_STEP: f32 = 33.0;
+/// The dot box is the 18px marker slot; its 5px dot is centred.
+const LIST_MARKER_CENTER: f32 = LIST_GUTTER / 2.0;
 const GUIDE_WIDTH: f32 = 2.0;
+/// Corner radius shared by block elements (code, embeds, Interpreter, table).
+const BLOCK_RADIUS: f32 = 10.0;
 
 /// Metrics of the body line box, measured from the body font.
 #[derive(Clone, Copy)]
@@ -836,9 +841,6 @@ struct ListMetrics {
     line_height: f32,
     /// Distance from the top of the line box to the baseline.
     baseline: f32,
-    /// Advance of one body space, used to place guides by indent column even on
-    /// lines that have no indent characters of their own.
-    space_width: f32,
 }
 
 impl ListMetrics {
@@ -857,11 +859,9 @@ impl ListMetrics {
             layout.break_lines(None);
             layout.first_baseline()
         });
-        let space_width = anti_webui::core::text::shape_glyphs(" ", &style).width;
         Self {
             line_height,
             baseline,
-            space_width,
         }
     }
 
@@ -877,8 +877,15 @@ impl ListMetrics {
         self.line_height / 2.0 - self.descent() - height / 2.0
     }
 
+    /// X of the parent marker's dot centre for a guide anchor.
+    ///
+    /// List levels are indented by fixed [`LIST_INDENT_STEP`] steps (the
+    /// proportional body font's spaces are too narrow for nesting), so the
+    /// guide must use the same step instead of the space advance. `anchor` is
+    /// `indent_bytes - 1`; each two bytes of indent is one level, and the guide
+    /// sits on the parent level's dot column.
     fn guide_x(&self, anchor: usize) -> f32 {
-        anchor as f32 * self.space_width
+        (anchor / 2) as f32 * LIST_INDENT_STEP + LIST_MARKER_CENTER
     }
 }
 
@@ -1371,7 +1378,7 @@ fn decorate_rows(
                                 look.replace.push((
                                     0..start,
                                     Some(Widget::new(key, move || {
-                                        indent_view(levels * 33.0, metrics)
+                                        indent_view(levels * LIST_INDENT_STEP, metrics)
                                     })),
                                 ));
                             }
@@ -1437,7 +1444,7 @@ fn decorate_rows(
                                     look.replace.push((
                                         0..start,
                                         Some(Widget::new(key, move || {
-                                            indent_view(levels * 33.0, metrics)
+                                            indent_view(levels * LIST_INDENT_STEP, metrics)
                                         })),
                                     ));
                                 }
@@ -1829,9 +1836,9 @@ fn code_block_widget(
             div()
                 .flex()
                 .flex_col()
-                .rounded(10.0_f32)
+                .rounded(BLOCK_RADIUS)
                 .bg(CODE_BG)
-                .overflow_hidden(),
+                .overflow_clip(),
             breakout,
         )
         .child(
@@ -2321,7 +2328,6 @@ fn embed_block_view(
     let collapsed = signal(false);
     let menu = signal(false);
     let focused = signal(false);
-    let is_snippet = content.kind == "snippet";
     let cap = embed_cap(
         embed,
         &content,
@@ -2358,18 +2364,6 @@ fn embed_block_view(
     breakout_root(div().flex().flex_col(), breakout)
         .child(cap)
         .child(body)
-        .child(dyn_view(move || {
-            if collapsed.get() || is_snippet {
-                div().into_view()
-            } else {
-                div()
-                    .w_full()
-                    .h(1.0_f32)
-                    .bg(HAIRLINE_STRONG)
-                    .rounded_b(10.0_f32)
-                    .into_view()
-            }
-        }))
         .into_view()
 }
 
@@ -2648,7 +2642,7 @@ fn embed_cap(
         .items_center()
         .gap(6.0_f32)
         .bg(if is_snippet { CODE_BG } else { SURFACE_RAISED })
-        .rounded_t(10.0_f32)
+        .rounded_t(BLOCK_RADIUS)
         .relative()
         .dyn_style(move |mut style| {
             if focused.get() {
@@ -2840,7 +2834,8 @@ fn embed_body_view(
     focused: Signal<bool>,
 ) -> View {
     let (sans, mono) = super::fonts();
-    let code = content.kind == "snippet" || !content.language.trim().is_empty();
+    let is_snippet = content.kind == "snippet";
+    let code = is_snippet || !content.language.trim().is_empty();
     if depth <= 2
         && !content.id.is_empty()
         && !embed_has_fragment(embed)
@@ -2913,21 +2908,20 @@ fn embed_body_view(
             Some(conflict) => embed_conflict_notice(&conflict, reload.clone(), resume.clone()),
             None => div().into_view(),
         });
-        return breakout_padding(
-            div()
-                .w_full()
-                .bg(CODE_BG)
-                .rounded_b(10.0_f32)
-                .pt(8.0_f32)
-                .pb(12.0_f32),
-            breakout,
-            16.0_f32,
-            16.0_f32,
-        )
-        .child(editor_widget)
-        .child(conflict_view)
-        .child(error_view)
-        .into_view();
+        let mut frame = div()
+            .w_full()
+            .bg(CODE_BG)
+            .rounded_b(BLOCK_RADIUS)
+            .pt(8.0_f32)
+            .pb(12.0_f32);
+        if !is_snippet {
+            frame = frame.border_b(1.0_f32).border_color(HAIRLINE_STRONG);
+        }
+        return breakout_padding(frame, breakout, 16.0_f32, 16.0_f32)
+            .child(editor_widget)
+            .child(conflict_view)
+            .child(error_view)
+            .into_view();
     }
     if content.body.trim().is_empty() {
         return div().into_view();
@@ -2946,20 +2940,19 @@ fn embed_body_view(
             }
         }
     }
-    let mut column = breakout_padding(
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .bg(CODE_BG)
-            .rounded_b(10.0_f32)
-            .pt(8.0_f32)
-            .pb(12.0_f32)
-            .gap(3.0_f32),
-        breakout,
-        16.0_f32,
-        16.0_f32,
-    );
+    let mut frame = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .bg(CODE_BG)
+        .rounded_b(BLOCK_RADIUS)
+        .pt(8.0_f32)
+        .pb(12.0_f32)
+        .gap(3.0_f32);
+    if !is_snippet {
+        frame = frame.border_b(1.0_f32).border_color(HAIRLINE_STRONG);
+    }
+    let mut column = breakout_padding(frame, breakout, 16.0_f32, 16.0_f32);
     let mut line = 0usize;
     let mut embed_ordinal = 0usize;
     while line < lines.len() {
@@ -3234,7 +3227,7 @@ fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<Emb
         .items_center()
         .gap(6.0_f32)
         .bg(SURFACE_RAISED)
-        .rounded_t(10.0_f32)
+        .rounded_t(BLOCK_RADIUS)
         .relative()
         // The fold column of a resolved cap, kept so the titles line up.
         .child(div().size(28.0_f32).flex_none())
@@ -3273,6 +3266,9 @@ fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<Emb
                 .bg(SURFACE)
                 .px(16.0_f32)
                 .py(15.0_f32)
+                .rounded_b(BLOCK_RADIUS)
+                .border_b(1.0_f32)
+                .border_color(HAIRLINE_STRONG)
                 .child(icon(icons::WARNING, 15.0_f32).text_color(TEXT_FAINT))
                 .child(
                     text("参照不可")
@@ -3280,13 +3276,6 @@ fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<Emb
                         .text_size(13.0_f32)
                         .text_color(TEXT_FAINT),
                 ),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(1.0_f32)
-                .bg(HAIRLINE_STRONG)
-                .rounded_b(10.0_f32),
         )
         .into_view()
 }
@@ -3325,13 +3314,6 @@ fn interpreter_block_view(
             breakout_root(div().flex().flex_col(), breakout)
                 .child(cap)
                 .child(body)
-                .child(
-                    div()
-                        .w_full()
-                        .h(1.0_f32)
-                        .bg(HAIRLINE_STRONG)
-                        .rounded_b(10.0_f32),
-                )
                 .into_view()
         }
         EmbedState::InterpreterUnavailable => {
@@ -3508,7 +3490,7 @@ fn interpreter_cap(
             .items_center()
             .gap(8.0_f32)
             .bg(SURFACE_RAISED)
-            .rounded_t(10.0_f32)
+            .rounded_t(BLOCK_RADIUS)
             .relative(),
         breakout,
         16.0_f32,
@@ -3597,7 +3579,7 @@ fn interpreter_line_view(
         .items_center()
         .gap(8.0_f32)
         .bg(SURFACE_RAISED)
-        .rounded(10.0_f32)
+        .rounded(BLOCK_RADIUS)
         .child(left)
         .child(refresh)
         .into_view()
@@ -3651,7 +3633,7 @@ fn interpreter_unresolved_view(provider: &str) -> View {
         .items_center()
         .gap(8.0_f32)
         .bg(SURFACE_RAISED)
-        .rounded(10.0_f32)
+        .rounded(BLOCK_RADIUS)
         .child(left)
         .into_view()
 }
@@ -3678,7 +3660,9 @@ fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) 
             .flex_col()
             .w_full()
             .bg(SURFACE)
-            .rounded_b(10.0_f32)
+            .rounded_b(BLOCK_RADIUS)
+            .border_b(1.0_f32)
+            .border_color(HAIRLINE_STRONG)
             .pt(10.0_f32)
             .pb(12.0_f32)
             .gap(3.0_f32),
@@ -3719,7 +3703,17 @@ fn table_widget(
     let key = hash_of(&format!("table {start}"));
     Widget::new(key, move || {
         cells.borrow_mut().clear();
-        let mut grid = breakout_root(div().flex().flex_col().bg(BG), breakout);
+        let mut grid = breakout_root(
+            div()
+                .flex()
+                .flex_col()
+                .bg(BG)
+                .rounded(BLOCK_RADIUS)
+                .overflow_clip()
+                .border(1.0_f32)
+                .border_color(HAIRLINE),
+            breakout,
+        );
         let mut index = 0usize;
         for (row_index, row) in table.rows.iter().enumerate() {
             let mut row_div = div().flex().flex_row().w_full();
@@ -3748,7 +3742,7 @@ fn table_widget(
             }
             grid = grid.child(row_div);
         }
-        grid.rounded(6.0_f32).into_view()
+        grid.into_view()
     })
 }
 
@@ -3835,16 +3829,15 @@ fn cell_field(
     if header {
         field = field.font_weight(FontWeight::SEMIBOLD);
     }
-    let view = div()
-        .flex_1()
-        .min_w(0.0_f32)
-        .bg(if header {
-            SURFACE_RAISED
-        } else {
-            Color::TRANSPARENT
-        })
-        .child(field)
-        .into_view();
+    let mut view = div().flex_1().min_w(0.0_f32).bg(if header {
+        SURFACE_RAISED
+    } else {
+        Color::TRANSPARENT
+    });
+    if !extra_left {
+        view = view.border_l(1.0_f32).border_color(HAIRLINE);
+    }
+    let view = view.child(field).into_view();
     focus.register(key, reference);
     focus.restore_after_rebuild(key, reference);
     view
@@ -4037,7 +4030,11 @@ mod tests {
             let mut count = 0;
             let mut stack = vec![host];
             while let Some(id) = stack.pop() {
-                if d.nodes[id].computed.background == HAIRLINE_STRONG {
+                let computed = &d.nodes[id].computed;
+                let bar = computed.background == HAIRLINE_STRONG;
+                let border =
+                    computed.border_bottom_width >= 1.0 && computed.border_color == HAIRLINE_STRONG;
+                if bar || border {
                     count += 1;
                 }
                 stack.extend(d.nodes[id].children.iter().copied());
@@ -6305,10 +6302,10 @@ mod tests {
             dashed(&row_c)[0].x,
             "the dashed guide keeps the parent's x"
         );
-        assert_ne!(
+        assert_eq!(
             solid_b[0].x,
             dashed(&row_b)[0].x,
-            "parent and child depths use different x"
+            "both guides sit on the parent marker's column"
         );
         assert!(
             row_guide_rects(&proof, 1).is_empty(),

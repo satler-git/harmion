@@ -253,14 +253,7 @@ pub fn clean_lines(text: &str) -> Vec<String> {
 }
 
 pub fn excerpt(body: &str) -> String {
-    let line = clean_lines(body).into_iter().next().unwrap_or_default();
-    let mut chars = line.chars();
-    let excerpt = chars.by_ref().take(80).collect::<String>();
-    if chars.next().is_some() {
-        format!("{excerpt}…")
-    } else {
-        excerpt
-    }
+    clean_lines(body).into_iter().next().unwrap_or_default()
 }
 
 /// Add `wiki` first, preserve every requested kind, and remove duplicates.
@@ -282,6 +275,13 @@ pub fn with_wiki_kind(kinds: impl IntoIterator<Item = String>) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn excerpt_keeps_the_first_prose_line_without_a_hard_cut() {
+        let line =
+            "長い行をカードのフェードで自然に処理するために、ハードカットと省略記号を付けない。";
+        assert_eq!(excerpt(&format!("# 見出し\n\n{line}\n\n次の段落")), line);
+    }
 
     #[test]
     fn content_attributes_and_unknown_fields_survive_a_round_trip() {

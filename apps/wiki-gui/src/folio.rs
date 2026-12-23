@@ -6956,8 +6956,9 @@ fn palette_row(
                     FontWeight::SEMIBOLD,
                 ));
             if !item.excerpt.trim().is_empty() {
+                let excerpt = truncate_chars(item.excerpt.trim(), 72);
                 row = row.child(palette_highlight(
-                    &item.excerpt,
+                    &excerpt,
                     highlight,
                     12.0_f32,
                     TEXT_MUTED,
