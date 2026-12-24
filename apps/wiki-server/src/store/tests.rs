@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::NodeSavedOperation;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use std::os::unix::fs::PermissionsExt;
@@ -1227,4 +1228,305 @@ fn attachment_gc_rpc_via_dispatch() {
         result["removed"],
         json!([crate::attachments::sha256_hex(&png)])
     );
+}
+
+fn request_hex(byte: u8) -> String {
+    format!("{byte:02x}").repeat(32)
+}
+
+fn body_batch(state: &State, request_id: String, bodies: &[(&str, &str)]) -> BatchSaveRequest {
+    BatchSaveRequest {
+        request_id,
+        operations: bodies
+            .iter()
+            .map(|(id, body)| {
+                let current = state.open(id).unwrap();
+                crate::write::SaveOperation {
+                    id: (*id).to_owned(),
+                    edit_token: current.edit_token,
+                    body: (*body).to_owned(),
+                }
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn batch_save_is_atomic_and_replays_its_receipt() {
+    let mut state = sample_state();
+    let second = state
+        .create_page("Second", "second\n".to_owned(), vec![], vec![])
+        .unwrap();
+    let first_rev = state.open("p-test").unwrap().rev;
+    let second_rev = state.open(&second.id).unwrap().rev;
+    let request = body_batch(
+        &state,
+        request_hex(1),
+        &[("p-test", "one\n"), (&second.id, "two\n")],
+    );
+
+    let first = state.save_batch(request.clone()).unwrap();
+    assert_eq!(first.operations.len(), 2);
+    assert!(
+        first
+            .operations
+            .iter()
+            .all(|operation| operation.status == SaveStatus::Saved)
+    );
+    assert_eq!(state.open("p-test").unwrap().rev, first_rev + 1);
+    assert_eq!(state.open(&second.id).unwrap().rev, second_rev + 1);
+    assert_eq!(state.open("p-test").unwrap().body, "one\n");
+    assert_eq!(state.open(&second.id).unwrap().body, "two\n");
+    assert_eq!(state.current_generation(), first.sequence);
+
+    // The same request returns exactly the stored outcome and does not create
+    // another revision or change position.
+    let replay = state.save_batch(request.clone()).unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(state.open("p-test").unwrap().rev, first_rev + 1);
+    assert_eq!(state.open(&second.id).unwrap().rev, second_rev + 1);
+    assert_eq!(state.current_generation(), first.sequence);
+
+    let mut changed = request;
+    changed.operations[0].body = "different\n".to_owned();
+    let error = state.save_batch(changed).unwrap_err();
+    assert_eq!(error.code, 409);
+    assert_eq!(error.data.unwrap()["type"], "request_id_reuse");
+}
+
+#[test]
+fn a_stale_token_in_a_batch_rejects_every_operation() {
+    let mut state = sample_state();
+    let second = state
+        .create_page("Second", "second\n".to_owned(), vec![], vec![])
+        .unwrap();
+    let first_before = state.open("p-test").unwrap();
+    let second_before = state.open(&second.id).unwrap();
+    let before_sequence = state.current_generation();
+    let mut request = body_batch(
+        &state,
+        request_hex(2),
+        &[("p-test", "one\n"), (&second.id, "two\n")],
+    );
+    request.operations[1].edit_token = request_hex(99);
+
+    let error = state.save_batch(request).unwrap_err();
+    assert_eq!(error.code, 409);
+    assert_eq!(error.data.unwrap()["type"], "revision_conflict");
+    let first_after = state.open("p-test").unwrap();
+    let second_after = state.open(&second.id).unwrap();
+    assert_eq!(first_after.body, first_before.body);
+    assert_eq!(first_after.rev, first_before.rev);
+    assert_eq!(first_after.edit_token, first_before.edit_token);
+    assert_eq!(second_after.body, second_before.body);
+    assert_eq!(second_after.rev, second_before.rev);
+    assert_eq!(state.current_generation(), before_sequence);
+}
+
+#[test]
+fn batch_receipts_survive_a_json_reload() {
+    let dir = temp_dir("receipts-reload");
+    let path = dir.join("wiki.json");
+    let mut state = State::load(Some(path.clone())).unwrap();
+    let request = body_batch(&state, request_hex(3), &[("p-home", "persisted\n")]);
+    let first = state.save_batch(request.clone()).unwrap();
+    let rev = state.open("p-home").unwrap().rev;
+    drop(state);
+
+    let mut state = State::load(Some(path)).unwrap();
+    assert_eq!(state.current_generation(), first.sequence);
+    let replay = state.save_batch(request).unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(state.open("p-home").unwrap().rev, rev);
+    assert_eq!(state.open("p-home").unwrap().body, "persisted\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn legacy_rev_save_still_works_and_rotates_the_token() {
+    let mut state = sample_state();
+    let before = state.open("p-test").unwrap();
+    let saved = state
+        .save("p-test", before.rev, "legacy\n".to_owned())
+        .unwrap();
+    assert_eq!(saved.body, "legacy\n");
+    assert_ne!(saved.edit_token, before.edit_token);
+    assert!(!saved.update_id.is_empty());
+    assert!(saved.body_update_id.is_some());
+    let mut request = body_batch(&state, request_hex(4), &[("p-test", "new\n")]);
+    request.operations[0].edit_token = before.edit_token;
+    let error = state.save_batch(request).unwrap_err();
+    assert_eq!(error.code, 409);
+    assert_eq!(state.open("p-test").unwrap().body, "legacy\n");
+}
+
+struct StubNode {
+    saved: Vec<NodeSavedOperation>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    last_request: Option<(String, Vec<crate::write::SaveOperation>)>,
+}
+
+impl StubNode {
+    fn new(saved: Vec<NodeSavedOperation>, calls: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self {
+            saved,
+            calls,
+            last_request: None,
+        }
+    }
+}
+
+impl crate::backend::NodeBackend for StubNode {
+    fn dir(&self) -> &Path {
+        Path::new("/tmp/stub-node")
+    }
+
+    fn save_body(
+        &mut self,
+        _id: &str,
+        _body: &str,
+        _expected_body: &str,
+    ) -> RpcResult<NodeSavedOperation> {
+        Err(RpcError::unsupported("stub"))
+    }
+
+    fn save_edits(
+        &mut self,
+        request_id: &str,
+        operations: &[crate::write::SaveOperation],
+    ) -> RpcResult<Vec<NodeSavedOperation>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.last_request = Some((request_id.to_owned(), operations.to_vec()));
+        Ok(std::mem::take(&mut self.saved))
+    }
+
+    fn create_content(&mut self, _content: &Content) -> RpcResult<Content> {
+        Err(RpcError::unsupported("stub"))
+    }
+
+    fn delete_content(&mut self, _id: &str, _expected_body: &str) -> RpcResult<()> {
+        Err(RpcError::unsupported("stub"))
+    }
+
+    fn update_meta(
+        &mut self,
+        _id: &str,
+        _expected_body: &str,
+        _title: Option<&str>,
+        _tags: Option<&[String]>,
+        _aliases: Option<&[String]>,
+    ) -> RpcResult<NodeSavedOperation> {
+        Err(RpcError::unsupported("stub"))
+    }
+
+    fn search(&mut self, _query: &str) -> RpcResult<Vec<String>> {
+        Err(RpcError::unsupported("stub"))
+    }
+
+    fn fetch_content(&mut self, _id: &str) -> RpcResult<Content> {
+        Err(RpcError::unsupported("stub"))
+    }
+
+    fn write_unsupported(&self, method: &str) -> RpcError {
+        RpcError::unsupported(method)
+    }
+}
+
+fn node_state(saved: Vec<NodeSavedOperation>) -> (State, Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let page = Content::fixture("p-test", "page", "Test", "before\n".to_owned());
+    let mut state = State::from_contents([(page.id.clone(), page)].into_iter().collect());
+    state.backend = Backend::Node(Box::new(StubNode::new(saved, calls.clone())));
+    (state, calls)
+}
+
+#[test]
+fn node_batch_keeps_conflict_outcome_and_metadata() {
+    let conflict = json!({"type": "body"});
+    let mut view = Content::fixture("p-test", "page", "Test", "other writer\n".to_owned());
+    view.edit_token = request_hex(20);
+    view.body_update_id = Some(request_hex(21));
+    let update_id = request_hex(22);
+    let (mut state, calls) = node_state(vec![NodeSavedOperation {
+        update_id: update_id.clone(),
+        edit_token: request_hex(20),
+        body_update_id: Some(request_hex(21)),
+        conflicts: vec![conflict.clone()],
+        conflicts_omitted: false,
+        deletion_conflict: false,
+        updated_at: 77,
+        view: Some(view),
+    }]);
+    let request = body_batch(&state, request_hex(5), &[("p-test", "mine\n")]);
+
+    let receipt = state.save_batch(request.clone()).unwrap();
+    assert_eq!(receipt.operations[0].status, SaveStatus::Conflicted);
+    assert_eq!(receipt.operations[0].update_id, update_id);
+    assert_eq!(
+        receipt.operations[0].body_update_id.as_deref(),
+        Some(request_hex(21).as_str())
+    );
+    assert_eq!(receipt.operations[0].edit_token, request_hex(20));
+    assert_eq!(receipt.operations[0].conflicts, vec![conflict]);
+    assert_eq!(receipt.operations[0].updated_at, 77);
+    // The node's selected body is installed, not this write's rejected body.
+    assert_eq!(state.open("p-test").unwrap().body, "other writer\n");
+
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let replay = state.save_batch(request).unwrap();
+    assert_eq!(replay, receipt);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn node_view_omitted_success_keeps_the_next_token_and_falls_back_to_update_id() {
+    let update_id = request_hex(31);
+    let token = request_hex(32);
+    let (mut state, _calls) = node_state(vec![NodeSavedOperation {
+        update_id: update_id.clone(),
+        edit_token: token.clone(),
+        body_update_id: Some(update_id.clone()),
+        conflicts: Vec::new(),
+        conflicts_omitted: false,
+        deletion_conflict: false,
+        updated_at: 88,
+        view: None,
+    }]);
+    let request = body_batch(&state, request_hex(6), &[("p-test", "mine\n")]);
+    let receipt = state.save_batch(request).unwrap();
+    assert_eq!(receipt.operations[0].status, SaveStatus::Saved);
+    assert_eq!(
+        receipt.operations[0].body_update_id.as_deref(),
+        Some(update_id.as_str())
+    );
+    assert_eq!(receipt.operations[0].edit_token, token);
+    assert_eq!(receipt.operations[0].updated_at, 88);
+    let content = state.open("p-test").unwrap();
+    assert_eq!(content.body, "mine\n");
+    assert_eq!(content.edit_token, token);
+}
+
+#[test]
+fn a_version_one_store_gets_basis_identities_and_batch_saving_works() {
+    let dir = temp_dir("v1-identities");
+    let path = dir.join("wiki.json");
+    let mut page = Content::fixture("p-old", "page", "Old", "body\n".to_owned());
+    page.edit_token.clear();
+    page.update_id.clear();
+    page.body_update_id = None;
+    let file = json!({"version": 1, "contents": [page]});
+    fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    let mut state = State::load(Some(path.clone())).unwrap();
+    let loaded = state.open("p-old").unwrap();
+    assert!(!loaded.edit_token.is_empty());
+    assert!(!loaded.update_id.is_empty());
+    assert!(loaded.body_update_id.is_some());
+    let request = body_batch(&state, request_hex(7), &[("p-old", "new\n")]);
+    let receipt = state.save_batch(request).unwrap();
+    assert_eq!(receipt.operations[0].status, SaveStatus::Saved);
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored["version"], 2);
+    assert!(!stored["receipts"].as_array().unwrap().is_empty());
+    let _ = fs::remove_dir_all(dir);
 }

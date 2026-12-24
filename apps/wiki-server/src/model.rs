@@ -66,6 +66,18 @@ pub struct Content {
     pub created_at: i64,
     pub updated_at: i64,
     pub updated_label: String,
+    /// Opaque basis token for a subsequent write. Empty only in a payload from
+    /// a backend or store version that predates the token contract.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub edit_token: String,
+    /// The identity of the change that produced this Content. A local backend
+    /// mints one per committed mutation.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub update_id: String,
+    /// The selected body version. Used to recognise this app's save echo; it
+    /// is not a causal ordering between Contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_update_id: Option<String>,
 }
 
 impl Content {
@@ -87,6 +99,9 @@ impl Content {
             created_at: 0,
             updated_at: 0,
             updated_label: String::new(),
+            edit_token: String::new(),
+            update_id: String::new(),
+            body_update_id: None,
         }
     }
 

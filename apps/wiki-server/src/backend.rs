@@ -18,17 +18,84 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use harmion_client::protocol::{
-    Command, ConnectionInfo, EditToken, RequestId, SaveRequest, domain::AttributeValue,
-    domain::ContentId, domain::Field, domain::Number, domain::Value, hex, query::Condition,
-    search::SearchField, unhex,
+    Command, ConnectionInfo, EditToken, RequestId, SaveRequest,
+    batch::{BatchOperation, SaveBatch},
+    domain::AttributeValue,
+    domain::ContentId,
+    domain::Field,
+    domain::Number,
+    domain::Value,
+    hex,
+    query::Condition,
+    search::SearchField,
+    unhex, unhex_bytes,
 };
-use harmion_client::{Client, Error as ClientError, random_id};
+use harmion_client::{ApiErrorCode, Client, Error as ClientError, random_id};
 use serde_json::Value as Json;
 use serde_json::json;
 
 use crate::auth::{self, Credentials};
 use crate::error::{RpcError, RpcResult};
 use crate::model::{Attribute, Content};
+use crate::write::{SaveOperation, SaveStatus};
+
+/// One accepted node edit. The view is only used to refresh the server's own
+/// snapshot; the RPC receipt carries metadata and never requires it.
+#[derive(Debug)]
+pub(crate) struct NodeSavedOperation {
+    pub(crate) update_id: String,
+    pub(crate) edit_token: String,
+    pub(crate) body_update_id: Option<String>,
+    pub(crate) conflicts: Vec<Json>,
+    /// The node omitted the conflict field list because the receipt itself was
+    /// too large. The field list is unavailable, but the save is still a
+    /// conflict and must never be treated as a plain success.
+    pub(crate) conflicts_omitted: bool,
+    pub(crate) deletion_conflict: bool,
+    pub(crate) updated_at: i64,
+    pub(crate) view: Option<Content>,
+}
+
+impl NodeSavedOperation {
+    pub(crate) fn status(&self) -> SaveStatus {
+        if self.conflicts.is_empty() && !self.conflicts_omitted && !self.deletion_conflict {
+            SaveStatus::Saved
+        } else {
+            SaveStatus::Conflicted
+        }
+    }
+}
+
+/// The operations the store needs from a node-backed connection. Keeping this
+/// as a trait lets the store contract be tested with a scripted node without a
+/// live HTTPS App API.
+pub(crate) trait NodeBackend: Send {
+    fn dir(&self) -> &Path;
+    fn save_body(
+        &mut self,
+        id: &str,
+        body: &str,
+        expected_body: &str,
+    ) -> RpcResult<NodeSavedOperation>;
+    fn save_edits(
+        &mut self,
+        request_id: &str,
+        operations: &[SaveOperation],
+    ) -> RpcResult<Vec<NodeSavedOperation>>;
+    fn create_content(&mut self, content: &Content) -> RpcResult<Content>;
+    fn delete_content(&mut self, id: &str, expected_body: &str) -> RpcResult<()>;
+    fn update_meta(
+        &mut self,
+        id: &str,
+        expected_body: &str,
+        title: Option<&str>,
+        tags: Option<&[String]>,
+        aliases: Option<&[String]>,
+    ) -> RpcResult<NodeSavedOperation>;
+    fn search(&mut self, query: &str) -> RpcResult<Vec<String>>;
+    fn fetch_content(&mut self, id: &str) -> RpcResult<Content>;
+    fn write_unsupported(&self, method: &str) -> RpcError;
+}
 
 pub struct NodeAdapter {
     dir: PathBuf,
@@ -105,57 +172,118 @@ impl NodeAdapter {
         Ok(contents)
     }
 
-    /// Body-only edit through `Edit` with a fresh `request_id`. The expected
-    /// body is the caller's snapshot; a difference is reported as a conflict
-    /// before any write. `410 token_expired` re-fetches the token once.
-    pub fn save_body(&mut self, id: &str, body: &str, expected_body: &str) -> RpcResult<Json> {
+    /// Body-only edit for the legacy `rev` RPC. The server still checks the
+    /// snapshot body because that caller has no token contract. A `410` is
+    /// returned as-is; only the client can decide to obtain a new basis and
+    /// issue a new logical request.
+    pub fn save_body(
+        &mut self,
+        id: &str,
+        body: &str,
+        expected_body: &str,
+    ) -> RpcResult<NodeSavedOperation> {
         let content = parse_content_id(id)?;
-        let mut token_retried = false;
-        loop {
-            let view = self.get_view(content)?;
-            let current_body = view
-                .pointer("/content/body")
-                .and_then(Json::as_str)
-                .unwrap_or_default();
-            if current_body != expected_body {
-                return Err(RpcError::conflict(
-                    "the node Content changed since this snapshot; reload before saving",
-                )
-                .with_data(json!({
-                    "type": "revision_conflict",
-                    "id": id,
-                    "field": {"type": "body"},
-                    "reason": "node body differs from the local snapshot",
-                    "resolution": "re-open the Content from the node snapshot and merge manually",
-                })));
-            }
-            let token = view
-                .get("edit_token")
-                .and_then(Json::as_str)
-                .ok_or_else(|| RpcError::new(502, "node view has no edit_token"))
-                .and_then(parse_32)?;
-            let mut fields = BTreeMap::new();
-            fields.insert(Field::Body, Value::Body(body.to_owned()));
-            let request = SaveRequest {
-                request_id: RequestId(random_id().map_err(|error| {
-                    RpcError::internal(format!("cannot create node request id: {error}"))
-                })?),
-                content_id: ContentId(content),
-                command: Command::Edit {
-                    token: EditToken::from(token),
-                    fields,
-                },
-            };
-            match self.save_request(&request) {
-                Err(error) if error.code == 410 && !token_retried => {
-                    // The edit token was reclaimed. Body is still checked against
-                    // the caller's snapshot on the next loop iteration.
-                    token_retried = true;
-                    continue;
-                }
-                result => return result,
-            }
+        let view = self.get_view(content)?;
+        let current_body = view
+            .pointer("/content/body")
+            .and_then(Json::as_str)
+            .unwrap_or_default();
+        if current_body != expected_body {
+            return Err(RpcError::conflict(
+                "the node Content changed since this snapshot; reload before saving",
+            )
+            .with_data(json!({
+                "type": "revision_conflict",
+                "id": id,
+                "field": {"type": "body"},
+                "reason": "node body differs from the local snapshot",
+                "resolution": "re-open the Content from the node snapshot and merge manually",
+            })));
         }
+        let token = read_edit_token(&view)?;
+        let request_id = RequestId(random_id().map_err(|error| {
+            RpcError::internal(format!("cannot create node request id: {error}"))
+        })?);
+        self.save_edit_single(request_id, content, token, body.to_owned())
+    }
+
+    /// Saves one logical request through the node's C-8 API. A single edit uses
+    /// the rich save result (including the view-omitted receipt shape); several
+    /// edits use one atomic `save-batch` call and fill each operation from its
+    /// resulting view.
+    pub fn save_edits(
+        &mut self,
+        request_id: &str,
+        operations: &[SaveOperation],
+    ) -> RpcResult<Vec<NodeSavedOperation>> {
+        if operations.is_empty() {
+            return Err(RpcError::bad_request(
+                "a node save needs at least one operation",
+            ));
+        }
+        let request_id = RequestId(
+            unhex::<32>(request_id)
+                .map_err(|_| RpcError::bad_request("request_id must be 64 hex characters"))?,
+        );
+        if operations.len() == 1 {
+            let operation = &operations[0];
+            let content = parse_content_id(&operation.id)?;
+            let token = parse_edit_token(&operation.edit_token)?;
+            return Ok(vec![self.save_edit_single(
+                request_id,
+                content,
+                token,
+                operation.body.clone(),
+            )?]);
+        }
+
+        let batch = node_batch_request(request_id, operations)?;
+        let runtime = self.runtime.clone();
+        let receipt = self.call(move |client| runtime.block_on(client.save_batch(&batch)))?;
+        let items = receipt
+            .get("results")
+            .and_then(Json::as_array)
+            .ok_or_else(|| RpcError::new(502, "node batch receipt has no results"))?;
+        if items.len() != operations.len() {
+            return Err(RpcError::new(
+                502,
+                "node batch receipt has a different operation count",
+            ));
+        }
+        let mut views = Vec::with_capacity(operations.len());
+        for operation in operations {
+            let content = parse_content_id(&operation.id)?;
+            // The batch result is compact by contract. Read each resulting view
+            // so the server snapshot and the selected body version are current.
+            // A failed read does not turn an accepted batch into a failed write.
+            views.push(
+                self.get_view(content)
+                    .ok()
+                    .and_then(|view| content_from_view(&view)),
+            );
+        }
+        batch_saved_operations(operations, items, &views)
+    }
+
+    fn save_edit_single(
+        &mut self,
+        request_id: RequestId,
+        content: [u8; 32],
+        token: Vec<u8>,
+        body: String,
+    ) -> RpcResult<NodeSavedOperation> {
+        let mut fields = BTreeMap::new();
+        fields.insert(Field::Body, Value::Body(body));
+        let request = SaveRequest {
+            request_id,
+            content_id: ContentId(content),
+            command: Command::Edit {
+                token: EditToken(token),
+                fields,
+            },
+        };
+        let value = self.save_request(&request)?;
+        saved_operation(&value)
     }
 
     /// Create a page or snippet from the locally built Content. The local ID is
@@ -187,65 +315,52 @@ impl NodeAdapter {
             command: Command::Create { fields },
         };
         let receipt = self.save_request(&request)?;
-        if let Some(view) = receipt.get("view").filter(|view| !view.is_null())
-            && let Some(created) = content_from_view(view)
-        {
-            return Ok(created);
-        }
-        // A large response (view: null / view_error) is still a successful save.
-        if let Some(view) = self.get_view(content_id).ok()
-            && let Some(created) = content_from_view(&view)
-        {
-            return Ok(created);
-        }
-        Ok(content.clone())
+        let saved = saved_operation(&receipt)?;
+        let installed = saved
+            .view
+            .clone()
+            .or_else(|| {
+                self.get_view(content_id)
+                    .ok()
+                    .and_then(|view| content_from_view(&view))
+            })
+            .unwrap_or_else(|| content.clone());
+        Ok(with_saved_identity(installed, &saved))
     }
 
     /// Delete with the current edit token. The expected body is checked first so
-    /// a stale snapshot cannot silently remove changed Content.
+    /// a stale snapshot cannot silently remove changed Content. A `410` is
+    /// returned to the caller rather than retried with a new logical request.
     pub fn delete_content(&mut self, id: &str, expected_body: &str) -> RpcResult<()> {
         let content = parse_content_id(id)?;
-        let mut token_retried = false;
-        loop {
-            let view = self.get_view(content)?;
-            let current_body = view
-                .pointer("/content/body")
-                .and_then(Json::as_str)
-                .unwrap_or_default();
-            if current_body != expected_body {
-                return Err(RpcError::conflict(
-                    "the node Content changed since this snapshot; reload before deleting",
-                )
-                .with_data(json!({
-                    "type": "revision_conflict",
-                    "id": id,
-                    "field": {"type": "body"},
-                    "reason": "node body differs from the local snapshot",
-                })));
-            }
-            let token = view
-                .get("edit_token")
-                .and_then(Json::as_str)
-                .ok_or_else(|| RpcError::new(502, "node view has no edit_token"))
-                .and_then(parse_32)?;
-            let request = SaveRequest {
-                request_id: RequestId(random_id().map_err(|error| {
-                    RpcError::internal(format!("cannot create node request id: {error}"))
-                })?),
-                content_id: ContentId(content),
-                command: Command::Delete {
-                    token: EditToken::from(token),
-                },
-            };
-            match self.save_request(&request) {
-                Err(error) if error.code == 410 && !token_retried => {
-                    token_retried = true;
-                    continue;
-                }
-                Ok(_) => return Ok(()),
-                Err(error) => return Err(error),
-            }
+        let view = self.get_view(content)?;
+        let current_body = view
+            .pointer("/content/body")
+            .and_then(Json::as_str)
+            .unwrap_or_default();
+        if current_body != expected_body {
+            return Err(RpcError::conflict(
+                "the node Content changed since this snapshot; reload before deleting",
+            )
+            .with_data(json!({
+                "type": "revision_conflict",
+                "id": id,
+                "field": {"type": "body"},
+                "reason": "node body differs from the local snapshot",
+            })));
         }
+        let token = read_edit_token(&view)?;
+        let request = SaveRequest {
+            request_id: RequestId(random_id().map_err(|error| {
+                RpcError::internal(format!("cannot create node request id: {error}"))
+            })?),
+            content_id: ContentId(content),
+            command: Command::Delete {
+                token: EditToken(token),
+            },
+        };
+        self.save_request(&request)?;
+        Ok(())
     }
 
     pub fn update_meta(
@@ -255,7 +370,7 @@ impl NodeAdapter {
         title: Option<&str>,
         tags: Option<&[String]>,
         aliases: Option<&[String]>,
-    ) -> RpcResult<Json> {
+    ) -> RpcResult<NodeSavedOperation> {
         let content = parse_content_id(id)?;
         let view = self.get_view(content)?;
         let current_body = view
@@ -267,11 +382,7 @@ impl NodeAdapter {
                 "the node Content changed since this snapshot",
             ));
         }
-        let token = view
-            .get("edit_token")
-            .and_then(Json::as_str)
-            .ok_or_else(|| RpcError::new(502, "node view has no edit_token"))
-            .and_then(parse_32)?;
+        let token = read_edit_token(&view)?;
         let mut fields = BTreeMap::new();
         let mut attribute = |key: &str, value: AttributeValue| {
             fields.insert(
@@ -309,11 +420,12 @@ impl NodeAdapter {
             })?),
             content_id: ContentId(content),
             command: Command::Edit {
-                token: EditToken::from(token),
+                token: EditToken(token),
                 fields,
             },
         };
-        self.save_request(&request)
+        let value = self.save_request(&request)?;
+        saved_operation(&value)
     }
 
     /// Search through the node's standard Search API. Title, aliases, tags and
@@ -563,11 +675,6 @@ fn parse_content_id(id: &str) -> RpcResult<[u8; 32]> {
         .map_err(|_| RpcError::bad_request(format!("content id must be 64 hex characters: {id:?}")))
 }
 
-fn parse_32(value: &str) -> RpcResult<[u8; 32]> {
-    unhex::<32>(value)
-        .map_err(|_| RpcError::new(502, format!("node returned invalid 32-byte id: {value:?}")))
-}
-
 fn map_client_error(error: ClientError, dir: &Path) -> RpcError {
     match error {
         ClientError::Api(api) if api.status == 401 => RpcError::new(
@@ -581,14 +688,32 @@ fn map_client_error(error: ClientError, dir: &Path) -> RpcError {
             403,
             "the node denied this write; the app grant or kind Write permission is missing",
         ),
-        ClientError::Api(api) if api.status == 409 => RpcError::new(
-            409,
-            "the node rejected the save (request_id reuse or a conflicting edit)",
-        ),
+        ClientError::Api(api) if api.status == 409 => {
+            let kind = match api.code {
+                Some(ApiErrorCode::RequestIdReuse) => "request_id_reuse",
+                Some(ApiErrorCode::BatchConflict) => "revision_conflict",
+                _ => "save_rejected",
+            };
+            let resolution = if kind == "request_id_reuse" {
+                "this request_id already names a different node write; use a fresh request_id"
+            } else {
+                "reload the current Content basis; the node did not accept this write"
+            };
+            RpcError::conflict("the node rejected the save").with_data(json!({
+                "type": kind,
+                "node_code": api.code.map(|code| format!("{code:?}")),
+                "resolution": resolution,
+            }))
+        }
         ClientError::Api(api) if api.status == 410 => RpcError::new(
             410,
-            "the node edit token expired; reload the Content and retry",
-        ),
+            "the node edit token expired; the write was not accepted",
+        )
+        .with_data(json!({
+            "type": "token_expired",
+            "accepted": false,
+            "resolution": "read the current Content and start a new logical write with its edit_token",
+        })),
         ClientError::Api(api) if api.status == 413 => RpcError::new(
             413,
             "the node rejected the Content: it exceeds the 1 MiB record limit",
@@ -616,7 +741,166 @@ fn map_client_error(error: ClientError, dir: &Path) -> RpcError {
     }
 }
 
-pub(crate) fn content_from_view(view: &Json) -> Option<Content> {
+pub(crate) fn batch_saved_operations(
+    operations: &[SaveOperation],
+    items: &[Json],
+    views: &[Option<Content>],
+) -> RpcResult<Vec<NodeSavedOperation>> {
+    if items.len() != operations.len() || views.len() != operations.len() {
+        return Err(RpcError::new(
+            502,
+            "node batch receipt has a different operation count",
+        ));
+    }
+    let mut saved = Vec::with_capacity(operations.len());
+    for ((_operation, item), view) in operations.iter().zip(items).zip(views) {
+        let update_id = item
+            .get("update_id")
+            .and_then(Json::as_str)
+            .ok_or_else(|| RpcError::new(502, "node batch item has no update_id"))?
+            .to_owned();
+        unhex::<32>(&update_id)
+            .map_err(|_| RpcError::new(502, "node batch item has an invalid update_id"))?;
+        let edit_token = item
+            .get("edit_token")
+            .and_then(Json::as_str)
+            .ok_or_else(|| RpcError::new(502, "node batch item has no edit_token"))?
+            .to_owned();
+        parse_edit_token(&edit_token)?;
+        let body_update_id = view
+            .as_ref()
+            .and_then(|content| content.body_update_id.clone())
+            .or_else(|| Some(update_id.clone()));
+        let updated_at = view.as_ref().map_or(0, |content| content.updated_at);
+        saved.push(NodeSavedOperation {
+            update_id,
+            edit_token,
+            body_update_id,
+            conflicts: Vec::new(),
+            conflicts_omitted: false,
+            deletion_conflict: false,
+            updated_at,
+            view: view.clone(),
+        });
+        // Keep the operation id out of the receipt: callers already have it
+        // from the request order. The binding is here so a missing result
+        // cannot silently shift the remaining operations.
+    }
+    Ok(saved)
+}
+
+fn node_batch_request(request_id: RequestId, operations: &[SaveOperation]) -> RpcResult<SaveBatch> {
+    let mut batch_operations = Vec::with_capacity(operations.len());
+    for operation in operations {
+        let content = parse_content_id(&operation.id)?;
+        let token = parse_edit_token(&operation.edit_token)?;
+        let mut fields = BTreeMap::new();
+        fields.insert(Field::Body, Value::Body(operation.body.clone()));
+        batch_operations.push(BatchOperation {
+            content_id: ContentId(content),
+            command: Command::Edit {
+                token: EditToken(token),
+                fields,
+            },
+        });
+    }
+    Ok(SaveBatch {
+        request_id,
+        operations: batch_operations,
+    })
+}
+
+fn read_edit_token(view: &Json) -> RpcResult<Vec<u8>> {
+    let token = view
+        .get("edit_token")
+        .and_then(Json::as_str)
+        .ok_or_else(|| RpcError::new(502, "node view has no edit_token"))?;
+    parse_edit_token(token)
+}
+
+fn parse_edit_token(token: &str) -> RpcResult<Vec<u8>> {
+    if token.is_empty() {
+        return Err(RpcError::new(502, "node returned an empty edit_token"));
+    }
+    unhex_bytes(token, harmion_client::protocol::MAX_EDIT_TOKEN_BYTES)
+        .map_err(|_| RpcError::new(502, "node returned an invalid edit_token"))
+}
+
+fn with_saved_identity(mut content: Content, saved: &NodeSavedOperation) -> Content {
+    content.update_id = saved.update_id.clone();
+    content.edit_token = saved.edit_token.clone();
+    content.body_update_id = saved.body_update_id.clone();
+    if saved.updated_at > 0 {
+        content.updated_at = saved.updated_at;
+    }
+    content
+}
+
+/// Maps the rich single-save receipt. The node repeats the next token and the
+/// selected body version even when the Content view was omitted.
+fn saved_operation(value: &Json) -> RpcResult<NodeSavedOperation> {
+    if value.get("saved").and_then(Json::as_bool) != Some(true) {
+        return Err(RpcError::new(502, "node save receipt is not saved"));
+    }
+    let update_id = value
+        .get("update_id")
+        .and_then(Json::as_str)
+        .ok_or_else(|| RpcError::new(502, "node save receipt has no update_id"))?
+        .to_owned();
+    unhex::<32>(&update_id)
+        .map_err(|_| RpcError::new(502, "node save receipt has an invalid update_id"))?;
+    let edit_token = value
+        .get("edit_token")
+        .and_then(Json::as_str)
+        .ok_or_else(|| RpcError::new(502, "node save receipt has no edit_token"))?
+        .to_owned();
+    parse_edit_token(&edit_token)?;
+    let conflicts = value
+        .get("conflicts")
+        .and_then(Json::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let conflicts_omitted = value
+        .get("conflicts_omitted")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    let deletion_conflict = value
+        .get("deletion_conflict")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    let view = value
+        .get("view")
+        .filter(|view| !view.is_null())
+        .and_then(content_from_view);
+    let body_update_id = view
+        .as_ref()
+        .and_then(|content| content.body_update_id.clone())
+        .or_else(|| {
+            (conflicts.is_empty() && !conflicts_omitted && !deletion_conflict)
+                .then(|| update_id.clone())
+        });
+    let updated_at = value
+        .get("updated_at")
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        })
+        .or_else(|| view.as_ref().map(|content| content.updated_at))
+        .unwrap_or(0);
+    Ok(NodeSavedOperation {
+        update_id,
+        edit_token,
+        body_update_id,
+        conflicts,
+        conflicts_omitted,
+        deletion_conflict,
+        updated_at,
+        view,
+    })
+}
+
+fn content_from_view(view: &Json) -> Option<Content> {
     let content = view.get("content")?;
     let id = content.get("id")?.as_str()?.to_owned();
     let body = content
@@ -720,7 +1004,71 @@ pub(crate) fn content_from_view(view: &Json) -> Option<Content> {
             .unwrap_or(0),
         updated_at: attr("updated_at").and_then(Json::as_i64).unwrap_or(0),
         updated_label: attr_string("updated_label").unwrap_or_default(),
+        edit_token: view
+            .get("edit_token")
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        update_id: String::new(),
+        body_update_id: view
+            .get("body_update_id")
+            .and_then(Json::as_str)
+            .map(str::to_owned),
     })
+}
+
+impl NodeBackend for NodeAdapter {
+    fn dir(&self) -> &Path {
+        NodeAdapter::dir(self)
+    }
+
+    fn save_body(
+        &mut self,
+        id: &str,
+        body: &str,
+        expected_body: &str,
+    ) -> RpcResult<NodeSavedOperation> {
+        NodeAdapter::save_body(self, id, body, expected_body)
+    }
+
+    fn save_edits(
+        &mut self,
+        request_id: &str,
+        operations: &[SaveOperation],
+    ) -> RpcResult<Vec<NodeSavedOperation>> {
+        NodeAdapter::save_edits(self, request_id, operations)
+    }
+
+    fn create_content(&mut self, content: &Content) -> RpcResult<Content> {
+        NodeAdapter::create_content(self, content)
+    }
+
+    fn delete_content(&mut self, id: &str, expected_body: &str) -> RpcResult<()> {
+        NodeAdapter::delete_content(self, id, expected_body)
+    }
+
+    fn update_meta(
+        &mut self,
+        id: &str,
+        expected_body: &str,
+        title: Option<&str>,
+        tags: Option<&[String]>,
+        aliases: Option<&[String]>,
+    ) -> RpcResult<NodeSavedOperation> {
+        NodeAdapter::update_meta(self, id, expected_body, title, tags, aliases)
+    }
+
+    fn search(&mut self, query: &str) -> RpcResult<Vec<String>> {
+        NodeAdapter::search(self, query)
+    }
+
+    fn fetch_content(&mut self, id: &str) -> RpcResult<Content> {
+        NodeAdapter::fetch_content(self, id)
+    }
+
+    fn write_unsupported(&self, method: &str) -> RpcError {
+        NodeAdapter::write_unsupported(self, method)
+    }
 }
 
 #[cfg(test)]
@@ -784,6 +1132,9 @@ mod tests {
             created_at: 0,
             updated_at: 5,
             updated_label: "now".into(),
+            edit_token: String::new(),
+            update_id: String::new(),
+            body_update_id: None,
         };
         let fields = create_fields(&content).unwrap();
         assert_eq!(fields[&Field::Body], Value::Body("x".into()));
@@ -840,6 +1191,9 @@ mod tests {
             created_at: 0,
             updated_at: 5,
             updated_label: "now".into(),
+            edit_token: String::new(),
+            update_id: String::new(),
+            body_update_id: None,
         };
         let fields = create_fields(&content).unwrap();
         let size = Field::Attribute {
@@ -886,5 +1240,185 @@ mod tests {
         let error = map_client_error(ClientError::Transport, dir);
         assert_eq!(error.code, 503);
         assert!(!error.message.contains("1111"));
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    fn read_view(body: &str, token: &str, body_update_id: &str) -> Json {
+        json!({
+            "content": {
+                "id": "3f2a9c1e00000000000000000000000000000000000000000000000000000001",
+                "body": body,
+                "kinds": ["wiki"],
+                "attributes": [
+                    {"namespace": "wiki", "key": "type", "value": "page"},
+                    {"namespace": "wiki", "key": "title", "value": "Page"},
+                    {"namespace": "wiki", "key": "updated_at", "value": 44}
+                ]
+            },
+            "edit_token": token,
+            "body_update_id": body_update_id,
+            "conflicts": [],
+            "deletion_conflict": false
+        })
+    }
+
+    #[test]
+    fn a_view_omitted_save_receipt_keeps_the_next_token_and_update_id() {
+        let update_id = "22".repeat(32);
+        let token = "33".repeat(32);
+        let value = json!({
+            "update_id": update_id,
+            "saved": true,
+            "edit_token": token,
+            "created_at": "4",
+            "updated_at": "7",
+            "conflicts": [],
+            "deletion_conflict": false,
+            "view": null
+        });
+        let saved = saved_operation(&value).unwrap();
+        assert_eq!(saved.status(), SaveStatus::Saved);
+        assert_eq!(saved.edit_token, token);
+        assert_eq!(saved.body_update_id.as_deref(), Some(update_id.as_str()));
+        assert_eq!(saved.updated_at, 7);
+        assert!(saved.view.is_none());
+
+        let omitted = json!({
+            "update_id": update_id,
+            "saved": true,
+            "edit_token": token,
+            "created_at": "4",
+            "updated_at": "7",
+            "conflicts": [],
+            "conflicts_omitted": true,
+            "deletion_conflict": false,
+            "view": null
+        });
+        let saved = saved_operation(&omitted).unwrap();
+        assert_eq!(saved.status(), SaveStatus::Conflicted);
+        assert!(saved.body_update_id.is_none());
+        assert!(saved.conflicts_omitted);
+    }
+
+    #[test]
+    fn a_conflicting_node_save_is_not_an_ordinary_success() {
+        let conflict = json!({"type": "body"});
+        let value = json!({
+            "update_id": "44".repeat(32),
+            "saved": true,
+            "edit_token": "55".repeat(32),
+            "created_at": "4",
+            "updated_at": "7",
+            "conflicts": [conflict],
+            "deletion_conflict": false,
+            "view": read_view("other\n", &"55".repeat(32), &"66".repeat(32))
+        });
+        let saved = saved_operation(&value).unwrap();
+        assert_eq!(saved.status(), SaveStatus::Conflicted);
+        assert_eq!(saved.conflicts, vec![conflict]);
+        assert_eq!(saved.body_update_id, Some("66".repeat(32)));
+        assert_eq!(saved.view.unwrap().body, "other\n");
+    }
+
+    #[test]
+    fn node_token_expiry_and_reused_request_are_distinct_rejections() {
+        let expired = ClientError::Api(harmion_client::ApiError {
+            status: 410,
+            code: Some(ApiErrorCode::TokenExpired),
+            index: None,
+            body: Vec::new(),
+        });
+        let error = map_client_error(expired, Path::new("/tmp/node"));
+        assert_eq!(error.code, 410);
+        let data = error.data.unwrap();
+        assert_eq!(data["type"], "token_expired");
+        assert_eq!(data["accepted"], false);
+
+        let reused = ClientError::Api(harmion_client::ApiError {
+            status: 409,
+            code: Some(ApiErrorCode::RequestIdReuse),
+            index: None,
+            body: Vec::new(),
+        });
+        let error = map_client_error(reused, Path::new("/tmp/node"));
+        assert_eq!(error.code, 409);
+        assert_eq!(error.data.unwrap()["type"], "request_id_reuse");
+
+        let conflict = ClientError::Api(harmion_client::ApiError {
+            status: 409,
+            code: Some(ApiErrorCode::BatchConflict),
+            index: Some(1),
+            body: Vec::new(),
+        });
+        let error = map_client_error(conflict, Path::new("/tmp/node"));
+        assert_eq!(error.code, 409);
+        assert_eq!(error.data.unwrap()["type"], "revision_conflict");
+    }
+
+    #[test]
+    fn a_batch_request_carries_one_request_id_and_each_edit_token() {
+        let request_id = "88".repeat(32);
+        let operations = [
+            SaveOperation {
+                id: "aa".repeat(32),
+                edit_token: "11".repeat(32),
+                body: "one\n".to_owned(),
+            },
+            SaveOperation {
+                id: "bb".repeat(32),
+                edit_token: "22".repeat(32),
+                body: "two\n".to_owned(),
+            },
+        ];
+        let batch =
+            node_batch_request(RequestId(unhex::<32>(&request_id).unwrap()), &operations).unwrap();
+        assert_eq!(hex(&batch.request_id.0), request_id);
+        assert_eq!(batch.operations.len(), 2);
+        for (operation, built) in operations.iter().zip(&batch.operations) {
+            assert_eq!(hex(&built.content_id.0), operation.id);
+            match &built.command {
+                Command::Edit { token, fields } => {
+                    assert_eq!(token.0, unhex::<32>(&operation.edit_token).unwrap());
+                    assert_eq!(fields[&Field::Body], Value::Body(operation.body.clone()));
+                }
+                _ => panic!("batch must send an Edit"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_receipt_keeps_each_update_and_falls_back_when_a_view_is_missing() {
+        let operations = [
+            SaveOperation {
+                id: "aa".repeat(32),
+                edit_token: "11".repeat(32),
+                body: "one\n".to_owned(),
+            },
+            SaveOperation {
+                id: "bb".repeat(32),
+                edit_token: "22".repeat(32),
+                body: "two\n".to_owned(),
+            },
+        ];
+        let items = [
+            json!({"update_id": "cc".repeat(32), "edit_token": "33".repeat(32)}),
+            json!({"update_id": "dd".repeat(32), "edit_token": "44".repeat(32)}),
+        ];
+        let mut view = read_view("two\n", &"44".repeat(32), &"ee".repeat(32));
+        view["content"]["id"] = json!("bb".repeat(32));
+        let content = content_from_view(&view).unwrap();
+        let built = batch_saved_operations(&operations, &items, &[None, Some(content)]).unwrap();
+        assert_eq!(built.len(), 2);
+        assert_eq!(built[0].body_update_id, Some("cc".repeat(32)));
+        assert_eq!(built[0].edit_token, "33".repeat(32));
+        assert_eq!(built[1].body_update_id, Some("ee".repeat(32)));
+        assert_eq!(built[1].view.as_ref().unwrap().body, "two\n");
+
+        let short = batch_saved_operations(&operations, &items[..1], &[None, None]).unwrap_err();
+        assert_eq!(short.code, 502);
     }
 }

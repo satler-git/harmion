@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::attachments::{self, Cas, MAX_ATTACHMENT_BYTES};
-use crate::backend::NodeAdapter;
+use crate::backend::{NodeAdapter, NodeBackend};
 use crate::error::{RpcError, RpcResult};
 use crate::model::{
     Attribute, Content, EmbedView, LinksView, OutlineView, PageInfo, Summary, TwoHopView,
@@ -25,10 +25,14 @@ use crate::model::{
 };
 use crate::transclude;
 use crate::transclude::LinkView;
+use crate::write::{
+    BatchSaveReceipt, BatchSaveRequest, OperationReceipt, SaveStatus, StoredWriteReceipt,
+    prune_receipts, request_id_reuse,
+};
 use harmion_wiki_core::normalize_body;
 
 const SAVE_LIMIT: usize = 1024 * 1024;
-const STORE_VERSION: u32 = 1;
+const STORE_VERSION: u32 = 2;
 
 pub const JOURNAL_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000001";
 const BUDGET_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000002";
@@ -61,13 +65,19 @@ pub struct ConvertReport {
 struct StoreFile {
     version: u32,
     contents: Vec<Content>,
+    /// Replay metadata and the change position live in the same atomic file as
+    /// the contents they describe.
+    #[serde(default)]
+    receipts: Vec<(String, StoredWriteReceipt)>,
+    #[serde(default)]
+    sequence: u64,
 }
 
 #[allow(clippy::large_enum_variant)]
 enum Backend {
     Memory,
     Json { path: PathBuf },
-    Node(NodeAdapter),
+    Node(Box<dyn NodeBackend>),
 }
 
 pub struct State {
@@ -77,6 +87,7 @@ pub struct State {
     cas: Cas,
     watch: Arc<(Mutex<u64>, Condvar)>,
     conflicts: RefCell<BTreeMap<String, Value>>,
+    write_receipts: BTreeMap<String, StoredWriteReceipt>,
 }
 
 impl State {
@@ -85,29 +96,40 @@ impl State {
     /// seeded atomically. (The per-Content `open` method below is the RPC read.)
     pub fn load(data: Option<PathBuf>) -> Result<Self, String> {
         let Some(path) = data else {
+            let mut contents = fixtures();
+            ensure_local_identities(&mut contents);
             return Ok(Self {
-                contents: fixtures(),
+                contents,
                 backend: Backend::Memory,
                 cas: Cas::memory(),
                 watch: Arc::new((Mutex::new(0), Condvar::new())),
                 conflicts: RefCell::new(BTreeMap::new()),
+                write_receipts: BTreeMap::new(),
             });
         };
         if path.exists() {
-            let contents = load_store(&path)?;
+            let loaded = load_store(&path)?;
             restrict_file(&path)
                 .map_err(|error| format!("cannot set mode 0600 on {}: {error}", path.display()))?;
+            let mut contents = loaded.contents;
+            let changed = ensure_local_identities(&mut contents);
+            if changed {
+                write_store(&path, &contents, &loaded.receipts, loaded.sequence)
+                    .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+            }
             let cas = Cas::files(attachments_dir(&path));
             return Ok(Self {
                 contents,
                 backend: Backend::Json { path },
                 cas,
-                watch: Arc::new((Mutex::new(0), Condvar::new())),
+                watch: Arc::new((Mutex::new(loaded.sequence), Condvar::new())),
                 conflicts: RefCell::new(BTreeMap::new()),
+                write_receipts: loaded.receipts,
             });
         }
-        let contents = fixtures();
-        write_store(&path, &contents)
+        let mut contents = fixtures();
+        ensure_local_identities(&mut contents);
+        write_store(&path, &contents, &BTreeMap::new(), 0)
             .map_err(|error| format!("cannot seed {}: {error}", path.display()))?;
         let cas = Cas::files(attachments_dir(&path));
         Ok(Self {
@@ -116,31 +138,36 @@ impl State {
             cas,
             watch: Arc::new((Mutex::new(0), Condvar::new())),
             conflicts: RefCell::new(BTreeMap::new()),
+            write_receipts: BTreeMap::new(),
         })
     }
 
     /// Node-backed store. Reads are a startup snapshot of `kind=wiki`; writes
     /// go through the App API with OAuth credentials from `connect`.
     pub fn open_node(dir: PathBuf) -> Result<Self, String> {
-        let mut node = NodeAdapter::connect(&dir)?;
-        let contents = node.load_contents()?;
+        let mut adapter = NodeAdapter::connect(&dir)?;
+        let contents = adapter.load_contents()?;
+        let node = Box::new(adapter);
         Ok(Self {
             contents,
             backend: Backend::Node(node),
             cas: Cas::memory(),
             watch: Arc::new((Mutex::new(0), Condvar::new())),
             conflicts: RefCell::new(BTreeMap::new()),
+            write_receipts: BTreeMap::new(),
         })
     }
 
     #[cfg(test)]
-    fn from_contents(contents: BTreeMap<String, Content>) -> Self {
+    fn from_contents(mut contents: BTreeMap<String, Content>) -> Self {
+        ensure_local_identities(&mut contents);
         Self {
             contents,
             backend: Backend::Memory,
             cas: Cas::memory(),
             watch: Arc::new((Mutex::new(0), Condvar::new())),
             conflicts: RefCell::new(BTreeMap::new()),
+            write_receipts: BTreeMap::new(),
         }
     }
 
@@ -292,7 +319,7 @@ impl State {
             attributes.push(Attribute::new("attachment", "width", json!(width)));
             attributes.push(Attribute::new("attachment", "height", json!(height)));
         }
-        let content = Content {
+        let mut content = Content {
             id,
             content_type: "attachment".to_owned(),
             title: name,
@@ -309,7 +336,11 @@ impl State {
             created_at: now_micros(),
             updated_at: now_micros(),
             updated_label: "たった今".to_owned(),
+            edit_token: String::new(),
+            update_id: String::new(),
+            body_update_id: None,
         };
+        init_local_identity(&mut content, true);
         check_size(&content)?;
         let id = content.id.clone();
         self.mutate(|contents| {
@@ -510,7 +541,7 @@ impl State {
     ) -> RpcResult<Content> {
         self.ensure_writable("create_page")?;
         let title = checked_title(title)?;
-        let content = Content {
+        let mut content = Content {
             id: self.fresh_id(),
             content_type: "page".to_owned(),
             title,
@@ -527,11 +558,15 @@ impl State {
             created_at: now_micros(),
             updated_at: now_micros(),
             updated_label: "たった今".to_owned(),
+            edit_token: String::new(),
+            update_id: String::new(),
+            body_update_id: None,
         };
+        init_local_identity(&mut content, true);
         check_size(&content)?;
         let id = content.id.clone();
         if let Backend::Node(node) = &mut self.backend {
-            node.create_content(&content)?;
+            content = node.create_content(&content)?;
         }
         self.mutate(|contents| {
             contents.insert(id, content.clone());
@@ -572,7 +607,7 @@ impl State {
                 (!value.is_empty()).then(|| value.to_owned())
             })
             .or(default_language);
-        let content = Content {
+        let mut content = Content {
             id: self.fresh_id(),
             content_type: "snippet".to_owned(),
             title,
@@ -589,11 +624,15 @@ impl State {
             created_at: now_micros(),
             updated_at: now_micros(),
             updated_label: "たった今".to_owned(),
+            edit_token: String::new(),
+            update_id: String::new(),
+            body_update_id: None,
         };
+        init_local_identity(&mut content, true);
         check_size(&content)?;
         let id = content.id.clone();
         if let Backend::Node(node) = &mut self.backend {
-            node.create_content(&content)?;
+            content = node.create_content(&content)?;
         }
         self.mutate(|contents| {
             contents.insert(id, content.clone());
@@ -695,7 +734,12 @@ impl State {
             created_at: now_micros(),
             updated_at: now_micros(),
             updated_label: "たった今".to_owned(),
+            edit_token: String::new(),
+            update_id: String::new(),
+            body_update_id: None,
         });
+        let mut snippet = snippet;
+        init_local_identity(&mut snippet, true);
         let canonical = canonical_block(&block.spec, &snippet.id);
         let after_body = format!(
             "{}{}{}",
@@ -708,18 +752,22 @@ impl State {
         page.rev += 1;
         page.updated_at = now_micros();
         page.updated_label = "たった今".to_owned();
+        rotate_local_identity(&mut page, true);
         check_size(&page)?;
         check_size(&snippet)?;
 
-        let node_page_result = if let Backend::Node(node) = &mut self.backend {
+        let mut node_page_saved = None;
+        let mut node_page_error = None;
+        if let Backend::Node(node) = &mut self.backend {
             if !snippet_was_existing {
-                node.create_content(&snippet)?;
+                snippet = node.create_content(&snippet)?;
             }
-            Some(node.save_body(page_id, &page.body, &before_page.body))
-        } else {
-            None
-        };
-        if let Some(Err(error)) = node_page_result {
+            match node.save_body(page_id, &page.body, &before_page.body) {
+                Ok(saved) => node_page_saved = Some(saved),
+                Err(error) => node_page_error = Some(error),
+            }
+        }
+        if let Some(error) = node_page_error {
             if !snippet_was_existing {
                 let snippet_id = snippet.id.clone();
                 let kept = snippet.clone();
@@ -749,6 +797,19 @@ impl State {
             .with_data(data));
         }
 
+        if let Some(saved) = node_page_saved {
+            if let Some(view) = saved.view {
+                let rev = page.rev;
+                page = view;
+                page.rev = rev;
+            }
+            page.update_id = saved.update_id;
+            page.edit_token = saved.edit_token;
+            page.body_update_id = saved.body_update_id;
+            if saved.updated_at > 0 {
+                page.updated_at = saved.updated_at;
+            }
+        }
         let snippet_id = snippet.id.clone();
         self.mutate(|contents| {
             contents.insert(snippet_id, snippet.clone());
@@ -798,12 +859,29 @@ impl State {
         let previous_body = content.body.clone();
         content.body = body;
         check_size(&content)?;
-        if let Backend::Node(node) = &mut self.backend {
-            node.save_body(id, &content.body, &previous_body)?;
-        }
+        let previous_rev = content.rev;
+        let node_saved = if let Backend::Node(node) = &mut self.backend {
+            Some(node.save_body(id, &content.body, &previous_body)?)
+        } else {
+            None
+        };
         content.rev += 1;
         content.updated_at = now_micros();
         content.updated_label = "たった今".to_owned();
+        if let Some(saved) = node_saved {
+            if let Some(view) = saved.view {
+                content = view;
+                content.rev = previous_rev + 1;
+            }
+            content.update_id = saved.update_id;
+            content.edit_token = saved.edit_token;
+            content.body_update_id = saved.body_update_id;
+            if saved.updated_at > 0 {
+                content.updated_at = saved.updated_at;
+            }
+        } else {
+            rotate_local_identity(&mut content, true);
+        }
         let saved = content.clone();
         self.mutate(|contents| {
             contents.insert(id.to_owned(), content.clone());
@@ -811,6 +889,198 @@ impl State {
         })?;
         self.clear_conflict(id);
         Ok(saved)
+    }
+
+    /// Commits a batch of body edits as one logical write. Local stores keep
+    /// the receipt in the same transaction as the contents; the node store
+    /// delegates durability of the receipt to the node and keeps a process-local
+    /// copy so a retry returns the same server sequence without calling twice.
+    pub fn save_batch(&mut self, request: BatchSaveRequest) -> RpcResult<BatchSaveReceipt> {
+        self.ensure_writable("save")?;
+        let key = request.key()?;
+        let fingerprint = request.fingerprint();
+        if let Some(record) = self.write_receipts.get(&key) {
+            if record.fingerprint != fingerprint {
+                return Err(request_id_reuse(&key));
+            }
+            return Ok(record.receipt.clone());
+        }
+        let is_node = matches!(self.backend, Backend::Node(_));
+        if is_node {
+            self.save_batch_node(key, fingerprint, request)
+        } else {
+            self.save_batch_local(key, fingerprint, request)
+        }
+    }
+
+    fn save_batch_local(
+        &mut self,
+        key: String,
+        fingerprint: String,
+        request: BatchSaveRequest,
+    ) -> RpcResult<BatchSaveReceipt> {
+        let mut replacements = Vec::with_capacity(request.operations.len());
+        let mut operations = Vec::with_capacity(request.operations.len());
+        for operation in &request.operations {
+            let current = self.open(&operation.id)?;
+            if current.edit_token != operation.edit_token {
+                let conflict = json!({
+                    "type": "revision_conflict",
+                    "supported": true,
+                    "id": operation.id,
+                    "field": {"type": "body"},
+                    "current_rev": current.rev,
+                    "current_updated_label": current.updated_label,
+                    "provided_edit_token": operation.edit_token,
+                    "current_edit_token": current.edit_token,
+                    "resolution": "reload the current basis before saving this Content again",
+                    "ancestor_available": false,
+                });
+                return Err(RpcError::conflict("revision conflict").with_data(conflict));
+            }
+            let mut content = current;
+            content.body = normalize_body(&operation.body);
+            check_size(&content)?;
+            content.rev += 1;
+            content.updated_at = now_micros();
+            content.updated_label = "たった今".to_owned();
+            rotate_local_identity(&mut content, true);
+            operations.push(OperationReceipt {
+                id: operation.id.clone(),
+                status: SaveStatus::Saved,
+                rev: content.rev,
+                update_id: content.update_id.clone(),
+                body_update_id: content.body_update_id.clone(),
+                edit_token: content.edit_token.clone(),
+                updated_at: content.updated_at,
+                conflicts: Vec::new(),
+                conflicts_omitted: false,
+                deletion_conflict: false,
+            });
+            replacements.push((operation.id.clone(), content));
+        }
+        let ids: Vec<String> = request
+            .operations
+            .iter()
+            .map(|operation| operation.id.clone())
+            .collect();
+        let receipt = self.transact(move |contents, receipts, sequence| {
+            for (id, content) in replacements {
+                contents.insert(id, content);
+            }
+            let receipt = BatchSaveReceipt {
+                request_id: key.clone(),
+                sequence,
+                operations,
+            };
+            receipts.insert(
+                key,
+                StoredWriteReceipt {
+                    fingerprint,
+                    receipt: receipt.clone(),
+                },
+            );
+            prune_receipts(receipts);
+            Ok(receipt)
+        })?;
+        for id in ids {
+            self.clear_conflict(&id);
+        }
+        Ok(receipt)
+    }
+
+    fn save_batch_node(
+        &mut self,
+        key: String,
+        fingerprint: String,
+        request: BatchSaveRequest,
+    ) -> RpcResult<BatchSaveReceipt> {
+        let node = match &mut self.backend {
+            Backend::Node(node) => node,
+            _ => return Err(RpcError::internal("node save reached a non-node backend")),
+        };
+        let saved = node.save_edits(&key, &request.operations)?;
+        if saved.len() != request.operations.len() {
+            return Err(RpcError::new(
+                502,
+                "node accepted a different number of operations than requested",
+            ));
+        }
+        let mut updates = Vec::with_capacity(saved.len());
+        let mut operations = Vec::with_capacity(saved.len());
+        for (operation, saved) in request.operations.iter().zip(saved) {
+            let existing = self.contents.get(&operation.id).cloned();
+            let rev = existing.as_ref().map_or(1, |content| content.rev + 1);
+            let updated_at = if saved.updated_at > 0 {
+                saved.updated_at
+            } else {
+                existing
+                    .as_ref()
+                    .map_or_else(now_micros, |content| content.updated_at)
+            };
+            let status = saved.status();
+            let mut content = if let Some(view) = saved.view {
+                Some(view)
+            } else if let Some(mut content) = existing.clone() {
+                if status == SaveStatus::Saved {
+                    content.body = normalize_body(&operation.body);
+                }
+                Some(content)
+            } else {
+                // The node accepted the write but the local snapshot has neither
+                // the Content nor a view. Keep the receipt complete; the next
+                // read/subscription will install the Content itself.
+                None
+            };
+            if let Some(content) = &mut content {
+                content.rev = rev;
+                content.updated_at = updated_at;
+                content.updated_label = "たった今".to_owned();
+                content.update_id = saved.update_id.clone();
+                content.edit_token = saved.edit_token.clone();
+                content.body_update_id = saved.body_update_id.clone();
+                updates.push((operation.id.clone(), content.clone()));
+            }
+            operations.push(OperationReceipt {
+                id: operation.id.clone(),
+                status,
+                rev,
+                update_id: saved.update_id,
+                body_update_id: saved.body_update_id,
+                edit_token: saved.edit_token,
+                updated_at,
+                conflicts: saved.conflicts,
+                conflicts_omitted: saved.conflicts_omitted,
+                deletion_conflict: saved.deletion_conflict,
+            });
+        }
+        let ids: Vec<String> = operations
+            .iter()
+            .map(|operation| operation.id.clone())
+            .collect();
+        let receipt = self.transact(move |contents, receipts, sequence| {
+            for (id, content) in updates {
+                contents.insert(id, content);
+            }
+            let receipt = BatchSaveReceipt {
+                request_id: key.clone(),
+                sequence,
+                operations,
+            };
+            receipts.insert(
+                key,
+                StoredWriteReceipt {
+                    fingerprint,
+                    receipt: receipt.clone(),
+                },
+            );
+            prune_receipts(receipts);
+            Ok(receipt)
+        })?;
+        for id in ids {
+            self.clear_conflict(&id);
+        }
+        Ok(receipt)
     }
 
     pub fn update_meta(
@@ -865,15 +1135,17 @@ impl State {
             self.set_conflict(id, conflict.clone());
             return Err(RpcError::conflict("revision conflict").with_data(conflict));
         }
-        if let Backend::Node(node) = &mut self.backend {
-            node.update_meta(
+        let node_saved = if let Backend::Node(node) = &mut self.backend {
+            Some(node.update_meta(
                 id,
                 &content.body,
                 title.as_deref(),
                 tags.as_deref(),
                 aliases.as_deref(),
-            )?;
-        }
+            )?)
+        } else {
+            None
+        };
         if let Some(title) = title {
             content.title = checked_title(&title)?;
         }
@@ -887,6 +1159,21 @@ impl State {
         content.rev += 1;
         content.updated_at = now_micros();
         content.updated_label = "たった今".to_owned();
+        if let Some(saved) = node_saved {
+            if let Some(view) = saved.view {
+                let rev = content.rev;
+                content = view;
+                content.rev = rev;
+            }
+            content.update_id = saved.update_id;
+            content.edit_token = saved.edit_token;
+            content.body_update_id = saved.body_update_id;
+            if saved.updated_at > 0 {
+                content.updated_at = saved.updated_at;
+            }
+        } else {
+            rotate_local_identity(&mut content, false);
+        }
         let saved = content.clone();
         self.mutate(|contents| {
             contents.insert(id.to_owned(), content.clone());
@@ -1063,14 +1350,28 @@ impl State {
         }
     }
 
-    fn mutate<T>(
+    /// Runs one mutation over cloned state and publishes it only after the
+    /// JSON file containing the contents, receipts and sequence was replaced.
+    fn transact<T>(
         &mut self,
-        operation: impl FnOnce(&mut BTreeMap<String, Content>) -> RpcResult<T>,
+        operation: impl FnOnce(
+            &mut BTreeMap<String, Content>,
+            &mut BTreeMap<String, StoredWriteReceipt>,
+            u64,
+        ) -> RpcResult<T>,
     ) -> RpcResult<T> {
         let mut candidate = self.contents.clone();
-        let value = operation(&mut candidate)?;
+        let mut receipts = self.write_receipts.clone();
+        let sequence = {
+            let (generation, _) = &*self.watch;
+            *generation.lock().expect("watch lock") + 1
+        };
+        let value = operation(&mut candidate, &mut receipts, sequence)?;
+        if !matches!(self.backend, Backend::Node(_)) {
+            ensure_local_identities(&mut candidate);
+        }
         if let Backend::Json { path } = &self.backend {
-            write_store(path, &candidate).map_err(|error| {
+            write_store(path, &candidate, &receipts, sequence).map_err(|error| {
                 RpcError::internal(format!(
                     "cannot persist {}: {error}; in-memory state was left unchanged",
                     path.display()
@@ -1078,10 +1379,18 @@ impl State {
             })?;
         }
         self.contents = candidate;
+        self.write_receipts = receipts;
         let (generation, changed) = &*self.watch;
-        *generation.lock().expect("watch lock") += 1;
+        *generation.lock().expect("watch lock") = sequence;
         changed.notify_all();
         Ok(value)
+    }
+
+    fn mutate<T>(
+        &mut self,
+        operation: impl FnOnce(&mut BTreeMap<String, Content>) -> RpcResult<T>,
+    ) -> RpcResult<T> {
+        self.transact(|contents, _, _| operation(contents))
     }
 
     fn fresh_id(&self) -> String {
@@ -1336,6 +1645,45 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn ensure_local_identities(contents: &mut BTreeMap<String, Content>) -> bool {
+    let mut changed = false;
+    for content in contents.values_mut() {
+        if content.update_id.is_empty() {
+            content.update_id = new_content_id();
+            changed = true;
+        }
+        if content.edit_token.is_empty() {
+            content.edit_token = new_content_id();
+            changed = true;
+        }
+        if content.body_update_id.is_none() {
+            content.body_update_id = Some(content.update_id.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn init_local_identity(content: &mut Content, body_changed: bool) {
+    if content.edit_token.is_empty() {
+        content.edit_token = new_content_id();
+    }
+    if content.update_id.is_empty() {
+        content.update_id = new_content_id();
+    }
+    if body_changed || content.body_update_id.is_none() {
+        content.body_update_id = Some(content.update_id.clone());
+    }
+}
+
+fn rotate_local_identity(content: &mut Content, body_changed: bool) {
+    content.update_id = new_content_id();
+    content.edit_token = new_content_id();
+    if body_changed {
+        content.body_update_id = Some(content.update_id.clone());
+    }
+}
+
 pub(crate) fn new_content_id() -> String {
     let mut bytes = [0u8; 32];
     if let Ok(mut file) = fs::File::open("/dev/urandom")
@@ -1365,14 +1713,20 @@ fn attachments_dir(path: &Path) -> PathBuf {
         .join("attachments")
 }
 
-fn load_store(path: &Path) -> Result<BTreeMap<String, Content>, String> {
+struct LoadedStore {
+    contents: BTreeMap<String, Content>,
+    receipts: BTreeMap<String, StoredWriteReceipt>,
+    sequence: u64,
+}
+
+fn load_store(path: &Path) -> Result<LoadedStore, String> {
     let bytes =
         fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let store: StoreFile = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid store {}: {error}", path.display()))?;
-    if store.version != STORE_VERSION {
+    if store.version != 1 && store.version != STORE_VERSION {
         return Err(format!(
-            "unsupported store version {} in {} (expected {STORE_VERSION})",
+            "unsupported store version {} in {} (expected 1 or {STORE_VERSION})",
             store.version,
             path.display()
         ));
@@ -1383,7 +1737,13 @@ fn load_store(path: &Path) -> Result<BTreeMap<String, Content>, String> {
             return Err(format!("duplicate Content id in {}", path.display()));
         }
     }
-    Ok(contents)
+    let mut receipts: BTreeMap<String, StoredWriteReceipt> = store.receipts.into_iter().collect();
+    prune_receipts(&mut receipts);
+    Ok(LoadedStore {
+        contents,
+        receipts,
+        sequence: store.sequence,
+    })
 }
 
 fn restrict_file(path: &Path) -> std::io::Result<()> {
@@ -1399,11 +1759,21 @@ fn restrict_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn write_store(path: &Path, contents: &BTreeMap<String, Content>) -> std::io::Result<()> {
+fn write_store(
+    path: &Path,
+    contents: &BTreeMap<String, Content>,
+    receipts: &BTreeMap<String, StoredWriteReceipt>,
+    sequence: u64,
+) -> std::io::Result<()> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let store = StoreFile {
         version: STORE_VERSION,
         contents: contents.values().cloned().collect(),
+        receipts: receipts
+            .iter()
+            .map(|(key, record)| (key.clone(), record.clone()))
+            .collect(),
+        sequence,
     };
     let mut bytes = serde_json::to_vec_pretty(&store).map_err(std::io::Error::other)?;
     bytes.push(b'\n');

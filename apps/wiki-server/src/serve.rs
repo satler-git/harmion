@@ -1,4 +1,5 @@
 use super::*;
+use crate::write::{BatchSaveRequest, SaveOperation};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
@@ -344,6 +345,17 @@ pub(super) fn dispatch_result(
             Ok(json!({ "items": state.search(&query)? }))
         }
         "save" => {
+            if let Some(request_id) = optional_str(params, "request_id")? {
+                let request = BatchSaveRequest::single(
+                    request_id,
+                    required_str(params, "id")?,
+                    required_str(params, "edit_token")?,
+                    required_str(params, "body")?,
+                );
+                let mut state = state.lock().expect("state lock");
+                return Ok(serde_json::to_value(state.save_batch(request)?)
+                    .expect("save receipt serializes"));
+            }
             let id = required_str(params, "id")?;
             let rev = required_u64(params, "rev")?;
             let body = required_str(params, "body")?;
@@ -357,6 +369,27 @@ pub(super) fn dispatch_result(
             } else {
                 Ok(serde_json::to_value(state.save(&id, rev, body)?).expect("content serializes"))
             }
+        }
+        "save_batch" => {
+            let request_id = required_str(params, "request_id")?;
+            let items = params
+                .get("operations")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::bad_request("missing array parameter \"operations\""))?;
+            let mut operations = Vec::with_capacity(items.len());
+            for item in items {
+                operations.push(SaveOperation {
+                    id: required_str(item, "id")?,
+                    edit_token: required_str(item, "edit_token")?,
+                    body: required_str(item, "body")?,
+                });
+            }
+            let mut state = state.lock().expect("state lock");
+            Ok(serde_json::to_value(state.save_batch(BatchSaveRequest {
+                request_id,
+                operations,
+            })?)
+            .expect("save receipt serializes"))
         }
         "status" => {
             let state = state.lock().expect("state lock");
@@ -640,5 +673,98 @@ mod tests {
                 .unwrap()
                 .contains("16 MiB")
         );
+    }
+
+    #[test]
+    fn single_and_batch_save_share_one_receipt_contract() {
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let stop = AtomicBool::new(false);
+        let (first_id, second_id, first_token, second_token) = {
+            let state = state.lock().unwrap();
+            let ids: Vec<String> = state
+                .list()
+                .into_iter()
+                .filter(|summary| summary.content_type == "page")
+                .take(2)
+                .map(|summary| summary.id)
+                .collect();
+            let first = state.open(&ids[0]).unwrap();
+            let second = state.open(&ids[1]).unwrap();
+            (
+                ids[0].clone(),
+                ids[1].clone(),
+                first.edit_token,
+                second.edit_token,
+            )
+        };
+        let request_id = "77".repeat(32);
+        let single = dispatch(
+            &state,
+            Request {
+                id: 1,
+                method: "save".to_owned(),
+                params: json!({
+                    "request_id": request_id,
+                    "id": first_id,
+                    "edit_token": first_token,
+                    "body": "single\n",
+                }),
+            },
+            &stop,
+        );
+        assert_eq!(single["result"]["operations"][0]["status"], "saved");
+        let first_sequence = single["result"]["sequence"].as_u64().unwrap();
+        let replay = dispatch(
+            &state,
+            Request {
+                id: 2,
+                method: "save".to_owned(),
+                params: json!({
+                    "request_id": request_id,
+                    "id": first_id,
+                    "edit_token": first_token,
+                    "body": "single\n",
+                }),
+            },
+            &stop,
+        );
+        assert_eq!(replay["result"], single["result"]);
+
+        let batch_request_id = "78".repeat(32);
+        let first_token_after_single = state.lock().unwrap().open(&first_id).unwrap().edit_token;
+        let batch = dispatch(
+            &state,
+            Request {
+                id: 3,
+                method: "save_batch".to_owned(),
+                params: json!({
+                    "request_id": batch_request_id,
+                    "operations": [
+                        {"id": first_id, "edit_token": first_token_after_single, "body": "batch one\n"},
+                        {"id": second_id, "edit_token": second_token, "body": "batch two\n"},
+                    ],
+                }),
+            },
+            &stop,
+        );
+        assert_eq!(batch["result"]["operations"].as_array().unwrap().len(), 2);
+        assert!(
+            batch["result"]["sequence"].as_u64().unwrap() > first_sequence,
+            "a batch is one new change position"
+        );
+        let legacy = dispatch(
+            &state,
+            Request {
+                id: 4,
+                method: "save".to_owned(),
+                params: json!({
+                    "id": first_id,
+                    "rev": state.lock().unwrap().open(&first_id).unwrap().rev,
+                    "body": "legacy\n",
+                }),
+            },
+            &stop,
+        );
+        assert_eq!(legacy["result"]["body"], "legacy\n");
     }
 }

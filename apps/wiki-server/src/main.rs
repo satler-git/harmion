@@ -17,6 +17,7 @@ mod provider_loop;
 mod slug;
 mod store;
 mod transclude;
+mod write;
 
 use std::collections::HashMap;
 use std::fs;

@@ -215,6 +215,9 @@ fn parse(raw: &str, path: &Path) -> Option<Content> {
         created_at: 0,
         updated_at: updated_at.unwrap_or_else(now_micros),
         updated_label: updated_label.unwrap_or_else(|| "取り込み".to_owned()),
+        edit_token: String::new(),
+        update_id: String::new(),
+        body_update_id: None,
     })
 }
 
