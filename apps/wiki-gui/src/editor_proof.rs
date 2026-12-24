@@ -3790,24 +3790,31 @@ fn interpreter_block_view(
     };
     match state {
         EmbedState::Resolved(content) => {
+            let has_body = !content.body.trim().is_empty();
+            let collapsed = signal(false);
+            let fold = has_body.then_some(collapsed);
             let cap = interpreter_cap(
                 embed,
                 provider,
                 source_text,
                 resolver.clone(),
                 content.partial,
+                fold,
                 breakout,
                 unlink,
             );
-            let body = if content.body.trim().is_empty() {
-                div().into_view()
-            } else {
-                interpreter_body_view(content, breakout)
-            };
-            breakout_root(div().flex().flex_col(), breakout)
-                .child(cap)
-                .child(body)
-                .into_view()
+            let mut column = div().flex().flex_col().child(cap);
+            if has_body {
+                let body_content = content.clone();
+                column = column.child(dyn_view(move || {
+                    if collapsed.get() {
+                        div().into_view()
+                    } else {
+                        interpreter_body_view(&body_content, breakout)
+                    }
+                }));
+            }
+            breakout_root(column, breakout).into_view()
         }
         EmbedState::InterpreterUnavailable => {
             interpreter_line_view(embed, provider, icons::LINK_OFF, "未接続", None, resolver)
@@ -3885,12 +3892,14 @@ fn interpreter_icon_action(
         .child(icon(symbol, 15.0_f32).text_color(color))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn interpreter_cap(
     embed: &EmbedRef,
     provider: &str,
     source_text: &str,
     resolver: Rc<dyn EmbedResolver>,
     partial: bool,
+    collapsed: Option<Signal<bool>>,
     breakout: Option<Signal<f32>>,
     unlink: Option<EmbedUnlink>,
 ) -> Div {
@@ -3902,15 +3911,41 @@ fn interpreter_cap(
         .flex_row()
         .items_center()
         .gap(8.0_f32)
-        .min_w(0.0_f32)
-        .child(
-            text(title)
-                .font_family(sans.as_str())
-                .text_size(TYPE_SMALL)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(TEXT)
-                .max_w(480.0_f32),
+        .min_w(0.0_f32);
+    if let Some(collapsed) = collapsed {
+        left = left.child(
+            div()
+                .size(HIT_TARGET)
+                .flex_none()
+                .rounded(RADIUS_ICON)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.label("折りたたみ"))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    collapsed.update(|value| *value = !*value);
+                })
+                .child(dyn_view(move || {
+                    let symbol = if collapsed.get() {
+                        icons::CHEVRON_RIGHT
+                    } else {
+                        icons::EXPAND_MORE
+                    };
+                    icon(symbol, 15.0_f32).text_color(TEXT_FAINT)
+                })),
         );
+    }
+    left = left.child(
+        text(title)
+            .font_family(sans.as_str())
+            .text_size(TYPE_SMALL)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(TEXT)
+            .max_w(480.0_f32),
+    );
     if !kind.is_empty() {
         left = left.child(
             text(kind)
@@ -3986,7 +4021,14 @@ fn interpreter_cap(
             .gap(8.0_f32)
             .bg(SURFACE_RAISED)
             .rounded_t(BLOCK_RADIUS)
-            .relative(),
+            .relative()
+            .dyn_style(move |mut style| {
+                if collapsed.is_some_and(|signal| signal.get()) {
+                    style.radius_bottom_left = Some(BLOCK_RADIUS);
+                    style.radius_bottom_right = Some(BLOCK_RADIUS);
+                }
+                style
+            }),
         breakout,
         16.0_f32,
         6.0_f32,
@@ -6283,6 +6325,13 @@ mod tests {
                 .any(|text| *text == icons::REFRESH.ch.to_string()),
             "an unresolved interpreter offers no rerun: {texts:?}"
         );
+        assert!(
+            !texts.iter().any(|text| {
+                *text == icons::EXPAND_MORE.ch.to_string()
+                    || *text == icons::CHEVRON_RIGHT.ch.to_string()
+            }),
+            "an unresolved interpreter has no fold chevron: {texts:?}"
+        );
     }
 
     #[test]
@@ -6318,6 +6367,21 @@ mod tests {
                 document.nodes[parent].listeners.click.is_none(),
                 "the fallback wrapper does not open anything"
             );
+            let mut stack = vec![parent];
+            let mut fold = false;
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && (text.text == icons::EXPAND_MORE.ch.to_string()
+                        || text.text == icons::CHEVRON_RIGHT.ch.to_string())
+                {
+                    fold = true;
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            assert!(
+                !fold,
+                "the depth-4 interpreter fallback row has no fold chevron"
+            );
         });
     }
 
@@ -6352,6 +6416,123 @@ mod tests {
                 "the interpreter body's bottom corners are rounded"
             );
         });
+    }
+
+    #[test]
+    fn an_interpreter_result_folds_from_the_cap_and_keeps_rerun_and_menu() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![hledger()]\n".to_owned());
+        proof.resolver.insert(
+            &interpreter_embed("hledger", ""),
+            EmbedState::Resolved(EmbedContent {
+                id: String::new(),
+                title: "hledger".to_owned(),
+                kind: "interpreter".to_owned(),
+                language: "text/plain".to_owned(),
+                body: "linked pages".to_owned(),
+                partial: false,
+                attachment: None,
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let cap_radii = |proof: &Proof| -> (f32, f32) {
+            let provider = find_text_node(proof, "hledger")
+                .unwrap_or_else(|| panic!("provider label in {:?}", text_nodes(proof)));
+            with_doc(|document| {
+                let mut id = provider;
+                loop {
+                    let computed = &document.nodes[id].computed;
+                    if computed.background == SURFACE_RAISED {
+                        return (computed.radius_bottom_left, computed.radius_bottom_right);
+                    }
+                    id = document.nodes[id]
+                        .parent
+                        .expect("the interpreter cap is an ancestor");
+                }
+            })
+        };
+        assert!(find_text_node(&proof, "linked pages").is_some());
+        let before = cap_radii(&proof);
+        assert_ne!(before.0, BLOCK_RADIUS, "expanded cap bottom stays square");
+
+        click_text_node(&mut ui, &proof, &icons::EXPAND_MORE.ch.to_string());
+
+        assert!(
+            find_text_node(&proof, "linked pages").is_none(),
+            "folding hides the display immediately"
+        );
+        assert!(
+            find_text_node(&proof, &icons::CHEVRON_RIGHT.ch.to_string()).is_some(),
+            "the folded cap shows the collapsed chevron"
+        );
+        let texts = text_nodes(&proof);
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == icons::REFRESH.ch.to_string()),
+            "folding keeps the rerun control: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == icons::MORE_HORIZ.ch.to_string()),
+            "folding keeps the menu control: {texts:?}"
+        );
+        assert_eq!(
+            cap_radii(&proof),
+            (BLOCK_RADIUS, BLOCK_RADIUS),
+            "a folded cap has all four corners rounded"
+        );
+
+        click_text_node(&mut ui, &proof, &icons::CHEVRON_RIGHT.ch.to_string());
+
+        assert!(
+            find_text_node(&proof, "linked pages").is_some(),
+            "expanding brings the display back"
+        );
+        let after = cap_radii(&proof);
+        assert_ne!(after.0, BLOCK_RADIUS, "expanded cap bottom returns square");
+    }
+
+    #[test]
+    fn interpreter_error_and_unavailable_lines_have_no_fold_chevron() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n\n![wiki/error()]\n\n![wiki/unavailable()]\n".to_owned());
+        proof.resolver.insert(
+            &interpreter_embed("wiki/error", ""),
+            EmbedState::InterpreterError {
+                code: Some(500),
+                message: "provider failed".to_owned(),
+            },
+        );
+        proof.resolver.insert(
+            &interpreter_embed("wiki/unavailable", ""),
+            EmbedState::InterpreterUnavailable,
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let texts = text_nodes(&proof);
+        assert!(
+            texts.iter().any(|text| text == "実行できませんでした"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "未接続"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| {
+                *text == icons::EXPAND_MORE.ch.to_string()
+                    || *text == icons::CHEVRON_RIGHT.ch.to_string()
+            }),
+            "one-line error and unavailable rows have no fold chevron: {texts:?}"
+        );
     }
 
     #[test]

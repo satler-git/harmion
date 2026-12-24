@@ -2,6 +2,8 @@ import "../tokens/colors.elyx" as colorTokens
 import "../tokens/type.elyx" as typeScale
 import "../assets/icons/refresh.svg" as iconRefresh
 import "../assets/icons/dots.svg" as iconDots
+import "../assets/icons/chevron-down.svg" as iconChevronDown
+import "../assets/icons/chevron-right.svg" as iconChevronRight
 import "../assets/icons/alert.svg" as iconAlert
 import "../assets/icons/unlink.svg" as iconUnlink
 
@@ -9,7 +11,7 @@ import "../assets/icons/unlink.svg" as iconUnlink
 // エラーや未接続も強調色を使わず、淡い面の1行で示す。本文カラムは editor.elyx と同じ中央 800px。
 // 結果が出ている状態。
 interpreterResult = frame {
-  doc: "![provider(...)] の結果。上キャップの左はプロバイダ名と種別、右は再実行とメニュー。本体は表、下端は細い閉じ面だけ。",
+  doc: "![provider(...)] の結果。上キャップの左は折りたたみ・プロバイダ名と種別、右は再実行とメニュー。本体は表、下端は細い閉じ面だけ。折りたたみで本文を隠せる。",
   left: 320px,
   top: 0px,
   width: 1440px,
@@ -37,7 +39,7 @@ interpreterResult = frame {
     overflow: .clip,
     children: [resultTop, resultBody, resultBottom],
 
-    // トグルの場所が無いので、左の余白は本文と同じ 16px にしてプロバイダ名を本文に揃える。
+    // 左端の折りたたみシェブロン（28px）の右にプロバイダ名と種別を並べる。
     resultTop = frame {
       width: 100%,
       height: 36px,
@@ -49,7 +51,22 @@ interpreterResult = frame {
       resultTopLeft = frame {
         height: 28px,
         layout: {stack: {align-items: .center, item-gap: 8px}},
-        children: [resultProvider, resultKind],
+        children: [resultFold, resultProvider, resultKind],
+
+        resultFold = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: resultFoldIcon,
+
+          resultFoldIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconChevronDown
+          }
+        }
 
         resultProvider = text {
           fill: colorTokens.colors.text,
@@ -544,7 +561,7 @@ interpreterMenu = frame {
     overflow: .clip,
     children: [resultTop, resultBody, resultBottom, resultMenu],
 
-    // トグルの場所が無いので、左の余白は本文と同じ 16px にしてプロバイダ名を本文に揃える。
+    // 左端の折りたたみシェブロン（28px）の右にプロバイダ名と種別を並べる。
     resultTop = frame {
       width: 100%,
       height: 36px,
@@ -556,7 +573,22 @@ interpreterMenu = frame {
       resultTopLeft = frame {
         height: 28px,
         layout: {stack: {align-items: .center, item-gap: 8px}},
-        children: [resultProvider, resultKind],
+        children: [resultFold, resultProvider, resultKind],
+
+        resultFold = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: resultFoldIcon,
+
+          resultFoldIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconChevronDown
+          }
+        }
 
         resultProvider = text {
           fill: colorTokens.colors.text,
@@ -766,6 +798,114 @@ interpreterMenu = frame {
           fill: colorTokens.colors.text,
           contents: "リンク解除",
           font-size: typeScale.typeScale.detail
+        }
+      }
+    }
+  }
+}
+
+interpreterCollapsed = frame {
+  doc: "折りたたみ時: 本文を隠し、上キャップだけを残す。4隅を角丸10pxに揃え、右の再実行とメニューは残す。",
+  left: 320px,
+  top: 4800px,
+  width: 1440px,
+  height: 480px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [lead, collapsedBlock],
+
+  lead = text {
+    left: 320px,
+    top: 100px,
+    width: 800px,
+    fill: colorTokens.colors.text,
+    contents: "今月の支出を hledger から引いている。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  collapsedBlock = frame {
+    left: 320px,
+    top: 176px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    children: collapsedTop,
+
+    collapsedTop = frame {
+      width: 100%,
+      height: 36px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      corner-radius: 10px,
+      padding: [0px, 6px, 0px, 16px],
+      children: [collapsedTopLeft, collapsedTopRight],
+
+      collapsedTopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 8px}},
+        children: [collapsedFold, collapsedProvider, collapsedKind],
+
+        collapsedFold = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: collapsedFoldIcon,
+
+          collapsedFoldIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconChevronRight
+          }
+        }
+
+        collapsedProvider = text {
+          fill: colorTokens.colors.text,
+          contents: "hledger",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold"
+        }
+
+        collapsedKind = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "ledger",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      collapsedTopRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [collapsedRefresh, collapsedMore],
+
+        collapsedRefresh = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          children: collapsedRefreshIcon,
+
+          collapsedRefreshIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconRefresh
+          }
+        }
+
+        collapsedMore = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          children: collapsedMoreIcon,
+
+          collapsedMoreIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconDots
+          }
         }
       }
     }

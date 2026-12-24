@@ -170,12 +170,15 @@
 
 - 埋め込みと同系統の**静かな枠**にする。上にプロバイダ名と種別、本体に結果、操作は**再実行とメニューのアイコンのみ**。下端は本文コンテナの下端 1px の `hairline-strong` ボーダー（角丸 10px に沿う）。
 - 本体の本文は `surface` 面に **14px `text-muted`・行高1.6**（JSON は等幅 12.5px・行高1.6）。上10px・下12px・左右16px、下端は 1px `hairline-strong`。
+- 通常の結果表示（display を持つ resolved 結果）は、上キャップ左端の折りたたみシェブロンで本文を即時に隠せる。折りたたみ時は上キャップの下2隅も `BLOCK_RADIUS`（10px）にして4隅を揃え、右端の再実行と `⋯` を残す。折りたたみ状態は widget ローカルで、Content に保存しない。アニメーションはない。
+- エラー・未接続・未解決の1行表示と、深さ4以上のプレーンテキストにはシェブロンを出さない。
 - エラーと未接続も**強調色を使わず静かに1行**で示し、再実行のアイコンだけを置く。
 - `⋯` メニューは「参照をコピー」と解除可能なら「リンク解除」の2項目。`elevated` 面に1px `hairline` 枠を付ける。
 
 実装メモ（2026-12-22、2026-12-24 本文・メニュー同期）:
 
-- 上キャップは登録名を最後の `/` で provider 名と種別に分け（スラッシュなしは名前のみ）、`partial` なら小さく「一部」を添える。折りたたみは持たない。本体は `display` を角丸 10px の面に出し、下端は本文コンテナ下端の 1px `hairline-strong` ボーダー、本文は `interpreter_body_view` が 14px（JSON は等幅12.5px）・行高 `LINE_EMBED`（1.6）・`text-muted` で描く。`text/markdown` もリッチ描画せずプレーンテキストにする。メニューポップアップは `ELEVATED` 面＋1px `HAIRLINE` 枠＋角丸8px、項目は高さ28px・左右10px・12.5px `text`。
+- 上キャップは登録名を最後の `/` で provider 名と種別に分け（スラッシュなしは名前のみ）、`partial` なら小さく「一部」を添える。本体は `display` を角丸 10px の面に出し、下端は本文コンテナ下端の 1px `hairline-strong` ボーダー、本文は `interpreter_body_view` が 14px（JSON は等幅12.5px）・行高 `LINE_EMBED`（1.6）・`text-muted` で描く。`text/markdown` もリッチ描画せずプレーンテキストにする。メニューポップアップは `ELEVATED` 面＋1px `HAIRLINE` 枠＋角丸8px、項目は高さ28px・左右10px・12.5px `text`。
+- 折りたたみ（2026-12-24）: `interpreter_block_view` の resolved 分岐で widget ローカルの `collapsed` シグナルを持ち、本文（`content.body` が空でない）があるときだけ `interpreter_cap` に `Option<Signal<bool>>` を渡す。キャップ左端に snippet と同じ28pxシェブロン（通常透明・ホバー時のみ `surface-hover`、15px `text-faint`、`CHEVRON_RIGHT`/`EXPAND_MORE`）を出し、折りたたみ時は `dyn_style` で下2隅を `BLOCK_RADIUS` にする。本文は `dyn_view` で空にし、再実行とメニューは残す。本文のない結果・エラー・未接続・未解決・深さ4プレーンテキストはシェブロンを持たない。
 - エラーは日本語見出し「実行できませんでした」に code と message を控えめに添え、未接続は「未接続」。どちらも再実行だけを置き、詳細は stderr に出す。
 - 深さ4以上はクリック不可のプレーンテキスト（`LINK_OFF` アイコンと `provider(args)`）。未解決の間は provider 分割表示と「参照不可」の専用プレースホルダを出す。
 - 埋め込み出現のキャッシュキーは `block.start` ではなく `ordinal:embed_cache_key` を使い、無効な `EmbedView` を剪定する。埋め込み先の一時読込失敗は rev=None でキャッシュし、status 復帰／refresh で再試行する。`refresh_buffer_meta` の失敗時は status を同期する。`prefetch_one` の clone は借用にした（summaries Vec の clone は残る）。
@@ -335,7 +338,7 @@ elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tm
 | `screens/links.elyx` | 本文下のリンク・2-hop 領域 |
 | `screens/embed.elyx` | 埋め込みの各状態（Variant 1 改: 通常幅・狭い窓・フォーカス・メニュー・折りたたみ・深さ2/3/4・snippet・参照不可） |
 | `screens/attachments.elyx` | 添付（インライン・ブレイクアウト・拡大・ドロップ・未到着） |
-| `screens/interpreter.elyx` | Interpreter の結果・メニュー・エラー・未接続 |
+| `screens/interpreter.elyx` | Interpreter の結果・折りたたみ・メニュー・エラー・未接続 |
 | `screens/inspector.elyx` | `Ctrl+I` のポップアップ |
 | `screens/dialogs.elyx` | 同名リンクの選択・削除の確認 |
 | `screens/selection.elyx` | auto-surround の before/after |
