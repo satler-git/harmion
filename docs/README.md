@@ -81,6 +81,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-24-folio-desktop-lucide-embeds.md](records/2026-12-24-folio-desktop-lucide-embeds.md) | Lucide 移行、カレンダー復帰ボタン、pending/未解決埋め込みの確定とネスト再検討（2026-12-24） |
 | [2026-12-24-folio-desktop-ui-feedback-2.md](records/2026-12-24-folio-desktop-ui-feedback-2.md) | 実UIフィードバック第2弾の調査と修正、Elyx 叩き台（2026-12-24） |
 | [2026-12-23-folio-desktop-ui-feedback.md](records/2026-12-23-folio-desktop-ui-feedback.md) | Folio Desktop の実UIフィードバックによる磨き込み（2026-12-23） |
 | [2026-12-23-folio-desktop-mock-audit.md](records/2026-12-23-folio-desktop-mock-audit.md) | Folio Desktop のモック更新と監査ループ（2026-12-23） |
