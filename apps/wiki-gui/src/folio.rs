@@ -24,6 +24,7 @@ use crate::folio_cards::{
     link_region,
 };
 use crate::folio_theme::*;
+use crate::save_worker::{SaveEvent, SaveRunner};
 use crate::source::{ConflictField, attribute as source_attribute, attribute_string, excerpt_of};
 use crate::write::{
     OperationReceipt, PendingWrite, WriteBasis, WriteLog, WriteOperation, WritePlan, WriteReceipt,
@@ -69,6 +70,25 @@ enum BasisOutcome {
     AlreadyStored,
     Conflict,
     Unverified,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BasisIntent {
+    /// A cached basis must be checked before a new plan.
+    BeforePlan,
+    /// A `410` proved the previous plan was not accepted; rebuild it.
+    AfterExpired {
+        allow_conflicted: bool,
+        allow_basis_retry: bool,
+    },
+    /// The explicit overwrite uses the current basis even if the body differs.
+    Overwrite,
+}
+
+#[derive(Clone)]
+struct PendingBasis {
+    check_id: u64,
+    intent: BasisIntent,
 }
 
 const PALETTE_SEARCH_DEBOUNCE_MS: u64 = 120;
@@ -717,6 +737,15 @@ pub(crate) struct FolioCore {
     writes: Rc<RefCell<BTreeMap<String, PendingWrite>>>,
     /// This GUI's own sent bodies and versions, scoped by source identity.
     write_log: Rc<RefCell<WriteLog>>,
+    /// Blocking save I/O and its result channel. The runner never touches UI
+    /// state; the UI thread drains results and interprets them.
+    save_runner: Rc<dyn SaveRunner>,
+    /// A basis read is in progress for a Content, with the intent to resume.
+    pending_basis: Rc<RefCell<BTreeMap<String, PendingBasis>>>,
+    next_basis_check: Cell<u64>,
+    /// Pacing for draining worker results without busy-looping on the UI thread.
+    save_pump_scheduled: Cell<bool>,
+    save_pump_active: Cell<bool>,
 }
 
 impl FolioCore {
@@ -832,6 +861,13 @@ pub(crate) struct FolioState {
     pending_windows: Rc<RefCell<Vec<SessionWindow>>>,
     /// Embed occurrence paths currently showing a pending attachment row.
     pending_attachments: Rc<RefCell<BTreeSet<String>>>,
+    /// A close request is waiting for this window's pending saves to settle.
+    close_pending: Rc<Cell<bool>>,
+    /// Prevents the completion check from recursively flushing while it checks.
+    close_checking: Rc<Cell<bool>>,
+    /// The window handle captured by the close request, used only when the
+    /// close has to be completed after an asynchronous save.
+    close_handle: Rc<RefCell<Option<WindowHandle>>>,
 }
 
 impl Deref for FolioState {
@@ -847,7 +883,25 @@ impl FolioState {
         Self::new_with_clock(source, snapshot, Rc::new(local_today))
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_runner(
+        source: Rc<dyn WikiSource>,
+        snapshot: bool,
+        runner: Rc<dyn SaveRunner>,
+    ) -> Self {
+        Self::new_with_clock_and_runner(source, snapshot, Rc::new(local_today), Some(runner))
+    }
+
     fn new_with_clock(source: Rc<dyn WikiSource>, snapshot: bool, clock: TodayClock) -> Self {
+        Self::new_with_clock_and_runner(source, snapshot, clock, None)
+    }
+
+    fn new_with_clock_and_runner(
+        source: Rc<dyn WikiSource>,
+        snapshot: bool,
+        clock: TodayClock,
+        runner: Option<Rc<dyn SaveRunner>>,
+    ) -> Self {
         let summaries = source.summaries();
         let frecency = source.frecency();
         let today = clock();
@@ -904,6 +958,15 @@ impl FolioState {
             Rc::new(RefCell::new(Box::new(move |id: &str, title: &str| {
                 manager.borrow_mut().open(id, title)
             })));
+        let save_runner: Rc<dyn SaveRunner> =
+            runner.unwrap_or_else(|| match source.save_transport() {
+                Some(transport) => Rc::new(crate::save_worker::ThreadedSaveRunner::new(
+                    transport,
+                    Duration::from_millis(AUTOSAVE_DELAY_MS),
+                    Duration::from_millis(MAX_RETRY_DELAY_MS),
+                )),
+                None => Rc::new(crate::save_worker::ImmediateSaveRunner::new(source.clone())),
+            });
         let core = Rc::new(FolioCore {
             source,
             snapshot,
@@ -925,6 +988,11 @@ impl FolioState {
             editor_opener,
             writes: Rc::new(RefCell::new(BTreeMap::new())),
             write_log: Rc::new(RefCell::new(WriteLog::default())),
+            save_runner,
+            pending_basis: Rc::new(RefCell::new(BTreeMap::new())),
+            next_basis_check: Cell::new(0),
+            save_pump_scheduled: Cell::new(false),
+            save_pump_active: Cell::new(false),
         });
         core.status.set(core.source.status());
         let state = Self::new_window_state_with_id(core, saved_first_id);
@@ -993,6 +1061,9 @@ impl FolioState {
             pending_fragment: Rc::new(RefCell::new(None)),
             pending_windows: Rc::new(RefCell::new(Vec::new())),
             pending_attachments: Rc::new(RefCell::new(BTreeSet::new())),
+            close_pending: Rc::new(Cell::new(false)),
+            close_checking: Rc::new(Cell::new(false)),
+            close_handle: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -1747,6 +1818,7 @@ impl FolioState {
     /// close and every background path never write over a conflict.
     fn save_document_inner(&self, id: &str, allow_conflicted: bool) {
         self.save_document_attempt(id, allow_conflicted, true);
+        self.pump_save_events();
     }
 
     fn save_document_attempt(&self, id: &str, allow_conflicted: bool, allow_basis_retry: bool) {
@@ -1760,15 +1832,17 @@ impl FolioState {
             return;
         }
         // A plan whose result is unknown is retried before any new body is
-        // sent. Its snapshot was fixed when it was created.
+        // sent. Its snapshot was fixed when it was created. A worker-owned plan
+        // must not be submitted twice while it is still running.
         if let Some(pending) = self.pending_write(id) {
-            self.send_plan(
-                id,
-                pending.plan,
-                pending.generation,
-                allow_conflicted,
-                allow_basis_retry,
-            );
+            if !pending.in_flight {
+                self.submit_plan(id, pending.plan, allow_conflicted, allow_basis_retry);
+            }
+            return;
+        }
+        if self.pending_basis(id) {
+            // A basis read is already deciding which token this Content can
+            // safely use. A second plan here would use the stale token.
             return;
         }
         let body = buffer.text.get_untracked();
@@ -1780,25 +1854,30 @@ impl FolioState {
         if allow_conflicted {
             // The explicit overwrite must use the node's current basis even
             // though its body differs from the local draft.
-            if !self.refresh_overwrite_basis(id) {
-                self.note_save_failure(id);
-                self.status.set(self.source.status());
-                return;
-            }
-        } else {
-            let needs_check =
-                buffer.basis_needs_check.get() || buffer.basis.borrow().edit_token.is_empty();
-            if needs_check {
-                match self.check_basis(id) {
-                    BasisOutcome::Proceed => {}
-                    BasisOutcome::AlreadyStored | BasisOutcome::Conflict => return,
-                    BasisOutcome::Unverified => {
-                        self.note_save_failure(id);
-                        self.status.set(self.source.status());
-                        return;
-                    }
-                }
-            }
+            self.submit_basis(id, BasisIntent::Overwrite);
+            return;
+        }
+        let needs_check =
+            buffer.basis_needs_check.get() || buffer.basis.borrow().edit_token.is_empty();
+        if needs_check {
+            self.submit_basis(id, BasisIntent::BeforePlan);
+            return;
+        }
+        self.start_plan(id, allow_conflicted, allow_basis_retry);
+    }
+
+    /// Builds and submits a plan from an already verified basis. This is also
+    /// the resume point after a basis request, so an overwrite never asks for
+    /// the same basis again in a loop.
+    fn start_plan(&self, id: &str, allow_conflicted: bool, allow_basis_retry: bool) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        let body = buffer.text.get_untracked();
+        if *buffer.saved_body.borrow() == body && !allow_conflicted {
+            buffer.dirty.set(false);
+            buffer.save_error.set(None);
+            return;
         }
         let basis = buffer.basis.borrow().clone();
         if basis.edit_token.is_empty() {
@@ -1809,25 +1888,39 @@ impl FolioState {
         let operation = WriteOperation {
             id: id.to_owned(),
             basis,
-            body: buffer.text.get_untracked(),
+            body,
             revision: buffer.rev.get(),
         };
         let plan = WritePlan::new(vec![operation]);
         let generation = buffer.save_generation.get();
-        self.begin_write(id, &plan, generation);
-        self.send_plan(id, plan, generation, allow_conflicted, allow_basis_retry);
+        self.begin_write(id, &plan, generation, allow_conflicted, allow_basis_retry);
+        self.submit_plan(id, plan, allow_conflicted, allow_basis_retry);
     }
 
     fn pending_write(&self, id: &str) -> Option<PendingWrite> {
         self.writes.borrow().get(id).cloned()
     }
 
-    fn begin_write(&self, id: &str, plan: &WritePlan, generation: u64) {
+    fn pending_basis(&self, id: &str) -> bool {
+        self.pending_basis.borrow().contains_key(id)
+    }
+
+    fn begin_write(
+        &self,
+        id: &str,
+        plan: &WritePlan,
+        generation: u64,
+        allow_conflicted: bool,
+        allow_basis_retry: bool,
+    ) {
         self.writes.borrow_mut().insert(
             id.to_owned(),
             PendingWrite {
                 plan: plan.clone(),
                 generation,
+                in_flight: false,
+                allow_conflicted,
+                allow_basis_retry,
             },
         );
         if let Some(buffer) = self.buffer(id) {
@@ -1847,70 +1940,167 @@ impl FolioState {
         }
     }
 
-    fn send_plan(
+    fn submit_plan(
         &self,
         id: &str,
         plan: WritePlan,
-        generation: u64,
         allow_conflicted: bool,
         allow_basis_retry: bool,
     ) {
-        match self.source.save_plan(&plan) {
+        if let Some(pending) = self.writes.borrow_mut().get_mut(id) {
+            if pending.plan.request_id != plan.request_id {
+                return;
+            }
+            pending.in_flight = true;
+            pending.allow_conflicted = allow_conflicted;
+            pending.allow_basis_retry = allow_basis_retry;
+        }
+        self.save_runner.submit_plan(plan);
+        self.ensure_save_pump();
+    }
+
+    fn submit_basis(&self, id: &str, intent: BasisIntent) {
+        if self.pending_basis.borrow().contains_key(id) {
+            return;
+        }
+        let check_id = self.next_basis_check.get() + 1;
+        self.next_basis_check.set(check_id);
+        self.pending_basis
+            .borrow_mut()
+            .insert(id.to_owned(), PendingBasis { check_id, intent });
+        self.save_runner.submit_basis(id.to_owned(), check_id);
+        self.ensure_save_pump();
+    }
+
+    fn ensure_save_pump(&self) {
+        if self.save_pump_scheduled.get() {
+            return;
+        }
+        self.save_pump_scheduled.set(true);
+        let state = self.clone();
+        set_timeout(Duration::from_millis(20), move || {
+            state.save_pump_scheduled.set(false);
+            state.pump_save_events();
+        });
+    }
+
+    /// Drains every worker result on the UI thread. Tests call this directly so
+    /// no real-time wait is needed; production schedules it after each request.
+    pub(crate) fn pump_save_events(&self) {
+        if self.save_pump_active.replace(true) {
+            return;
+        }
+        while let Some(event) = self.save_runner.try_take() {
+            self.handle_save_event(event);
+        }
+        self.save_pump_active.set(false);
+        self.try_complete_pending_close();
+        if self.has_active_save_work() {
+            self.ensure_save_pump();
+        }
+    }
+
+    fn has_active_save_work(&self) -> bool {
+        self.writes
+            .borrow()
+            .values()
+            .any(|pending| pending.in_flight)
+            || !self.pending_basis.borrow().is_empty()
+    }
+
+    fn handle_save_event(&self, event: SaveEvent) {
+        match event {
+            SaveEvent::Plan { request_id, result } => self.handle_plan_event(&request_id, result),
+            SaveEvent::PlanRetry { request_id, error } => {
+                eprintln!("wiki-gui: save retry for {request_id}: {error}");
+                let Some((id, pending)) = self
+                    .writes
+                    .borrow()
+                    .iter()
+                    .find(|(_, pending)| pending.plan.request_id == request_id)
+                    .map(|(id, pending)| (id.clone(), pending.clone()))
+                else {
+                    return;
+                };
+                if let Some(operation) = pending.plan.operation(&id) {
+                    let identity = self.source.identity();
+                    self.write_log.borrow_mut().record_body(
+                        &identity,
+                        &id,
+                        &harmion_wiki_core::normalize_body(&operation.body),
+                    );
+                }
+                if let Some(buffer) = self.buffer(&id) {
+                    buffer.save_error.set(Some("保存できません".to_owned()));
+                }
+                self.status.set(self.source.status());
+            }
+            SaveEvent::Basis {
+                id,
+                check_id,
+                result,
+            } => self.handle_basis_event(&id, check_id, *result),
+        }
+    }
+
+    fn handle_plan_event(&self, request_id: &str, result: Result<WriteReceipt, SourceError>) {
+        let Some((id, pending)) = self
+            .writes
+            .borrow()
+            .iter()
+            .find(|(_, pending)| pending.plan.request_id == request_id)
+            .map(|(id, pending)| (id.clone(), pending.clone()))
+        else {
+            // A duplicate, stale, or already-recovered result must not apply
+            // twice or revive a buffer that was released while the worker ran.
+            return;
+        };
+        self.source.record_save_outcome(&pending.plan, &result);
+        match result {
             Ok(receipt) => {
-                self.apply_receipt(id, &plan, generation, receipt);
+                self.apply_receipt(&id, &pending.plan, pending.generation, receipt);
             }
             Err(error) => {
-                let identity = self.source.identity();
                 if error.is_unknown() {
-                    // The write may have landed. Keep the exact plan and its
-                    // body fingerprint so a recovered echo is not mistaken for
-                    // an external update.
-                    if let Some(operation) = plan.operation(id) {
+                    let identity = self.source.identity();
+                    if let Some(operation) = pending.plan.operation(&id) {
                         self.write_log.borrow_mut().record_body(
                             &identity,
-                            id,
+                            &id,
                             &harmion_wiki_core::normalize_body(&operation.body),
                         );
                     }
+                    if let Some(pending) = self.writes.borrow_mut().get_mut(&id) {
+                        pending.in_flight = false;
+                    }
                     eprintln!("wiki-gui: save outcome unknown for {id}: {error}");
-                    self.note_save_failure(id);
+                    self.note_save_failure(&id);
                     self.status.set(self.source.status());
                     return;
                 }
-                self.finish_write(&plan);
+                self.finish_write(&pending.plan);
                 if error.is_token_expired() {
                     eprintln!("wiki-gui: save token expired for {id}: {error}");
-                    let outcome = if allow_conflicted {
-                        if self.refresh_overwrite_basis(id) {
-                            BasisOutcome::Proceed
-                        } else {
-                            BasisOutcome::Unverified
-                        }
+                    let intent = if pending.allow_conflicted {
+                        BasisIntent::Overwrite
                     } else {
-                        self.check_basis(id)
-                    };
-                    match outcome {
-                        BasisOutcome::Proceed => {
-                            if allow_basis_retry {
-                                self.save_document_attempt(id, allow_conflicted, false);
-                            } else {
-                                self.note_save_failure(id);
-                            }
+                        BasisIntent::AfterExpired {
+                            allow_conflicted: pending.allow_conflicted,
+                            allow_basis_retry: pending.allow_basis_retry,
                         }
-                        BasisOutcome::AlreadyStored | BasisOutcome::Conflict => {}
-                        BasisOutcome::Unverified => self.note_save_failure(id),
-                    }
+                    };
+                    self.submit_basis(&id, intent);
                     self.status.set(self.source.status());
                     return;
                 }
                 if let Some(conflict) = error.conflict() {
                     eprintln!("wiki-gui: save conflict for {id}: {error}");
-                    self.note_conflict(id, conflict);
+                    self.note_conflict(&id, conflict);
                     self.status.set(self.source.status());
                     return;
                 }
                 eprintln!("wiki-gui: save failed for {id}: {error}");
-                self.note_save_failure(id);
+                self.note_save_failure(&id);
                 self.status.set(self.source.status());
             }
         }
@@ -1918,14 +2108,11 @@ impl FolioState {
 
     fn apply_receipt(&self, id: &str, plan: &WritePlan, generation: u64, receipt: WriteReceipt) {
         let Some(operation) = receipt.operation(id).cloned() else {
-            // A success without this operation is not enough to know the
-            // outcome. Keep the plan pending and recover it later.
+            if let Some(pending) = self.writes.borrow_mut().get_mut(id) {
+                pending.in_flight = false;
+            }
             self.note_save_failure(id);
             self.status.set(self.source.status());
-            return;
-        };
-        let Some(buffer) = self.buffer(id) else {
-            self.finish_write(plan);
             return;
         };
         let identity = self.source.identity();
@@ -1944,6 +2131,13 @@ impl FolioState {
                 }
             }
             self.finish_write(plan);
+            let Some(buffer) = self.buffer(id) else {
+                // The tab/window may close while the worker is still running.
+                // The receipt still updates the write log above and does not
+                // need a buffer to be safe.
+                self.status.set(self.source.status());
+                return;
+            };
             *buffer.basis.borrow_mut() = WriteBasis {
                 edit_token: operation.edit_token.clone(),
                 update_id: operation.update_id.clone(),
@@ -1976,9 +2170,6 @@ impl FolioState {
             self.status.set(self.source.status());
             self.release_buffer_if_unused(id);
         } else {
-            // The node accepted this write as a conflict candidate. The body
-            // may not be the selected normal value, so the draft stays and the
-            // conflict notice drives the explicit reload/overwrite choice.
             {
                 let mut log = self.write_log.borrow_mut();
                 log.record_version(&identity, id, &operation.update_id);
@@ -1987,6 +2178,10 @@ impl FolioState {
                 }
             }
             self.finish_write(plan);
+            let Some(buffer) = self.buffer(id) else {
+                self.status.set(self.source.status());
+                return;
+            };
             *buffer.basis.borrow_mut() = WriteBasis {
                 edit_token: operation.edit_token.clone(),
                 update_id: operation.update_id.clone(),
@@ -2000,37 +2195,94 @@ impl FolioState {
         }
     }
 
-    /// Checks a cached or expired basis against the source without replacing a
-    /// dirty draft. Only a body that equals the local draft is already stored;
-    /// another body that differs from the last committed one is a conflict.
-    fn check_basis(&self, id: &str) -> BasisOutcome {
-        let Some(buffer) = self.buffer(id) else {
-            return BasisOutcome::Unverified;
+    fn handle_basis_event(&self, id: &str, check_id: u64, result: Result<Workspace, String>) {
+        let Some(pending) = self.pending_basis.borrow().get(id).cloned() else {
+            return;
         };
-        let workspace = match self.source.fresh_workspace(id) {
+        if pending.check_id != check_id {
+            // A stale basis result cannot resume the current intent.
+            return;
+        }
+        self.pending_basis.borrow_mut().remove(id);
+        self.source.record_basis_result(id, &result);
+        let Some(buffer) = self.buffer(id) else {
+            self.status.set(self.source.status());
+            return;
+        };
+        let workspace = match result {
             Ok(workspace) => workspace,
             Err(error) => {
                 eprintln!("wiki-gui: basis read failed for {id}: {error}");
                 buffer.basis_needs_check.set(true);
-                return BasisOutcome::Unverified;
+                self.note_save_failure(id);
+                self.status.set(self.source.status());
+                return;
             }
         };
-        if self.source.status() != Source::Server {
-            buffer.basis_needs_check.set(true);
-            return BasisOutcome::Unverified;
+        match pending.intent {
+            BasisIntent::Overwrite => {
+                if !self.adopt_workspace_basis(id, &workspace) {
+                    buffer.basis_needs_check.set(true);
+                    self.note_save_failure(id);
+                    self.status.set(self.source.status());
+                    return;
+                }
+                self.start_plan(id, true, false);
+            }
+            BasisIntent::BeforePlan => match self.apply_basis_workspace(id, &workspace) {
+                BasisOutcome::Proceed => {
+                    self.start_plan(id, false, true);
+                }
+                BasisOutcome::AlreadyStored | BasisOutcome::Conflict => {}
+                BasisOutcome::Unverified => self.note_save_failure(id),
+            },
+            BasisIntent::AfterExpired {
+                allow_conflicted,
+                allow_basis_retry,
+            } => match self.apply_basis_workspace(id, &workspace) {
+                BasisOutcome::Proceed => {
+                    if allow_basis_retry {
+                        self.start_plan(id, allow_conflicted, false);
+                    } else {
+                        self.note_save_failure(id);
+                    }
+                }
+                BasisOutcome::AlreadyStored | BasisOutcome::Conflict => {}
+                BasisOutcome::Unverified => self.note_save_failure(id),
+            },
         }
-        let page = workspace.page;
-        if page.edit_token.is_empty() {
-            buffer.basis_needs_check.set(true);
-            return BasisOutcome::Unverified;
+        self.status.set(self.source.status());
+    }
+
+    fn adopt_workspace_basis(&self, id: &str, workspace: &Workspace) -> bool {
+        let Some(buffer) = self.buffer(id) else {
+            return false;
+        };
+        if workspace.page.edit_token.is_empty() {
+            return false;
         }
         *buffer.basis.borrow_mut() = WriteBasis {
-            edit_token: page.edit_token.clone(),
-            update_id: page.update_id.clone(),
-            body_update_id: page.body_update_id.clone(),
+            edit_token: workspace.page.edit_token.clone(),
+            update_id: workspace.page.update_id.clone(),
+            body_update_id: workspace.page.body_update_id.clone(),
         };
         buffer.basis_needs_check.set(false);
-        buffer.rev.set(page.rev);
+        buffer.rev.set(workspace.page.rev);
+        true
+    }
+
+    /// Applies a live workspace read to the basis and decides whether the
+    /// local draft can be sent without overwriting an external change. The
+    /// dirty draft itself is never replaced here.
+    fn apply_basis_workspace(&self, id: &str, workspace: &Workspace) -> BasisOutcome {
+        let Some(buffer) = self.buffer(id) else {
+            return BasisOutcome::Unverified;
+        };
+        if !self.adopt_workspace_basis(id, workspace) {
+            buffer.basis_needs_check.set(true);
+            return BasisOutcome::Unverified;
+        }
+        let page = &workspace.page;
         let current = harmion_wiki_core::normalize_body(&buffer.text.get_untracked());
         let remote_body = harmion_wiki_core::normalize_body(&page.body);
         if remote_body == current {
@@ -2038,7 +2290,7 @@ impl FolioState {
             buffer.dirty.set(false);
             buffer.save_error.set(None);
             buffer.conflict.set(None);
-            self.update_summary_from_page(id, &page);
+            self.update_summary_from_page(id, page);
             self.embed_revs
                 .update(|revs| revs.insert(id.to_owned(), page.rev));
             return BasisOutcome::AlreadyStored;
@@ -2055,36 +2307,6 @@ impl FolioState {
             return BasisOutcome::Conflict;
         }
         BasisOutcome::Proceed
-    }
-
-    /// Fetches the current basis for an explicit overwrite. Unlike check_basis
-    /// this deliberately ignores a differing remote body: the user chose the
-    /// local draft.
-    fn refresh_overwrite_basis(&self, id: &str) -> bool {
-        let Some(buffer) = self.buffer(id) else {
-            return false;
-        };
-        match self.source.fresh_workspace(id) {
-            Ok(workspace) if !workspace.page.edit_token.is_empty() => {
-                *buffer.basis.borrow_mut() = WriteBasis {
-                    edit_token: workspace.page.edit_token,
-                    update_id: workspace.page.update_id,
-                    body_update_id: workspace.page.body_update_id,
-                };
-                buffer.basis_needs_check.set(false);
-                buffer.rev.set(workspace.page.rev);
-                true
-            }
-            Ok(_) => {
-                buffer.basis_needs_check.set(true);
-                false
-            }
-            Err(error) => {
-                eprintln!("wiki-gui: overwrite basis read failed for {id}: {error}");
-                buffer.basis_needs_check.set(true);
-                false
-            }
-        }
     }
 
     fn note_save_failure(&self, id: &str) {
@@ -2572,6 +2794,9 @@ impl FolioState {
     /// (the same rule as `on_close_request`'s flush). Buffers still reachable
     /// from another window keep their shared `DocumentBuffer`.
     fn close_window(&self) -> bool {
+        if self.close_pending.get() {
+            return false;
+        }
         let is_last = self.windows.borrow().len() <= 1;
         // Closing one of several windows flushes only this window's tabs and
         // their embeds. Closing the last window ends the process (the runner
@@ -2583,8 +2808,76 @@ impl FolioState {
             self.flush_window_tabs()
         };
         if !flushed {
+            if self.save_runner.is_async() && self.has_pending_reachable(is_last) {
+                // Do not wait on the UI thread. The worker result will call
+                // try_complete_pending_close after it has been applied.
+                self.close_pending.set(true);
+                self.ensure_save_pump();
+            }
             return false;
         }
+        self.finish_window_close(is_last);
+        true
+    }
+
+    fn has_pending_reachable(&self, is_last: bool) -> bool {
+        let ids: BTreeSet<String> = if is_last {
+            self.buffers.borrow().keys().cloned().collect()
+        } else {
+            let roots = self
+                .tabs
+                .get_untracked()
+                .into_iter()
+                .filter(|tab| tab.id != HOME_TAB_ID)
+                .map(|tab| tab.id);
+            self.reachable_buffers(roots)
+        };
+        ids.iter().any(|id| {
+            self.writes
+                .borrow()
+                .get(id)
+                .is_some_and(|pending| pending.in_flight)
+                || self.pending_basis.borrow().contains_key(id)
+        })
+    }
+
+    /// Called after save events are applied. A pending close can only finish
+    /// once every reachable save is clean; a definitive failure clears the
+    /// pending close and leaves the window open.
+    fn try_complete_pending_close(&self) {
+        if !self.close_pending.get() || self.close_checking.replace(true) {
+            return;
+        }
+        let is_last = self.windows.borrow().len() <= 1;
+        if self.has_pending_reachable(is_last) {
+            // A basis read or a worker retry is still active. Starting another
+            // plan here would race it.
+            self.ensure_save_pump();
+            self.close_checking.set(false);
+            return;
+        }
+        let flushed = if is_last {
+            self.flush_all()
+        } else {
+            self.flush_window_tabs()
+        };
+        if flushed {
+            self.close_pending.set(false);
+            let handle = self.close_handle.borrow_mut().take();
+            self.finish_window_close(is_last);
+            if let Some(handle) = handle {
+                handle.close();
+            }
+        } else if self.has_pending_reachable(is_last) {
+            self.ensure_save_pump();
+        } else {
+            // The save failed or conflicted: keep the window open.
+            self.close_pending.set(false);
+        }
+        self.close_checking.set(false);
+    }
+
+    fn finish_window_close(&self, is_last: bool) {
         let tabs = self.tabs.get_untracked();
         let fallback = (
             tabs.iter().map(session_tab).collect::<Vec<_>>(),
@@ -2613,7 +2906,6 @@ impl FolioState {
         } else {
             self.persist_session();
         }
-        true
     }
 
     fn open_in_new_window_with_fragment(
@@ -4686,10 +4978,14 @@ pub(crate) fn layout(state: &FolioState) -> Div {
     let close_state = state.clone();
     on_close_request(move |request| {
         // Flush this window's dirty documents and discard only its ViewState.
-        // If any save fails the window stays open and that document's error is
-        // shown.
+        // If a save is still pending the window is kept open and the close is
+        // completed after the worker result is applied. A failed save keeps it
+        // open.
         if !close_state.close_window() {
             request.prevent();
+            if close_state.close_pending.get() {
+                *close_state.close_handle.borrow_mut() = Some(current_window());
+            }
         }
     });
     let root = div()
@@ -19440,5 +19736,298 @@ mod tests {
                 .iter()
                 .any(|(id, _, body)| id == "p1" && body == "draft")
         );
+    }
+
+    struct ManualRunner {
+        plans: RefCell<Vec<WritePlan>>,
+        bases: RefCell<Vec<(String, u64)>>,
+        events: RefCell<VecDeque<SaveEvent>>,
+        async_mode: bool,
+    }
+
+    impl ManualRunner {
+        fn new(async_mode: bool) -> Rc<Self> {
+            Rc::new(Self {
+                plans: RefCell::new(Vec::new()),
+                bases: RefCell::new(Vec::new()),
+                events: RefCell::new(VecDeque::new()),
+                async_mode,
+            })
+        }
+
+        fn push(&self, event: SaveEvent) {
+            self.events.borrow_mut().push_back(event);
+        }
+    }
+
+    impl SaveRunner for ManualRunner {
+        fn submit_plan(&self, plan: WritePlan) {
+            self.plans.borrow_mut().push(plan);
+        }
+
+        fn submit_basis(&self, id: String, check_id: u64) {
+            self.bases.borrow_mut().push((id, check_id));
+        }
+
+        fn try_take(&self) -> Option<SaveEvent> {
+            self.events.borrow_mut().pop_front()
+        }
+
+        fn is_async(&self) -> bool {
+            self.async_mode
+        }
+
+        fn wait_take(&self, _timeout: Duration) -> Option<SaveEvent> {
+            self.try_take()
+        }
+    }
+
+    fn saved_receipt(plan: &WritePlan, rev: u64, tag: &str) -> WriteReceipt {
+        WriteReceipt {
+            request_id: plan.request_id.clone(),
+            sequence: rev,
+            operations: plan
+                .operations
+                .iter()
+                .map(|operation| OperationReceipt {
+                    id: operation.id.clone(),
+                    status: WriteStatus::Saved,
+                    rev,
+                    update_id: format!("{tag}-{}:u{rev}", operation.id),
+                    body_update_id: Some(format!("{tag}-{}:u{rev}", operation.id)),
+                    edit_token: format!("{tag}-{}:t{rev}", operation.id),
+                    updated_at: rev as i64,
+                    conflicts: Vec::new(),
+                    conflicts_omitted: false,
+                    deletion_conflict: false,
+                    stored_body: Some(operation.body.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    fn edit_buffer(state: &FolioState, id: &str, text: &str) -> Rc<DocumentBuffer> {
+        if state.buffer(id).is_none_or(|buffer| !buffer.loaded.get()) {
+            let _ = state.ensure_buffer_loaded(id);
+        }
+        let buffer = state.buffer_for(id);
+        buffer.text.set(text.to_owned());
+        state.on_buffer_change(id, text);
+        buffer
+    }
+
+    #[test]
+    fn channel_results_apply_out_of_order_and_duplicates_are_ignored() {
+        let source = FakeSource::new(&[("p1", "One", "first"), ("p2", "Two", "second")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source, true, runner.clone());
+        let p1 = edit_buffer(&state, "p1", "one");
+        let p2 = edit_buffer(&state, "p2", "two");
+        state.save_document("p1");
+        state.save_document("p2");
+        assert_eq!(runner.plans.borrow().len(), 2);
+        let plan1 = runner
+            .plans
+            .borrow()
+            .iter()
+            .find(|plan| plan.operations[0].id == "p1")
+            .cloned()
+            .unwrap();
+        let plan2 = runner
+            .plans
+            .borrow()
+            .iter()
+            .find(|plan| plan.operations[0].id == "p2")
+            .cloned()
+            .unwrap();
+
+        runner.push(SaveEvent::Plan {
+            request_id: plan2.request_id.clone(),
+            result: Ok(saved_receipt(&plan2, 2, "s")),
+        });
+        state.pump_save_events();
+        assert!(!p2.dirty.get());
+        assert!(p1.dirty.get(), "the slow Content is still independent");
+        assert!(runner.plans.borrow().len() == 2);
+
+        // The same result arriving again must be ignored after the pending
+        // plan was completed.
+        runner.push(SaveEvent::Plan {
+            request_id: plan2.request_id.clone(),
+            result: Ok(saved_receipt(&plan2, 2, "s")),
+        });
+        state.pump_save_events();
+        assert_eq!(runner.plans.borrow().len(), 2);
+        assert!(!p2.dirty.get());
+
+        runner.push(SaveEvent::Plan {
+            request_id: plan1.request_id.clone(),
+            result: Ok(saved_receipt(&plan1, 2, "s")),
+        });
+        state.pump_save_events();
+        assert!(!p1.dirty.get());
+        assert_eq!(p1.saved_body.borrow().as_str(), "one");
+    }
+
+    #[test]
+    fn input_while_a_worker_plan_is_pending_becomes_the_next_plan() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source, true, runner.clone());
+        let buffer = edit_buffer(&state, "p1", "one");
+        state.save_document("p1");
+        assert_eq!(runner.plans.borrow().len(), 1);
+        let first = runner.plans.borrow()[0].clone();
+        assert!(buffer.pending_write.borrow().is_some());
+
+        buffer.text.set("two".to_owned());
+        state.on_buffer_change("p1", "two");
+        state.save_document("p1");
+        assert_eq!(
+            runner.plans.borrow().len(),
+            1,
+            "a newer body cannot overtake the pending plan"
+        );
+        runner.push(SaveEvent::Plan {
+            request_id: first.request_id.clone(),
+            result: Ok(saved_receipt(&first, 2, "s")),
+        });
+        state.pump_save_events();
+        assert_eq!(buffer.text.get_untracked(), "two");
+        assert_eq!(buffer.saved_body.borrow().as_str(), "one");
+        assert!(buffer.dirty.get());
+
+        state.save_document("p1");
+        assert_eq!(runner.plans.borrow().len(), 2);
+        assert_ne!(runner.plans.borrow()[1].request_id, first.request_id);
+        assert_eq!(runner.plans.borrow()[1].operations[0].body, "two");
+        assert!(!buffer.conflict.get_untracked().is_some());
+    }
+
+    #[test]
+    fn a_worker_retry_keeps_the_plan_and_the_ui_stays_responsive() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source, true, runner.clone());
+        let buffer = edit_buffer(&state, "p1", "one");
+        state.save_document("p1");
+        let plan = runner.plans.borrow()[0].clone();
+        assert_eq!(runner.plans.borrow().len(), 1);
+
+        runner.push(SaveEvent::PlanRetry {
+            request_id: plan.request_id.clone(),
+            error: SourceError::plain("response lost"),
+        });
+        state.pump_save_events();
+        assert_eq!(
+            buffer.save_error.get_untracked().as_deref(),
+            Some("保存できません")
+        );
+        assert!(buffer.pending_write.borrow().is_some());
+        assert!(runner.plans.borrow().len() == 1);
+
+        buffer.text.set("two".to_owned());
+        state.on_buffer_change("p1", "two");
+        state.save_document("p1");
+        assert_eq!(runner.plans.borrow().len(), 1);
+
+        runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Ok(saved_receipt(&plan, 2, "s")),
+        });
+        state.pump_save_events();
+        assert_eq!(buffer.text.get_untracked(), "two");
+        assert!(buffer.dirty.get());
+        assert!(buffer.pending_write.borrow().is_none());
+        state.save_document("p1");
+        assert_eq!(runner.plans.borrow().len(), 2);
+        assert_eq!(runner.plans.borrow()[1].operations[0].body, "two");
+    }
+
+    #[test]
+    fn closing_a_window_waits_for_a_worker_result_and_leaves_the_other_window() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let runner = ManualRunner::new(true);
+        let state1 = FolioState::new_with_runner(source, true, runner.clone());
+        let state2 = state1.window_opening("p1", "One", "page");
+        let buffer = edit_buffer(&state1, "p1", "draft");
+        assert!(!state1.close_window());
+        assert!(state1.close_pending.get());
+        assert!(state1.windows.borrow().len() == 2, "the window stayed open");
+        let plan = runner.plans.borrow()[0].clone();
+
+        runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Ok(saved_receipt(&plan, 2, "s")),
+        });
+        state1.pump_save_events();
+        assert!(!state1.close_pending.get());
+        assert_eq!(state1.windows.borrow().len(), 1);
+        assert!(!buffer.dirty.get());
+        assert!(
+            state2.buffer("p1").is_some(),
+            "the other window keeps the shared buffer"
+        );
+    }
+
+    #[test]
+    fn a_failed_save_does_not_close_a_pending_window() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source, true, runner.clone());
+        let _buffer = edit_buffer(&state, "p1", "draft");
+        assert!(!state.close_window());
+        let plan = runner.plans.borrow()[0].clone();
+        runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Err(SourceError::from_rpc_error(&json!({
+                "code": 409,
+                "message": "revision conflict",
+                "data": {
+                    "type": "revision_conflict",
+                    "id": "p1",
+                    "current_rev": 2,
+                    "fields": [{"field": {"type": "body"}}],
+                }
+            }))),
+        });
+        state.pump_save_events();
+        assert!(!state.close_pending.get());
+        assert_eq!(state.windows.borrow().len(), 1);
+        assert!(state.buffer("p1").is_some());
+    }
+
+    #[test]
+    fn a_result_for_a_released_buffer_still_updates_the_write_log() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source, true, runner.clone());
+        let _buffer = edit_buffer(&state, "p1", "draft");
+        state.save_document("p1");
+        let plan = runner.plans.borrow()[0].clone();
+        let view_id = state
+            .find_tab("p1")
+            .map(|index| state.tabs.get_untracked()[index].view_id.clone())
+            .expect("the tab exists");
+        state.tabs.update(|tabs| {
+            tabs.retain(|tab| tab.id != "p1");
+        });
+        state.discard_view(&view_id);
+        state.buffers.borrow_mut().remove("p1");
+        let receipt = saved_receipt(&plan, 2, "s");
+        let update_id = receipt.operations[0].update_id.clone();
+        runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Ok(receipt),
+        });
+        state.pump_save_events();
+        let identity = state.source.identity();
+        assert!(state.write_log.borrow().is_own_version(
+            &identity,
+            "p1",
+            &update_id,
+            Some(&update_id),
+        ));
+        assert!(state.writes.borrow().is_empty());
     }
 }

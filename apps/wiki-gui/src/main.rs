@@ -15,6 +15,7 @@ mod folio_cards;
 mod folio_theme;
 mod icons;
 mod neovide;
+mod save_worker;
 mod source;
 mod syntax;
 mod ui;

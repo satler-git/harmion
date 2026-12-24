@@ -46,6 +46,10 @@ pub(crate) struct WritePlan {
 pub(crate) struct PendingWrite {
     pub(crate) plan: WritePlan,
     pub(crate) generation: u64,
+    /// The worker currently owns this plan (including its internal retries).
+    pub(crate) in_flight: bool,
+    pub(crate) allow_conflicted: bool,
+    pub(crate) allow_basis_retry: bool,
 }
 
 impl WritePlan {

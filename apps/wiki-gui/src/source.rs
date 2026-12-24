@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::save_worker::SaveTransport;
 
 use crate::write::{WritePlan, WriteReceipt, WriteStatus};
 use harmion_wiki_core::normalize_body;
@@ -823,6 +826,15 @@ pub(crate) trait WikiSource {
     /// whose outcome is unknown is not retried by the source; the coordinator
     /// must resend the same plan.
     fn save_plan(&self, plan: &WritePlan) -> Result<WriteReceipt, SourceError>;
+    /// A Send transport used by the production save worker. Sources without one
+    /// (the in-process test fake) run through the immediate test runner.
+    fn save_transport(&self) -> Option<Arc<dyn SaveTransport>> {
+        None
+    }
+    /// Records a completed worker result on the source's cache/connection
+    /// state. The result itself is applied to the buffers on the UI thread.
+    fn record_save_outcome(&self, _plan: &WritePlan, _result: &Result<WriteReceipt, SourceError>) {}
+    fn record_basis_result(&self, _id: &str, _result: &Result<Workspace, String>) {}
     fn create_page(&self, title: &str, body: &str) -> Result<Content, String>;
     /// Stores an attachment original and returns its `kind=attachment` Content.
     fn attachment_put(&self, name: &str, media_type: &str, bytes: &[u8])
@@ -867,6 +879,100 @@ pub(crate) struct LocalSource {
     attachment_clock: Cell<u64>,
     socket: String,
     status: Cell<Source>,
+}
+
+/// Pure save RPC used by both the in-process source and the worker transport.
+/// It never touches the source's RefCell cache or status.
+pub(crate) fn send_save_plan_at(
+    socket: &str,
+    plan: &WritePlan,
+) -> Result<WriteReceipt, SourceError> {
+    let value = if plan.operations.len() == 1 {
+        let operation = &plan.operations[0];
+        rpc_detailed_at(
+            socket,
+            "save",
+            json!({
+                "request_id": plan.request_id,
+                "id": operation.id,
+                "edit_token": operation.basis.edit_token,
+                "body": operation.body,
+            }),
+        )
+    } else {
+        rpc_detailed_at(
+            socket,
+            "save_batch",
+            json!({
+                "request_id": plan.request_id,
+                "operations": plan.operations.iter().map(|operation| json!({
+                    "id": operation.id,
+                    "edit_token": operation.basis.edit_token,
+                    "body": operation.body,
+                })).collect::<Vec<_>>(),
+            }),
+        )
+    };
+    let value = match value {
+        Ok(value) => value,
+        Err(failure) => {
+            let has_conflict = failure.conflict.is_some();
+            let kind = if failure.affects_status || failure.code.is_some_and(|code| code >= 500) {
+                WriteFailureKind::Unknown
+            } else if has_conflict {
+                WriteFailureKind::Conflict
+            } else if failure.code == Some(410) {
+                WriteFailureKind::TokenExpired
+            } else {
+                WriteFailureKind::Rejected
+            };
+            return Err(SourceError {
+                message: failure.message,
+                conflict: failure.conflict,
+                kind,
+            });
+        }
+    };
+    let mut receipt: WriteReceipt = serde_json::from_value(value).map_err(|error| SourceError {
+        message: format!("save の受領結果を解釈できません: {error}"),
+        conflict: None,
+        kind: WriteFailureKind::Unknown,
+    })?;
+    for operation in &plan.operations {
+        if let Some(result) = receipt.operation_mut(&operation.id)
+            && result.status == WriteStatus::Saved
+        {
+            result.stored_body = Some(normalize_body(&operation.body));
+        }
+    }
+    Ok(receipt)
+}
+
+fn fetch_workspace_at(socket: &str, id: &str) -> Result<Workspace, String> {
+    let value = rpc_detailed_at(socket, "workspace", json!({ "id": id }))
+        .map_err(|failure| failure.message)?;
+    serde_json::from_value(value).map_err(|error| format!("workspace の解釈に失敗: {error}"))
+}
+
+/// Send-capable transport for the production save worker.
+pub(crate) struct RpcSaveTransport {
+    socket: String,
+}
+
+impl RpcSaveTransport {
+    pub(crate) fn new(socket: String) -> Self {
+        Self { socket }
+    }
+}
+
+impl SaveTransport for RpcSaveTransport {
+    fn save_plan(&self, plan: &WritePlan) -> Result<WriteReceipt, SourceError> {
+        send_save_plan_at(&self.socket, plan)
+    }
+
+    fn fresh_workspace(&self, id: &str) -> Result<Workspace, String> {
+        fetch_workspace_at(&self.socket, id)
+    }
 }
 
 impl LocalSource {
@@ -1123,7 +1229,9 @@ impl WikiSource for LocalSource {
     }
 
     fn fresh_workspace(&self, id: &str) -> Result<Workspace, String> {
-        self.workspace_rpc(id)
+        let result = fetch_workspace_at(&self.socket, id);
+        self.record_basis_result(id, &result);
+        result
     }
 
     fn workspace(&self, id: &str) -> Result<Workspace, String> {
@@ -1173,72 +1281,43 @@ impl WikiSource for LocalSource {
     }
 
     fn save_plan(&self, plan: &WritePlan) -> Result<WriteReceipt, SourceError> {
-        let value = if plan.operations.len() == 1 {
-            let operation = &plan.operations[0];
-            rpc_detailed_at(
-                &self.socket,
-                "save",
-                json!({
-                    "request_id": plan.request_id,
-                    "id": operation.id,
-                    "edit_token": operation.basis.edit_token,
-                    "body": operation.body,
-                }),
-            )
-        } else {
-            rpc_detailed_at(
-                &self.socket,
-                "save_batch",
-                json!({
-                    "request_id": plan.request_id,
-                    "operations": plan.operations.iter().map(|operation| json!({
-                        "id": operation.id,
-                        "edit_token": operation.basis.edit_token,
-                        "body": operation.body,
-                    })).collect::<Vec<_>>(),
-                }),
-            )
-        };
-        let value = match value {
-            Ok(value) => value,
-            Err(failure) => {
-                let message = self.note_rpc_failure(&failure, "save に失敗しました");
-                let has_conflict = failure.conflict.is_some();
-                return Err(SourceError {
-                    message,
-                    conflict: failure.conflict,
-                    kind: if failure.affects_status || failure.code.is_some_and(|code| code >= 500)
-                    {
-                        WriteFailureKind::Unknown
-                    } else if has_conflict {
-                        WriteFailureKind::Conflict
-                    } else if failure.code == Some(410) {
-                        WriteFailureKind::TokenExpired
-                    } else {
-                        WriteFailureKind::Rejected
-                    },
-                });
+        let result = send_save_plan_at(&self.socket, plan);
+        self.record_save_outcome(plan, &result);
+        result
+    }
+
+    fn save_transport(&self) -> Option<Arc<dyn SaveTransport>> {
+        Some(Arc::new(RpcSaveTransport::new(self.socket.clone())))
+    }
+
+    fn record_save_outcome(&self, plan: &WritePlan, result: &Result<WriteReceipt, SourceError>) {
+        match result {
+            Ok(receipt) => {
+                self.mark_connected();
+                self.remember_receipt(plan, receipt);
             }
-        };
-        self.mark_connected();
-        let mut receipt: WriteReceipt = serde_json::from_value(value).map_err(|error| {
-            let message = format!("save の受領結果を解釈できません: {error}");
-            self.note_failure(&message);
-            SourceError {
-                message,
-                conflict: None,
-                kind: WriteFailureKind::Unknown,
-            }
-        })?;
-        for operation in &plan.operations {
-            if let Some(result) = receipt.operation_mut(&operation.id)
-                && result.status == WriteStatus::Saved
-            {
-                result.stored_body = Some(normalize_body(&operation.body));
-            }
+            Err(error) if error.is_unknown() => self.note_failure(&error.to_string()),
+            Err(_) => self.mark_connected(),
         }
-        self.remember_receipt(plan, &receipt);
-        Ok(receipt)
+    }
+
+    fn record_basis_result(&self, id: &str, result: &Result<Workspace, String>) {
+        match result {
+            Ok(workspace) => {
+                self.mark_connected();
+                let (outgoing, backlinks) = link_counts(&workspace.links);
+                let mut cache = self.cache.borrow_mut();
+                if let Some(summary) = cache.summaries.iter_mut().find(|summary| summary.id == id) {
+                    summary.outgoing_count = Some(outgoing);
+                    summary.backlinks_count = Some(backlinks);
+                }
+                cache.workspaces.insert(id.to_owned(), workspace.clone());
+                if let Err(error) = write_cache(&cache) {
+                    eprintln!("wiki-gui: cache write failed: {error}");
+                }
+            }
+            Err(error) => self.note_failure(error),
+        }
     }
 
     fn create_page(&self, title: &str, body: &str) -> Result<Content, String> {
