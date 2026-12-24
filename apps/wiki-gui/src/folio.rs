@@ -2297,19 +2297,35 @@ impl FolioState {
         cursor: &str,
         persist: bool,
     ) {
-        let checkpoint = {
+        {
             let mut guard = self.subscription_checkpoint.borrow_mut();
             let checkpoint = guard.get_or_insert_with(SubscriptionCheckpoint::default);
             if let Some(subscription) = subscription {
                 checkpoint.subscription = subscription.to_owned();
             }
             checkpoint.cursor = cursor.to_owned();
-            checkpoint.clone()
-        };
-        if persist {
-            self.source
-                .store_subscription_checkpoint(&self.subscription_condition, Some(checkpoint));
         }
+        if persist {
+            self.persist_subscription_checkpoint_if_settled();
+        }
+    }
+
+    /// Stores the current cursor only once every notification it covers has
+    /// been applied. A deferred change (pending save or IME composition) is
+    /// not applied yet; a cursor saved past it would never be re-delivered
+    /// after a restart.
+    fn persist_subscription_checkpoint_if_settled(&self) {
+        if self.subscription_snapshot.borrow().is_some()
+            || !self.subscription_deferred.borrow().is_empty()
+            || !self.subscription_preedit.borrow().is_empty()
+        {
+            return;
+        }
+        let Some(checkpoint) = self.subscription_checkpoint.borrow().clone() else {
+            return;
+        };
+        self.source
+            .store_subscription_checkpoint(&self.subscription_condition, Some(checkpoint));
     }
 
     fn clear_subscription_checkpoint(&self) {
@@ -2800,6 +2816,8 @@ impl FolioState {
         let id = id.to_owned();
         set_timeout(Duration::from_millis(PREEDIT_SETTLE_MS), move || {
             let Some(buffer) = state.buffer(&id) else {
+                state.subscription_preedit.borrow_mut().remove(&id);
+                state.persist_subscription_checkpoint_if_settled();
                 return;
             };
             if buffer.in_preedit() {
@@ -2810,6 +2828,7 @@ impl FolioState {
             if let Some(pending) = pending {
                 state.apply_deferred_subscription(pending);
             }
+            state.persist_subscription_checkpoint_if_settled();
         });
     }
 
@@ -2821,6 +2840,7 @@ impl FolioState {
         if let Some(deferred) = deferred {
             self.apply_deferred_subscription(deferred);
         }
+        self.persist_subscription_checkpoint_if_settled();
     }
 
     fn apply_deferred_subscription(&self, deferred: DeferredSubscription) {
@@ -21330,6 +21350,66 @@ mod tests {
             "the other writer's title update must not be mistaken for an own echo"
         );
         assert_eq!(buffer.title_draft.get_untracked(), "Renamed");
+    }
+
+    #[test]
+    fn a_change_deferred_for_a_pending_save_keeps_the_persisted_cursor_behind() {
+        let source = FakeSource::new(&[("p1", "One", "old")]);
+        let save_runner = ManualRunner::new(true);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state = FolioState::new_with_runners(
+            source.clone(),
+            true,
+            save_runner.clone(),
+            sub_runner.clone(),
+        );
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        assert_eq!(
+            source
+                .subscription_checkpoint("wiki")
+                .map(|checkpoint| checkpoint.cursor)
+                .as_deref(),
+            Some("c1")
+        );
+
+        let buffer = edit_buffer(&state, "p1", "draft");
+        state.save_document("p1");
+        let plan = save_runner.plans.borrow()[0].clone();
+        let base = fake_content(&source, "p1");
+        let external = sub_variant(&base, "remote\n", "One", 2, "ext");
+        push_changes(
+            &sub_runner,
+            2,
+            vec![sub_change(&external)],
+            vec![Summary::from(&external)],
+        );
+        state.pump_subscription_events();
+        assert_eq!(buffer.text.get_untracked(), "draft");
+        assert_eq!(
+            source
+                .subscription_checkpoint("wiki")
+                .map(|checkpoint| checkpoint.cursor)
+                .as_deref(),
+            Some("c1"),
+            "a change held for a pending save is not applied and must not be persisted past"
+        );
+
+        let receipt = saved_receipt(&plan, 3, "s");
+        save_runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Ok(receipt),
+        });
+        state.pump_save_events();
+        assert_eq!(buffer.saved_body.borrow().as_str(), "draft");
+        assert_eq!(
+            source
+                .subscription_checkpoint("wiki")
+                .map(|checkpoint| checkpoint.cursor)
+                .as_deref(),
+            Some("c2"),
+            "once the deferred change is superseded, the cursor catches up"
+        );
     }
 
     #[test]
