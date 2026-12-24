@@ -18,6 +18,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 time = { workspace = true, features = ["local-offset"] }
+tree-sitter.workspace = true
+tree-sitter-ledger.workspace = true
 
 [lints]
 workspace = true

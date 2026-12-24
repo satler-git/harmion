@@ -17,10 +17,10 @@
 | D-56 | 埋め込みの下端は**1px の閉じ線**（空帯を作らない）。折りたたみは上キャップ左端のトグルに一本化。ラベルは snippet の形式・言語のみ。**深さ上限は警告をやめ、通常のリンクへフォールバック**する |
 | D-57 | 添付画像は本文に**インライン**（幅広はブレイクアウト、クリックで全画面拡大、挿入は `Ctrl+V` とドラッグ＆ドロップ）。Interpreter の結果は埋め込みと同系統の静かな枠とし、**エラーも強調しない** |
 | D-58 | 書式は**ツールバーを持たず auto-surround**（選択中に `*` `` ` `` `[` を入力すると記号で囲む）。同名リンクの候補はページ名を出さず、**作成が古い順**（同時刻は Content ID 昇順）に並べる |
-| D-59 | 配色は **OKLCH ベースの低彩度ダーク**（21トークン、本文と主要 UI は AA 4.5:1 以上）。フォントは本文が IBM Plex Sans JP、コードが Monaspace Argon |
+| D-59 | 配色は **OKLCH ベースの低彩度ダーク**（UI 17 トークン＋独立したコード用 `SyntaxPalette` 18 トークン、本文と主要 UI・コードは AA 4.5:1 以上）。フォントは本文が IBM Plex Sans JP、コードが Monaspace Argon |
 | D-60 | アクセシビリティ（AT-SPI ブリッジ）は当面対象外。`wiki/workspace`（要件 §16 の Q18）は採らない |
 
-実装メモ（2026-12-24、旧シェル削除）: `wiki-gui` はフラグなしで Folio シェルを起動する。旧シェル選択用の互換フラグは 2026-12-24 に削除した。旧シェル専用モジュール（`runtime` / `shell` / `workspace_view` / `sidebar` / `inspector` / `palette` / `shelf` / `outline` / `overlays` / `toolbar` / `state_ops` / `markdown` / `markdown_render` / `text`）と旧シェル用ヘルパー・旧アイコン・`app_theme()`・`display()` を削除した。外部 Neovim 連携の `neovide.rs`、LSP、`apps/wiki/nvim` は維持し、`anti-webui` の `code` フィーチャーは `apps/wiki-gui/src/syntax.rs` の `CodeHighlighter` 参照境界として残す。
+実装メモ（2026-12-24、旧シェル削除）: `wiki-gui` はフラグなしで Folio シェルを起動する。旧シェル選択用の互換フラグは 2026-12-24 に削除した。旧シェル専用モジュール（`runtime` / `shell` / `workspace_view` / `sidebar` / `inspector` / `palette` / `shelf` / `outline` / `overlays` / `toolbar` / `state_ops` / `markdown` / `markdown_render` / `text`）と旧シェル用ヘルパー・旧アイコン・`app_theme()`・`display()` を削除した。外部 Neovim 連携の `neovide.rs`、LSP、`apps/wiki/nvim` は維持する。`anti-webui` の `code` フィーチャーを使い、`apps/wiki-gui/src/syntax.rs` で Tree-sitter ハイライト（`CodeHighlighter`、`SyntaxPalette`、`tree-sitter-ledger`）を実装し、旧 `highlight.rs` は削除した。
 
 実装メモ（2026-12-24、外部 Neovim 副経路）: D-51 の任意の副経路として、`Ctrl+K` のパレットに「Neovim で開く」を追加した。空入力では出さず、`neovim` / `nvim` / `neovide` / `ネオビム` / `ネオヴィム` の完全一致検索で、ホームタブ以外のアクティブページがあるときだけコマンド行を出す。実行時にタイトル下書き・本文・編集可能な埋め込みを flush し、成功後に `neovide::Manager` の既存起動／接続経路で `ContentId` を開いてパレットを閉じる。保存失敗は「保存できません」、起動失敗は「エディタを開けません」をパレット内に出して閉じない。外部 Neovim の保存取り込みは `Ctrl+R` など既存の再読込に限り、常時ポーリング・双方向フォーカス同期は入れない。
 
@@ -38,7 +38,7 @@
 - AT-SPI ブリッジが無い（D-60 で当面対象外）。
 - 見出しアンカーが private。目次や見出し連動は自前で分割する。
 - メディアクエリと Grid レイアウトが無い（幅の分岐は `on_resized` と signal、格子は flex の入れ子で組む）。
-- フレームワークはテーマの一括トークンを持たない。アプリ側の [folio_theme.rs](../../../apps/wiki-gui/src/folio_theme.rs) が 21 トークンと `Theme` の対応を持つ（D-59）。
+- フレームワークはテーマの一括トークンを持たない。アプリ側の [folio_theme.rs](../../../apps/wiki-gui/src/folio_theme.rs) が UI 17 トークンと `Theme` の対応を持つ（D-59）。コード用は `syntax.rs` の独立した `SyntaxPalette` 18 トークン。
 
 ## 3. ウィンドウとタブ
 
@@ -110,7 +110,7 @@
 - preedit 中の外部更新・reload は `pending_workspace` に保留し、50ms の settle タイマーで終了を待って install する。最大約50ms遅延する。install 時は dirty／`save_generation` を確認し、保留中の編集があれば破棄して上書きしない。`on_buffer_change` で `pending_workspace` を無効化する。
 - 外部更新・競合リロードのクリーン install は `EditorData::clear_history` を直接呼んで Undo 履歴をクリアする。`Ctrl+R` の `refresh_summaries` は rev が異なる clean・非 preedit・非 conflict の開きタブ本文を workspace から install する（dirty は保持し、rev 一致時は余分な RPC を呼ばない）。`flush_all` は全 buffers を対象にし、pin された dirty／競合も保存して失敗で close を prevent する（clean な conflicted は従来どおり閉じられる）。`save_active` / `close_tab` / `flush_all` は未確定の `title_draft` を commit してから flush する。
 - 表は角丸 10px でクリップし、外枠 1px `hairline`、列（セル）間の縦罫線 1px `hairline` を引く。ヘッダ行のみ `surface-raised` の面＋SemiBold、本文行は面を持たない（背景色なし）。セルは 13px `text-muted`（フォーカス中は `text`）。解決済みリンクは `accent`・下線なし、未作成リンクは `missing` 色＋下線（AntiWebUI の `LineLook` は bool underline のみで破線を持たないため実線で代替）。本文タイポグラフィは §4 の実装メモのとおり。
-- コードのハイライトは `fn` を `text-muted`、`hledger::parse` のようなモジュールパス付き呼び出しを `accent` にする。コードブロックのコピーアイコンは常時表示する。
+- コードのハイライトは `syntax.rs` の独立した `SyntaxPalette` と anti-webui-code の `CodeHighlighter`（Tree-sitter）で行う。組み込み14言語（rust / c / cpp / python / javascript / typescript / tsx / json / toml / yaml / markdown / html / css / bash / go）と `tree-sitter-ledger` による ledger / hledger に対応し、コードフェンスはブロック全体をパースする（複数行コメント・複数行文字列も正しく着色する）。背景は `code-bg`。`fn` を `text-muted` にする旧モック規則は廃止し、キーワード・型・関数・文字列・数値・定数・コメント・変数・プロパティ・演算子/句読点・属性/マクロを色で区別する。プレビューは行範囲を `dyn_view` で描き、文法の初回コンパイル完了後に再描画する。編集中のコードフェンスも `LineLook` で同じ色を使う。コードブロックのコピーアイコンは常時表示する。
 - タスクのチェックボックスは本文との間隔を 10px にした。入れ子リストのインデントはレベルごとに固定 33px とし、プロポーショナル本文フォントでも揃える。インデントガイドの x は親マーカーの5pxドット中心に合わせる（`anchor = indent_bytes - 1` を2バイト=1レベルとして `depth = anchor / 2`、`x = depth * 33 + 9`）。実線・破線の両ガイドを同じ列に載せ、行高全体をカバーして隣接行で連続させる（旧「スペース幅×インデントバイト列」の方式は廃止）。
 - 箇条書きガター・折りたたみ・タスクリスト・インデントガイドは、Android の規則を `crates/wiki-core/src/list_controls.rs` に移して Desktop と共有する（[記録](../../records/2026-12-22-folio-desktop-list-controls.md)）。非アクティブ行は箇条書きを 18px 枠内 5px ドット、タスクを 16px チェックボックス（完了は `accent` 面＋チェック＋本文取り消し線）で描き、カーソル行はソース記号を淡色のまま残す。チェックボックス／左ガターのシェブロンはクリックで編集・fold（1回の undo、キャレット保持）、`Ctrl+Enter` はキャレット行のタスク切替。隠れた行は高さ0に畳み、折りたたみ行末に控えめな「 …」を非編集ウィジェットで出す。`↑`/`↓` は隠れ行をスキップし、キャレットが隠れ行へ入ると展開する。ガイドは実線 2px・破線 3px on/6px off、本文行高 15px×1.75 から導出して隣接行で連続させる。fold 位置は編集でずれたとき `TextEdit(start/old_end/new_end)` で写像してから `retain_folds` する（折りたたみ行より上の編集に追従）。fold はタブごとの ViewState（`FolioTab` の Signal、Undo 対象外・永続化なし・タブ遷移でリセット）。Code/Table/Embed 内の行にはガター・ガイドを出さず、そのブロックを跨ぐ fold を拒否する。残制限: 折り返し行は最初の視覚行のみ、PageUp/PageDown は隠れ行をスキップしない、Code/Table/Embed を子に含む項目は fold 不可、埋め込み内エディタは fold なし、ガイド x は2バイト=1レベルの近似（タブ/スペース混在でずれ得る）、ヒットエリアはチェック 16px / シェブロン 18×22px、省略記号は非編集ウィジェット。
 
@@ -130,7 +130,7 @@
   - 折りたたみシェブロンの背景は開閉状態で変えず、通常は透明・ホバー時のみ `surface-hover`（角丸6px）。
   - `⋯` メニューは「ページで開く」「リンク解除」の2項目（「編集」は置かない）。`elevated` 面に1px `hairline` 枠を付ける。
 - **深さ**: 2まで編集可、3は読み取り専用（折りたたみ可能）、**4以上は通常のリンクへフォールバック**する（控えめな `LINK` アイコンとアクセント下線）。フラグメント付き埋め込み・自己/循環埋め込みは読み取り専用。
-- **snippet 埋め込み**（`!` フェンス、または snippet への `![[id]]`）は Variant 1 改の対象外で、現行どおり箱型（上キャップ30px・言語ラベル・コピー＋`⋯`・`code-bg` の本文・下端線なし）を維持する。タイトルは出さない。
+- **snippet 埋め込み**（`!` フェンス、または snippet への `![[id]]`）は Variant 1 改の対象外で、現行どおり箱型（上キャップ30px・言語ラベル・コピー＋`⋯`・`code-bg` の本文・下端線なし）を維持する。タイトルは出さない。本文は読み取り専用プレビューもその場編集も `SyntaxPalette` で着色する（snippet の言語が対象。未知言語・空言語はプレーン）。
 - **Interpreter** は静かな箱型のキャップと本体を維持する（§5.5）。**未解決の非 Interpreter 埋め込み**は Option C（キャップなし36pxの1行、`surface`・角丸8px、`LINK_OFF`＋対象名＋`⋯`、警告色/警告アイコン/開くアイコン/枠線なし）、**添付画像**はインライン画像（§5.4）を維持する。
 - ラベルは snippet の形式・言語のみ（`ledger` など）。ページ埋め込みにはラベルを出さない。
 - 中身は参照先の `ContentId` に直接バインドし、ホストの本文を変えない（D-19）。
@@ -145,12 +145,12 @@
 - メニューは解決済みページ埋め込みの深さ1/2だけ。深さ3とフラグメントは開くボタンのみ。メニュー項目は「ページで開く」「リンク解除」の2項目で、`ELEVATED` 面＋1px `HAIRLINE` 枠＋角丸8px。項目は高さ28px・左右10px。snippet のメニューは「ページで開く」を出さずコピー＋`⋯`（リンク解除は `![[id]]` のときのみ）。
 - 折りたたみは即時（アニメーションなし）。折りたたみ時はブラケットを隠し、本文を出さず、キャップだけを残す。シェブロンのホバー背景は開閉状態で変わらない。
 - 「リンク解除」は上キャップの `⋯` から行い、Android（[android-design.md](android-design.md) §10）と同じ単純解除にする（[記録](../../records/2026-12-22-folio-desktop-unlink.md)）。ページ埋め込み（`![[id]]`）は行頭の空白を保ち最初の `!` だけを外して `[[...]]` に戻す（target/label/fragment を保持）。`!` フェンス、snippet の `![[id]]`、`!{{ }}` クエリ、Interpreter はその行（複数行フェンスはブロック全体）を改行ごと削除し、前後に余分な空行を残さない。範囲は `wiki-core::embed_removal_range`（ページ埋め込みは GUI 側で `!` を1文字外す）で求め、その編集欄の `EditorRef::replace` で1回の undo 可能な編集にする。ホスト本文は dirty になり通常の自動保存に乗る。ネスト埋め込みは編集対象バッファを編集しホストは不変。解除後は既存 prefetch が `direct_embeds` を更新し未使用バッファを解放する。範囲が変わっていた／見つからない場合は何もしない。解決済み Interpreter は「参照をコピー」を残したまま「リンク解除」を追加、未解決 Interpreter・未接続／エラー行はメニューなしのまま。要件 §5.3 は単純解除の現決定に合わせて更新済みで、2択確認ダイアログ（本文を残して独立した Content にするか、参照だけを外すか）は将来の検討とする。Android 実装が `!` 外し／行削除のみであり、独立 Content の作成・本文参照置換の意味論が未決のため。
-- snippet の埋め込みは上キャップ高さ30・`code-bg` の本文・タイトルなし・言語ラベル（`text-muted`、等幅 11px）・右にコピーと `⋯`（開くボタンなし）で、下端の閉じ線を出さない。本文は行番号付きで、プレビューは複数桁対応の右揃え、編集時は gutter を出す。
+- snippet の埋め込みは上キャップ高さ30・`code-bg` の本文・タイトルなし・言語ラベル（`text-muted`、等幅 11px）・右にコピーと `⋯`（開くボタンなし）で、下端の閉じ線を出さない。本文は行番号付きで、プレビューは複数桁対応の右揃え、編集時は gutter を出す。本文は `content.language` を言語として `SyntaxPalette` で着色する。読み取り専用プレビューはブロック全体を一度パースして行範囲を切り出し、その場編集は `EditorOptions.code_language` から `syntax_rows` → `LineLook` に同じ範囲を渡す。`!` フェンスと `![[id]]` の両方に効く。
 - 未解決の非 Interpreter 埋め込みは **Option C**（キャップなしの高さ36px・1行、`surface` 面・角丸8px、左12px/右8px）。左に `LINK_OFF` 14px `text-faint` と対象名（13px `text-muted`、空なら出さない）、右に28pxの `⋯` ボタン（14px `text-faint`）を置く。警告色・警告アイコン・開くアイコン・枠線・下端の閉じ線は出さない。メニューは「参照をコピー」と、解除可能なら「リンク解除」。
 - 深さ1–2のページ埋め込みと snippet 埋め込みは、本文を参照先 `ContentId` の `DocumentBuffer` に直接バインドしてその場で編集する。ホストの本文は dirty にならず、タブと埋め込みは同じ `DocumentBuffer` を共有する。上キャップの折りたたみ・ページで開く・メニューは維持し、`Esc` で親エディタへ戻る。保存に失敗した埋め込み先は埋め込み内に「保存できません」、競合は埋め込み内に既存の通知文言と「読み直す」「この端末の下書きで上書き」を出す。終了時と `Ctrl+S` はタブから到達可能な編集可能な埋め込み先も flush する。
 - フラグメント付き埋め込みは編集不可の読み取り専用、自己・循環埋め込みも編集不可。バッファはタブからの到達可能性で解放し、循環していても参照が0になれば解放する。前読み（prefetch）は深さと予算をツリー全体で共有する。
 - 埋め込み先は `WikiSource` から深さ3まで前読みした `ContentId` ごとのキャッシュを resolver が読む。ホストの本文は書き換えず、decorate は RPC を呼ばない。参照先の版が変わると（外部更新・アプリ内保存）再解決し、削除された参照先を除く。一覧の refresh でタイトルだけの参照先も再解決する。深さ3・フラグメント・循環のプレビューは同じバッファの編集を即時反映する。1回の前読みで読む件数は `MAX_PREFETCH_FETCHES` で抑える。埋め込み出現のキャッシュキーは `block.start` ではなく `ordinal:embed_cache_key` を使い、無効な `EmbedView` を剪定する。埋め込み先の一時読込失敗は rev=None でキャッシュし、status 復帰／refresh で再試行する。`prefetch_one` の clone は借用にした（summaries Vec の clone は残る）。
-- 残制限: リンク解除は単純解除のみで、2択確認ダイアログ（本文を残して独立 Content にする／参照だけを外す）は無い。フラグメント付き埋め込み・深さ3はメニューを出さないため解除不可。深さ4以上のリンクフォールバックにもメニューなし。読み取り専用プレビュー内のネスト埋め込みは解除メニューなし。未解決 Interpreter・未接続／エラーは解除不可（再実行のみ）。フォーカス時の `Ctrl+E` キーヒントは、キー処理を配線しないヒントは誤誘導になるため表示しない。snippet プレビューのシンタックスハイライトは無い。入れ子のキャップ高さは 40px（深さ3は36px）。また、入れ子のキャップ内のメニューボタンをクリックするとフォーカスがその祖先エディタへ移り、その階層のブラケットが `accent` になることがある（メニュー表示中の一時状態）。
+- 残制限: リンク解除は単純解除のみで、2択確認ダイアログ（本文を残して独立 Content にする／参照だけを外す）は無い。フラグメント付き埋め込み・深さ3はメニューを出さないため解除不可。深さ4以上のリンクフォールバックにもメニューなし。読み取り専用プレビュー内のネスト埋め込みは解除メニューなし。未解決 Interpreter・未接続／エラーは解除不可（再実行のみ）。フォーカス時の `Ctrl+E` キーヒントは、キー処理を配線しないヒントは誤誘導になるため表示しない。snippet プレビューと編集面のシンタックスハイライトは実装済み（未知言語・64KB 超・文法の初回コンパイル完了まではプレーン表示）。入れ子のキャップ高さは 40px（深さ3は36px）。また、入れ子のキャップ内のメニューボタンをクリックするとフォーカスがその祖先エディタへ移り、その階層のブラケットが `accent` になることがある（メニュー表示中の一時状態）。
 - モック: 正本 `mockups/folio-desktop/screens/embed.elyx` は通常幅・狭い窓・フォーカス・折りたたみ・深さ2/3/4・メニュー・snippet・未解決を含む。旧ネスト下書き `drafts/nested-embed-variant1-revised.elyx` は実装後に削除した。
 
 ### 5.4 添付
@@ -279,12 +279,31 @@
 | `accent-quiet` | `oklch(24.5% 0.030 282)` | `#1E1F2F` | アクセントの薄い面 |
 | `missing` | `oklch(63% 0.015 282)` | `#878892` | 未作成リンク |
 | `danger` | `oklch(70% 0.105 20)` | `#D88383` | 削除・異常時のみ |
-| `syntax-key` | `oklch(78% 0.090 300)` | `#C0ABE9` | コード |
-| `syntax-string` | `oklch(80% 0.090 150)` | `#94CF9F` | コード |
-| `syntax-number` | `oklch(82% 0.090 75)` | `#E7BC81` | コード |
-| `syntax-comment` | `oklch(55% 0.020 282)` | `#6F707D` | コード |
 
 コントラスト比（`bg` 上）: `text` 14.5、`text-muted` 7.3、`accent` 8.4、`danger` 7.0、`missing` 5.6、`text-faint` 4.0。本文と主要 UI は AA 4.5:1 以上。`text-faint` は構文記号と控えめなアイコン用で、本文には使わない。
+
+**コード用の色は UI トークンから派生させず、独立した `SyntaxPalette`（`apps/wiki-gui/src/syntax.rs`）が持つ。** 背景は `code-bg`（`#141419`）のまま。実装は `SyntaxPalette` を `CodeTheme` へ変換し、anti-webui-code の `CodeHighlighter` と ledger/hledger の Tree-sitter クエリへ渡す。モックのトークン名は `code-*`。すべて背景に対して WCAG AA（4.5:1 以上）を満たす。
+
+| トークン（実装フィールド） | sRGB | コントラスト（`code-bg` 上） | 用途 |
+|---|---|---|---|
+| `code-foreground`（`foreground`） | `#D0D2DC` | 12.18 | 地のコード文字 |
+| `code-keyword`（`keyword`） | `#B5A7DB` | 8.32 | `fn` / `let` / 制御構文・ディレクティブ |
+| `code-kind`（`kind`） | `#8CB8C4` | 8.54 | 型・名前空間・モジュール |
+| `code-function`（`function`） | `#93A9DA` | 7.81 | 関数・メソッド |
+| `code-string`（`string`） | `#9EC9A7` | 9.94 | 文字列・文字 |
+| `code-escape`（`escape`） | `#8CC3C3` | 9.36 | 文字列のエスケープ・特殊文字 |
+| `code-number`（`number`） | `#DFBF90` | 10.48 | 数値・真偽値・組み込み定数 |
+| `code-constant`（`constant`） | `#D7A692` | 8.53 | 定数・組み込み値 |
+| `code-comment`（`comment`） | `#878A96` | 5.34 | コメント（イタリック） |
+| `code-variable`（`variable`） | `#C7CAD3` | 11.21 | 変数 |
+| `code-property`（`property`） | `#C8BBA6` | 9.72 | プロパティ・フィールド・引数 |
+| `code-operator`（`operator`） | `#A6AAB5` | 7.90 | 演算子・埋め込み |
+| `code-punctuation`（`punctuation`） | `#999DA7` | 6.76 | 句読点・括弧 |
+| `code-attribute`（`attribute`） | `#CDA9B5` | 8.69 | 属性・ラベル |
+| `code-macro`（`macro_`） | `#C7A6D2` | 8.58 | マクロ |
+| `code-tag`（`tag`） | `#CC959F` | 7.31 | タグ |
+| `code-heading`（`heading`） | `#CDB38F` | 9.13 | Markdown 見出し（太字） |
+| `code-link`（`link`） | `#9AAFE0` | 8.38 | Markdown リンク |
 
 ### 10.2 フォント
 
@@ -301,7 +320,7 @@
 実装メモ（2026-12-22）:
 
 - 同梱フォントの実ロード確認（2026-12-24）: `WIKI_SANS_FONT` は IBM Plex Sans JP Regular（4,234,536B, weight 400）、`WIKI_SANS_SEMIBOLD_FONT` は SemiBold（4,378,004B, weight 600）で、どちらも family "IBM Plex Sans JP" に2フェイスとして登録される。`shape_glyphs` で NORMAL は Regular、SEMIBOLD は SemiBold の blob に解決し、日本語・英数字とも同一 blob でフォールバックなし、合成 bold もない。`WIKI_MONO_FONT` は Monaspace Argon Regular（354,716B, 1フェイス）で `mono()` は "Monaspace Argon" を返し、コード・等幅の shape は同 blob。Bold(700) は同梱しない（現状 BOLD 指定なし）。`display()` の Noto Serif CJK JP は旧シェル専用だったが、旧シェル削除に伴い関数も削除した（Folio では未使用）。`build.rs` の同梱は `WIKI_*` が設定されたビルドのみで、未設定では空になる。
-- 新シェルのコードブロックは `highlight::line` と `SYNTAX_*` トークン（`syntax-key` / `syntax-string` / `syntax-number` / `syntax-comment`）で着色する。対応言語（ledger/rust/json）のみで、それ以外はプレーン表示。
+- コードの着色は `syntax.rs` に置いた独立の `SyntaxPalette`（§10.1）と anti-webui-code の `CodeHighlighter`（Tree-sitter）で行う。`highlight.rs` の手書き1行トークナイザと `SYNTAX_*` トークンは削除した。組み込み14言語は `CodeHighlighter`、`ledger` / `hledger` は anti-webui-code に外部言語登録 API が無いため `tree-sitter-ledger` を直接使い、同じ `(言語, 本文ハッシュ)` キャッシュに載せる。未知言語・空言語・64KB 超はプレーン。文法は初回にオフスレッドでコンパイルされ、完了まで（および ready の再装飾前）はプレーンに見える。`CodeHighlighter` のキャッシュは最大512件、ledger は256件。`CodeTheme` のフォント等は `CodeHighlighter` では使わないが、将来の `code_editor` 用に `MONO` と 13px を設定する。
 - スクリムは `folio_theme` の定数 `SCRIM` / `SCRIM_SOFT` / `SCRIM_FAINT` / `SCRIM_POPOVER` / `SCRIM_LIGHTBOX` に統一し、`theme()` の `scrim` / `focus_ring` / `field_focus_ring` / `text_selection` / `scrollbar` も同ファイルの `SCRIM_THEME` / `FOCUS_RING` / `FIELD_FOCUS_RING` / `TEXT_SELECTION_SOFT` / `SCROLLBAR` へ切り出した。モーダルごとに使い分ける。パレット/カレンダーのスクリムは全画面のまま（モックは top 42px から）で、背面の top bar を操作させないための例外。
 - 半透明・選択面の色は定数を使い、モックとの差は記録に残す。SemiBold は上記の同梱フォントで描画する。
 
@@ -401,7 +420,7 @@ elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tm
 - カレンダー: 案Dを採用し、実装・正本モック・design/status を更新した。パネルは `elevated`（新トークン `#23232C`）。今日は未選択時に `accent` 文字＋SemiBold＋1px `accent` アウトライン、選択は `surface-hover` 面＋`text`（Regular）、今日かつ選択中は両方を維持する。ドットはデイリーノートがある日だけの `text-faint` 4px、数字は13px。選択セルの hover は選択面を保ち、非選択セルだけに hover を当てる。5/6週の可変高（316/362px）と `LocateFixed` の条件表示を維持する。
 - トークン: `elevated` を `surface-raised` から分離（`#23232C`、slate は `#1F242C`）し、ポップアップメニュー（埋め込み・Interpreter・未解決埋め込み）に1px `hairline` 枠を付けた。同名リンク選択の非選択 hover は `surface-raised` のまま、パネル `elevated` と明確に分かれる。`theme()` の不透明度付き色は named constant にした。
 - 定数化: 角丸（`RADIUS_PANEL` / `BLOCK_RADIUS` / `RADIUS_CONTROL` / `RADIUS_TILE` / `RADIUS_ICON` / `RADIUS_ACTION` / `RADIUS_ROUND` / `RADIUS_TINY` / `RADIUS_DOT`）、パネル幅・padding、カレンダー寸法、アイコンボタン（`HIT_TARGET` / `ICON_BUTTON` / `BUTTON_HEIGHT` / `LIGHTBOX_CLOSE`）、文字サイズ（`TYPE_*`）と行高（`LINE_*`）を `folio_theme.rs` に集約した。info の padding は 22px から 20px に揃え、pending 添付の角丸は `BLOCK_RADIUS` に統一した。埋め込みメニュー項目・タスクチェックボックス・折りたたみシェブロンは 28px 以上のヒット領域を持つ（見た目と行高は維持）。
-- 掃除: 旧シェル用 `ui::icon_button` を `legacy_icon_button` に改名。未使用の `has_windows` / `info_field` / `CANVAS` を削除し、`fixtures::excerpt` は `text::excerpt_of` を本番側から直接使うようにした。2026-12-24 に旧シェル本体と旧アイコンを削除し、`anti-webui` の `code` フィーチャーだけを `syntax.rs` の `CodeHighlighter` 参照境界として残した。
+- 掃除: 旧シェル用 `ui::icon_button` を `legacy_icon_button` に改名。未使用の `has_windows` / `info_field` / `CANVAS` を削除し、`fixtures::excerpt` は `text::excerpt_of` を本番側から直接使うようにした。2026-12-24 に旧シェル本体と旧アイコンを削除し、`anti-webui` の `code` フィーチャーを `syntax.rs` の Tree-sitter ハイライト（`CodeHighlighter`、`SyntaxPalette`、`tree-sitter-ledger`）として本実装した。旧 `highlight.rs` は削除した。
 - 状態を伝えるテキスト（同期待ち・未接続・参照不可・エラー詳細・競合の項目・空状態）は `text-muted` に上げ、`text-faint` は構文記号・ドット・H1 などの構造プレフィックス・コード行番号に限定した。
 
 ## 13. 参照

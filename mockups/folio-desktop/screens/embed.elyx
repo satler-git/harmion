@@ -3202,7 +3202,14 @@ stateSnippet = frame {
         }
 
         snippetText1 = text {
-          fill: colorTokens.colors.text-muted,
+          fill: colorTokens.colors.code-foreground,
+          subrange: [
+            {range: [0, 2], fill: colorTokens.colors.code-keyword},
+            {range: [3, 8], fill: colorTokens.colors.code-function},
+            {range: [9, 16], fill: colorTokens.colors.code-property},
+            {range: [18, 22], fill: colorTokens.colors.code-kind},
+            {range: [27, 30], fill: colorTokens.colors.code-kind}
+          ],
           contents: "fn total(journal: &str) -> i64 {",
           font-size: 12.5,
           font-family: "Monaspace Argon"
@@ -3224,8 +3231,13 @@ stateSnippet = frame {
         }
 
         snippetText2 = text {
-          fill: colorTokens.colors.text-muted,
-          subrange: {range: [4, 20], fill: colorTokens.colors.syntax-key},
+          fill: colorTokens.colors.code-foreground,
+          subrange: [
+            {range: [4, 11], fill: colorTokens.colors.code-kind},
+            {range: [13, 18], fill: colorTokens.colors.code-function},
+            {range: [19, 26], fill: colorTokens.colors.code-variable},
+            {range: [28, 33], fill: colorTokens.colors.code-function}
+          ],
           contents: "    hledger::parse(journal).total()",
           font-size: 12.5,
           font-family: "Monaspace Argon"
@@ -3247,7 +3259,7 @@ stateSnippet = frame {
         }
 
         snippetText3 = text {
-          fill: colorTokens.colors.text-muted,
+          fill: colorTokens.colors.code-punctuation,
           contents: "}",
           font-size: 12.5,
           font-family: "Monaspace Argon"

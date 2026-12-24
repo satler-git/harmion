@@ -23,10 +23,10 @@ pub(crate) const ACCENT: Color = Color::from_rgb(0xa3a6da);
 pub(crate) const ACCENT_QUIET: Color = Color::from_rgb(0x1e1f2f);
 pub(crate) const MISSING: Color = Color::from_rgb(0x878892);
 pub(crate) const DANGER: Color = Color::from_rgb(0xd88383);
-pub(crate) const SYNTAX_KEY: Color = Color::from_rgb(0xc0abe9);
-pub(crate) const SYNTAX_STRING: Color = Color::from_rgb(0x94cf9f);
-pub(crate) const SYNTAX_NUMBER: Color = Color::from_rgb(0xe7bc81);
-pub(crate) const SYNTAX_COMMENT: Color = Color::from_rgb(0x6f707d);
+/// Success and warning accents used by the shared widget theme. They are UI
+/// status colors, not the code syntax palette (which lives in `syntax.rs`).
+pub(crate) const SUCCESS: Color = Color::from_rgb(0x94cf9f);
+pub(crate) const WARNING: Color = Color::from_rgb(0xe7bc81);
 
 // Modal scrims. Elyx draws the calendar/palette scrim at rgb(5.098%, 5.098%,
 // 6.2745%) with opacity 0.74 and the inspector scrim as the bg at 0.5. The
@@ -159,12 +159,12 @@ pub(crate) fn theme() -> Theme {
         accent_pressed: ACCENT,
         accent_text: ACCENT,
         accent_muted: ACCENT_QUIET,
-        success: SYNTAX_STRING,
+        success: SUCCESS,
         success_muted: SURFACE_RAISED,
-        success_text: SYNTAX_STRING,
-        warning: SYNTAX_NUMBER,
+        success_text: SUCCESS,
+        warning: WARNING,
         warning_muted: SURFACE_RAISED,
-        warning_text: SYNTAX_NUMBER,
+        warning_text: WARNING,
         danger: DANGER,
         danger_hover: DANGER,
         danger_pressed: DANGER,

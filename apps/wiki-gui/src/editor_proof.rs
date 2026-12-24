@@ -21,14 +21,13 @@ use crate::folio_theme::{
     EMBED_CAP_HEIGHT, EMBED_CAP_HEIGHT_READ_ONLY, EMBED_TITLE_GAP, HAIRLINE, HAIRLINE_STRONG,
     HIT_TARGET, LINE_BODY, LINE_CODE, LINE_CODE_EDITOR, LINE_EMBED, LINE_EMBED_BODY, LINE_TITLE,
     MISSING, RADIUS_ACTION, RADIUS_CONTROL, RADIUS_ICON, RADIUS_ROUND, RADIUS_TINY, SCRIM_POPOVER,
-    SURFACE, SURFACE_HOVER, SURFACE_RAISED, SYNTAX_COMMENT, SYNTAX_KEY, SYNTAX_NUMBER,
-    SYNTAX_STRING, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_BODY, TYPE_CAPTION, TYPE_CODE_EDITOR,
-    TYPE_DETAIL, TYPE_EMBED_BODY, TYPE_EMBED_TITLE, TYPE_H1, TYPE_H2, TYPE_H3, TYPE_INLINE_CODE,
-    TYPE_LABEL, TYPE_SMALL,
+    SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_BODY, TYPE_CAPTION,
+    TYPE_CODE_EDITOR, TYPE_DETAIL, TYPE_EMBED_BODY, TYPE_EMBED_TITLE, TYPE_H1, TYPE_H2, TYPE_H3,
+    TYPE_INLINE_CODE, TYPE_LABEL, TYPE_SMALL,
 };
-use crate::highlight;
 use crate::icons;
 use crate::source::Conflict;
+use crate::syntax;
 use crate::ui::icon;
 use anti_webui::prelude::*;
 use harmion_wiki_core::{
@@ -479,6 +478,9 @@ pub(crate) struct EditorOptions {
     pub(crate) path: String,
     /// A snippet: plain monospace editing without wiki decorations.
     pub(crate) code: bool,
+    /// The syntax language for a snippet code editor. `None` on page editors,
+    /// whose code fences carry their own language.
+    pub(crate) code_language: Option<String>,
     /// Where Escape returns focus, when this editor is an embedded target.
     pub(crate) return_focus: Option<NodeRef>,
     /// An embedded target keeps rendering its blocks while it is not focused:
@@ -517,6 +519,7 @@ impl Default for EditorOptions {
             base_depth: 1,
             path: String::new(),
             code: false,
+            code_language: None,
             return_focus: None,
             caret_source_needs_focus: false,
             breakout: None,
@@ -549,6 +552,7 @@ pub(crate) fn editor_view(
     let base_depth = options.base_depth;
     let path = options.path;
     let code = options.code;
+    let code_language = options.code_language;
     let return_focus = options.return_focus;
     let caret_source_needs_focus = options.caret_source_needs_focus;
     let breakout = options.breakout;
@@ -561,6 +565,14 @@ pub(crate) fn editor_view(
     let on_focus = options.on_focus;
     let scroll = options.scroll;
     let last_rows: Rc<RefCell<Option<Vec<Row>>>> = Rc::new(RefCell::new(None));
+    // A grammar is compiled off-thread by the highlighter. Re-run the editor's
+    // decorations once it arrives so Tree-sitter colours appear without a
+    // keystroke; the preview rows re-render through their own dyn_view.
+    let syntax_ready = crate::syntax::ready();
+    effect(move || {
+        let _ = syntax_ready.get();
+        editor.redecorate();
+    });
     let focus = match focus_signal {
         Some(signal) => CellFocus::new().with_subtree_focus(signal, host, direct_focus),
         None => CellFocus::new(),
@@ -671,6 +683,12 @@ pub(crate) fn editor_view(
                 };
                 click_links(&activation);
             });
+    } else if let Some(language) = code_language {
+        let decorate_rows_cache = last_rows.clone();
+        editor_widget = editor_widget.decorate(move |cx| {
+            let preedit = editor.with(|data| data.preedit.is_some()).unwrap_or(false);
+            syntax_rows(cx, &language, preedit, &decorate_rows_cache)
+        });
     }
     editor_widget.on_key_down(move |event| {
         if event.is_default_prevented() {
@@ -1231,6 +1249,73 @@ fn toggle_task_key(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) -> b
     true
 }
 
+/// Rows for a snippet editor: plain code lines with Tree-sitter marks.
+fn syntax_rows(
+    cx: &DecorateContext,
+    language: &str,
+    preedit: bool,
+    last_rows: &Rc<RefCell<Option<Vec<Row>>>>,
+) -> Vec<Row> {
+    if preedit {
+        if let Some(rows) = last_rows.borrow().as_ref() {
+            return rows.clone();
+        }
+        return (0..cx.line_count())
+            .map(|_| Row::Line(Rc::new(LineLook::default())))
+            .collect();
+    }
+    let mut looks = vec![LineLook::default(); cx.line_count()];
+    apply_syntax_marks(cx, &mut looks, 0, cx.text, language);
+    let rows: Vec<Row> = (0..looks.len())
+        .map(|line| Row::Line(Rc::new(looks[line].clone())))
+        .collect();
+    *last_rows.borrow_mut() = Some(rows.clone());
+    rows
+}
+
+/// Adds whole-block Tree-sitter colours to `looks` starting at `first_line`.
+/// `source` is the exact code passed to the highlighter; its displayed lines
+/// map onto the editor's lines. The caller keeps IME preedit and closed
+/// preview blocks out of this path.
+fn apply_syntax_marks(
+    cx: &DecorateContext,
+    looks: &mut [LineLook],
+    first_line: usize,
+    source: &str,
+    language: &str,
+) {
+    if source.is_empty() || language.trim().is_empty() {
+        return;
+    }
+    let colors = crate::syntax::highlight(language, source);
+    if colors.is_empty() {
+        return;
+    }
+    let line_count = cx.line_count().min(looks.len());
+    let mut offset = 0usize;
+    for (index, raw) in source.split_inclusive('\n').enumerate() {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let target = first_line + index;
+        if target >= line_count {
+            break;
+        }
+        let line_end = offset + line.len();
+        for (range, style) in &colors {
+            if range.end <= offset || range.start >= line_end {
+                continue;
+            }
+            let start = range.start.saturating_sub(offset).min(line.len());
+            let end = range.end.saturating_sub(offset).min(line.len());
+            if start < end {
+                looks[target].marks.push((start..end, style.clone()));
+            }
+        }
+        looks[target].marks.sort_by_key(|(range, _)| range.start);
+        offset += raw.len();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decorate_rows(
     cx: &DecorateContext,
@@ -1594,7 +1679,14 @@ fn decorate_rows(
                     let caret_inside = (first..=last).contains(&caret_line);
                     let selection_touches =
                         selection.start < block.end && block.start < selection.end;
-                    if code.closed && !caret_inside && !selection_touches {
+                    let preview = code.closed && !caret_inside && !selection_touches;
+                    if !preview {
+                        // While the fence is being edited, colour its body
+                        // through LineLook; a closed block away from the caret
+                        // is a Row::Block preview and colours itself.
+                        apply_syntax_marks(cx, &mut looks, first + 1, &code.text, &code.language);
+                    }
+                    if preview {
                         code_at[first] = Some(index);
                     }
                 }
@@ -1813,31 +1905,62 @@ fn breakout_popup_right(div: Div, breakout: Option<Signal<f32>>) -> Div {
     }
 }
 
-/// One line of a closed code block, coloured with the shell's syntax tokens.
-fn code_line_view(line: &str, language: &str, mono: &str) -> RichText {
-    let tokens = highlight::line(line, language);
-    if tokens.len() == 1 && tokens[0].class == highlight::Class::Plain {
-        return rich_text(vec![span(tokens[0].text.clone()).text_color(TEXT_MUTED)])
-            .font_family(mono)
-            .text_size(TYPE_DETAIL)
-            .line_height(LineHeight::Relative(LINE_CODE));
+/// Lines of a code string with their byte offsets into the original text.
+/// `str::lines` drops a trailing line ending and would lose the offset of a
+/// CRLF's `\r`, so keep both the source offset and the displayed line.
+fn code_lines_with_offsets(code: &str) -> Vec<(usize, String)> {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    for raw in code.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        lines.push((offset, line.to_owned()));
+        offset += raw.len();
     }
-    let runs = tokens
-        .into_iter()
-        .map(|token| {
-            let color = match token.class {
-                highlight::Class::Keyword => TEXT_MUTED,
-                highlight::Class::Key | highlight::Class::Func => SYNTAX_KEY,
-                highlight::Class::String => SYNTAX_STRING,
-                highlight::Class::Number | highlight::Class::Amount | highlight::Class::Bool => {
-                    SYNTAX_NUMBER
-                }
-                highlight::Class::Comment => SYNTAX_COMMENT,
-                _ => TEXT_MUTED,
-            };
-            span(token.text).text_color(color)
-        })
-        .collect::<Vec<_>>();
+    lines
+}
+
+/// One line of a code block, coloured from whole-block Tree-sitter ranges.
+/// `line_offset` is the line's byte offset in the parsed code; ranges are
+/// clipped to the line, so multi-line comments and strings stay correct.
+fn code_line_view(
+    line: &str,
+    line_offset: usize,
+    colors: &[(Range<usize>, Rc<Style>)],
+    mono: &str,
+) -> RichText {
+    let foreground = syntax::palette().foreground;
+    let line_end = line_offset + line.len();
+    let mut runs: Vec<_> = Vec::new();
+    let mut cursor = 0usize;
+    for (range, style) in colors {
+        if range.end <= line_offset || range.start >= line_end {
+            continue;
+        }
+        let start = range.start.saturating_sub(line_offset).min(line.len());
+        let end = range.end.saturating_sub(line_offset).min(line.len());
+        if end <= cursor || start >= end {
+            continue;
+        }
+        let start = start.max(cursor);
+        if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
+            continue;
+        }
+        if start > cursor {
+            runs.push(span(line[cursor..start].to_owned()).text_color(foreground));
+        }
+        runs.push(span(line[start..end].to_owned()).shared_style(style.clone()));
+        cursor = end;
+        if cursor >= line.len() {
+            break;
+        }
+    }
+    if cursor < line.len() {
+        runs.push(span(line[cursor..].to_owned()).text_color(foreground));
+    }
+    if runs.is_empty() {
+        runs.push(span(String::new()).text_color(foreground));
+    }
     rich_text(runs)
         .font_family(mono)
         .text_size(TYPE_DETAIL)
@@ -1853,8 +1976,8 @@ fn code_block_widget(
     let key = hash_of(&format!("code {start}"));
     let mono = mono.to_owned();
     Widget::new(key, move || {
-        let lines: Vec<&str> = code.text.lines().collect();
-        let digits = lines.len().max(1).to_string().len();
+        let line_layout = code_lines_with_offsets(&code.text);
+        let digits = line_layout.len().max(1).to_string().len();
         let number_width = (digits as f32 * 7.5_f32).max(12.0_f32);
         let language = if code.language.trim().is_empty() {
             "text".to_owned()
@@ -1869,7 +1992,16 @@ fn code_block_widget(
             16.0_f32,
             16.0_f32,
         );
-        for (index, line) in lines.iter().enumerate() {
+        for (index, (line_offset, line)) in line_layout.iter().enumerate() {
+            let line_text = line.clone();
+            let line_offset = *line_offset;
+            let language_for_line = highlight_language.clone();
+            let body_for_line = code.text.clone();
+            let mono_for_line = mono.clone();
+            let line_view = dyn_view(move || {
+                let colors = syntax::highlight(&language_for_line, &body_for_line);
+                code_line_view(&line_text, line_offset, &colors, &mono_for_line)
+            });
             rows = rows.child(
                 div()
                     .flex()
@@ -1886,7 +2018,7 @@ fn code_block_widget(
                             .text_align(TextAlign::Right)
                             .w(number_width),
                     )
-                    .child(code_line_view(line, &highlight_language, mono.as_str())),
+                    .child(line_view),
             );
         }
         let copy_button = move || {
@@ -3228,6 +3360,7 @@ fn page_embed_body_view(
                 base_depth: depth + 1,
                 path,
                 code: false,
+                code_language: None,
                 return_focus: Some(parent_host),
                 caret_source_needs_focus: true,
                 breakout: None,
@@ -3389,6 +3522,7 @@ fn embed_body_view(
                 base_depth: depth + 1,
                 path,
                 code,
+                code_language: is_snippet.then(|| content.language.clone()),
                 return_focus: Some(parent_host),
                 caret_source_needs_focus: true,
                 breakout: None,
@@ -3451,7 +3585,9 @@ fn embed_body_view(
     }
     let body = content.body.clone();
     let document = parse_document(&body).ok();
-    let lines: Vec<String> = body.lines().map(str::to_owned).collect();
+    let line_layout = code_lines_with_offsets(&body);
+    let lines: Vec<String> = line_layout.iter().map(|(_, line)| line.clone()).collect();
+    let line_offsets: Vec<usize> = line_layout.iter().map(|(offset, _)| *offset).collect();
     let digits = lines.len().max(1).to_string().len();
     let number_width = (digits as f32 * 7.5_f32).max(12.0_f32);
     let mut block_at: Vec<Option<usize>> = vec![None; lines.len()];
@@ -3520,6 +3656,25 @@ fn embed_body_view(
             }
         }
         if code {
+            let line_view: View = if is_snippet {
+                let language = content.language.clone();
+                let code_body = body.clone();
+                let mono_for_line = mono.clone();
+                let line_text = lines[line].clone();
+                let line_offset = line_offsets.get(line).copied().unwrap_or(0);
+                dyn_view(move || {
+                    let colors = syntax::highlight(&language, &code_body);
+                    code_line_view(&line_text, line_offset, &colors, &mono_for_line)
+                })
+                .into_view()
+            } else {
+                text(lines[line].clone())
+                    .font_family(mono.as_str())
+                    .text_size(TYPE_DETAIL)
+                    .line_height(LineHeight::Relative(LINE_CODE))
+                    .text_color(TEXT_MUTED)
+                    .into_view()
+            };
             column = column.child(
                 div()
                     .flex()
@@ -3536,13 +3691,7 @@ fn embed_body_view(
                             .text_align(TextAlign::Right)
                             .w(number_width),
                     )
-                    .child(
-                        text(lines[line].clone())
-                            .font_family(mono.as_str())
-                            .text_size(TYPE_DETAIL)
-                            .line_height(LineHeight::Relative(LINE_CODE))
-                            .text_color(TEXT_MUTED),
-                    ),
+                    .child(line_view),
             );
         } else {
             column = column.child(
@@ -5227,6 +5376,127 @@ mod tests {
         assert_eq!(size("H2"), 19.0, "h2 is 19px");
         assert_eq!(size("H3"), 16.0, "h3 is 16px");
         assert_eq!(size("H4"), 16.0, "level 4 shares h3");
+    }
+
+    fn find_text_containing(proof: &Proof, needle: &str) -> Option<anti_webui::core::tree::NodeId> {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let mut stack = vec![host];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(t) = &d.nodes[id].kind
+                    && t.text.contains(needle)
+                {
+                    return Some(id);
+                }
+                stack.extend(d.nodes[id].children.iter().copied());
+            }
+            None
+        })
+    }
+
+    fn rich_span_colors(proof: &Proof, needle: &str) -> Vec<Color> {
+        let node = find_text_containing(proof, needle)
+            .unwrap_or_else(|| panic!("no text node containing {needle:?}"));
+        with_doc(|d| {
+            let NodeKind::Text(t) = &d.nodes[node].kind else {
+                panic!("the node is text");
+            };
+            t.rich
+                .as_ref()
+                .unwrap_or_else(|| panic!("{needle:?} is rich text"))
+                .spans
+                .iter()
+                .filter_map(|span| span.style.color)
+                .collect()
+        })
+    }
+
+    fn wait_for_grammar(ui: &mut Ui, language: &str, code: &str) {
+        let _ = crate::syntax::highlight(language, code);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            anti_webui::core::channel::pump();
+            ui.update();
+            if !crate::syntax::highlight(language, code).is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the {language} grammar did not compile"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        ui.update();
+    }
+
+    #[test]
+    fn a_closed_rust_block_uses_the_tree_sitter_palette_after_its_grammar_arrives() {
+        let rust = "/* first line\n   second line */\n// comment\nfn main() {\n    let value: usize = 42;\n    let text = \"hello\";\n}\n";
+        let proof = Proof::new();
+        proof
+            .source
+            .set(format!("intro\n\n```rust\n{rust}```\n\nafter\n"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        wait_for_grammar(&mut ui, "rust", rust);
+        let p = crate::syntax::palette();
+        let main = rich_span_colors(&proof, "fn main() {");
+        assert!(main.contains(&p.keyword), "{main:?}");
+        assert!(main.contains(&p.function), "{main:?}");
+        let comment_line = rich_span_colors(&proof, "second line */");
+        assert!(
+            comment_line.contains(&p.comment),
+            "multi-line comments keep their colour on later lines: {comment_line:?}"
+        );
+        let number_line = rich_span_colors(&proof, "let value: usize = 42;");
+        assert!(number_line.contains(&p.kind), "{number_line:?}");
+        assert!(number_line.contains(&p.number), "{number_line:?}");
+        let string_line = rich_span_colors(&proof, "let text = \"hello\";");
+        assert!(string_line.contains(&p.string), "{string_line:?}");
+    }
+
+    #[test]
+    fn an_editing_rust_code_block_colours_its_lines_through_line_look() {
+        let rust = "fn main() {\n    let value: usize = 42;\n}\n";
+        let source = format!("intro\n\n```rust\n{rust}```\n");
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        let at = source.find("let value").unwrap();
+        proof.editor.select(at, at);
+        ui.update();
+
+        wait_for_grammar(&mut ui, "rust", rust);
+        let p = crate::syntax::palette();
+        let main = rich_span_colors(&proof, "fn main() {");
+        assert!(main.contains(&p.keyword), "{main:?}");
+        let value_line = rich_span_colors(&proof, "let value: usize = 42;");
+        assert!(value_line.contains(&p.kind), "{value_line:?}");
+        assert!(value_line.contains(&p.number), "{value_line:?}");
+    }
+
+    #[test]
+    fn a_ledger_snippet_fence_preview_uses_the_syntax_palette() {
+        let source = "intro\n\n!```hledger|ledger\n; comment\n2026-12-16 * 買い物\n    Expenses:Food   $10.00\n    Assets:Cash\n```\n";
+        let proof = Proof::new();
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let p = crate::syntax::palette();
+        let comment = rich_span_colors(&proof, "; comment");
+        assert!(comment.contains(&p.comment), "{comment:?}");
+        let expense = rich_span_colors(&proof, "Expenses:Food");
+        assert!(expense.contains(&p.property), "account: {expense:?}");
+        assert!(expense.contains(&p.number), "amount: {expense:?}");
+        let cash = rich_span_colors(&proof, "Assets:Cash");
+        assert!(cash.contains(&p.property), "account: {cash:?}");
     }
 
     #[test]

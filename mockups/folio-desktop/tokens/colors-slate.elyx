@@ -21,6 +21,5 @@ export slate-colors = tokens : base.colors {
   text-faint: oklch(55%, 0.009, 258deg), // #6E7277
   accent: oklch(74%, 0.075, 258deg), // #8EADDA
   accent-quiet: oklch(24.5%, 0.030, 258deg), // #17212F
-  missing: oklch(63%, 0.015, 258deg), // #848A92
-  syntax-comment: oklch(55%, 0.020, 258deg) // #6A727E
+  missing: oklch(63%, 0.015, 258deg) // #848A92
 }

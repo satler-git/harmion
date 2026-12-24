@@ -13,7 +13,6 @@ mod fixtures;
 mod folio;
 mod folio_cards;
 mod folio_theme;
-mod highlight;
 mod icons;
 mod neovide;
 mod source;

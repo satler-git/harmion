@@ -38,9 +38,23 @@ export colors = tokens {
   missing: oklch(63%, 0.015, 282deg), // #878892 未作成リンク（通常リンクより控えめ）
   danger: oklch(70%, 0.105, 20deg), // #D88383 削除・異常時のみ
 
-  // --- コード ---
-  syntax-key: oklch(78%, 0.090, 300deg), // #C0ABE9
-  syntax-string: oklch(80%, 0.090, 150deg), // #94CF9F
-  syntax-number: oklch(82%, 0.090, 75deg), // #E7BC81
-  syntax-comment: oklch(55%, 0.020, 282deg) // #6F707D
+  // --- コード（SyntaxPalette、UI トークンから独立） ---
+  code-foreground: oklch(86.5%, 0.014, 277deg), // #D0D2DC
+  code-keyword: oklch(75.8%, 0.075, 297deg), // #B5A7DB
+  code-kind: oklch(75.5%, 0.050, 216deg), // #8CB8C4
+  code-function: oklch(73.6%, 0.076, 266deg), // #93A9DA
+  code-string: oklch(79.6%, 0.066, 151deg), // #9EC9A7
+  code-escape: oklch(77.9%, 0.057, 196deg), // #8CC3C3
+  code-number: oklch(82.1%, 0.072, 77deg), // #DFBF90
+  code-constant: oklch(76.5%, 0.065, 43deg), // #D7A692
+  code-comment: oklch(63.5%, 0.018, 275deg), // #878A96
+  code-variable: oklch(83.9%, 0.013, 271deg), // #C7CAD3
+  code-property: oklch(79.7%, 0.032, 80deg), // #C8BBA6
+  code-operator: oklch(73.8%, 0.016, 270deg), // #A6AAB5
+  code-punctuation: oklch(69.6%, 0.015, 268deg), // #999DA7
+  code-attribute: oklch(77.0%, 0.045, 356deg), // #CDA9B5
+  code-macro: oklch(76.9%, 0.071, 318deg), // #C7A6D2
+  code-tag: oklch(72.5%, 0.067, 7deg), // #CC959F
+  code-heading: oklch(78.0%, 0.057, 76deg), // #CDB38F
+  code-link: oklch(75.6%, 0.075, 267deg) // #9AAFE0
 }

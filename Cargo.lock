@@ -1987,6 +1987,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "time",
+ "tree-sitter",
+ "tree-sitter-ledger",
 ]
 
 [[package]]
@@ -5587,6 +5589,15 @@ name = "tree-sitter-language"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
+
+[[package]]
+name = "tree-sitter-ledger"
+version = "0.0.1"
+source = "git+https://github.com/cbarrete/tree-sitter-ledger?rev=d5f3973cfe2d42f98819336ce6334ada75b7696f#d5f3973cfe2d42f98819336ce6334ada75b7696f"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
 
 [[package]]
 name = "tree-sitter-md"

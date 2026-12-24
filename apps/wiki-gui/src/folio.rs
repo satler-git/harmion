@@ -5258,6 +5258,7 @@ fn editor_area(
             base_depth: 1,
             path: view_path,
             code: false,
+            code_language: None,
             return_focus: None,
             caret_source_needs_focus: false,
             breakout: Some(breakout),
@@ -9321,6 +9322,70 @@ mod tests {
         assert_eq!(p1.text.get_untracked(), "intro\n\n![[id:s1]]\n");
         assert!(!p1.dirty.get());
         assert_eq!(p1.save_error.get_untracked(), None);
+    }
+
+    #[test]
+    fn a_snippet_embed_is_coloured_while_it_is_edited() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:s1]]\n"),
+            (
+                "s1",
+                "Journal",
+                "; journal\n2026-11-16 * Coffee\n    Expenses:Food   $4.50\n    Assets:Cash",
+            ),
+        ]);
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            let page = &mut workspaces.get_mut("s1").expect("s1").page;
+            page.content_type = "snippet".to_owned();
+            page.language = Some("ledger".to_owned());
+        }
+        {
+            let mut summaries = source.summaries.borrow_mut();
+            let summary = summaries
+                .iter_mut()
+                .find(|summary| summary.id == "s1")
+                .expect("s1 summary");
+            summary.content_type = "snippet".to_owned();
+            summary.language = Some("ledger".to_owned());
+        }
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let s1 = buffer_of(&state, "s1");
+        let view = embed_view_of(&s1);
+        view.host.focus();
+        view.editor.select(0, 0);
+        ui.update();
+
+        let colors_containing = |needle: &str| -> Vec<Color> {
+            with_doc(|document| {
+                let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(text) = &document.nodes[id].kind
+                        && text.text.contains(needle)
+                    {
+                        return text
+                            .rich
+                            .as_ref()
+                            .map(|rich| {
+                                rich.spans
+                                    .iter()
+                                    .filter_map(|span| span.style.color)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                Vec::new()
+            })
+        };
+        let p = crate::syntax::palette();
+        let expense = colors_containing("Expenses:Food");
+        assert!(expense.contains(&p.property), "account: {expense:?}");
+        assert!(expense.contains(&p.number), "amount: {expense:?}");
+        let comment = colors_containing("; journal");
+        assert!(comment.contains(&p.comment), "comment: {comment:?}");
     }
 
     #[test]
