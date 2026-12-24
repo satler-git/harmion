@@ -896,6 +896,19 @@ pub(crate) trait WikiSource {
     /// state. The result itself is applied to the buffers on the UI thread.
     fn record_save_outcome(&self, _plan: &WritePlan, _result: &Result<WriteReceipt, SourceError>) {}
     fn record_basis_result(&self, _id: &str, _result: &Result<Workspace, String>) {}
+    /// Writes subscription-applied server state into the source's offline
+    /// cache. Called before the subscription cursor is persisted so an
+    /// offline restart cannot show older content than the cursor promises.
+    fn record_subscription_state(
+        &self,
+        _contents: &[Content],
+        _summaries: &[Summary],
+        _removed: &[String],
+    ) {
+    }
+    /// Replaces the offline cache's list with one fixed subscription snapshot
+    /// and keeps only the cached bodies the snapshot still contains.
+    fn replace_subscription_snapshot(&self, _contents: &[Content], _summaries: &[Summary]) {}
     fn create_page(&self, title: &str, body: &str) -> Result<Content, String>;
     /// Stores an attachment original and returns its `kind=attachment` Content.
     fn attachment_put(&self, name: &str, media_type: &str, bytes: &[u8])
@@ -1303,6 +1316,102 @@ impl LocalSource {
     }
 }
 
+/// Upserts one Summary into the cached list, keeping link counts the incoming
+/// value omitted. Returns whether the list changed.
+fn upsert_cached_summary(summaries: &mut Vec<Summary>, incoming: &Summary) -> bool {
+    if let Some(existing) = summaries
+        .iter_mut()
+        .find(|summary| summary.id == incoming.id)
+    {
+        let mut next = incoming.clone();
+        if next.outgoing_count.is_none() {
+            next.outgoing_count = existing.outgoing_count;
+        }
+        if next.backlinks_count.is_none() {
+            next.backlinks_count = existing.backlinks_count;
+        }
+        if next.thumbnail.is_none() {
+            next.thumbnail = existing.thumbnail.clone();
+        }
+        if *existing == next {
+            return false;
+        }
+        *existing = next;
+        true
+    } else {
+        summaries.insert(0, incoming.clone());
+        true
+    }
+}
+
+/// Applies one subscription batch to the offline cache. Cached bodies are
+/// updated for Contents that already have a workspace; a Content never read
+/// keeps no body cache. Returns whether the cache changed.
+fn apply_subscription_cache(
+    cache: &mut CacheFile,
+    contents: &[Content],
+    summaries: &[Summary],
+    removed: &[String],
+) -> bool {
+    let mut changed = false;
+    for content in contents {
+        if let Some(workspace) = cache.workspaces.get_mut(&content.id) {
+            workspace.page = content.clone();
+            changed = true;
+        }
+    }
+    for summary in summaries {
+        changed |= upsert_cached_summary(&mut cache.summaries, summary);
+    }
+    for id in removed {
+        changed |= cache.workspaces.remove(id).is_some();
+        let before = cache.summaries.len();
+        cache.summaries.retain(|summary| summary.id != *id);
+        changed |= before != cache.summaries.len();
+    }
+    changed
+}
+
+/// Replaces the cached list with a fixed subscription snapshot. Cached bodies
+/// outside the snapshot (deleted or no longer in the scope) are dropped.
+fn replace_subscription_snapshot_cache(
+    cache: &mut CacheFile,
+    contents: &[Content],
+    summaries: &[Summary],
+) -> bool {
+    let by_id: BTreeMap<&str, &Content> = contents
+        .iter()
+        .map(|content| (content.id.as_str(), content))
+        .collect();
+    cache.workspaces.retain(|id, workspace| {
+        if let Some(content) = by_id.get(id.as_str()) {
+            workspace.page = (*content).clone();
+            true
+        } else {
+            false
+        }
+    });
+    let old = std::mem::take(&mut cache.summaries);
+    let mut next = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        let mut item = summary.clone();
+        if let Some(previous) = old.iter().find(|previous| previous.id == item.id) {
+            if item.outgoing_count.is_none() {
+                item.outgoing_count = previous.outgoing_count;
+            }
+            if item.backlinks_count.is_none() {
+                item.backlinks_count = previous.backlinks_count;
+            }
+            if item.thumbnail.is_none() {
+                item.thumbnail = previous.thumbnail.clone();
+            }
+        }
+        next.push(item);
+    }
+    cache.summaries = next;
+    true
+}
+
 impl WikiSource for LocalSource {
     fn status(&self) -> Source {
         self.status.get()
@@ -1463,6 +1572,28 @@ impl WikiSource for LocalSource {
                 }
             }
             Err(error) => self.note_failure(error),
+        }
+    }
+
+    fn record_subscription_state(
+        &self,
+        contents: &[Content],
+        summaries: &[Summary],
+        removed: &[String],
+    ) {
+        let mut cache = self.cache.borrow_mut();
+        let changed = apply_subscription_cache(&mut cache, contents, summaries, removed);
+        if changed && let Err(error) = write_cache(&cache) {
+            eprintln!("wiki-gui: subscription cache write failed: {error}");
+        }
+    }
+
+    fn replace_subscription_snapshot(&self, contents: &[Content], summaries: &[Summary]) {
+        let mut cache = self.cache.borrow_mut();
+        if replace_subscription_snapshot_cache(&mut cache, contents, summaries)
+            && let Err(error) = write_cache(&cache)
+        {
+            eprintln!("wiki-gui: subscription cache write failed: {error}");
         }
     }
 
@@ -2128,5 +2259,96 @@ mod tests {
             attachment_binding("att-1", b"bytes"),
             attachment_binding("att-1", b"bytes")
         );
+    }
+
+    fn cached_workspace(content: &Content) -> Workspace {
+        serde_json::from_value(json!({"page": content})).expect("workspace")
+    }
+
+    #[test]
+    fn subscription_state_is_written_to_the_offline_cache() {
+        let old: Content = serde_json::from_value(json!({
+            "id": "p1",
+            "type": "page",
+            "title": "Old",
+            "body": "old\n",
+            "rev": 1,
+            "edit_token": "t1",
+        }))
+        .expect("content");
+        let mut cache = CacheFile::default();
+        cache.summaries.push(Summary::from(&old));
+        cache
+            .workspaces
+            .insert("p1".to_owned(), cached_workspace(&old));
+
+        let fresh: Content = serde_json::from_value(json!({
+            "id": "p1",
+            "type": "page",
+            "title": "Fresh",
+            "body": "fresh\n",
+            "rev": 2,
+            "edit_token": "t2",
+        }))
+        .expect("content");
+        assert!(apply_subscription_cache(
+            &mut cache,
+            std::slice::from_ref(&fresh),
+            &[Summary::from(&fresh)],
+            &[],
+        ));
+        assert_eq!(cache.workspaces["p1"].page.body, "fresh\n");
+        let summary = cache
+            .summaries
+            .iter()
+            .find(|summary| summary.id == "p1")
+            .expect("summary");
+        assert_eq!(summary.title, "Fresh");
+        assert_eq!(summary.rev, 2);
+
+        assert!(apply_subscription_cache(
+            &mut cache,
+            &[],
+            &[],
+            &["p1".to_owned()],
+        ));
+        assert!(!cache.workspaces.contains_key("p1"));
+        assert!(cache.summaries.iter().all(|summary| summary.id != "p1"));
+
+        let second: Content = serde_json::from_value(json!({
+            "id": "p2",
+            "type": "page",
+            "title": "Second",
+            "body": "second\n",
+            "rev": 1,
+            "edit_token": "t3",
+        }))
+        .expect("content");
+        cache
+            .workspaces
+            .insert("p2".to_owned(), cached_workspace(&second));
+        cache.summaries.push(Summary::from(&second));
+        cache
+            .workspaces
+            .insert("p1".to_owned(), cached_workspace(&fresh));
+        cache.summaries.push(Summary::from(&fresh));
+        let snapshot: Content = serde_json::from_value(json!({
+            "id": "p1",
+            "type": "page",
+            "title": "Snapshot",
+            "body": "snapshot\n",
+            "rev": 3,
+            "edit_token": "t4",
+        }))
+        .expect("content");
+        assert!(replace_subscription_snapshot_cache(
+            &mut cache,
+            std::slice::from_ref(&snapshot),
+            &[Summary::from(&snapshot)],
+        ));
+        assert_eq!(cache.workspaces.len(), 1);
+        assert_eq!(cache.workspaces["p1"].page.body, "snapshot\n");
+        assert_eq!(cache.summaries.len(), 1);
+        assert_eq!(cache.summaries[0].title, "Snapshot");
     }
 }

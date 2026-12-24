@@ -2447,6 +2447,9 @@ impl FolioState {
             }
         }
         let summary_by_id = summary_map.clone();
+        let mut cached_contents: Vec<Content> = Vec::new();
+        let mut cached_summaries: Vec<Summary> = Vec::new();
+        let mut cached_removed: Vec<String> = Vec::new();
 
         // Apply summaries before touching buffers. Deleted ids disappear from
         // the list and the title/link indices together.
@@ -2460,7 +2463,9 @@ impl FolioState {
             if change.deleted {
                 self.remove_summary(&change.id);
                 summary_map.remove(&change.id);
+                cached_removed.push(change.id.clone());
             } else if let Some(summary) = summary_map.remove(&change.id) {
+                cached_summaries.push(summary.clone());
                 self.upsert_summary(summary);
             }
         }
@@ -2477,6 +2482,7 @@ impl FolioState {
             if positions.get(&id).is_some_and(|p| *p >= sequence) {
                 continue;
             }
+            cached_summaries.push(summary.clone());
             self.upsert_summary(summary);
         }
         self.rebuild_titles();
@@ -2534,9 +2540,12 @@ impl FolioState {
                 );
                 continue;
             }
+            cached_contents.push(content.clone());
             self.apply_external_content(&change.id, &content);
             self.set_subscription_position(&change.id, sequence);
         }
+        self.source
+            .record_subscription_state(&cached_contents, &cached_summaries, &cached_removed);
         self.subscription_sequence
             .set(self.subscription_sequence.get().max(sequence));
     }
@@ -2621,6 +2630,10 @@ impl FolioState {
                 self.mark_content_deleted(&id);
             }
         }
+        let cached_contents: Vec<Content> = contents.values().cloned().collect();
+        let cached_summaries = self.summaries.get_untracked();
+        self.source
+            .replace_subscription_snapshot(&cached_contents, &cached_summaries);
         self.subscription_positions
             .borrow_mut()
             .retain(|_, position| *position > sequence);
@@ -2698,6 +2711,8 @@ impl FolioState {
         self.rebuild_titles();
         self.sync_link_indexes();
         self.mark_content_deleted(id);
+        let removed = [id.to_owned()];
+        self.source.record_subscription_state(&[], &[], &removed);
         self.persist_subscription_checkpoint_if_settled();
     }
 
@@ -2876,6 +2891,8 @@ impl FolioState {
             self.rebuild_titles();
             self.sync_link_indexes();
             self.mark_content_deleted(&id);
+            self.source
+                .record_subscription_state(&[], &[], std::slice::from_ref(&id));
             self.set_subscription_position(&id, deferred.sequence);
             return;
         }
@@ -2883,9 +2900,10 @@ impl FolioState {
             && deferred.sequence >= position
         {
             self.update_tab_meta(&summary.id, &summary.title, &summary.content_type);
-            self.upsert_summary(summary);
+            self.upsert_summary(summary.clone());
             self.rebuild_titles();
             self.sync_link_indexes();
+            self.source.record_subscription_state(&[], &[summary], &[]);
         }
         if deferred.sequence <= position {
             self.set_subscription_position(&id, deferred.sequence.max(position));
@@ -2910,6 +2928,7 @@ impl FolioState {
             return;
         }
         self.apply_external_content(&id, &content);
+        self.source.record_subscription_state(&[content], &[], &[]);
         self.set_subscription_position(&id, deferred.sequence);
     }
 
@@ -9952,6 +9971,58 @@ mod tests {
                     self.subscription_checkpoints.borrow_mut().remove(condition);
                 }
             }
+        }
+
+        fn record_subscription_state(
+            &self,
+            contents: &[Content],
+            summaries: &[Summary],
+            removed: &[String],
+        ) {
+            let mut workspaces = self.workspaces.borrow_mut();
+            for content in contents {
+                if let Some(workspace) = workspaces.get_mut(&content.id) {
+                    workspace.page = content.clone();
+                }
+            }
+            for id in removed {
+                workspaces.remove(id);
+            }
+            drop(workspaces);
+            let mut list = self.summaries.borrow_mut();
+            for summary in summaries {
+                if let Some(existing) = list.iter_mut().find(|item| item.id == summary.id) {
+                    let mut next = summary.clone();
+                    if next.outgoing_count.is_none() {
+                        next.outgoing_count = existing.outgoing_count;
+                    }
+                    if next.backlinks_count.is_none() {
+                        next.backlinks_count = existing.backlinks_count;
+                    }
+                    if next.thumbnail.is_none() {
+                        next.thumbnail = existing.thumbnail.clone();
+                    }
+                    *existing = next;
+                } else {
+                    list.insert(0, summary.clone());
+                }
+            }
+            for id in removed {
+                list.retain(|summary| summary.id != *id);
+            }
+        }
+
+        fn replace_subscription_snapshot(&self, contents: &[Content], summaries: &[Summary]) {
+            let allowed: BTreeSet<String> = contents.iter().map(|c| c.id.clone()).collect();
+            let mut workspaces = self.workspaces.borrow_mut();
+            workspaces.retain(|id, _| allowed.contains(id));
+            for content in contents {
+                if let Some(workspace) = workspaces.get_mut(&content.id) {
+                    workspace.page = content.clone();
+                }
+            }
+            drop(workspaces);
+            *self.summaries.borrow_mut() = summaries.to_vec();
         }
 
         fn status(&self) -> Source {
@@ -21878,6 +21949,94 @@ mod tests {
                 "the deleted draft must not block closing the window"
             );
         }
+    }
+
+    #[test]
+    fn subscription_applied_state_and_removal_reach_the_source_cache() {
+        let source = FakeSource::new(&[("p1", "One", "old")]);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let base = fake_content(&source, "p1");
+        let updated = sub_variant(&base, "fresh body\n", "Renamed", 2, "ext");
+        push_changes(
+            &sub_runner,
+            2,
+            vec![sub_change(&updated)],
+            vec![Summary::from(&updated)],
+        );
+        state.pump_subscription_events();
+        assert_eq!(
+            source
+                .summaries
+                .borrow()
+                .iter()
+                .find(|summary| summary.id == "p1")
+                .map(|summary| summary.title.as_str()),
+            Some("Renamed")
+        );
+        assert_eq!(
+            source.workspaces.borrow()["p1"].page.body,
+            "fresh body\n",
+            "the applied body is written to the cache"
+        );
+        assert_eq!(
+            source
+                .subscription_checkpoint("wiki")
+                .map(|checkpoint| checkpoint.cursor)
+                .as_deref(),
+            Some("c2")
+        );
+
+        // A restart from the same cache shows the applied title and body.
+        let restarted = FolioState::new_with_subscription_runner(
+            source.clone(),
+            true,
+            ManualSubscriptionRunner::new(),
+        );
+        assert!(
+            restarted
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == "p1" && summary.title == "Renamed")
+        );
+        let _ = restarted.ensure_buffer_loaded("p1");
+        assert_eq!(
+            buffer_of(&restarted, "p1").text.get_untracked(),
+            "fresh body\n"
+        );
+
+        push_changes(
+            &sub_runner,
+            3,
+            vec![SubscriptionChange {
+                id: "p1".to_owned(),
+                deleted: true,
+                content: None,
+                summary: None,
+                kinds: vec!["wiki".to_owned()],
+            }],
+            Vec::new(),
+        );
+        state.pump_subscription_events();
+        assert!(!source.workspaces.borrow().contains_key("p1"));
+        assert!(
+            !source
+                .summaries
+                .borrow()
+                .iter()
+                .any(|summary| summary.id == "p1")
+        );
+        assert_eq!(
+            source
+                .subscription_checkpoint("wiki")
+                .map(|checkpoint| checkpoint.cursor)
+                .as_deref(),
+            Some("c3")
+        );
     }
 
     #[test]
