@@ -4671,8 +4671,6 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - anti-webui-app 0.1.0
-  - anti-webui-core 0.1.0
   - anti-webui-internal 0.1.0
   - anti-webui-macros 0.1.0
   - anti-webui-style 0.1.0
@@ -4682,6 +4680,8 @@ Used by:
   - anti-webui-widgets 0.1.0
   - anti-webui-x11 0.1.0
   - anti-webui 0.1.0
+  - anti-webui-app 0.1.0
+  - anti-webui-core 0.1.0
   - jni-macros 0.22.5 <https://github.com/jni-rs/jni-rs>
   - jni-sys-macros 0.4.1 <https://github.com/jni-rs/jni-sys>
   - jni 0.22.5 <https://github.com/jni-rs/jni-rs>

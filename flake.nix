@@ -243,23 +243,20 @@
                 src = self;
                 cargoLock = {
                   lockFile = ./Cargo.lock;
-                  # AntiWebUI is a git dependency used by the Wiki GUI. The
-                  # workspace lockfile is vendored as a whole, so every crate
-                  # from that repository needs the same source hash.
+                  # The workspace lockfile contains git dependencies; one hash
+                  # per git revision is enough. Crates patched to local paths
+                  # in Cargo.toml are not git dependencies and must not be listed.
                   outputHashes = {
                     "anti-webui-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
-                    "anti-webui-app-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
-                    "anti-webui-code-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
-                    "anti-webui-core-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
                     "anti-webui-internal-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
                     "anti-webui-macros-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
-                    "anti-webui-markdown-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
                     "anti-webui-style-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
                     "anti-webui-symbols-outlined-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
                     "anti-webui-wayland-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
                     "anti-webui-wgpu-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
                     "anti-webui-widgets-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
                     "anti-webui-x11-0.1.0" = "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
+                    "tree-sitter-ledger-0.0.1" = "sha256-+BgSLNGbtRsQZkw4gBe2K2pcGynDDv8bh9upN3lDPAg=";
                   };
                 };
                 cargoBuildFlags = [ "--package" package ];
