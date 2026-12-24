@@ -665,12 +665,6 @@ pub(crate) fn rpc(method: &str, params: Value) -> Result<Value, String> {
     rpc_detailed(method, params).map_err(|failure| failure.message)
 }
 
-#[allow(dead_code)]
-pub(crate) fn save_content(id: &str, rev: u64, body: &str) -> Result<Content, String> {
-    let value = rpc("save", json!({ "id": id, "rev": rev, "body": body }))?;
-    serde_json::from_value(value).map_err(|error| format!("save の解釈に失敗: {error}"))
-}
-
 /// The minimal argument interpretation the local providers support:
 /// `depth: N` for `wiki/transclude`. Full query/argument parsing is not
 /// implemented yet.

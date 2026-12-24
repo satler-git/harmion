@@ -15,9 +15,6 @@ mod folio_cards;
 mod folio_theme;
 mod highlight;
 mod icons;
-// The manager is retained for the external-editor path and is wired to the
-// command palette in the following change.
-#[allow(dead_code)]
 mod neovide;
 mod source;
 mod syntax;

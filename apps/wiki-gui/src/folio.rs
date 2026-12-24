@@ -64,6 +64,10 @@ const PALETTE_EMPTY_LIMIT: usize = 20;
 
 type TodayClock = Rc<dyn Fn() -> Date>;
 
+/// Opens a Content in the external editor. The default goes through
+/// [`neovide::Manager`] (Neovide / Neovim); tests replace it with a probe.
+type EditorOpen = dyn Fn(&str, &str) -> Result<neovide::OpenOutcome, String>;
+
 /// Truncate to `max` characters and append an ellipsis only when something
 /// was removed. Character-based so Japanese titles and excerpts are not cut
 /// in the middle of a code point.
@@ -495,8 +499,9 @@ fn home_tab(view_id: String) -> FolioTab {
 }
 
 /// One row of the `Ctrl+K` palette (D-54). The palette is one list: a row
-/// either opens a page, creates one, opens today's daily, opens settings or
-/// jumps to a heading of the current page.
+/// either opens a page, creates one, opens today's daily, opens settings,
+/// opens the home tab, opens the active page in Neovim, or jumps to a heading
+/// of the current page.
 #[derive(Clone)]
 enum PaletteAction {
     Page {
@@ -512,6 +517,8 @@ enum PaletteAction {
     },
     Settings,
     Home,
+    /// Opens the active page in the external editor (D-51 side route).
+    Neovim,
     Heading {
         line: usize,
         level: usize,
@@ -526,6 +533,15 @@ struct PaletteItem {
     shortcut: Option<&'static str>,
     /// Headings below the top level are indented and muted (palette.elyx).
     nested: bool,
+}
+
+/// External-editor command triggers. Like the settings/home commands, only an
+/// exact query shows the command row (ASCII case-insensitive).
+fn is_neovim_query(query: &str) -> bool {
+    matches!(
+        query.trim().to_ascii_lowercase().as_str(),
+        "neovim" | "nvim" | "neovide" | "ネオビム" | "ネオヴィム"
+    )
 }
 
 /// A tab that was closed in any window, kept for `Ctrl+Shift+T` (design §3,
@@ -585,6 +601,9 @@ pub(crate) struct FolioCore {
     /// Prevents recursive buffer release while a release pass is flushing or
     /// disposing buffers.
     releasing: Cell<bool>,
+    /// Shared external-editor opener. The palette command uses this for the
+    /// active Content; tests install a probe.
+    editor_opener: Rc<RefCell<Box<EditorOpen>>>,
 }
 
 impl FolioCore {
@@ -767,6 +786,11 @@ impl FolioState {
                     })
                     .filter(|id| *id != 0)
             };
+        let manager = Rc::new(RefCell::new(neovide::Manager::detect()));
+        let editor_opener: Rc<RefCell<Box<EditorOpen>>> =
+            Rc::new(RefCell::new(Box::new(move |id: &str, title: &str| {
+                manager.borrow_mut().open(id, title)
+            })));
         let core = Rc::new(FolioCore {
             source,
             snapshot,
@@ -785,6 +809,7 @@ impl FolioState {
             next_window_id: Cell::new(0),
             next_view_id: Cell::new(0),
             releasing: Cell::new(false),
+            editor_opener,
         });
         core.status.set(core.source.status());
         let state = Self::new_window_state_with_id(core, saved_first_id);
@@ -2877,6 +2902,51 @@ impl FolioState {
         }
     }
 
+    /// The active tab's Content, or None for the temporary home tab and an
+    /// empty window. The external-editor command only exists for a real page.
+    fn active_page_for_editor(&self) -> Option<(String, String)> {
+        let tabs = self.tabs.get_untracked();
+        let tab = tabs.get(self.active_index())?;
+        if tab.id == HOME_TAB_ID {
+            return None;
+        }
+        Some((tab.id.clone(), tab.title.clone()))
+    }
+
+    /// Flushes the active page (title draft, body, and editable embeds) and
+    /// opens its ContentId in the external editor. The palette stays open on a
+    /// save or launch failure so the error is visible and no edit is dropped.
+    fn open_active_in_neovim(&self) {
+        let Some((id, title)) = self.active_page_for_editor() else {
+            self.palette_notice
+                .set(Some("開いているページがありません".to_owned()));
+            return;
+        };
+        let saved = self.flush_title_draft(&id) && self.flush_reachable_from(&id);
+        if !saved {
+            self.palette_notice.set(Some("保存できません".to_owned()));
+            return;
+        }
+        let result = {
+            let opener = self.editor_opener.borrow();
+            opener(&id, &title)
+        };
+        match result {
+            Ok(outcome) => {
+                eprintln!("wiki-gui: {}", outcome.message);
+                if let Some(warning) = outcome.warning {
+                    eprintln!("wiki-gui: {warning}");
+                }
+                self.close_palette();
+            }
+            Err(error) => {
+                eprintln!("wiki-gui: neovim open failed: {error}");
+                self.palette_notice
+                    .set(Some("エディタを開けません".to_owned()));
+            }
+        }
+    }
+
     fn open_palette(&self) {
         self.palette_search_token
             .set(self.palette_search_token.get().wrapping_add(1));
@@ -2978,6 +3048,8 @@ impl FolioState {
             }
         } else {
             let needle = query.trim();
+            let neovim_keyword = is_neovim_query(needle);
+            let neovim = neovim_keyword && self.active_page_for_editor().is_some();
             if needle.is_empty() {
                 self.refresh_today();
                 for summary in self.frecency_pages().into_iter().take(PALETTE_EMPTY_LIMIT) {
@@ -3050,10 +3122,24 @@ impl FolioState {
                         nested: false,
                     });
                 }
+                if neovim {
+                    items.push(PaletteItem {
+                        title: "Neovim で開く".to_owned(),
+                        excerpt: String::new(),
+                        action: PaletteAction::Neovim,
+                        shortcut: None,
+                        nested: false,
+                    });
+                }
                 if search {
                     match self.source.search(needle) {
                         Ok(results) => {
-                            if results.is_empty() && !settings && !home && exact_page.is_none() {
+                            if results.is_empty()
+                                && !settings
+                                && !home
+                                && !neovim
+                                && exact_page.is_none()
+                            {
                                 notice = Some("見つかりません".to_owned());
                             }
                             let needle_lower = needle.to_lowercase();
@@ -3085,7 +3171,7 @@ impl FolioState {
                         }
                     }
                 }
-                if exact_page.is_none() && !settings && !home {
+                if exact_page.is_none() && !settings && !home && !neovim_keyword {
                     items.push(PaletteItem {
                         title: format!("『{needle}』を作る"),
                         excerpt: String::new(),
@@ -3164,6 +3250,11 @@ impl FolioState {
             PaletteAction::Home => {
                 self.close_palette();
                 self.open_home();
+            }
+            PaletteAction::Neovim => {
+                // Keep the palette open until the editor accepts the request,
+                // so a save or launch failure can be shown in place.
+                self.open_active_in_neovim();
             }
             PaletteAction::Heading { line, .. } => {
                 self.close_palette();
@@ -6864,6 +6955,7 @@ fn palette_view(state: &FolioState) -> View {
                     | PaletteAction::Create { .. }
                     | PaletteAction::Settings
                     | PaletteAction::Home
+                    | PaletteAction::Neovim
             );
             let mut row = palette_row(&results_state, index, item, index == selected, highlight);
             if index > 0 && (compact || previous_compact) {
@@ -7033,11 +7125,13 @@ fn palette_row(
         PaletteAction::Daily { .. }
         | PaletteAction::Create { .. }
         | PaletteAction::Settings
-        | PaletteAction::Home => {
+        | PaletteAction::Home
+        | PaletteAction::Neovim => {
             let (symbol, icon_color, label_color, label_font) = match &item.action {
                 PaletteAction::Create { .. } => (icons::ADD, ACCENT, ACCENT, sans()),
                 PaletteAction::Daily { .. } => (icons::CALENDAR_TODAY, TEXT_FAINT, TEXT, mono()),
                 PaletteAction::Home => (icons::HOME, TEXT_MUTED, TEXT, sans()),
+                PaletteAction::Neovim => (icons::OPEN_IN_NEW, TEXT_MUTED, TEXT, sans()),
                 _ => (icons::SETTINGS, TEXT_MUTED, TEXT, sans()),
             };
             let left = div()
@@ -7668,6 +7762,7 @@ mod tests {
     use serde_json::{Value, json};
 
     type Normalizer = Box<dyn Fn(&str) -> String>;
+    type EditorProbe = (Rc<RefCell<Vec<(String, String)>>>, Rc<Cell<bool>>);
 
     /// The 409 shapes the two backends send: the store's `fields[]`, the node
     /// backend's `save_body` singular `field`, and the node `update_meta`
@@ -8476,6 +8571,29 @@ mod tests {
 
     fn buffer_of(state: &FolioState, id: &str) -> Rc<DocumentBuffer> {
         state.buffer(id).expect("buffer")
+    }
+
+    /// Replaces the external-editor launcher with a probe that records calls
+    /// and can be switched to fail.
+    fn install_editor_probe(state: &FolioState) -> EditorProbe {
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let fail = Rc::new(Cell::new(false));
+        let probe_opened = opened.clone();
+        let probe_fail = fail.clone();
+        *state.core.editor_opener.borrow_mut() = Box::new(move |id: &str, title: &str| {
+            probe_opened
+                .borrow_mut()
+                .push((id.to_owned(), title.to_owned()));
+            if probe_fail.get() {
+                Err("neovide is unavailable".to_owned())
+            } else {
+                Ok(crate::neovide::OpenOutcome {
+                    message: format!("Neovide · {title}"),
+                    warning: None,
+                })
+            }
+        });
+        (opened, fail)
     }
 
     fn second_view(buffer: &Rc<DocumentBuffer>) -> Rc<BufferView> {
@@ -13194,6 +13312,154 @@ mod tests {
         let daily = items.last().expect("daily row");
         assert!(matches!(daily.action, PaletteAction::Daily { .. }));
         assert_eq!(daily.shortcut, Some("Ctrl+D"));
+    }
+
+    #[test]
+    fn palette_neovim_command_only_on_keywords_and_an_active_page() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        assert!(
+            state
+                .palette_items
+                .get_untracked()
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Neovim)),
+            "the neovim command is hidden on empty input"
+        );
+
+        for query in [
+            "neovim",
+            "Neovim",
+            "nvim",
+            "neovide",
+            "ネオビム",
+            "ネオヴィム",
+        ] {
+            state.set_palette_query(query);
+            ui.update();
+            let items = state.palette_items.get_untracked();
+            let item = items
+                .iter()
+                .find(|item| matches!(item.action, PaletteAction::Neovim))
+                .unwrap_or_else(|| panic!("missing neovim command for {query}"));
+            assert_eq!(item.title, "Neovim で開く");
+            assert!(
+                items
+                    .iter()
+                    .all(|item| !matches!(item.action, PaletteAction::Create { .. })),
+                "the neovim keyword suppresses creating a page for {query}"
+            );
+        }
+
+        state.set_palette_query("Alpha");
+        ui.update();
+        assert!(
+            state
+                .palette_items
+                .get_untracked()
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Neovim)),
+            "a normal search does not offer the neovim command"
+        );
+
+        state.close_palette();
+        state.open_home();
+        shortcut(&mut ui, "k");
+        state.set_palette_query("neovim");
+        ui.update();
+        assert_eq!(state.active_id().as_deref(), Some(HOME_TAB_ID));
+        let items = state.palette_items.get_untracked();
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Neovim)),
+            "the home tab has no page Content to open"
+        );
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Create { .. })),
+            "the neovim keyword still suppresses the create row on the home tab"
+        );
+    }
+
+    #[test]
+    fn palette_neovim_flushes_a_dirty_page_before_opening_and_closes() {
+        let source = FakeSource::new(&[("p1", "Alpha", "alpha body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let (opened, _fail) = install_editor_probe(&state);
+        let p1 = buffer_of(&state, "p1");
+        p1.text.set("edited body".to_owned());
+        state.on_buffer_change("p1", "edited body");
+        assert!(p1.dirty.get());
+
+        shortcut(&mut ui, "k");
+        state.set_palette_query("neovim");
+        ui.update();
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+
+        assert!(!state.palette_open.get_untracked());
+        assert!(!p1.dirty.get(), "the dirty page was flushed before opening");
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 1, "edited body".to_owned())]
+        );
+        assert_eq!(
+            opened.borrow().as_slice(),
+            &[("p1".to_owned(), "Alpha".to_owned())]
+        );
+    }
+
+    #[test]
+    fn palette_neovim_keeps_the_palette_open_when_save_or_launch_fails() {
+        let source = FakeSource::new(&[("p1", "Alpha", "alpha body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let (opened, fail) = install_editor_probe(&state);
+        let p1 = buffer_of(&state, "p1");
+        p1.text.set("edited body".to_owned());
+        state.on_buffer_change("p1", "edited body");
+        source.fail_save.set(true);
+
+        shortcut(&mut ui, "k");
+        state.set_palette_query("neovim");
+        ui.update();
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+
+        assert!(state.palette_open.get_untracked());
+        assert_eq!(
+            state.palette_notice.get_untracked().as_deref(),
+            Some("保存できません")
+        );
+        assert!(
+            opened.borrow().is_empty(),
+            "the editor is not opened on a failed save"
+        );
+        assert!(
+            p1.dirty.get(),
+            "the draft stays dirty after the failed flush"
+        );
+
+        source.fail_save.set(false);
+        fail.set(true);
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+
+        assert!(state.palette_open.get_untracked());
+        assert_eq!(
+            state.palette_notice.get_untracked().as_deref(),
+            Some("エディタを開けません")
+        );
+        assert!(!p1.dirty.get(), "the retry flushed the dirty page first");
+        assert_eq!(
+            opened.borrow().as_slice(),
+            &[("p1".to_owned(), "Alpha".to_owned())]
+        );
     }
 
     #[test]
