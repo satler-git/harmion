@@ -271,6 +271,9 @@ pub(super) fn fixture_page(
         created: "2026-10-02".to_owned(),
         updated_at: 202611221431,
         updated_label: "14:31".to_owned(),
+        edit_token: String::new(),
+        update_id: String::new(),
+        body_update_id: None,
     }
 }
 
@@ -290,6 +293,9 @@ pub(super) fn fixture_snippet(id: &str, title: &str, body: &str) -> Content {
         created: "2026-10-02".to_owned(),
         updated_at: 202611221431,
         updated_label: "14:31".to_owned(),
+        edit_token: String::new(),
+        update_id: String::new(),
+        body_update_id: None,
     }
 }
 
@@ -635,6 +641,9 @@ pub(super) fn generic_workspace(summary: &Summary) -> Workspace {
         created: "2026-10-20".to_owned(),
         updated_at: 0,
         updated_label: summary.updated_label.clone(),
+        edit_token: String::new(),
+        update_id: String::new(),
+        body_update_id: None,
     };
     Workspace {
         page,

@@ -24,7 +24,11 @@ use crate::folio_cards::{
     link_region,
 };
 use crate::folio_theme::*;
-use crate::source::{attribute as source_attribute, attribute_string};
+use crate::source::{ConflictField, attribute as source_attribute, attribute_string, excerpt_of};
+use crate::write::{
+    OperationReceipt, PendingWrite, WriteBasis, WriteLog, WriteOperation, WritePlan, WriteReceipt,
+    WriteStatus,
+};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Deref;
@@ -57,6 +61,14 @@ enum HomeSort {
     Updated,
     Linked,
     Orphan,
+}
+
+/// Result of checking a cached basis before building a write plan.
+enum BasisOutcome {
+    Proceed,
+    AlreadyStored,
+    Conflict,
+    Unverified,
 }
 
 const PALETTE_SEARCH_DEBOUNCE_MS: u64 = 120;
@@ -236,6 +248,14 @@ struct DocumentBuffer {
     /// matches the value captured before the request, so an older response
     /// never overwrites newer edits.
     save_generation: Cell<u64>,
+    /// The last basis confirmed by a receipt or a live read. A plan captures
+    /// this token; newer edits never change a plan already sent.
+    basis: RefCell<WriteBasis>,
+    /// The request id of the plan managing this Content, when one is pending.
+    pending_write: RefCell<Option<String>>,
+    /// Set when the basis came from a cache or an expired token and must be
+    /// checked against a fresh read before a new plan is built.
+    basis_needs_check: Cell<bool>,
     /// Invalidates earlier debounce/retry timers.
     schedule_token: Cell<u64>,
     /// Invalidates earlier deferred embed prefetch passes.
@@ -298,6 +318,9 @@ impl DocumentBuffer {
             title_draft: signal(String::new()),
             title_error: signal(None),
             save_generation: Cell::new(0),
+            basis: RefCell::new(WriteBasis::default()),
+            pending_write: RefCell::new(None),
+            basis_needs_check: Cell::new(false),
             schedule_token: Cell::new(0),
             prefetch_token: Cell::new(0),
             retry_delay_ms: Cell::new(AUTOSAVE_DELAY_MS),
@@ -688,6 +711,12 @@ pub(crate) struct FolioCore {
     /// Shared external-editor opener. The palette command uses this for the
     /// active Content; tests install a probe.
     editor_opener: Rc<RefCell<Box<EditorOpen>>>,
+    /// At most one pending logical write per Content. The plan is the exact
+    /// request that may be retried; it is shared by every window viewing the
+    /// same DocumentBuffer.
+    writes: Rc<RefCell<BTreeMap<String, PendingWrite>>>,
+    /// This GUI's own sent bodies and versions, scoped by source identity.
+    write_log: Rc<RefCell<WriteLog>>,
 }
 
 impl FolioCore {
@@ -894,6 +923,8 @@ impl FolioState {
             next_view_id: Cell::new(0),
             releasing: Cell::new(false),
             editor_opener,
+            writes: Rc::new(RefCell::new(BTreeMap::new())),
+            write_log: Rc::new(RefCell::new(WriteLog::default())),
         });
         core.status.set(core.source.status());
         let state = Self::new_window_state_with_id(core, saved_first_id);
@@ -1482,6 +1513,25 @@ impl FolioState {
             info,
             ..
         } = workspace;
+        let identity = self.source.identity();
+        let own = {
+            let log = self.write_log.borrow();
+            log.is_own_body(&identity, id, &page.body)
+                || log.is_own_version(
+                    &identity,
+                    id,
+                    &page.update_id,
+                    page.body_update_id.as_deref(),
+                )
+        };
+        *buffer.basis.borrow_mut() = WriteBasis {
+            edit_token: page.edit_token.clone(),
+            update_id: page.update_id.clone(),
+            body_update_id: page.body_update_id.clone(),
+        };
+        buffer
+            .basis_needs_check
+            .set(self.source.status() != Source::Server || page.edit_token.is_empty());
         *buffer.saved_body.borrow_mut() = page.body.clone();
         *buffer.saved_title.borrow_mut() = page.title.clone();
         *buffer.saved_kind.borrow_mut() = page.content_type.clone();
@@ -1502,10 +1552,13 @@ impl FolioState {
         // already mounted, its on_change sees a clean buffer whose text
         // equals the saved body and does not dirty it.
         buffer.text.set(page.body.clone());
-        // A clean install replaces the document; the previous text must not be
-        // one Ctrl+Z away. This covers loads, external updates, embed refreshes
-        // and conflict reloads, since they all install through here.
-        buffer.clear_history();
+        // A clean external install replaces the document; the previous text
+        // must not be one Ctrl+Z away. This covers loads, external updates,
+        // embed refreshes and conflict reloads. A workspace view of this GUI's
+        // own accepted write takes the confirmation path and keeps the history.
+        if !own {
+            buffer.clear_history();
+        }
         self.update_tab_meta(id, &page.title, &page.content_type);
         if reload {
             self.embed_revs
@@ -1693,96 +1746,385 @@ impl FolioState {
     /// explicit overwrite action (and Ctrl+S on a conflicted buffer): autosave,
     /// close and every background path never write over a conflict.
     fn save_document_inner(&self, id: &str, allow_conflicted: bool) {
+        self.save_document_attempt(id, allow_conflicted, true);
+    }
+
+    fn save_document_attempt(&self, id: &str, allow_conflicted: bool, allow_basis_retry: bool) {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
         if !buffer.dirty.get() && !allow_conflicted {
             return;
         }
-        // Autosave is stopped for a conflicted Content; only the explicit
-        // overwrite action calls through.
         if !allow_conflicted && buffer.conflict.get_untracked().is_some() {
             return;
         }
+        // A plan whose result is unknown is retried before any new body is
+        // sent. Its snapshot was fixed when it was created.
+        if let Some(pending) = self.pending_write(id) {
+            self.send_plan(
+                id,
+                pending.plan,
+                pending.generation,
+                allow_conflicted,
+                allow_basis_retry,
+            );
+            return;
+        }
         let body = buffer.text.get_untracked();
-        let rev = buffer.rev.get();
-        let generation = buffer.save_generation.get();
-        // A matching body is clean for every path except the explicit
-        // overwrite, which writes even a body the user reverted to the saved
-        // text: the server holds a newer revision, and the user asked for this
-        // device's content to win.
         if *buffer.saved_body.borrow() == body && !allow_conflicted {
             buffer.dirty.set(false);
             buffer.save_error.set(None);
             return;
         }
-        match self.source.save(id, rev, &body) {
-            Ok(content) => {
-                buffer.rev.set(content.rev);
-                buffer.conflict.set(None);
-                *buffer.saved_body.borrow_mut() = content.body.clone();
-                *buffer.saved_title.borrow_mut() = content.title.clone();
-                *buffer.saved_kind.borrow_mut() = content.content_type.clone();
-                // Embeds of this page re-resolve at the new revision, so the
-                // other views of the same Content update after a save.
-                self.embed_revs
-                    .update(|revs| revs.insert(id.to_owned(), content.rev));
-                self.update_tab_meta(id, &content.title, &content.content_type);
-                // The summary's excerpt and revision follow the saved body.
-                self.replace_summary(&content);
-                buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
-                if buffer.save_generation.get() == generation {
-                    buffer.dirty.set(false);
-                    buffer.save_error.set(None);
-                    // M2: if the server normalized the body, reconcile the
-                    // editor. The clean flag and saved body are already
-                    // updated, so the resulting on_change is ignored.
-                    if buffer.text.get_untracked() != content.body {
-                        buffer.text.set(content.body);
-                    }
-                } else {
-                    // New edits arrived while the save was in flight. Keep
-                    // them and send them with the new revision.
-                    buffer.dirty.set(true);
-                    self.schedule_save(id, AUTOSAVE_DELAY_MS);
-                }
-                // The save changed this page's links; re-read only this
-                // page's metadata. Other open tabs are refreshed on switch.
-                self.refresh_buffer_meta(id);
-                self.mark_other_buffers_stale(id);
+        if allow_conflicted {
+            // The explicit overwrite must use the node's current basis even
+            // though its body differs from the local draft.
+            if !self.refresh_overwrite_basis(id) {
+                self.note_save_failure(id);
                 self.status.set(self.source.status());
-                // A buffer kept only because its save failed or conflicted can
-                // now be released if nothing references it anymore.
-                self.release_buffer_if_unused(id);
+                return;
+            }
+        } else {
+            let needs_check =
+                buffer.basis_needs_check.get() || buffer.basis.borrow().edit_token.is_empty();
+            if needs_check {
+                match self.check_basis(id) {
+                    BasisOutcome::Proceed => {}
+                    BasisOutcome::AlreadyStored | BasisOutcome::Conflict => return,
+                    BasisOutcome::Unverified => {
+                        self.note_save_failure(id);
+                        self.status.set(self.source.status());
+                        return;
+                    }
+                }
+            }
+        }
+        let basis = buffer.basis.borrow().clone();
+        if basis.edit_token.is_empty() {
+            buffer.save_error.set(Some("保存できません".to_owned()));
+            self.status.set(self.source.status());
+            return;
+        }
+        let operation = WriteOperation {
+            id: id.to_owned(),
+            basis,
+            body: buffer.text.get_untracked(),
+            revision: buffer.rev.get(),
+        };
+        let plan = WritePlan::new(vec![operation]);
+        let generation = buffer.save_generation.get();
+        self.begin_write(id, &plan, generation);
+        self.send_plan(id, plan, generation, allow_conflicted, allow_basis_retry);
+    }
+
+    fn pending_write(&self, id: &str) -> Option<PendingWrite> {
+        self.writes.borrow().get(id).cloned()
+    }
+
+    fn begin_write(&self, id: &str, plan: &WritePlan, generation: u64) {
+        self.writes.borrow_mut().insert(
+            id.to_owned(),
+            PendingWrite {
+                plan: plan.clone(),
+                generation,
+            },
+        );
+        if let Some(buffer) = self.buffer(id) {
+            *buffer.pending_write.borrow_mut() = Some(plan.request_id.clone());
+        }
+    }
+
+    fn finish_write(&self, plan: &WritePlan) {
+        for operation in &plan.operations {
+            self.writes.borrow_mut().remove(&operation.id);
+            if let Some(buffer) = self.buffer(&operation.id) {
+                let mut pending = buffer.pending_write.borrow_mut();
+                if pending.as_deref() == Some(plan.request_id.as_str()) {
+                    *pending = None;
+                }
+            }
+        }
+    }
+
+    fn send_plan(
+        &self,
+        id: &str,
+        plan: WritePlan,
+        generation: u64,
+        allow_conflicted: bool,
+        allow_basis_retry: bool,
+    ) {
+        match self.source.save_plan(&plan) {
+            Ok(receipt) => {
+                self.apply_receipt(id, &plan, generation, receipt);
             }
             Err(error) => {
+                let identity = self.source.identity();
+                if error.is_unknown() {
+                    // The write may have landed. Keep the exact plan and its
+                    // body fingerprint so a recovered echo is not mistaken for
+                    // an external update.
+                    if let Some(operation) = plan.operation(id) {
+                        self.write_log.borrow_mut().record_body(
+                            &identity,
+                            id,
+                            &harmion_wiki_core::normalize_body(&operation.body),
+                        );
+                    }
+                    eprintln!("wiki-gui: save outcome unknown for {id}: {error}");
+                    self.note_save_failure(id);
+                    self.status.set(self.source.status());
+                    return;
+                }
+                self.finish_write(&plan);
+                if error.is_token_expired() {
+                    eprintln!("wiki-gui: save token expired for {id}: {error}");
+                    let outcome = if allow_conflicted {
+                        if self.refresh_overwrite_basis(id) {
+                            BasisOutcome::Proceed
+                        } else {
+                            BasisOutcome::Unverified
+                        }
+                    } else {
+                        self.check_basis(id)
+                    };
+                    match outcome {
+                        BasisOutcome::Proceed => {
+                            if allow_basis_retry {
+                                self.save_document_attempt(id, allow_conflicted, false);
+                            } else {
+                                self.note_save_failure(id);
+                            }
+                        }
+                        BasisOutcome::AlreadyStored | BasisOutcome::Conflict => {}
+                        BasisOutcome::Unverified => self.note_save_failure(id),
+                    }
+                    self.status.set(self.source.status());
+                    return;
+                }
                 if let Some(conflict) = error.conflict() {
-                    // The server answered: this is not a transport failure and
-                    // must not become a generic 「保存できません」. Stop the
-                    // retry loop, keep the draft, and show the conflict.
                     eprintln!("wiki-gui: save conflict for {id}: {error}");
                     self.note_conflict(id, conflict);
                     self.status.set(self.source.status());
                     return;
                 }
                 eprintln!("wiki-gui: save failed for {id}: {error}");
-                buffer.save_error.set(Some("保存できません".to_owned()));
-                // Dirty and the edited body stay; retry with backoff. A
-                // conflicted Content must not re-arm the timer: the explicit
-                // overwrite action is the only way past the conflict.
-                if buffer.conflict.get_untracked().is_none() {
-                    let delay = buffer
-                        .retry_delay_ms
-                        .get()
-                        .clamp(AUTOSAVE_DELAY_MS, MAX_RETRY_DELAY_MS);
-                    buffer
-                        .retry_delay_ms
-                        .set((delay.saturating_mul(2)).min(MAX_RETRY_DELAY_MS));
-                    self.schedule_save(id, delay);
-                }
+                self.note_save_failure(id);
                 self.status.set(self.source.status());
             }
         }
+    }
+
+    fn apply_receipt(&self, id: &str, plan: &WritePlan, generation: u64, receipt: WriteReceipt) {
+        let Some(operation) = receipt.operation(id).cloned() else {
+            // A success without this operation is not enough to know the
+            // outcome. Keep the plan pending and recover it later.
+            self.note_save_failure(id);
+            self.status.set(self.source.status());
+            return;
+        };
+        let Some(buffer) = self.buffer(id) else {
+            self.finish_write(plan);
+            return;
+        };
+        let identity = self.source.identity();
+        if operation.status == WriteStatus::Saved && !operation.is_conflicted() {
+            let stored = operation.stored_body.clone().unwrap_or_else(|| {
+                plan.operation(id)
+                    .map(|plan_operation| plan_operation.body.clone())
+                    .unwrap_or_default()
+            });
+            {
+                let mut log = self.write_log.borrow_mut();
+                log.record_body(&identity, id, &stored);
+                log.record_version(&identity, id, &operation.update_id);
+                if let Some(body_update_id) = &operation.body_update_id {
+                    log.record_version(&identity, id, body_update_id);
+                }
+            }
+            self.finish_write(plan);
+            *buffer.basis.borrow_mut() = WriteBasis {
+                edit_token: operation.edit_token.clone(),
+                update_id: operation.update_id.clone(),
+                body_update_id: operation.body_update_id.clone(),
+            };
+            buffer.basis_needs_check.set(false);
+            buffer.rev.set(operation.rev);
+            buffer.conflict.set(None);
+            *buffer.saved_body.borrow_mut() = stored.clone();
+            buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
+            self.update_summary_after_save(id, &stored, &operation);
+            self.embed_revs
+                .update(|revs| revs.insert(id.to_owned(), operation.rev));
+            if generation == buffer.save_generation.get() {
+                buffer.dirty.set(false);
+                buffer.save_error.set(None);
+                if buffer.text.get_untracked() != stored {
+                    buffer.text.set(stored);
+                }
+            } else {
+                // New input arrived while this plan was being confirmed. It is
+                // the next plan's draft, never a reason to replace the plan
+                // that was just committed.
+                buffer.dirty.set(true);
+                buffer.save_error.set(None);
+                self.schedule_save(id, AUTOSAVE_DELAY_MS);
+            }
+            self.refresh_buffer_meta(id);
+            self.mark_other_buffers_stale(id);
+            self.status.set(self.source.status());
+            self.release_buffer_if_unused(id);
+        } else {
+            // The node accepted this write as a conflict candidate. The body
+            // may not be the selected normal value, so the draft stays and the
+            // conflict notice drives the explicit reload/overwrite choice.
+            {
+                let mut log = self.write_log.borrow_mut();
+                log.record_version(&identity, id, &operation.update_id);
+                if let Some(body_update_id) = &operation.body_update_id {
+                    log.record_version(&identity, id, body_update_id);
+                }
+            }
+            self.finish_write(plan);
+            *buffer.basis.borrow_mut() = WriteBasis {
+                edit_token: operation.edit_token.clone(),
+                update_id: operation.update_id.clone(),
+                body_update_id: operation.body_update_id.clone(),
+            };
+            buffer.basis_needs_check.set(false);
+            buffer.rev.set(operation.rev);
+            buffer.dirty.set(true);
+            self.note_conflict(id, &operation.conflict());
+            self.status.set(self.source.status());
+        }
+    }
+
+    /// Checks a cached or expired basis against the source without replacing a
+    /// dirty draft. Only a body that equals the local draft is already stored;
+    /// another body that differs from the last committed one is a conflict.
+    fn check_basis(&self, id: &str) -> BasisOutcome {
+        let Some(buffer) = self.buffer(id) else {
+            return BasisOutcome::Unverified;
+        };
+        let workspace = match self.source.fresh_workspace(id) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                eprintln!("wiki-gui: basis read failed for {id}: {error}");
+                buffer.basis_needs_check.set(true);
+                return BasisOutcome::Unverified;
+            }
+        };
+        if self.source.status() != Source::Server {
+            buffer.basis_needs_check.set(true);
+            return BasisOutcome::Unverified;
+        }
+        let page = workspace.page;
+        if page.edit_token.is_empty() {
+            buffer.basis_needs_check.set(true);
+            return BasisOutcome::Unverified;
+        }
+        *buffer.basis.borrow_mut() = WriteBasis {
+            edit_token: page.edit_token.clone(),
+            update_id: page.update_id.clone(),
+            body_update_id: page.body_update_id.clone(),
+        };
+        buffer.basis_needs_check.set(false);
+        buffer.rev.set(page.rev);
+        let current = harmion_wiki_core::normalize_body(&buffer.text.get_untracked());
+        let remote_body = harmion_wiki_core::normalize_body(&page.body);
+        if remote_body == current {
+            *buffer.saved_body.borrow_mut() = page.body.clone();
+            buffer.dirty.set(false);
+            buffer.save_error.set(None);
+            buffer.conflict.set(None);
+            self.update_summary_from_page(id, &page);
+            self.embed_revs
+                .update(|revs| revs.insert(id.to_owned(), page.rev));
+            return BasisOutcome::AlreadyStored;
+        }
+        if remote_body != harmion_wiki_core::normalize_body(&buffer.saved_body.borrow()) {
+            self.note_conflict(
+                id,
+                &Conflict {
+                    fields: vec![ConflictField::Body],
+                    current_rev: page.rev,
+                    updated_label: page.updated_label.clone(),
+                },
+            );
+            return BasisOutcome::Conflict;
+        }
+        BasisOutcome::Proceed
+    }
+
+    /// Fetches the current basis for an explicit overwrite. Unlike check_basis
+    /// this deliberately ignores a differing remote body: the user chose the
+    /// local draft.
+    fn refresh_overwrite_basis(&self, id: &str) -> bool {
+        let Some(buffer) = self.buffer(id) else {
+            return false;
+        };
+        match self.source.fresh_workspace(id) {
+            Ok(workspace) if !workspace.page.edit_token.is_empty() => {
+                *buffer.basis.borrow_mut() = WriteBasis {
+                    edit_token: workspace.page.edit_token,
+                    update_id: workspace.page.update_id,
+                    body_update_id: workspace.page.body_update_id,
+                };
+                buffer.basis_needs_check.set(false);
+                buffer.rev.set(workspace.page.rev);
+                true
+            }
+            Ok(_) => {
+                buffer.basis_needs_check.set(true);
+                false
+            }
+            Err(error) => {
+                eprintln!("wiki-gui: overwrite basis read failed for {id}: {error}");
+                buffer.basis_needs_check.set(true);
+                false
+            }
+        }
+    }
+
+    fn note_save_failure(&self, id: &str) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        buffer.save_error.set(Some("保存できません".to_owned()));
+        if buffer.conflict.get_untracked().is_some() {
+            return;
+        }
+        let delay = buffer
+            .retry_delay_ms
+            .get()
+            .clamp(AUTOSAVE_DELAY_MS, MAX_RETRY_DELAY_MS);
+        buffer
+            .retry_delay_ms
+            .set((delay.saturating_mul(2)).min(MAX_RETRY_DELAY_MS));
+        self.schedule_save(id, delay);
+    }
+
+    fn update_summary_after_save(&self, id: &str, body: &str, receipt: &OperationReceipt) {
+        let excerpt = excerpt_of(body);
+        self.summaries.update(|items| {
+            if let Some(summary) = items.iter_mut().find(|summary| summary.id == id) {
+                summary.rev = receipt.rev;
+                summary.updated_label = "たった今".to_owned();
+                summary.excerpt = excerpt.clone();
+            }
+        });
+    }
+
+    fn update_summary_from_page(&self, id: &str, page: &Content) {
+        let mut summary = Summary::from(page);
+        self.summaries.update(|items| {
+            if let Some(existing) = items.iter_mut().find(|summary| summary.id == id) {
+                summary.outgoing_count = existing.outgoing_count;
+                summary.backlinks_count = existing.backlinks_count;
+                *existing = summary;
+            }
+        });
     }
 
     /// Saves `id` synchronously when it is dirty. Returns whether the buffer is
@@ -7984,6 +8326,23 @@ mod tests {
         conflict_shape: Cell<ConflictShape>,
         status: Cell<Source>,
         normalize: RefCell<Option<Normalizer>>,
+        /// The exact plans received under the new save contract.
+        save_plans: RefCell<Vec<WritePlan>>,
+        /// Result of an accepted request, used to answer a retry without
+        /// applying the write twice.
+        receipts: RefCell<BTreeMap<String, (String, WriteReceipt)>>,
+        save_sequence: Cell<u64>,
+        /// The next write is accepted and applied but its response is lost.
+        drop_receipt_once: Cell<bool>,
+        /// The next write is rejected with 410 token_expired (not accepted).
+        expire_once: Cell<bool>,
+        /// The next write is accepted as a conflict candidate.
+        conflicted_accept: Cell<bool>,
+        /// Omit the conflict field list from that receipt.
+        conflicts_omitted: Cell<bool>,
+        /// Runs while save_plan is inside the "network" call, to model local
+        /// input arriving before the receipt returns.
+        during_save: RefCell<Option<Box<dyn FnOnce()>>>,
     }
 
     fn fake_outline(body: &str) -> Vec<OutlineItem> {
@@ -7998,11 +8357,32 @@ mod tests {
     }
 
     impl FakeSource {
+        fn rotate_fake_identity(content: &mut Content, body_changed: bool) {
+            content.update_id = format!("{}:u{}", content.id, content.rev);
+            content.edit_token = format!("{}:t{}", content.id, content.rev);
+            if body_changed || content.body_update_id.is_none() {
+                content.body_update_id = Some(content.update_id.clone());
+            }
+        }
+
+        fn plan_fingerprint(plan: &WritePlan) -> String {
+            plan.operations
+                .iter()
+                .map(|operation| {
+                    format!(
+                        "{}:{}:{}",
+                        operation.id, operation.basis.edit_token, operation.body
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\u{1f}")
+        }
+
         fn new(pages: &[(&str, &str, &str)]) -> Rc<Self> {
             let mut summaries = Vec::new();
             let mut workspaces = BTreeMap::new();
             for (id, title, body) in pages {
-                let content = Content {
+                let mut content = Content {
                     id: (*id).to_owned(),
                     content_type: "page".to_owned(),
                     title: (*title).to_owned(),
@@ -8017,7 +8397,11 @@ mod tests {
                     created: String::new(),
                     updated_at: 0,
                     updated_label: String::new(),
+                    edit_token: format!("{id}:t1"),
+                    update_id: format!("{id}:u1"),
+                    body_update_id: Some(format!("{id}:u1")),
                 };
+                Self::rotate_fake_identity(&mut content, true);
                 summaries.push(Summary::from(&content));
                 let info = PageInfo {
                     attributes: content.attributes.clone(),
@@ -8074,6 +8458,14 @@ mod tests {
                 conflict_shape: Cell::new(ConflictShape::Store),
                 status: Cell::new(Source::Server),
                 normalize: RefCell::new(None),
+                save_plans: RefCell::new(Vec::new()),
+                receipts: RefCell::new(BTreeMap::new()),
+                save_sequence: Cell::new(0),
+                drop_receipt_once: Cell::new(false),
+                expire_once: Cell::new(false),
+                conflicted_accept: Cell::new(false),
+                conflicts_omitted: Cell::new(false),
+                during_save: RefCell::new(None),
             })
         }
 
@@ -8085,6 +8477,7 @@ mod tests {
                 let workspace = workspaces.get_mut(id).expect("the page exists");
                 workspace.page.rev += 1;
                 workspace.page.body = body.to_owned();
+                Self::rotate_fake_identity(&mut workspace.page, true);
                 workspace.page.clone()
             };
             let mut summaries = self.summaries.borrow_mut();
@@ -8149,7 +8542,7 @@ mod tests {
             let binding = bytes
                 .map(|bytes| crate::source::attachment_binding(id, bytes))
                 .unwrap_or_default();
-            let content = Content {
+            let mut content = Content {
                 id: id.to_owned(),
                 content_type: "attachment".to_owned(),
                 title: name.to_owned(),
@@ -8207,7 +8600,11 @@ mod tests {
                 created: String::new(),
                 updated_at: 0,
                 updated_label: String::new(),
+                edit_token: String::new(),
+                update_id: String::new(),
+                body_update_id: None,
             };
+            Self::rotate_fake_identity(&mut content, false);
             if let Some(bytes) = bytes {
                 self.attachments
                     .borrow_mut()
@@ -8301,6 +8698,10 @@ mod tests {
     }
 
     impl WikiSource for FakeSource {
+        fn identity(&self) -> String {
+            "fake".to_owned()
+        }
+
         fn status(&self) -> Source {
             self.status.get()
         }
@@ -8316,6 +8717,20 @@ mod tests {
             }
             self.status.set(Source::Server);
             Ok(self.summaries())
+        }
+
+        fn fresh_workspace(&self, id: &str) -> Result<Workspace, String> {
+            self.workspace_calls.set(self.workspace_calls.get() + 1);
+            if self.fail_load.get() {
+                self.status.set(Source::Offline);
+                return Err("offline load".to_owned());
+            }
+            self.status.set(Source::Server);
+            self.workspaces
+                .borrow()
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "missing".to_owned())
         }
 
         fn workspace(&self, id: &str) -> Result<Workspace, String> {
@@ -8350,44 +8765,135 @@ mod tests {
                 .collect())
         }
 
-        fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, SourceError> {
+        fn save_plan(&self, plan: &WritePlan) -> Result<WriteReceipt, SourceError> {
+            self.save_plans.borrow_mut().push(plan.clone());
             self.save_attempts.set(self.save_attempts.get() + 1);
             if self.fail_save.get() {
                 self.status.set(Source::Offline);
                 return Err(SourceError::plain("offline save"));
             }
             self.status.set(Source::Server);
+            let fingerprint = Self::plan_fingerprint(plan);
+            if let Some((stored, receipt)) = self.receipts.borrow().get(&plan.request_id) {
+                if stored != &fingerprint {
+                    return Err(SourceError::rejected("request_id_reuse"));
+                }
+                return Ok(receipt.clone());
+            }
+            if self.expire_once.replace(false) {
+                return Err(SourceError::token_expired("token expired"));
+            }
             if self.conflict_save.get() {
-                return Err(self.conflict_error(id, &self.conflict_fields.borrow()));
+                return Err(
+                    self.conflict_error(&plan.operations[0].id, &self.conflict_fields.borrow())
+                );
             }
-            self.saves
-                .borrow_mut()
-                .push((id.to_owned(), rev, body.to_owned()));
-            let stored = self
-                .normalize
-                .borrow()
-                .as_ref()
-                .map(|normalize| normalize(body))
-                .unwrap_or_else(|| body.to_owned());
             let mut workspaces = self.workspaces.borrow_mut();
-            let workspace = workspaces
-                .get_mut(id)
-                .ok_or_else(|| SourceError::plain("missing"))?;
-            workspace.page.rev = rev + 1;
-            workspace.page.body = stored;
-            let content = workspace.page.clone();
-            if let Some(existing) = self
-                .summaries
-                .borrow_mut()
-                .iter_mut()
-                .find(|summary| summary.id == id)
-            {
-                let mut updated = Summary::from(&content);
-                updated.outgoing_count = existing.outgoing_count;
-                updated.backlinks_count = existing.backlinks_count;
-                *existing = updated;
+            for operation in &plan.operations {
+                let workspace = workspaces
+                    .get(&operation.id)
+                    .ok_or_else(|| SourceError::plain("missing"))?;
+                if workspace.page.edit_token != operation.basis.edit_token {
+                    let current_rev = workspace.page.rev;
+                    return Err(SourceError::from_rpc_error(&json!({
+                        "code": 409,
+                        "message": "revision conflict",
+                        "data": {
+                            "type": "revision_conflict",
+                            "id": operation.id,
+                            "current_rev": current_rev,
+                            "fields": [{"field": {"type": "body"}}],
+                        }
+                    })));
+                }
             }
-            Ok(content)
+            let sequence = self.save_sequence.get() + 1;
+            self.save_sequence.set(sequence);
+            let conflicted = self.conflicted_accept.get();
+            let omitted = self.conflicts_omitted.get();
+            let mut operations = Vec::with_capacity(plan.operations.len());
+            for operation in &plan.operations {
+                let workspace = workspaces
+                    .get_mut(&operation.id)
+                    .ok_or_else(|| SourceError::plain("missing"))?;
+                if conflicted {
+                    workspace.page.rev += 1;
+                    Self::rotate_fake_identity(&mut workspace.page, false);
+                    operations.push(OperationReceipt {
+                        id: operation.id.clone(),
+                        status: WriteStatus::Conflicted,
+                        rev: workspace.page.rev,
+                        update_id: format!("{}:c{}", operation.id, sequence),
+                        body_update_id: workspace.page.body_update_id.clone(),
+                        edit_token: workspace.page.edit_token.clone(),
+                        updated_at: workspace.page.rev as i64,
+                        conflicts: if omitted {
+                            Vec::new()
+                        } else {
+                            vec![json!({"type": "body"})]
+                        },
+                        conflicts_omitted: omitted,
+                        deletion_conflict: false,
+                        stored_body: None,
+                    });
+                    continue;
+                }
+                let stored = self
+                    .normalize
+                    .borrow()
+                    .as_ref()
+                    .map(|normalize| normalize(&operation.body))
+                    .unwrap_or_else(|| operation.body.clone());
+                workspace.page.rev += 1;
+                workspace.page.body = stored;
+                Self::rotate_fake_identity(&mut workspace.page, true);
+                let content = workspace.page.clone();
+                self.saves.borrow_mut().push((
+                    operation.id.clone(),
+                    operation.revision,
+                    operation.body.clone(),
+                ));
+                if let Some(existing) = self
+                    .summaries
+                    .borrow_mut()
+                    .iter_mut()
+                    .find(|summary| summary.id == operation.id)
+                {
+                    let mut updated = Summary::from(&content);
+                    updated.outgoing_count = existing.outgoing_count;
+                    updated.backlinks_count = existing.backlinks_count;
+                    *existing = updated;
+                }
+                operations.push(OperationReceipt {
+                    id: operation.id.clone(),
+                    status: WriteStatus::Saved,
+                    rev: content.rev,
+                    update_id: content.update_id.clone(),
+                    body_update_id: content.body_update_id.clone(),
+                    edit_token: content.edit_token.clone(),
+                    updated_at: content.rev as i64,
+                    conflicts: Vec::new(),
+                    conflicts_omitted: false,
+                    deletion_conflict: false,
+                    stored_body: Some(content.body.clone()),
+                });
+            }
+            let receipt = WriteReceipt {
+                request_id: plan.request_id.clone(),
+                sequence,
+                operations,
+            };
+            self.receipts
+                .borrow_mut()
+                .insert(plan.request_id.clone(), (fingerprint, receipt.clone()));
+            drop(workspaces);
+            if let Some(callback) = self.during_save.borrow_mut().take() {
+                callback();
+            }
+            if self.drop_receipt_once.replace(false) {
+                return Err(SourceError::plain("response lost"));
+            }
+            Ok(receipt)
         }
 
         fn create_page(&self, title: &str, body: &str) -> Result<Content, String> {
@@ -8399,7 +8905,7 @@ mod tests {
             let number = self.next_page.get();
             self.next_page.set(number + 1);
             let id = format!("new-{number}");
-            let content = Content {
+            let mut content = Content {
                 id: id.clone(),
                 content_type: "page".to_owned(),
                 title: title.to_owned(),
@@ -8414,7 +8920,11 @@ mod tests {
                 created: String::new(),
                 updated_at: 0,
                 updated_label: String::new(),
+                edit_token: String::new(),
+                update_id: String::new(),
+                body_update_id: None,
             };
+            Self::rotate_fake_identity(&mut content, true);
             self.summaries
                 .borrow_mut()
                 .insert(0, Summary::from(&content));
@@ -8491,6 +9001,7 @@ mod tests {
                 .ok_or_else(|| SourceError::plain("missing"))?;
             workspace.page.rev = rev + 1;
             workspace.page.title = title.to_owned();
+            Self::rotate_fake_identity(&mut workspace.page, false);
             let content = workspace.page.clone();
             if let Some(existing) = self
                 .summaries
@@ -18681,5 +19192,253 @@ mod tests {
         assert_eq!(text_x("Two"), column_left + 24 + 34);
         assert_eq!(text_x("Three"), column_left + 24 + 34);
         assert_eq!(text_x("Four"), column_left + 24 + 34);
+    }
+
+    #[test]
+    fn input_during_a_save_is_kept_for_the_next_plan() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let buffer = buffer_of(&state, "p1");
+        buffer.text.set("one".to_owned());
+        state.on_buffer_change("p1", "one");
+
+        let callback_state = state.clone();
+        let callback_buffer = buffer.clone();
+        *source.during_save.borrow_mut() = Some(Box::new(move || {
+            callback_buffer.text.set("two".to_owned());
+            callback_state.on_buffer_change("p1", "two");
+        }));
+        state.save_active();
+
+        assert_eq!(buffer.text.get_untracked(), "two");
+        assert!(buffer.dirty.get());
+        assert_eq!(buffer.saved_body.borrow().as_str(), "one");
+        assert!(buffer.pending_write.borrow().is_none());
+        assert_eq!(source.save_plans.borrow().len(), 1);
+        assert_eq!(source.save_plans.borrow()[0].operations[0].body, "one");
+        let first_id = source.save_plans.borrow()[0].request_id.clone();
+
+        state.save_active();
+        assert_eq!(source.save_plans.borrow().len(), 2);
+        assert_eq!(source.save_plans.borrow()[1].operations[0].body, "two");
+        assert_ne!(source.save_plans.borrow()[1].request_id, first_id);
+        assert!(!buffer.dirty.get());
+    }
+
+    #[test]
+    fn an_unknown_save_is_retried_with_the_same_plan_before_new_input() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let buffer = buffer_of(&state, "p1");
+        buffer.text.set("one".to_owned());
+        state.on_buffer_change("p1", "one");
+        source.drop_receipt_once.set(true);
+        state.save_active();
+
+        assert_eq!(source.save_attempts.get(), 1);
+        assert_eq!(source.save_plans.borrow().len(), 1);
+        let first_id = source.save_plans.borrow()[0].request_id.clone();
+        assert_eq!(
+            buffer.pending_write.borrow().as_deref(),
+            Some(first_id.as_str())
+        );
+        assert!(buffer.dirty.get());
+
+        // The user types while the first outcome is unknown. The new text must
+        // not replace the plan that still has to be recovered.
+        buffer.text.set("two".to_owned());
+        state.on_buffer_change("p1", "two");
+        state.save_active();
+        assert_eq!(source.save_attempts.get(), 2);
+        assert_eq!(source.save_plans.borrow().len(), 2);
+        assert_eq!(source.save_plans.borrow()[1].request_id, first_id);
+        assert_eq!(source.save_plans.borrow()[1].operations[0].body, "one");
+        assert_eq!(buffer.text.get_untracked(), "two");
+
+        // Once the recovered receipt is applied, the newer text becomes its
+        // own plan with a new request id.
+        state.save_active();
+        assert_eq!(source.save_plans.borrow().len(), 3);
+        assert_ne!(source.save_plans.borrow()[2].request_id, first_id);
+        assert_eq!(source.save_plans.borrow()[2].operations[0].body, "two");
+        assert!(!buffer.dirty.get());
+    }
+
+    #[test]
+    fn a_token_expiry_rebuilds_from_a_fresh_basis_and_can_still_conflict() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let buffer = buffer_of(&state, "p1");
+        buffer.text.set("mine".to_owned());
+        state.on_buffer_change("p1", "mine");
+        source.expire_once.set(true);
+        state.save_active();
+
+        assert_eq!(source.save_plans.borrow().len(), 2);
+        assert_ne!(
+            source.save_plans.borrow()[0].request_id,
+            source.save_plans.borrow()[1].request_id
+        );
+        assert_eq!(source.save_plans.borrow()[1].operations[0].body, "mine");
+        assert!(!buffer.dirty.get());
+        assert_eq!(source.save_attempts.get(), 2);
+
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let buffer = buffer_of(&state, "p1");
+        buffer.text.set("mine".to_owned());
+        state.on_buffer_change("p1", "mine");
+        source.expire_once.set(true);
+        source.external_save("p1", "other writer");
+        state.save_active();
+
+        assert_eq!(
+            source.save_attempts.get(),
+            1,
+            "a detected conflict is not sent again"
+        );
+        assert!(buffer.conflict.get_untracked().is_some());
+        assert!(buffer.dirty.get());
+        assert!(source.save_plans.borrow().len() == 1);
+    }
+
+    #[test]
+    fn a_cached_basis_is_checked_before_the_first_write() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let buffer = buffer_of(&state, "p1");
+        source.external_save("p1", "other writer");
+        buffer.text.set("mine".to_owned());
+        state.on_buffer_change("p1", "mine");
+        buffer.basis_needs_check.set(true);
+        state.save_active();
+
+        assert_eq!(source.save_attempts.get(), 0, "no write with a stale basis");
+        assert!(buffer.conflict.get_untracked().is_some());
+        assert!(buffer.dirty.get());
+    }
+
+    #[test]
+    fn a_cached_basis_matching_the_sent_body_is_already_stored() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let buffer = buffer_of(&state, "p1");
+        source.external_save("p1", "mine");
+        buffer.text.set("mine".to_owned());
+        state.on_buffer_change("p1", "mine");
+        buffer.basis_needs_check.set(true);
+        state.save_active();
+
+        assert_eq!(source.save_attempts.get(), 0);
+        assert!(!buffer.dirty.get());
+        assert!(buffer.conflict.get_untracked().is_none());
+    }
+
+    #[test]
+    fn an_accepted_conflict_or_omitted_conflict_is_not_a_plain_success() {
+        for omitted in [false, true] {
+            let source = FakeSource::new(&[("p1", "One", "first")]);
+            let state = FolioState::new(source.clone(), true);
+            let buffer = buffer_of(&state, "p1");
+            buffer.text.set("mine".to_owned());
+            state.on_buffer_change("p1", "mine");
+            source.conflicted_accept.set(true);
+            source.conflicts_omitted.set(omitted);
+            state.save_active();
+
+            assert_eq!(source.save_attempts.get(), 1);
+            assert!(
+                source.saves.borrow().is_empty(),
+                "the conflict candidate is not normal"
+            );
+            assert!(buffer.conflict.get_untracked().is_some());
+            assert!(buffer.dirty.get());
+            assert_eq!(buffer.save_error.get_untracked(), None);
+            assert_eq!(
+                buffer.conflict.get_untracked().unwrap().fields,
+                vec![ConflictField::Body]
+            );
+            assert!(buffer.pending_write.borrow().is_none());
+        }
+    }
+
+    #[test]
+    fn an_own_write_keeps_undo_while_an_external_install_clears_it() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        buffer.editor.select(0, 0);
+        ui.update();
+        type_text(&mut ui, "x");
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "xfirst");
+        state.save_active();
+        ui.update();
+        assert!(!buffer.dirty.get());
+
+        // A workspace read carrying this GUI's own version takes the
+        // confirmation path, not the external-update path.
+        let own = source.workspace("p1").unwrap();
+        state.install_workspace("p1", own, false);
+        ui.update();
+        shortcut(&mut ui, "z");
+        ui.update();
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "first",
+            "confirming our own write keeps the edit in undo history"
+        );
+
+        source.external_save("p1", "server");
+        let external = source.workspace("p1").unwrap();
+        state.install_workspace("p1", external, false);
+        ui.update();
+        shortcut(&mut ui, "z");
+        ui.update();
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "server",
+            "an external install clears undo history"
+        );
+    }
+
+    #[test]
+    fn two_windows_share_one_pending_plan_and_a_failed_close_keeps_the_window() {
+        let source = FakeSource::new(&[("p1", "One", "first")]);
+        let state1 = FolioState::new(source.clone(), true);
+        let state2 = state1.window_opening("p1", "One", "page");
+        let buffer = buffer_of(&state1, "p1");
+        buffer.text.set("draft".to_owned());
+        state1.on_buffer_change("p1", "draft");
+        source.fail_save.set(true);
+        assert!(
+            !state1.close_window(),
+            "an unknown save keeps the window open"
+        );
+        assert_eq!(source.save_attempts.get(), 1);
+        assert_eq!(source.save_plans.borrow().len(), 1);
+        let request_id = source.save_plans.borrow()[0].request_id.clone();
+        assert_eq!(
+            buffer.pending_write.borrow().as_deref(),
+            Some(request_id.as_str())
+        );
+
+        // The other window sharing this DocumentBuffer retries the pending
+        // plan; it must not construct a second plan for the same body.
+        source.fail_save.set(false);
+        assert!(state2.close_window());
+        assert_eq!(source.save_attempts.get(), 2);
+        assert_eq!(source.save_plans.borrow().len(), 2);
+        assert_eq!(source.save_plans.borrow()[1].request_id, request_id);
+        assert_eq!(source.save_plans.borrow()[1].operations[0].body, "draft");
+        assert!(
+            source
+                .saves
+                .borrow()
+                .iter()
+                .any(|(id, _, body)| id == "p1" && body == "draft")
+        );
     }
 }

@@ -13,6 +13,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+use crate::write::{WritePlan, WriteReceipt, WriteStatus};
+use harmion_wiki_core::normalize_body;
+
 pub(crate) const DEFAULT_SOCKET: &str = "/tmp/harmion-wiki-m0.sock";
 
 /// One Content attribute in the wire shape shared with the node App API.
@@ -175,6 +178,13 @@ pub(crate) struct Content {
     pub(crate) updated_at: i64,
     #[serde(default)]
     pub(crate) updated_label: String,
+    /// Opaque save basis issued by the server. Older payloads omit it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) edit_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) update_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) body_update_id: Option<String>,
 }
 
 impl From<&Content> for Summary {
@@ -476,6 +486,19 @@ pub(crate) struct Conflict {
 pub(crate) struct SourceError {
     message: String,
     conflict: Option<Conflict>,
+    kind: WriteFailureKind,
+}
+
+/// How a failed write should be treated by the coordinator. Only a response
+/// that proves the server did not accept the write may be rebuilt with a new
+/// request id; a transport failure or an ambiguous server error must replay the
+/// same plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteFailureKind {
+    Unknown,
+    Rejected,
+    TokenExpired,
+    Conflict,
 }
 
 impl SourceError {
@@ -484,16 +507,51 @@ impl SourceError {
         Self {
             message: message.into(),
             conflict: None,
+            kind: WriteFailureKind::Unknown,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rejected(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            conflict: None,
+            kind: WriteFailureKind::Rejected,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn token_expired(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            conflict: None,
+            kind: WriteFailureKind::TokenExpired,
+        }
+    }
+
+    pub(crate) fn is_unknown(&self) -> bool {
+        self.kind == WriteFailureKind::Unknown
+    }
+
+    pub(crate) fn is_token_expired(&self) -> bool {
+        self.kind == WriteFailureKind::TokenExpired
     }
 
     /// The error a JSON-RPC error response carries. Parsing `code` and `data`
     /// here keeps the raw payload away from the UI.
     #[cfg(test)]
     pub(crate) fn from_rpc_error(error: &Value) -> Self {
+        let conflict = conflict_from_error(error);
         Self {
             message: error_message(error),
-            conflict: conflict_from_error(error),
+            kind: if conflict.is_some() {
+                WriteFailureKind::Conflict
+            } else if error.get("code").and_then(Value::as_i64) == Some(410) {
+                WriteFailureKind::TokenExpired
+            } else {
+                WriteFailureKind::Rejected
+            },
+            conflict,
         }
     }
 
@@ -748,12 +806,23 @@ pub(crate) enum ProviderCallError {
 }
 
 pub(crate) trait WikiSource {
+    /// Stable identity of the connected store. Cached bases and the write log
+    /// are scoped to it so switching between a node and a local server cannot
+    /// mix write histories.
+    fn identity(&self) -> String;
     fn status(&self) -> Source;
     fn summaries(&self) -> Vec<Summary>;
     fn refresh(&self) -> Result<Vec<Summary>, String>;
     fn workspace(&self, id: &str) -> Result<Workspace, String>;
+    /// Reads the current view even when the source still considers itself
+    /// offline. Basis verification must not accept the offline cache as proof
+    /// that a write token is current.
+    fn fresh_workspace(&self, id: &str) -> Result<Workspace, String>;
     fn search(&self, query: &str) -> Result<Vec<Summary>, String>;
-    fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, SourceError>;
+    /// Sends one logical write under the new save contract. A failed write
+    /// whose outcome is unknown is not retried by the source; the coordinator
+    /// must resend the same plan.
+    fn save_plan(&self, plan: &WritePlan) -> Result<WriteReceipt, SourceError>;
     fn create_page(&self, title: &str, body: &str) -> Result<Content, String>;
     /// Stores an attachment original and returns its `kind=attachment` Content.
     fn attachment_put(&self, name: &str, media_type: &str, bytes: &[u8])
@@ -902,6 +971,57 @@ impl LocalSource {
             .unwrap_or_default()
     }
 
+    /// Keeps the offline cache in step with a successful save receipt. A
+    /// conflicted acceptance is deliberately not installed: its body may not be
+    /// the normal value the node selected.
+    fn remember_receipt(&self, plan: &WritePlan, receipt: &WriteReceipt) {
+        let mut cache = self.cache.borrow_mut();
+        let mut changed = false;
+        for operation in &plan.operations {
+            let Some(result) = receipt.operation(&operation.id) else {
+                continue;
+            };
+            if result.status != WriteStatus::Saved {
+                continue;
+            }
+            let body = result
+                .stored_body
+                .clone()
+                .unwrap_or_else(|| normalize_body(&operation.body));
+            if let Some(workspace) = cache.workspaces.get_mut(&operation.id) {
+                workspace.page.body = body;
+                workspace.page.rev = result.rev;
+                workspace.page.updated_at = result.updated_at;
+                workspace.page.updated_label = "たった今".to_owned();
+                workspace.page.edit_token = result.edit_token.clone();
+                workspace.page.update_id = result.update_id.clone();
+                workspace.page.body_update_id = result.body_update_id.clone();
+                let mut summary = Summary::from(&workspace.page);
+                if let Some(existing) = cache
+                    .summaries
+                    .iter_mut()
+                    .find(|item| item.id == operation.id)
+                {
+                    summary.outgoing_count = existing.outgoing_count;
+                    summary.backlinks_count = existing.backlinks_count;
+                    *existing = summary;
+                }
+                changed = true;
+            } else if let Some(existing) = cache
+                .summaries
+                .iter_mut()
+                .find(|item| item.id == operation.id)
+            {
+                existing.rev = result.rev;
+                existing.excerpt = excerpt_of(&body);
+                changed = true;
+            }
+        }
+        if changed && let Err(error) = write_cache(&cache) {
+            eprintln!("wiki-gui: cache write failed: {error}");
+        }
+    }
+
     fn remember(&self, content: &Content) {
         let mut summary = Summary::from(content);
         let mut cache = self.cache.borrow_mut();
@@ -927,7 +1047,7 @@ impl LocalSource {
     }
 
     fn workspace_rpc(&self, id: &str) -> Result<Workspace, String> {
-        match rpc_detailed("workspace", json!({ "id": id })) {
+        match rpc_detailed_at(&self.socket, "workspace", json!({ "id": id })) {
             Ok(value) => match serde_json::from_value::<Workspace>(value) {
                 Ok(workspace) => {
                     self.mark_connected();
@@ -1002,6 +1122,10 @@ impl WikiSource for LocalSource {
         }
     }
 
+    fn fresh_workspace(&self, id: &str) -> Result<Workspace, String> {
+        self.workspace_rpc(id)
+    }
+
     fn workspace(&self, id: &str) -> Result<Workspace, String> {
         match self.status.get() {
             Source::Server => self.workspace_rpc(id),
@@ -1025,7 +1149,7 @@ impl WikiSource for LocalSource {
         if self.status.get() != Source::Server {
             return Err("検索サーバーに接続できません".to_owned());
         }
-        let value = match rpc_detailed("search", json!({ "query": query })) {
+        let value = match rpc_detailed_at(&self.socket, "search", json!({ "query": query })) {
             Ok(value) => value,
             Err(failure) => {
                 let message = self.note_rpc_failure(&failure, "検索サーバーに接続できません");
@@ -1044,36 +1168,83 @@ impl WikiSource for LocalSource {
         })
     }
 
-    fn save(&self, id: &str, rev: u64, body: &str) -> Result<Content, SourceError> {
-        // Saving is the autosave retry path: always try the RPC, even when the
-        // cached status is Offline. A successful save (or a JSON-RPC error
-        // response) marks the connection as Server again; a transport failure
-        // marks it Offline and the caller's retry backs off. A 409 is a
-        // structured conflict: the connection is healthy and the caller stops
-        // autosave for this Content instead of retrying.
-        let value = match rpc_detailed("save", json!({ "id": id, "rev": rev, "body": body })) {
+    fn identity(&self) -> String {
+        self.socket.clone()
+    }
+
+    fn save_plan(&self, plan: &WritePlan) -> Result<WriteReceipt, SourceError> {
+        let value = if plan.operations.len() == 1 {
+            let operation = &plan.operations[0];
+            rpc_detailed_at(
+                &self.socket,
+                "save",
+                json!({
+                    "request_id": plan.request_id,
+                    "id": operation.id,
+                    "edit_token": operation.basis.edit_token,
+                    "body": operation.body,
+                }),
+            )
+        } else {
+            rpc_detailed_at(
+                &self.socket,
+                "save_batch",
+                json!({
+                    "request_id": plan.request_id,
+                    "operations": plan.operations.iter().map(|operation| json!({
+                        "id": operation.id,
+                        "edit_token": operation.basis.edit_token,
+                        "body": operation.body,
+                    })).collect::<Vec<_>>(),
+                }),
+            )
+        };
+        let value = match value {
             Ok(value) => value,
             Err(failure) => {
                 let message = self.note_rpc_failure(&failure, "save に失敗しました");
+                let has_conflict = failure.conflict.is_some();
                 return Err(SourceError {
                     message,
                     conflict: failure.conflict,
+                    kind: if failure.affects_status || failure.code.is_some_and(|code| code >= 500)
+                    {
+                        WriteFailureKind::Unknown
+                    } else if has_conflict {
+                        WriteFailureKind::Conflict
+                    } else if failure.code == Some(410) {
+                        WriteFailureKind::TokenExpired
+                    } else {
+                        WriteFailureKind::Rejected
+                    },
                 });
             }
         };
         self.mark_connected();
-        let content = serde_json::from_value::<Content>(value).map_err(|error| {
-            let message = format!("save の解釈に失敗: {error}");
+        let mut receipt: WriteReceipt = serde_json::from_value(value).map_err(|error| {
+            let message = format!("save の受領結果を解釈できません: {error}");
             self.note_failure(&message);
-            message
+            SourceError {
+                message,
+                conflict: None,
+                kind: WriteFailureKind::Unknown,
+            }
         })?;
-        self.remember(&content);
-        Ok(content)
+        for operation in &plan.operations {
+            if let Some(result) = receipt.operation_mut(&operation.id)
+                && result.status == WriteStatus::Saved
+            {
+                result.stored_body = Some(normalize_body(&operation.body));
+            }
+        }
+        self.remember_receipt(plan, &receipt);
+        Ok(receipt)
     }
 
     fn create_page(&self, title: &str, body: &str) -> Result<Content, String> {
         // Like save, creating a page may reconnect after an offline spell.
-        let value = match rpc_detailed(
+        let value = match rpc_detailed_at(
+            &self.socket,
             "create_page",
             json!({
                 "title": title,
@@ -1106,7 +1277,8 @@ impl WikiSource for LocalSource {
     ) -> Result<Content, String> {
         use base64::Engine as _;
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let value = match rpc_detailed(
+        let value = match rpc_detailed_at(
+            &self.socket,
             "attachment_put",
             json!({
                 "name": name,
@@ -1174,7 +1346,8 @@ impl WikiSource for LocalSource {
     fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError> {
         // Like save, a rename may reconnect after an offline spell; a 409 is a
         // structured conflict and never an offline transition.
-        let value = match rpc_detailed(
+        let value = match rpc_detailed_at(
+            &self.socket,
             "update_meta",
             json!({ "id": id, "rev": rev, "title": title }),
         ) {
@@ -1184,6 +1357,11 @@ impl WikiSource for LocalSource {
                 return Err(SourceError {
                     message,
                     conflict: failure.conflict,
+                    kind: if failure.affects_status {
+                        WriteFailureKind::Unknown
+                    } else {
+                        WriteFailureKind::Rejected
+                    },
                 });
             }
         };
@@ -1198,13 +1376,18 @@ impl WikiSource for LocalSource {
     }
 
     fn delete(&self, id: &str, rev: u64) -> Result<(), SourceError> {
-        let value = match rpc_detailed("delete", json!({ "id": id, "rev": rev })) {
+        let value = match rpc_detailed_at(&self.socket, "delete", json!({ "id": id, "rev": rev })) {
             Ok(value) => value,
             Err(failure) => {
                 let message = self.note_rpc_failure(&failure, "削除できませんでした");
                 return Err(SourceError {
                     message,
                     conflict: failure.conflict,
+                    kind: if failure.affects_status {
+                        WriteFailureKind::Unknown
+                    } else {
+                        WriteFailureKind::Rejected
+                    },
                 });
             }
         };
@@ -1245,7 +1428,7 @@ impl WikiSource for LocalSource {
         if let Some(depth) = interpreter_depth(args) {
             params["depth"] = json!(depth);
         }
-        match rpc_detailed("provider_call", params) {
+        match rpc_detailed_at(&self.socket, "provider_call", params) {
             Ok(value) => {
                 self.mark_connected();
                 let display = value
@@ -1326,7 +1509,7 @@ impl WikiSource for LocalSource {
 
 /// The first prose line of a page body, used for card excerpts without a
 /// hard cut; headings, fences and backlink sections are skipped.
-fn excerpt_of(body: &str) -> String {
+pub(crate) fn excerpt_of(body: &str) -> String {
     body.lines()
         .map(str::trim)
         .find(|line| {
@@ -1544,6 +1727,86 @@ mod tests {
             socket: socket.to_owned(),
             status: Cell::new(Source::Server),
         }
+    }
+
+    fn mock_save_server(name: &str, response: Value) -> (String, std::thread::JoinHandle<Value>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let path =
+            std::env::temp_dir().join(format!("wiki-gui-save-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        let socket = path.to_string_lossy().into_owned();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone stream"))
+                .read_line(&mut line)
+                .expect("read request");
+            let request: Value = serde_json::from_str(&line).expect("request json");
+            let response = json!({"id": 1, "result": response});
+            let mut bytes = serde_json::to_vec(&response).expect("response serializes");
+            bytes.push(b'\n');
+            stream.write_all(&bytes).expect("write response");
+            request
+        });
+        (socket, handle)
+    }
+
+    #[test]
+    fn save_plan_uses_the_new_contract_and_parses_the_receipt() {
+        let request_id = "11".repeat(32);
+        let token = "22".repeat(32);
+        let update_id = "33".repeat(32);
+        let response = json!({
+            "request_id": request_id,
+            "sequence": 9,
+            "operations": [{
+                "id": "p1",
+                "status": "saved",
+                "rev": 2,
+                "update_id": update_id,
+                "body_update_id": update_id,
+                "edit_token": token,
+                "updated_at": 7,
+                "conflicts": [],
+                "conflicts_omitted": false,
+                "deletion_conflict": false,
+            }]
+        });
+        let (socket, handle) = mock_save_server("contract", response);
+        let source = test_local_source(&socket);
+        let plan = WritePlan {
+            request_id: request_id.clone(),
+            operations: vec![crate::write::WriteOperation {
+                id: "p1".to_owned(),
+                basis: crate::write::WriteBasis {
+                    edit_token: "old".to_owned(),
+                    update_id: String::new(),
+                    body_update_id: None,
+                },
+                body: "next body".to_owned(),
+                revision: 1,
+            }],
+        };
+        let receipt = source.save_plan(&plan).expect("receipt");
+        assert_eq!(receipt.sequence, 9);
+        assert_eq!(receipt.operations[0].edit_token, token);
+        assert_eq!(
+            receipt.operations[0].body_update_id.as_deref(),
+            Some(update_id.as_str())
+        );
+        assert_eq!(
+            receipt.operations[0].stored_body.as_deref(),
+            Some("next body\n")
+        );
+        let request = handle.join().expect("mock server");
+        assert_eq!(request["method"], "save");
+        assert_eq!(request["params"]["request_id"], request_id);
+        assert_eq!(request["params"]["edit_token"], "old");
+        assert_eq!(request["params"]["body"], "next body");
+        let _ = std::fs::remove_file(socket);
     }
 
     #[test]
