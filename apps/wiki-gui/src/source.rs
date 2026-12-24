@@ -511,6 +511,9 @@ pub(crate) enum WriteFailureKind {
     Rejected,
     TokenExpired,
     Conflict,
+    /// The Content no longer exists. The save was not accepted and the local
+    /// draft must stop autosaving as a deletion conflict.
+    DeletionConflict,
 }
 
 impl SourceError {
@@ -549,6 +552,10 @@ impl SourceError {
         self.kind == WriteFailureKind::TokenExpired
     }
 
+    pub(crate) fn is_deletion_conflict(&self) -> bool {
+        self.kind == WriteFailureKind::DeletionConflict
+    }
+
     /// The error a JSON-RPC error response carries. Parsing `code` and `data`
     /// here keeps the raw payload away from the UI.
     #[cfg(test)]
@@ -556,7 +563,9 @@ impl SourceError {
         let conflict = conflict_from_error(error);
         Self {
             message: error_message(error),
-            kind: if conflict.is_some() {
+            kind: if is_deletion_conflict_error(error) {
+                WriteFailureKind::DeletionConflict
+            } else if conflict.is_some() {
                 WriteFailureKind::Conflict
             } else if error.get("code").and_then(Value::as_i64) == Some(410) {
                 WriteFailureKind::TokenExpired
@@ -650,6 +659,23 @@ fn conflict_from_error(error: &Value) -> Option<Conflict> {
     })
 }
 
+/// A save whose Content is gone. The local store answers a deletion conflict
+/// (`409` with `data.type = "deletion_conflict"`), while a node or an older
+/// server answers `404`; both mean the same thing for the draft.
+fn is_deletion_conflict_error(error: &Value) -> bool {
+    let code = error.get("code").and_then(Value::as_u64);
+    if code == Some(404) {
+        return true;
+    }
+    if code != Some(409) {
+        return false;
+    }
+    error.get("data").is_some_and(|data| {
+        data.get("deletion_conflict").and_then(Value::as_bool) == Some(true)
+            || data.get("type").and_then(Value::as_str) == Some("deletion_conflict")
+    })
+}
+
 /// Appends one known field name, dropping unknown ones and duplicates.
 fn push_conflict_field(fields: &mut Vec<ConflictField>, name: Option<&str>) {
     if let Some(field) = name.and_then(ConflictField::from_wire)
@@ -669,6 +695,8 @@ struct RpcFailure {
     affects_status: bool,
     message: String,
     conflict: Option<Conflict>,
+    /// The server answered that the Content to save no longer exists.
+    deletion_conflict: bool,
     /// The JSON-RPC error code, when the server answered with an error.
     code: Option<i64>,
 }
@@ -679,6 +707,7 @@ impl RpcFailure {
             affects_status: true,
             message: message.into(),
             conflict: None,
+            deletion_conflict: false,
             code: None,
         }
     }
@@ -688,6 +717,7 @@ impl RpcFailure {
             affects_status: false,
             message: error_message(error),
             conflict: conflict_from_error(error),
+            deletion_conflict: is_deletion_conflict_error(error),
             code: error.get("code").and_then(Value::as_i64),
         }
     }
@@ -1001,6 +1031,8 @@ pub(crate) fn send_save_plan_at(
             let has_conflict = failure.conflict.is_some();
             let kind = if failure.affects_status || failure.code.is_some_and(|code| code >= 500) {
                 WriteFailureKind::Unknown
+            } else if failure.deletion_conflict {
+                WriteFailureKind::DeletionConflict
             } else if has_conflict {
                 WriteFailureKind::Conflict
             } else if failure.code == Some(410) {

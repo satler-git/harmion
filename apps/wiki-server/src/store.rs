@@ -897,7 +897,19 @@ impl State {
 
     pub fn save(&mut self, id: &str, rev: u64, body: String) -> RpcResult<Content> {
         self.ensure_writable("save")?;
-        let current = self.open(id)?;
+        let current = match self.open(id) {
+            Ok(current) => current,
+            Err(error) if error.code == 404 => {
+                return Err(RpcError::conflict("deletion conflict").with_data(json!({
+                    "type": "deletion_conflict",
+                    "deletion_conflict": true,
+                    "id": id,
+                    "provided_rev": rev,
+                    "resolution": "reload or discard the local draft; the Content was deleted",
+                })));
+            }
+            Err(error) => return Err(error),
+        };
         let body = normalize_body(&body);
         if current.rev != rev {
             let conflict = json!({
@@ -1010,7 +1022,19 @@ impl State {
         let mut replacements = Vec::with_capacity(request.operations.len());
         let mut operations = Vec::with_capacity(request.operations.len());
         for operation in &request.operations {
-            let current = self.open(&operation.id)?;
+            let current = match self.open(&operation.id) {
+                Ok(current) => current,
+                Err(error) if error.code == 404 => {
+                    return Err(RpcError::conflict("deletion conflict").with_data(json!({
+                        "type": "deletion_conflict",
+                        "deletion_conflict": true,
+                        "id": operation.id,
+                        "provided_edit_token": operation.edit_token,
+                        "resolution": "reload or discard the local draft; the Content was deleted",
+                    })));
+                }
+                Err(error) => return Err(error),
+            };
             if current.edit_token != operation.edit_token {
                 let conflict = json!({
                     "type": "revision_conflict",

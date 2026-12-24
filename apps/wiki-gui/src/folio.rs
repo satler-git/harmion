@@ -2689,6 +2689,18 @@ impl FolioState {
         buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
     }
 
+    /// A save was answered with a deletion conflict: the server no longer has
+    /// the Content. Keep the draft readable, stop autosaving, and let a close
+    /// complete because this draft can never be saved again.
+    fn mark_content_deleted_from_save(&self, id: &str) {
+        self.subscription_deferred.borrow_mut().remove(id);
+        self.remove_summary(id);
+        self.rebuild_titles();
+        self.sync_link_indexes();
+        self.mark_content_deleted(id);
+        self.persist_subscription_checkpoint_if_settled();
+    }
+
     fn upsert_summary(&self, incoming: Summary) {
         self.summaries.update(|items| {
             if let Some(existing) = items.iter_mut().find(|summary| summary.id == incoming.id) {
@@ -2979,6 +2991,12 @@ impl FolioState {
                     return;
                 }
                 self.finish_write(&pending.plan);
+                if error.is_deletion_conflict() {
+                    eprintln!("wiki-gui: save target deleted for {id}: {error}");
+                    self.mark_content_deleted_from_save(&id);
+                    self.status.set(self.source.status());
+                    return;
+                }
                 if error.is_token_expired() {
                     eprintln!("wiki-gui: save token expired for {id}: {error}");
                     let intent = if pending.allow_conflicted {
@@ -9544,6 +9562,9 @@ mod tests {
         conflicted_accept: Cell<bool>,
         /// Omit the conflict field list from that receipt.
         conflicts_omitted: Cell<bool>,
+        /// Model a server that answers a missing save target with 404 instead
+        /// of the local store's 409 deletion conflict.
+        save_missing_as_not_found: Cell<bool>,
         /// Runs while save_plan is inside the "network" call, to model local
         /// input arriving before the receipt returns.
         during_save: RefCell<Option<Box<dyn FnOnce()>>>,
@@ -9670,6 +9691,7 @@ mod tests {
                 expire_once: Cell::new(false),
                 conflicted_accept: Cell::new(false),
                 conflicts_omitted: Cell::new(false),
+                save_missing_as_not_found: Cell::new(false),
                 during_save: RefCell::new(None),
                 subscription_checkpoints: RefCell::new(BTreeMap::new()),
             })
@@ -10020,9 +10042,24 @@ mod tests {
             }
             let mut workspaces = self.workspaces.borrow_mut();
             for operation in &plan.operations {
-                let workspace = workspaces
-                    .get(&operation.id)
-                    .ok_or_else(|| SourceError::plain("missing"))?;
+                let workspace = workspaces.get(&operation.id).ok_or_else(|| {
+                    if self.save_missing_as_not_found.get() {
+                        SourceError::from_rpc_error(&json!({
+                            "code": 404,
+                            "message": "the Content was not found",
+                        }))
+                    } else {
+                        SourceError::from_rpc_error(&json!({
+                            "code": 409,
+                            "message": "deletion conflict",
+                            "data": {
+                                "type": "deletion_conflict",
+                                "deletion_conflict": true,
+                                "id": operation.id,
+                            }
+                        }))
+                    }
+                })?;
                 if workspace.page.edit_token != operation.basis.edit_token {
                     let current_rev = workspace.page.rev;
                     return Err(SourceError::from_rpc_error(&json!({
@@ -21803,6 +21840,44 @@ mod tests {
             "a deleted Content can never be saved, so its draft must not hold the window open"
         );
         assert_eq!(state.windows.borrow().len(), 0);
+    }
+
+    #[test]
+    fn a_save_to_a_deleted_content_stops_autosave_and_keeps_the_draft() {
+        for not_found in [false, true] {
+            let source = FakeSource::new(&[("p1", "One", "old")]);
+            source.save_missing_as_not_found.set(not_found);
+            let state = FolioState::new(source.clone(), true);
+            let buffer = edit_buffer(&state, "p1", "draft");
+            source.remove_page("p1");
+            state.save_document("p1");
+            assert!(buffer.deleted.get(), "not_found={not_found}");
+            assert_eq!(buffer.text.get_untracked(), "draft");
+            assert_eq!(
+                buffer.save_error.get_untracked().as_deref(),
+                Some("削除されました")
+            );
+            assert!(buffer.conflict.get_untracked().is_none());
+            assert!(
+                !state
+                    .summaries
+                    .get_untracked()
+                    .iter()
+                    .any(|summary| summary.id == "p1"),
+                "the deleted Content leaves the list"
+            );
+            let attempts = source.save_attempts.get();
+            state.save_document("p1");
+            assert_eq!(
+                source.save_attempts.get(),
+                attempts,
+                "a deleted Content is not retried forever"
+            );
+            assert!(
+                state.close_window(),
+                "the deleted draft must not block closing the window"
+            );
+        }
     }
 
     #[test]
