@@ -11,8 +11,8 @@
 //!   body; nested embeds indent, depth 4 and beyond fall back to a link, and an unresolved
 //!   target shows a short quiet placeholder.
 //!
-//! The proof is isolated behind `--line-look-proof`; the production shell keeps
-//! its current behaviour until the rework replaces it.
+//! The proof is isolated behind `--line-look-proof`. The Folio shell (the
+//! default since 2026-12-24) shares `editor_view` and this module's widgets.
 
 use crate::folio_theme::{
     ACCENT, ACCENT_QUIET, BG, BLOCK_RADIUS, CODE_BG, DANGER, ELEVATED, EMBED_BODY_LINE_GAP,
@@ -173,6 +173,7 @@ fn link_hit_at(text: &str, at: usize, editor: EditorRef) -> Option<LinkClick> {
 
 /// The wiki link target at a byte of the text. A web link, a non-link byte or
 /// a link without a target returns `None`.
+#[cfg(test)]
 fn link_at(text: &str, at: usize) -> Option<String> {
     let spans = inline_spans(text);
     spans
@@ -2088,20 +2089,24 @@ pub(crate) struct StaticEmbedResolver {
 }
 
 impl StaticEmbedResolver {
+    #[cfg(test)]
     pub(crate) fn insert(&self, embed: &EmbedRef, state: EmbedState) {
         self.entries
             .borrow_mut()
             .insert(embed_cache_key(embed), state);
     }
 
+    #[cfg(test)]
     pub(crate) fn opened(&self) -> Vec<(String, String, String)> {
         self.opened.borrow().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn opened_attachments(&self) -> Vec<String> {
         self.opened_attachments.borrow().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn retried_attachments(&self) -> Vec<String> {
         self.retried_attachments.borrow().clone()
     }

@@ -30,7 +30,7 @@ Android の文書エディタは同じ規則の多くを既に実装している
 - 表のセル編集、アウトライナー操作、埋め込みの解除などは、すべて同一の `DocumentBuffer` に対する**テキスト範囲の更新**として反映し、同一の Undo/Redo 履歴に積む。折りたたみ状態とスクロール位置は Undo の対象外。
 - 埋め込み（`![[...]]` と `!` フェンス）の中身は、ホストページの `DocumentBuffer` に複製せず、**参照先 `ContentId` の `DocumentBuffer` へ直接バインドする**。埋め込み先を編集してもホスト側のバッファは dirty にならず、ホスト本文の保存も起こらない（D-19）。
 
-現状（2026-12-22、W-12）: Desktop の新シェル（`--folio-shell`）は深さ1–2のページ・snippet 埋め込みでこの規則を実装している。タブと埋め込みは同じ `DocumentBuffer` を共有する。深さ3・フラグメント・自己／循環の埋め込みは読み取り専用で、深さ4以上は通常のリンクへフォールバックする。バッファは全ウィンドウのタブからの到達可能性で解放し、循環していても参照が 0 になれば解放する。
+現状（2026-12-24、W-12）: Desktop の Folio シェルは深さ1–2のページ・snippet 埋め込みでこの規則を実装している。タブと埋め込みは同じ `DocumentBuffer` を共有する。深さ3・フラグメント・自己／循環の埋め込みは読み取り専用で、深さ4以上は通常のリンクへフォールバックする。バッファは全ウィンドウのタブからの到達可能性で解放し、循環していても参照が 0 になれば解放する。
 
 実装の形（W-12）:
 
@@ -109,7 +109,7 @@ snippet へ変換される前のフェンスの本文はホストの本文の一
 - 別ウィンドウで開いた場合は、**新しい `ViewState` を作って同じ `DocumentBuffer` に紐づける**。
 - タブやウィンドウを閉じるときは、その `ViewState`（`BufferView` と `@{view_id}/` の埋め込みビュー）だけを破棄する。
 - `DocumentBuffer` の参照カウント（紐づく `ViewState` と埋め込み表示を含む）が 0 になっても、**未保存の変更や送信待ちがある間は破棄しない**。フラッシュ（保存、またはローカル下書きの永続化）が完了してから解放する。
-- 起動時は最後のウィンドウを復元し、閉じたタブとウィンドウの履歴（`Ctrl+Shift+T`）を永続化する。復元の単位は `ViewState` であり、`DocumentBuffer` は必要になった時点で作る。W-12 で `SessionFile.windows`（複数ウィンドウ）と `closed_tabs`（上限50件）を永続化し、旧 `tabs`/`active` も後方互換で読む。最初のウィンドウは同期復元、残りは layout 内で `open_window` して復元する。`SessionWindow` は安定した `id: u64` を持ち、`SessionClosedTab` / `ClosedTab` は `window_id: Option<u64>` を永続化する。旧シェルの保存は互換を取らず、`SessionFile` の旧 `tabs`/`active` だけを保存する（新シェルの `windows`/`closed_tabs` は上書きされる）。
+- 起動時は最後のウィンドウを復元し、閉じたタブとウィンドウの履歴（`Ctrl+Shift+T`）を永続化する。復元の単位は `ViewState` であり、`DocumentBuffer` は必要になった時点で作る。W-12 で `SessionFile.windows`（複数ウィンドウ）と `closed_tabs`（上限50件）を永続化し、旧 `tabs`/`active` も後方互換で読む。最初のウィンドウは同期復元、残りは layout 内で `open_window` して復元する。`SessionWindow` は安定した `id: u64` を持ち、`SessionClosedTab` / `ClosedTab` は `window_id: Option<u64>` を永続化する。旧シェルは 2026-12-24 に削除した。`SessionFile` の旧 `tabs`/`active` は後方互換で読む。
 - ウィンドウは閉じる順序を問わず独立して閉じられ、最後のウィンドウを閉じるとアプリが終了する。`anti-webui-app` 0.1.0 を `third_party/anti-webui-app` に vendoring し、workspace の `[patch."https://github.com/bea4dev/AntiWebUI"]` で差し替えて、最初のウィンドウの終了で全ウィンドウを閉じる runner の特別扱いを削除した。非最後のウィンドウは自分のタブと到達可能な埋め込みだけを flush し、最後のウィンドウは全 buffer を flush する。
 - `Ctrl+Shift+T` は閉じたタブを元のウィンドウへ戻す。元のウィンドウがまだ開いていればそのウィンドウのタブとして復元してフォーカスし（別ウィンドウならそのウィンドウの tabs/active signal を更新）、元のウィンドウが存在しなければ同じ `window_id` で新しいウィンドウを作って復元する。古いキャッシュの `window_id` なしエントリは現在のウィンドウに戻す。
 - `Shift`＋クリック（`LinkGesture::NewWindow`）でも heading fragment を適用する。`open_with_gesture_fragment` が Current と NewWindow の両方で `#fragment` を適用し、新ウィンドウは `pending_fragment` に設定してレイアウト／エディタのマウント後にジャンプする。同名リンクの chooser も fragment を保持し、選択後に適用する。

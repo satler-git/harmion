@@ -1,28 +1,11 @@
 use super::*;
 
-/// Non-embed fenced code blocks in a page body, with their info string and text.
-pub(super) fn extract_fences(body: &str) -> Vec<(String, String)> {
-    let mut blocks = Vec::new();
-    let mut current: Option<(String, Vec<String>)> = None;
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        if let Some((language, lines)) = current.as_mut() {
-            if trimmed.starts_with("```") {
-                blocks.push((language.clone(), lines.join("\n")));
-                current = None;
-            } else {
-                lines.push(line.to_owned());
-            }
-            continue;
-        }
-        if trimmed.starts_with("```") && !trimmed.starts_with("!```") {
-            let info = trimmed.trim_start_matches('`').trim();
-            let language = info.split('|').next().unwrap_or("text").trim().to_owned();
-            current = Some((language, Vec::new()));
-        }
-    }
-    blocks
-}
+const JOURNAL_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000001";
+const BUDGET_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000002";
+const MONTHLY_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000003";
+const READING_ID: &str = "p-reading";
+const RUST_ID: &str = "p-rust";
+
 pub(super) fn fixture_summaries() -> Vec<Summary> {
     let mut items = Vec::new();
     let mut page = |id: &str, title: &str, kind: &str, updated: &str, excerpt: &str| {

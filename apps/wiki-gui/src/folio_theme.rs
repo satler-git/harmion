@@ -65,7 +65,6 @@ pub(crate) const RADIUS_DOT: f32 = 2.0;
 // Hit targets and control heights (design.md §10.3: hit area at least 28px).
 pub(crate) const HIT_TARGET: f32 = 28.0;
 pub(crate) const ICON_BUTTON: f32 = 36.0;
-pub(crate) const BUTTON_HEIGHT: f32 = 30.0;
 pub(crate) const LIGHTBOX_CLOSE: f32 = 32.0;
 
 // Panel widths and padding of the Folio overlays.
@@ -136,10 +135,10 @@ pub(crate) const LINE_CALENDAR: f32 = 1.0;
 pub(crate) const CHOOSER_LINE_CODE: f32 = 17.0;
 pub(crate) const CHOOSER_LINE_PROSE: f32 = 24.0;
 
-/// The AntiWebUI widget theme for the reworked shell, built from the same tokens.
+/// The AntiWebUI widget theme for the Folio shell, built from the same tokens.
 ///
-/// Legacy widgets read this through [`set_theme`] in the `--folio-shell` branch; the
-/// legacy shell keeps its own theme.
+/// `main` applies this at startup. The legacy shell and its separate theme were
+/// removed on 2026-12-24.
 pub(crate) fn theme() -> Theme {
     Theme {
         page: BG,

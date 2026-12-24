@@ -4,8 +4,8 @@
 //!
 //! This deliberately keeps the editor out of the GUI process. The GUI only talks to the
 //! server through `nvim --server … --remote-send` and to the compositor through
-//! `niri msg`. Every failure is returned as text so the toolbar and the inspector can
-//! show it instead of silently doing nothing.
+//! `niri msg`. Every failure is returned as text so the command palette can show it
+//! instead of silently doing nothing.
 
 use std::env;
 use std::fs;
@@ -52,10 +52,6 @@ impl Manager {
         is_socket(&self.socket)
     }
 
-    pub fn has_window(&self) -> bool {
-        self.has_wiki_window() || has_editor_window()
-    }
-
     /// Open `id` in the editor, starting the editor when it is not running yet.
     pub fn open(&mut self, id: &str, title: &str) -> Result<OpenOutcome, String> {
         self.ensure_server()?;
@@ -93,33 +89,6 @@ impl Manager {
             message: format!("Neovide · {title}"),
             warning,
         })
-    }
-
-    /// Ask Neovim to switch to `id` and put the cursor on `line`, without taking focus. This is
-    /// the GUI-to-editor half of position sync; scrolling in Neovim does not move the GUI yet.
-    pub fn goto_line(&self, id: &str, line: usize) -> Result<(), String> {
-        if !self.has_server() {
-            return Ok(());
-        }
-        let mut remote = Command::new("nvim");
-        remote.args([
-            "--server",
-            &self.socket.display().to_string(),
-            "--remote-send",
-            &format!(":WikiGoTo {id} {}<CR>", line.max(1)),
-        ]);
-        sanitize_editor_env(&mut remote, &self.socket);
-        let output = remote
-            .output()
-            .map_err(|error| format!("nvim --server failed: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "nvim --server exited with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        Ok(())
     }
 
     /// Focus the Neovide window that belongs to this Wiki session.
@@ -325,19 +294,6 @@ impl Manager {
             }
         }
         Err("neovide / alacritty / foot / kitty / xterm のいずれも見つかりません".to_owned())
-    }
-
-    /// A short label for status bars.
-    pub fn status_label(&self) -> String {
-        if self.has_server() {
-            if self.launched {
-                "Neovide · 起動済み".to_owned()
-            } else {
-                "Neovide · 接続済み".to_owned()
-            }
-        } else {
-            "Neovide · 未起動".to_owned()
-        }
     }
 }
 

@@ -2,8 +2,7 @@
 //!
 //! The shell talks to [`WikiSource`]; the production implementation reads the
 //! Unix-socket JSON-RPC server, its cached snapshot, or the built-in fixtures.
-//! Wire types live here so neither the legacy shell nor the reworked shell owns
-//! the RPC details.
+//! Wire types live here so the views do not own the RPC details.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -193,7 +192,7 @@ impl From<&Content> for Summary {
             rev: content.rev,
             created: content.created.clone(),
             updated_label: content.updated_label.clone(),
-            excerpt: crate::text::excerpt_of(&content.body),
+            excerpt: excerpt_of(&content.body),
             outgoing_count: None,
             backlinks_count: None,
             thumbnail: None,
@@ -490,6 +489,7 @@ impl SourceError {
 
     /// The error a JSON-RPC error response carries. Parsing `code` and `data`
     /// here keeps the raw payload away from the UI.
+    #[cfg(test)]
     pub(crate) fn from_rpc_error(error: &Value) -> Self {
         Self {
             message: error_message(error),
@@ -497,6 +497,7 @@ impl SourceError {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn message(&self) -> &str {
         &self.message
     }
@@ -685,22 +686,6 @@ pub(crate) fn interpreter_depth(args: &str) -> Option<u64> {
         .map(|depth| depth.min(3))
 }
 
-pub(crate) fn load_providers() -> Vec<String> {
-    match rpc("provider_list", json!({})) {
-        Ok(value) => value
-            .get("providers")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.get("name").and_then(Value::as_str).map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    }
-}
-
 pub(crate) fn cache_path() -> std::path::PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
@@ -770,7 +755,6 @@ pub(crate) enum ProviderCallError {
 
 pub(crate) trait WikiSource {
     fn status(&self) -> Source;
-    fn boot_error(&self) -> Option<String>;
     fn summaries(&self) -> Vec<Summary>;
     fn refresh(&self) -> Result<Vec<Summary>, String>;
     fn workspace(&self, id: &str) -> Result<Workspace, String>;
@@ -820,30 +804,29 @@ pub(crate) struct LocalSource {
     attachment_clock: Cell<u64>,
     socket: String,
     status: Cell<Source>,
-    boot_error: RefCell<Option<String>>,
 }
 
 impl LocalSource {
     pub(crate) fn connect(snapshot: bool) -> Self {
         let socket = socket_path();
         let mut cached = load_cache().unwrap_or_default();
-        let (status, boot_error) = match load_summaries() {
+        let status = match load_summaries() {
             Ok(summaries) => {
                 eprintln!("wiki-gui: loaded list from {socket}");
                 cached.summaries = summaries;
                 let _ = write_cache(&cached);
-                (Source::Server, None)
+                Source::Server
             }
             Err(error) => {
                 if !cached.summaries.is_empty() {
                     eprintln!("wiki-gui: server unavailable ({error}); using offline cache");
-                    (Source::Offline, Some(error))
+                    Source::Offline
                 } else if snapshot {
                     eprintln!("wiki-gui: server unavailable ({error}); using built-in fixture");
-                    (Source::Fallback, Some(error))
+                    Source::Fallback
                 } else {
                     eprintln!("wiki-gui: server unavailable ({error}); starting empty");
-                    (Source::Empty, Some(error))
+                    Source::Empty
                 }
             }
         };
@@ -854,7 +837,6 @@ impl LocalSource {
             attachment_clock: Cell::new(0),
             socket,
             status: Cell::new(status),
-            boot_error: RefCell::new(boot_error),
         }
     }
 
@@ -896,14 +878,12 @@ impl LocalSource {
             Source::Empty
         };
         self.status.set(status);
-        *self.boot_error.borrow_mut() = Some(error.to_owned());
         eprintln!("wiki-gui: {error}");
     }
 
     /// The server answered, so the connection is healthy again.
     fn mark_connected(&self) {
         self.status.set(Source::Server);
-        *self.boot_error.borrow_mut() = None;
     }
 
     fn note_rpc_failure(&self, failure: &RpcFailure, context: &str) -> String {
@@ -994,10 +974,6 @@ impl WikiSource for LocalSource {
         self.status.get()
     }
 
-    fn boot_error(&self) -> Option<String> {
-        self.boot_error.borrow().clone()
-    }
-
     fn summaries(&self) -> Vec<Summary> {
         if self.status.get() == Source::Fallback {
             crate::fixtures::fixture_summaries()
@@ -1014,7 +990,6 @@ impl WikiSource for LocalSource {
                 let _ = write_cache(&cache);
                 drop(cache);
                 self.status.set(Source::Server);
-                *self.boot_error.borrow_mut() = None;
                 Ok(summaries)
             }
             Err(error) => {
@@ -1028,7 +1003,6 @@ impl WikiSource for LocalSource {
                     Source::Empty
                 };
                 self.status.set(status);
-                *self.boot_error.borrow_mut() = Some(error.clone());
                 Err(error)
             }
         }
@@ -1356,10 +1330,33 @@ impl WikiSource for LocalSource {
     }
 }
 
+/// The first prose line of a page body, used for card excerpts without a
+/// hard cut; headings, fences and backlink sections are skipped.
+fn excerpt_of(body: &str) -> String {
+    body.lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with('#')
+                && !line.starts_with("!```")
+                && !line.starts_with("```")
+                && !line.starts_with("関連:")
+        })
+        .unwrap_or_default()
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn excerpt_of_keeps_the_first_prose_line_without_a_hard_cut() {
+        let line =
+            "長い行をカードのフェードで自然に処理するために、ハードカットと省略記号を付けない。";
+        assert_eq!(excerpt_of(&format!("# 見出し\n\n{line}\n\n次の段落")), line);
+    }
 
     #[test]
     fn a_409_revision_conflict_parses_the_fields_and_current_revision() {
@@ -1552,7 +1549,6 @@ mod tests {
             attachment_clock: Cell::new(0),
             socket: socket.to_owned(),
             status: Cell::new(Source::Server),
-            boot_error: RefCell::new(None),
         }
     }
 

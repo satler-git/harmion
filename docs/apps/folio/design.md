@@ -3,7 +3,7 @@
 状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-24
 正となる実装: [mockups/folio-desktop](../../../mockups/folio-desktop)（Elyx の設計。実装後は [apps/wiki-gui](../../../apps/wiki-gui)）
 
-この文書は、現行の `apps/wiki-gui`（閲覧と外部 Neovim での編集）を**作り直す**設計である。画面の正本は Elyx のモック（[mockups/folio-desktop](../../../mockups/folio-desktop)）とし、この文書は判断と規則を持つ。2026-12-23 以降は実UIスクリーンショット評価のフィードバックをモックより優先し、モック未追随の差分は §12 に記録する。本文テキストの正本をどこに置くかは [text-buffer.md](text-buffer.md) を正とする。
+この文書は Folio Desktop GUI（`apps/wiki-gui`）の設計である。2026-12-24 に旧シェルを削除し、Folio シェルを既定起動にした。画面の正本は Elyx のモック（[mockups/folio-desktop](../../../mockups/folio-desktop)）とし、この文書は判断と規則を持つ。2026-12-23 以降は実UIスクリーンショット評価のフィードバックをモックより優先し、モック未追随の差分は §12 に記録する。本文テキストの正本をどこに置くかは [text-buffer.md](text-buffer.md) を正とする。
 
 ## 1. 決定の要約
 
@@ -19,6 +19,8 @@
 | D-58 | 書式は**ツールバーを持たず auto-surround**（選択中に `*` `` ` `` `[` を入力すると記号で囲む）。同名リンクの候補はページ名を出さず、**作成が古い順**（同時刻は Content ID 昇順）に並べる |
 | D-59 | 配色は **OKLCH ベースの低彩度ダーク**（21トークン、本文と主要 UI は AA 4.5:1 以上）。フォントは本文が IBM Plex Sans JP、コードが Monaspace Argon |
 | D-60 | アクセシビリティ（AT-SPI ブリッジ）は当面対象外。`wiki/workspace`（要件 §16 の Q18）は採らない |
+
+実装メモ（2026-12-24、旧シェル削除）: `wiki-gui` はフラグなしで Folio シェルを起動する。`--folio-shell` は互換のため受け付けるが無操作。旧シェル専用モジュール（`runtime` / `shell` / `workspace_view` / `sidebar` / `inspector` / `palette` / `shelf` / `outline` / `overlays` / `toolbar` / `state_ops` / `markdown` / `markdown_render` / `text`）と旧シェル用ヘルパー・旧アイコン・`app_theme()`・`display()` を削除した。外部 Neovim 連携の `neovide.rs`、LSP、`apps/wiki/nvim` は維持し、`anti-webui` の `code` フィーチャーは `apps/wiki-gui/src/syntax.rs` の `CodeHighlighter` 参照境界として残す。
 
 ## 2. フレームワーク
 
@@ -52,15 +54,15 @@
 - **本文バッファとビュー**: `DocumentBuffer` は本文の `text` Signal・rev/dirty/save/conflict・links/outline/info・embed 解決キャッシュ・embed_views だけを持つ。本文エディタのハンドルは `BufferView { editor, host, cells }` として view_id（タブごと）で `views` に保持し、最初のビューを primary として既存の `buffer.host/editor/cells` に残す。2つ目以降のウィンドウは別ハンドルを使い、埋め込み出現のパスは `{owner}@{view_id}/...` になる。fold はタブ固有の Signal、埋め込みの折りたたみは widget ローカル。`redecorate_all` / `in_preedit` / `clear_history` は全ビューを走査する。
 - **複数ウィンドウ**: `Shift`＋クリック（`LinkGesture::NewWindow`）は新しいウィンドウを開く。新ウィンドウは独立したタブ・履歴・モーダル・フォーカスを持ち、`DocumentBuffer` は共有する。未解決リンクは新ウィンドウで作成し、同名候補は chooser の gesture と heading fragment を維持する。`open_with_gesture_fragment` が Current と NewWindow の両方で `#fragment` を適用し、新ウィンドウでは `pending_fragment` に設定してレイアウト／エディタのマウント後に見出しへジャンプする（同名候補を選んだ後も適用する）。
 - **閉じたタブ履歴**: `ClosedTab { id, title, kind, window_id }` を core 共有の `closed_tabs` に持ち、`SessionFile.closed_tabs` に上限50件で永続化する。`SessionWindow` は安定した `id: u64` を持ち、`SessionClosedTab` / `ClosedTab` の `window_id: Option<u64>` とともに永続化する。`Ctrl+Shift+T` は元のウィンドウがまだ開いていればそのウィンドウのタブとして復元してフォーカスし（別ウィンドウならそのウィンドウの tabs/active signal を更新）、元のウィンドウが存在しなければ同じ `window_id` で新しいウィンドウを作って復元する。古いキャッシュの `window_id` なしエントリは現在のウィンドウに戻す。
-- **起動時復元**: `SessionFile` に `windows: Vec<SessionWindow>` を追加し、旧 `tabs`/`active` も後方互換で読む。最初のウィンドウは同期復元し、残りは layout 内で `open_window` して復元する。`closed_tabs` も復元する。snapshot モードは従来どおりセッションを無視する。最後のウィンドウを閉じるときは、そのウィンドウのタブを `SessionFile` のフォールバックとして保存する。旧シェルの保存は互換を取らず、旧 `tabs`/`active` だけを保存する（新シェルの `windows`/`closed_tabs` は上書きされる）。
+- **起動時復元**: `SessionFile` に `windows: Vec<SessionWindow>` を追加し、旧 `tabs`/`active` も後方互換で読む。最初のウィンドウは同期復元し、残りは layout 内で `open_window` して復元する。`closed_tabs` も復元する。snapshot モードは従来どおりセッションを無視する。最後のウィンドウを閉じるときは、そのウィンドウのタブを `SessionFile` のフォールバックとして保存する。旧シェルは 2026-12-24 に削除した。`SessionFile` の旧 `tabs`/`active` は後方互換で読む。
 - **ウィンドウの close**: `on_close_request` → `close_window`。ウィンドウは閉じる順序を問わず独立して閉じられ、最後のウィンドウを閉じるとアプリが終了する。非最後のウィンドウは自分のタブと到達可能な埋め込みだけを flush し、他ウィンドウの保存失敗で閉じられない。最後のウィンドウは全 buffer を flush する。閉じたウィンドウのタブは `closed_tabs` に記録し、その view のハンドルを破棄して core から登録解除し、到達不能なバッファを解放してセッションを保存する。任意のウィンドウを閉じられるよう `anti-webui-app` 0.1.0 を `third_party/anti-webui-app` に vendoring し、workspace の `[patch."https://github.com/bea4dev/AntiWebUI"]` で差し替えた。変更は runner のウィンドウ終了処理のみで、最初のウィンドウの終了で全ウィンドウを閉じる特別扱いを削除し、最後のウィンドウが閉じたときにスレッドを終える（`Command::Close` も通常のウィンドウとして閉じる）。
-- **バッファの到達可能性と削除**: バッファを解放してよいかは `FolioCore` の全ウィンドウの tabs から判定する。ウィンドウ／タブを閉じると、その view_id のハンドルと `@{view_id}/` の埋め込みビューだけを破棄し、他ウィンドウが参照する `DocumentBuffer` は残す。削除は全ウィンドウのタブ・履歴・`closed_tabs`・view に波及し、`discard_view` は全 buffer の views/embed_views から `@{view_id}/` を除去する。`all_view_handles` は views に登録中のものだけを返し、`document_row` のタブ不在フォールバックは view を登録しない。旧シェルの保存は互換を取らず、旧 `tabs`/`active` だけを保存する。
+- **バッファの到達可能性と削除**: バッファを解放してよいかは `FolioCore` の全ウィンドウの tabs から判定する。ウィンドウ／タブを閉じると、その view_id のハンドルと `@{view_id}/` の埋め込みビューだけを破棄し、他ウィンドウが参照する `DocumentBuffer` は残す。削除は全ウィンドウのタブ・履歴・`closed_tabs`・view に波及し、`discard_view` は全 buffer の views/embed_views から `@{view_id}/` を除去する。`all_view_handles` は views に登録中のものだけを返し、`document_row` のタブ不在フォールバックは view を登録しない。
 - **残制限**: Undo/Redo の共有は未達（[text-buffer.md](text-buffer.md) §6）。W-4 購読は未着手、W-10/C-8 の未変換フェンス遷移は範囲外。詳細は [記録](../../records/2026-12-22-folio-desktop-w12.md)。
 
 実装メモ（2026-12-23、モック寄せ。コミット 86cfa48・df9a5fe・71ae80c・e4f56b2）:
 
 - 上端の予約を 42px に統一し、editor / home / links / calendar / palette / attachments の全画面で同じにした。タブは高さ 36px、タイトル 13px SemiBold、最小 100px・最大 180px。非アクティブの `×` はホバー時のみ（アクティブは常時）。戻る/進む/`+` は 36×36px で、`+` はタブ列の直後に置く。
-- アイコンは **Lucide** に差し替えた（2026-12-24）。`apps/wiki-gui/assets/lucide.ttf`（lucide-static 1.96.0 の公式 TTF、ISC。`assets/lucide-LICENSE.txt` を同梱）を1つの共有フォント family `lucide-local` として登録し、`apps/wiki-gui/src/icons.rs` が使うグリフ（43個＋カレンダー復帰用 `LocateFixed`・ホーム用 `House` の計45個）のコードポイントを定義する。`icon(icons::...)` が `text(symbol.ch)` で描く方式は従来と同じで、SVG パスではない。`anti-webui-symbols-outlined` は wiki-gui の依存から外した。画面の記号はすべて `icon(icons::...)` で、テキスト文字/絵文字の記号は使わない（`#` の見出しマーカー、折りたたみの「 …」、区切りの「·」「—」は文字）。主な対応は 閉じる=`X`、追加=`Plus`、戻る/進む=`ArrowLeft/ArrowRight`、警告=`TriangleAlert`、チェック=`Check`、メニュー=`Ellipsis`、開く=`ExternalLink`、コピー=`Copy`、カレンダー=`Calendar`、カレンダー復帰=`LocateFixed`、検索=`Search`、設定=`Settings`、ホーム=`House`、並び替え=`ArrowUpDown`、削除=`Trash2`、画像=`Image`、再読み込み=`RefreshCw`、リンク解除=`Unlink`。モックの `typeScale.tab` も 13 に揃えた。
+- アイコンは **Lucide** に差し替えた（2026-12-24）。`apps/wiki-gui/assets/lucide.ttf`（lucide-static 1.96.0 の公式 TTF、ISC。`assets/lucide-LICENSE.txt` を同梱）を1つの共有フォント family `lucide-local` として登録し、`apps/wiki-gui/src/icons.rs` が使うグリフ（2026-12-24 の旧シェル削除後は Folio で使う28個）のコードポイントを定義する。`icon(icons::...)` が `text(symbol.ch)` で描く方式は従来と同じで、SVG パスではない。`anti-webui-symbols-outlined` は wiki-gui の依存から外した。画面の記号はすべて `icon(icons::...)` で、テキスト文字/絵文字の記号は使わない（`#` の見出しマーカー、折りたたみの「 …」、区切りの「·」「—」は文字）。主な対応は 閉じる=`X`、追加=`Plus`、戻る/進む=`ArrowLeft/ArrowRight`、警告=`TriangleAlert`、チェック=`Check`、メニュー=`Ellipsis`、開く=`ExternalLink`、コピー=`Copy`、カレンダー=`Calendar`、カレンダー復帰=`LocateFixed`、検索=`Search`、設定=`Settings`、ホーム=`House`、並び替え=`ArrowUpDown`、削除=`Trash2`、画像=`Image`、再読み込み=`RefreshCw`、リンク解除=`Unlink`。モックの `typeScale.tab` も 13 に揃えた。
 - 詳細と残制限は [記録](../../records/2026-12-23-folio-desktop-mock-audit.md)。
 
 ## 4. 画面骨格
@@ -291,7 +293,7 @@
 
 実装メモ（2026-12-22）:
 
-- 同梱フォントの実ロード確認（2026-12-24）: `WIKI_SANS_FONT` は IBM Plex Sans JP Regular（4,234,536B, weight 400）、`WIKI_SANS_SEMIBOLD_FONT` は SemiBold（4,378,004B, weight 600）で、どちらも family "IBM Plex Sans JP" に2フェイスとして登録される。`shape_glyphs` で NORMAL は Regular、SEMIBOLD は SemiBold の blob に解決し、日本語・英数字とも同一 blob でフォールバックなし、合成 bold もない。`WIKI_MONO_FONT` は Monaspace Argon Regular（354,716B, 1フェイス）で `mono()` は "Monaspace Argon" を返し、コード・等幅の shape は同 blob。Bold(700) は同梱しない（現状 BOLD 指定なし）。`display()` の Noto Serif CJK JP は旧シェル専用で Folio では未使用（システム依存）。`build.rs` の同梱は `WIKI_*` が設定されたビルドのみで、未設定では空になる。
+- 同梱フォントの実ロード確認（2026-12-24）: `WIKI_SANS_FONT` は IBM Plex Sans JP Regular（4,234,536B, weight 400）、`WIKI_SANS_SEMIBOLD_FONT` は SemiBold（4,378,004B, weight 600）で、どちらも family "IBM Plex Sans JP" に2フェイスとして登録される。`shape_glyphs` で NORMAL は Regular、SEMIBOLD は SemiBold の blob に解決し、日本語・英数字とも同一 blob でフォールバックなし、合成 bold もない。`WIKI_MONO_FONT` は Monaspace Argon Regular（354,716B, 1フェイス）で `mono()` は "Monaspace Argon" を返し、コード・等幅の shape は同 blob。Bold(700) は同梱しない（現状 BOLD 指定なし）。`display()` の Noto Serif CJK JP は旧シェル専用だったが、旧シェル削除に伴い関数も削除した（Folio では未使用）。`build.rs` の同梱は `WIKI_*` が設定されたビルドのみで、未設定では空になる。
 - 新シェルのコードブロックは `highlight::line` と `SYNTAX_*` トークン（`syntax-key` / `syntax-string` / `syntax-number` / `syntax-comment`）で着色する。対応言語（ledger/rust/json）のみで、それ以外はプレーン表示。
 - スクリムは `folio_theme` の定数 `SCRIM` / `SCRIM_SOFT` / `SCRIM_FAINT` / `SCRIM_POPOVER` / `SCRIM_LIGHTBOX` に統一し、`theme()` の `scrim` / `focus_ring` / `field_focus_ring` / `text_selection` / `scrollbar` も同ファイルの `SCRIM_THEME` / `FOCUS_RING` / `FIELD_FOCUS_RING` / `TEXT_SELECTION_SOFT` / `SCROLLBAR` へ切り出した。モーダルごとに使い分ける。パレット/カレンダーのスクリムは全画面のまま（モックは top 42px から）で、背面の top bar を操作させないための例外。
 - 半透明・選択面の色は定数を使い、モックとの差は記録に残す。SemiBold は上記の同梱フォントで描画する。
@@ -392,7 +394,7 @@ elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tm
 - カレンダー: 案Dを採用し、実装・正本モック・design/status を更新した。パネルは `elevated`（新トークン `#23232C`）。今日は未選択時に `accent` 文字＋SemiBold＋1px `accent` アウトライン、選択は `surface-hover` 面＋`text`（Regular）、今日かつ選択中は両方を維持する。ドットはデイリーノートがある日だけの `text-faint` 4px、数字は13px。選択セルの hover は選択面を保ち、非選択セルだけに hover を当てる。5/6週の可変高（316/362px）と `LocateFixed` の条件表示を維持する。
 - トークン: `elevated` を `surface-raised` から分離（`#23232C`、slate は `#1F242C`）し、ポップアップメニュー（埋め込み・Interpreter・未解決埋め込み）に1px `hairline` 枠を付けた。同名リンク選択の非選択 hover は `surface-raised` のまま、パネル `elevated` と明確に分かれる。`theme()` の不透明度付き色は named constant にした。
 - 定数化: 角丸（`RADIUS_PANEL` / `BLOCK_RADIUS` / `RADIUS_CONTROL` / `RADIUS_TILE` / `RADIUS_ICON` / `RADIUS_ACTION` / `RADIUS_ROUND` / `RADIUS_TINY` / `RADIUS_DOT`）、パネル幅・padding、カレンダー寸法、アイコンボタン（`HIT_TARGET` / `ICON_BUTTON` / `BUTTON_HEIGHT` / `LIGHTBOX_CLOSE`）、文字サイズ（`TYPE_*`）と行高（`LINE_*`）を `folio_theme.rs` に集約した。info の padding は 22px から 20px に揃え、pending 添付の角丸は `BLOCK_RADIUS` に統一した。埋め込みメニュー項目・タスクチェックボックス・折りたたみシェブロンは 28px 以上のヒット領域を持つ（見た目と行高は維持）。
-- 掃除: 旧シェル用 `ui::icon_button` を `legacy_icon_button` に改名。未使用の `has_windows` / `info_field` / `CANVAS` を削除し、`fixtures::excerpt` は `text::excerpt_of` を本番側から直接使うようにした。旧シェル本体・旧18アイコン・`anti-webui-code` は維持する。
+- 掃除: 旧シェル用 `ui::icon_button` を `legacy_icon_button` に改名。未使用の `has_windows` / `info_field` / `CANVAS` を削除し、`fixtures::excerpt` は `text::excerpt_of` を本番側から直接使うようにした。2026-12-24 に旧シェル本体と旧アイコンを削除し、`anti-webui` の `code` フィーチャーだけを `syntax.rs` の `CodeHighlighter` 参照境界として残した。
 - 状態を伝えるテキスト（同期待ち・未接続・参照不可・エラー詳細・競合の項目・空状態）は `text-muted` に上げ、`text-faint` は構文記号・ドット・H1 などの構造プレフィックス・コード行番号に限定した。
 
 ## 13. 参照

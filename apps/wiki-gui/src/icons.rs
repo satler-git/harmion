@@ -52,12 +52,6 @@ pub(crate) const CALENDAR_TODAY: &Symbol = &Symbol {
     family: FAMILY,
     ch: '\u{e2b7}',
 };
-/// Lucide `arrow-up-right`.
-pub(crate) const CALL_MADE: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e04d}',
-};
 /// Lucide `check`.
 pub(crate) const CHECK: &Symbol = &Symbol {
     font: LUCIDE_FONT,
@@ -75,12 +69,6 @@ pub(crate) const CHECK_BOX_OUTLINE_BLANK: &Symbol = &Symbol {
     font: LUCIDE_FONT,
     family: FAMILY,
     ch: '\u{e167}',
-};
-/// Lucide `circle-check`.
-pub(crate) const CHECK_CIRCLE: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e226}',
 };
 /// Lucide `chevron-left`.
 pub(crate) const CHEVRON_LEFT: &Symbol = &Symbol {
@@ -100,18 +88,6 @@ pub(crate) const CLOSE: &Symbol = &Symbol {
     family: FAMILY,
     ch: '\u{e1b2}',
 };
-/// Lucide `cloud-off`.
-pub(crate) const CLOUD_OFF: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e08d}',
-};
-/// Lucide `code`.
-pub(crate) const CODE: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e093}',
-};
 /// Lucide `copy`.
 pub(crate) const CONTENT_COPY: &Symbol = &Symbol {
     font: LUCIDE_FONT,
@@ -123,24 +99,6 @@ pub(crate) const DELETE: &Symbol = &Symbol {
     font: LUCIDE_FONT,
     family: FAMILY,
     ch: '\u{e18e}',
-};
-/// Lucide `file-text`.
-pub(crate) const DESCRIPTION: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e0cc}',
-};
-/// Lucide `pencil`.
-pub(crate) const EDIT: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e1f9}',
-};
-/// Lucide `chevron-up`.
-pub(crate) const EXPAND_LESS: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e070}',
 };
 /// Lucide `chevron-down`.
 pub(crate) const EXPAND_MORE: &Symbol = &Symbol {
@@ -154,36 +112,6 @@ pub(crate) const HOME: &Symbol = &Symbol {
     family: FAMILY,
     ch: '\u{e0f5}',
 };
-/// Lucide `history`.
-pub(crate) const HISTORY: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e1f5}',
-};
-/// Lucide `network`.
-pub(crate) const HUB: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e125}',
-};
-/// Lucide `info`.
-pub(crate) const INFO: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e0f9}',
-};
-/// Lucide `keyboard`.
-pub(crate) const KEYBOARD: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e284}',
-};
-/// Lucide `command`.
-pub(crate) const KEYBOARD_COMMAND_KEY: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e09a}',
-};
 /// Lucide `link`.
 pub(crate) const LINK: &Symbol = &Symbol {
     font: LUCIDE_FONT,
@@ -196,23 +124,11 @@ pub(crate) const LINK_OFF: &Symbol = &Symbol {
     family: FAMILY,
     ch: '\u{e19c}',
 };
-/// Lucide `search`.
-pub(crate) const MANAGE_SEARCH: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e151}',
-};
 /// Lucide `ellipsis`.
 pub(crate) const MORE_HORIZ: &Symbol = &Symbol {
     font: LUCIDE_FONT,
     family: FAMILY,
     ch: '\u{e0b6}',
-};
-/// Lucide `file-plus-2`.
-pub(crate) const NOTE_ADD: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e0ca}',
 };
 /// Lucide `external-link`.
 pub(crate) const OPEN_IN_NEW: &Symbol = &Symbol {
@@ -225,12 +141,6 @@ pub(crate) const PHOTO: &Symbol = &Symbol {
     font: LUCIDE_FONT,
     family: FAMILY,
     ch: '\u{e0f6}',
-};
-/// Lucide `circle-help`.
-pub(crate) const QUESTION_MARK: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e082}',
 };
 /// Lucide `refresh-cw`.
 pub(crate) const REFRESH: &Symbol = &Symbol {
@@ -261,24 +171,6 @@ pub(crate) const SORT: &Symbol = &Symbol {
     font: LUCIDE_FONT,
     family: FAMILY,
     ch: '\u{e37d}',
-};
-/// Lucide `tag`.
-pub(crate) const TAG: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e17f}',
-};
-/// Lucide `list`.
-pub(crate) const TOC: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e106}',
-};
-/// Lucide `panel-left`.
-pub(crate) const VIEW_SIDEBAR: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e12a}',
 };
 /// Lucide `triangle-alert`.
 pub(crate) const WARNING: &Symbol = &Symbol {

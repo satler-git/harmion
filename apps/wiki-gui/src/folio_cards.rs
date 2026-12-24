@@ -217,6 +217,7 @@ pub(crate) fn grid_width(columns: usize) -> f32 {
 
 /// A full-width card grid. `on_open` is called with the card's index when it is
 /// clicked. The column count follows the grid's own width.
+#[cfg(test)]
 pub(crate) fn card_grid(cards: Vec<Card>, on_open: impl Fn(usize) + 'static) -> View {
     card_grid_with_gesture(move || cards.clone(), move |index, _| on_open(index))
 }

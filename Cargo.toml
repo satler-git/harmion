@@ -24,7 +24,6 @@ mote-core = { path = "crates/mote-core" }
 
 # Third-party
 anti-webui = { git = "https://github.com/bea4dev/AntiWebUI", rev = "6908e3119db4ecf7080f57de59870e083f2cbc98", default-features = false }
-anti-webui-markdown = { git = "https://github.com/bea4dev/AntiWebUI", rev = "6908e3119db4ecf7080f57de59870e083f2cbc98", default-features = false }
 anti-webui-symbols-outlined = { git = "https://github.com/bea4dev/AntiWebUI", rev = "6908e3119db4ecf7080f57de59870e083f2cbc98" }
 base64 = "0.22"
 bytes = "1"

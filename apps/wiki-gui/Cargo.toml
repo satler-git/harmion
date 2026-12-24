@@ -12,7 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 anti-webui = { workspace = true, features = ["wayland", "x11", "svg", "svg-text", "code"] }
-anti-webui-markdown.workspace = true
 base64.workspace = true
 harmion-wiki-core.workspace = true
 serde.workspace = true

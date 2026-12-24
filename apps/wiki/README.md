@@ -12,7 +12,7 @@ status and platform gaps are in
   transclusion, outline, canonical fences, link index.
 - [`apps/wiki-server`](../wiki-server): Unix-socket JSON-RPC, local store,
   workspace/index, snippet conversion, export, dev node snapshot.
-- [`apps/wiki-gui`](../wiki-gui): AntiWebUI shell.
+- [`apps/wiki-gui`](../wiki-gui): Folio shell (AntiWebUI).
 - [`apps/wiki-lsp`](../wiki-lsp): stdio LSP for `wiki://<id>`.
 - [`apps/wiki/nvim`](nvim): Neovim plugin and integration test.
 
@@ -30,10 +30,10 @@ Search (`search` RPC and the GUI palette) requires the node backend
 returns 503 for search, so the GUI does not keep a separate search index.
 
 If the GUI cannot create a window, run it inside `nix develop`; the devShell
-sets the Vulkan/EGL paths. `wiki-gui --snapshot PATH` renders offscreen;
-`--search`, `--query TEXT`, `--shelf`, `--info`, `--outline`, `--shortcuts`,
-`--empty`, `--tab N`, `--page TITLE`, `--width N` and `--height N` capture the
-palette, shelf, inspector, empty and shortcut states at a chosen viewport.
+sets the Vulkan/EGL paths. The Folio shell starts by default;
+`--folio-shell` is accepted as a deprecated no-op. `wiki-gui --snapshot PATH`
+renders offscreen, and `--page TITLE`, `--width N` and `--height N` choose the
+page and viewport. `--line-look-proof` runs the editor proof harness.
 
 Neovim:
 

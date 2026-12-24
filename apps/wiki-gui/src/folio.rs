@@ -64,6 +64,19 @@ const PALETTE_EMPTY_LIMIT: usize = 20;
 
 type TodayClock = Rc<dyn Fn() -> Date>;
 
+/// Truncate to `max` characters and append an ellipsis only when something
+/// was removed. Character-based so Japanese titles and excerpts are not cut
+/// in the middle of a code point.
+fn truncate_chars(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let out = chars.by_ref().take(max).collect::<String>();
+    if chars.next().is_some() {
+        format!("{out}…")
+    } else {
+        out
+    }
+}
+
 /// The view metadata for one tab. The text and its save state live in the
 /// [`DocumentBuffer`] for [`FolioTab::id`].
 #[derive(Clone)]
@@ -2150,13 +2163,6 @@ impl FolioState {
             self.persist_session();
         }
         true
-    }
-
-    /// Opens a page in a new window that shares this process's core. The new
-    /// window gets its own tabs, history, modals and focus; the document
-    /// buffer is shared through the core.
-    fn open_in_new_window(&self, id: &str, title: &str, kind: &str) {
-        self.open_in_new_window_with_fragment(id, title, kind, None);
     }
 
     fn open_in_new_window_with_fragment(
@@ -8028,10 +8034,6 @@ mod tests {
     impl WikiSource for FakeSource {
         fn status(&self) -> Source {
             self.status.get()
-        }
-
-        fn boot_error(&self) -> Option<String> {
-            None
         }
 
         fn summaries(&self) -> Vec<Summary> {
