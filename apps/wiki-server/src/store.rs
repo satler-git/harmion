@@ -1528,6 +1528,29 @@ impl State {
         })
     }
 
+    /// Applies a node subscription's fixed initial snapshot for one scope as
+    /// one transaction. Contents of that scope absent from the snapshot were
+    /// deleted while the pump was not running, so they are removed together
+    /// with the upserts. Changes made on the node after the snapshot was
+    /// captured arrive as later `Changes` events.
+    pub(crate) fn apply_node_snapshot(
+        &mut self,
+        scope: &SubscriptionScope,
+        upserts: Vec<Content>,
+    ) -> RpcResult<()> {
+        let snapshot_ids: BTreeSet<&str> =
+            upserts.iter().map(|content| content.id.as_str()).collect();
+        let removes: Vec<String> = self
+            .contents
+            .iter()
+            .filter(|(id, content)| {
+                scope.matches_kinds(&content.kinds) && !snapshot_ids.contains(id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.apply_node_changes(upserts, removes)
+    }
+
     pub(crate) fn ensure_writable(&self, method: &str) -> RpcResult<()> {
         match &self.backend {
             Backend::Node(node)

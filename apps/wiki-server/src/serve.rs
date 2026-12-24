@@ -356,13 +356,19 @@ fn run_node_pump(
         let mut state = state.lock().expect("state lock");
         state.apply_node_changes(upserts, removes)
     };
+    let apply_snapshot = |upserts: Vec<crate::model::Content>| -> RpcResult<()> {
+        let gate = state.lock().expect("state lock").node_gate();
+        let _gate = gate.lock().expect("node gate");
+        let mut state = state.lock().expect("state lock");
+        state.apply_node_snapshot(scope, upserts)
+    };
     let result = (|| -> RpcResult<()> {
         loop {
             match pump.next()? {
                 crate::backend::NodeSubscriptionEvent::SnapshotChunk
                 | crate::backend::NodeSubscriptionEvent::Idle => {}
                 crate::backend::NodeSubscriptionEvent::SnapshotEnd(items) => {
-                    apply(items, Vec::new())?;
+                    apply_snapshot(items)?;
                 }
                 crate::backend::NodeSubscriptionEvent::Changes { upserts, removes } => {
                     apply(upserts, removes)?;
@@ -1424,6 +1430,66 @@ mod tests {
         assert!(result.is_err());
         let reset = resume_with(&state, &subscription, &cursor, 0, None);
         assert_eq!(reset["type"], "reset_required");
+    }
+
+    #[test]
+    fn a_node_snapshot_removes_contents_deleted_while_the_pump_was_down() {
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let pages = page_ids(&state, 2);
+        let kept = pages[0].0.clone();
+        let removed = pages[1].0.clone();
+        let kept_content = {
+            let state = state.lock().unwrap();
+            state.open(&kept).unwrap()
+        };
+        let scope = SubscriptionScope {
+            kind: Some("wiki".to_owned()),
+        };
+        let (subscription, cursor, _) = subscribe(&state, "wiki", false);
+        {
+            let state = state.lock().unwrap();
+            assert!(state.hub().start_node_pump(&scope));
+        }
+        let (pump, ready, events) = scripted_pump();
+        let state_for_pump = Arc::clone(&state);
+        let scope_for_pump = scope.clone();
+        let pump_thread =
+            thread::spawn(move || run_node_pump(&state_for_pump, &scope_for_pump, pump as Box<_>));
+        ready
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        events
+            .send(Ok(crate::backend::NodeSubscriptionEvent::SnapshotEnd(
+                vec![kept_content],
+            )))
+            .unwrap();
+        ready
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert!(state.open(&kept).is_ok(), "the snapshot keeps its item");
+            assert_eq!(
+                state.open(&removed).unwrap_err().code,
+                404,
+                "an item missing from the fixed snapshot was deleted on the node"
+            );
+        }
+        let event = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(event["type"], "changes");
+        let changes = event["changes"].as_array().unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change["id"] == removed && change["deleted"] == true),
+            "the removal is published to subscribers: {event}"
+        );
+
+        events
+            .send(Ok(crate::backend::NodeSubscriptionEvent::ResetRequired))
+            .unwrap();
+        pump_thread.join().unwrap().unwrap();
     }
 
     struct BlockingNode {
