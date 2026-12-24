@@ -15,9 +15,10 @@
 
 use super::*;
 use crate::editor_proof::{
-    AttachmentContent, EditorOptions, EmbedContent, EmbedEdit, EmbedRef, EmbedResolver, EmbedState,
-    LinkActivation, LinkClick, LinkGesture, LinkOpener, TitleSet, editor_view, embed_cache_key,
-    embed_has_fragment, embeds_in, hash_of, intrinsic_embed_state, title_set,
+    AttachmentContent, CollectionContent, CollectionItem, EditorOptions, EmbedContent, EmbedEdit,
+    EmbedRef, EmbedResolver, EmbedState, LinkActivation, LinkClick, LinkGesture, LinkOpener,
+    TitleSet, editor_view, embed_cache_key, embed_has_fragment, embeds_in, hash_of,
+    intrinsic_embed_state, title_set,
 };
 use crate::folio_cards::{
     LinkRows, PageCard, TwoHopRow, card_grid_with_gesture, column_count, dedupe_links, grid_width,
@@ -7006,6 +7007,10 @@ impl EmbedResolver for FolioEmbedResolver {
         if let Some(intrinsic) = intrinsic_embed_state(embed) {
             return intrinsic;
         }
+        if depth >= 4 && matches!(embed, EmbedRef::Query { .. }) {
+            // The depth fallback renders a quiet non-clickable state itself.
+            return EmbedState::Unresolved;
+        }
         let key = embed_cache_key(embed);
         // Depth 4 falls back to a link, so a title is all it needs. The
         // prefetch keeps those titles here, away from the body cache.
@@ -7032,19 +7037,43 @@ impl EmbedResolver for FolioEmbedResolver {
             .embeds
             .with(|cache| cache.get(&key).map(|entry| entry.state.clone()))
             .unwrap_or(EmbedState::Unresolved);
-        // A loaded buffer is the live copy of the target. A read-only preview
-        // (depth 3, fragment, or a cycle) follows edits made in the same
-        // buffer without waiting for the target's next saved revision.
-        if let EmbedState::Resolved(content) = &mut state
-            && !content.id.is_empty()
-            && let Some(buffer) = self.state.buffer(&content.id)
-            && buffer.loaded.get()
-            && buffer.load_error.get_untracked().is_none()
-        {
-            let text = buffer.text.get_untracked();
-            if content.body != text {
-                content.body = text;
+        match &mut state {
+            // A loaded buffer is the live copy of the target. A read-only
+            // preview (depth 3, fragment, or a cycle) follows edits made in the
+            // same buffer without waiting for the target's next saved revision.
+            EmbedState::Resolved(content) => {
+                if !content.id.is_empty()
+                    && let Some(buffer) = self.state.buffer(&content.id)
+                    && buffer.loaded.get()
+                    && buffer.load_error.get_untracked().is_none()
+                {
+                    let text = buffer.text.get_untracked();
+                    if content.body != text {
+                        content.body = text;
+                    }
+                }
             }
+            // A collection never lists its own host page (self-reference), and
+            // a matched page open in a buffer follows that buffer's live text.
+            EmbedState::Collection(collection) => {
+                collection.items.retain(|item| item.id != self.owner_id);
+                for item in &mut collection.items {
+                    if item.unreadable {
+                        continue;
+                    }
+                    if let Some(buffer) = self.state.buffer(&item.id)
+                        && buffer.loaded.get()
+                        && buffer.load_error.get_untracked().is_none()
+                    {
+                        item.body = buffer.text.get_untracked();
+                        let title = buffer.saved_title.borrow().clone();
+                        if !title.is_empty() {
+                            item.title = title;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         state
     }
@@ -7339,6 +7368,126 @@ fn prefetch_one(
                     rev: Some(fingerprint),
                 },
             );
+            continue;
+        }
+        if let EmbedRef::Query { text } = &embed {
+            if title_only {
+                continue;
+            }
+            let Some(terms) = harmion_wiki_core::parse_collection_query(text) else {
+                cache.insert(
+                    key,
+                    EmbedEntry {
+                        state: EmbedState::QueryInvalid,
+                        rev: Some(0),
+                    },
+                );
+                continue;
+            };
+            let candidates: Vec<&Summary> = summaries
+                .iter()
+                .filter(|summary| !summary.kinds.iter().any(|kind| kind == "folio-settings"))
+                .collect();
+            // Self-reference: a query never expands its own host page. Nested
+            // item cycles are filtered by the renderer's seen set.
+            let excluded = [owner_id.to_owned()];
+            let (selected, hidden) = harmion_wiki_core::select_collection(
+                &terms,
+                &candidates,
+                &excluded,
+                harmion_wiki_core::COLLECTION_MAX_ITEMS,
+            );
+            let mut fingerprint_material = format!("{text}\0{hidden}");
+            for summary in &selected {
+                let rev = state
+                    .embed_revs
+                    .with(|in_app| in_app.get(&summary.id).copied())
+                    .map_or(summary.rev, |rev| rev.max(summary.rev));
+                fingerprint_material.push_str(&format!(
+                    "\0{}:{}:{}:{}",
+                    summary.id, rev, summary.title, summary.content_type
+                ));
+            }
+            let fingerprint = hash_of(&fingerprint_material);
+            if let Some(state) = buffer
+                .embeds
+                .with_untracked(|old| old.get(&key).cloned())
+                .filter(|entry| entry.rev == Some(fingerprint))
+                .map(|entry| entry.state)
+            {
+                cache.insert(
+                    key,
+                    EmbedEntry {
+                        state,
+                        rev: Some(fingerprint),
+                    },
+                );
+                continue;
+            }
+            let mut items = Vec::with_capacity(selected.len());
+            let mut nested = Vec::new();
+            let mut failed_body = false;
+            for summary in &selected {
+                let from_buffer = state.buffers.borrow().get(&summary.id).and_then(|buffer| {
+                    (buffer.loaded.get() && buffer.load_error.get_untracked().is_none()).then(
+                        || {
+                            let title = buffer.saved_title.borrow().clone();
+                            (buffer.text.get_untracked(), title)
+                        },
+                    )
+                });
+                let (body, title, kind, unreadable) = match from_buffer {
+                    Some((body, saved_title)) => (
+                        body,
+                        if saved_title.is_empty() {
+                            summary.title.clone()
+                        } else {
+                            saved_title
+                        },
+                        summary.content_type.clone(),
+                        false,
+                    ),
+                    None => match state.source.workspace(&summary.id) {
+                        Ok(workspace) => (
+                            workspace.page.body,
+                            workspace.page.title,
+                            workspace.page.content_type,
+                            false,
+                        ),
+                        Err(_) => {
+                            failed_body = true;
+                            (
+                                String::new(),
+                                summary.title.clone(),
+                                summary.content_type.clone(),
+                                true,
+                            )
+                        }
+                    },
+                };
+                if !unreadable {
+                    nested.extend(embeds_in(&body).into_iter().map(|embed| (embed, depth + 2)));
+                }
+                items.push(CollectionItem {
+                    id: summary.id.clone(),
+                    title,
+                    kind,
+                    body,
+                    unreadable,
+                });
+            }
+            cache.insert(
+                key,
+                EmbedEntry {
+                    state: EmbedState::Collection(CollectionContent {
+                        query: text.clone(),
+                        items,
+                        hidden,
+                    }),
+                    rev: if failed_body { None } else { Some(fingerprint) },
+                },
+            );
+            queue.extend(nested);
             continue;
         }
         let summary = embed_target(&summaries, &embed);
@@ -16939,6 +17088,179 @@ mod tests {
                 .title,
             "2026-12-21"
         );
+    }
+
+    #[test]
+    fn query_embed_expands_from_summaries_and_keeps_source_editable() {
+        let source = FakeSource::new(&[(
+            "p1",
+            "Host",
+            "intro\n\n!{{ kind=wiki, user.topic = topic }}\n\nafter\n",
+        )]);
+        source.seed_page(
+            "p2",
+            "Beta",
+            "body beta",
+            &["wiki"],
+            &[("user", "topic", "topic")],
+        );
+        source.seed_page(
+            "p3",
+            "Alpha",
+            "body alpha",
+            &["wiki"],
+            &[("user", "topic", "topic")],
+        );
+        source.seed_page(
+            "p4",
+            "Gamma",
+            "body gamma",
+            &["wiki"],
+            &[("user", "topic", "other")],
+        );
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        state.open("p1", "Host", "page", false);
+        ui.update();
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        buffer.editor.select(0, 0);
+        ui.update();
+        let texts = visible_text();
+        assert!(texts.contains("Alpha"), "{texts}");
+        assert!(texts.contains("body alpha"), "{texts}");
+        assert!(texts.contains("Beta"), "{texts}");
+        assert!(texts.contains("body beta"), "{texts}");
+        assert!(!texts.contains("body gamma"), "{texts}");
+        let calls = source.workspace_calls.get();
+        assert!(
+            calls <= 4,
+            "the host and only the matches were read: {calls}"
+        );
+
+        // Caret inside the query line shows the editable source instead.
+        let offset = buffer.text.get_untracked().find("!{{").expect("query line");
+        buffer.editor.select(offset, offset);
+        ui.update();
+        let texts = visible_text();
+        assert!(
+            texts.contains("!{{ kind=wiki, user.topic = topic }}"),
+            "{texts}"
+        );
+        assert!(!texts.contains("body alpha"), "{texts}");
+
+        // Leaving the line re-expands the cached collection without another read.
+        buffer.editor.select(0, 0);
+        ui.update();
+        assert!(visible_text().contains("body alpha"));
+        assert_eq!(source.workspace_calls.get(), calls);
+    }
+
+    #[test]
+    fn query_embed_excludes_its_host_and_does_not_recurse_through_items() {
+        let source = FakeSource::new(&[]);
+        source.seed_page(
+            "p1",
+            "HostTitle",
+            "intro\n\n!{{ kind=wiki, user.topic = foo }}\n",
+            &["wiki"],
+            &[("user", "topic", "foo")],
+        );
+        source.seed_page(
+            "p2",
+            "Two",
+            "body two\n\n!{{ kind=wiki, user.topic = foo }}\n",
+            &["wiki"],
+            &[("user", "topic", "foo")],
+        );
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        state.open("p1", "HostTitle", "page", false);
+        ui.update();
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        buffer.editor.select(0, 0);
+        ui.update();
+        let texts = visible_text();
+        assert!(texts.contains("Two"), "{texts}");
+        assert!(texts.contains("body two"), "{texts}");
+        let key = embed_cache_key(&EmbedRef::Query {
+            text: "kind=wiki, user.topic = foo".to_owned(),
+        });
+        let embeds = buffer.embeds.get_untracked();
+        let EmbedState::Collection(collection) = &embeds.get(&key).expect("query cache").state
+        else {
+            panic!("expected a resolved collection: {:?}", embeds.get(&key));
+        };
+        assert_eq!(
+            collection
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["p2"],
+            "the query host is not its own result"
+        );
+    }
+
+    #[test]
+    fn daily_template_query_expands_after_generation() {
+        let source = FakeSource::new(&[]);
+        source.seed_page(
+            "tpl1",
+            "Daily",
+            "# {today}\n\n!{{ kind=wiki, wiki.daily-ext-date = {today} }}\n",
+            &["wiki", "template"],
+            &[],
+        );
+        source.seed_page(
+            "set1",
+            "設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[("user", "daily-template", "tpl1")],
+        );
+        source.seed_page(
+            "n1",
+            "Note A",
+            "alpha body",
+            &["wiki"],
+            &[("wiki", "daily-ext-date", "2026-12-21")],
+        );
+        source.seed_page(
+            "n2",
+            "Note B",
+            "beta body",
+            &["wiki"],
+            &[("wiki", "daily-ext-date", "2026-12-21")],
+        );
+        source.seed_page(
+            "n3",
+            "Note C",
+            "gamma body",
+            &["wiki"],
+            &[("wiki", "daily-ext-date", "2026-12-20")],
+        );
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source.clone(), true, today);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "d");
+        ui.update();
+        let active = state.active_id_untracked().expect("created daily");
+        let buffer = buffer_of(&state, &active);
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "# 2026-12-21\n\n!{{ kind=wiki, wiki.daily-ext-date = 2026-12-21 }}\n"
+        );
+        buffer.host.focus();
+        buffer.editor.select(0, 0);
+        ui.update();
+        let texts = visible_text();
+        assert!(texts.contains("Note A"), "{texts}");
+        assert!(texts.contains("alpha body"), "{texts}");
+        assert!(texts.contains("Note B"), "{texts}");
+        assert!(texts.contains("beta body"), "{texts}");
+        assert!(!texts.contains("gamma body"), "{texts}");
     }
 
     #[test]

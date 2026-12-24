@@ -2116,11 +2116,34 @@ pub(crate) struct EmbedContent {
     pub(crate) attachment: Option<AttachmentContent>,
 }
 
+/// One match of a `!{{ query }}` collection in Content ID order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CollectionItem {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) kind: String,
+    pub(crate) body: String,
+    /// The source list knows the page but its body could not be read.
+    pub(crate) unreadable: bool,
+}
+
+/// The resolved value of a `!{{ query }}` collection. The query and terms stay
+/// in the source line; this is the display-only result (D-19).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CollectionContent {
+    pub(crate) query: String,
+    pub(crate) items: Vec<CollectionItem>,
+    /// Matches past the display limit.
+    pub(crate) hidden: usize,
+}
+
 /// What a resolver knows about one embed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum EmbedState {
     Resolved(EmbedContent),
+    Collection(CollectionContent),
+    QueryInvalid,
     Unresolved,
     /// An Interpreter provider could not be reached (not connected, transport
     /// failure). Shown as a quiet one-line placeholder, not a danger state.
@@ -2279,6 +2302,67 @@ impl EmbedResolver for StaticEmbedResolver {
     }
 }
 
+/// A read-only resolver for the body of one collection item. It hides the item
+/// itself (and earlier items on the path) from nested collection queries, so a
+/// self-reference or cycle never expands itself again. Editing is disabled
+/// because collection items are read-only; opening still delegates.
+struct SeenResolver {
+    inner: Rc<dyn EmbedResolver>,
+    seen: BTreeSet<String>,
+}
+
+impl EmbedResolver for SeenResolver {
+    fn resolve(&self, embed: &EmbedRef, depth: usize) -> EmbedState {
+        match self.inner.resolve(embed, depth) {
+            EmbedState::Collection(mut collection) => {
+                collection
+                    .items
+                    .retain(|item| !self.seen.contains(&item.id));
+                EmbedState::Collection(collection)
+            }
+            state => state,
+        }
+    }
+
+    fn open(&self, id: &str, title: &str, kind: &str) {
+        self.inner.open(id, title, kind);
+    }
+
+    fn is_editable(&self, _embed: &EmbedRef, _id: &str, _depth: usize) -> bool {
+        false
+    }
+
+    fn edit(&self, _embed: &EmbedRef, _id: &str, _depth: usize, _path: &str) -> Option<EmbedEdit> {
+        None
+    }
+
+    fn rerun(&self, embed: &EmbedRef) {
+        self.inner.rerun(embed);
+    }
+
+    fn open_attachment(
+        &self,
+        name: &str,
+        bytes: &Arc<[u8]>,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) {
+        self.inner.open_attachment(name, bytes, width, height);
+    }
+
+    fn retry_attachment(&self, embed: &EmbedRef) {
+        self.inner.retry_attachment(embed);
+    }
+
+    fn note_pending_attachment(&self, path: &str) {
+        self.inner.note_pending_attachment(path);
+    }
+
+    fn take_pending_attachment(&self, path: &str) -> bool {
+        self.inner.take_pending_attachment(path)
+    }
+}
+
 /// Whether an embed names a fragment of a page (`![[id#heading]]`). Fragment
 /// embeds stay read-only: editing them in place would silently edit the whole
 /// page instead of the named section.
@@ -2314,9 +2398,8 @@ fn embed_occurrence(parent: &str, ordinal: usize, key: &str) -> String {
 }
 
 /// The state a resolver can answer without a lookup: an authored `!` fence keeps
-/// its body in the source, and a query embed has no referenced content yet, so
-/// only its own expression is shown. An interpreter embed needs a provider
-/// call, so it is resolved by the shell's prefetch cache instead.
+/// its body in the source. Query and interpreter embeds need evaluation or a
+/// provider call, so the shell's prefetch cache resolves them instead.
 pub(crate) fn intrinsic_embed_state(embed: &EmbedRef) -> Option<EmbedState> {
     match embed {
         EmbedRef::Fence { spec, body } if spec.id.is_none() => {
@@ -2332,11 +2415,6 @@ pub(crate) fn intrinsic_embed_state(embed: &EmbedRef) -> Option<EmbedState> {
                 }))
             }
         }
-        EmbedRef::Query { text } => Some(EmbedState::Resolved(EmbedContent {
-            kind: "query".to_owned(),
-            title: text.clone(),
-            ..EmbedContent::default()
-        })),
         _ => None,
     }
 }
@@ -2532,6 +2610,25 @@ fn embed_block_view(
 ) -> View {
     if matches!(embed, EmbedRef::Interpreter { .. }) {
         return interpreter_block_view(embed, state, source_text, resolver, None, unlink);
+    }
+    match state {
+        EmbedState::QueryInvalid => {
+            return query_invalid_view(embed, source_text, unlink);
+        }
+        EmbedState::Collection(collection) => {
+            return collection_block_view(
+                embed,
+                collection,
+                depth,
+                resolver,
+                path,
+                parent_host,
+                bracket_margin,
+                unlink,
+                scroll,
+            );
+        }
+        _ => {}
     }
     let EmbedState::Resolved(content) = state else {
         return unresolved_embed_view(embed, source_text, unlink);
@@ -3138,6 +3235,216 @@ fn page_embed_block_view(
             style
         });
     wrapper.child(bracket).child(cap).child(body).into_view()
+}
+
+/// A resolved `!{{ query }}` collection in the same flat Variant 1 layout as
+/// a page embed: no background, a left `[` bracket per depth, and one read-only
+/// page preview per match in Content ID order. The query line itself stays
+/// editable from the source when the caret enters it.
+#[allow(clippy::too_many_arguments)]
+fn collection_block_view(
+    _embed: &EmbedRef,
+    collection: &CollectionContent,
+    depth: usize,
+    resolver: Rc<dyn EmbedResolver>,
+    path: String,
+    parent_host: NodeRef,
+    bracket_margin: Option<Signal<f32>>,
+    unlink: Option<EmbedUnlink>,
+    scroll: Option<NodeRef>,
+) -> View {
+    let collapsed = signal(false);
+    let menu = signal(false);
+    let query_title = if collection.query.trim().is_empty() {
+        "条件".to_owned()
+    } else {
+        collection.query.clone()
+    };
+    let cap_content = EmbedContent {
+        title: query_title,
+        kind: "query".to_owned(),
+        ..EmbedContent::default()
+    };
+    let read_only = depth >= 3;
+    let cap = page_embed_cap(
+        &cap_content,
+        collapsed,
+        menu,
+        resolver.clone(),
+        unlink,
+        read_only,
+    );
+    let body_collection = collection.clone();
+    let body_resolver = resolver;
+    let body_path = path;
+    let body = dyn_view(move || {
+        if collapsed.get() {
+            div().into_view()
+        } else {
+            collection_body_view(
+                &body_collection,
+                depth,
+                body_resolver.clone(),
+                body_path.clone(),
+                parent_host,
+                bracket_margin,
+                scroll,
+            )
+        }
+    });
+    let bracket = div()
+        .absolute()
+        .top(0.0_f32)
+        .bottom(0.0_f32)
+        .w(EMBED_BRACKET_RETURN)
+        .border_l(EMBED_BRACKET_WIDTH)
+        .border_t(EMBED_BRACKET_WIDTH)
+        .border_b(EMBED_BRACKET_WIDTH)
+        .border_color(EMBED_BRACKET)
+        .pointer_events_none()
+        .dyn_style(move |mut style| {
+            let narrow = bracket_margin
+                .map(|signal| signal.get() < EMBED_BRACKET_GUTTER)
+                .unwrap_or(true);
+            let offset = if narrow && depth == 1 {
+                0.0
+            } else {
+                -(EMBED_BRACKET_GUTTER - EMBED_BRACKET_PITCH * depth.saturating_sub(1) as f32)
+            };
+            style.inset_left = Some(Length::Px(offset));
+            style.display = Some(if collapsed.get() {
+                Display::None
+            } else {
+                Display::Flex
+            });
+            style
+        });
+    let wrapper = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .relative()
+        .dyn_style(move |mut style| {
+            let narrow = bracket_margin
+                .map(|signal| signal.get() < EMBED_BRACKET_GUTTER)
+                .unwrap_or(true);
+            if narrow && depth == 1 {
+                style.padding_left = Some(EMBED_BRACKET_GUTTER);
+            }
+            style
+        });
+    wrapper.child(bracket).child(cap).child(body).into_view()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collection_body_view(
+    collection: &CollectionContent,
+    depth: usize,
+    resolver: Rc<dyn EmbedResolver>,
+    path: String,
+    parent_host: NodeRef,
+    bracket_margin: Option<Signal<f32>>,
+    scroll: Option<NodeRef>,
+) -> View {
+    let sans = super::fonts().0.clone();
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .pt(EMBED_BODY_PAD_TOP)
+        .pb(EMBED_BODY_PAD_BOTTOM)
+        .gap(EMBED_BODY_LINE_GAP);
+    if collection.items.is_empty() {
+        column = column.child(
+            text("該当なし")
+                .font_family(sans.as_str())
+                .text_size(TYPE_SMALL)
+                .text_color(TEXT_MUTED),
+        );
+    }
+    let item_depth = depth + 1;
+    for (index, item) in collection.items.iter().enumerate() {
+        if item.unreadable {
+            column = column.child(collection_unreadable_view(item, sans.as_str()));
+            continue;
+        }
+        let item_path = format!("{path}/item-{index}:{}", item.id);
+        let content = EmbedContent {
+            id: item.id.clone(),
+            title: item.title.clone(),
+            kind: item.kind.clone(),
+            body: item.body.clone(),
+            ..EmbedContent::default()
+        };
+        let item_embed = EmbedRef::Page(LinkTarget {
+            raw: item.id.clone(),
+            id: Some(item.id.clone()),
+            title: Some(item.title.clone()),
+            fragment: None,
+            label: None,
+        });
+        let item_resolver: Rc<dyn EmbedResolver> = Rc::new(SeenResolver {
+            inner: resolver.clone(),
+            seen: BTreeSet::from([item.id.clone()]),
+        });
+        if item_depth >= 4 {
+            column = column.child(embed_link_view(
+                &item_embed,
+                &EmbedState::Resolved(content),
+                item_resolver,
+            ));
+        } else {
+            column = column.child(page_embed_block_view(
+                &item_embed,
+                &content,
+                item_depth,
+                item_resolver,
+                item_path,
+                parent_host,
+                bracket_margin,
+                None,
+                scroll,
+            ));
+        }
+    }
+    if collection.hidden > 0 {
+        column = column.child(
+            text(format!("他 {} 件", collection.hidden))
+                .font_family(sans.as_str())
+                .text_size(TYPE_CAPTION)
+                .text_color(TEXT_FAINT),
+        );
+    }
+    column.into_view()
+}
+
+fn collection_unreadable_view(item: &CollectionItem, sans: &str) -> View {
+    let title = if item.title.is_empty() {
+        item.id.clone()
+    } else {
+        item.title.clone()
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(8.0_f32)
+        .py(2.0_f32)
+        .child(icon(icons::LINK_OFF, 14.0_f32).text_color(TEXT_FAINT))
+        .child(
+            text(title)
+                .font_family(sans)
+                .text_size(TYPE_SMALL)
+                .text_color(TEXT_MUTED)
+                .max_w(360.0_f32),
+        )
+        .child(
+            text("読み込めません")
+                .font_family(sans)
+                .text_size(TYPE_CAPTION)
+                .text_color(TEXT_FAINT),
+        )
+        .into_view()
 }
 
 fn page_embed_cap(
@@ -3772,6 +4079,25 @@ fn embed_conflict_action(label: &str, click: impl Fn() + 'static) -> Div {
 
 /// The depth fallback: a normal link, with a quiet icon showing it came from an embed.
 fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedResolver>) -> View {
+    if let EmbedRef::Query { .. } = embed {
+        // A query has no single target page to open: at the depth limit it
+        // shows a quiet non-clickable state instead of a link.
+        let sans = super::fonts().0.as_str();
+        return div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(6.0_f32)
+            .py(2.0_f32)
+            .child(icon(icons::LINK_OFF, 12.0_f32).text_color(TEXT_FAINT))
+            .child(
+                text("深すぎる")
+                    .font_family(sans)
+                    .text_size(TYPE_SMALL)
+                    .text_color(TEXT_MUTED),
+            )
+            .into_view();
+    }
     if let EmbedRef::Interpreter { provider, args } = embed {
         // An Interpreter has no target page to open, so its depth-4 fallback is
         // plain non-clickable text instead of a link.
@@ -3807,6 +4133,10 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
             };
             (title, content.id.clone(), content.kind.clone())
         }
+        EmbedState::Collection(collection) => {
+            (collection.query.clone(), String::new(), "query".to_owned())
+        }
+        EmbedState::QueryInvalid => (embed_fallback_title(embed), String::new(), String::new()),
         _ => (embed_fallback_title(embed), String::new(), String::new()),
     };
     let open_title = title.clone();
@@ -3842,6 +4172,22 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
 /// An unresolved target: one quiet 36px row, without a cap or a warning color.
 /// Only the muted unlink icon, the target name and the menu are shown.
 fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<EmbedUnlink>) -> View {
+    quiet_embed_row(embed, source_text, None, unlink)
+}
+
+/// A `!{{ query }}` whose condition cannot be parsed. The source stays
+/// editable (put the caret on its line); the row only says why nothing is
+/// expanded.
+fn query_invalid_view(embed: &EmbedRef, source_text: &str, unlink: Option<EmbedUnlink>) -> View {
+    quiet_embed_row(embed, source_text, Some("条件が不正です"), unlink)
+}
+
+fn quiet_embed_row(
+    embed: &EmbedRef,
+    source_text: &str,
+    message: Option<&str>,
+    unlink: Option<EmbedUnlink>,
+) -> View {
     let sans = super::fonts().0.as_str();
     let menu = signal(false);
     let title = embed_fallback_title(embed);
@@ -3891,6 +4237,14 @@ fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<Emb
                 .text_size(TYPE_SMALL)
                 .text_color(TEXT_MUTED)
                 .max_w(560.0_f32),
+        );
+    }
+    if let Some(message) = message {
+        left = left.child(
+            text(message.to_owned())
+                .font_family(sans)
+                .text_size(TYPE_CAPTION)
+                .text_color(TEXT_FAINT),
         );
     }
     div()
@@ -3982,6 +4336,9 @@ fn interpreter_block_view(
             resolver,
         ),
         EmbedState::Unresolved => interpreter_unresolved_view(provider),
+        EmbedState::Collection(_) | EmbedState::QueryInvalid => {
+            unresolved_embed_view(embed, source_text, unlink)
+        }
     }
 }
 
@@ -6366,6 +6723,172 @@ mod tests {
             Modifiers::PRIMARY,
         );
         assert_eq!(proof.source.get_untracked(), source);
+    }
+
+    #[test]
+    fn a_query_collection_renders_matches_in_order_and_quiet_states() {
+        let item = |id: &str, title: &str, body: &str| CollectionItem {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            kind: "page".to_owned(),
+            body: body.to_owned(),
+            unreadable: false,
+        };
+        let query = EmbedRef::Query {
+            text: "kind=wiki".to_owned(),
+        };
+        let proof = Proof::new();
+        proof.source.set("intro\n\n!{{ kind=wiki }}\n".to_owned());
+        proof.resolver.insert(
+            &query,
+            EmbedState::Collection(CollectionContent {
+                query: "kind=wiki".to_owned(),
+                items: vec![item("a", "Alpha", "body A"), item("b", "Beta", "body B")],
+                hidden: 2,
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let texts = text_nodes(&proof);
+        for expected in ["Alpha", "body A", "Beta", "body B", "他 2 件"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected}: {texts:?}"
+            );
+        }
+        let empty = Proof::new();
+        empty.source.set("intro\n\n!{{ kind=wiki }}\n".to_owned());
+        empty.resolver.insert(
+            &query,
+            EmbedState::Collection(CollectionContent {
+                query: "kind=wiki".to_owned(),
+                items: Vec::new(),
+                hidden: 0,
+            }),
+        );
+        let mut ui = mount(empty.clone());
+        empty.host.focus();
+        empty.editor.select(0, 0);
+        ui.update();
+        assert!(
+            text_nodes(&empty).iter().any(|text| text == "該当なし"),
+            "{:?}",
+            text_nodes(&empty)
+        );
+
+        let invalid = Proof::new();
+        invalid
+            .source
+            .set("intro\n\n!{{ kind=wiki, user.score > 5 }}\n".to_owned());
+        invalid.resolver.insert(
+            &EmbedRef::Query {
+                text: "kind=wiki, user.score > 5".to_owned(),
+            },
+            EmbedState::QueryInvalid,
+        );
+        let mut ui = mount(invalid.clone());
+        invalid.host.focus();
+        invalid.editor.select(0, 0);
+        ui.update();
+        assert!(
+            text_nodes(&invalid)
+                .iter()
+                .any(|text| text == "条件が不正です"),
+            "{:?}",
+            text_nodes(&invalid)
+        );
+
+        let unreadable = Proof::new();
+        unreadable
+            .source
+            .set("intro\n\n!{{ kind=wiki }}\n".to_owned());
+        unreadable.resolver.insert(
+            &query,
+            EmbedState::Collection(CollectionContent {
+                query: "kind=wiki".to_owned(),
+                items: vec![CollectionItem {
+                    id: "gone".to_owned(),
+                    title: "Gone".to_owned(),
+                    kind: "page".to_owned(),
+                    body: String::new(),
+                    unreadable: true,
+                }],
+                hidden: 0,
+            }),
+        );
+        let mut ui = mount(unreadable.clone());
+        unreadable.host.focus();
+        unreadable.editor.select(0, 0);
+        ui.update();
+        let texts = text_nodes(&unreadable);
+        assert!(texts.iter().any(|text| text == "Gone"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "読み込めません"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_query_collection_is_source_while_the_caret_is_inside() {
+        let proof = Proof::new();
+        let source = "!{{ kind=wiki }}\n\nafter\n";
+        proof.source.set(source.to_owned());
+        let query = EmbedRef::Query {
+            text: "kind=wiki".to_owned(),
+        };
+        proof.resolver.insert(
+            &query,
+            EmbedState::Collection(CollectionContent {
+                query: "kind=wiki".to_owned(),
+                items: vec![CollectionItem {
+                    id: "a".to_owned(),
+                    title: "Alpha".to_owned(),
+                    kind: "page".to_owned(),
+                    body: "body A".to_owned(),
+                    unreadable: false,
+                }],
+                hidden: 0,
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        assert_eq!(
+            displayed_rows(&proof)[0],
+            "!{{ kind=wiki }}",
+            "the caret line keeps the editable source"
+        );
+        assert!(!text_nodes(&proof).iter().any(|text| text == "Alpha"));
+
+        let after = source.find("after").expect("after line");
+        proof.editor.select(after, after);
+        ui.update();
+        assert_eq!(displayed_rows(&proof)[0], "<block>");
+        assert!(text_nodes(&proof).iter().any(|text| text == "Alpha"));
+    }
+
+    #[test]
+    fn a_query_at_the_depth_limit_shows_a_quiet_state() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:a]]\n".to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("a"), resolved("a", "A", "![[id:b]]"));
+        proof
+            .resolver
+            .insert(&page_embed("b"), resolved("b", "B", "![[id:c]]"));
+        proof
+            .resolver
+            .insert(&page_embed("c"), resolved("c", "C", "!{{ kind=wiki }}"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "深すぎる"), "{texts:?}");
     }
 
     #[test]

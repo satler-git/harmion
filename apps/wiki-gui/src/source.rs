@@ -158,6 +158,31 @@ impl Summary {
     }
 }
 
+impl harmion_wiki_core::CollectionCandidate for Summary {
+    fn content_id(&self) -> &str {
+        &self.id
+    }
+
+    fn has_kind(&self, kind: &str) -> bool {
+        self.kinds.iter().any(|candidate| candidate == kind)
+    }
+
+    fn attribute_matches(&self, namespace: &str, key: &str, value: &str) -> bool {
+        if let Some(actual) = attribute(&self.attributes, namespace, key) {
+            return match actual {
+                Value::String(text) => text == value,
+                Value::Number(number) => number.to_string() == value,
+                Value::Bool(flag) => flag.to_string() == value,
+                // List-valued attributes match by membership (for example
+                // `wiki.tags=読書中`). Other JSON shapes have no string value.
+                Value::Array(items) => items.iter().any(|item| item.as_str() == Some(value)),
+                _ => false,
+            };
+        }
+        namespace == "wiki" && key == "tags" && self.tags.iter().any(|tag| tag == value)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Content {
     pub(crate) id: String,
