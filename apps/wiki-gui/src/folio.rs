@@ -3008,9 +3008,6 @@ impl FolioState {
                 let mut log = self.write_log.borrow_mut();
                 log.record_body(&identity, id, &stored);
                 log.record_version(&identity, id, &operation.update_id);
-                if let Some(body_update_id) = &operation.body_update_id {
-                    log.record_version(&identity, id, body_update_id);
-                }
             }
             self.finish_write(plan);
             let Some(buffer) = self.buffer(id) else {
@@ -3055,9 +3052,6 @@ impl FolioState {
             {
                 let mut log = self.write_log.borrow_mut();
                 log.record_version(&identity, id, &operation.update_id);
-                if let Some(body_update_id) = &operation.body_update_id {
-                    log.record_version(&identity, id, body_update_id);
-                }
             }
             self.finish_write(plan);
             let Some(buffer) = self.buffer(id) else {
@@ -21298,6 +21292,44 @@ mod tests {
         );
         assert!(!buffer.dirty.get());
         assert!(buffer.conflict.get_untracked().is_none());
+    }
+
+    #[test]
+    fn a_conflict_receipt_does_not_make_the_other_writers_body_version_an_own_echo() {
+        let source = FakeSource::new(&[("p1", "One", "old")]);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let _buffer = edit_buffer(&state, "p1", "draft");
+        source.conflicted_accept.set(true);
+        state.save_document("p1");
+        let buffer = buffer_of(&state, "p1");
+        assert!(buffer.conflict.get_untracked().is_some());
+
+        // Another device renames the page. Its selected body version is the
+        // one the node reported as `body_update_id` in our conflict receipt;
+        // that version belongs to the other writer, not to this process.
+        let base = fake_content(&source, "p1");
+        let mut renamed = base.clone();
+        renamed.title = "Renamed".to_owned();
+        renamed.rev += 1;
+        renamed.update_id = "foreign:rename:u".to_owned();
+        renamed.edit_token = "foreign:rename:t".to_owned();
+        push_changes(
+            &sub_runner,
+            3,
+            vec![sub_change(&renamed)],
+            vec![Summary::from(&renamed)],
+        );
+        state.pump_subscription_events();
+        assert_eq!(
+            buffer.saved_title.borrow().as_str(),
+            "Renamed",
+            "the other writer's title update must not be mistaken for an own echo"
+        );
+        assert_eq!(buffer.title_draft.get_untracked(), "Renamed");
     }
 
     #[test]
