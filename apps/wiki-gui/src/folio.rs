@@ -3239,6 +3239,12 @@ impl FolioState {
         let Some(buffer) = self.buffer(id) else {
             return true;
         };
+        // A Content removed by a subscription has no writable target anymore.
+        // Its draft stays readable while the tab is open, but it must not
+        // look like a save that can still succeed and pin the window forever.
+        if buffer.deleted.get() {
+            return true;
+        }
         if buffer.dirty.get() {
             self.save_document(id);
         }
@@ -3253,6 +3259,9 @@ impl FolioState {
         let Some(buffer) = self.buffer(id) else {
             return true;
         };
+        if buffer.deleted.get() {
+            return true;
+        }
         let draft = buffer.title_draft.get_untracked();
         let committed = buffer.saved_title.borrow().clone();
         if draft == committed {
@@ -21649,6 +21658,39 @@ mod tests {
             attempts,
             "a deleted Content no longer autosaves"
         );
+    }
+
+    #[test]
+    fn a_deleted_dirty_draft_does_not_block_closing_the_window() {
+        let source = FakeSource::new(&[("p1", "One", "old")]);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let buffer = edit_buffer(&state, "p1", "local draft");
+
+        push_changes(
+            &sub_runner,
+            2,
+            vec![SubscriptionChange {
+                id: "p1".to_owned(),
+                deleted: true,
+                content: None,
+                summary: None,
+                kinds: vec!["wiki".to_owned()],
+            }],
+            Vec::new(),
+        );
+        state.pump_subscription_events();
+        assert!(buffer.deleted.get());
+        assert!(buffer.dirty.get(), "the draft stays readable");
+
+        assert!(
+            state.close_window(),
+            "a deleted Content can never be saved, so its draft must not hold the window open"
+        );
+        assert_eq!(state.windows.borrow().len(), 0);
     }
 
     #[test]
