@@ -401,7 +401,7 @@ impl SubscriptionHub {
 
 fn change_log_covers(inner: &Inner, sequence: u64) -> bool {
     match inner.log.front() {
-        Some(oldest) => sequence + 1 >= oldest.sequence,
+        Some(oldest) => sequence.saturating_add(1) >= oldest.sequence,
         None => sequence >= inner.latest,
     }
 }
@@ -508,5 +508,12 @@ mod tests {
         }
         let inner = hub.inner.lock().expect("subscription lock");
         assert_eq!(inner.subscriptions.len(), MAX_SUBSCRIPTIONS);
+    }
+
+    #[test]
+    fn a_maximum_cursor_sequence_does_not_overflow_the_log_coverage_check() {
+        let hub = SubscriptionHub::new(u64::MAX);
+        let inner = hub.inner.lock().expect("subscription lock");
+        assert!(change_log_covers(&inner, u64::MAX));
     }
 }

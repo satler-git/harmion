@@ -3128,7 +3128,12 @@ impl FolioState {
         }
     }
 
-    fn handle_basis_event(&self, id: &str, check_id: u64, result: Result<Workspace, String>) {
+    fn handle_basis_event(
+        &self,
+        id: &str,
+        check_id: u64,
+        result: Result<Workspace, crate::source::BasisFailure>,
+    ) {
         let Some(pending) = self.pending_basis.borrow().get(id).cloned() else {
             return;
         };
@@ -10055,18 +10060,18 @@ mod tests {
             Ok(self.summaries())
         }
 
-        fn fresh_workspace(&self, id: &str) -> Result<Workspace, String> {
+        fn fresh_workspace(&self, id: &str) -> Result<Workspace, BasisFailure> {
             self.workspace_calls.set(self.workspace_calls.get() + 1);
             if self.fail_load.get() {
                 self.status.set(Source::Offline);
-                return Err("offline load".to_owned());
+                return Err(BasisFailure::unhealthy("offline load"));
             }
             self.status.set(Source::Server);
             self.workspaces
                 .borrow()
                 .get(id)
                 .cloned()
-                .ok_or_else(|| "missing".to_owned())
+                .ok_or_else(|| BasisFailure::unhealthy("missing"))
         }
 
         fn workspace(&self, id: &str) -> Result<Workspace, String> {

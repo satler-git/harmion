@@ -593,6 +593,30 @@ impl std::fmt::Display for SourceError {
     }
 }
 
+/// Why a fresh workspace read (basis verification) failed. A JSON-RPC error
+/// from a healthy server must not flip the connection to offline; a transport
+/// failure must.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BasisFailure {
+    pub(crate) message: String,
+    pub(crate) affects_status: bool,
+}
+
+impl BasisFailure {
+    pub(crate) fn unhealthy(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            affects_status: true,
+        }
+    }
+}
+
+impl std::fmt::Display for BasisFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 impl From<String> for SourceError {
     fn from(message: String) -> Self {
         Self::plain(message)
@@ -859,7 +883,7 @@ pub(crate) trait WikiSource {
     /// Reads the current view even when the source still considers itself
     /// offline. Basis verification must not accept the offline cache as proof
     /// that a write token is current.
-    fn fresh_workspace(&self, id: &str) -> Result<Workspace, String>;
+    fn fresh_workspace(&self, id: &str) -> Result<Workspace, BasisFailure>;
     fn search(&self, query: &str) -> Result<Vec<Summary>, String>;
     /// Sends one logical write under the new save contract. A failed write
     /// whose outcome is unknown is not retried by the source; the coordinator
@@ -895,7 +919,7 @@ pub(crate) trait WikiSource {
     /// Records a completed worker result on the source's cache/connection
     /// state. The result itself is applied to the buffers on the UI thread.
     fn record_save_outcome(&self, _plan: &WritePlan, _result: &Result<WriteReceipt, SourceError>) {}
-    fn record_basis_result(&self, _id: &str, _result: &Result<Workspace, String>) {}
+    fn record_basis_result(&self, _id: &str, _result: &Result<Workspace, BasisFailure>) {}
     /// Writes subscription-applied server state into the source's offline
     /// cache. Called before the subscription cursor is persisted so an
     /// offline restart cannot show older content than the cursor promises.
@@ -1075,10 +1099,15 @@ pub(crate) fn send_save_plan_at(
     Ok(receipt)
 }
 
-fn fetch_workspace_at(socket: &str, id: &str) -> Result<Workspace, String> {
-    let value = rpc_detailed_at(socket, "workspace", json!({ "id": id }))
-        .map_err(|failure| failure.message)?;
-    serde_json::from_value(value).map_err(|error| format!("workspace の解釈に失敗: {error}"))
+fn fetch_workspace_at(socket: &str, id: &str) -> Result<Workspace, BasisFailure> {
+    let value = rpc_detailed_at(socket, "workspace", json!({ "id": id })).map_err(|failure| {
+        BasisFailure {
+            message: failure.message,
+            affects_status: failure.affects_status,
+        }
+    })?;
+    serde_json::from_value(value)
+        .map_err(|error| BasisFailure::unhealthy(format!("workspace の解釈に失敗: {error}")))
 }
 
 /// Send-capable transport for the production save worker.
@@ -1097,7 +1126,7 @@ impl SaveTransport for RpcSaveTransport {
         send_save_plan_at(&self.socket, plan)
     }
 
-    fn fresh_workspace(&self, id: &str) -> Result<Workspace, String> {
+    fn fresh_workspace(&self, id: &str) -> Result<Workspace, BasisFailure> {
         fetch_workspace_at(&self.socket, id)
     }
 }
@@ -1451,7 +1480,7 @@ impl WikiSource for LocalSource {
         }
     }
 
-    fn fresh_workspace(&self, id: &str) -> Result<Workspace, String> {
+    fn fresh_workspace(&self, id: &str) -> Result<Workspace, BasisFailure> {
         let result = fetch_workspace_at(&self.socket, id);
         self.record_basis_result(id, &result);
         result
@@ -1556,7 +1585,7 @@ impl WikiSource for LocalSource {
         }
     }
 
-    fn record_basis_result(&self, id: &str, result: &Result<Workspace, String>) {
+    fn record_basis_result(&self, id: &str, result: &Result<Workspace, BasisFailure>) {
         match result {
             Ok(workspace) => {
                 self.mark_connected();
@@ -1571,7 +1600,13 @@ impl WikiSource for LocalSource {
                     eprintln!("wiki-gui: cache write failed: {error}");
                 }
             }
-            Err(error) => self.note_failure(error),
+            Err(error) if error.affects_status => self.note_failure(&error.message),
+            Err(error) => {
+                // The server answered with an error (for example 404 for a
+                // Content that was deleted). The connection is healthy.
+                self.mark_connected();
+                eprintln!("wiki-gui: basis read failed: {}", error.message);
+            }
         }
     }
 
@@ -2108,6 +2143,64 @@ mod tests {
             request
         });
         (socket, handle)
+    }
+
+    fn mock_error_server(
+        name: &str,
+        code: i64,
+        message: &str,
+    ) -> (String, std::thread::JoinHandle<Value>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let path =
+            std::env::temp_dir().join(format!("wiki-gui-error-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        let socket = path.to_string_lossy().into_owned();
+        let message = message.to_owned();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone stream"))
+                .read_line(&mut line)
+                .expect("read request");
+            let request: Value = serde_json::from_str(&line).expect("request json");
+            let response = json!({"id": 1, "error": {"code": code, "message": message}});
+            let mut bytes = serde_json::to_vec(&response).expect("response serializes");
+            bytes.push(b'\n');
+            stream.write_all(&bytes).expect("write response");
+            request
+        });
+        (socket, handle)
+    }
+
+    #[test]
+    fn a_workspace_server_error_does_not_mark_the_source_offline() {
+        let (socket, handle) = mock_error_server("missing-workspace", 404, "not found");
+        let source = test_local_source(&socket);
+        let error = source
+            .fresh_workspace("missing")
+            .expect_err("404 workspace");
+        assert_eq!(error.message, "not found");
+        assert!(
+            !error.affects_status,
+            "a JSON-RPC error from a healthy server is not a connection failure"
+        );
+        assert_eq!(
+            source.status.get(),
+            Source::Server,
+            "a server error keeps the connection healthy"
+        );
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+
+        let source = test_local_source("/nonexistent/wiki-audit-basis.sock");
+        let error = source
+            .fresh_workspace("p1")
+            .expect_err("a missing socket is a transport failure");
+        assert!(error.affects_status);
+        assert_ne!(source.status.get(), Source::Server);
     }
 
     #[test]
