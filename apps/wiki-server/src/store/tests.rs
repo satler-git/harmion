@@ -514,6 +514,8 @@ fn workspace_keeps_the_gui_contract_shape() {
 #[test]
 fn workspace_info_carries_the_page_attributes() {
     let mut page = Content::fixture("p-attrs", "page", "Attrs", "body\n".to_owned());
+    page.created_at = 1_766_000_000_000_000;
+    page.updated_at = 1_766_010_000_000_000;
     page.attributes
         .push(Attribute::new("user", "status", json!("進行中")));
     page.attributes
@@ -534,6 +536,10 @@ fn workspace_info_carries_the_page_attributes() {
     assert_eq!(attributes[0]["value"], "進行中");
     assert_eq!(attributes[1]["key"], "due");
     assert_eq!(attributes[2]["namespace"], "attachment");
+    assert_eq!(workspace.info.created_at, 1_766_000_000_000_000);
+    assert_eq!(workspace.info.updated_at, 1_766_010_000_000_000);
+    assert_eq!(value["info"]["created_at"], 1_766_000_000_000_000i64);
+    assert_eq!(value["info"]["updated_at"], 1_766_010_000_000_000i64);
 }
 
 #[test]

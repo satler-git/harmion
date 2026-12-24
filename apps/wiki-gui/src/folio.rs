@@ -29,7 +29,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Deref;
 use std::time::{SystemTime, UNIX_EPOCH};
-use time::{Date, Month, OffsetDateTime, Weekday};
+use time::{Date, Month, OffsetDateTime, UtcOffset, Weekday};
 
 const TOP_BAR_HEIGHT: f32 = 42.0;
 const BODY_WIDTH: f32 = 800.0;
@@ -496,6 +496,7 @@ enum PaletteAction {
     Settings,
     Heading {
         line: usize,
+        level: usize,
     },
 }
 
@@ -2955,7 +2956,10 @@ impl FolioState {
                 items.push(PaletteItem {
                     title: item.title,
                     excerpt: String::new(),
-                    action: PaletteAction::Heading { line: item.line },
+                    action: PaletteAction::Heading {
+                        line: item.line,
+                        level: item.level as usize,
+                    },
                     shortcut: None,
                     nested: item.level > min_level,
                 });
@@ -3138,7 +3142,7 @@ impl FolioState {
                     self.record_frecency(&id);
                 }
             }
-            PaletteAction::Heading { line } => {
+            PaletteAction::Heading { line, .. } => {
                 self.close_palette();
                 self.jump_to_heading(line);
             }
@@ -3879,6 +3883,26 @@ fn local_today() -> Date {
     OffsetDateTime::now_local()
         .unwrap_or_else(|_| OffsetDateTime::now_utc())
         .date()
+}
+
+/// `YYYY-MM-DD HH:MM` in the local zone for a UTC microsecond timestamp.
+fn minute_label(micros: i64) -> Option<String> {
+    if micros < 1_000_000_000_000_000 {
+        return None;
+    }
+    let utc = OffsetDateTime::from_unix_timestamp(micros.div_euclid(1_000_000)).ok()?;
+    let offset = OffsetDateTime::now_local()
+        .map(|now| now.offset())
+        .unwrap_or(UtcOffset::UTC);
+    let local = utc.to_offset(offset);
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.year(),
+        u8::from(local.month()),
+        local.day(),
+        local.hour(),
+        local.minute()
+    ))
 }
 
 fn millis_until_next_local_midnight() -> u64 {
@@ -6033,17 +6057,7 @@ fn chooser_view(state: &FolioState) -> View {
                 .px(12.0_f32)
                 .py(12.0_f32)
                 .rounded(8.0_f32)
-                .border(1.5_f32)
-                .border_color(if is_selected {
-                    ACCENT
-                } else {
-                    Color::TRANSPARENT
-                })
-                .bg(if is_selected {
-                    SURFACE_HOVER
-                } else {
-                    Color::TRANSPARENT
-                })
+                .bg(if is_selected { SURFACE_HOVER } else { SURFACE })
                 .cursor(CursorIcon::Pointer)
                 .hover(move |style| {
                     if is_selected {
@@ -6236,8 +6250,8 @@ fn lightbox_view(state: &FolioState) -> View {
     let overlay = node_ref();
     let close_button = div()
         .absolute()
-        .right(28.0_f32)
-        .top(28.0_f32)
+        .right(24.0_f32)
+        .top(40.0_f32)
         .size(32.0_f32)
         .rounded(8.0_f32)
         .flex()
@@ -6275,7 +6289,7 @@ fn lightbox_view(state: &FolioState) -> View {
         .items_center()
         .justify_center()
         .gap(16.0_f32)
-        .bg(SCRIM)
+        .bg(SCRIM_LIGHTBOX)
         .node_ref(overlay)
         .focusable()
         .on_click(move |event| {
@@ -6438,23 +6452,27 @@ fn info_view(state: &FolioState) -> View {
             return div().into_view();
         };
         let info = buffer.info.get();
-        let updated = if info.updated.trim().is_empty() {
-            "—".to_owned()
-        } else {
-            info.updated.clone()
-        };
-        let created = if info.created.trim().is_empty() {
-            "—".to_owned()
-        } else {
-            info.created.clone()
-        };
+        let updated = minute_label(info.updated_at).unwrap_or_else(|| {
+            if info.updated.trim().is_empty() {
+                "—".to_owned()
+            } else {
+                info.updated.clone()
+            }
+        });
+        let created = minute_label(info.created_at).unwrap_or_else(|| {
+            if info.created.trim().is_empty() {
+                "—".to_owned()
+            } else {
+                info.created.clone()
+            }
+        });
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap(14.0_f32)
-            .child(info_meta_item(icons::ACCESS_TIME, "更新", &updated))
-            .child(info_meta_item(icons::CALENDAR_MONTH, "作成", &created))
+            .child(info_meta_item("更新", &updated))
+            .child(info_meta_item("作成", &created))
             .into_view()
     });
     let footer = div()
@@ -6514,23 +6532,13 @@ fn info_view(state: &FolioState) -> View {
     view
 }
 
-fn info_meta_item(
-    icon_glyph: &'static anti_webui_symbols_outlined::Symbol,
-    label: &str,
-    value: &str,
-) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(6.0_f32)
-        .child(icon(icon_glyph, 13.0_f32).text_color(TEXT_MUTED))
-        .child(
-            text(format!("{label} {value}"))
-                .font_family(sans())
-                .text_size(12.0_f32)
-                .text_color(TEXT_MUTED),
-        )
+fn info_meta_item(label: &str, value: &str) -> Div {
+    div().flex().flex_row().items_center().child(
+        text(format!("{label} {value}"))
+            .font_family(sans())
+            .text_size(12.0_f32)
+            .text_color(TEXT_MUTED),
+    )
 }
 
 fn info_field(label: &str, value: &str) -> Div {
@@ -6555,15 +6563,15 @@ fn info_field(label: &str, value: &str) -> Div {
         )
 }
 
-/// One read-only `user.*` property row from `inspector.elyx`: monospace key,
-/// then the value in a raised field. The namespace is not shown.
+/// One read-only `user.*` property row: monospace key and plain value, no
+/// input box while editing is unavailable. The namespace is not shown.
 fn info_property_field(key: &str, value: &str) -> Div {
     div()
         .w_full()
-        .h(32.0_f32)
+        .min_h(28.0_f32)
         .flex()
         .flex_row()
-        .items_center()
+        .items_start()
         .gap(12.0_f32)
         .child(
             text(key.to_owned())
@@ -6573,21 +6581,12 @@ fn info_property_field(key: &str, value: &str) -> Div {
                 .w(120.0_f32),
         )
         .child(
-            div()
+            text(value.to_owned())
+                .font_family(sans())
+                .text_size(12.5_f32)
+                .text_color(TEXT)
                 .flex_1()
-                .min_w(0.0_f32)
-                .h(30.0_f32)
-                .px(10.0_f32)
-                .rounded(6.0_f32)
-                .bg(SURFACE_RAISED)
-                .flex()
-                .items_center()
-                .child(
-                    text(value.to_owned())
-                        .font_family(sans())
-                        .text_size(12.5_f32)
-                        .text_color(TEXT),
-                ),
+                .min_w(0.0_f32),
         )
 }
 
@@ -6681,8 +6680,7 @@ fn delete_view(state: &FolioState) -> View {
         .h(30.0_f32)
         .px(14.0_f32)
         .rounded(6.0_f32)
-        .border(1.0_f32)
-        .border_color(HAIRLINE_STRONG)
+        .bg(SURFACE)
         .flex()
         .items_center()
         .justify_center()
@@ -6782,7 +6780,14 @@ fn palette_view(state: &FolioState) -> View {
         let query = icon_state.palette_query.get();
         let headings = icon_state.palette_headings.get() || query.trim_start().starts_with('#');
         if headings {
-            icon(icons::TITLE, 16.0_f32).text_color(ACCENT).into_view()
+            text("#")
+                .font_family(super::mono())
+                .text_size(15.0_f32)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ACCENT)
+                .w(16.0_f32)
+                .text_align(TextAlign::Center)
+                .into_view()
         } else {
             icon(icons::SEARCH, 16.0_f32)
                 .text_color(TEXT_FAINT)
@@ -6876,7 +6881,7 @@ fn palette_view(state: &FolioState) -> View {
                 .gap(10.0_f32)
                 .px(16.0_f32)
                 .border_b(1.0_f32)
-                .border_color(HAIRLINE)
+                .border_color(HAIRLINE_STRONG)
                 .child(icon_view)
                 .child(input),
         )
@@ -6967,7 +6972,7 @@ fn palette_row(
             }
             row
         }
-        PaletteAction::Heading { .. } => {
+        PaletteAction::Heading { level, .. } => {
             let color = if item.nested { TEXT_MUTED } else { TEXT };
             let size = if item.nested { 14.0_f32 } else { 15.0_f32 };
             let weight = if item.nested {
@@ -6981,13 +6986,21 @@ fn palette_row(
                 .flex()
                 .flex_row()
                 .items_center()
+                .gap(8.0_f32)
                 .rounded(8.0_f32)
-                .pl(if item.nested { 36.0_f32 } else { 10.0_f32 })
+                .pl(if item.nested { 28.0_f32 } else { 10.0_f32 })
                 .pr(10.0_f32)
                 .bg(background)
                 .hover(|style| style.bg(SURFACE_HOVER))
                 .cursor(CursorIcon::Pointer)
                 .on_click(click)
+                .child(
+                    text(format!("H{level}"))
+                        .font_family(super::mono())
+                        .text_size(10.0_f32)
+                        .text_color(TEXT_FAINT)
+                        .w(18.0_f32),
+                )
                 .child(palette_highlight(
                     &item.title,
                     highlight,
@@ -7148,14 +7161,16 @@ fn calendar_view(state: &FolioState) -> View {
         .child(icon(icons::CHEVRON_RIGHT, 14.0_f32).text_color(TEXT_MUTED));
     let today_state = state.clone();
     let today_button = div()
-        .size(28.0_f32)
-        .rounded(7.0_f32)
+        .h(28.0_f32)
+        .px(8.0_f32)
+        .rounded(6.0_f32)
         .bg(SURFACE_RAISED)
         .flex()
         .items_center()
         .justify_center()
         .cursor(CursorIcon::Pointer)
         .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Button).label("今日に戻る"))
         .on_click(move |event| {
             event.stop_propagation();
             today_state.refresh_today();
@@ -7163,7 +7178,12 @@ fn calendar_view(state: &FolioState) -> View {
             today_state.calendar_month.set(first_of_month(today));
             today_state.calendar_selected.set(today);
         })
-        .child(icon(icons::SCHEDULE, 15.0_f32).text_color(TEXT_MUTED));
+        .child(
+            text("今日")
+                .font_family(sans())
+                .text_size(12.0_f32)
+                .text_color(TEXT_MUTED),
+        );
     let header = div()
         .w_full()
         .h(32.0_f32)
@@ -7176,9 +7196,9 @@ fn calendar_view(state: &FolioState) -> View {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(6.0_f32)
+                .gap(2.0_f32)
                 .child(prev)
-                .child(month_label)
+                .child(month_label.min_w(112.0_f32).text_align(TextAlign::Center))
                 .child(next),
         )
         .child(today_button);
@@ -7204,6 +7224,12 @@ fn calendar_view(state: &FolioState) -> View {
                 ),
         );
     }
+    let month_now = state.calendar_month.get();
+    let offset_now = month_now.weekday().number_from_sunday() as i32 - 1;
+    let days_now = (shift_month(month_now, 1) - month_now).whole_days() as i32;
+    let weeks = ((offset_now + days_now).max(1) as usize)
+        .div_ceil(7)
+        .clamp(5, 6);
     let grid_state = state.clone();
     let grid = dyn_view(move || {
         let month = grid_state.calendar_month.get();
@@ -7211,9 +7237,11 @@ fn calendar_view(state: &FolioState) -> View {
         let today = grid_state.today.get();
         let summaries = grid_state.summaries.get();
         let offset = month.weekday().number_from_sunday() as i32 - 1;
+        let days = (shift_month(month, 1) - month).whole_days() as i32;
+        let weeks = ((offset + days).max(1) as usize).div_ceil(7).clamp(5, 6);
         let start = add_days(month, -offset).unwrap_or(month);
         let mut grid = div().w_full().flex().flex_col().gap(8.0_f32);
-        for week in 0..6 {
+        for week in 0..weeks {
             let mut row = div()
                 .w_full()
                 .flex()
@@ -7221,7 +7249,7 @@ fn calendar_view(state: &FolioState) -> View {
                 .items_center()
                 .justify_between();
             for weekday in 0..7 {
-                let Some(date) = add_days(start, week * 7 + weekday) else {
+                let Some(date) = add_days(start, (week * 7 + weekday) as i32) else {
                     continue;
                 };
                 let in_month = date.year() == month.year() && date.month() == month.month();
@@ -7263,7 +7291,7 @@ fn calendar_view(state: &FolioState) -> View {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(2.0_f32)
+                    .gap(3.0_f32)
                     .bg(bg)
                     .cursor(CursorIcon::Pointer)
                     .hover(|style| style.bg(SURFACE_HOVER))
@@ -7276,6 +7304,7 @@ fn calendar_view(state: &FolioState) -> View {
                         let mut number = text(date.day().to_string())
                             .font_family(sans())
                             .text_size(12.0_f32)
+                            .line_height(LineHeight::Relative(1.0_f32))
                             .text_color(num_color);
                         if is_selected {
                             number = number.font_weight(FontWeight::SEMIBOLD);
@@ -7294,7 +7323,7 @@ fn calendar_view(state: &FolioState) -> View {
         .left(20.0_f32)
         .bottom(62.0_f32)
         .w(340.0_f32)
-        .h(362.0_f32)
+        .h(94.0_f32 + weeks as f32 * 38.0 + (weeks.saturating_sub(1)) as f32 * 8.0)
         .flex()
         .flex_col()
         .gap(8.0_f32)
@@ -9093,7 +9122,7 @@ mod tests {
     }
 
     #[test]
-    fn the_embed_menu_edit_focuses_the_target_and_shows_the_focus_cap() {
+    fn the_embed_menu_has_open_and_unlink_and_focusing_uses_a_quiet_cap() {
         let source = FakeSource::new(&[
             ("p1", "One", "intro\n\n![[id:p2]]\n"),
             ("p2", "Two", "referenced"),
@@ -9107,33 +9136,56 @@ mod tests {
 
         click_icon_button(&mut ui, &icons::MORE_HORIZ.ch.to_string());
         ui.update();
-        assert!(visible_text().contains("編集"), "{}", visible_text());
-        click_text_action(&mut ui, "編集");
-        advance_ui(&mut ui, 1);
-        assert!(
-            !visible_text().contains("編集"),
-            "the edit action closes the menu: {}",
-            visible_text()
-        );
+        let menu = visible_text();
+        assert!(menu.contains("ページで開く"), "{menu}");
+        assert!(menu.contains("リンク解除"), "{menu}");
+        assert!(!menu.contains("編集"), "the menu has two items: {menu}");
+        click_icon_button(&mut ui, &icons::MORE_HORIZ.ch.to_string());
+        ui.update();
+
+        let body_node = with_doc(|document| {
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && text.text.contains("referenced")
+                {
+                    return Some(id);
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            None
+        })
+        .expect("the embedded body is drawn");
+        click_node(&mut ui, body_node);
         assert_eq!(
             focused_node(),
             view.host.get(),
-            "編集 focuses the embedded target editor"
+            "clicking the embedded body focuses its editor"
         );
         let text = visible_text();
-        assert!(text.contains("Esc"), "the focused cap shows the Esc hint");
+        assert!(!text.contains("Esc"), "the focused cap has no key hint");
         assert!(
-            text.contains(icons::CHECK.ch),
-            "the focused cap shows the done check button"
+            !text.contains(icons::CHECK.ch),
+            "the focused cap has no done button"
         );
+        let title = find_text_node("Two").expect("the embed title is drawn");
+        let cap_background = with_doc(|document| {
+            let mut id = title;
+            loop {
+                if document.nodes[id].computed.background == ACCENT_QUIET {
+                    return true;
+                }
+                match document.nodes[id].parent {
+                    Some(parent) => id = parent,
+                    None => return false,
+                }
+            }
+        });
+        assert!(cap_background, "the focused cap changes background quietly");
 
-        click_icon_button(&mut ui, &icons::CHECK.ch.to_string());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
         ui.update();
-        assert_eq!(
-            focused_node(),
-            p1.host.get(),
-            "the done button ends embed editing and returns to the host"
-        );
+        assert_eq!(focused_node(), p1.host.get());
     }
 
     #[test]
@@ -9234,18 +9286,18 @@ mod tests {
         );
         let text = visible_text();
         assert!(
-            text.contains("Esc"),
-            "the focused cap shows the Esc hint: {text}"
+            !text.contains("Esc"),
+            "the focused cap has no key hint: {text}"
         );
         assert!(
-            text.contains(icons::CHECK.ch),
-            "the focused cap shows the done check: {text}"
+            !text.contains(icons::CHECK.ch),
+            "the focused cap has no done check: {text}"
         );
         let title = find_text_node("Two").expect("the embed title is drawn");
-        let accent_border = with_doc(|document| {
+        let cap_background = with_doc(|document| {
             let mut id = title;
             loop {
-                if document.nodes[id].computed.border_color == ACCENT {
+                if document.nodes[id].computed.background == ACCENT_QUIET {
                     return true;
                 }
                 match document.nodes[id].parent {
@@ -9255,17 +9307,27 @@ mod tests {
             }
         });
         assert!(
-            accent_border,
-            "the focused embed cap is outlined in the accent color"
+            cap_background,
+            "the focused embed cap changes background quietly"
         );
 
         p1.host.focus();
         ui.update();
-        let text = visible_text();
-        assert!(!text.contains("Esc"), "leaving the embed clears the cap");
+        let cap_background = with_doc(|document| {
+            let mut id = title;
+            loop {
+                if document.nodes[id].computed.background == ACCENT_QUIET {
+                    return true;
+                }
+                match document.nodes[id].parent {
+                    Some(parent) => id = parent,
+                    None => return false,
+                }
+            }
+        });
         assert!(
-            !text.contains(icons::CHECK.ch),
-            "leaving the embed hides the done check"
+            !cap_background,
+            "leaving the embed restores the cap background"
         );
     }
 
@@ -12137,8 +12199,10 @@ mod tests {
         {
             let mut workspaces = source.workspaces.borrow_mut();
             workspaces.get_mut("p1").expect("p1").info = PageInfo {
-                created: "2026-10-02".to_owned(),
+                created: "2026-10-02 09:00".to_owned(),
                 updated: "2026-12-21 14:31".to_owned(),
+                created_at: 0,
+                updated_at: 0,
                 word_count: 42,
                 tags: "家計, ledger".to_owned(),
                 attributes: vec![
@@ -12179,7 +12243,7 @@ mod tests {
             "due",
             "2026-12-27",
             "作成",
-            "2026-10-02",
+            "2026-10-02 09:00",
             "更新",
             "2026-12-21 14:31",
         ] {
@@ -13639,7 +13703,7 @@ mod tests {
             state.calendar_month.get_untracked(),
             Date::from_calendar_date(2026, Month::November, 1).expect("date")
         );
-        click_icon_button(&mut ui, &icons::SCHEDULE.ch.to_string());
+        click_text_action(&mut ui, "今日");
         assert_eq!(state.calendar_month.get_untracked(), first_of_month(today));
         assert_eq!(state.calendar_selected.get_untracked(), today);
 
@@ -13890,7 +13954,7 @@ mod tests {
         let lines: Vec<usize> = items
             .iter()
             .filter_map(|item| match item.action {
-                PaletteAction::Heading { line } => Some(line),
+                PaletteAction::Heading { line, .. } => Some(line),
                 _ => None,
             })
             .collect();
@@ -17306,6 +17370,17 @@ mod tests {
                 .any(|tab| tab.id == "p1"),
             "the closed tab opens in the recreated window"
         );
+    }
+
+    #[test]
+    fn minute_label_formats_microseconds_and_ignores_legacy_zero() {
+        assert_eq!(minute_label(0), None);
+        assert_eq!(minute_label(202611221431), None);
+        let formatted = minute_label(1_766_000_000_000_000).expect("formatted");
+        assert_eq!(formatted.len(), 16, "{formatted}");
+        assert_eq!(&formatted[4..5], "-");
+        assert_eq!(&formatted[10..11], " ");
+        assert_eq!(&formatted[13..14], ":");
     }
 
     #[test]

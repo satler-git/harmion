@@ -36,7 +36,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 const KNOWN_TITLES: &[&str] = &["Folio", "今日のデイリー"];
 
@@ -2376,8 +2375,8 @@ fn embed_cap(
     menu: Signal<bool>,
     focused: Signal<bool>,
     resolver: Rc<dyn EmbedResolver>,
-    path: String,
-    parent_host: NodeRef,
+    _path: String,
+    _parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
     unlink: Option<EmbedUnlink>,
 ) -> Div {
@@ -2392,36 +2391,32 @@ fn embed_cap(
         String::new()
     };
     // Depth 3 is read-only by design (D-34/D-56): only in-place editing at
-    // depth 1–2 exists, so depth 3 keeps the quiet open-only cap.
+    // depth 1–2 exists, so depth 3 keeps the quiet open-only cap. It still
+    // folds like the shallower caps.
     let read_only = depth >= 3;
     let title_color = if read_only { TEXT_MUTED } else { TEXT };
-    let toggle = if read_only {
-        // No fold at depth 3; the empty box keeps the title aligned with the caps above.
-        div().size(28.0_f32).flex_none()
-    } else {
-        div()
-            .size(28.0_f32)
-            .flex_none()
-            .rounded(6.0_f32)
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor(CursorIcon::Pointer)
-            .hover(|style| style.bg(SURFACE_HOVER))
-            .access(|access| access.label("折りたたみ"))
-            .on_click(move |event| {
-                event.stop_propagation();
-                collapsed.update(|value| *value = !*value);
-            })
-            .child(dyn_view(move || {
-                let symbol = if collapsed.get() {
-                    icons::CHEVRON_RIGHT
-                } else {
-                    icons::EXPAND_MORE
-                };
-                icon(symbol, 15.0_f32).text_color(TEXT_FAINT)
-            }))
-    };
+    let toggle = div()
+        .size(28.0_f32)
+        .flex_none()
+        .rounded(6.0_f32)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.label("折りたたみ"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            collapsed.update(|value| *value = !*value);
+        })
+        .child(dyn_view(move || {
+            let symbol = if collapsed.get() {
+                icons::CHEVRON_RIGHT
+            } else {
+                icons::EXPAND_MORE
+            };
+            icon(symbol, 15.0_f32).text_color(TEXT_FAINT)
+        }));
     let mut left = div()
         .flex()
         .flex_row()
@@ -2496,54 +2491,6 @@ fn embed_cap(
                 .child(icon(icons::CONTENT_COPY, 14.0_f32).text_color(TEXT_MUTED)),
         );
     }
-    // While the target is being edited in place, the cap shows the key that
-    // ends editing and a check button that returns to the host editor.
-    actions = actions.child(dyn_view(move || {
-        if !focused.get() {
-            return div().into_view();
-        }
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(6.0_f32)
-            .child(
-                div()
-                    .h(20.0_f32)
-                    .px(6.0_f32)
-                    .rounded(4.0_f32)
-                    .bg(SURFACE_HOVER)
-                    .border(1.0_f32)
-                    .border_color(HAIRLINE_STRONG)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        text("Esc")
-                            .font_family(mono.as_str())
-                            .text_size(11.0_f32)
-                            .text_color(TEXT_MUTED),
-                    ),
-            )
-            .child(
-                div()
-                    .size(28.0_f32)
-                    .flex_none()
-                    .rounded(6.0_f32)
-                    .bg(ACCENT_QUIET)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorIcon::Pointer)
-                    .access(|access| access.label("編集を終える"))
-                    .on_click(move |event| {
-                        event.stop_propagation();
-                        parent_host.focus();
-                    })
-                    .child(icon(icons::CHECK, 15.0_f32).text_color(ACCENT)),
-            )
-            .into_view()
-    }));
     // Depth 3 is read-only: it offers open only, no menu.
     if !read_only {
         actions = actions.child(
@@ -2566,10 +2513,6 @@ fn embed_cap(
     }
     let popup = {
         let menu_resolver = resolver.clone();
-        let menu_edit_embed = embed.clone();
-        let menu_edit_path = path;
-        let menu_edit_id = id.clone();
-        let menu_edit_resolver = resolver.clone();
         let menu_id = id.clone();
         let menu_title = title.clone();
         let menu_kind = content.kind.clone();
@@ -2592,25 +2535,6 @@ fn embed_cap(
                     .rounded(8.0_f32),
                 breakout,
             );
-            if !menu_edit_id.is_empty()
-                && menu_edit_resolver.is_editable(&menu_edit_embed, &menu_edit_id, depth)
-            {
-                let edit_resolver = menu_edit_resolver.clone();
-                let edit_embed = menu_edit_embed.clone();
-                let edit_id = menu_edit_id.clone();
-                let edit_path = menu_edit_path.clone();
-                items = items.child(embed_menu_item("編集", &menu_sans, move || {
-                    menu.set(false);
-                    collapsed.set(false);
-                    if let Some(edit) = edit_resolver.edit(&edit_embed, &edit_id, depth, &edit_path)
-                    {
-                        let host = edit.host;
-                        // Focus after the next update: uncollapsing or the
-                        // focus-state rebuild may mount a fresh editor node.
-                        set_timeout(Duration::from_millis(0), move || host.focus());
-                    }
-                }));
-            }
             if !menu_id.is_empty() {
                 let open_resolver = menu_resolver.clone();
                 let open_id = menu_id.clone();
@@ -2646,11 +2570,11 @@ fn embed_cap(
         .relative()
         .dyn_style(move |mut style| {
             if focused.get() {
-                style.border_top_width = Some(1.5);
-                style.border_right_width = Some(1.5);
-                style.border_bottom_width = Some(1.5);
-                style.border_left_width = Some(1.5);
-                style.border_color = Some(ACCENT);
+                style.background = Some(ACCENT_QUIET);
+            }
+            if collapsed.get() {
+                style.radius_bottom_left = Some(BLOCK_RADIUS);
+                style.radius_bottom_right = Some(BLOCK_RADIUS);
             }
             style
         });
@@ -5101,8 +5025,8 @@ mod tests {
         let expand = icons::EXPAND_MORE.ch.to_string();
         let blocks = texts.iter().filter(|text| *text == &expand).count();
         assert_eq!(
-            blocks, 2,
-            "a and b fold; c is a read-only depth-3 block and d is a link: {texts:?}"
+            blocks, 3,
+            "a, b and the read-only depth-3 block c fold; d is a link: {texts:?}"
         );
         assert!(
             texts.iter().any(|text| *text == icons::LINK.ch.to_string()),
@@ -5133,8 +5057,8 @@ mod tests {
         let count = |glyph: &str| texts.iter().filter(|text| *text == glyph).count();
         assert_eq!(
             count(&icons::EXPAND_MORE.ch.to_string()),
-            2,
-            "depth 3 has no fold: {texts:?}"
+            3,
+            "depth 3 still folds: {texts:?}"
         );
         assert_eq!(
             count(&icons::MORE_HORIZ.ch.to_string()),
@@ -5289,6 +5213,25 @@ mod tests {
             hairline_bottom_lines(&proof),
             0,
             "a collapsed embed keeps only the title row"
+        );
+        let title = find_text_node(&proof, "Two").expect("the embed title");
+        let radii = with_doc(|d| {
+            let mut id = title;
+            loop {
+                let style = &d.nodes[id].computed;
+                if style.background == SURFACE_RAISED {
+                    return (style.radius_bottom_left, style.radius_bottom_right);
+                }
+                match d.nodes[id].parent {
+                    Some(parent) => id = parent,
+                    None => return (-1.0, -1.0),
+                }
+            }
+        });
+        assert_eq!(
+            radii,
+            (BLOCK_RADIUS, BLOCK_RADIUS),
+            "a collapsed embed rounds all four corners"
         );
     }
 

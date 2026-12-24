@@ -508,7 +508,11 @@ fn create_fields(content: &Content) -> RpcResult<BTreeMap<Field, Value>> {
     );
     attribute(
         "created_at",
-        AttributeValue::String(content.created.clone()),
+        AttributeValue::String(if content.created_at > 0 {
+            content.created_at.to_string()
+        } else {
+            content.created.clone()
+        }),
     );
     attribute(
         "updated_at",
@@ -707,6 +711,13 @@ pub(crate) fn content_from_view(view: &Json) -> Option<Content> {
         // only, so every loaded Content starts at revision 1.
         rev: 1,
         created: attr_string("created_at").unwrap_or_default(),
+        created_at: attr("created_at")
+            .and_then(|value| match value {
+                Json::Number(number) => number.as_i64(),
+                Json::String(text) => text.parse::<i64>().ok(),
+                _ => None,
+            })
+            .unwrap_or(0),
         updated_at: attr("updated_at").and_then(Json::as_i64).unwrap_or(0),
         updated_label: attr_string("updated_label").unwrap_or_default(),
     })
@@ -770,6 +781,7 @@ mod tests {
             extra: std::collections::BTreeMap::new(),
             rev: 1,
             created: "2026-11-23".into(),
+            created_at: 0,
             updated_at: 5,
             updated_label: "now".into(),
         };
@@ -825,6 +837,7 @@ mod tests {
             extra: std::collections::BTreeMap::new(),
             rev: 1,
             created: "2026-11-23".into(),
+            created_at: 0,
             updated_at: 5,
             updated_label: "now".into(),
         };

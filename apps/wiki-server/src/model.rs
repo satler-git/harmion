@@ -60,6 +60,10 @@ pub struct Content {
     pub extra: BTreeMap<String, Value>,
     pub rev: u64,
     pub created: String,
+    /// Creation time in Unix epoch microseconds. Zero on old records that
+    /// only carry the `created` date string.
+    #[serde(default)]
+    pub created_at: i64,
     pub updated_at: i64,
     pub updated_label: String,
 }
@@ -80,6 +84,7 @@ impl Content {
             extra: BTreeMap::new(),
             rev: 1,
             created: "2026-10-02".to_owned(),
+            created_at: 0,
             updated_at: 0,
             updated_label: String::new(),
         }
@@ -210,6 +215,9 @@ pub struct LinksView {
 pub struct PageInfo {
     pub created: String,
     pub updated: String,
+    /// Minute-precision sources (UTC microseconds); zero when unavailable.
+    pub created_at: i64,
+    pub updated_at: i64,
     pub word_count: usize,
     pub tags: String,
     #[serde(default)]

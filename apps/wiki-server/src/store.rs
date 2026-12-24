@@ -306,6 +306,7 @@ impl State {
             extra: BTreeMap::new(),
             rev: 1,
             created: today_utc(),
+            created_at: now_micros(),
             updated_at: now_micros(),
             updated_label: "たった今".to_owned(),
         };
@@ -460,6 +461,8 @@ impl State {
             info: PageInfo {
                 created: page.created.clone(),
                 updated: page.updated_label.clone(),
+                created_at: page.created_at,
+                updated_at: page.updated_at,
                 word_count: page.body.split_whitespace().count(),
                 tags,
                 attributes: page.attributes.clone(),
@@ -521,6 +524,7 @@ impl State {
             extra: BTreeMap::new(),
             rev: 1,
             created: today_utc(),
+            created_at: now_micros(),
             updated_at: now_micros(),
             updated_label: "たった今".to_owned(),
         };
@@ -582,6 +586,7 @@ impl State {
             extra: BTreeMap::new(),
             rev: 1,
             created: today_utc(),
+            created_at: now_micros(),
             updated_at: now_micros(),
             updated_label: "たった今".to_owned(),
         };
@@ -687,6 +692,7 @@ impl State {
             extra: BTreeMap::new(),
             rev: 1,
             created: today_utc(),
+            created_at: now_micros(),
             updated_at: now_micros(),
             updated_label: "たった今".to_owned(),
         });

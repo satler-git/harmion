@@ -242,6 +242,12 @@ pub(crate) struct PageInfo {
     pub(crate) created: String,
     #[serde(default)]
     pub(crate) updated: String,
+    /// Minute-precision timestamps (UTC microseconds). Zero means an older
+    /// server that only sent the display strings above.
+    #[serde(default)]
+    pub(crate) created_at: i64,
+    #[serde(default)]
+    pub(crate) updated_at: i64,
     #[serde(default)]
     pub(crate) word_count: usize,
     #[serde(default)]

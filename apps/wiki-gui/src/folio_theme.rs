@@ -35,6 +35,9 @@ pub(crate) const SCRIM: Color = rgba(0x0d0d10bd);
 pub(crate) const SCRIM_SOFT: Color = rgba(0x0c0c0f80);
 pub(crate) const SCRIM_FAINT: Color = rgba(0x08080acc);
 pub(crate) const SCRIM_POPOVER: Color = rgba(0x0c0c0fbf);
+/// Lightbox scrim: nearly opaque so the page behind does not read as
+/// part of the enlarged picture.
+pub(crate) const SCRIM_LIGHTBOX: Color = rgba(0x08080afc);
 
 /// The AntiWebUI widget theme for the reworked shell, built from the same tokens.
 ///

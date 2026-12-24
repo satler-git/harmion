@@ -212,6 +212,7 @@ fn parse(raw: &str, path: &Path) -> Option<Content> {
         extra: std::collections::BTreeMap::new(),
         rev: rev.unwrap_or(1),
         created: created.unwrap_or_else(today_utc),
+        created_at: 0,
         updated_at: updated_at.unwrap_or_else(now_micros),
         updated_label: updated_label.unwrap_or_else(|| "取り込み".to_owned()),
     })
