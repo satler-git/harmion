@@ -3229,6 +3229,19 @@ impl FolioState {
                 .update(|revs| revs.insert(id.to_owned(), page.rev));
             return BasisOutcome::AlreadyStored;
         }
+        if !buffer.dirty.get() {
+            // The draft was reverted to the committed body while the basis
+            // check was in flight. A clean buffer simply follows the server's
+            // current body; this is an external update, not a conflict.
+            self.install_workspace_with_summary(id, workspace.clone(), false, true);
+            self.update_summary_from_page(id, page);
+            self.embed_revs
+                .update(|revs| revs.insert(id.to_owned(), page.rev));
+            self.mark_other_buffers_stale(id);
+            self.redecorate_embed_hosts_of(id);
+            self.status.set(self.source.status());
+            return BasisOutcome::AlreadyStored;
+        }
         if remote_body != harmion_wiki_core::normalize_body(&buffer.saved_body.borrow()) {
             self.note_conflict(
                 id,
@@ -21019,6 +21032,41 @@ mod tests {
         state.save_document("p1");
         assert_eq!(runner.plans.borrow().len(), 2);
         assert_eq!(runner.plans.borrow()[1].operations[0].body, "old");
+    }
+
+    #[test]
+    fn a_basis_check_that_finishes_after_a_revert_adopts_the_clean_external_update() {
+        let source = FakeSource::new(&[("p1", "One", "old")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source.clone(), true, runner.clone());
+        let buffer = edit_buffer(&state, "p1", "draft");
+        buffer.basis_needs_check.set(true);
+        state.save_document("p1");
+        assert_eq!(runner.bases.borrow().len(), 1);
+        let check_id = runner.bases.borrow()[0].1;
+
+        // The user goes back to the committed body while the basis read is in
+        // flight, so the buffer is clean when the fresh view arrives.
+        buffer.text.set("old".to_owned());
+        state.on_buffer_change("p1", "old");
+        assert!(!buffer.dirty.get());
+
+        source.external_save("p1", "remote");
+        let workspace = source.workspace("p1").expect("fresh workspace");
+        runner.push(SaveEvent::Basis {
+            id: "p1".to_owned(),
+            check_id,
+            result: Box::new(Ok(workspace)),
+        });
+        state.pump_save_events();
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "remote",
+            "a clean buffer follows the server body instead of raising a conflict"
+        );
+        assert!(buffer.conflict.get_untracked().is_none());
+        assert!(!buffer.dirty.get());
+        assert_eq!(buffer.saved_body.borrow().as_str(), "remote");
     }
 
     #[test]
