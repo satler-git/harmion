@@ -18,7 +18,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         epoch: LogEpoch([3; 32]),
     };
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let (_, admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     let store = SharedStore::new(db);
     let tls = Arc::new(TlsIdentity::generate().unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -585,7 +585,7 @@ async fn display_only_reads_omit_the_edit_token() {
         epoch: LogEpoch([13; 32]),
     };
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let (_, admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     let store = SharedStore::new(db);
     let tls = Arc::new(TlsIdentity::generate().unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -665,7 +665,7 @@ async fn negotiated_token_format_flows_through_get_save_and_query() {
         epoch: LogEpoch([23; 32]),
     };
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let (_, admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     let store = SharedStore::new(db);
     let tls = Arc::new(TlsIdentity::generate().unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -963,7 +963,7 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
         epoch: LogEpoch([13; 32]),
     };
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let (_, admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     let store = SharedStore::new(db);
     let tls = Arc::new(TlsIdentity::generate().unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1,24 +1,23 @@
 # 所有者認証・承認の改善案
 
-状態: 実装済み（R2端末承認・監査とノード検証SSH assertion。WebAuthn/Passkey・OS鍵保管・Cluster Owner・thresholdは設計）
+状態: 実装済み（管理プレーンのR2確認・監査とノード検証SSH assertion。WebAuthn/Passkey・OS鍵保管・Cluster Owner・thresholdは設計）
 対象: 所有者認証と管理操作の承認
-最終更新: 2026-12-19
-正となる実装: [crates/node/src/owner.rs](../../crates/node/src/owner.rs)、[crates/node/src/sshsig.rs](../../crates/node/src/sshsig.rs)、管理プレーン [crates/net-native/src/management.rs](../../crates/net-native/src/management.rs)
+最終更新: 2026-12-24
+正となる実装: [crates/node/src/owner.rs](../../crates/node/src/owner.rs)、[crates/node/src/application.rs](../../crates/node/src/application.rs)、管理プレーン [crates/net-native/src/management.rs](../../crates/net-native/src/management.rs)、[crates/net-native/src/management_server.rs](../../crates/net-native/src/management_server.rs)
 
-この文書は実装の根拠と残りの設計を記録する。
+この文書は実装の根拠と残りの設計を記録する。管理プレーン・管理UI・アプリ認可の現行設計は [ノード管理の再設計](node-management.md) が正本である。
 
-> 2026-12-23: 管理プレーン、トランスポート、管理 UI、アプリ認可は [ノード管理の再設計](node-management.md) で置き換える。SSH assertion、監査、回復、membership の内容はこの文書のとおり維持する。以下の管理 Web とブラウザセッションの記述は現行実装の記録である。
+> 2026-12-24: 管理 Web・ブラウザ OAuth・管理サーバーのブラウザセッション・`admin.secret` は廃止した。現行の管理は OS 認証された管理プレーン（UDS / SSH stdio、Android は in-process）、CLI/TUI、ノードが検証する SSH assertion で行う。§2〜§4.5 と §4.8.10 の管理サーバー・ブラウザセッション・旧HTTPヘッダー・`admin.secret` に関する記述は設計当時の記録として読み、現行実装の正は node-management.md とコードを参照する。§4.3.1 の認可transaction分離、§4.8のノード検証、監査、回復は現行実装の根拠である。
 
 ## 1. 要約
 
 - メモのB（Owner Key + challenge署名）は方向として妥当。C（Cluster Ownerポリシー）とD（常駐Owner Agentを前提にする構成）は、現時点では採用しない。
-- 先に直すべきは認証要素の追加ではなく、**認証結果に与えている権限の広さ**。現在は管理セッションが全管理操作を実行でき、UIの確認画面はサーバー側で強制されていない。
-- **Owner Approval v1** は管理操作をR0/R1/R2に分類し、R2（権限・信頼・データ持ち出し）だけ起動端末での単回承認を必須にする。セッション窃取・XSS・CSRFだけではR2を完結できない。
-- **第2段階**で、ノード自身が所有者assertionを検証する。OpenSSHのSSHSIG署名を使い、`ssh-agent`・macOS Keychain・FIDO2 `sk-ssh-ed25519`・PIVカードをそのまま使える。ノードは`ssh-keygen -Y verify`で公開鍵と署名だけを検証し、`admin.secret`やセッションを盗んだだけではR2を実行できない。同一OSユーザーの任意コード実行は、agentを操作できる場合には依然として止められないため、FIDO2/PIVのper-use presenceを推奨する。
-- WebAuthn/PasskeyはブラウザUXの選択肢として残すが、現在の`127.0.0.1` originとCAでは動かないため、SSHの後のスパイクとする。GPG/OpenPGPは既存ユーザー向けの任意backend、Nostrは公開鍵+署名statement+remote signerという**パターンだけ**を借り、secp256k1や公開relayは採用しない。
+- 管理操作は **Owner Approval v1** として R0（読み取り）/R1（内容変更）/R2（権限・信頼・データ持ち出し）に分類し、R2 だけ管理プレーンの所有者確認と所有者 SSH 署名を必須にする。管理 Web・ブラウザセッション・`admin.secret` は廃止し、OS 認証された管理プレーン（UDS / SSH / Android in-process）の所有者プリンシパルと CLI/TUI/Android の確認画面を使う。
+- **ノード自身が所有者 assertion を検証する。** OpenSSH の SSHSIG 署名を使い、`ssh-agent`・macOS Keychain・FIDO2 `sk-ssh-ed25519`・PIV カードをそのまま使える。ノードは `ssh-keygen -Y verify` で公開鍵と署名だけを検証し、漏洩した App API 資格情報や管理プレーン接続だけでは R2 を実行できない。同一 OS ユーザーの任意コード実行は、agent を操作できる場合には依然として止められないため、FIDO2/PIV の per-use presence を推奨する。
+- WebAuthn/Passkey は管理 Web の廃止で現行構成の対象外とした。GPG/OpenPGP は既存ユーザー向けの任意 backend、Nostr は公開鍵+署名 statement+remote signer という**パターンだけ**を借り、secp256k1 や公開 relay は採用しない。
 - クラスタ全体の所有者鍵は作らない。クラスタの変更は既存のmembership署名でノードを認証し、仕様6.3の「承認元ノードに委ねる」モデルを維持する。
 
-## 2. 現状（コードで確認した範囲）
+## 2. 現状（設計当時のコード確認記録）
 
 以下は 2026-11-28 時点の調査結果。その後の実装状況は §5 を正とする。
 
@@ -112,56 +111,56 @@ membership v1はEd25519署名、root-firstのAdmission証明列、退役、未�
 
 | クラス | 対象 | 必要なもの |
 |---|---|---|
-| R0 読み取り | overview、members、contents、inspect、metrics、connect-list、interpreter-list/describe、peer-preview | セッション |
-| R1 内容変更 | resolve、merge、merge-base、node sync、ローカル接続要求の作成 | 所有者管理セッション + 監査（通常アプリは自分のgrant内で操作） |
-| R2 権限・信頼・持ち出し | change-grants、issue-app、node approve/join/retire/confirm-retirement/dismiss-retirement、connect-approve、interpreter-approve、export、所有者鍵・enforce | 管理プレーン所有者セッション + 操作単位の端末確認 + 所有者 SSH 署名 + 監査 |
+| R0 読み取り | overview、members、contents、inspect、metrics、connect-list、interpreter-list/describe、peer-preview | 管理プレーン接続（OS peer credential / SSH ログイン認証） |
+| R1 内容変更 | resolve、merge、merge-base、node sync、ローカル接続要求の作成 | 管理プレーンの所有者操作 + 監査（通常アプリは自分の grant 内で App API を操作） |
+| R2 権限・信頼・持ち出し | change-grants、issue-app、node approve/join/retire/confirm-retirement/dismiss-retirement、connect-approve、interpreter-approve、export、所有者鍵・enforce | 管理プレーン接続 + CLI/TUI/Android の操作確認 + 所有者 SSH 署名 + 監査 |
 
-削除・復元（`resolve`のDelete/Restore）をR1に置くかR2に上げるかは未決とする。履歴は残るが、失いたくない場合はR2にする。所有者credential自体の管理（`owner-enroll`、`owner-revoke`、`owner-recover`、`owner-rotate-recovery`、`owner-enforce`）もR2とする（§4.8.10）。
+削除・復元（`resolve`のDelete/Restore）をR1に置くかR2に上げるかは未決とする。履歴は残るが、失いたくない場合はR2にする。所有者 credential の管理のうち2つ目以降の `owner-enroll`、`owner-revoke`、`owner-rotate-recovery`、`owner-enforce` は R2 とする。最初の credential 登録は credential 0 件時の管理チャネル/in-process bootstrapping、`owner-recover` は回復コードと端末確認で行い、所有者 SSH assertion を要求しない（§4.8.10）。
 
 ### 4.3 R2の承認フロー
 
 ```text
-Browser -> Admin server: POST /change-grants {app_id, grants}
-Admin server: 要求をcanonical化し、要約とrequest hashを作る
-Admin server -> Node: owner-challenge（operation/target/args hash/session）
-Admin server -> 起動端末: 操作・対象・差分を表示し、[y/N]を待つ（最大120秒）
-Owner -> 起動端末: y
-Admin server -> SSH agent: statementへ署名（SSH署名。touch/PIN/確認）
-Admin server -> Node: change-grants + assertion
-Node: challenge・署名・本文hashを検証・消費し、所有者権限で実行（複数transactionにまたがる操作は事前の認可transactionで消費し、失敗してもchallengeは再利用できない）
-Admin server -> Browser: 成功
+所有者 -> CLI/TUI/Android: 操作（change-grants 等）を選択し、対象・差分・本文を確認
+CLI/TUI/Android -> ノード管理プレーン: owner-challenge（operation/target/args hash）
+ノード -> CLI/TUI/Android: challenge と canonical statement
+所有者 -> 秘密鍵/エージェント/Keystore: statement に SSH 署名（touch/PIN/生体確認を含み得る）
+CLI/TUI/Android -> ノード管理プレーン: R2 要求（challenge と signature を付与）
+ノード: challenge・署名・本文 hash を検証・消費し、認可 transaction を commit（監査 authorized）
+ノード: 操作本体を別 transaction で実行（複数 transaction・外部 I/O を含み得る）
 ```
 
-- 承認はプロセス内の単回ticketとし、`request hash`・nonce・期限（120秒）に結び付ける。使用時に消す。
-- 承認は管理サーバーの単一チャネルで直列化する。複数のR2が同時に来た場合は、前の端末確認が終わってから次を表示する。
-- 要約はサーバー側で型付きデータから生成し、制御文字を除去し、長さを制限する。ブラウザが送った文字列をそのまま端末へ出さない。
-- 起動端末がTTYでない場合、R2は既定で拒否する。自動化・E2E用に`--approval=stdio`を明示した場合だけ、監督下のstdinから承認を読む。`--approval=deny`は常に拒否。
-- `--approval=session`は端末承認を省き、ブラウザセッションの確認だけを強制点にする。セッション窃取だけでR2が完結するため既定では使わない。単独利用の端末で日常操作の摩擦を避けるための明示的な opt-out とし、管理UIは`/overview`の`approval`で現在のモードを表示して、接続承認の前に端末確認の有無を説明する。
-- UIの既存確認画面はUXとして残すが、強制点はサーバー側の端末承認とする（`--approval=session`を除く）。
-- `/peer-preview`→`/peer-confirm`は維持する。ただし`peer-confirm`も端末承認を通し、ticketは承認後に消費する。期限切れなら410で再プレビューさせる。
-- 端末承認（v1）とノード検証（v2、§4.8）は置き換えではなく層。端末承認は「何に同意するか」の表示、SSH assertionは「誰が同意したか」の証明。`enforce=1`では両方を要求する。端末承認だけでは`admin.secret`保持者の直接呼び出しを止められず、署名だけでは署名者に操作内容が見えない。
+- 管理プレーンの接続はノードの OS ユーザー（UDS peer credential）または同じユーザーの SSH ログインで認証される。ブラウザセッションや起動端末確認は使わない。
+- CLI/TUI は操作内容を端末へ表示してから `[y/N]` を確認し、`--owner-key` / `HARMION_OWNER_SSH_KEY` / SSH agent / 既定の公開鍵で署名する。TTY がない場合の R2 は拒否する。Android はアプリ内 UI と Keystore に包んだ所有者鍵で同じ statement に署名する。
+- `enforce=1` では challenge と有効な所有者 SSH 署名が必須。`enforce=0` でも管理プレーン接続は必要だが、署名確認は省略できる。
+- challenge は120秒で失効し、一度だけ使用できる。statement は cluster/node/operation/target/args hash/session/challenge/失効時刻を固定形式で含む。成功時は `owner_audit` へハッシュチェーン付きで `authorized` を記録する。
+- 認可 transaction と操作本体は分ける（理由は §4.3.1）。操作本体が失敗しても challenge は消費済みで、再試行には新しい challenge が必要になる。credential が0件の初回 `owner-enroll` だけは challenge を要求しない管理チャネルの bootstrapping 例外であり、2つ目以降の `owner-enroll` は他R2と同じく認可 transaction を先に確定する。
 
-### 4.4 セッション
+#### 4.3.1 認可と操作本体を一つの transaction にしない理由
 
-- アイドル10分、絶対30分。`/session/end`で明示終了。同時に有効なセッションは1つ。
-- R2は既定ではセッションだけでは実行できない。セッションの新しさを理由に端末承認を省略しない。`--approval=session`はこの前提を明示的に外す opt-out である。
-- 将来の拡張で、ブラウザが生成した鍵で各要求に署名するDPoP類似の束縛を検討する。ただしXSSでページ内の鍵を使われると防げないため、R2承認の代替にはしない。
+R2 の認可は操作本体と別の transaction で、challenge の消費と `authorized` 監査の確定を先に行う。
+
+- 操作本体は一つの SQLite transaction に収まらない。例えば `export` はストリームを逐次出力し、`sync` は Peer とのネットワーク I/O を行う。参加・承認・回復は `ssh-keygen -Y verify` などの外部プロセスを呼ぶ。DB transaction とロックを非同期 I/Oや外部プロセスの間保持しない。
+- 本体の失敗で認可を rollback すると、challenge が再利用可能になり、`authorized` の監査記録も失敗時に消える。R2 の「同じ要求への同意を一度だけ消費する」保証と、失敗試行を含む監査を成立させるため、認可は操作の成否から独立して commit する。
+- 操作本体は自分の transaction 内で所有者/現在の grant/対象状態を再検査し、受理条件を満たすときだけ変更を commit する。認可は「誰がその操作を同意したか」、本体は「今その操作を実行してよいか」を担当し、責務を分ける。
+- 代償は、認可後に本体が失敗した場合も challenge と `authorized` 記録が残ることである。また本体実行前の状態変化は本体側の再検査で拒否される。クライアントは再試行時に新しい challenge を要求する。認可と本体を1 transaction で不可分にできる純粋な単一DB操作に限っても、この二層の責務を崩さない。
+
+### 4.4 管理セッション
+
+ブラウザ管理セッションは管理 Web の廃止により削除した。管理プレーンは OS の UDS peer credential（または SSH ログイン）で接続を認証し、接続をまたぐ追加のブラウザセッションは持たない。R2 は接続の新しさではなく、操作ごとの challenge への所有者 SSH 署名で認可する。将来、別 OS ユーザーからの管理を許す場合だけ、ソケットのグループ許可と管理セッション署名を追加する。
 
 ### 4.5 管理資格情報
 
-- `admin.secret`は当面残す。CLIと管理サーバーがノードへ接続するためのルート資格情報であり、ブラウザへ渡さない。0600、ピアへコピーしない、を維持する。
-- `harmion --node DIR owner-status`でcredential、enforce、回復コードの有無、監査を表示する（実装済み）。所有者鍵の追加・失効・回復は`owner-enroll`・`owner-revoke`・`owner-recover`、回復コードの再発行は
-  `owner-rotate-recovery`で行う（実装済み）。
-- `admin.secret`の二段階ローテーションは未実装。実装する場合は、クライアントが新しい32バイトを生成し、そのverifierだけをノードへ送り、新しい`admin.secret`を書き込んだ後にcommitする。commit前に失敗した場合は旧資格情報が有効なままにする。
-- 短い有効期限を付けるだけの変更はしない。更新経路なしの期限切れはロックアウトになる。
-- OS鍵保管への移動、Unix socket + peer credentialによるローカルIPCは将来の候補とする。管理APIを通常のApp APIに統一する現在の仕様を変えるため、単独では行わない。
+- `admin.secret` と bootstrap admin app 資格情報は廃止した。新規ノードは `admin.secret` を作らず、admin app 行も持たない。管理操作は OS 認証された管理プレーン（UDS / SSH stdio / Android in-process）の所有者プリンシパルで実行する。
+- CLI/TUI と Android の Content 操作は管理プレーンの所有者操作を使う。ローカルアプリは通常の統合接続フローで得た access/refresh token を App API に使う。`harmion` CLI のアプリ固有操作（Interpreter 登録・呼び出し・キャンセル）は `--app-token-file FILE` で通常の access token を明示し、暗黙の管理者資格情報は持たない。
+- 旧ノードの `admin.secret` は起動時に削除し、旧 admin app 行は失効・grant 初期化する。管理プレーンへ移行しても通常アプリ・Content・所有者 credential・enforce・監査・membership は維持される。
+- `harmion --node DIR owner-status` で credential、enforce、回復コードの有無、監査を表示する。所有者鍵の追加・失効・回復は管理プレーンの `owner-enroll`・`owner-revoke`・`owner-recover`、回復コードの再発行は `owner-rotate-recovery` で行う。OS 鍵保管への移動は将来の改善とする。
 
 ### 4.6 監査
 
-- 監査はノードDBの`owner_audit`テーブルへ追記する。R2認可時はchallenge消費と同じtransactionで`authorized`を記録し、enroll/revoke/recover/enforceはその操作のtransactionで記録する。操作本体の成否は`result=authorized`とは別である。
+- 監査はノードDBの`owner_audit`テーブルへ追記する。R2 認可時は challenge 消費と同じ認可 transaction で `authorized` を記録する。操作本体側（revoke/recover/enforce 等）が操作結果を記録する場合も、認可の `authorized` 記録とは別のエントリ・transaction である。操作本体の成否は `result=authorized` とは別である。
 - 記録: seq、時刻、actor、operation、target、args hash、credential ID、challenge ID、session ID、result、直前行のhash、entry hash。
 - 本文・トークン・秘密・OAuth codeは記録しない。
-- CLI `owner-status`で直近の記録を確認できる。直近32件のチェーン整合性を`audit_valid`で返す。管理UIの専用画面は未実装。
+- CLI `owner-status` と TUI の所有者画面で直近の記録と詳細を確認できる。直近32件のチェーン整合性を `audit_valid` で返す。
 - 同一ユーザーはDBを書き換えられるため、これは改ざん検知であって改ざん防止ではない。必要なら外部へエクスポートする。
 - ファイル出力はExportや外部監査向けに後から追加する。DBを正とする。
 
@@ -174,27 +173,16 @@ Admin server -> Browser: 成功
 
 ### 4.8 ノード検証の所有者assertion（ノード検証の中核）
 
-目的は「`admin.secret`や管理セッションを盗んだだけではR2を実行できない」こと。管理サーバーやブラウザではなく、**ノードが署名を検証する**。管理サーバーだけが検証しても、`admin.secret`を持つプロセスは迂回できるため不十分である。
+目的は「App API 資格情報や管理 UI の表示を偽装できても、R2 を勝手に完結できない」こと。管理サーバーやブラウザではなく、**ノードが署名を検証する**。管理プレーンの呼び出し元だけが検証する構成では、ノード上の別コードや漏洩した接続資格情報で迂回できるため不十分である。
 
 #### 4.8.1 共通の流れ
 
-1. 管理サーバーまたはCLIが、実行したいR2の`operation`・`target`・本文の`args_sha256`・`session`をノードへ送り、challengeを発行してもらう。
-2. ノードはchallengeをDBへ保存し、canonical statementを返す。
-3. 所有者はstatementをSSH鍵などで署名する。署名の前に、管理サーバー/CLIが操作内容を端末へ表示する。
-4. R2要求にchallenge IDと署名を付け、ノードが検証・消費してから操作を実行する。challenge消費と`authorized`監査は同じtransactionで確定し、操作本体が複数transactionにまたがる場合や途中失敗しても消費済みchallengeは再実行に使えない。
+1. CLI/TUI/Android の管理クライアントが、実行したい R2 の `operation`・`target`・本文の `args_sha256` を管理プレーンの `owner-challenge` 操作で送り、challenge を発行してもらう。
+2. ノードは challenge を DB へ保存し、canonical statement を返す。
+3. 所有者は statement を SSH 鍵などで署名する。署名の前に、CLI/TUI/Android が操作内容を表示して確認を取る。
+4. R2 要求（管理フレームの `challenge` と `signature` フィールド）をノードが検証・消費してから操作本体を実行する。challenge 消費と `authorized` 監査は同じ認可 transaction で確定し、操作本体が複数 transaction にまたがる場合や途中失敗しても消費済み challenge は再実行に使えない。
 
-```text
-POST /app/v1/owner-challenge
-{"operation":"change-grants","target":"<app_id>","args_sha256":"<hex>","session":"<hex>"}
--> {"challenge":"<hex>","statement":"<hex>","expires_at":1234567890}
-```
-
-```text
-POST /app/v1/change-grants
-X-Harmion-Owner-Challenge: <hex>
-X-Harmion-Owner-Signature: base64url(<SSHSIG PEM>)
-<通常の本文>
-```
+管理プレーンの要求フレームは `op`・base64url の `body`・任意の `challenge`・`signature` フィールドを持つ。challenge 発行は `op="owner-challenge"`、R2 操作は同じ `op` の要求フレームに challenge と SSHSIG 署名を付ける。旧 `/app/v1/owner-challenge`・`X-Harmion-Owner-*` HTTP ヘッダー経路は削除した。
 
 ノードが検査するもの:
 
@@ -218,7 +206,7 @@ issued_at=<i64>\n
 expires_at=<i64>\n
 ```
 
-`target`は操作対象（grant変更ならapp ID、退役ならnode ID）。対象がない操作は`-`。`session`はWebなら管理UIセッション、CLIならadmin app ID。署名後に本文を差し替えると、`args_sha256`の再計算で落ちる。ノードは`target`・`session`を本文から再導出しないので、両者は監査と表示のための値であり、認可の根拠ではない（NA-4）。認可は署名と、challengeを発行したadmin appの同一性で決まる。
+`target`は操作対象（grant変更ならapp ID、退役ならnode ID）。対象がない操作は`-`。`session`は監査相関用の任意値で、現行の CLI/TUI/Android 管理プレーンは通常 `-` を使う。署名後に本文を差し替えると、`args_sha256`の再計算で落ちる。ノードは`target`・`session`を本文から再導出しないので、両者は監査と表示のための値であり、認可の根拠ではない（NA-4）。認可は署名と、challengeを発行した管理プレーン接続（所有者プリンシパル）の同一性で決まる。
 
 #### 4.8.2 第一候補: SSH署名（SSHSIG）
 
@@ -304,19 +292,19 @@ ssh-keygen -Y verify -f allowed_signers -I owner -n harmion-owner -s statement.s
 
 #### 4.8.7 enrollment、失効、回復
 
-- 最初のenrollmentは**offlineのhost専用コマンド**で行う。daemonを停止し、`harmiond owner-enroll --ssh-key ~/.ssh/id_ed25519.pub`がDBを直接開いて公開鍵とfingerprintを保存し、`enforce=1`にする。最初のenrollmentを通常のApp APIに置かない。これにより、`admin.secret`だけを盗んだ相手はノードAPIから所有者鍵を登録できない。
-- 2つ目以降のenrollmentはonlineの`owner-enroll`で行い、既存credentialのassertionを必須にする。盗まれた`admin.secret`だけでは攻撃者の鍵を追加できない。
+- 最初のenrollmentは**offlineのhost専用コマンド**で行う。daemonを停止し、`harmiond owner-enroll --ssh-key ~/.ssh/id_ed25519.pub`がDBを直接開いて公開鍵とfingerprintを保存し、`enforce=1`にする。最初のenrollmentを通常のApp APIに置かない。`admin.secret` は廃止済みで、旧ノードでも起動時に削除される。Android はアプリ内の in-process 管理プレーンから credential が0件のときだけ初回登録できる。
+- 2つ目以降のenrollmentは管理プレーンの `owner-enroll` で行い、既存credentialのassertionを必須にする。App API からは所有者鍵を登録・追加できない。
 - 回復コードを最初のenrollmentで一度だけ表示し、hashだけをノードに保存する。`owner recover`はコード + TTYで全credentialを失効し、新しい鍵を登録する。コードはオフライン保管とする。
 - `owner revoke`は既存assertionを必要とする。最後のcredentialの失効は、回復コードがある場合だけ許可する。ロックアウトを避ける。
 - 複数credential（ノートPC、FIDO2、バックアップ）を許す。既定は1-of-N。thresholdは将来。
-- `enforce=1`後の`admin.secret`はR0/R1とchallenge発行だけに使える。R2はassertion必須。`admin.secret`のOS鍵保管への移動は別の改善として扱う。
+- 管理プレーン接続は OS/SSH で認証されるが、`enforce=1` の R2 は challenge への所有者 SSH 署名がなくては実行できない。
 - offline enrollmentはOSユーザーのローカルアクセスを信頼する。同一ユーザーのマルウェアは、この段階でも防がない。
 
 #### 4.8.8 何を防ぎ、何を防がないか
 
 防ぐ:
 
-- `admin.secret`やセッションの窃取だけでのR2。
+- 漏洩した App API 資格情報や管理プレーンの接続だけでの R2。
 - 署名のreplay、別ノード・別クラスタへの流用、操作・本文の差し替え、失効鍵の使用、期限切れchallengeの使用。
 
 防がない:
@@ -347,16 +335,16 @@ ssh-keygen -Y verify -f allowed_signers -I owner -n harmion-owner -s statement.s
 | `harmiond owner-enroll`（offline） | host専用 | 最初のcredentialを登録し、`enforce=1`にする。daemon停止中に実行 |
 | `owner-status` | R0 | credential一覧、enforce、回復コードの有無、直近の監査 |
 | `owner-challenge` | R0 | R2用のchallengeとstatementを発行。レート制限する |
-| `owner-enroll` | R2 | 2つ目以降のcredential追加。既存assertion必須 |
+| `owner-enroll` | 管理 | credential が0件なら管理プレーン経由の初回登録、2つ目以降は既存 assertion 必須（R2） |
 | `owner-revoke` | R2 | 既存assertion必須。最後のcredentialは回復コード必須 |
-| `owner-recover` | R2 | 回復コード + TTY |
+| `owner-recover` | 管理 | 回復コード + 端末確認（所有者 assertion は使わない） |
 | `owner-rotate-recovery` | R2 | 既存assertionで回復コードを再発行。旧コードは即時失効 |
 | `owner-enforce` | R2 | enforceの切り替え。既存assertion必須。全credentialを失った場合は`owner-recover`を使う |
 
-- schema migrationでは空テーブルを作り、既存ノードは`enforce=0`のまま動かす。所有者がofflineで最初のcredentialを登録した時点で`enforce=1`にする。
-- R2の検証とchallenge消費は、操作を実行する前のtransactionで行う。操作が失敗してもchallengeは消費済みで、再実行には新しい承認が必要になる。
-- `export`のように複数transactionにまたがる操作は、最初の認可transactionで消費する。途中失敗でchallengeが消費されたままになるのは許容する。
-- SSHSIGはHTTPヘッダーに載せる（base64url）。WebAuthnを追加するときはassertionが大きくなるため、JSON本文のenvelopeを併用する。
+- 新規ノードは最初の credential を登録するまで所有者操作を要求できない。offline / 管理プレーンの初回登録で `enforce=1` にする。
+- R2 の検証と challenge 消費は、操作を実行する前の認可 transaction で行う。操作が失敗しても challenge は消費済みで、再実行には新しい承認が必要になる（理由は §4.3.1）。
+- `export` のように複数 transaction・長いストリームにまたがる操作は、認可 transaction で消費する。途中失敗やキャンセルで challenge が消費されたままになるのは許容する。
+- SSHSIGは管理プレーンフレームの `signature` フィールドに base64url で載せる。WebAuthn を追加するときは assertion が大きくなるため、JSON 本文の envelope を併用する。
 
 ### 4.9 将来の拡張
 
@@ -367,43 +355,40 @@ ssh-keygen -Y verify -f allowed_signers -I owner -n harmion-owner -s statement.s
 
 ## 5. 実装順
 
-1. **R2の分類と端末承認**（管理サーバー、TTY/stdio/deny、fail closed、同時1件） — 実装済み（R56）。
-2. **ノード検証のSSH assertion**（`owner_credentials`/`owner_challenges`/`owner_policy`/`owner_audit`、`owner-challenge`、R2ヘッダー検証、offlineの`owner-enroll`、onlineの追加enroll/revoke/recover、`ssh-keygen -Y verify`、単体テスト） — 実装済み（R56）。
-3. **監査の表示と検証**（hash chain、`owner-status`の監査表示）。UIの専用画面と外部エクスポートは未実装。
-4. **セッション期限**（アイドル10分、絶対30分）は実装済み。`admin.secret`の二段階ローテーションは未実装。
-5. **WebAuthn/Passkeyのスパイク**（localhost origin、CA、ブラウザ互換性、ノード検証） — 未着手。
-6. **GPG/OS鍵保管/TPM**は、SSHで不足する具体的な要求が出たときだけ。
-7. クラスタのowner attestationは、遠隔管理・複数管理者の具体的な要求が出たときだけ。
+1. **管理プレーンの R2 分類と操作確認**（UDS/SSH/Android in-process、CLI/TUI の確認、fail closed） — 実装済み。旧管理サーバーの TTY/stdio/deny、ブラウザセッション、admin.secret は廃止。
+2. **ノード検証の SSH assertion**（`owner_credentials`/`owner_challenges`/`owner_policy`/`owner_audit`、管理プレーンの `owner-challenge` と challenge/signature フィールド、offline の `owner-enroll`、管理プレーンの追加 enroll/revoke/recover/enforce、`ssh-keygen -Y verify`、単体テスト） — 実装済み。
+3. **監査の表示と検証**（hash chain、`owner-status`、TUI 所有者画面の監査一覧と詳細）。外部エクスポートは未実装。
+4. **管理プレーンのトランスポート**（UDS peer credential、SSH stdio、Android in-process） — 実装済み。ブラウザセッションは削除済み。
+5. **WebAuthn/Passkey のスパイク**（localhost origin、CA、ブラウザ互換性、ノード検証） — 管理 Web 廃止のため現行の前提から外れ、実施しない。
+6. **GPG/OS 鍵保管/TPM**は、SSH で不足する具体的な要求が出たときだけ。
+7. クラスタの owner attestation は、遠隔管理・複数管理者の具体的な要求が出たときだけ。
 
 ## 6. 受け入れテスト
 
 実装済みのテスト:
 
-- `crates/store-sqlite/tests/owner.rs`: 正しいSSH署名で成功、同一challengeの再利用拒否、別bodyへの流用拒否、statusのenforce/監査、recovery codeの置換と旧code拒否。
-- `crates/net-native/tests/owner_https.rs`: `enforce=1`でassertionなしのR2が403、正しい鍵のonline enroll成功、未登録鍵の署名が403。
-- 実プロセス: `harmiond init`→`owner-enroll`→`run`→`owner-status`、PTY上のCLI `owner-enroll`（端末承認→SSHSIG→ノード検証→credential追加）。
+- `crates/store-sqlite/tests/owner.rs`: 正しい SSH 署名で成功、同一 challenge の再利用拒否、別 body への流用拒否、status の enforce/監査、recovery code の置換と旧 code 拒否。
+- `crates/net-native/tests/management_auth.rs`: 初回 enrollment は credential 0 件のときだけ、R2 は所有者署名必須、challenge 単回消費、`owner-enroll` 追加は既存 assertion 必須。
+- `crates/runtime/tests/lifecycle.rs`: `admin.secret` を作らない新規ノード、旧 `admin.secret` と admin app の移行時の削除・失効、通常アプリ/Content/所有者/監査の保持、再起動の冪等性、不正な `admin.secret` パスでの起動拒否。
+- `crates/net-native/tests/management_protocol.rs`: 管理プロトコルの購読イベント、進捗フレーム、実行中 export のキャンセルと対象不明の false 応答。
+- 実プロセス: `harmiond init`→`owner-enroll`→`run`→`owner-status`、PTY 上の CLI `connect-approve`・`owner-enroll`・`export`（確認→SSHSIG→ノード検証→監査）、TUI の承認と全画面、Linux 実ノード E2E と本番コピーでの移行 E2E。
 
 残りの確認項目:
 
-- R2をセッションだけで直接呼ぶと403で、DBが変化しない。
-- 端末で拒否すると403で、DBが変化しない。
-- 承認待ちの間に別のR2を送ると429。
-- TTYなしの既定でR2が拒否される。`--approval=stdio`では監督下の入力だけが承認になる。
-- 承認要約に制御文字・過大な文字列が混入しない。
-- 別のnamespace、別のoperation/target、別のcluster/node、期限切れchallengeを拒否する。
-- FIDO2 `sk-ssh-ed25519@openssh.com`の公開鍵を実機で検証できる。
-- 既存の`design_checks/admin_process.py`が`--approval=stdio`で通る（Nix dev shellで成功済み）。
+- TTY がない既定で R2 が拒否されること。
+- 端末で拒否すると DB が変化しないこと。
+- 別 namespace、別 operation/target、別 cluster/node、期限切れ challenge を拒否すること。
+- FIDO2 `sk-ssh-ed25519@openssh.com` の公開鍵を実機で検証すること。
+- 管理プレーンのキャンセルで実行中 export が停止すること（プロトコルテスト済み）、R2 認可後の操作失敗で challenge が再利用できないこと。
 
 ## 7. 未決事項
 
-- 削除・復元をR2に上げるか。
-- 監査の外部エクスポート形式（JSON Lines、Exportへの同梱など）。
-- `--approval=stdio`の許容範囲（テスト専用にするか、監督下の自動化に使うか）。
-- 既定の署名手段をソフトウェアSSH鍵にするか、FIDO2/PIVを必須にするか。
+- 削除・復元を R2 に上げるか。
+- 監査の外部エクスポート形式（JSON Lines、Export への同梱など）。
+- 既定の署名手段をソフトウェア SSH 鍵にするか、FIDO2/PIV を必須にするか。
 - 回復コードと2つ目のバックアップ鍵のどちらを既定にするか。
-- offlineの`owner-enroll`のUX（`harmiond owner-enroll`か`harmion owner enroll --offline`か）。
-- 全credentialと回復コードを失った場合のbreak-glass（バックアップ復元か、offline resetか）。
-- `admin.secret`のOS鍵保管への移動をどこまでやるか。
+- offline の `owner-enroll` の UX（`harmiond owner-enroll` か `harmion owner enroll --offline` か）。
+- 全 credential と回復コードを失った場合の break-glass（バックアップ復元か、offline reset か）。
 - WebAuthn/Passkeyを将来の段階に入れるか、SSHだけで足りるか。
 - ノード鍵とバックアップの暗号化を、所有者認証と同じ時期に扱うか。
 - Workerの遠隔管理を将来追加する場合の認証（今回の対象外）。

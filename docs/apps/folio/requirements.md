@@ -597,14 +597,14 @@ flowchart LR
     NV -->|"LSP（stdio）"| LSP["wiki-lsp（Rust）"]
     LSP -->|"IPC"| Server
     Server --> Core["wiki-core（構文・リンク・文書ブロック）"]
-    Server -->|"App API（HTTPS・証明書固定）"| Node["Harmion ノード"]
+    Server -->|"App API（HTTP over UDS）"| Node["Harmion ノード"]
     Server -->|"provider WebSocket"| Node
     Server --> Cache["ローカルキャッシュ（SQLite）"]
     Node --> Provider["Interpreter provider（別アプリ）"]
 ```
 
 - `wiki-core`（Rust）: スキーマ、Markdown 解析、リンク・埋め込みの解決、文書ブロックの解析、スニペット抽出、query 変換、リンク索引。UI・通信・保存に依存しない。
-- `wiki-server`（Rust）: App API クライアント、資格情報、IPC、購読、Interpreter 呼び出し、キャッシュ、索引、自身の provider ループ。**トークンを持つのはここだけ**。
+- `wiki-server`（Rust）: App API クライアント、資格情報、IPC、購読、Interpreter 呼び出し、キャッシュ、索引、自身の provider ループ。**トークンを持つのはここだけ**。ローカルノードへの App API は HTTP over UDS を使う（Android SDK アプリのデータプレーンだけは暫定 pinned loopback HTTPS）。
 - `wiki-gui`（AntiWebUI）: 1プロセス複数ウィンドウのシェル。本文エディタ（W-11）、タブ、パレット、ホーム、本文下のリンク・2-hop、埋め込み表示、競合の表示、設定。画面分割は持たず、タイル型 WM に委ねる。
 - `wiki.nvim`（Lua）: バッファ、コマンド、extmark、保存。薄いクライアント。
 - `wiki-lsp`（Rust）: stdio の LSP サーバー。`wiki-core` を再利用し、`wiki-server` の IPC から索引・リンク解決・バックリンクを引く。保存はせず、診断とナビゲーションに限定する。トークンを持たない。

@@ -27,6 +27,12 @@ internal object HarmionNative {
 
     external fun encodeBatch(requests: String): String
 
+    external fun encodeSaveRequest(request: String): String
+
+    external fun encodeQueryRequest(condition: String, limit: Int): String
+
+    external fun encodeQueryNextRequest(cursor: String, limit: Int): String
+
     external fun save(handle: Long, request: String): String
 
     external fun get(handle: Long, content: String): String

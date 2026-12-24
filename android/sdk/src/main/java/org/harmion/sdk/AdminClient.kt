@@ -9,15 +9,28 @@ import org.json.JSONObject
 /**
  * Owner-side client for the embedded node.
  *
- * Management operations run through the node's in-process management plane
- * (`ownerInvoke`), not through the App API or a management credential. Content
- * browsing and saves that the management UI shares with the app data path use
- * the pinned SDK client handle.
+ * Every operation runs through the node's in-process management plane
+ * (`ownerInvoke`), not through the App API or a credential. Connection data is
+ * kept only to open an unauthenticated client handle for `connectStatus`.
  */
 class HarmionAdminClient private constructor(
-    private val handle: Long,
+    private val connection: NodeConnection,
     private val ownerInvoke: (operation: String, body: ByteArray, challengeHex: String, signaturePem: String) -> JSONObject,
 ) : AutoCloseable {
+    private val connectionLock = Any()
+    private var handle: Long = 0L
+
+    private fun connectionHandle(): Long =
+        synchronized(connectionLock) {
+            if (handle == 0L) {
+                handle =
+                    nativeReply(HarmionNative.anonymous(connection.discoveryJson())) {
+                        it.getLong("handle")
+                    }
+            }
+            handle
+        }
+
     fun call(operation: String, body: ByteArray = ByteArray(0)): JSONObject =
         ownerInvoke(operation, body, "", "")
 
@@ -42,11 +55,12 @@ class HarmionAdminClient private constructor(
     fun ownerStatus(): JSONObject = call("owner-status")
 
     /**
-     * Public connection status (no management credential). The request secret
-     * authorizes the query; use it from host services validating app approval.
+     * Public connection status through an unauthenticated client handle. The
+     * request secret authorizes the query; use it from host services validating
+     * app approval.
      */
     fun connectStatus(request: JSONObject): JSONObject =
-        nativeReply(HarmionNative.connectStatus(handle, request.toString())) {
+        nativeReply(HarmionNative.connectStatus(connectionHandle(), request.toString())) {
             it.getJSONObject("response")
         }
 
@@ -82,7 +96,7 @@ class HarmionAdminClient private constructor(
 
     /** Conflict view for one content. */
     fun conflicts(contentHex: String): JSONObject =
-        nativeReply(HarmionNative.conflicts(handle, contentHex)) { it.getJSONObject("response") }
+        call("conflicts", decodeId(contentHex, "content id"))
 
     /** Management conflict view (Manage token) required for three-way merge. */
     fun inspect(contentHex: String): JSONObject {
@@ -108,12 +122,16 @@ class HarmionAdminClient private constructor(
     ): JSONObject =
         call("merge-plan", mergeRequest(contentHex, tokenHex, leftHex, rightHex, baseHex))
 
-    fun query(conditionJson: String, limit: Int = 32): JSONObject =
-        nativeReply(HarmionNative.query(handle, conditionJson, limit)) { it }
+    fun query(conditionJson: String, limit: Int = 32): JSONObject {
+        val condition = encodeQueryRequest(conditionJson, limit)
+        return call("query", condition)
+    }
 
     /** Continues a fixed query snapshot. Cursors expire five minutes after the start. */
-    fun queryNext(cursor: String, limit: Int = 32): JSONObject =
-        nativeReply(HarmionNative.queryNext(handle, cursor, limit)) { it }
+    fun queryNext(cursor: String, limit: Int = 32): JSONObject {
+        val next = encodeQueryNextRequest(cursor, limit)
+        return call("query", next)
+    }
 
     fun select(contentHex: String, tokenHex: String, selections: JSONArray): JSONObject =
         saveSpec(contentHex, JSONObject().put("type", "select").put("token", tokenHex).put("selections", selections))
@@ -137,10 +155,22 @@ class HarmionAdminClient private constructor(
                 .put("request_id", Requests.randomIdHex())
                 .put("content_id", contentHex)
                 .put("command", command)
-        return nativeReply(HarmionNative.save(handle, request.toString())) {
-            it.getJSONObject("response")
-        }
+        val bytes =
+            nativeReply(HarmionNative.encodeSaveRequest(request.toString())) {
+                it.getString("hex").hexToBytes()
+            }
+        return call("save", bytes)
     }
+
+    private fun encodeQueryRequest(conditionJson: String, limit: Int): ByteArray =
+        nativeReply(HarmionNative.encodeQueryRequest(conditionJson, limit)) {
+            it.getString("hex").hexToBytes()
+        }
+
+    private fun encodeQueryNextRequest(cursor: String, limit: Int): ByteArray =
+        nativeReply(HarmionNative.encodeQueryNextRequest(cursor, limit)) {
+            it.getString("hex").hexToBytes()
+        }
 
     fun metrics(): JSONObject = call("metrics")
 
@@ -165,21 +195,20 @@ class HarmionAdminClient private constructor(
         call("provision-manifest", registrationJson)
 
     override fun close() {
-        runCatching { HarmionNative.close(handle) }
+        val current =
+            synchronized(connectionLock) {
+                val current = handle
+                handle = 0L
+                current
+            }
+        if (current != 0L) runCatching { HarmionNative.close(current) }
     }
 
     companion object {
         fun connect(
             connection: NodeConnection,
-            credentialHex: String,
             ownerInvoke: (operation: String, body: ByteArray, challengeHex: String, signaturePem: String) -> JSONObject,
-        ): HarmionAdminClient {
-            val handle =
-                nativeReply(HarmionNative.connect(connection.discoveryJson(), credentialHex)) {
-                    it.getLong("handle")
-                }
-            return HarmionAdminClient(handle, ownerInvoke)
-        }
+        ): HarmionAdminClient = HarmionAdminClient(connection, ownerInvoke)
     }
 }
 

@@ -4,7 +4,6 @@ pub(super) async fn capture(
     args: QArgs,
     node: Option<String>,
     token_file: Option<PathBuf>,
-    owner: bool,
     output: Output,
 ) -> Result<()> {
     let raw = match args.text {
@@ -21,7 +20,7 @@ pub(super) async fn capture(
     let pending = PendingCapture::new(body, args.reply_to)?;
     let spool = Spool::open()?;
     let path = spool.save(&pending)?;
-    let client = match open_client(node, token_file, owner).await {
+    let client = match open_client(node, token_file).await {
         Ok(client) => client,
         Err(error) => {
             eprintln!(

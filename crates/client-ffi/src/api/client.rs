@@ -97,7 +97,7 @@ pub fn close(handle: u64) -> String {
     }
 }
 
-/// Escape hatch for admin operations that are not wrapped individually. The
+/// Escape hatch for App API operations that are not wrapped individually. The
 /// body is raw canonical bytes; the response is JSON.
 pub fn call_raw(handle: u64, operation: &str, body_hex: &str) -> String {
     let body = match unhex_bytes(body_hex, 1024 * 1024) {

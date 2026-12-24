@@ -40,10 +40,10 @@ fn read(path: &str, max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The recovery code is a break-glass secret; never require it on argv and do
-/// not read it from a group/other-accessible or symlinked file. The permission
-/// check runs on the opened descriptor, so a swap between the check and the
-/// read cannot substitute another file.
+/// Read a break-glass secret (a recovery code or an App API access token). Never
+/// require it on argv and do not read it from a group/other-accessible or
+/// symlinked file. The permission check runs on the opened descriptor, so a
+/// swap between the check and the read cannot substitute another file.
 #[cfg(unix)]
 fn read_owner_only_file(path: &str, max: usize) -> Result<Vec<u8>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -56,12 +56,12 @@ fn read_owner_only_file(path: &str, max: usize) -> Result<Vec<u8>> {
         || metadata.permissions().mode() & 0o077 != 0
         || metadata.nlink() != 1
     {
-        return Err("recovery code file must be a 0600 regular file".into());
+        return Err("secret file must be a 0600 regular file".into());
     }
     let mut bytes = Vec::new();
     file.take(max as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > max {
-        return Err("recovery code file exceeds limit".into());
+        return Err("secret file exceeds limit".into());
     }
     Ok(bytes)
 }
@@ -236,7 +236,7 @@ fn write_protected(path: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 async fn save(
-    client: &Client,
+    client: &ManagementClient,
     content_id: ContentId,
     command: Command,
     path: &str,
@@ -324,9 +324,28 @@ impl OwnerCli {
     }
 }
 
-fn require_app(app: &Option<Client>) -> Result<&Client> {
-    app.as_ref()
-        .ok_or_else(|| "--ssh supports management operations only".into())
+/// App-only interpreter commands need an explicit App API token. They never
+/// fall back to a node-internal credential, and are local-only.
+fn app_client(cli: &Cli, directory: Option<&Path>) -> Result<Client> {
+    if cli.ssh.is_some() {
+        return Err(
+            "interpreter app commands are local only; --ssh supports management operations only"
+                .into(),
+        );
+    }
+    let path = cli.app_token_file.as_deref().ok_or(
+        "interpreter app commands require --app-token-file FILE (owner-only 0600 hex App API access token)",
+    )?;
+    let directory = directory.ok_or("node directory is unavailable")?;
+    let token = String::from_utf8(read_owner_only_file(path, 128)?)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("app token file is empty".into());
+    }
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("app token file must contain a 64-character hex access token".into());
+    }
+    Ok(Client::from_directory_with_token(directory, token)?)
 }
 
 fn confirm(summary: &str) -> Result<()> {
@@ -345,6 +364,22 @@ fn confirm(summary: &str) -> Result<()> {
 }
 
 async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Value> {
+    if cli.ssh.is_some() && cli.app_token_file.is_some() {
+        return Err("--app-token-file is local only and cannot be combined with --ssh".into());
+    }
+    // Validate app-only commands before contacting the management plane, so a
+    // missing token or `--ssh` is reported directly instead of as a connection
+    // error.
+    let app = if matches!(
+        &cli.command,
+        CliCommand::InterpreterRegister { .. }
+            | CliCommand::InterpreterCall { .. }
+            | CliCommand::InterpreterCancel { .. }
+    ) {
+        Some(app_client(cli, directory)?)
+    } else {
+        None
+    };
     let management = match &cli.ssh {
         Some(host) => ManagementClient::ssh(
             host.clone(),
@@ -353,10 +388,6 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
         None => {
             ManagementClient::from_directory(directory.ok_or("node directory is unavailable")?)?
         }
-    };
-    let app = match (&cli.ssh, directory) {
-        (None, Some(directory)) => Some(Client::from_directory(directory)?),
-        _ => None,
     };
     let owner = OwnerCli::new(&management, cli.owner_key.as_deref()).await?;
     let command = cli.command.operation();
@@ -447,9 +478,10 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
                 path,
                 interpreter::MAX_REGISTRATION_BYTES,
             )?)?;
-            Ok(require_app(&app)?
-                .interpreter_register(&registration)
-                .await?)
+            let app = app
+                .as_ref()
+                .ok_or("interpreter app command is missing its app client")?;
+            Ok(app.interpreter_register(&registration).await?)
         }
         CliCommand::InterpreterApprove { id, replace } => {
             let provider = ProviderId(unhex(id)?);
@@ -472,11 +504,17 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
                 request,
                 interpreter::MAX_CALL_REQUEST_BYTES,
             )?)?;
-            Ok(require_app(&app)?.interpreter_call(&request).await?)
+            let app = app
+                .as_ref()
+                .ok_or("interpreter app command is missing its app client")?;
+            Ok(app.interpreter_call(&request).await?)
         }
-        CliCommand::InterpreterCancel { id } => Ok(require_app(&app)?
-            .interpreter_cancel(InvocationId(unhex(id)?))
-            .await?),
+        CliCommand::InterpreterCancel { id } => {
+            let app = app
+                .as_ref()
+                .ok_or("interpreter app command is missing its app client")?;
+            Ok(app.interpreter_cancel(InvocationId(unhex(id)?)).await?)
+        }
         CliCommand::ProvisionManifest { peer, out } => {
             let body = peer_registration(peer)?;
             let summary = file_approval_summary(command, peer, &body);
@@ -565,7 +603,7 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
         CliCommand::Save { path } => {
             let bytes = read(path, MAX_RECORD_BYTES)?;
             decode_save_request(&bytes)?;
-            Ok(require_app(&app)?.call("save", &bytes).await?)
+            Ok(management.call("save", &bytes).await?)
         }
         CliCommand::Create {
             source,
@@ -577,7 +615,7 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
                 fields.insert(Field::Kind(kind.clone()), Value::Kind(true));
             }
             save(
-                require_app(&app)?,
+                &management,
                 ContentId(random_id()?),
                 Command::Create { fields },
                 request_file,
@@ -603,13 +641,7 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
             } else {
                 Command::Restore { token, fields }
             };
-            save(
-                require_app(&app)?,
-                ContentId(unhex(id)?),
-                command,
-                request_file,
-            )
-            .await
+            save(&management, ContentId(unhex(id)?), command, request_file).await
         }
         CliCommand::Delete {
             id,
@@ -627,13 +659,7 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
             } else {
                 Command::Keep { token }
             };
-            save(
-                require_app(&app)?,
-                ContentId(unhex(id)?),
-                command,
-                request_file,
-            )
-            .await
+            save(&management, ContentId(unhex(id)?), command, request_file).await
         }
         CliCommand::Resolve {
             id,
@@ -651,13 +677,7 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
                 token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
                 changes: [(Field::Body, Change { value, replaces })].into(),
             };
-            save(
-                require_app(&app)?,
-                ContentId(unhex(id)?),
-                command,
-                request_file,
-            )
-            .await
+            save(&management, ContentId(unhex(id)?), command, request_file).await
         }
         CliCommand::Select {
             id,
@@ -673,13 +693,7 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
                 token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
                 selections,
             };
-            save(
-                require_app(&app)?,
-                ContentId(unhex(id)?),
-                command,
-                request_file,
-            )
-            .await
+            save(&management, ContentId(unhex(id)?), command, request_file).await
         }
         CliCommand::Tui { .. } => unreachable!("TUI is handled before execute"),
         CliCommand::MergeBase {
@@ -887,6 +901,19 @@ mod tests {
             "a second link to the file is refused"
         );
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn interpreter_app_commands_require_an_explicit_local_token_file() {
+        let cli = Cli::try_parse_from(["harmion", "interpreter-call", "call.json"]).unwrap();
+        let error = app_client(&cli, None).err().unwrap().to_string();
+        assert!(error.contains("--app-token-file"), "{error}");
+
+        let cli =
+            Cli::try_parse_from(["harmion", "--ssh", "host", "interpreter-call", "call.json"])
+                .unwrap();
+        let error = app_client(&cli, None).err().unwrap().to_string();
+        assert!(error.contains("--ssh"), "{error}");
     }
 
     #[cfg(unix)]

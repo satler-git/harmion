@@ -20,7 +20,7 @@ use harmion_net_native::{
     NativeTransport, SharedStore, SystemHost, app, iroh_peer, peer, recovery, sync,
 };
 use harmion_node::{
-    application::Host,
+    application::{self, Host},
     membership_state::{self, MembershipSigner},
     storage::Store,
 };
@@ -161,6 +161,20 @@ impl NodeRuntime {
             directory.path().join(crate::config::DATABASE_FILE),
             identity,
         )?);
+        // Legacy bootstrap-admin migration. A node written by an older build
+        // may still have `admin.secret` and an App API row carrying the retired
+        // management grants. Remove the file safely and revoke those app
+        // credentials in one transaction before any listener can accept them.
+        // Both steps are idempotent; unsafe files or storage errors fail closed
+        // by refusing startup.
+        storage::remove_legacy_admin_secret(&directory)?;
+        let revoked_legacy = store.run(application::revoke_legacy_admin_apps).await?;
+        if revoked_legacy > 0 {
+            tracing::warn!(
+                revoked = revoked_legacy,
+                "revoked legacy bootstrap admin App API credentials"
+            );
+        }
         enum AppBinding {
             Unix(tokio::net::UnixListener, PathBuf),
             Tls(TcpListener, String),
@@ -777,11 +791,10 @@ impl NodeRuntime {
                 harmion_node::Error::InvalidRequest,
             ));
         }
-        if management::requires_owner_assertion(operation) {
-            management::authorize(&self.store, operation, &body, challenge, signature.clone())
+        let owner_authorized =
+            management::preauthorize(&self.store, operation, &body, challenge, signature.clone())
                 .await?;
-        }
-        management::dispatch(&self.management, operation, body, challenge, signature).await
+        management::dispatch(&self.management, operation, body, owner_authorized).await
     }
 
     /// Enrolls the first owner credential through the running store.

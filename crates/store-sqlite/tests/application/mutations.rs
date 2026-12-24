@@ -4,7 +4,7 @@ use super::*;
 fn bootstrap_is_one_time_and_only_verifiers_are_stored() {
     let mut t = Test::new();
     assert!(matches!(
-        app::bootstrap_admin(&mut t.store, &mut t.host, 10_000),
+        app::seed_test_app(&mut t.store, &mut t.host, 10_000),
         Err(Error::AlreadyBootstrapped)
     ));
     let (id, credential) = t.issue(read_write());
@@ -31,6 +31,51 @@ fn bootstrap_is_one_time_and_only_verifiers_are_stored() {
         ),
         Err(Error::Unauthenticated)
     ));
+}
+
+#[test]
+fn legacy_admin_migration_revokes_admin_apps_and_preserves_ordinary_apps_and_data() {
+    let mut t = Test::new();
+    let admin = t.admin.clone();
+    let admin_id = t
+        .store
+        .transaction(|tx| Ok(tx.app_by_verifier(admin.verifier())?.map(|app| app.id)))
+        .unwrap()
+        .unwrap();
+    let first = t.create();
+    let body_before = t.snapshot();
+    let (ordinary_id, ordinary) = t.issue(read_write());
+
+    assert_eq!(app::revoke_legacy_admin_apps(&mut t.store).unwrap(), 1);
+    // The retired admin credential no longer authenticates.
+    assert!(matches!(
+        app::get(&mut t.store, &mut t.host, &admin, content()),
+        Err(Error::Unauthenticated)
+    ));
+    let stored = t
+        .store
+        .transaction(|tx| tx.app_by_id(admin_id))
+        .unwrap()
+        .unwrap();
+    assert!(stored.revoked);
+    assert_eq!(stored.grants, Grants::default());
+    // An ordinary app and the Content log are untouched.
+    let stored_ordinary = t
+        .store
+        .transaction(|tx| tx.app_by_id(ordinary_id))
+        .unwrap()
+        .unwrap();
+    assert!(!stored_ordinary.revoked);
+    assert_eq!(stored_ordinary.grants, read_write());
+    assert_eq!(t.get(&ordinary).content.body, "base");
+    assert_eq!(t.snapshot(), body_before);
+    assert_eq!(
+        t.store.transaction(|tx| Ok(tx.entries()?.len())).unwrap(),
+        1
+    );
+    assert_eq!(first.update_id, t.snapshot().fields[&Field::Body].selected);
+    // Repeated runs are idempotent.
+    assert_eq!(app::revoke_legacy_admin_apps(&mut t.store).unwrap(), 0);
 }
 
 #[test]
@@ -796,8 +841,7 @@ fn synchronized_content_does_not_transfer_credentials_tokens_or_request_results(
         ..identity()
     };
     let mut remote = SqliteStore::open(t.path.join("remote.db"), remote_id).unwrap();
-    let (remote_app, remote_admin) =
-        app::bootstrap_admin(&mut remote, &mut t.host, 10_000).unwrap();
+    let (remote_app, remote_admin) = app::seed_test_app(&mut remote, &mut t.host, 10_000).unwrap();
     let page = t
         .store
         .transaction(|tx| {

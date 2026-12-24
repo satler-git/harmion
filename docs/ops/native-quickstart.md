@@ -1,10 +1,10 @@
 # native 複数ノード同期の実行
 
-状態: 手順（管理 Web・ブラウザ OAuth 部分は歴史的記録。現行は node-management.md）/ 対象: native（harmiond・harmion CLI/TUI）
-最終更新: 2026-12-19
+状態: 手順 / 対象: native（harmiond・harmion CLI/TUI）
+最終更新: 2026-12-24
 正となる実装: [apps/daemon](../../apps/daemon)、[apps/cli](../../apps/cli)
 
-Unix用のnative管理CLIで、署名付き参加・退役・却下証明をノード間で伝播する。Query/Subscribeと、任意で有効化するブラウザOAuthを提供する。Interpreterはnativeで登録・承認・Provider WebSocket・呼び出し仲介を実装する。Worker/DOはローカルworkerdで実装・検証し、2026-11-26にhub.satler.devへ初回デプロイ済み。CLIは所有者限定ファイルから接続先と管理資格情報を読み、証明書を固定したloopback HTTPSで操作する。
+Unix用のnative管理CLIで、署名付き参加・退役・却下証明をノード間で伝播する。Query/Subscribeはアプリ向け App API が提供し、管理プレーンの購読・進捗通知・キャンセルは CLI/TUI と管理プロトコルが扱う。ブラウザ OAuth・管理 Web・`admin.secret` は廃止した。Interpreterはnativeで登録・承認・Provider WebSocket・呼び出し仲介を実装する。Worker/DOはローカルworkerdで実装・検証し、2026-11-26にhub.satler.devへ初回デプロイ済み。CLI/TUI は OS 認証（UDS peer credential / 遠隔は SSH stdio ブリッジ）で管理プレーンへ接続し、通常アプリの App API はローカルでは HTTP over UDS を使う。
 
 ## 起動と参加
 
@@ -30,7 +30,7 @@ target/debug/harmiond run ./node-b
 
 自前リレーは`--relay-url https://relay.example.com`で選べる。設定はnode.jsonへ保存され、`relay_urls`に複数URLを指定することもできる。リレーだけを自前にしても標準ではDNS/Pkarr探索はn0を使う。`--discovery none`と明示的な`--relay-url`を併用すると公開探索を使わず、peer.json内のリレー経由でEndpoint IDへ接続する。この構成でリレーURL自体を変えた場合はpeer.jsonを更新して再承認する。iroh endpointのbind完了と、リレー接続・公開探索への反映完了は別であり、起動直後のsyncは未接続で失敗する場合がある。周期同期は再試行する。
 
-Appのloopback HTTPSは初回に空きポートを選び、以後同じポートで再起動する。`--app-listen IP:PORT`で変更可能。HTTPS Peerの検証経路は`--peer-transport https --peer-listen IP:PORT`で選ぶ。この経路だけはIP変更時に相手へ再登録が必要。既存node.jsonでuse_irohがない場合はHTTPSを維持する。承認済みNode IDの鍵を別方式の鍵へ差し替える操作は未実装で、切替後の再承認は拒否される。
+ローカル App API は runtime dir 配下の UDS（`connection.json` v2 の `socket`）で提供し、管理者が選ぶ listen ポートは持たない。HTTPS Peer の検証経路は `--peer-transport https --peer-listen IP:PORT` で選ぶ。この経路だけは IP 変更時に相手へ再登録が必要。既存 node.json で use_iroh がない場合は HTTPS を維持する。承認済み Node ID の鍵を別方式の鍵へ差し替える操作は未実装で、切替後の再承認は拒否される。Android SDK アプリのデータプレーンだけは別 UID 制約のため暫定 pinned loopback HTTPS を維持する。
 
 signed-HTTPSのPeerが所有者提供のprivate CA配下にいる場合は、そのCA証明書（DER）を`--signed-https-root /path/to/ca.der`で追加できる（繰り返し指定可）。WebPKIのchain・hostname・期限・server-auth検証は無効化されず、追加rootはtrust anchorとしてだけ使われる。通常のCloudflare公開証明書では不要。
 
@@ -44,7 +44,7 @@ target/debug/harmion --node ./node-a sync NODE_B_ID
 
 3台目以降も、有効な1台でapproveし、新端末でその端末へjoinする。同期すると他ノードも参加証明と接続情報を学習するため、全組合せの承認は不要。新しく参加したノードで次のノードを承認する前に、同期して自分の参加を確認する。最初の端末の常時起動は不要。
 
-`admin.secret`・`private-key.der`・`iroh.secret`は交換しない。管理資格情報は所有者bootstrap用で、OAuth access tokenではない。
+`private-key.der`・`iroh.secret` は交換しない。`admin.secret` は廃止済みで新規ノードは作らず、旧ノードは起動時に削除する。管理プレーンの資格情報は OS のチャネル認証（UDS / SSH）と所有者 SSH 鍵であり、OAuth access token ではない。
 
 起動時にSQLite DBを最新のschema（現在 v25）へ移行する。schema v17は所有者credential・challenge・監査テーブルを追加した。v21は refresh の再送猶予、v22は原本、v23は自己記述編集トークン、v25は検索索引を導入する。編集トークンとrequest receiptには作成時刻を付け、30日より古い行をdaemonが起動時と6時間ごとに回収する。方針導入前の行は削除しない。回収済みトークンでの保存はHTTP 410 `token_expired` を返すので、アプリは取得し直す。同期状態の新しい観測領域は空で作り、過去の同期成功を推測で補わない。既知署名identityのpinは、現に有効な参加者とtrust rootだけを移行時にseedし、鍵を検証できない旧 peer は unknown のまま残す。旧DBの検索索引と項目の版参照は保持している更新から作る。Subscribeの変更履歴には移行後の更新を記録する。schema v4以前から移行した旧クラスタでは、起点にする1台だけを所有者が選び、`run DIR --bootstrap-cluster-root true`で共通の初期信頼証明を作る。他ノードは新しいv3登録でapprove/joinし直す。無署名だった既存Peerを、署名検証鍵を確認せず自動的に他端末へ紹介しない。データ・アプリ資格情報・データcursorは維持する。署名HTTPS（登録v4）は[署名HTTPSのdraft](../../contracts/https-peer-v2-draft.md)を参照する。
 
@@ -57,7 +57,7 @@ target/debug/harmion --node ./node-a approve ./worker-registration.json
 target/debug/harmion --node ./node-a provision-manifest ./worker-registration.json --out manifest.json
 ```
 
-manifestは対象member、root anchor、root-firstのAdmission証明書列、Activeなcontactsを含む公開情報だけで、`admin.secret`は含まない。対象は先にapprove済みでActiveである必要がある。生成したJSONをWorkerの`/provision`へ`x-harmion-bootstrap`付きでPOSTし、以後は通常の`sync`で同期する。
+manifestは対象member、root anchor、root-firstのAdmission証明書列、Activeなcontactsを含む公開情報だけで、秘密情報は含まない。対象は先にapprove済みでActiveである必要がある。生成したJSONをWorkerの`/provision`へ`x-harmion-bootstrap`付きでPOSTし、以後は通常の`sync`で同期する。
 
 ```sh
 target/debug/harmion --node ./node-a sync WORKER_NODE_ID
@@ -186,7 +186,7 @@ target/debug/harmion --node ./recovery approve ./node-b/peer.json
 
 ## 所有者鍵を登録する
 
-所有者鍵は最初だけdaemon停止中に登録する。`admin.secret`だけを盗んだ相手がノードAPIから自分の鍵を登録できないようにするため、最初のenrollmentは通常のApp APIに置いていない。
+所有者鍵は最初だけdaemon停止中に登録する。最初の enrollment は通常の App API に置かず、ノードディレクトリロックを持つ host 専用コマンド（Android は in-process 管理プレーンの credential 0 件時）に限る。`admin.secret` は廃止済みで、旧ノードの起動時にも削除・失効される。
 
 ```sh
 target/debug/harmiond init ./node-a
@@ -195,7 +195,7 @@ target/debug/harmiond owner-enroll ./node-a --ssh-key ~/.ssh/id_ed25519.pub
 target/debug/harmiond run ./node-a
 ```
 
-`owner-enroll`はSSH公開鍵のfingerprintと一度だけ表示される回復コードを出力する。回復コードはオフラインで保管する。以降は`admin.secret`に加えて、R2（grant変更、参加・退役、接続・Provider承認、Export、OAuth認可）にSSH署名が必要になる。
+`owner-enroll` は SSH 公開鍵の fingerprint と一度だけ表示される回復コードを出力する。回復コードはオフラインで保管する。以降、R2（grant 変更、参加・退役、接続・Provider 承認、Export、OAuth 認可、所有者鍵・enforce）には管理プレーンの所有者確認と SSH 署名が必要になる。
 
 ```sh
 # 状態と直近の監査
@@ -212,7 +212,7 @@ target/debug/harmion --node ./node-a owner-recover \
   --recovery-code-file ~/.config/harmion/recovery-code ~/.ssh/new.pub
 ```
 
-管理アプリもR2に署名する。`--owner-key`または`HARMION_OWNER_SSH_KEY`を指定する。指定がない場合は`~/.ssh/id_ed25519.pub`を使う。
+CLI/TUI も R2 に署名する。`--owner-key` または `HARMION_OWNER_SSH_KEY` を指定する。指定がない場合は `~/.ssh/id_ed25519.pub` を使う。Android はアプリ内 UI と Keystore に包んだ所有者鍵で署名する。
 
 FIDO2の`sk-ssh-ed25519@openssh.com`、PIVカード、`ssh-add -c`を使うと、署名ごとのユーザー確認を得られる。パスフレーズをKeychainに入れただけのソフトウェア鍵は、agentがunlock中に無確認で署名できるため、per-useの確認にはならない。`ssh-keygen`が無いホストではR2を拒否する。
 
@@ -233,7 +233,7 @@ harmion identity                  # --node 省略時は main
 
 ## 管理 Web アプリ（廃止済み）
 
-`harmion-admin` / `apps/admin` と管理 Web UI は削除した。管理は `harmion tui` と管理 CLI（同じ管理プレーン、ローカルは UDS、遠隔は SSH stdio ブリッジ）に一本化する。旧管理画面の仕様は [node-management.md](../core/node-management.md) と [ops/admin.md](admin.md) の歴史的記録に残す。
+`harmion-admin` / `apps/admin` と管理 Web UI、ブラウザ OAuth、`admin.secret` は削除した。管理は `harmion tui` と管理 CLI（同じ管理プレーン、ローカルは UDS、遠隔は SSH stdio ブリッジ）に一本化する。TUI の Content 画面は `/` 検索、`e` 本文編集、`a` 属性/kind 編集、`c` 競合解決、`m` マージ、`d` 削除、`h` 保持、`u` 復元、`i` Content ID 指定復元を提供する。旧管理画面の仕様は [node-management.md](../core/node-management.md) と [ops/admin.md](admin.md) の歴史的記録に残す。ホストの旧残骸は [cleanup-legacy-admin.sh](../../scripts/cleanup-legacy-admin.sh) で整理できる。
 
 ## 古いノードバックアップからの復元
 
@@ -259,15 +259,16 @@ Interpreterはノード内の登録・承認・呼び出し仲介だけを行い
 
 1. Providerアプリは`provide`（と任意の`provide_names`）、呼び出し元アプリは`call`（と必要な`read`）を持つよう、所有者が`issue-app`または`change-grants`で付与する。`provide_names`は許可するProvider名だけを列挙し、空なら全名前を許可する。
 2. Providerアプリは`POST /app/v1/interpreter-register`へmanifestを送る。grantが名前を事前許可していれば`approved`、そうでなければ`pending`。
-3. 所有者が`harmion --node NODE_DIR interpreter-list`で確認し、必要なら`harmion --node NODE_DIR interpreter-approve PROVIDER_ID`で承認する。同名の承認済みProviderを置き換えるときだけ`--replace`を付ける。統合接続では手順1〜3が管理UIの「接続」承認にまとまる。
+3. 所有者が `harmion --node NODE_DIR interpreter-list` で確認し、必要なら `harmion --node NODE_DIR interpreter-approve PROVIDER_ID` で承認する。同名の承認済み Provider を置き換えるときだけ `--replace` を付ける。統合接続では手順1〜3が管理プレーン（TUI/CLI、Android は in-process）の接続承認にまとまる。
 4. ProviderはRust SDKの`ProviderClient::connect`で`/provider/v1/connect`へ接続し、`next()`で`interpreter.invoke`を受けて`succeed`/`fail`を返す。`next()`が`Closed`を返した後は`reconnect`または`reconnect_with_retry`で再接続できる。ノードは20秒ごとにPingを送る。ブラウザProvider用の`interpreter-ticket`/OAuth originは廃止した。
-5. 呼び出し元は`interpreter-call`へ、Provider名・明示入力・`get`/`query`で得たContent IDと編集トークン・timeoutを渡す。CLIでは次の形。
+5. 呼び出し元は`interpreter-call`へ、Provider名・明示入力・`get`/`query`で得たContent IDと編集トークン・timeoutを渡す。CLI は一覧・定義・承認を管理プレーンで行い、アプリ固有の登録・呼び出し・キャンセルには通常の App API access token を `--app-token-file FILE`（0600）で渡す。
 
 ```sh
 harmion --node NODE_DIR interpreter-list
 harmion --node NODE_DIR interpreter-describe PROVIDER_ID
-harmion --node NODE_DIR interpreter-call call.json
-harmion --node NODE_DIR interpreter-cancel INVOCATION_ID
+harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter-register manifest.json
+harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter-call call.json
+harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter-cancel INVOCATION_ID
 ```
 
 `call.json`の例。`TOKEN`は呼び出し元が取得した編集トークンで、Providerへは渡らない。`timeout_ms`は100〜30000。
@@ -283,7 +284,7 @@ harmion --node NODE_DIR interpreter-cancel INVOCATION_ID
 
 `contents`の件数上限はなく、64件超も1回の`interpreter-call`で送れる（1 MiB本文と2 MiB Providerフレームの範囲）。それを超える入力は`interpreter-call-stream`へ`{"frame":"start"}`、`{"frame":"chunk","seq":0,...}`、`{"frame":"end"}`を順に送る。論理上限は128 MiB、アップロード期限は60秒で、超過・順序違反・期限切れは部分状態付きの明示エラーになる。Provider SDKの`next()`はchunkを自動で蓄積して完全な`InvokeParams`を返す。
 
-Providerが未接続なら503、timeoutなら504、明示cancelなら409を返す。callは冪等ではない。管理UIは一覧・定義表示・承認と「接続」画面を提供し、callの入力組み立ては行わない。
+Providerが未接続なら503、timeoutなら504、明示cancelなら409を返す。callは冪等ではない。TUI/CLI 管理プレーンは一覧・定義表示・承認と承認受信箱を提供し、callの入力組み立ては行わない。
 ## Export
 
 新しい出力ディレクトリを指定して管理者用 CLI から実行する。

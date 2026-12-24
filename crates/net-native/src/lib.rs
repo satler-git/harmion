@@ -201,6 +201,13 @@ impl<S: Store + Send + 'static> SharedStore<S> {
         self.local_save.notified().await;
     }
 
+    /// Observe committed node changes (coalescing notifications) for the
+    /// management protocol's `changes` subscription. The receiver starts at
+    /// the current state and fires on each subsequent `send_replace`.
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
     pub(crate) async fn run_notifying<T: Send + 'static>(
         &self,
         changed: bool,

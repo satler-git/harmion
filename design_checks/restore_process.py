@@ -62,8 +62,10 @@ def main():
             assert restored.identity["node_id"] != original.identity["node_id"]
             assert restored.identity["cluster_id"] == original.identity["cluster_id"]
             assert (backup / "node.db").read_bytes() == before
-            for name in ("iroh.secret", "admin.secret", "certificate.der"):
+            assert not (backup / "admin.secret").exists()
+            for name in ("iroh.secret", "certificate.der"):
                 assert (restored.path / name).read_bytes() != (backup / name).read_bytes()
+            assert not (restored.path / "admin.secret").exists()
             restored.start()
             restored.cli("get", second["content_id"], ok=False)
             assert restored.cli("get", first["content_id"])["content"]["body"] == "backup only"

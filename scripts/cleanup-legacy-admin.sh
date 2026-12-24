@@ -2,9 +2,10 @@
 # Remove host-side remnants of the retired management Web app and browser OAuth.
 #
 # The node itself migrates node.json/connection.json and its SQLite schema on
-# startup. This script only removes obsolete files outside the node database:
+# startup. This script also removes obsolete files outside the node database:
 # the harmion-admin symlink, old management UI state, legacy CA/root PEM files,
-# and obsolete oauth-identity.json files inside node directories.
+# and obsolete oauth-identity.json / legacy admin.secret files inside node
+# directories.
 #
 # Dry-run is the default. Pass --apply to delete; browser/system trust stores
 # must always be cleaned up manually.
@@ -30,9 +31,11 @@ Removed when present:
   STATE/admin-ui                  legacy management Web state directory
   HOME/harmion-admin-root.pem     legacy management UI CA root
   HOME/harmion-oauth-root.pem     legacy browser OAuth CA root
-  NODE/oauth-identity.json        retired local browser OAuth identity file
+  NODE/oauth-identity.json        retired local browser OAuth identity
+  NODE/admin.secret               retired bootstrap admin credential file
 
-The script never edits node.json, connection.json, admin.secret or node.db.
+The script never edits node.json, connection.json or node.db. The new daemon
+also removes NODE/admin.secret and revokes legacy admin apps when it starts.
 Old CAs imported into browsers or OS trust stores must be removed manually.
 EOF
 }
@@ -130,12 +133,14 @@ done
 if ((${#nodes[@]} > 0)); then
     for dir in "${nodes[@]}"; do
         [[ -d "$dir" ]] || continue
-        legacy="$dir/oauth-identity.json"
-        if [[ -L "$legacy" || -f "$legacy" ]]; then
-            targets+=("$legacy")
-        elif [[ -e "$legacy" ]]; then
-            warn "leaving non-file $legacy in place"
-        fi
+        for name in oauth-identity.json admin.secret; do
+            legacy="$dir/$name"
+            if [[ -L "$legacy" || -f "$legacy" ]]; then
+                targets+=("$legacy")
+            elif [[ -e "$legacy" ]]; then
+                warn "leaving non-file $legacy in place"
+            fi
+        done
     done
 fi
 

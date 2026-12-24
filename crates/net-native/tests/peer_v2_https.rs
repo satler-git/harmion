@@ -42,7 +42,7 @@ async fn signed_https_peer_v2_round_trip_over_webpki_loopback() {
     let server_signer = Arc::new(MembershipSigner::from_bytes(&[2; 32]));
     let client_signer = Arc::new(MembershipSigner::from_bytes(&[3; 32]));
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, _admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let (_, _admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     membership_state::initialize(
         &mut db,
         &server_signer,

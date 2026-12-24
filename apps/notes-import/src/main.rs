@@ -1,7 +1,8 @@
 //! One-off Scrapbox/Obsidian import into a stopped Harmion node.
 //!
-//! This is a migration tool, not a general import API. It writes with the
-//! node's admin credential, refuses to overwrite existing Content, and uses a
+//! This is a migration tool, not a general import API. It opens the stopped
+//! node under its directory lock and writes directly as the owner principal
+//! (no `admin.secret`), refuses to overwrite existing Content, and uses a
 //! deterministic Content ID per source path so a retry is safe.
 
 mod cosense;

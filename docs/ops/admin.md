@@ -1,15 +1,11 @@
 # harmion-admin 管理画面 再設計案
 
 状態: 歴史的記録（管理 Web は廃止し `harmion tui` / 管理 CLI へ移行済み。ソース `apps/admin` は削除）
+対象: 旧 harmion-admin（native 管理 Web アプリ）
+最終更新: 2026-12-24
+正となる実装: なし（履歴。現行は [node-management.md](../core/node-management.md) と `apps/cli`）
 
-状態: 実装済み（パスキーと承認フロー変更は設計）
-対象: harmion-admin（native 管理 Web アプリ）
-最終更新: 2026-12-19
-正となる実装: `apps/admin`、`apps/admin/ui`
-
-ナビと各画面の見た目は実装済み。パスキーと承認フローは提案であり、現行は端末承認（および SSH assertion）を使う。
-
-> 2026-12-23: 管理 Web アプリは [ノード管理の再設計](../core/node-management.md) の設計で CLI/TUI に置き換える。この文書は現行の管理 Web の実装記録である。
+この文書は廃止した管理 Web アプリの設計・画面の記録である。現行の管理は所有者専用の管理プレーン（UDS/SSH、CLI/TUI、Android は in-process）で行う。
 
 > 実装済み: ナビの 5 + Export 化、承認ページ（接続 / Provider）の統合、ノード表記、Content の検索位置と競合フィルタ、文言整理、概要の整理。
 > 今回は変更しない: パスキー認可と、端末 `y` を含む承認フロー。現行の端末確認をそのまま使う。

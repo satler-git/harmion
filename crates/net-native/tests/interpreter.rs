@@ -178,7 +178,7 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
         epoch: LogEpoch([3; 32]),
     };
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let (_, admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     let store = SharedStore::new(db);
     let tls = Arc::new(TlsIdentity::generate().unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

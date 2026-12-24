@@ -7,18 +7,15 @@ use std::path::PathBuf;
     name = "mote",
     version,
     about = "Mote Capture CLI",
-    after_help = "Run `mote connect` first. --token-file/MOTE_TOKEN use an existing token; --owner is an explicit local-admin fallback."
+    after_help = "Run `mote connect` first. --token-file/MOTE_TOKEN use an existing token."
 )]
 pub struct Cli {
     /// Node directory, or a name under ~/.local/share/harmion. Defaults to main.
     #[arg(long, global = true, value_name = "DIR|NAME")]
     pub node: Option<String>,
     /// Mote App API access token file (0600, hex).
-    #[arg(long, global = true, value_name = "FILE", conflicts_with = "owner")]
+    #[arg(long, global = true, value_name = "FILE")]
     pub token_file: Option<PathBuf>,
-    /// Use the node directory's admin credential. This grants administrator access.
-    #[arg(long, global = true)]
-    pub owner: bool,
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
     pub json: bool,
@@ -221,5 +218,10 @@ mod tests {
         };
         assert_eq!(args.archive_filter(), ArchiveFilter::Inbox);
         assert_eq!(args.limit, 20);
+    }
+
+    #[test]
+    fn owner_admin_fallback_is_not_an_option() {
+        assert!(Cli::try_parse_from(["mote", "--owner", "list"]).is_err());
     }
 }

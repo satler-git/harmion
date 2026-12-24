@@ -3,12 +3,17 @@
 //! The protection rules live in `harmion-local`; this module maps them to the
 //! named files of a node and adds the small amount of parsing the runtime needs.
 pub use crate::config::{
-    ADMIN_SECRET_FILE, CERTIFICATE_FILE, CONFIG_FILE, CONNECTION_FILE, DATABASE_FILE,
-    IROH_SECRET_FILE, MAX_CONFIG_BYTES, MAX_SECRET_BYTES, PEER_FILE, PRIVATE_KEY_FILE,
+    CERTIFICATE_FILE, CONFIG_FILE, CONNECTION_FILE, DATABASE_FILE, IROH_SECRET_FILE,
+    MAX_CONFIG_BYTES, MAX_SECRET_BYTES, PEER_FILE, PRIVATE_KEY_FILE,
 };
 use crate::{Error, Result, config::NodeConfig};
 use harmion_local::ProtectedDir;
 use std::{io, path::Path};
+
+/// Retired bootstrap admin credential file. New nodes never create it; startup
+/// removes it from legacy node directories after checking that it is an
+/// owner-only regular file.
+const LEGACY_ADMIN_SECRET_FILE: &str = "admin.secret";
 
 /// Open an initialized node directory.
 pub fn open_node(root: impl AsRef<Path>) -> Result<ProtectedDir> {
@@ -72,10 +77,15 @@ pub fn tls_identity(directory: &ProtectedDir) -> Result<harmion_net_native::tls:
     )?)
 }
 
-/// Read the untyped administrative credential. Only the host process may call
-/// this; it is never a response body on the App API.
-pub fn admin_secret(directory: &ProtectedDir) -> Result<[u8; 32]> {
-    read_secret(directory, ADMIN_SECRET_FILE)
+/// Remove the obsolete bootstrap admin credential file from a legacy node.
+///
+/// Only the node directory itself is touched and only an owner-only regular
+/// file is unlinked. A missing file is fine; a symlink, directory, hard link
+/// or group/other-accessible entry is refused so startup fails closed instead
+/// of following or deleting an unsafe path. Removal is idempotent.
+pub fn remove_legacy_admin_secret(directory: &ProtectedDir) -> Result<()> {
+    directory.remove(LEGACY_ADMIN_SECRET_FILE)?;
+    Ok(())
 }
 
 pub fn iroh_secret(directory: &ProtectedDir) -> Result<[u8; 32]> {

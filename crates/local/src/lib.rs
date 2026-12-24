@@ -252,6 +252,27 @@ impl ProtectedDir {
         fs::rename(self.root.join(temp), target)?;
         File::open(&self.root)?.sync_all()
     }
+    /// Remove an obsolete file from this owner-only directory.
+    ///
+    /// A missing file is already removed. Any existing entry must pass the
+    /// owner-only regular-file check before it is unlinked: a symlink,
+    /// directory, group/other-accessible file or multiply-linked file is
+    /// refused instead of followed or deleted. The directory is synced so a
+    /// completed removal is durable.
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        let target = self.file_path(name)?;
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) => check(&metadata, false)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        File::open(&self.root)?.sync_all()
+    }
     /// Keep this file alive for the entire daemon lifetime.
     pub fn lock(&self) -> io::Result<File> {
         let path = self.file_path("daemon.lock")?;
@@ -285,5 +306,50 @@ impl ProtectedDir {
         file.try_lock()
             .map_err(|_| io::Error::other("node is already running or cannot be locked"))?;
         Ok(Some(file))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("harmion-local-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[test]
+    fn remove_accepts_a_missing_or_owner_only_regular_file() {
+        let path = scratch("remove");
+        let directory = ProtectedDir::open(&path).unwrap();
+        directory.remove("missing").unwrap();
+        directory.write_new("secret", b"bytes").unwrap();
+        directory.remove("secret").unwrap();
+        assert!(!path.join("secret").exists());
+        directory.remove("secret").unwrap();
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn remove_refuses_symlinks_and_world_readable_files() {
+        let path = scratch("unsafe");
+        let directory = ProtectedDir::open(&path).unwrap();
+        let target = path.join("target");
+        fs::write(&target, b"keep").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, path.join("link")).unwrap();
+        assert!(directory.remove("link").is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+
+        directory.write_new("shared", b"x").unwrap();
+        fs::set_permissions(path.join("shared"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(directory.remove("shared").is_err());
+        assert!(path.join("shared").exists());
+        let _ = fs::remove_dir_all(&path);
     }
 }

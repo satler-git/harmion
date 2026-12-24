@@ -3,9 +3,10 @@
 One-off migration CLI for moving Obsidian vaults and Scrapbox (Cosense) exports
 into a stopped Harmion node.
 
-It writes through the node's admin credential and refuses to overwrite existing
-Content. Content IDs are deterministic per source and relative path, so running
-the same source twice skips what is already there.
+It opens the stopped node under its directory lock and writes directly as the
+owner principal (no `admin.secret`), refusing to overwrite existing Content.
+Content IDs are deterministic per source and relative path, so running the same
+source twice skips what is already there.
 
 ```sh
 nix develop --command cargo run -p harmion-notes-import -- \

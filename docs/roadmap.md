@@ -211,7 +211,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 |---|---|---|---|---|
 | C-1 | 管理画面の5画面化と承認受信箱 | M | U-5 | 廃止（管理 Web を廃止し、C-13 の TUI へ移す。設計は [node-management.md](core/node-management.md)） |
 | C-2 | 監査の表示とエクスポート | S | — | R2 の監査ログは実装済み、UI が無い（[owner-authentication-design.md](core/owner-auth.md#L359-L367)） |
-| C-3 | `admin.secret` の二段階ローテーション | S | — | 管理経路から `admin.secret` を外すため、管理権限のローテーション問題は解消方向。App API の資格情報として残す場合だけ継続する |
+| C-3 | `admin.secret` の二段階ローテーション | S | — | 廃止。`admin.secret` と bootstrap admin app は削除し、管理は管理プレーン、データは通常アプリの接続フローを使う |
 | C-4 | 複数 Content の原子性・補償の設計 | M | — | §2.3。takusu（T-1）とレシート取込（L-4）の前提 |
 | C-5 | パスキー（WebAuthn） | M | S-4 | 廃止（管理 Web を廃止し、管理 UI を CLI/TUI にするため不要） |
 | C-6 | ノードの表示名 | S | — | Node ID の代わりに出す名前をノードごとに持つ。管理 UI・同期状態・membership 一覧で使う。まずローカル保存で始め、他ノードへ同期するかは決めない。無くても動くが、ノードが3台を超えると識別が効く |

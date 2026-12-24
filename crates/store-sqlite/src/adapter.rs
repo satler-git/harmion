@@ -1029,7 +1029,7 @@ impl Transaction for SqlTransaction<'_> {
     }
     fn has_apps(&mut self) -> Result<bool, Error> {
         // The hidden owner principal row is internal plumbing for scoped
-        // receipts/sessions and must not make bootstrap_admin think a user app
+        // receipts/sessions and must not make seed_test_app think a user app
         // already exists.
         self.sql
             .query_row(

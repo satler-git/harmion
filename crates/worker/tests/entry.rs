@@ -83,7 +83,7 @@ impl Test {
         let mut db = SqliteStore::open(":memory:", identity).unwrap();
         let server = signer(2);
         let client = signer(3);
-        application::bootstrap_admin(&mut db, &mut Entropy(10), i64::MAX).unwrap();
+        application::seed_test_app(&mut db, &mut Entropy(10), i64::MAX).unwrap();
         membership_state::initialize(
             &mut db,
             &server,

@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 #[command(
     version,
     about = "Harmion node client",
-    after_help = "Request files require an owner-only parent directory and must not exist."
+    after_help = "Request files require an owner-only parent directory and must not exist.\nApp-only interpreter commands require --app-token-file FILE (owner-only 0600 hex token)."
 )]
 pub(crate) struct Cli {
     /// Node directory, or a name under ~/.local/share/harmion. Defaults to main.
@@ -18,6 +18,10 @@ pub(crate) struct Cli {
     /// local node directory. Node operations other than management are local only.
     #[arg(long, value_name = "HOST")]
     pub ssh: Option<String>,
+    /// Owner-only 0600 file holding a hex App API access token. Required by the
+    /// app-only interpreter commands; local nodes only.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub app_token_file: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -376,6 +380,28 @@ mod tests {
         assert!(matches!(cli.command, Command::InterpreterCancel { id } if id == "id"));
         assert!(parse(&["interpreter-describe"]).is_err());
         assert!(parse(&["interpreter-cancel", "id", "extra"]).is_err());
+    }
+
+    #[test]
+    fn app_token_file_is_a_global_option() {
+        let cli = parse(&["--app-token-file", "token", "interpreter-call", "call.json"]).unwrap();
+        assert_eq!(cli.app_token_file.as_deref(), Some("token"));
+        assert!(matches!(
+            cli.command,
+            Command::InterpreterCall { ref request } if request == "call.json"
+        ));
+        let cli = parse(&[
+            "interpreter-register",
+            "manifest.json",
+            "--app-token-file",
+            "token",
+        ])
+        .unwrap();
+        assert_eq!(cli.app_token_file.as_deref(), Some("token"));
+        assert!(matches!(
+            cli.command,
+            Command::InterpreterRegister { ref path } if path == "manifest.json"
+        ));
     }
 
     #[test]

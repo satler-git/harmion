@@ -20,7 +20,7 @@ async fn provider_sdk_attaches_invokes_and_observes_timeout_cancel() {
         epoch: LogEpoch([3; 32]),
     };
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let (_, admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     let store = SharedStore::new(db);
     let tls = Arc::new(TlsIdentity::generate().unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

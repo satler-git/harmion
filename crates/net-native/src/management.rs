@@ -2,7 +2,8 @@
 //!
 //! Requests arrive through an OS-authenticated channel (Unix socket with peer
 //! credentials, or the SSH stdio bridge). They execute as the owner principal:
-//! management operations do not go through app grants or `admin.secret`.
+//! management operations do not go through app grants; the owner principal is
+//! established only by the OS-authenticated channel itself.
 use crate::{Error, NativeTransport, SharedStore, SystemHost, peer};
 use harmion_domain::{ClusterId, ContentId, NodeId};
 use harmion_node::{
@@ -81,10 +82,41 @@ fn manifest_json(manifest: &provisioning::ExportManifest) -> Json {
     })
 }
 
-/// R2 operations (other than the special initial enrollment handled by
-/// `dispatch`) verify and consume the owner challenge before the operation.
+/// Non-enrollment R2 operations verify and consume the owner challenge before
+/// the operation. `owner-enroll` is handled by [`preauthorize`] because its
+/// first (zero-credential) call is the bootstrapping exception.
 pub fn requires_owner_assertion(operation: &str) -> bool {
     operation != "owner-enroll" && harmion_protocol::owner::requires_assertion(operation)
+}
+
+/// Pre-authorize an operation in its own transaction before dispatch.
+///
+/// Returns whether a separate owner assertion was consumed for the operation.
+/// For `owner-enroll`, zero credentials is the initial bootstrap (no assertion);
+/// subsequent enrollment is R2 and consumes the challenge here, outside the
+/// enrollment transaction, so a failed enrollment still leaves the challenge
+/// consumed and the `authorized` audit durable.
+pub async fn preauthorize<S: Store + Send + 'static>(
+    store: &SharedStore<S>,
+    operation: &str,
+    body: &[u8],
+    challenge: Option<[u8; 32]>,
+    signature: Option<Vec<u8>>,
+) -> Result<bool, Error> {
+    if operation == "owner-enroll" {
+        let existing = store
+            .run(|s| s.transaction(|tx| Ok(!tx.owner_credentials()?.is_empty())))
+            .await?;
+        if !existing {
+            return Ok(false);
+        }
+        authorize(store, operation, body, challenge, signature).await?;
+        return Ok(true);
+    }
+    if requires_owner_assertion(operation) {
+        authorize(store, operation, body, challenge, signature).await?;
+    }
+    Ok(false)
 }
 
 /// Verify an owner challenge signature without executing the operation.
@@ -131,8 +163,7 @@ pub async fn dispatch<S: Store + Send + 'static>(
     context: &Context<S>,
     operation: &str,
     body: Vec<u8>,
-    challenge: Option<[u8; 32]>,
-    signature: Option<Vec<u8>>,
+    owner_authorized: bool,
 ) -> Result<Json, Error> {
     let store = &context.store;
     let identity = context.identity.as_ref();
@@ -196,6 +227,9 @@ pub async fn dispatch<S: Store + Send + 'static>(
             Ok(json!({
                 "version": 1,
                 "management_version": harmion_protocol::management::VERSION,
+                "management_subscriptions": true,
+                "management_progress": true,
+                "management_cancel": true,
                 "save_batch_v1": true,
                 "query": true,
                 "search": true,
@@ -267,16 +301,9 @@ pub async fn dispatch<S: Store + Send + 'static>(
                                 "recovery_code": hex(&recovery),
                             }));
                         }
-                        owner::authorize(
-                            tx,
-                            Actor::Owner,
-                            "owner-enroll",
-                            &body,
-                            challenge,
-                            signature.as_deref(),
-                            "management",
-                            now,
-                        )?;
+                        if !owner_authorized {
+                            return Err(harmion_node::Error::OwnerAssertionRequired);
+                        }
                         let enrolled = owner::enroll(
                             tx,
                             &request.public_key,
@@ -401,9 +428,10 @@ pub async fn dispatch<S: Store + Send + 'static>(
                 })
                 .await?;
             if internal {
-                // The bootstrap/admin credential stays a host-internal App API
-                // credential; management edits to ordinary apps must not strip
-                // its internal marker and silently expose it.
+                // Startup migration revokes legacy admin apps and clears
+                // their grants. Refuse edits while an unmigrated row still
+                // carries the retired management marker so it cannot be
+                // mutated into an ordinary app.
                 return Err(harmion_node::Error::Forbidden.into());
             }
             let grants_for_db = grants.clone();
@@ -577,6 +605,8 @@ pub async fn dispatch<S: Store + Send + 'static>(
                 let client = store
                     .run(move |s| s.transaction(|tx| tx.oauth_client(app.id)))
                     .await?;
+                // Only legacy rows (or test seeding) can carry the retired
+                // management flags; a started daemon has migrated them away.
                 let internal = app.grants.manage_apps || app.grants.manage_nodes;
                 output.push(json!({
                     "app_id": hex(&app.id.0),

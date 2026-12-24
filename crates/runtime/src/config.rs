@@ -15,7 +15,6 @@ pub const CONFIG_FILE: &str = "node.json";
 pub const CONNECTION_FILE: &str = "connection.json";
 pub const PEER_FILE: &str = "peer.json";
 pub const DATABASE_FILE: &str = "node.db";
-pub const ADMIN_SECRET_FILE: &str = "admin.secret";
 pub const CERTIFICATE_FILE: &str = "certificate.der";
 pub const PRIVATE_KEY_FILE: &str = "private-key.der";
 pub const IROH_SECRET_FILE: &str = "iroh.secret";

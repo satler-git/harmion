@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use harmion_domain::{AttributeKey, AttributeValue, ContentId, Field, Value};
 use harmion_net_native::SystemHost;
 use harmion_node::{
-    access::Credential,
+    access::Actor,
     application::{self, Host, ReadView},
     attachments,
 };
@@ -20,7 +20,6 @@ use crate::plan::{Issue, Plan, PlannedImage, PlannedPage, SourcePlan};
 
 pub struct Session {
     pub store: SqliteStore,
-    pub credential: Credential,
     pub node_path: PathBuf,
     _lock: File,
 }
@@ -61,25 +60,15 @@ pub fn open(node: &str) -> Result<Session, String> {
     })?;
     let config = storage::read_config(&directory)
         .map_err(|error| format!("cannot read node config: {error}"))?;
-    let mut store = SqliteStore::open(
+    let store = SqliteStore::open(
         directory.path().join(storage::DATABASE_FILE),
         config
             .identity()
             .map_err(|error| format!("cannot read node identity: {error}"))?,
     )
     .map_err(|error| format!("cannot open node database: {error}"))?;
-    let credential = Credential::from_bytes(
-        storage::admin_secret(&directory).map_err(|error| error.to_string())?,
-    );
-    let host = SystemHost;
-    let grants = harmion_node::access::permissions(&mut store, &credential, host.now_micros())
-        .map_err(|error| format!("cannot read node permissions: {error}"))?;
-    if !grants.is_administrator() {
-        return Err("the node admin credential is not an administrator".into());
-    }
     Ok(Session {
         store,
-        credential,
         node_path: directory.path().to_path_buf(),
         _lock: lock,
     })
@@ -164,7 +153,7 @@ fn save_image(session: &mut Session, image: &PlannedImage, dry_run: bool) -> Out
     }
     // Check the Content first so an existing import never registers bytes twice.
     let mut host = SystemHost;
-    match application::get(&mut session.store, &mut host, &session.credential, id) {
+    match application::get(&mut session.store, &mut host, Actor::Owner, id) {
         Ok(view) if fields_match(&view, &fields, true) => match ensure_original(session, image) {
             Ok(()) => Outcome::Skipped,
             Err(error) => Outcome::Failed(error),
@@ -204,7 +193,7 @@ fn save_content(
     dry_run: bool,
 ) -> Outcome {
     let mut host = SystemHost;
-    match application::get(&mut session.store, &mut host, &session.credential, id) {
+    match application::get(&mut session.store, &mut host, Actor::Owner, id) {
         Ok(view) => {
             if view.deletion_conflict || !view.conflicts.is_empty() {
                 return Outcome::Failed("existing Content is conflicted".into());
@@ -229,7 +218,7 @@ fn save_content(
                 content_id: id,
                 command: Command::Create { fields },
             };
-            match application::save(&mut session.store, &mut host, &session.credential, &request) {
+            match application::save(&mut session.store, &mut host, Actor::Owner, &request) {
                 Ok(_) => Outcome::Created,
                 Err(error) => Outcome::Failed(save_error(error)),
             }
@@ -347,7 +336,7 @@ mod tests {
     use harmion_protocol::LogEpoch;
 
     fn session() -> Session {
-        let mut store = SqliteStore::open(
+        let store = SqliteStore::open(
             ":memory:",
             Identity {
                 cluster: ClusterId([1; 32]),
@@ -356,11 +345,8 @@ mod tests {
             },
         )
         .unwrap();
-        let (_, credential) =
-            application::bootstrap_admin(&mut store, &mut SystemHost, i64::MAX).unwrap();
         Session {
             store,
-            credential,
             node_path: PathBuf::from("memory"),
             _lock: tempfile::tempfile().unwrap(),
         }
@@ -422,7 +408,7 @@ mod tests {
         let page = application::get(
             &mut session.store,
             &mut host,
-            &session.credential,
+            Actor::Owner,
             ContentId([0x11; 32]),
         )
         .unwrap();
@@ -441,7 +427,7 @@ mod tests {
         let image = application::get(
             &mut session.store,
             &mut host,
-            &session.credential,
+            Actor::Owner,
             ContentId([0x22; 32]),
         )
         .unwrap();
@@ -473,7 +459,7 @@ mod tests {
             application::get(
                 &mut session.store,
                 &mut host,
-                &session.credential,
+                Actor::Owner,
                 ContentId([0x11; 32])
             ),
             Err(harmion_node::Error::NotFound)

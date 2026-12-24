@@ -173,28 +173,23 @@ SDKは通知を適用してから対応カーソルを保存する。購読キ�
 
 ### 所有者承認（owner-*）
 
-ノードの所有者ポリシーが`enforce=1`のとき、R2（grant変更、参加・退役、接続・Provider承認、OAuth認可、Export、所有者credential管理）は`admin.secret`だけでは実行できない。ノードが発行したchallengeに対するSSH署名（SSHSIG、namespace `harmion-owner`）を要求する。詳細な設計と脅威モデルは[所有者認証・承認の改善案](owner-auth.md)、実装は[owner.rs](../../crates/node/src/owner.rs)。
+ノードの所有者ポリシーが`enforce=1`のとき、R2（grant変更、参加・退役、接続・Provider承認、OAuth認可、Export、所有者credential管理）はノードが発行したchallengeに対するSSH署名（SSHSIG、namespace `harmion-owner`）を要求する。管理プレーンの接続自体は OS の UDS peer credential または SSH ログインで認証される。`admin.secret` は廃止し、管理資格情報としてもApp API資格情報としても存在しない。詳細な設計と脅威モデルは[所有者認証・承認の改善案](owner-auth.md)、実装は[owner.rs](../../crates/node/src/owner.rs)。
 
 | 操作 | クラス | 内容 |
 |---|---|---|
 | `owner-status` | 管理・読み取り | credential一覧、enforce、回復コードの有無、直近の監査と、その範囲のチェーン整合性 |
 | `owner-challenge` | 管理・読み取り | `{operation,target,args_sha256,session}`を受け、`{challenge,statement,expires_at}`を返す。operationはR2のみ |
-| `owner-enroll` | R2 | 2つ目以降のSSH公開鍵を追加。既存assertion必須 |
+| `owner-enroll` | 管理 → R2 | credential が0件なら管理プレーン/Android in-processからの初回登録（assertionなし）。1件以上ならR2として既存assertion必須 |
 | `owner-revoke` | R2 | credentialを失効。最後のcredentialは回復コード必須 |
 | `owner-recover` | 管理 | 回復コードと新しいSSH公開鍵で全credentialを置き換える。assertionは要求しない |
 | `owner-rotate-recovery` | R2 | 既存assertionで回復コードを再発行し、旧コードを失効させる |
 | `owner-enforce` | R2 | enforceの切り替え。既存assertion必須 |
 
-R2要求には次のヘッダーを付ける。署名はchallenge発行時の`statement`（canonical bytes）に対して行う。
+R2 要求は管理プレーンのフレームの `challenge`（hex32）と `signature`（base64url の SSHSIG PEM）フィールドに署名を載せる。署名は challenge 発行時の `statement`（canonical bytes）に対して行う。旧 `X-Harmion-Owner-Challenge` / `X-Harmion-Owner-Signature` HTTP ヘッダー経路は削除した。
 
-```text
-X-Harmion-Owner-Challenge: <hex32>
-X-Harmion-Owner-Signature: base64url(<SSHSIG PEM>)
-```
+statement は `HOA1\0` に続けて `cluster`、`node`、`operation`、`target`、`args_sha256`、`session`、`challenge`、`issued_at`、`expires_at` を固定形式で並べる。`args_sha256` は要求本文の SHA-256 で、認可 transaction が再計算する。challenge は120秒で失効し、一度だけ使用できる。R2 の認可は操作本体と別 transaction で消費・監査し、成功時は `owner_audit` へハッシュチェーン付きで記録する。
 
-statementは`HOA1\0`に続けて`cluster`、`node`、`operation`、`target`、`args_sha256`、`session`、`challenge`、`issued_at`、`expires_at`を固定形式で並べる。`args_sha256`は要求本文のSHA-256で、ノードが同じtransactionで再計算する。challengeは120秒で失効し、一度だけ使用できる。成功時は`owner_audit`へハッシュチェーン付きで記録する。
-
-最初のcredentialはApp APIではなく、daemon停止中のhost専用`harmiond owner-enroll --ssh-key PATH`で登録する。`admin.secret`だけを盗んだ相手がAPIから自分の鍵を登録できないようにするためである。
+最初の credential は App API ではなく、credential が0件のときだけ管理プレーンまたは Android の in-process 管理プレーンから `owner-enroll` を呼ぶ（または daemon 停止中の host 専用 `harmiond owner-enroll --ssh-key PATH`）。App API からは所有者鍵を登録できない。2つ目以降は管理プレーンの `owner-enroll` を既存所有者の R2 承認付きで呼ぶ。
 
 エラーは、assertionなし/不一致がHTTP 403 `owner_assertion_required`・`owner_assertion_invalid`、challenge期限切れが410 `owner_challenge_expired`、使用済みが409 `owner_challenge_used`、回復コード不一致が403 `owner_recovery_invalid`、保留challenge過多が429 `owner_capacity`、`ssh-keygen`不在が503 `owner_verifier_unavailable`。
 
@@ -218,7 +213,7 @@ statementは`HOA1\0`に続けて`cluster`、`node`、`operation`、`target`、`a
 
 対象が未承認・未Active・別identityの場合は発行しない。権限不足は HTTP 403、資格情報の失効は HTTP 401。CLI は `harmion provision-manifest <登録JSONファイル|harmion-peer:v1:z:コード> [--out PATH]` で、`--out` を省略すると標準出力へ返す。承認（`approve`）の後に実行し、得たJSONを `/provision` のbootstrap要求へ渡す。再適用の冪等性と競合拒否は `/provision` 側の契約に従う。
 
-管理プレーンの `capabilities` は `merge-plan`・`provision-manifest` 等の対応操作と上限を返し、`apps` は内部管理アプリを `internal: true` で示す。App API の `capabilities` はアプリ向け対応操作・上限を返し、`permissions` は自分の grant を返す。
+管理プレーンの `capabilities` は `merge-plan`・`provision-manifest` 等の対応操作と上限、購読・進捗通知・キャンセル対応（`management_subscriptions`・`management_progress`・`management_cancel`）を返す。App API の `capabilities` はアプリ向け対応操作・上限を返し、`permissions` は自分の grant を返す。
 
 ### 所有者向け同期状態・更新の受領確認
 
@@ -272,7 +267,7 @@ ProviderはApp API（ローカルはHTTP over UDS、Android SDKは暫定pinned l
 
 grant JSONの`call`と`provide`、`provide_names`は追加フィールドで、false・空のときは従来どおり出力しない。`provide_names`を列挙したアプリが同じ名前のProviderを登録すると、所有者承認を待たずにapprovedになる。grant変更で外れた名前の登録はsupersededになる。`call`/`provide`はRead/Writeを含意せず、所有者の管理権限判定は従来のread/write/manageで維持する。
 
-Rust SDKは`Client::interpreter_list`・`interpreter_describe`・`interpreter_register`・`interpreter_approve`・`interpreter_call`・`interpreter_cancel`と、Provider用の`ProviderClient`を提供する。ストリーミング入力は`Client::call("interpreter-call-stream", frame_json)`で`start`/`chunk`/`end`/`cancel`を送る。CLIは`interpreter-list`・`interpreter-describe`・`interpreter-register`・`interpreter-approve`・`interpreter-call`・`interpreter-cancel`を提供する。管理プレーン/TUI は一覧・定義表示・承認を行う。
+Rust SDKは`Client::interpreter_list`・`interpreter_describe`・`interpreter_register`・`interpreter_call`・`interpreter_cancel`と、Provider用の`ProviderClient`を提供する（App API は `interpreter-approve` を提供しないため、SDK の承認は管理プレーン/TUI が行う）。ストリーミング入力は`Client::call("interpreter-call-stream", frame_json)`で`start`/`chunk`/`end`/`cancel`を送る。CLIは管理プレーン経由で`interpreter-list`・`interpreter-describe`・`interpreter-approve`、通常のApp資格情報を使うアプリ操作として `--app-token-file` 付きで`interpreter-register`・`interpreter-call`・`interpreter-cancel`を提供する。`admin.secret` による暗黙の管理者資格情報は持たない。
 
 ### 統合接続
 
@@ -293,7 +288,7 @@ Rust SDKは`Client::interpreter_list`・`interpreter_describe`・`interpreter_re
 
 refresh tokenは使用のたびに回転する。timeout・suspend・ノード再起動で応答を取りこぼしたクライアントは手元のtokenで再試行するため、消費から120秒以内の再送は同じ系列の再試行として扱い、系列を失効させずに新しい組を発行する。120秒を超えた消費済みrefresh tokenの再送は再利用とみなし、その系列のaccess tokenとrefresh tokenを失効させる。有効期限内の消費済みコードの再送は、そのコードが発行した系列を失効させる。消費、ローテーション、再利用時の失効は発行ノードのDBトランザクションで処理する。App APIとSubscribeは資格情報の期限と現在のgrantを検査する。
 
-grantは読み取り/書き込みの対象kind、`call`、`provide`、名前付き`providers`で構成する。管理者は管理プレーンの `change-grants` で縮小・失効・失効復帰（grant変更はR2所有者署名）を行える。一般アプリは本文なしの `revoke-self` で自分のgrantとOAuth系列を失効できる。管理者の内部アプリ行は管理プレーンの `apps` に `internal: true` で現れ、通常アプリの編集対象にしない。grantの拡大には改めて所有者の承認を要する。
+grant は読み取り/書き込みの対象 kind、`call`、`provide`、名前付き `providers` で構成する。所有者は管理プレーンの `change-grants` で縮小・失効・失効復帰（grant 変更は R2 所有者署名）を行える。一般アプリは本文なしの `revoke-self` で自分の grant と OAuth 系列を失効できる。bootstrap admin app と `admin.secret` は廃止し、管理プレーンの `apps` に内部管理アプリは現れない。旧 admin app 行は起動時に失効・grant 初期化され、再起動しても復活しない。grant の拡大には改めて所有者の承認を要する。
 
 ### ローカル構成とAndroid例外
 

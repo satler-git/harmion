@@ -17,6 +17,12 @@ public class HarmionNative {
 
     public native String callRaw(long handle, String operation, String bodyHex);
 
+    public native String encodeSaveRequest(String request);
+
+    public native String encodeQueryRequest(String condition, int limit);
+
+    public native String encodeQueryNextRequest(String cursor, int limit);
+
     public native String save(long handle, String request);
 
     public native String get(long handle, String content);

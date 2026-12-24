@@ -29,7 +29,7 @@ async fn registration_v4_is_validated_signed_and_owner_pinned() {
         epoch: LogEpoch([3; 32]),
     };
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let (_, admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     let signer = Arc::new(MembershipSigner::from_bytes(&[2; 32]));
     membership_state::initialize(
         &mut db,

@@ -719,9 +719,6 @@ class NodeRuntimeController(
             reply.json
         }
 
-    fun adminCredentialHex(): String =
-        Hex.encode(File(nodeRoot, "admin.secret").readBytes())
-
     fun nodeConnection(): NodeConnection? =
         runCatching {
             val connection =
@@ -769,7 +766,7 @@ class NodeRuntimeController(
                 throw HarmionException(error.code, error.message ?: "")
             }
         }
-        return HarmionAdminClient.connect(connection, adminCredentialHex(), invoke)
+        return HarmionAdminClient.connect(connection, invoke)
     }
 
     suspend fun shutdown() {

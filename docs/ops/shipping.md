@@ -1,6 +1,6 @@
 # Harmion の出荷（CI/CD）設計
 
-> 2026-12-24 更新: 管理 Web アプリ (`harmion-admin` / `apps/admin/ui`)、ブラウザ OAuth、管理用 loopback TLS/CA は削除した。以下に残る admin UI・`npm ci --prefix apps/admin/ui`・`harmion-admin` の記述は移行前の歴史的記録であり、現行の native 構成は `harmiond` / `harmion` CLI・TUI / `mote` / `mote-hud` である。
+> 2026-12-24 更新: 管理 Web アプリ (`harmion-admin` / `apps/admin/ui`)、ブラウザ OAuth、管理用 loopback TLS/CA は削除した。現行の native 構成は `harmiond` / `harmion` CLI・TUI / `mote` / `mote-hud` / `notes-import` で、npm ビルドは不要。
 
 状態: 設計（実装済み）/ 対象: このリポジトリ全体 / 最終更新: 2026-12-19
 正となる実装: [.github/workflows](../../.github/workflows)、[scripts/](../../scripts)、[android/release-apps.toml](../../android/release-apps.toml)
@@ -24,7 +24,7 @@
 
 | 対象 | 今の作り | 出荷方法 | 状態 |
 |---|---|---|---|
-| native（`harmiond` / `harmion` / `harmion-admin` / `mote` / `mote-hud` / `notes-import`） | Cargo workspace | flake の `packages` と `harmion-update` | 実装済み |
+| native（`harmiond` / `harmion` / `mote` / `mote-hud` / `harmion-update` / `notes-import`） | Cargo workspace | flake の `packages` と `harmion-update` | 実装済み |
 | Android node app | Gradle + JNI cdylib | [release-apps.toml](../../android/release-apps.toml) → タグで Release | 実装済み |
 | Android mote | Gradle app | 同じ。版は `version.properties` が正 | 実装済み |
 | Android folio | Gradle app | 同じ。版は `version.properties` が正 | 実装済み |
@@ -36,8 +36,8 @@
 
 補足:
 
-- `harmion-admin-root.pem` と `.deploy-secrets/` は [`.gitignore`](../../.gitignore) 対象で、git 履歴にも入っていない。ただし平文でリポジトリ直下に置く必要はない。
-- `apps/admin/build.rs` は `apps/admin/ui/node_modules` の存在を assert し、`npm run build` を呼ぶ。つまり **`cargo nextest run --workspace` にも npm が要る**。
+- `.deploy-secrets/` は [`.gitignore`](../../.gitignore) 対象で、git 履歴にも入っていない。ただし平文でリポジトリ直下に置く必要はない。旧 `harmion-admin-root.pem` は管理 Web 廃止により不要で、[cleanup-legacy-admin.sh](../../scripts/cleanup-legacy-admin.sh) が削除する。
+- Cargo の test・build に npm は要らない。Node.js は Worker の `node --check` と wasm ビルドでだけ使う。
 - `deploy/cloudflare/build.sh` は `cargo build ... --offline` を使う。CI では事前に `cargo fetch` が必要。
 - `wiki-gui` はビルド時に `WIKI_SANS_FONT` / `WIKI_MONO_FONT` を `include_bytes!` する。Nix package ではこの env を必ず設定する（未設定だと空フォントで出荷される）。
 - Android の JNI ライブラリは [android/build.gradle.kts](../../android/build.gradle.kts) の `buildRust` が全モジュールの `preBuild` から走る。手順としての欠落はない。
@@ -68,8 +68,8 @@
 
 | レーン | 対象 | タグ | 版の正 | 配布先 |
 |---|---|---|---|---|
-| native | `harmiond`, `harmion`, `harmion-admin`, `wiki-gui`, `wiki-lsp`, `wiki-server`, systemd unit, backup script | `vX.Y.Z` | `[workspace.package].version` | `nix build .#default` + `harmion-update`（`~/.local/bin` symlink） |
-| worker | `harmion-worker` wasm + `deploy/cloudflare` + admin UI | `vX.Y.Z`（native と同じタグ。deploy は承認制） | 同上（workspace version） | Cloudflare（初期は prod のみ） |
+| native | `harmiond`, `harmion`, `mote`, `mote-hud`, `harmion-update`, `notes-import`, systemd unit, backup script | `vX.Y.Z` | `[workspace.package].version` | `nix build .#default` + `harmion-update`（`~/.local/bin` symlink） |
+| worker | `harmion-worker` wasm + `deploy/cloudflare` | `vX.Y.Z`（native と同じタグ。deploy は承認制） | 同上（workspace version） | Cloudflare（初期は prod のみ） |
 | Android node | `android/app` | `node-vX.Y.Z` | `android/app/version.properties` | GitHub Release APK（Obtainium） |
 | Android mote | `android/mote` | `mote-vX.Y.Z` | `android/mote/version.properties` | GitHub Release APK（Obtainium） |
 | Android folio | `android/folio` | `folio-vX.Y.Z` | `android/folio/version.properties` | GitHub Release APK（Obtainium） |
@@ -165,8 +165,7 @@ scripts/release.sh android mote 0.2.1
 
 - `cargo fmt --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo nextest run --workspace --locked --no-fail-fast`（`npm ci --prefix apps/admin/ui` の後）
-- admin UI は `nix build .#admin-ui` でビルドする（`apps/admin/build.rs` が `apps/admin/ui/node_modules` を要求するため、手元では先に `npm ci --prefix apps/admin/ui`）
+- `cargo nextest run --workspace --locked --no-fail-fast`
 - `cargo audit`（脆弱性と unmaintained の確認）
 - `cargo build -p harmion-worker --target wasm32-unknown-unknown --locked` + wasm-bindgen
 - Android: `gradle :app:assembleDebug :sdk:assembleDebug :mote:assembleDebug :folio:assembleDebug` と、release 変種 1 本（証明書ピンと署名の経路。使い捨て keystore を使う）（JNI は 1 ABI だけビルドして link を確認）
@@ -201,9 +200,9 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 
 - [nightly-android.yml](../../.github/workflows/nightly-android.yml): main の最新 commit の `ci` が成功していれば、`android/scripts/nightly-plan.sh` の matrix で nightly APK をビルドし、prerelease として公開する。
 - [nightly-deps.yml](../../.github/workflows/nightly-deps.yml): 毎日 05:17 JST（20:17 UTC）に次を実行する。
-  - `osv-scanner`: `google/osv-scanner-action` の reusable workflow で既定の再帰スキャン（`-r ./`）を行い、SARIF を Code Scanning にアップロードする（このジョブだけに `actions: read` と `security-events: write` を与える）。対象は git に追跡された OSV 対応の lockfile（`Cargo.lock`、`apps/admin/ui/package-lock.json`、`design_checks/worker_sql/package-lock.json` など）。Android の Gradle 依存は `gradle.lockfile` / `gradle/verification-metadata.xml` / `pom.xml` が無く、`libs.versions.toml` は OSV-Scanner の対応外なので現時点ではスキャンされない（lockfile を追加すれば同じ再帰スキャンが拾う）。
+  - `osv-scanner`: `google/osv-scanner-action` の reusable workflow で既定の再帰スキャン（`-r ./`）を行い、SARIF を Code Scanning にアップロードする（このジョブだけに `actions: read` と `security-events: write` を与える）。対象は git に追跡された OSV 対応の lockfile（`Cargo.lock`、`design_checks/worker_sql/package-lock.json` など）。Android の Gradle 依存は `gradle.lockfile` / `gradle/verification-metadata.xml` / `pom.xml` が無く、`libs.versions.toml` は OSV-Scanner の対応外なので現時点ではスキャンされない（lockfile を追加すれば同じ再帰スキャンが拾う）。
   - `flake.lock`: `DeterminateSystems/update-flake-lock` で `flake.lock` を更新し、`update_flake_lock_action` ブランチの PR を作る。既存の PR があれば同じブランチを更新する（このジョブだけに `contents: write` と `pull-requests: write` を与える）。`GITHUB_TOKEN` で作った PR は `pull_request` の workflow を起動しないので、CI を回すには close → reopen する（または PAT を `token` に渡す）。
-- [.github/dependabot.yml](../../.github/dependabot.yml): actions・Cargo・npm（`apps/admin/ui` / `design_checks/worker_sql`）・Gradle の更新 PR を週次で作る。
+- [.github/dependabot.yml](../../.github/dependabot.yml): actions・Cargo・npm（`design_checks/worker_sql`）・Gradle の更新 PR を週次で作る。
 
 未実装（設計のみ。以下は現時点でどの workflow からも実行されない）:
 
@@ -216,7 +215,7 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 - Nix: `cachix/cachix-action`。PR では token を渡さず読み取りだけ、main の push だけ push する（`cache-nix-action` は使わない）
 - Cargo: `Swatinem/rust-cache`（`Cargo.lock` と target triple で key）
 - Gradle: `actions/cache` で `target/gradle-home` を保存する。`GRADLE_USER_HOME` を同じパスに設定し、wrapper は置かず Nix の `gradle` を使う（`gradle/actions/setup-gradle` は使わない）
-- npm: 専用キャッシュは無く、admin UI は `nix build .#admin-ui` が build script 経由で使う（手元では `npm ci --prefix apps/admin/ui`。`actions/setup-node` の cache は使わない）
+- Node/npm: 専用キャッシュは使わない。CI は devShell の Node.js を `node --check` と wasm ビルドにだけ使う（`actions/setup-node` の cache は使わない）
 - 初回は devShell の closure 取得が重い。main で Cachix に devShell の closure も push しておくと 2 回目以降が速い（必須ではない）。
 
 ## 6. レーン別の実装形
@@ -227,21 +226,21 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 
 - `nix build .#harmiond` などの純粋ビルドを正とする。
 - flake に `packages.<system>` を追加する。中身は `rustPlatform.buildRustPackage`（fenix の stable を `makeRustPlatform` で使う）で、`cargoLock.lockFile = ./Cargo.lock`、`cargoBuildFlags = [ "-p" ... ]`。
-- `harmion-admin` は `apps/admin/build.rs` が npm を呼ぶ。Nix では `fetchNpmDeps`（`npmDepsHash` 固定）で `node_modules` を作り、`NPM=${nodejs}/bin/npm` を渡す。ここが最初の関門。難しければ最初は `harmiond` / `harmion` だけ package 化し、`harmion-admin` は devShell ビルドのままにして後から追いついてよい。
+- native package は `mkHarmion` で `cargoBuildFlags = [ "--package" <crate> ]` を指定して作る（`harmiond` / `harmion` / `mote` / `mote-hud` / `notes-import`）。Node/npm に依存する build script は無い。
 - `wiki-gui` は `WIKI_SANS_FONT` / `WIKI_MONO_FONT` をビルド時に設定する。フォントは `include_bytes!` されるので実行時依存にはならない。
 - `wiki-gui` の `anti-webui` は git 依存（rev 固定）。`cargoLock` で解決できるが、ビルドに `git` とネットワークが要る。Nix の sandbox で問題になるなら `fetchgit` を明示する。
 - version は `[workspace.package] version` に集約し、各 crate は `version.workspace = true` にする（現状は各 crate に `0.1.0` が散っている）。`--version` の出力がタグと一致することを release CI で確認する。
 
 **成果物**
 
-- `harmion` / `harmiond` / `harmion-admin` / `wiki-gui` / `wiki-lsp` / `wiki-server` のバイナリ
+- `harmion` / `harmiond` / `mote` / `mote-hud` / `harmion-update` / `notes-import` のバイナリ
 - `deploy/systemd/*.service`、`deploy/backup/harmion-backup.sh`
 - これらを 1 つの `harmion` package（`bin/` + `share/harmion/`）にまとめると取り回しが楽。個別 package も残す。
 
 **配布**
 
 - `nix build .#default` の成果物を `harmion-update` が `~/.local/bin` に symlink する。GitHub Release の native バイナリは作らない。
-- `nix build .#harmiond` / `.#harmion` / `.#harmion-admin` を個別にも使える。
+- `nix build .#harmiond` / `.#harmion` / `.#mote` / `.#mote-hud` / `.#notes-import` を個別にも使える。
 - Release 用の静的バイナリが必要になったら、そのときだけ `harmion-static`（musl）を追加する。今は作らない。
 - native のタグは GitHub のタグ（`vX.Y.Z`）と Cachix のビルドキャッシュで表現する。native の attestation は実装していない（配布が flake のみのため）。Android の APK の attestation も未実装。
 
@@ -386,12 +385,12 @@ echo "::add-mask::$password"
 - PR の workflow に Environment secret を渡す。
 - `wrangler secret put` を CI の通常 deploy に含める（`SEED` を誤って上書きすると node identity が変わる）。
 - keystore を Nix derivation の `src` や `buildInputs` に入れる。
-- `harmion-admin-root.pem` や `.deploy-secrets/worker.env` をリポジトリ直下に置き続ける。
+- `.deploy-secrets/worker.env` をリポジトリ直下に置き続ける。
 - 署名済み APK を artifact として PR に添付する（誰でも取得できる。Release のみ）。
 
 ### 7.5 既存の後始末
 
-- `harmion-admin-root.pem` と `.deploy-secrets/` の中身を 1Password の専用 vault に移し、作業ツリーから削除する（git 履歴には入っていない）。
+- `.deploy-secrets/` の中身を 1Password の専用 vault に移し、作業ツリーから削除する（git 履歴には入っていない）。旧 `harmion-admin-root.pem` は cleanup スクリプトで削除する。
 - GitHub の secret scanning / push protection を有効にする（public repo なら無料）。
 - `gitleaks` か `osv-scanner` を pre-commit と CI に入れる。
 - 1Password の service account を作ったら、`op` の利用ログ（1Password のイベント）を確認できるようにする。
@@ -413,10 +412,9 @@ echo "::add-mask::$password"
 ```nix
 # harmion/flake.nix（将来）
 packages.<system> = {
-  default = ...;          # harmiond + harmion + harmion-admin の buildEnv
+  default = ...;          # harmiond + harmion + mote + mote-hud + notes-import + harmion-update の buildEnv
   harmion = ...;          # CLI
   harmiond = ...;         # daemon
-  harmion-admin = ...;    # 管理 UI
   wiki-gui = ...;         # 任意（anti-webui の git 依存があるので別 package）
   wiki-lsp = ...;
   wiki-server = ...;
@@ -427,7 +425,7 @@ checks.<system> = { ... };
 ```
 
 - `packages` は **純粋**に保つ（secret を読まない）。
-- `default` は `harmiond` / `harmion` / `harmion-admin` と systemd unit をまとめた `buildEnv`。`harmion-update` はこれを 1 回の `nix build` で取る。
+- `default` は `harmiond` / `harmion` / `mote` / `mote-hud` / `notes-import` / `harmion-update` と systemd unit をまとめた `buildEnv`。`harmion-update` はこれを 1 回の `nix build` で取る。
 - `harmion-static` は今は作らない。非 Nix 環境向けの配布が必要になったら追加する。
 
 ### 8.2 インストールは dotfiles を介さない
@@ -440,7 +438,6 @@ checks.<system> = { ... };
 ~/.local/share/harmion/previous         -> profiles/v0.0.9
 ~/.local/bin/harmiond                   -> ../share/harmion/current/bin/harmiond
 ~/.local/bin/harmion                    -> ../share/harmion/current/bin/harmion
-~/.local/bin/harmion-admin              -> ../share/harmion/current/bin/harmion-admin
 ~/.local/bin/harmion-update             -> ../share/harmion/current/bin/harmion-update
 ```
 
@@ -482,7 +479,7 @@ musl static が必要になるのは、GitHub Release のバイナリを Nix の
 
 実行内容の正は [.github/workflows](../../.github/workflows) とする。実装済みの段階は次の順序。
 
-1. **段階 0**: 版の一元化、`version.properties`、`release-apps.toml`、JNI の Gradle 接続、admin UI の npm 分離、secret の移動
+1. **段階 0**: 版の一元化、`version.properties`、`release-apps.toml`、JNI の Gradle 接続、secret の移動
 2. **段階 1**: flake に `packages` を追加（`default` は 3 つの buildEnv）
 3. **段階 2**: PR CI（rust / nix / android / worker / secret scan）
 4. **段階 3**: `harmion-update` を追加。タグから `nix build` して `~/.local/bin` に symlink。Cachix に push
@@ -534,7 +531,6 @@ jobs:
           push: ${{ github.event_name == 'push' }}
       - run: |
           nix develop --command bash -euo pipefail -c '
-            npm ci --prefix apps/admin/ui
             cargo fmt --all -- --check
             cargo clippy --workspace --all-targets -- -D warnings
             cargo nextest run --workspace --locked --no-fail-fast
@@ -679,6 +675,6 @@ nix develop --command wrangler deployments list --cwd deploy/cloudflare
 nix develop --command wrangler rollback --cwd deploy/cloudflare
 
 # Cachix へ push（例）
-nix build .#harmiond .#harmion .#harmion-admin --no-link --print-out-paths \
+nix build .#harmiond .#harmion .#mote .#mote-hud .#notes-import --no-link --print-out-paths \
   | xargs cachix push satler
 ```

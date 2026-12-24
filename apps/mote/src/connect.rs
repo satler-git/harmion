@@ -9,7 +9,8 @@ pub(super) async fn connect_cmd(
     let info = auth::connection_info(&directory)?;
     // Keep the credential being replaced so the old grant can be revoked once
     // the new one is saved. Otherwise every reconnect leaves a second app and
-    // family behind, which the admin UI then shows as another connection.
+    // family behind, which the TUI/CLI approval inbox then shows as another
+    // connection.
     let previous = Credentials::load(&directory)?;
     let offer = auth::offer(&args.name)?;
     let client = Client::anonymous(info.clone())?;
@@ -273,18 +274,12 @@ pub(super) fn resolve_mote_node(spec: &str) -> Result<std::path::PathBuf> {
 pub(super) async fn open_client(
     node: Option<String>,
     token_file: Option<PathBuf>,
-    owner: bool,
 ) -> Result<Client> {
     let node_spec = node_spec(node)?;
     let token = match token_file {
         Some(path) => Some(read_token_file(&path)?),
         None => env_value("MOTE_TOKEN")?,
     };
-    if owner && token.is_some() {
-        return Err(Error::Message(
-            "--owner cannot be combined with a Mote token".into(),
-        ));
-    }
     let directory = resolve_mote_node(&node_spec)?;
     match token {
         Some(token) => {
@@ -293,16 +288,10 @@ pub(super) async fn open_client(
             Ok(Client::from_directory_with_token(&directory, &token)?
                 .with_token_format(protocol::TokenFormat::V2))
         }
-        None if owner => {
-            eprintln!(
-                "mote: warning: using the node admin credential (--owner); this is wider than the Mote grants"
-            );
-            Ok(Client::from_directory(&directory)?.with_token_format(protocol::TokenFormat::V2))
-        }
         None => {
             let mut credentials = Credentials::load(&directory)?.ok_or_else(|| {
                 Error::Message(format!(
-                    "no Mote credentials for {}; run `mote connect` or pass --owner",
+                    "no Mote credentials for {}; run `mote connect` or pass --token-file/MOTE_TOKEN",
                     directory.display()
                 ))
             })?;
@@ -346,9 +335,7 @@ pub(super) fn env_value(name: &str) -> Result<Option<String>> {
 
 pub(super) fn validate_token(token: &str) -> Result<()> {
     if token.is_empty() {
-        return Err(Error::Message(
-            "Mote token is empty; refusing the owner fallback".into(),
-        ));
+        return Err(Error::Message("Mote token is empty".into()));
     }
     if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Error::Message(

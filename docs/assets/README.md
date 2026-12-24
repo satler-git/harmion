@@ -10,7 +10,7 @@
 |---|---|
 | `mote/` | Mote HUD と Mote v2 のスクリーンショット |
 | `wiki/` | Wiki GUI・モックアップのスクリーンショット |
-| `admin/` | harmion-admin と Worker 管理画面のスクリーンショット |
+| `admin/` | （履歴）廃止した harmion-admin と Worker 管理画面のスクリーンショット |
 | `source/` | 編集可能な設計ソース（`.fig`, 旧モックアップの `.html`） |
 
 `obtainium-badge.png` は Obtainium の "Get it on Obtainium" バッジ。出典: <https://github.com/ImranR98/Obtainium/blob/main/assets/graphics/badge_obtainium.png>（GPL-3.0）。ルート README から Obtainium の追加リンクに使う。

@@ -1,11 +1,11 @@
 # ノード管理の再設計
 
-状態: 設計
+状態: 実装済み（Android SDK データプレーンのみ暫定例外）
 対象: ノード管理（管理プレーン、所有者認証、アプリ認可、トランスポート、CLI/TUI、Android、遠隔ノード）
 
-実装状況: 管理プレーン/UDS/SSHブリッジ、CLI/TUI、アプリ認可の新tokenフロー、Androidのin-process管理を実装済み。Android SDKデータプレーンだけは上記の暫定pinned loopback HTTPSを残す。
-最終更新: 2026-12-23
-正となる実装: なし（設計。実装後は [apps/cli](../../apps/cli)、[crates/node](../../crates/node)、[apps/daemon](../../apps/daemon)）
+実装状況: 管理プレーン/UDS/SSHブリッジ、CLI/TUI、アプリ認可の新tokenフロー、管理プロトコルの購読・進捗通知・キャンセル、TUIの検索・属性/kind編集・merge/delete/keep/restore・監査表示、Androidのin-process管理、admin.secretの廃止と旧ノード移行を実装済み。Android SDKデータプレーンだけは別UID制約のため暫定pinned loopback HTTPSを残す。
+最終更新: 2026-12-24
+正となる実装: [apps/cli](../../apps/cli)、[crates/node](../../crates/node)、[crates/protocol/src/management.rs](../../crates/protocol/src/management.rs)、[crates/net-native/src/management.rs](../../crates/net-native/src/management.rs)、[apps/daemon](../../apps/daemon)
 
 管理 Web アプリ、管理用 loopback HTTPS、アプリのブラウザ OAuth を廃止し、所有者専用の管理プレーンと Unix Domain Socket（UDS）を中心に組み直す。所有者認証の SSH assertion、監査、回復、membership、Peer の TLS、Cloudflare の別系統は維持する。
 
@@ -49,7 +49,7 @@ Cloudflare ── 別系統 ─────────────────�
 
 - 管理操作は所有者専用の管理プレーンで実行する。管理ツールは全 grant を持つ AppPrincipal ではなく、所有者プリンシパルとして扱う。
 - アプリの grant から `ManageApps` と `ManageNodes` を削除する。アプリはデータと Interpreter の grant だけを持つ。
-- `admin.secret` は管理経路から外す。App API の資格情報として残すかは未決（§12）。
+- `admin.secret` と bootstrap admin App API 資格情報は残さない。新規ノードは admin app 行も `admin.secret` ファイルも作らず、CLI/TUI/Android の Content 操作は管理プレーン（所有者プリンシパル）、通常アプリの操作は統合接続で得た通常のアプリ資格情報を使う。旧ノードは起動時に `admin.secret` を削除し、旧 admin app 行を失効・grant 初期化する（§11）。アプリ用の資格情報発行 CLI 操作は `--app-token-file` で通常の access token を明示する。
 - 管理操作の分類（R0 読み取り、R1 内容変更、R2 権限・信頼・持ち出し）と、R2 の所有者署名、監査、回復は維持する。R2 の具体例は grant 変更、参加・退役、接続・Provider 承認、Export、所有者鍵の管理。
 - 管理用のネットワークリスナーは開かない。ローカルは UDS、遠隔は SSH 経由で同じ UDS に届く。
 - 互換期間は設けない。移行時に App API から管理操作を外し、CLI、Android、管理 UI を管理プレーンへ一斉に切り替える。
@@ -61,7 +61,12 @@ Cloudflare ── 別系統 ─────────────────�
 - ソケットは `$XDG_RUNTIME_DIR/harmion/` 配下に置く。ディレクトリは 0700、ソケットは 0600。ノードディレクトリには置かない。
 - 接続時に OS の peer credential を検査する。Linux は `SO_PEERCRED`、macOS は `LOCAL_PEERCRED` を使い、ノードを実行している OS ユーザーと同一 UID だけを受け付ける。
 - ソケットのパス長と残留ソケットを扱う。起動時に自分のソケットだけを削除・再作成する（プロセス終了時はベストエフォートで、残留は次回起動時に回収する）。
-- 管理プロトコルは長さ付きフレームの JSON RPC とする。1接続上で要求は逐次処理し、export だけは `chunk` フレームのストリームと `done`/`error` で応答する。購読・進捗通知・キャンセルは v1 では扱わない（必要になったらフレーム型を追加する）。
+- 管理プロトコルは長さ付きフレームの JSON RPC とする。要求は `id`・`op`・base64url の `body` と任意の `challenge` / `signature`、応答は `done` / `error` かイベントフレーム（`chunk`・`progress`・`changes`）で表す。
+- 1接続で通常の操作は到着順に1件ずつ実行する。待ち行列は32件までとし、実行中の通常操作と並行して `cancel`・`subscribe`・`unsubscribe` を同じ接続から受け付ける。過剰な待ち行列は `capacity` で拒否する。応答の送信側は要求 ID ごとに最終フレーム（`done`/`error`）を記録し、最終フレームより後に到着した同じ ID の通常フレーム（進捗・チャンク等）を破棄する。
+- **進捗通知**: `export` と `sync` は `event="progress"` のフレームを送る。開始時に `{"operation":<op>,"phase":"started"}`、成功完了時に `{"phase":"completed"}`。`export` はさらに16チャンクごとに `{"phase":"streaming","chunks":N}` を送る。最終応答は従来どおり `done`/`error` で、クライアントは進捗を最終結果として扱わない。
+- **購読**: `subscribe` の本文は `{"topics":["changes"]}`。`done` は `{"subscription":<要求id>,"topics":[...]}`。以後、ノードのローカル保存や grant 変更などの commit 通知ごとに同じ `id` で `event="changes"`、`{"topic":"changes","sequence":N}` を送る。通知は `watch` で合流させ、遅い接続のために差分を無制限に溜めない。本文や差分は含めず、受信側が必要なら読み直す。`unsubscribe` の本文は購読 id の8バイト big-endian、応答は `{"unsubscribed":bool}`。接続を閉じると購読も終わる。1接続の購読は8件まで。
+- **キャンセル**: `cancel` の本文は対象要求 id の8バイト big-endian。待ち行列にある対象は除き、実行中の通常操作は中断する。対象には `error="cancelled"` を返し、`cancel` 自身には `{"cancelled":bool}` を返す。完了済み・未知の対象は `false`。対象の操作が行っていた認可は取り消さない（R2 challenge は消費済みのまま）。購読は `unsubscribe` で止める。`export` のブロッキング処理は次のチャンク書き込み前にキャンセルを確認する。
+- `capabilities` は `management_subscriptions`・`management_progress`・`management_cancel` を `true` で返す。
 
 ### 5.2 ローカル App API: HTTP over UDS
 
@@ -109,7 +114,7 @@ Cloudflare ── 別系統 ─────────────────�
 ### 6.2 変更
 
 - 鍵の形式、SSHSIG の検証、challenge、回復コード、監査は変えない。所有者 credential は全経路で SSH 公開鍵とする。
-- 初回登録の認可を `admin.secret` から管理チャネルへ移す。ローカルは UDS の peer credential、遠隔は SSH ログイン、Android は所有者アプリの in-process 経路。
+- 初回登録の認可を `admin.secret` に依存させず管理チャネルへ置く（`admin.secret` 自体は廃止）。ローカルは UDS の peer credential、遠隔は SSH ログイン、Android は所有者アプリの in-process 経路。
 - 初回登録は offline / host-only のままでもよい。遠隔なら `ssh host harmiond owner-enroll` を daemon 停止中に実行する。管理プレーン経由で初回登録を許す場合は、credential が 0 のときだけに限定する。
 - 追加登録、失効、回復、回復コードの再発行、enforce の切り替えは管理プレーン（TUI/CLI）に載せる。既存の所有者 assertion のまま。
 - Android は in-process の管理プレーンへ移す。鍵の持ち方（Keystore で包んだ seed）と SSHSIG 署名は維持する。
@@ -130,9 +135,10 @@ Cloudflare ── 別系統 ─────────────────�
 
 - 本文は 0600 の一時ファイルに書き出し、`$EDITOR` を起動する。戻ったら差分を確認して保存する。
 - 保存には既存の edit token と basis を使う。競合したら保存せず、競合 UI に戻す。`$EDITOR` が失敗した、または変更がない場合も保存しない。
-- 属性と kind は TUI の簡易フォームか、JSON/YAML を `$EDITOR` で編集する。
-- 競合解決は候補選択とし、必要なら各候補を `$EDITOR` で開く。merge、delete、restore も既存の API を呼ぶ。
-- 一時ファイルは runtime dir に作り、終了時に削除する。本文は秘密になり得るので権限と残留に注意する。
+- 属性と kind は TUI の簡易フォームか、JSON/YAML を `$EDITOR` で編集する。現行 TUI は選択 Content の kind と属性を JSON 文書（`kinds` と `attributes`）として 0600 の一時ファイルで編集し、差分だけを `Command::Edit` で保存する。
+- 競合解決は候補選択とし、必要なら各候補を `$EDITOR` で開く。merge、delete、restore も既存の API を呼ぶ。現行 TUI はこれらを確認画面付きで提供する（merge は本文候補が2群のとき。3群以上は `c` の競合解決へ誘導。複数の共通祖先がある場合は最初の候補を使う）。
+- Content 画面は `/` または `s` の検索（本文検索と次ページ）、`n` 次ページ、`e` 本文編集、`a` 属性/kind JSON 編集、`c` 競合解決、`m` マージ、`d` 削除、`h` 保持、`u` 復元、`i` 任意の Content ID を指定した復元を提供する。削除済み Content は通常の query/search に出ないため、再読み込み後の復元には `i` を使う。復元は削除スナップショットの全 head field（現在 Absent の属性・false の kind を含む）を送る。監査は所有者画面の行と詳細表示で確認できる。
+- 一時ファイルは runtime dir に作り、終了時に削除する。本文は秘密になり得るので権限と残留に注意する。`$EDITOR` は引用符付き引数に対応し、シェルを介さずに実行する。
 
 ## 8. アプリ認可
 
@@ -146,7 +152,7 @@ Cloudflare ── 別系統 ─────────────────�
 ## 9. 遠隔ノード
 
 - 遠隔ノードという別種のノードは作らない。同じノードの管理チャネルが UDS か SSH かの違いだけにする。
-- 初期化と最初の所有者鍵登録はホスト上で行う。遠隔なら SSH ログインした状態で `harmiond init` と `harmiond owner-enroll` を実行する。`admin.secret` を遠隔へコピーしない。
+- 初期化と最初の所有者鍵登録はホスト上で行う。遠隔なら SSH ログインした状態で `harmiond init` と `harmiond owner-enroll` を実行する。管理用の秘密ファイル（旧 `admin.secret` を含む）を遠隔へコピーしない。
 - ノードは所有者の OS ユーザーで動かす。SSH ログインユーザーと実行ユーザーを同じにする。
 - ノード上のアプリは同じ UDS の App API を使う。grant 承認は管理 TUI/CLI で完結する。
 - 所有者の端末のアプリから遠隔ノードへ接続する場合は、SSH の Unix ソケット転送で UDS を届ける。管理用のポート転送は要らない。
@@ -172,21 +178,21 @@ Cloudflare ── 別系統 ─────────────────�
 | C-16 | Android の管理プレーン切替 | in-process 管理プレーンの呼び出し、OwnerAdmin の移行、初回登録の認可変更 |
 | C-17 | 管理 Web とローカル TLS/CA の削除 | 管理 Web アプリ、管理用 loopback HTTPS、セッション、起動リンク、パスキー計画を削除 |
 
-既存環境の停止・バックアップ・旧残骸削除・再起動・アプリ再接続の運用手順は [linux-service.md §既存ノードを管理プレーンへ移行する](../ops/linux-service.md#既存ノードを管理プレーンへ移行する) を参照する。
+既存ノードを新 daemon で起動すると、旧 `node.json` の listener フィールドを落とし、`connection.json` を v2 の UDS に書き換え、旧 `admin.secret` ファイル（所有者限定の通常ファイルに限る）を削除し、旧 admin app 行（`manage_apps`/`manage_nodes` を持つ通常アプリ行）を失効・grant 初期化して OAuth/Provider を整合させる。通常アプリ、Content、所有者 credential、enforce、監査、membership は保持する。旧 `admin.secret` は資格情報としても App API から 401 で拒否される。`scripts/cleanup-legacy-admin.sh` は停止中の旧ノードの `admin.secret`・`oauth-identity.json` とホスト側の旧管理 Web 残骸も掃除できる。停止・バックアップ・旧残骸削除・再起動・アプリ再接続の運用手順は [linux-service.md §既存ノードを管理プレーンへ移行する](../ops/linux-service.md#既存ノードを管理プレーンへ移行する) を参照する。
 
 移行の規模は、管理プレーン + UDS + SSH + CLI が 1〜2 週間程度、TUI と Content 編集が 1〜2 週間程度、アプリ認可の UDS 化が 1 週間程度、Android と削除・テスト・文書が数日〜1 週間程度の見積もり。既存機能を TUI で維持し、アプリ認可も置き換えるなら数週間〜2 か月弱。ボトルネックは TUI と Content/競合編集、アプリ認可フロー。
 
 ## 12. 未決
 
 - Windows の named pipe とクライアント確認の実装時期。
-- TUI の属性・kind を編集する専用フォーム（v1 は `$EDITOR` の JSON/本文編集と競合解決を提供）。
+- Android SDK データプレーンの Binder FD ブリッジを実装し、暫定 pinned loopback HTTPS を置き換える時期。
 - 遠隔アプリの UDS 到達を SSH のソケット転送に固定するか、stdio ブリッジも用意するか。
-- 通知フックの具体的な形式。
+- 通知フックの具体的な形式（現行 TUI は外部フックの案内のみ）。
 - ノード実行ユーザーと SSH ログインユーザーを別にする場合のグループ許可と管理セッション署名。
 - ブラウザアプリ・リモート MCP 向けの標準 OAuth アダプタをいつ作るか。
-- `admin.secret` を App API の資格情報として残すか、bootstrap 以外から完全に外すか。
 - PC と Android で同じ物理 SSH 鍵を使うための import / export / remote signer を用意するか。
 - 回復コードを失った場合の break-glass とバックアップ復元の運用。
+- TUI 検索の属性フィールド選択、3候補以上の merge 候補選択 UI、複数共通祖先の選択 UI。
 
 ## 13. 参照
 

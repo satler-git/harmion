@@ -58,11 +58,13 @@ CLI helpers: `list`, `open`, `workspace`, `search`, `save`, `status`,
 
 ## Dev node mode
 
-`serve --node DIR` loads a snapshot of `kind=wiki` Contents using the node's
-`admin.secret` (`harmion-client`). Body saves, page/snippet creation, fence
+`serve --node DIR` loads a snapshot of `kind=wiki` Contents and reads the
+normal app credentials from `<node>/credentials.json` (mode 0600) produced by
+`wiki-server connect --node DIR`. Body saves, page/snippet creation, fence
 conversion, metadata updates and delete are wired to the node: the server
 re-reads the node, refuses if the body changed since the snapshot, and saves
-with a fresh edit token. What is still missing against a node:
+with a fresh edit token. `admin.secret` is not used (it has been removed from
+the node). What is still missing against a node:
 
 - app-level kind/delete conflict resolution (owner/admin only),
 - bulk `import` (outside the node write allowlist, returns 501),
@@ -83,11 +85,13 @@ nvim --headless -u NONE -i NONE -c 'luafile apps/wiki/nvim/test/m0.lua'
 
 ## Connect to a real node
 
-The Wiki app uses the integrated connection flow, not `admin.secret`:
+The Wiki app uses the integrated connection flow and normal app credentials,
+not `admin.secret`:
 
 ```sh
 ./target/debug/wiki-server connect --node ./node-a
-# open the printed verification URL, then approve "Harmion Wiki" in Harmion Admin
+# approve the printed connection_id in `harmion tui` (approval inbox) or with
+# `harmion --node ./node-a connect-approve CONNECTION_ID`
 ./target/debug/wiki-server serve --node ./node-a --socket target/wiki.sock
 ```
 

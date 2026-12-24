@@ -90,7 +90,6 @@ fn snapshot(path: &str, destination: &str) -> Result<()> {
     )?;
     for name in [
         storage::CONFIG_FILE,
-        storage::ADMIN_SECRET_FILE,
         storage::CERTIFICATE_FILE,
         storage::PRIVATE_KEY_FILE,
         storage::IROH_SECRET_FILE,

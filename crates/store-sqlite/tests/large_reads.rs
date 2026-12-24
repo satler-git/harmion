@@ -42,7 +42,7 @@ impl Test {
         std::fs::create_dir(&path).unwrap();
         let mut store = SqliteStore::open(path.join("node.db"), identity()).unwrap();
         let mut host = TestHost(0);
-        let (_, admin) = app::bootstrap_admin(&mut store, &mut host, 1000).unwrap();
+        let (_, admin) = app::seed_test_app(&mut store, &mut host, 1000).unwrap();
         Self {
             path,
             store,

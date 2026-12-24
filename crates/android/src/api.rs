@@ -2,9 +2,9 @@
 //!
 //! Every call returns one JSON object:
 //! `{"ok":true, ...}` or `{"ok":false,"error":{"code":"…","message":"…"}}`.
-//! No long-term credential is ever returned to Kotlin: the node app reads
-//! `admin.secret` from its own app-private directory when it needs the admin
-//! App API, and third-party apps never receive it.
+//! No long-term credential is ever returned to Kotlin: the node app runs
+//! management operations through the in-process management plane, and
+//! third-party apps use normal app credentials.
 use harmion_protocol::unhex_bytes;
 use harmion_runtime::{
     BlockReason, ConfigOverrides, InitializeOptions, NodeConfig, NodeRuntime, RuntimeOptions,
@@ -699,12 +699,6 @@ fn owner_seed(seed_hex: &str) -> Result<[u8; 32], String> {
         .map_err(|_| error_reply("invalid_seed", "seed must be 32 hex bytes"))
 }
 
-/// Enrolls the first owner key for this node.
-///
-/// Enrollment is a host-only operation: the FFI is reachable only from the node
-/// app's own process, and the administrative credential is checked first. The
-/// returned recovery code is shown to the owner once and never stored in
-/// plaintext.
 /// Enrolls the first owner key for a running node.
 ///
 /// Enrollment is a host-only operation: the FFI is reachable only from the node

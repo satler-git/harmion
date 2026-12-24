@@ -6,15 +6,15 @@
 use crate::{
     Result,
     config::{
-        ADMIN_SECRET_FILE, CERTIFICATE_FILE, CONFIG_FILE, DATABASE_FILE, IROH_SECRET_FILE,
-        NodeConfig, PRIVATE_KEY_FILE,
+        CERTIFICATE_FILE, CONFIG_FILE, DATABASE_FILE, IROH_SECRET_FILE, NodeConfig,
+        PRIVATE_KEY_FILE,
     },
     storage,
 };
 use harmion_domain::{ClusterId, NodeId};
 use harmion_local::ProtectedDir;
 use harmion_net_native::{SystemHost, tls::TlsIdentity};
-use harmion_node::{application, application::Host, storage::Identity};
+use harmion_node::{application::Host, storage::Identity};
 use harmion_store_sqlite::SqliteStore;
 use std::{net::SocketAddr, path::Path};
 
@@ -78,11 +78,9 @@ pub fn initialize(root: impl AsRef<Path>, options: &InitializeOptions) -> Result
     let directory = ProtectedDir::create(root)?;
     let _lock = directory.lock()?;
     storage::create_database_file(&directory)?;
-    let mut store = SqliteStore::open(directory.path().join(DATABASE_FILE), identity)?;
-    let (_, credential) = application::bootstrap_admin(&mut store, &mut SystemHost, i64::MAX)?;
+    let _store = SqliteStore::open(directory.path().join(DATABASE_FILE), identity)?;
     directory.write_new(CERTIFICATE_FILE, tls.certificate())?;
     directory.write_new(PRIVATE_KEY_FILE, tls.private_key_der())?;
-    directory.write_new(ADMIN_SECRET_FILE, credential.expose_bytes())?;
     directory.write_new(IROH_SECRET_FILE, &SystemHost.random_bytes()?)?;
     // Last file is the initialization marker. Partial initialization never opens as a valid node.
     directory.write_new(CONFIG_FILE, &serde_json::to_vec(&config)?)?;
@@ -92,7 +90,9 @@ pub fn initialize(root: impl AsRef<Path>, options: &InitializeOptions) -> Result
 /// Restore a backed-up node directory into a new node.
 ///
 /// Only the database content and the identity of the backup are carried over;
-/// fresh transport keys and credentials are generated for the restored node.
+/// fresh transport keys and a fresh node identity are generated for the
+/// restored node. No App API credential is created; the owner re-enrolls a key
+/// on the stopped node before R2 operations become available.
 pub fn restore(
     backup_root: impl AsRef<Path>,
     destination: impl AsRef<Path>,
@@ -132,10 +132,8 @@ pub fn restore(
     storage::create_database_file(&directory)?;
     let mut store = SqliteStore::open(directory.path().join(DATABASE_FILE), restored_identity)?;
     store.restore_backup(backup.path().join(DATABASE_FILE), backup_identity)?;
-    let (_, credential) = application::bootstrap_admin(&mut store, &mut SystemHost, i64::MAX)?;
     directory.write_new(CERTIFICATE_FILE, tls.certificate())?;
     directory.write_new(PRIVATE_KEY_FILE, tls.private_key_der())?;
-    directory.write_new(ADMIN_SECRET_FILE, credential.expose_bytes())?;
     directory.write_new(IROH_SECRET_FILE, &SystemHost.random_bytes()?)?;
     directory.write_new(CONFIG_FILE, &serde_json::to_vec(&restored_config)?)?;
     Ok(InitializedNode {

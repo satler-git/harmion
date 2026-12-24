@@ -287,10 +287,11 @@ systemctl --user start harmion@main.service
 
 ブラウザ OAuth 用 loopback HTTPS/CA、`oauth-provision`/`oauth-root`、管理 Web アプリ (`harmion-admin`) と管理 UI 用 CA は削除した。ローカルアプリの接続認可は App API の HTTP over UDS と `harmion tui`/管理 CLI の所有者承認で行う。Android SDK アプリのデータプレーンだけは別UID制約のため暫定 pinned loopback HTTPS を維持する（詳細は [node-management.md](../core/node-management.md)）。
 
-ホストに残る旧管理 Web の symlink・状態ディレクトリ・旧 CA root PEM、ノード内の旧 `oauth-identity.json` は
-`scripts/cleanup-legacy-admin.sh` で整理できる。既定は dry-run で、内容を確認してから `--apply` を付ける。
-ノードの `node.json`・`connection.json`・`admin.secret`・`node.db` は変更しない。ブラウザや OS の
-信頼ストアへ登録した旧 CA は手動で削除する。
+ホストに残る旧管理 Web の symlink・状態ディレクトリ・旧 CA root PEM、ノード内の旧 `oauth-identity.json`・
+旧 `admin.secret` は `scripts/cleanup-legacy-admin.sh` で整理できる。既定は dry-run で、内容を確認してから
+`--apply` を付ける。ノードの `node.json`・`connection.json`・`node.db` は変更しない。新 daemon も起動時に
+ノード内の旧 `admin.secret` を削除し、旧 admin app 資格情報を失効させる。ブラウザや OS の信頼ストアへ
+登録した旧 CA は手動で削除する。
 
 ```sh
 scripts/cleanup-legacy-admin.sh
@@ -311,14 +312,19 @@ scripts/cleanup-legacy-admin.sh --apply
    ビルドするため、変更はコミットしてから使う。旧 `harmion-admin` は新しい profile に含まれない。
 3. `scripts/cleanup-legacy-admin.sh` を dry-run で確認してから `--apply` を実行する。
    旧 `harmion-admin` symlink、`~/.local/share/harmion/admin-ui`、旧管理/OAuth の root PEM、
-   ノード内の `oauth-identity.json` を削除する。ブラウザ/OS の旧 CA 信頼は手動で外す。
+   ノード内の `oauth-identity.json` と旧 `admin.secret` を削除する。ブラウザ/OS の旧 CA 信頼は手動で外す。
 4. サービスを起動する。新 daemon は起動時に次を自動で処理する。
    - `node.json` の旧 `app_listen` / `oauth_listen` を無視し、次回書き込みで消す
    - `connection.json` を旧 `version:1` endpoint から `version:2` の UDS `socket` へ書き換える
-   - SQLite は schema v25 のまま。所有者 credential・`enforce`・監査・Content・アプリ行・
+   - SQLite は schema v25 のまま。所有者 credential・`enforce`・監査・Content・通常アプリ行・
      既存 OAuth 行を保持する。旧 `oauth_pending` テーブルは未使用のまま残ってよい
-   - 既存の所有者 credential があれば offline の再登録は不要。管理は `harmion tui` / 管理 CLI の
-     所有者承認へ切り替わる。`admin.secret` は内部 App API の資格情報として残り、管理操作には使えない
+   - 旧 `admin.secret` ファイルを削除し、旧 admin app 行（`manage_apps`/`manage_nodes` を持つ行）を
+     失効・grant 初期化し、その OAuth family/code と Interpreter 登録を整合させる。旧 `admin.secret` の
+     App API 資格情報は 401 になり、admin app 行は再起動しても復活しない
+   - `admin.secret` が symlink・ハードリンク・通常ファイル以外・0600 でない場合は削除せず起動を拒否する
+     （fail-closed）。手順 3 の cleanup スクリプトで停止中に除去するか、ファイル種別と権限を確認して手動で直す
+   - 既存の所有者 credential があれば offline の再登録は不要。管理と CLI/TUI/Android の Content 操作は
+     `harmion tui` / 管理 CLI / Android の in-process 管理プレーンの所有者操作へ切り替わる
 5. 次で移行を確認する。
 
    ```sh
@@ -328,20 +334,23 @@ scripts/cleanup-legacy-admin.sh --apply
    harmion --node "$HOME/.local/share/harmion/main" tui
    ```
 
-   `owner-status` が `enforce` と所有者 credential を保持し、`capabilities` に `merge-plan`/`export` が
-   出て、TUI で既存の Content とアプリを閲覧できればよい。UDS は runtime dir の 0700 ディレクトリに
-   0600 で作られる。
+   `owner-status` が `enforce` と所有者 credential を保持し、`capabilities` に `merge-plan`/`export` と
+   `management_subscriptions`/`management_progress`/`management_cancel` が出て、TUI で既存の Content と
+   アプリを閲覧できればよい。ノードディレクトリに `admin.secret` がなく、旧 admin app が失効している
+   ことも確認する。UDS は runtime dir の 0700 ディレクトリに 0600 で作られる。
 6. ローカルアプリを新バイナリへ更新し、新しい UDS 接続フロー
    (`connect-start` → 所有者承認 → `connect-complete` → `POST /app/v1/oauth-token`) で再接続する。
    旧ブラウザ OAuth・旧 `connection.json` を使うアプリはそのままでは動かない。Android も新 APK を
-   インストールし、SDK アプリは新接続フロー対応ビルドで承認し直す。
+   インストールし、SDK アプリは新接続フロー対応ビルドで承認し直す。`harmion` CLI のアプリ固有
+   Interpreter 操作は `--app-token-file` で通常の access token を渡す（`admin.secret` の暗黙資格情報はない）。
 7. 旧バイナリでの起動は保証しない。切り戻す場合は新 daemon を停止し、手順 1 のバックアップを使って
    所有者が復旧方針を決める。データだけを別ノードへ戻す場合は `harmiond restore` を使う
    （新しい Node ID と再承認が必要）。
 
 再現可能な移行チェックは `cargo build -p harmiond -p harmion` の後に
-`python3 design_checks/migration_process.py` で実行できる。旧レイアウトのノードを作り、
-Content・所有者・アプリ/OAuth 行を保持したまま新管理プレーンへ移行することを確認する。
+`python3 design_checks/migration_process.py` で実行できる。旧レイアウトのノードと旧 `admin.secret`・
+admin app を作り、Content・所有者・通常アプリ/OAuth 行を保持しつつ、旧 admin 資格情報が削除・失効し
+新管理プレーンへ移行することを確認する。
 
 ## 更新・バックアップ・失敗時の対応
 

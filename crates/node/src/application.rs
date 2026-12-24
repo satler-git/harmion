@@ -107,9 +107,17 @@ pub(crate) fn mint_token(
     Ok(token)
 }
 
-/// Only the owner-controlled initialization path may call this; no network route.
-/// Revoked or expired apps still count, so deleting grants cannot re-enable bootstrap.
-pub fn bootstrap_admin(
+/// Test-only seeding helper for an administrator App API credential.
+///
+/// Production initialization no longer creates a bootstrap admin app or an
+/// `admin.secret` file; nodes start with no App API credentials and the owner
+/// uses the management plane instead. Integration tests still need an ordinary
+/// app principal with administrator grants to exercise App API behavior, so
+/// this helper is kept out of documentation (`#[doc(hidden)]`) and must never
+/// be called by production binaries. Revoked or expired apps still count, so
+/// deleting grants cannot re-enable one-time seeding.
+#[doc(hidden)]
+pub fn seed_test_app(
     store: &mut impl Store,
     host: &mut impl Host,
     expires_at: i64,
@@ -119,6 +127,47 @@ pub fn bootstrap_admin(
             return Err(Error::AlreadyBootstrapped);
         }
         insert_app(tx, host, Grants::administrator(), expires_at)
+    })
+}
+
+/// Retire App API credentials created by the former bootstrap-admin path.
+///
+/// Runs as one storage transaction and needs no SQLite schema change. Every
+/// persisted app row except the reserved owner-principal placeholder whose
+/// grants still carry either retired management flag (`manage_apps` or
+/// `manage_nodes`) is invalidated:
+///
+/// - the row is marked `revoked` and its grants are reset to empty, so the
+///   credential cannot authenticate directly, through OAuth, or as an
+///   interpreter provider;
+/// - its OAuth families and codes are revoked when it has an OAuth client;
+/// - its interpreter providers are reconciled against the cleared grants.
+///
+/// Ordinary apps (no management flags), Content, owner credentials, owner
+/// policy/enforcement, audit entries and membership are untouched. A row that
+/// has been cleaned up no longer matches, so repeated runs are idempotent and
+/// return zero. Storage errors roll the transaction back and are returned to
+/// the caller, which must fail closed instead of starting the node. Returns
+/// the number of app credentials revoked.
+pub fn revoke_legacy_admin_apps(store: &mut impl Store) -> Result<usize, Error> {
+    store.transaction(|tx| {
+        let mut revoked = 0;
+        for mut app in tx.apps()? {
+            if app.id == crate::access::OWNER_APP_ID
+                || !(app.grants.manage_apps || app.grants.manage_nodes)
+            {
+                continue;
+            }
+            app.revoked = true;
+            app.grants = Grants::default();
+            tx.update_app(&app)?;
+            if tx.oauth_client(app.id)?.is_some() {
+                tx.revoke_oauth_app(app.id)?;
+            }
+            crate::interpreter::registry::reconcile_grants(tx, app.id, &app.grants)?;
+            revoked += 1;
+        }
+        Ok(revoked)
     })
 }
 fn insert_app(

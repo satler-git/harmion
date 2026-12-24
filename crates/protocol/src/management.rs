@@ -19,8 +19,11 @@ pub const MAX_BODY_BYTES: usize = crate::MAX_ORIGINAL_UPLOAD + crate::MAX_RECORD
 /// Raw bytes per streaming chunk (before base64).
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 
-/// A management request frame. One connection may carry several requests in
-/// sequence; the server answers each id before reading the next frame.
+/// A management request frame. One connection may queue several requests; the
+/// server runs normal operations in arrival order, handles `cancel`,
+/// `subscribe` and `unsubscribe` concurrently, and emits `progress`, `chunk`,
+/// `changes` and final `done`/`error` response frames tagged with the request
+/// id. A request id is reopened for reuse when a new request frame arrives.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestFrame {
@@ -130,8 +133,46 @@ impl ResponseFrame {
         }
     }
 
+    /// A progress notification for a running request. The final `done` or
+    /// `error` frame with the same id follows separately.
+    pub fn progress(id: u64, body: Json) -> Self {
+        Self {
+            v: VERSION,
+            id,
+            event: Some("progress".to_owned()),
+            data: None,
+            ok: None,
+            body: Some(body),
+            error: None,
+            index: None,
+        }
+    }
+
+    /// An event from a subscription created with `subscribe`. The frame id is
+    /// the subscribe request id.
+    pub fn event(id: u64, event: &str, body: Json) -> Self {
+        Self {
+            v: VERSION,
+            id,
+            event: Some(event.to_owned()),
+            data: None,
+            ok: None,
+            body: Some(body),
+            error: None,
+            index: None,
+        }
+    }
+
     pub fn is_chunk(&self) -> bool {
         self.event.as_deref() == Some("chunk")
+    }
+
+    pub fn is_progress(&self) -> bool {
+        self.event.as_deref() == Some("progress")
+    }
+
+    pub fn is_event(&self) -> bool {
+        self.event.is_some() && !self.is_chunk() && !self.is_progress()
     }
 
     pub fn decode_chunk(&self) -> Result<Vec<u8>, CodecError> {
@@ -198,6 +239,17 @@ mod tests {
         let error = ResponseFrame::error(2, "forbidden", Some(3));
         assert_eq!(error.error.as_deref(), Some("forbidden"));
         assert_eq!(error.index, Some(3));
+    }
+
+    #[test]
+    fn progress_and_subscription_events_are_typed() {
+        let progress = ResponseFrame::progress(4, json!({"phase": "started"}));
+        assert!(progress.is_progress() && !progress.is_chunk() && !progress.is_event());
+        assert_eq!(progress.body, Some(json!({"phase": "started"})));
+        let event = ResponseFrame::event(9, "changes", json!({"sequence": 1}));
+        assert!(event.is_event() && !event.is_progress() && !event.is_chunk());
+        let chunk = ResponseFrame::chunk(1, b"abc");
+        assert!(chunk.is_chunk() && !chunk.is_progress() && !chunk.is_event());
     }
 
     #[test]

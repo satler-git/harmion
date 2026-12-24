@@ -3,13 +3,16 @@
 
 Builds a node with real owner enrollment, Content and an approved OAuth
 connection, rewrites its on-disk layout to the retired pre-management-plane
-shape (node.json app_listen/oauth_listen, connection.json v1 endpoint and the
-oauth_pending table), then starts the daemon and verifies data, owner policy
-and tokens survive while access moves to Unix sockets.
+shape (node.json app_listen/oauth_listen, connection.json v1 endpoint, the
+oauth_pending table, a bootstrap admin.secret and its App API row), then
+starts the daemon and verifies data, owner policy, the ordinary connected app
+and its token survive while the legacy admin credential is removed/revoked and
+access moves to Unix sockets.
 
 Run from the repository root after `cargo build -p harmiond -p harmion`:
     python3 design_checks/migration_process.py
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -256,6 +259,7 @@ def main():
                 ).encode(),
             )
             assert status == 200 and tokens["token_type"] == "Bearer", tokens
+            ordinary_access_token = tokens["access_token"]
             rc, out = pty_confirm(
                 [CLI, "--node", node, "--owner-key", primary, "owner-enforce", "true"], env=env
             )
@@ -290,6 +294,21 @@ def main():
                         state TEXT NOT NULL, grants TEXT NOT NULL, expires_at INTEGER NOT NULL)"""
                 )
                 db.execute("CREATE INDEX oauth_pending_expiry ON oauth_pending(expires_at)")
+                # Legacy bootstrap admin credential and its App API row.
+                admin_secret = bytes(range(32))
+                (node / "admin.secret").write_bytes(admin_secret)
+                os.chmod(node / "admin.secret", 0o600)
+                legacy_admin_id = bytes([0xAD] * 32)
+                legacy_admin_verifier = hashlib.sha256(
+                    b"harmion:app-credential:v1\0" + admin_secret
+                ).digest()
+                db.execute(
+                    """INSERT INTO apps(
+                        app_id, verifier, expires_at, revoked, read_all, write_all,
+                        call, provide, manage_apps, manage_nodes)
+                        VALUES(?, ?, ?, 0, 1, 1, 1, 1, 1, 1)""",
+                    (legacy_admin_id, legacy_admin_verifier, 2**63 - 1),
+                )
                 db.commit()
             finally:
                 db.close()
@@ -306,18 +325,43 @@ def main():
             migrated_config = json.loads(config_path.read_text())
             assert "app_listen" not in migrated_config and "oauth_listen" not in migrated_config
             after = counts(node)
-            assert after == before, (before, after)
+            # The legacy admin row is revoked in place; only its authorization
+            # generation advance is an expected new row.
+            assert after["apps"] == before["apps"], (before, after)
+            assert after["grant_generations"] == before["grant_generations"] + 1, (before, after)
+            for table in STABLE_TABLES:
+                if table != "grant_generations":
+                    assert after[table] == before[table], (table, before[table], after[table])
+            assert not (node / "admin.secret").exists()
+            db = sqlite3.connect(f"file:{node / 'node.db'}?mode=ro", uri=True)
+            try:
+                legacy = db.execute(
+                    """SELECT revoked, read_all, write_all, call, provide,
+                        manage_apps, manage_nodes FROM apps WHERE app_id=?""",
+                    (legacy_admin_id,),
+                ).fetchone()
+                ordinary = db.execute(
+                    """SELECT a.app_id, a.revoked FROM apps a
+                        JOIN oauth_clients c ON c.app = a.app_id"""
+                ).fetchall()
+            finally:
+                db.close()
+            assert legacy == (1, None, None, 0, 0, 0, 0), legacy
+            assert len(ordinary) == 1 and ordinary[0][1] == 0, ordinary
 
             status = run([CLI, "--node", node, "owner-status"], env=env)
             assert status["enforce"] is True and status["audit_valid"] is True, status
             assert len(status["credentials"]) == 1, status
             got = run([CLI, "--node", node, "get", content_id], env=env)
             assert got["content"]["body"] == "migration fixture body\n", got
-            admin_secret = (node / "admin.secret").read_bytes().hex()
-            status, body = unix_post(sock, "get", bytes.fromhex(content_id), admin_secret)
+            # The retired admin credential no longer authenticates; the ordinary
+            # connected app's OAuth token still reads the preserved Content.
+            status, body = unix_post(sock, "get", bytes.fromhex(content_id), admin_secret.hex())
+            assert status == 401 and body["error"] == "unauthenticated", (status, body)
+            status, body = unix_post(
+                sock, "get", bytes.fromhex(content_id), ordinary_access_token
+            )
             assert status == 200 and body["content"]["body"] == "migration fixture body\n", (status, body)
-            status, body = unix_post(sock, "owner-status", b"", admin_secret)
-            assert status == 400 and body["error"] == "invalid_request", (status, body)
             rc, out = pty_confirm(
                 [CLI, "--node", node, "--owner-key", wrong, "owner-enforce", "false"], env=env
             )
@@ -327,12 +371,13 @@ def main():
 
             # Restarting the migrated node is idempotent.
             daemon.start()
-            assert counts(node) == before
+            assert counts(node) == after
+            assert not (node / "admin.secret").exists()
             assert run([CLI, "--node", node, "owner-status"], env=env)["enforce"] is True
             assert (node / "oauth-identity.json").exists()
         finally:
             daemon.stop()
-    print("PASS: legacy-layout node migrated to management plane without data loss", flush=True)
+    print("PASS: legacy-layout node migrated to management plane; legacy admin credential removed, ordinary app and data preserved", flush=True)
 
 
 if __name__ == "__main__":

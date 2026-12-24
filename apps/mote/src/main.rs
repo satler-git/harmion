@@ -46,7 +46,7 @@ async fn main() {
 fn render_error(error: &Error) -> String {
     match error {
         Error::Client(harmion_client::Error::Api(api)) if api.status == 401 => {
-            "authentication failed; refresh the Mote token or use --owner for local admin".into()
+            "authentication failed; refresh the Mote token or run `mote connect`".into()
         }
         Error::Client(harmion_client::Error::Api(api)) if api.status == 403 => {
             "permission denied for this capture operation".into()
@@ -134,9 +134,9 @@ async fn run(cli: Cli) -> Result<()> {
     // Capture must spool before touching the node or credentials, so a down
     // daemon or an auth error cannot lose the body.
     if let Command::Q(args) = command {
-        return capture(args, cli.node, cli.token_file, cli.owner, output).await;
+        return capture(args, cli.node, cli.token_file, output).await;
     }
-    let client = open_client(cli.node, cli.token_file, cli.owner).await?;
+    let client = open_client(cli.node, cli.token_file).await?;
     match command {
         Command::List(args) => list(&client, args, output, &clock).await,
         Command::Search(args) => search(&client, args, output, &clock).await,

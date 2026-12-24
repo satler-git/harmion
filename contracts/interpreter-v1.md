@@ -41,7 +41,7 @@ grantはアプリ単位の`call`と`provide`、および`provide`時の任意の
 
 ## 3. 承認と名前の一意性
 
-`POST /app/v1/interpreter-approve`（`manage_apps`が必要）の本文は次のJSON。
+所有者専用の管理プレーン操作 `interpreter-approve`（App API からは提供しない。enforce 有効時は R2 の所有者署名が必要）の本文は次のJSON。App API は `interpreter-register` を提供するが、登録のみでは承認されない。
 
 ```json
 {"provider_id": "hex", "replace": false}

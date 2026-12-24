@@ -373,6 +373,34 @@ pub fn condition_from_str(json: &str) -> Result<Condition, String> {
     condition(&spec)
 }
 
+/// Canonical HRQ bytes for a save request managed in-process.
+pub fn encode_save_request(json: &str) -> Result<Vec<u8>, String> {
+    let request = save_request(json)?;
+    harmion_protocol::encode_save_request(&request).map_err(|error| error.to_string())
+}
+
+/// Canonical HQU start request for an in-process management query.
+pub fn encode_query_request(json: &str, limit: u32) -> Result<Vec<u8>, String> {
+    let condition = condition_from_str(json)?;
+    let limit = limit.clamp(1, harmion_protocol::query::MAX_QUERY_PAGE_ITEMS);
+    harmion_protocol::query::encode_request(&harmion_protocol::query::QueryRequest::Start {
+        condition,
+        limit,
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// Canonical HQU next-page request for an in-process management query.
+pub fn encode_query_next_request(cursor_hex: &str, limit: u32) -> Result<Vec<u8>, String> {
+    let cursor = unhex::<32>(cursor_hex).map_err(|_| "cursor must be 32 hex bytes".to_owned())?;
+    let limit = limit.clamp(1, harmion_protocol::query::MAX_QUERY_PAGE_ITEMS);
+    harmion_protocol::query::encode_request(&harmion_protocol::query::QueryRequest::Next {
+        cursor: harmion_protocol::query::QueryCursor(cursor),
+        limit,
+    })
+    .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +479,59 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn management_encoders_match_the_canonical_protocol() {
+        use harmion_protocol::query::{QueryCursor, QueryRequest, decode_request};
+
+        let saved = super::encode_save_request(
+            r#"{"request_id":"0101010101010101010101010101010101010101010101010101010101010101",
+                "content_id":"0202020202020202020202020202020202020202020202020202020202020202",
+                "command":{"type":"create","fields":[{"field":"body","text":"hello"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(&saved[..4], b"HRQ\0");
+        assert_eq!(
+            saved,
+            encode_save_request(
+                &save_request(
+                    r#"{"request_id":"0101010101010101010101010101010101010101010101010101010101010101",
+                        "content_id":"0202020202020202020202020202020202020202020202020202020202020202",
+                        "command":{"type":"create","fields":[{"field":"body","text":"hello"}]}}"#,
+                )
+                .unwrap()
+            )
+            .unwrap()
+        );
+
+        let query = super::encode_query_request(r#"{"type":"conflicted"}"#, 0).unwrap();
+        assert_eq!(
+            decode_request(&query).unwrap(),
+            QueryRequest::Start {
+                condition: Condition::Conflicted,
+                limit: 1,
+            }
+        );
+        let query = super::encode_query_request(r#"{"type":"and","conditions":[]}"#, 99).unwrap();
+        assert_eq!(
+            decode_request(&query).unwrap(),
+            QueryRequest::Start {
+                condition: Condition::And(Vec::new()),
+                limit: harmion_protocol::query::MAX_QUERY_PAGE_ITEMS,
+            }
+        );
+        assert!(super::encode_query_request("nope", 32).is_err());
+
+        let next = super::encode_query_next_request(&"03".repeat(32), 32).unwrap();
+        assert_eq!(
+            decode_request(&next).unwrap(),
+            QueryRequest::Next {
+                cursor: QueryCursor([3; 32]),
+                limit: 32,
+            }
+        );
+        assert!(super::encode_query_next_request("zz", 32).is_err());
     }
 
     #[test]

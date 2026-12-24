@@ -13,7 +13,7 @@ mod subscription_cache;
 mod view;
 pub use error::{ApiError, ApiErrorCode, Error};
 pub use frontier::FrontierWait;
-pub use management::ManagementClient;
+pub use management::{ManagementClient, ManagementSubscription};
 pub use oauth::OAuthTokens;
 pub use protocol::frontier::Frontier;
 pub use provider::{ProviderClient, ProviderEvent};
@@ -329,16 +329,6 @@ fn temp_dir() -> Result<PathBuf, Error> {
 }
 
 impl Client {
-    pub fn from_directory(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let directory = ProtectedDir::open(path)?;
-        let info = Self::read_connection(&directory)?;
-        let credential = directory
-            .read("admin.secret", 32)?
-            .try_into()
-            .map_err(|_| Error::InvalidDiscovery)?;
-        Self::new(info, credential)
-    }
-
     /// Connect with an OAuth access token using the node's pinned App API certificate.
     pub fn from_directory_with_token(path: impl AsRef<Path>, token: &str) -> Result<Self, Error> {
         let credential = protocol::unhex(token).map_err(|_| Error::InvalidRequest)?;

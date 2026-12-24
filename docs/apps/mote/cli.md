@@ -3,7 +3,7 @@
 Mote の `capture` Content を Linux の端末から読む・書く・処理する CLI。Android 版と同じ Harmion の Content を扱う。
 
 状態: 実装済み（V1）/ 対象: Mote CLI（Linux）
-最終更新: 2026-12-19
+最終更新: 2026-12-24
 正となる実装: [apps/mote](../../../apps/mote)、[crates/mote-core](../../../crates/mote-core)
 
 短文 Capture、outbox、接続・credential更新、一覧、詳細、検索、アーカイブ、ピン留めまで。長文、削除、音声は未実装。HUD は別アプリ（[hud.md](hud.md)）で、CLI の `hud` サブコマンドは無い。
@@ -31,15 +31,15 @@ MOTE_NODE=main mote list
 
 - 初回は `mote connect` で所有者に接続を承認してもらい、`capture` と `attachment` を読み、`capture` と `capture-copy` を書ける access token と refresh token を `<node>/mote-credentials.json`（0600）へ保存する。HUD の「Wiki へ」は同じ認可を使う。
 - access tokenは最長10分。期限が近づくとrefresh tokenで自動更新し、rotate後のrefresh tokenを先に保存する。
-- `mote connect` はブラウザを自動で開かない。表示されたURLまたはHarmion Adminの「接続」画面で承認する。
+- `mote connect` はブラウザを自動で開かない。表示された `connection_id` を所有者が `harmion tui` の承認受信箱または `harmion --node DIR connect-approve ID` で承認する。
 - `--token-file FILE` / `MOTE_TOKEN` は既存のaccess tokenを一時的に使う経路。argvの `--token` は廃止した（プロセス一覧と shell history に残るため）。token と `--node` は同じ信頼境界として扱う。他者から渡されたノードディレクトリの `connection.json` に token を送らない。
-- `--owner` はノードディレクトリの `admin.secret` を使う明示的なローカル管理者フォールバック。管理者権限で、実行時に警告を出す。Release の通常経路にしない。
+- `admin.secret` は廃止した。`mote` は管理者フォールバックを持たず、通常の接続フローで得た Mote の access/refresh token だけを使う。`harmion` CLI のアプリ固有操作も `--app-token-file` で通常の token を明示する。
 - ノードの Read / Write Filter は **Content 全体**に対する Kind フィルタで、field 単位の制限ではない。`capture` を含む Content への token は、その Content の他の Kind や属性も編集できる。CLI の builder は `capture.*` の field だけを送るが、Kind フィルタは field-level の境界ではない。
-- `MOTE_NODE` / `MOTE_TOKEN` は非 UTF-8 や空文字ならエラーにする。空 token で所有者経路へフォールバックしない。
+- `MOTE_NODE` / `MOTE_TOKEN` は非 UTF-8 や空文字ならエラーにする。空 token で別の資格情報へフォールバックしない。
 
 ### 接続とcredential
 
-`mote connect` はノードの `connect-start` に読取 `capture`・`attachment` と書込 `capture`・`capture-copy` の grant を出し、`connect-complete` で得た token を `<node>/mote-credentials.json` に保存する。所有者は表示された URL または Harmion Admin の「接続」画面で承認する。Mote 自身は `admin.secret` を読まない。
+`mote connect` はノードの `connect-start` に読取 `capture`・`attachment` と書込 `capture`・`capture-copy` の grant を出し、`connect-complete` で得た token を `<node>/mote-credentials.json` に保存する。所有者は `harmion tui` の承認受信箱または `harmion --node DIR connect-approve ID` で承認する。Mote は `admin.secret` を読まない（`admin.secret` 自体が廃止済み）。
 
 ```sh
 mote connect --timeout 600
@@ -50,8 +50,7 @@ mote auth logout
 
 - credentialはnodeディレクトリごとに0600。同期しない。
 - access tokenの期限が近づくと、`harmion-client` のOAuth refreshで自動更新する。refresh tokenはrotateされるため、新しいaccess tokenを使う前に保存する。
-- nodeが `oauth_origin` を公開していない場合、connectは成功するが自動更新できない。期限後は `mote connect` をやり直す。
-- `--token-file` / `MOTE_TOKEN` は保存済みcredentialより優先される。`--owner` はさらに明示的な管理者フォールバック。優先順は token > `--owner` > 保存済みcredential。
+- `--token-file` / `MOTE_TOKEN` は保存済み credential より優先される。所有者フォールバックはない。
 - `mote connect` はnodeに接続要求を作るだけで、承認は所有者が行う。再接続では、新しいcredentialを保存する前に、前のclientのgrantとOAuth系列をbest-effortで `revoke-self` する。失敗しても新接続は成立し、古い系列は期限（最長30日）で消える。
 - `mote auth logout` はnodeの `revoke-self` でgrantとOAuth系列を失効させ、成功後にローカルcredentialを消す。ノードに到達できない場合はローカルcredentialを残して再試行できる。
 
@@ -60,7 +59,7 @@ mote auth logout
 以下は Mote token を設定済みの例。初回は `mote connect` を実行する。
 
 ```sh
-# 初回接続（所有者がHarmion Admin > 接続で承認）
+# 初回接続（所有者が harmion tui の承認受信箱または connect-approve で承認）
 mote --node ~/.local/share/harmion/main connect
 mote auth status
 mote auth logout
@@ -114,12 +113,6 @@ mote archive 7f3a9c1e 0123abcd
 mote unarchive 7f3a9c1e
 mote pin 7f3a9c1e
 mote unpin 7f3a9c1e
-```
-
-`--owner` はローカル管理者フォールバック:
-
-```sh
-mote --owner --node ~/.local/share/harmion/main list
 ```
 
 Content ID は完全な64桁、または一意な1桁以上の prefix を受け付ける。`show` / `archive` などは全captureに対して最短の一意prefixで解決し、複数に一致した場合は候補を表示して失敗する。`list` は表示中の行だけで一意な最短prefixを出す。`retry` の ID は4桁以上。
@@ -217,23 +210,19 @@ cargo test -p mote-core -p mote --offline
 cargo clippy -p mote-core -p mote --offline --all-targets -- -D warnings
 ```
 
-一時ノードでの確認。`--owner` はローカル確認専用で、通常運用では Mote token を使う。
+一時ノードでの確認。通常の `mote connect` と所有者承認で得た credential（または `--token-file`）を使う。`--owner` / `admin.secret` は廃止した。
 
 ```sh
 tmp="$(mktemp -d)"
 target/debug/harmiond init "$tmp/node"
-mote="env MOTE_STATE_DIR=$tmp/state target/debug/mote --owner --node $tmp/node"
-
-# ノードを起動せずにoutboxへ保存されることを確認する
-$mote q "offline" || true
-$mote pending
-
-target/debug/harmiond run "$tmp/node" &   # 別ターミナルでもよい
-sleep 1
-$mote retry
-$mote pending
-$mote q "確認"
+target/debug/harmiond run "$tmp/node" &
+target/debug/mote --node "$tmp/node" connect --timeout 600 &
+# 別ターミナルまたは以降の手順で、表示された connection_id を所有者が承認する
+# harmion --node "$tmp/node" connect-approve CONNECTION_ID
+# 承認・完了後:
+mote="env MOTE_STATE_DIR=$tmp/state target/debug/mote --node $tmp/node"
 $mote list
+$mote q "確認"
 id="$($mote list --json | jq -r '.[0].id')"
 $mote show "$id"
 $mote archive "$id"
@@ -243,7 +232,7 @@ kill %1
 rm -rf "$tmp"
 ```
 
-接続フローの確認。所有者承認は通常Harmion Adminで行う。ローカルのenforce無効ノードなら `harmion connect-approve` でも確認できる。
+接続フローの確認。所有者承認は `harmion tui` の承認受信箱または `harmion connect-approve` で行う。
 
 ```sh
 tmp="$(mktemp -d)"

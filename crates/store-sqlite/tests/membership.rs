@@ -73,7 +73,7 @@ impl Test {
             epoch: LogEpoch([2; 32]),
         };
         let mut db = SqliteStore::open(path.join("db"), identity).unwrap();
-        let (_, admin) = application::bootstrap_admin(&mut db, &mut Entropy(10), i64::MAX).unwrap();
+        let (_, admin) = application::seed_test_app(&mut db, &mut Entropy(10), i64::MAX).unwrap();
         membership_state::initialize(&mut db, &signer(2), member(2), true).unwrap();
         membership_state::approve(
             &mut db,
@@ -682,7 +682,7 @@ fn a_joined_node_cannot_use_its_local_identity_as_cluster_authority() {
         epoch: LogEpoch([4; 32]),
     };
     let mut c = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, _admin) = application::bootstrap_admin(&mut c, &mut Entropy(20), i64::MAX).unwrap();
+    let (_, _admin) = application::seed_test_app(&mut c, &mut Entropy(20), i64::MAX).unwrap();
     membership_state::initialize(&mut c, &signer(4), member(4), false).unwrap();
     assert!(matches!(
         membership_state::approve(
@@ -864,7 +864,7 @@ fn a_join_with_a_distinct_anchor_projects_the_anchor_into_the_peer_table() {
         epoch: LogEpoch([5; 32]),
     };
     let mut b = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, _admin) = application::bootstrap_admin(&mut b, &mut Entropy(30), i64::MAX).unwrap();
+    let (_, _admin) = application::seed_test_app(&mut b, &mut Entropy(30), i64::MAX).unwrap();
     membership_state::initialize(&mut b, &signer(5), member(5), false).unwrap();
     let root =
         a.db.transaction(|tx| tx.membership_root())

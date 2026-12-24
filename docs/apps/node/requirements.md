@@ -1,6 +1,6 @@
 # Harmion for Android — 要件定義・実装指針
 
-状態: 要件 / 対象: Harmion for Android（ノードアプリ・管理画面・SDK）
+状態: 要件（2026-12-24 管理プレーン/in-process JNI、SDKデータプレーンの暫定pinned loopback HTTPSを反映） / 対象: Harmion for Android（ノードアプリ・管理画面・SDK）
 最終更新: 2026-12-19
 正となる実装: [android/app](../../../android/app)、[android/sdk](../../../android/sdk)、[crates/android](../../../crates/android)、[crates/runtime](../../../crates/runtime)
 
@@ -65,10 +65,10 @@ flowchart TD
     Wiki --> SDK
     Other --> SDK
     SDK -->|"Binder: discovery / lifecycle"| Service
-    SDK -->|"HTTPS / WebSocket"| API
+    SDK -->|"pinned HTTPS / WebSocket（暫定）"| API
     SDK -->|"Intent"| Approval
-    Approval --> API
-    Admin --> API
+    Approval --> Runtime
+    Admin -->|"in-process / JNI"| Runtime
     Service --> Runtime
     Scheduler --> Runtime
     API --> Runtime
@@ -210,9 +210,9 @@ Androidによる予告なしのプロセス終了を考慮する。
 
 ### 基本方式
 
-Binderを制御プレーン、既存HTTPS App APIおよびWebSocketをデータプレーンとして利用する。
+ノードアプリ自身の管理画面・管理操作は in-process / JNI の所有者管理プレーンを呼ぶ。サードパーティSDKアプリは Binder を制御プレーン、pinned loopback HTTPS の App API および WebSocket をデータプレーンとして利用する（別UIDのためノードアプリのUDSへ到達できない間の暫定。BinderでFDを渡すブリッジ実装後にUDSへ移す）。
 
-Binder上にQuery、Edit、Subscribeなどのデータ操作APIを再実装する方式は採用しない。
+利用アプリのデータ操作を管理プレーンの操作へ混ぜない。Binder上にQuery、Edit、Subscribeなどのデータ操作APIを再実装する方式は採用しない。
 
 ### Bound Serviceの責任
 
@@ -225,7 +225,7 @@ Binder上にQuery、Edit、Subscribeなどのデータ操作APIを再実装す�
 
 利用アプリは必要な間だけServiceへのbindを維持する。
 
-HTTPS App APIはloopbackに限定し、既存のTLS・Bearer Tokenによる認証・認可を維持する。loopback接続であることだけを信頼根拠としない。
+SDK向けHTTPS App APIはloopbackに限定し、既存のTLS・Bearer Tokenによる認証・認可を維持する。loopback接続であることだけを信頼根拠にしない。管理プレーンはこのloopback TLS/CAを使わず、OSユーザー制約のUDS（またはAndroidのin-process JNI）と所有者認可を使う。
 
 Peer APIのリスナーとApp APIのリスナーは明確に区別する。
 
@@ -243,26 +243,26 @@ Binderで検証したアプリの識別情報を、実際の認可要求と安�
 
 ## 8. アプリケーションの認可
 
-既存のOAuth・PKCE・統合接続APIを可能な限り再利用する。
+ローカルノードのブラウザ OAuth・PKCE・redirect・state・管理用 CA は削除した。登録・要求・所有者承認・単回 code・access/refresh・期限・失効・監査という統合接続の状態機械を維持し、認可の入口を UDS の HTTP と Android の in-process 経路へ置く。
 
-Android独自の認可モデルを新設するのではなく、既存モデルに対するネイティブな接続・承認アダプターとして実装する。
+Android独自の認可モデルを新設するのではなく、既存の統合接続モデルに対するネイティブな接続・承認アダプターとして実装する。
 
 ### 初回接続フロー
 
 1. 利用アプリがHarmion Serviceへbindする。
-2. App APIの接続先と証明書情報を取得する。
-3. 必要なgrantを指定して統合接続要求を作成する。
+2. App APIの接続先と証明書情報を取得する（SDKアプリはpinned loopback HTTPS、ノードアプリ内は管理プレーン）。
+3. 必要なgrantを指定して`connect-start`で統合接続要求を作成する（要求secretは保持し、URL・ログへ出さない）。
 4. IntentによってHarmionの承認Activityを起動する。
 5. ユーザーが要求元アプリ、権限、有効期間を確認する。
-6. 必要な所有者認証を行い、承認または拒否する。
-7. 利用アプリが既存の認可手続きによってAccess TokenとRefresh Tokenを取得する。
-8. 以後、既存App APIを利用する。
+6. 必要な所有者認証（Keystoreで包んだ所有者鍵のSSHSIG）をin-process管理プレーンで行い、承認または拒否する。
+7. 利用アプリが要求secretで`connect-complete`を呼び、得た単回codeを`POST /app/v1/oauth-token`でAccess TokenとRefresh Tokenに交換する。
+8. 以後、App APIを通常のアプリ資格情報で利用する。`admin.secret`は使わない。
 
 承認ActivityはShizukuやNostrのAmberに近いUXを参考とする。
 
 システム全体に描画するオーバーレイ権限ではなく、ダイアログ風Activityを利用する方向を推奨する。
 
-IntentやActivityの結果に長期資格情報を不用意に含めない。既存のrequest secret、PKCE、stateなどの保護を維持する。
+IntentやActivityの結果に長期資格情報を不用意に含めない。要求secretは要求ごとに保持し、承認・完了の応答に長期資格情報を含めない。
 
 ### 認可の有効期限
 
@@ -286,7 +286,7 @@ Access Tokenの短い有効期間は維持し、Refresh Token系列または認�
 
 延長には明示的なユーザー承認と必要な所有者認証を要求する。延長を理由にgrantを暗黙的に拡大しない。
 
-管理画面から認可の期限確認・延長・短縮・失効を行えるようにする。
+ノードアプリの管理画面から認可の期限確認・延長・短縮・失効を行えるようにする（管理プレーンの所有者操作）。
 
 現状の30日固定の認可仕様を変更する必要がある場合は、Android限定の例外ではなくCore共通の認可仕様の拡張として検討する。
 
@@ -299,7 +299,7 @@ Access Tokenの短い有効期間は維持し、Refresh Token系列または認�
 - Bound Serviceへの接続・切断。
 - 接続先の発見。
 - 認可Activityの起動。
-- OAuth資格情報の安全な保存・更新。
+- 統合接続で得た access/refresh 資格情報の安全な保存・更新。
 - TLS証明書の検証。
 - App API・Provider APIの利用。
 - ノード停止・再起動時の再接続。

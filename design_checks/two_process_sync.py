@@ -212,8 +212,9 @@ def main():
             a.cli("approve", b.path / "peer.json", ok=False)
             b.cli("sync", a.identity["node_id"], ok=False)
             for node in nodes:
-                for name in ["node.db", "admin.secret", "private-key.der", "connection.json", "iroh.secret"]:
+                for name in ["node.db", "private-key.der", "connection.json", "iroh.secret"]:
                     assert (node.path / name).stat().st_mode & 0o077 == 0, name
+                assert not (node.path / "admin.secret").exists()
             print("PASS: two daemon processes, CLI, partition, late resolution, deletion conflict, crash/replay, finite echo, startup and save-triggered sync, retirement")
         finally:
             for node in nodes:

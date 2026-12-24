@@ -4,18 +4,22 @@
 //! directory and is reachable only by the node's OS user (peer credentials).
 //! Remote access goes through an SSH stdio bridge that proxies the same bytes.
 #[cfg(unix)]
-use crate::{Error, SharedStore, SystemHost, error_map, management, transport};
+use crate::{Error, error_map, management, transport};
 #[cfg(unix)]
-use harmion_node::{access::Actor, application::Host, storage::Store};
+use harmion_node::{application::Host, storage::Store};
 #[cfg(unix)]
 use harmion_protocol::management::{self as wire, MAX_FRAME_BYTES, RequestFrame, ResponseFrame};
 #[cfg(unix)]
 use serde_json::json;
 #[cfg(unix)]
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, Write},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     task::{Context as TaskContext, Poll},
 };
 #[cfg(unix)]
@@ -23,13 +27,11 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     sync::{Semaphore, mpsc, watch},
-    task::JoinSet,
+    task::{AbortHandle, JoinSet},
 };
 
 #[cfg(unix)]
 const CONNECTION_LIMIT: usize = 32;
-#[cfg(unix)]
-const MAX_CONCURRENT_REQUESTS: usize = 8;
 
 #[cfg(unix)]
 pub async fn serve<S: Store + Send + 'static>(
@@ -118,129 +120,545 @@ async fn write_frame(
 }
 
 #[cfg(unix)]
+const MAX_QUEUED_REQUESTS: usize = 32;
+#[cfg(unix)]
+const MAX_SUBSCRIPTIONS: usize = 8;
+#[cfg(unix)]
+const MAX_SUBSCRIPTION_TOPICS: usize = 4;
+#[cfg(unix)]
+const PROGRESS_OPERATIONS: [&str; 2] = ["export", "sync"];
+
+// One operation per connection is dispatched at a time. A cancel request is
+// accepted while it runs; the state lets the operation and cancel race without
+// both emitting a final frame.
+#[cfg(unix)]
+const OP_RUNNING: u8 = 0;
+#[cfg(unix)]
+const OP_FINISHED: u8 = 1;
+#[cfg(unix)]
+const OP_CANCELLED: u8 = 2;
+
+#[cfg(unix)]
+struct DecodedRequest {
+    frame: RequestFrame,
+    op: String,
+    body: Vec<u8>,
+    challenge: Option<[u8; 32]>,
+    signature: Option<Vec<u8>>,
+}
+
+#[cfg(unix)]
+struct ActiveOperation {
+    id: u64,
+    handle: AbortHandle,
+    state: Arc<AtomicU8>,
+}
+
+#[cfg(unix)]
+struct SubscriptionEvent {
+    id: u64,
+    sequence: u64,
+}
+
+#[cfg(unix)]
+fn decode_request(raw: Vec<u8>) -> Result<DecodedRequest, Box<ResponseFrame>> {
+    let request: RequestFrame = match serde_json::from_slice(&raw) {
+        Ok(request) => request,
+        Err(_) => return Err(Box::new(ResponseFrame::error(0, "invalid_request", None))),
+    };
+    let id = request.id;
+    if request.v != wire::VERSION {
+        return Err(Box::new(ResponseFrame::error(
+            id,
+            "unsupported_version",
+            None,
+        )));
+    }
+    if !wire::validate_operation(&request.op) {
+        return Err(Box::new(ResponseFrame::error(id, "invalid_request", None)));
+    }
+    let body = match request.decode_body() {
+        Ok(body) => body,
+        Err(_) => return Err(Box::new(ResponseFrame::error(id, "invalid_body", None))),
+    };
+    let challenge = match request.decode_challenge() {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(Box::new(ResponseFrame::error(
+                id,
+                "invalid_challenge",
+                None,
+            )));
+        }
+    };
+    let signature = match request.decode_signature() {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(Box::new(ResponseFrame::error(
+                id,
+                "invalid_signature",
+                None,
+            )));
+        }
+    };
+    Ok(DecodedRequest {
+        op: request.op.clone(),
+        frame: request,
+        body,
+        challenge,
+        signature,
+    })
+}
+
+/// Messages to the connection writer. The writer drops any ordinary frame
+/// for a request id after that id's final `done`/`error` frame was written, so
+/// a cancelled task or blocking export cannot leave trailing frames that
+/// corrupt the next request. Subscription events are not request finals and
+/// are delivered explicitly.
+#[cfg(unix)]
+enum Outbound {
+    Frame(ResponseFrame),
+    SubscriptionEvent(ResponseFrame),
+    Reopen(u64),
+}
+
+#[cfg(unix)]
+async fn send_frame(frames: &mpsc::Sender<Outbound>, frame: ResponseFrame) -> Result<(), Error> {
+    frames
+        .send(Outbound::Frame(frame))
+        .await
+        .map_err(|_| transport("management writer closed"))
+}
+
+#[cfg(unix)]
+async fn send_subscription_event(
+    frames: &mpsc::Sender<Outbound>,
+    frame: ResponseFrame,
+) -> Result<(), Error> {
+    frames
+        .send(Outbound::SubscriptionEvent(frame))
+        .await
+        .map_err(|_| transport("management writer closed"))
+}
+
+#[cfg(unix)]
+async fn reopen_request(frames: &mpsc::Sender<Outbound>, id: u64) -> Result<(), Error> {
+    frames
+        .send(Outbound::Reopen(id))
+        .await
+        .map_err(|_| transport("management writer closed"))
+}
+
+#[cfg(unix)]
+async fn send_error(frames: &mpsc::Sender<Outbound>, id: u64, error: &Error) -> Result<(), Error> {
+    let (code, index) = error_map::code(error);
+    send_frame(frames, ResponseFrame::error(id, code, index)).await
+}
+
+#[cfg(unix)]
+fn parse_u64_body(body: &[u8]) -> Option<u64> {
+    <[u8; 8]>::try_from(body).ok().map(u64::from_be_bytes)
+}
+
+#[cfg(unix)]
+async fn run_operation<S: Store + Send + 'static>(
+    request: DecodedRequest,
+    context: Arc<management::Context<S>>,
+    frames: mpsc::Sender<Outbound>,
+    done: mpsc::Sender<u64>,
+    state: Arc<AtomicU8>,
+) {
+    let id = request.frame.id;
+    let operation = request.op.as_str();
+    let progress = PROGRESS_OPERATIONS.contains(&operation);
+    let cancelled = || state.load(Ordering::SeqCst) == OP_CANCELLED;
+    if cancelled() {
+        return;
+    }
+    let owner_authorized = match management::preauthorize(
+        &context.store,
+        operation,
+        &request.body,
+        request.challenge,
+        request.signature.clone(),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            if state
+                .compare_exchange(OP_RUNNING, OP_FINISHED, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                let _ = send_error(&frames, id, &error).await;
+                let _ = done.send(id).await;
+            }
+            return;
+        }
+    };
+    if cancelled() {
+        return;
+    }
+    if progress {
+        let _ = send_frame(
+            &frames,
+            ResponseFrame::progress(id, json!({"operation": operation, "phase": "started"})),
+        )
+        .await;
+    }
+    let outcome = if operation == "export" {
+        run_export(context, id, &frames, &state)
+            .await
+            .map(|()| json!({"exported": true}))
+    } else {
+        management::dispatch(&context, operation, request.body, owner_authorized).await
+    };
+    if state
+        .compare_exchange(OP_RUNNING, OP_FINISHED, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        // Cancel already emitted the final `cancelled` error frame; the writer
+        // also drops any frame that raced past this point.
+        return;
+    }
+    let final_frame = match outcome {
+        Ok(value) => {
+            if progress {
+                let _ = send_frame(
+                    &frames,
+                    ResponseFrame::progress(
+                        id,
+                        json!({"operation": operation, "phase": "completed"}),
+                    ),
+                )
+                .await;
+            }
+            ResponseFrame::done(id, value)
+        }
+        Err(error) => {
+            let (code, index) = error_map::code(&error);
+            ResponseFrame::error(id, code, index)
+        }
+    };
+    let _ = send_frame(&frames, final_frame).await;
+    let _ = done.send(id).await;
+}
+
+#[cfg(unix)]
 async fn connection<S: Store + Send + 'static>(
     stream: UnixStream,
     context: Arc<management::Context<S>>,
 ) -> Result<(), Error> {
-    let (mut reader, mut writer) = stream.into_split();
-    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
-    loop {
-        let Some(raw) = read_frame(&mut reader).await? else {
-            return Ok(());
-        };
-        let request: RequestFrame = match serde_json::from_slice(&raw) {
-            Ok(request) => request,
-            Err(_) => {
-                let done = ResponseFrame::error(0, "invalid_request", None);
-                write_frame(&mut writer, &done).await?;
-                continue;
-            }
-        };
-        let id = request.id;
-        if request.v != wire::VERSION {
-            let done = ResponseFrame::error(id, "unsupported_version", None);
-            write_frame(&mut writer, &done).await?;
-            continue;
-        }
-        if !wire::validate_operation(&request.op) {
-            let done = ResponseFrame::error(id, "invalid_request", None);
-            write_frame(&mut writer, &done).await?;
-            continue;
-        }
-        let body = match request.decode_body() {
-            Ok(body) => body,
-            Err(_) => {
-                let done = ResponseFrame::error(id, "invalid_body", None);
-                write_frame(&mut writer, &done).await?;
-                continue;
-            }
-        };
-        let challenge = match request.decode_challenge() {
-            Ok(value) => value,
-            Err(_) => {
-                let done = ResponseFrame::error(id, "invalid_challenge", None);
-                write_frame(&mut writer, &done).await?;
-                continue;
-            }
-        };
-        let signature = match request.decode_signature() {
-            Ok(value) => value,
-            Err(_) => {
-                let done = ResponseFrame::error(id, "invalid_signature", None);
-                write_frame(&mut writer, &done).await?;
-                continue;
-            }
-        };
-        let Ok(_permit) = slots.clone().try_acquire_owned() else {
-            let done = ResponseFrame::error(id, "capacity", None);
-            write_frame(&mut writer, &done).await?;
-            continue;
-        };
-        if request.op == "export" {
-            if !body.is_empty() {
-                let done = ResponseFrame::error(id, "invalid_request", None);
-                write_frame(&mut writer, &done).await?;
-                continue;
-            }
-            if let Err(error) =
-                management::authorize(&context.store, "export", &[], challenge, signature).await
-            {
-                let (code, index) = error_map::code(&error);
-                write_frame(&mut writer, &ResponseFrame::error(id, code, index)).await?;
-                continue;
-            }
-            send_export(&context, id, &mut writer).await?;
-            continue;
-        }
-        if management::requires_owner_assertion(&request.op)
-            && let Err(error) = management::authorize(
-                &context.store,
-                &request.op,
-                &body,
-                challenge,
-                signature.clone(),
-            )
-            .await
-        {
-            let (code, index) = error_map::code(&error);
-            write_frame(&mut writer, &ResponseFrame::error(id, code, index)).await?;
-            continue;
-        }
-        let response =
-            match management::dispatch(&context, &request.op, body, challenge, signature).await {
-                Ok(value) => ResponseFrame::done(id, value),
-                Err(error) => {
-                    let (code, index) = error_map::code(&error);
-                    ResponseFrame::error(id, code, index)
+    let (mut reader, writer) = stream.into_split();
+    let (frames_tx, mut frames_rx) = mpsc::channel::<Outbound>(128);
+    let write_task = tokio::spawn(async move {
+        let mut writer = writer;
+        let mut finalized = HashSet::new();
+        while let Some(message) = frames_rx.recv().await {
+            let frame = match message {
+                Outbound::Reopen(id) => {
+                    finalized.remove(&id);
+                    continue;
+                }
+                Outbound::SubscriptionEvent(frame) => frame,
+                Outbound::Frame(frame) => {
+                    if finalized.contains(&frame.id) {
+                        continue;
+                    }
+                    // `done` and `error` have `ok` set and no event; chunks,
+                    // progress and subscription events are non-final events.
+                    if frame.event.is_none() && frame.ok.is_some() {
+                        finalized.insert(frame.id);
+                    }
+                    frame
                 }
             };
-        write_frame(&mut writer, &response).await?;
+            if write_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+    let (reader_tx, mut reader_rx) = mpsc::channel::<Vec<u8>>(MAX_QUEUED_REQUESTS + 2);
+    let read_task = tokio::spawn(async move {
+        while let Ok(Some(raw)) = read_frame(&mut reader).await {
+            if reader_tx.send(raw).await.is_err() {
+                break;
+            }
+        }
+    });
+    let (done_tx, mut done_rx) = mpsc::channel::<u64>(MAX_QUEUED_REQUESTS + 2);
+    let (events_tx, mut events_rx) = mpsc::channel::<SubscriptionEvent>(64);
+    let mut queue: VecDeque<DecodedRequest> = VecDeque::new();
+    let mut active: Option<ActiveOperation> = None;
+    let mut subscriptions: HashMap<u64, tokio::task::JoinHandle<()>> = HashMap::new();
+
+    let start_next = |queue: &mut VecDeque<DecodedRequest>,
+                      active: &mut Option<ActiveOperation>| {
+        if active.is_none()
+            && let Some(request) = queue.pop_front()
+        {
+            let id = request.frame.id;
+            let state = Arc::new(AtomicU8::new(OP_RUNNING));
+            let task_state = state.clone();
+            let context = context.clone();
+            let frames = frames_tx.clone();
+            let done = done_tx.clone();
+            let handle = tokio::spawn(async move {
+                run_operation(request, context, frames, done, task_state).await;
+            });
+            *active = Some(ActiveOperation {
+                id,
+                handle: handle.abort_handle(),
+                state,
+            });
+        }
+    };
+
+    let outcome: Result<(), Error> = async {
+        loop {
+            tokio::select! {
+                raw = reader_rx.recv() => {
+                    let Some(raw) = raw else { break; };
+                    let decoded = match decode_request(raw) {
+                        Ok(decoded) => decoded,
+                        Err(response) => {
+                            reopen_request(&frames_tx, response.id).await?;
+                            send_frame(&frames_tx, *response).await?;
+                            continue;
+                        }
+                    };
+                    let id = decoded.frame.id;
+                    reopen_request(&frames_tx, id).await?;
+                    match decoded.op.as_str() {
+                        "cancel" => {
+                            let target = match parse_u64_body(&decoded.body) {
+                                Some(target) => target,
+                                None => {
+                                    send_frame(&frames_tx, ResponseFrame::error(id, "invalid_request", None)).await?;
+                                    continue;
+                                }
+                            };
+                            let mut cancelled = false;
+                            if active.as_ref().is_some_and(|active| active.id == target) {
+                                let active_ref = active.as_ref().expect("checked");
+                                if active_ref.state.compare_exchange(
+                                    OP_RUNNING,
+                                    OP_CANCELLED,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                ).is_ok() {
+                                    active_ref.handle.abort();
+                                    active.take();
+                                    send_frame(&frames_tx, ResponseFrame::error(target, "cancelled", None)).await?;
+                                    cancelled = true;
+                                }
+                            } else if let Some(position) =
+                                queue.iter().position(|queued| queued.frame.id == target)
+                            {
+                                queue.remove(position);
+                                send_frame(&frames_tx, ResponseFrame::error(target, "cancelled", None)).await?;
+                                cancelled = true;
+                            }
+                            send_frame(&frames_tx, ResponseFrame::done(id, json!({"cancelled": cancelled}))).await?;
+                            start_next(&mut queue, &mut active);
+                        }
+                        "unsubscribe" => {
+                            let removed = match parse_u64_body(&decoded.body) {
+                                Some(target) => {
+                                    let removed = subscriptions.remove(&target);
+                                    if let Some(handle) = removed { handle.abort(); true } else { false }
+                                }
+                                None => {
+                                    send_frame(&frames_tx, ResponseFrame::error(id, "invalid_request", None)).await?;
+                                    continue;
+                                }
+                            };
+                            send_frame(&frames_tx, ResponseFrame::done(id, json!({"unsubscribed": removed}))).await?;
+                        }
+                        "subscribe" => {
+                            #[derive(serde::Deserialize)]
+                            #[serde(deny_unknown_fields)]
+                            struct Request { topics: Vec<String> }
+                            let request: Request = match serde_json::from_slice(&decoded.body) {
+                                Ok(request) => request,
+                                Err(_) => {
+                                    send_frame(&frames_tx, ResponseFrame::error(id, "invalid_request", None)).await?;
+                                    continue;
+                                }
+                            };
+                            if request.topics.is_empty()
+                                || request.topics.len() > MAX_SUBSCRIPTION_TOPICS
+                                || request.topics.iter().any(|topic| topic != "changes")
+                                || subscriptions.contains_key(&id)
+                            {
+                                send_frame(&frames_tx, ResponseFrame::error(id, "invalid_request", None)).await?;
+                                continue;
+                            }
+                            if subscriptions.len() >= MAX_SUBSCRIPTIONS {
+                                send_frame(&frames_tx, ResponseFrame::error(id, "capacity", None)).await?;
+                                continue;
+                            }
+                            send_frame(
+                                &frames_tx,
+                                ResponseFrame::done(id, json!({"subscription": id, "topics": request.topics})),
+                            ).await?;
+                            let mut changes = context.store.subscribe_changes();
+                            let events = events_tx.clone();
+                            let mut sequence = 0u64;
+                            subscriptions.insert(
+                                id,
+                                tokio::spawn(async move {
+                                    while changes.changed().await.is_ok() {
+                                        sequence += 1;
+                                        if events.send(SubscriptionEvent { id, sequence }).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        _ => {
+                            if active.is_none() && queue.is_empty() {
+                                queue.push_back(decoded);
+                                start_next(&mut queue, &mut active);
+                            } else if queue.len() >= MAX_QUEUED_REQUESTS {
+                                send_frame(&frames_tx, ResponseFrame::error(id, "capacity", None)).await?;
+                            } else {
+                                queue.push_back(decoded);
+                            }
+                        }
+                    }
+                }
+                completed = done_rx.recv() => {
+                    let Some(id) = completed else { break; };
+                    if active.as_ref().is_some_and(|active| active.id == id) {
+                        active.take();
+                        start_next(&mut queue, &mut active);
+                    }
+                }
+                event = events_rx.recv() => {
+                    let Some(event) = event else { break; };
+                    if !subscriptions.contains_key(&event.id) {
+                        continue;
+                    }
+                    send_subscription_event(
+                        &frames_tx,
+                        ResponseFrame::event(
+                            event.id,
+                            "changes",
+                            json!({"topic": "changes", "sequence": event.sequence}),
+                        ),
+                    ).await?;
+                }
+            }
+        }
+        Ok(())
+    }.await;
+
+    read_task.abort();
+    let _ = read_task.await;
+    if let Some(active) = active.take() {
+        active.state.store(OP_CANCELLED, Ordering::SeqCst);
+        active.handle.abort();
+    }
+    for (_, handle) in subscriptions.drain() {
+        handle.abort();
+    }
+    drop(frames_tx);
+    write_task.abort();
+    let _ = write_task.await;
+    outcome
+}
+
+#[cfg(unix)]
+fn write_export<S: Store + Send + 'static>(
+    store: &crate::SharedStore<S>,
+    snapshot: &harmion_node::export::Snapshot,
+    output: impl Write,
+) -> Result<(), Error> {
+    let mut writer = harmion_protocol::export::ExportWriter::start(output)?;
+    let mut after = None;
+    let mut exported = std::collections::BTreeSet::new();
+    loop {
+        let ids = store
+            .run_blocking(|db| {
+                snapshot.ids(
+                    db,
+                    harmion_node::access::Actor::Owner,
+                    crate::SystemHost.now_micros(),
+                    after,
+                )
+            })
+            .map_err(Error::Node)?;
+        if ids.is_empty() {
+            writer.finish()?;
+            return Ok(());
+        }
+        for id in ids {
+            let graph = store
+                .run_blocking(|db| {
+                    snapshot.content(
+                        db,
+                        harmion_node::access::Actor::Owner,
+                        crate::SystemHost.now_micros(),
+                        id,
+                    )
+                })
+                .map_err(Error::Node)?;
+            writer.content(&graph, id)?;
+            for hash in harmion_protocol::export::original_hashes(&graph, id) {
+                if exported.insert(hash) {
+                    let data = store
+                        .run_blocking(|db| {
+                            snapshot.original(
+                                db,
+                                harmion_node::access::Actor::Owner,
+                                crate::SystemHost.now_micros(),
+                                &hash,
+                            )
+                        })
+                        .map_err(Error::Node)?;
+                    writer.original(hash, data.as_deref())?;
+                }
+            }
+            after = Some(id);
+        }
     }
 }
 
 #[cfg(unix)]
-enum StreamMessage {
-    Chunk(Vec<u8>),
-    Done,
-    Failed(Error),
+struct FrameWriter<'a> {
+    id: u64,
+    frames: &'a mpsc::Sender<Outbound>,
+    state: &'a AtomicU8,
+    chunks: u64,
 }
 
 #[cfg(unix)]
-struct ChunkWriter<'a>(&'a mpsc::Sender<StreamMessage>);
-
-#[cfg(unix)]
-impl Write for ChunkWriter<'_> {
+impl Write for FrameWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.is_empty() {
-            return Ok(0);
+        if self.state.load(Ordering::SeqCst) != OP_RUNNING {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        let mut offset = 0;
-        while offset < bytes.len() {
-            let end = (offset + 32 * 1024).min(bytes.len());
-            self.0
-                .blocking_send(StreamMessage::Chunk(bytes[offset..end].to_vec()))
+        for chunk in bytes.chunks(32 * 1024) {
+            if self.state.load(Ordering::SeqCst) != OP_RUNNING {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            self.frames
+                .blocking_send(Outbound::Frame(ResponseFrame::chunk(self.id, chunk)))
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"))?;
-            offset = end;
+            self.chunks += 1;
+            if self.chunks.is_multiple_of(16) {
+                if self.state.load(Ordering::SeqCst) != OP_RUNNING {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                let _ = self
+                    .frames
+                    .blocking_send(Outbound::Frame(ResponseFrame::progress(
+                        self.id,
+                        json!({"operation": "export", "phase": "streaming", "chunks": self.chunks}),
+                    )));
+            }
         }
         Ok(bytes.len())
     }
@@ -250,101 +668,32 @@ impl Write for ChunkWriter<'_> {
 }
 
 #[cfg(unix)]
-async fn send_export<S: Store + Send + 'static>(
-    context: &management::Context<S>,
+async fn run_export<S: Store + Send + 'static>(
+    context: Arc<management::Context<S>>,
     id: u64,
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    frames: &mpsc::Sender<Outbound>,
+    state: &Arc<AtomicU8>,
 ) -> Result<(), Error> {
     let permit = match context.export_slot.clone().try_acquire_owned() {
         Ok(permit) => permit,
-        Err(_) => {
-            let (code, index) = error_map::code(&Error::Node(harmion_node::Error::ExportBusy));
-            write_frame(writer, &ResponseFrame::error(id, code, index)).await?;
-            return Ok(());
-        }
+        Err(_) => return Err(Error::Node(harmion_node::Error::ExportBusy)),
     };
-    let snapshot = match management::export_snapshot(&context.store).await {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let (code, index) = error_map::code(&error);
-            write_frame(writer, &ResponseFrame::error(id, code, index)).await?;
-            return Ok(());
-        }
-    };
+    let snapshot = management::export_snapshot(&context.store).await?;
     let store = context.store.clone();
-    let (sender, mut receiver) = mpsc::channel::<StreamMessage>(2);
+    let sender = frames.clone();
+    let state = state.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut output = ChunkWriter(&sender);
-        let outcome = write_export(&store, &snapshot, &mut output);
-        match outcome {
-            Ok(()) => {
-                let _ = sender.blocking_send(StreamMessage::Done);
-            }
-            Err(error) => {
-                let _ = sender.blocking_send(StreamMessage::Failed(error));
-            }
-        }
-    });
-    let mut failure = None;
-    while let Some(message) = receiver.recv().await {
-        match message {
-            StreamMessage::Chunk(bytes) => {
-                write_frame(writer, &ResponseFrame::chunk(id, &bytes)).await?;
-            }
-            StreamMessage::Done => break,
-            StreamMessage::Failed(error) => {
-                failure = Some(error);
-                break;
-            }
-        }
-    }
-    let done = match failure {
-        None => ResponseFrame::done(id, json!({"exported": true})),
-        Some(error) => {
-            let (code, index) = error_map::code(&error);
-            ResponseFrame::error(id, code, index)
-        }
-    };
-    write_frame(writer, &done).await?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn write_export<S: Store + Send + 'static>(
-    store: &SharedStore<S>,
-    snapshot: &harmion_node::export::Snapshot,
-    output: impl Write,
-) -> Result<(), Error> {
-    let mut writer = harmion_protocol::export::ExportWriter::start(output)?;
-    let mut after = None;
-    let mut exported = std::collections::BTreeSet::new();
-    loop {
-        let ids = store
-            .run_blocking(|db| snapshot.ids(db, Actor::Owner, SystemHost.now_micros(), after))
-            .map_err(Error::Node)?;
-        if ids.is_empty() {
-            writer.finish()?;
-            return Ok(());
-        }
-        for id in ids {
-            let graph = store
-                .run_blocking(|db| snapshot.content(db, Actor::Owner, SystemHost.now_micros(), id))
-                .map_err(Error::Node)?;
-            writer.content(&graph, id)?;
-            for hash in harmion_protocol::export::original_hashes(&graph, id) {
-                if exported.insert(hash) {
-                    let data = store
-                        .run_blocking(|db| {
-                            snapshot.original(db, Actor::Owner, SystemHost.now_micros(), &hash)
-                        })
-                        .map_err(Error::Node)?;
-                    writer.original(hash, data.as_deref())?;
-                }
-            }
-            after = Some(id);
-        }
-    }
+        let mut output = FrameWriter {
+            id,
+            frames: &sender,
+            state: &state,
+            chunks: 0,
+        };
+        write_export(&store, &snapshot, &mut output)
+    })
+    .await
+    .map_err(|_| transport("export task failed"))?
 }
 
 // Keep unused-import warnings quiet on non-unix targets where the server is

@@ -105,7 +105,7 @@ impl Connection {
             return Err(Error::InvalidRequest);
         }
         let length = (bytes.len() as u32).to_be_bytes();
-        let writer: &mut (dyn AsyncWrite + Unpin) = match &mut self.stream {
+        let writer: &mut (dyn AsyncWrite + Unpin + Send) = match &mut self.stream {
             Stream::Unix(stream) => stream,
             Stream::Child { stdin, .. } => stdin,
         };
@@ -116,7 +116,7 @@ impl Connection {
     }
 
     async fn read_frame(&mut self) -> Result<Option<ResponseFrame>, Error> {
-        let reader: &mut (dyn AsyncRead + Unpin) = match &mut self.stream {
+        let reader: &mut (dyn AsyncRead + Unpin + Send) = match &mut self.stream {
             Stream::Unix(stream) => stream,
             Stream::Child { stdout, .. } => stdout,
         };
@@ -201,6 +201,28 @@ fn api_error(code: String, index: Option<u32>) -> Error {
     })
 }
 
+/// Live subscription to management-plane change notifications (`changes`
+/// topic). Each event body is `{"topic":"changes","sequence":N}`; the sequence
+/// increases within one subscription and coalesces bursts through the node's
+/// commit watch.
+pub struct ManagementSubscription {
+    events: tokio::sync::mpsc::Receiver<Json>,
+    task: tokio::task::AbortHandle,
+}
+
+impl ManagementSubscription {
+    /// Wait for the next committed-change notification.
+    pub async fn next(&mut self) -> Option<Json> {
+        self.events.recv().await
+    }
+}
+
+impl Drop for ManagementSubscription {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 impl ManagementClient {
     /// Connect to the socket at an explicit path (tests, forwarded sockets).
     pub fn unix(path: impl Into<PathBuf>) -> Self {
@@ -241,6 +263,7 @@ impl ManagementClient {
         &self,
         frame: RequestFrame,
         mut on_chunk: impl FnMut(Vec<u8>) -> Result<(), Error>,
+        mut on_progress: impl FnMut(Json) -> Result<(), Error>,
         deadline: Duration,
     ) -> Result<Json, Error> {
         let mut guard = self.connection.lock().await;
@@ -258,12 +281,20 @@ impl ManagementClient {
                 if response.id != id {
                     return Err(Error::InvalidResponse);
                 }
+                if response.is_progress() {
+                    let body = response.body.ok_or(Error::InvalidResponse)?;
+                    on_progress(body)?;
+                    continue;
+                }
                 if response.is_chunk() {
                     let chunk = response
                         .decode_chunk()
                         .map_err(|_| Error::InvalidResponse)?;
                     on_chunk(chunk)?;
                     continue;
+                }
+                if response.is_event() {
+                    return Err(Error::InvalidResponse);
                 }
                 match response.ok {
                     Some(true) => return Ok(response.body.unwrap_or(Json::Null)),
@@ -310,7 +341,8 @@ impl ManagementClient {
         if let Some(owner) = owner {
             frame = frame.with_owner(owner.challenge, &owner.signature);
         }
-        self.exchange(frame, |_| Ok(()), CALL_DEADLINE).await
+        self.exchange(frame, |_| Ok(()), |_| Ok(()), CALL_DEADLINE)
+            .await
     }
 
     pub async fn call(&self, operation: &str, body: &[u8]) -> Result<Json, Error> {
@@ -419,6 +451,7 @@ impl ManagementClient {
                 }
                 Ok(())
             },
+            |_| Ok(()),
             STREAM_DEADLINE,
         )
         .await?;
@@ -444,6 +477,75 @@ impl ManagementClient {
             consume,
         )
         .await
+    }
+
+    /// Call an operation while receiving its `progress` frames. The final
+    /// result is returned after the final `done` or `error` frame.
+    pub async fn call_with_progress(
+        &self,
+        operation: &str,
+        body: &[u8],
+        on_progress: impl FnMut(Json) -> Result<(), Error>,
+    ) -> Result<Json, Error> {
+        if !protocol::management::validate_operation(operation) {
+            return Err(Error::InvalidRequest);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = RequestFrame::new(id, operation, body);
+        self.exchange(frame, |_| Ok(()), on_progress, CALL_DEADLINE)
+            .await
+    }
+
+    /// Open a dedicated connection and subscribe to node change
+    /// notifications. Closing/dropping the returned subscription closes the
+    /// connection and the server removes the subscription.
+    pub async fn subscribe_changes(&self) -> Result<ManagementSubscription, Error> {
+        let id = 1u64;
+        let body = serde_json::to_vec(&serde_json::json!({"topics":["changes"]}))
+            .map_err(|_| Error::InvalidRequest)?;
+        let mut connection = Connection::open(&self.transport).await?;
+        connection
+            .write_frame(&RequestFrame::new(id, "subscribe", &body))
+            .await?;
+        let response = timeout(CALL_DEADLINE, connection.read_frame())
+            .await
+            .map_err(|_| Error::Timeout)??;
+        let Some(response) = response else {
+            return Err(Error::Transport);
+        };
+        if response.id != id {
+            return Err(Error::InvalidResponse);
+        }
+        match response.ok {
+            Some(true) => {}
+            Some(false) => {
+                return Err(api_error(
+                    response.error.unwrap_or_else(|| "invalid_request".into()),
+                    response.index,
+                ));
+            }
+            None => return Err(Error::InvalidResponse),
+        }
+        let (events, receiver) = tokio::sync::mpsc::channel(64);
+        let task = tokio::spawn(async move {
+            let mut connection = connection;
+            loop {
+                match connection.read_frame().await {
+                    Ok(Some(frame)) if frame.id == id && frame.is_event() => {
+                        let Some(body) = frame.body else { break };
+                        if events.send(body).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Some(_)) => continue,
+                    _ => break,
+                }
+            }
+        });
+        Ok(ManagementSubscription {
+            events: receiver,
+            task: task.abort_handle(),
+        })
     }
 
     // ---- Typed helpers used by the CLI and TUI ----

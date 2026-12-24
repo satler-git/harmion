@@ -157,6 +157,7 @@ fn client_handle(handle: u64) -> Result<Arc<ClientHandle>, String> {
 mod approvals;
 mod cache;
 mod client;
+mod encoding;
 mod merge;
 mod originals;
 mod owner;
@@ -165,6 +166,7 @@ mod subscriptions;
 pub use approvals::*;
 pub use cache::*;
 pub use client::*;
+pub use encoding::*;
 pub use merge::*;
 pub use originals::*;
 pub use owner::*;

@@ -1,6 +1,6 @@
 # Harmion for Android — 設計・実装状態
 
-実装状況（2026-12-23）: 管理プレーンは UDS/SSH と CLI/TUI、App API は HTTP over UDS に移行済み。管理 Web・ブラウザ OAuth・loopback TLS/CA は削除し、Android の管理は in-process JNI、Android SDK データプレーンのみ別UID制約のため pinned loopback HTTPS を暫定維持する。以下の旧管理画面・ブラウザ OAuth・`manage_apps` の記述は設計時の歴史的記録。[node-management.md](../../core/node-management.md) を正とする。
+実装状況（2026-12-24）: 管理プレーンは UDS/SSH と CLI/TUI、App API は HTTP over UDS に移行済み。管理 Web・ブラウザ OAuth・loopback TLS/CA・`admin.secret` は削除し、Android の管理は in-process JNI、Android SDK データプレーンのみ別UID制約のため pinned loopback HTTPS を暫定維持する。以下の旧管理画面・ブラウザ OAuth・PKCE/state・`manage_apps`・`admin.secret` を含む接続設計の記述は設計時の歴史的記録。[node-management.md](../../core/node-management.md) を正とする。
 
 状態: 実装済み / 対象: Harmion for Android（ノードアプリ・SDK・Android 統合）
 最終更新: 2026-12-19
@@ -133,9 +133,9 @@ Android固有設定（同期ポリシー等）はSharedPreferences側に置き�
 - 既存の `harmion_local::ProtectedDir` をそのまま使う（0700ディレクトリ、0600ファイル、
   symlink拒否、owner一致）。app専用領域でも同じ検査を通す。
 - ファイル: `node.db` / `node.json` / `connection.json` / `peer.json` /
-  `certificate.der` / `private-key.der` / `admin.secret` / `iroh.secret` /
-  `oauth-identity.json`。初期化は `node.json` を最後に書き、途中失敗したディレクトリは
-  有効なノードとして開かない。
+  `certificate.der` / `private-key.der` / `iroh.secret`。初期化は `node.json` を最後に書き、
+  途中失敗したディレクトリは有効なノードとして開かない。`admin.secret` は廃止し、新規ノードは作らない
+  （旧ノードのファイルは起動時に削除し、旧 admin app を失効させる）。
 - Android Auto Backupは無効（`allowBackup=false` + `data_extraction_rules.xml`）。
   ノードID・秘密鍵・DBを複製しない。機種変更は新規ノードとして参加する。
 - 鍵の分離:

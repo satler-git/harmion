@@ -6,7 +6,7 @@
 
 Cloudflare Workers／SQLite-backed Durable Objectsを常設レプリカとして優先し、端末OSはLinux → Android → Windowsとする。所有者は初版を基本的に同期専用とし、将来の管理操作を望むこと、HTTPSに加えノード鍵の署名で本人確認し、初期の鍵・クラスタ情報を所有者が明示的に渡す方向を承認した。個々の期限・予算・互換性・秘密保管方式をこの文書だけで確定仕様にしない。
 
-2026-11-26 に Worker/DO は `hub.satler.dev` へデプロイ済み。署名HTTPS Peer v2、読み取り専用のWorker管理API、host専用のprovisioningを提供し、App/Query/OAuth面はpeer-onlyとしてfail closed。Cloudflare Accessは管理UIと公開面の一部の追加保護として有効。nativeはiroh/HTTPSのまま運用し、WorkerのoutboundはSignedHttpsピアだけを対象にする（R51）。設計・検証の経緯は[実装レビュー](../records/implementation-review.md) R33〜R51、運用と制約は [deploy/cloudflare/README.md](../../deploy/cloudflare/README.md)、wireの詳細は[transportのdraft](../../contracts/https-peer-v2-draft.md)を参照する。
+2026-11-26 に Worker/DO は `hub.satler.dev` へデプロイ済み。署名HTTPS Peer v2、読み取り専用のWorker管理API、host専用のprovisioningを提供し、App/Query/OAuth面はpeer-onlyとしてfail closed。Cloudflare Access は Worker 管理 API と公開面の一部の追加保護として有効（管理 Web UI 自体は廃止）。nativeはiroh/HTTPSのまま運用し、WorkerのoutboundはSignedHttpsピアだけを対象にする（R51）。設計・検証の経緯は[実装レビュー](../records/implementation-review.md) R33〜R51、運用と制約は [deploy/cloudflare/README.md](../../deploy/cloudflare/README.md)、wireの詳細は[transportのdraft](../../contracts/https-peer-v2-draft.md)を参照する。
 
 **現時点で残るもの:** DO起動時の全履歴検証、管理APIのrate limit、DOのタイムトラベル復元、nativeのPeer v2入口配線、Android/Windowsの対応。設計当時の記述は以下の節に残してある。
 
@@ -17,7 +17,7 @@ Cloudflare Workers／SQLite-backed Durable Objectsを常設レプリカとして
 - Androidは電池・回線制約のある断続接続ノード。CloudflareからAndroidへの着信や常駐を同期の成立条件にしない。
 - 端末からのHTTPS push/pullで開始し、常駐タイマー・WSS通知は必須にしない。
 - Peerの本人確認と、現在のクラスタ参加資格の検査を両方行う。URL、DOのrouting ID、Origin、自己申告のNode IDだけでは認証しない。
-- Peerとしての同期権限と、App APIの管理grantを分ける。nativeの `admin.secret` を遠隔ノードへコピーしない。
+- Peer としての同期権限と、App API のアプリ資格情報/grant を分ける。native の管理操作は所有者専用の管理プレーンで行い、旧 `admin.secret` は廃止済みで遠隔ノードへコピーしない。
 - 承認済みノードでCloudflareが本文を読めることは既存仕様で許容されている。独自の保存暗号化を今回の成立条件にしない。
 
 ## 2. 先に検証する保存境界
@@ -70,9 +70,9 @@ Contentと署名付き参加・退役・却下証明のpush/pullを提供する�
 
 ### B. 最小限の遠隔管理App APIも初版に含める案
 
-参加状態の確認、追加・退役、保留の確定／却下など必要な操作を、既存と同じApp API・grant検査の中で公開する。Peer本人確認とは別の、ノードローカルの遠隔管理資格情報を必要とする。
+参加状態の確認、追加・退役、保留の確定／却下など必要な操作は、Peer としての同期とは別の Worker 管理 API（Cloudflare Access とデプロイ発行 Bearer の別系統）で扱う。native の管理プレーンや旧 `admin.secret` を Worker 管理 API と共有しない。
 
-管理資格情報の発行・所有者への受渡し・期限・失効・再発行と、Linux管理ツールからの遠隔接続の契約も初版に含む。独自の別Admin APIや、Peer資格から管理grantへの暗黙の昇格は導入しない。
+Worker 管理 API の資格情報の発行・所有者への受渡し・期限・失効・再発行の契約は Cloudflare 側の管理者が扱う。native の管理プレーンや Linux 管理ツールの資格情報とは共有せず、Peer 資格から管理操作への暗黙の昇格を導入しない。
 
 いずれの案も、実際のCloudflareアカウント設定、デプロイ、課金・無料枠の保証、公開ネットワークの設定は別の作業。ローカル実行で通っただけでは運用可能と評価しない。
 

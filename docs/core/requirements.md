@@ -220,8 +220,9 @@ kindは所属の有無とその更新関係を扱う。初期に検討したカ�
 - ローカルはUDS、遠隔はSSH stdioブリッジで同じ管理プレーンに接続する。管理用のネットワークリスナーは開かない。
 - R2はTUI/CLIが操作の要約を表示し、所有者が確認してから所有者SSH鍵で署名する。端末確認のための別プロセスやブラウザセッションは置かない。
 - Contentの編集は一時ファイルと`$EDITOR`で行い、既存のedit tokenとbasisを使う。競合時は保存せず競合UIに戻す。
-- 管理UIは承認受信箱、ノード、アプリ、所有者、export、Contentの閲覧・競合・編集、監査を持つ。GUIと管理Webは置かない。通知は外部フックでよい。
-- 管理プレーンと管理UIの詳細は[ノード管理の再設計](node-management.md)を参照する。
+- 管理UIは承認受信箱、ノード、アプリ、所有者、export、Contentの閲覧・検索・競合・属性/kind/本文編集・merge/delete/keep/restore、監査を持つ。GUIと管理Webは置かない。通知は外部フックでよい。現行 TUI はこれらを実装し、`$EDITOR` の一時ファイルと確認画面を使う。
+- 管理プロトコルは長さ付きフレームの JSON RPC で、通常操作は逐次、購読（`changes`）・進捗通知（`progress`）・キャンセル（`cancel`）を同じ接続で扱う。詳細は[ノード管理の再設計](node-management.md)を参照する。
+- `admin.secret` と bootstrap admin アプリ資格情報は持たない。新規ノードは admin app 行も `admin.secret` も作らず、旧ノードは起動時に旧 admin 資格情報を失効・削除する。CLI/TUI/Android の Content 操作は管理プレーンの所有者操作、通常アプリは統合接続で得た通常の資格情報を使う。
 
 ## 7. Interpreter
 
@@ -230,7 +231,7 @@ kindは所属の有無とその更新関係を扱う。初期に検討したカ�
 - ローカルノード内で登録・発見・呼び出しを仲介する。遠隔ノード上のInterpreterを探して実行する保証は持たない。
 - 同名の提供元は登録承認時にユーザーが選ぶ。ノード内で名前から提供元が一つに決まる。
 - ProvideとCallは別権限で、どちらもRead/Writeを含意しない。呼び出しによってInterpreterにHarmionのデータアクセス権限は付与しない。
-- 初回接続はアプリ開始→管理UI承認→アプリのポーリング完了に統合し、Provider登録も同じ承認で行う。`provide_names`に含まれる名前は追加承認なしでapprovedになる。
+- 初回接続はアプリ開始→所有者の管理プレーン承認（CLI/TUI、Android は in-process）→アプリのポーリング完了に統合し、Provider登録も同じ承認で行う。`provide_names`に含まれる名前は追加承認なしでapprovedになる。
 - QueryとInterpreterを組み合わせるのは呼び出し元アプリ。
 - Content入力は、呼び出し元が選んだ版のスナップショット。InterpreterがIDから最新値を取り直す契約にはしない。
 - 純粋性はアプリ実装が守る契約。初期版で実行サンドボックスによる強制はしない。
@@ -252,7 +253,7 @@ kindは所属の有無とその更新関係を扱う。初期に検討したカ�
 
 ### 7.3 IPC
 
-- App APIはローカルではHTTP over UDSで、`interpreter-list`・`describe`・`register`・`approve`・`call`・`call-stream`・`cancel`・`ticket`と、統合接続の`connect-list`・`connect-approve`を提供する。呼び出しには`call`、登録には`provide`、承認には所有者の管理プレーンを要する。`connect-start`・`connect-status`・`connect-complete`は要求secretで認可する。
+- App APIはローカルではHTTP over UDSで、`interpreter-list`・`interpreter-describe`・`interpreter-register`・`interpreter-call`・`interpreter-call-stream`・`interpreter-cancel`を提供する。呼び出しには`call`、登録には`provide`を要する。Provider承認（`interpreter-approve`）と統合接続の一覧・承認（`connect-list`・`connect-approve`）は所有者専用の管理プレーンが提供する。統合接続の`connect-start`・`connect-status`・`connect-complete`はApp APIで要求secretにより認可する。ブラウザOAuth用の`ticket`・redirectは持たない。
 - Interpreter提供元はノードへアプリ資格情報付きのUDSのHTTP upgradeのWebSocketを開き、JSON-RPC 2.0の`interpreter.attach`で接続する。ノードは承認済み登録と現在の`provide`・`provide_names`をDBで検査する。
 - ノードからProviderへは`interpreter.invoke`要求と`interpreter.cancel`通知を送る。ストリーミング入力では`interpreter.invoke`の`stream`記述子に続けて`interpreter.invoke.chunk`と`interpreter.invoke.end`通知を送る。Providerは同じ接続でJSON-RPC結果を返す。メッセージはテキストフレーム、2 MiB以下。拡張・サブプロトコルは使わない。
 - 同じProvider IDに接続できるセッションは一つ。新しい接続は古い接続を置換し、古い接続の実行中呼び出しは利用不能として終了する。未接続・再起動・提供元交代時の挙動はこの契約に従う。

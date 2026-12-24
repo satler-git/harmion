@@ -3,8 +3,8 @@
 //! The owner signs a canonical statement with an OpenSSH key. The node verifies
 //! the SSHSIG with `ssh-keygen -Y verify` and consumes a single-use challenge.
 //! No private key or agent connection is held by the node. This module is
-//! independent of the admin UI: a stolen `admin.secret` alone cannot satisfy an
-//! owner-required operation.
+//! independent of the admin UI: a stolen App API credential alone cannot satisfy
+//! an owner-required operation.
 
 use crate::{
     Error,
@@ -229,7 +229,7 @@ pub fn challenge(
 /// Verify and consume an owner assertion for an owner-required operation.
 ///
 /// Returns `Ok(())` without consuming anything when the node has no enforcing
-/// owner policy. Once `enforce` is set, `admin.secret` alone is insufficient.
+/// owner policy. Once `enforce` is set, an App API credential alone is insufficient.
 // The explicit fields are the complete authorization context; a struct would
 // make it easier to accidentally omit one at a call site.
 #[allow(clippy::too_many_arguments)]
@@ -387,7 +387,7 @@ pub fn enroll_initial(
 /// policy, audit and membership are a new security domain. Setting
 /// `enforce=true` with no active credential makes every owner-required
 /// operation fail closed until the owner runs `harmiond owner-enroll` on the
-/// stopped node, instead of silently falling back to `admin.secret` alone.
+/// stopped node, instead of silently falling back to an App API credential alone.
 pub fn require_rebootstrap(tx: &mut dyn Transaction, now: i64) -> Result<(), Error> {
     if !tx.owner_credentials()?.is_empty() {
         return Err(Error::AlreadyBootstrapped);

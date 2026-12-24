@@ -682,7 +682,7 @@ fn restore_requires_owner_rebootstrap_and_r2_fails_closed() {
             .any(|entry| entry.operation == "owner-enroll-required")
     );
 
-    // A restored node keeps a full administrator credential (bootstrap_admin),
+    // A restored node keeps a full administrator credential (seed_test_app),
     // but R2 must still require the missing owner key.
     let credential = Credential::from_bytes([9; 32]);
     restored

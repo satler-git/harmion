@@ -577,7 +577,7 @@ fn migration_preserves_v1_records_and_cursor_generation() {
     );
     assert_eq!(t.store.identity(), identity());
     assert_eq!(t.snapshot().content.body, "base");
-    let (_, admin) = app::bootstrap_admin(&mut t.store, &mut t.host, 10_000).unwrap();
+    let (_, admin) = app::seed_test_app(&mut t.store, &mut t.host, 10_000).unwrap();
     app::get(&mut t.store, &mut t.host, &admin, content()).unwrap();
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))

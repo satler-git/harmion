@@ -2,9 +2,9 @@
 //! owner assertions, credential enrollment and single-use challenges.
 use harmion_client::{OwnerSigner, SshSigner};
 use harmion_domain::*;
-use harmion_net_native::{SharedStore, SystemHost, tls::TlsIdentity};
+use harmion_net_native::{SharedStore, tls::TlsIdentity};
 use harmion_node::{
-    application, owner,
+    owner,
     storage::{Identity, Store},
 };
 use harmion_protocol::*;
@@ -62,8 +62,7 @@ async fn initial_enrollment_is_available_only_while_no_credential_exists() {
     let keys = std::env::temp_dir().join(format!("harmion-mgmt-init-{}", std::process::id()));
     std::fs::create_dir_all(&keys).unwrap();
     let primary = key(&keys, "primary");
-    let mut db = SqliteStore::open(":memory:", identity()).unwrap();
-    application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let db = SqliteStore::open(":memory:", identity()).unwrap();
     let (api, _store, _tls) = start(db).await;
     let body = serde_json::to_vec(&json!({"public_key": primary, "label": "primary"})).unwrap();
     let enrolled = api.call("owner-enroll", &body).await.unwrap();
@@ -84,7 +83,6 @@ async fn r2_requires_owner_signature_and_consumes_the_challenge_once() {
     let primary = key(&keys, "primary");
     let backup = key(&keys, "backup");
     let mut db = SqliteStore::open(":memory:", identity()).unwrap();
-    application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
     db.transaction(|tx| owner::enroll_initial(tx, &primary, "primary", &[7; 32], [9; 32], 100))
         .unwrap();
     let (api, _store, _tls) = start(db).await;
@@ -165,25 +163,52 @@ async fn r2_requires_owner_signature_and_consumes_the_challenge_once() {
         .unwrap();
     assert_eq!(types.first().map(String::as_str), Some("header"));
 
-    // The hidden bootstrap admin app is marked internal and cannot be stripped
-    // through an ordinary app grant edit.
-    let apps = api.call("apps", &[]).await.unwrap();
-    let internal = apps["apps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|app| app["internal"] == true)
-        .expect("bootstrap admin app is internal");
-    let body = serde_json::to_vec(&json!({
-        "app_id": internal["app_id"],
-        "grants": {},
-        "revoked": false,
-        "expires_at": null,
-    }))
-    .unwrap();
+    let _ = std::fs::remove_dir_all(&keys);
+}
+
+#[tokio::test]
+async fn failed_owner_enrollment_leaves_challenge_consumed_and_audit() {
+    let keys =
+        std::env::temp_dir().join(format!("harmion-mgmt-enroll-fail-{}", std::process::id()));
+    std::fs::create_dir_all(&keys).unwrap();
+    let primary = key(&keys, "primary");
+    let mut db = SqliteStore::open(":memory:", identity()).unwrap();
+    db.transaction(|tx| owner::enroll_initial(tx, &primary, "primary", &[7; 32], [9; 32], 100))
+        .unwrap();
+    let (api, _store, _tls) = start(db).await;
+    let signer = SshSigner::new(keys.join("primary.pub"));
+
+    // Enrolling the already-registered public key reaches owner::enroll and
+    // fails there, after preauthorization has committed separately.
+    let body = serde_json::to_vec(&json!({"public_key": primary, "label": "duplicate"})).unwrap();
+    let challenge = api
+        .management()
+        .owner_challenge("owner-enroll", None, &body, None)
+        .await
+        .unwrap();
+    let statement = unhex_bytes(&challenge.statement, MAX_RECORD_BYTES).unwrap();
+    let signature = signer.sign(&statement).unwrap();
+    let id: [u8; 32] = unhex(&challenge.challenge).unwrap();
+    let first = api
+        .management()
+        .call_with_owner("owner-enroll", &body, id, &signature)
+        .await;
+    assert!(first.is_err(), "duplicate enrollment must fail: {first:?}");
+    // The authorization transaction already committed: the same challenge
+    // cannot authorize a retry even though the operation body rolled back.
     assert!(matches!(
-        api.call("change-grants", &body).await,
-        Err(error) if error.is_status(403)
+        api.management()
+            .call_with_owner("owner-enroll", &body, id, &signature)
+            .await,
+        Err(error) if error.is_status(409)
     ));
+    let status = api.management().owner_status().await.unwrap();
+    assert_eq!(status["credentials"].as_array().unwrap().len(), 1);
+    let audit = status["audit"].as_array().unwrap();
+    assert!(
+        audit.iter().any(|entry| {
+            entry["operation"] == "owner-enroll" && entry["result"] == "authorized"
+        })
+    );
     let _ = std::fs::remove_dir_all(&keys);
 }

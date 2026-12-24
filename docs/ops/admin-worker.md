@@ -1,9 +1,9 @@
 # Worker 管理画面の情報設計
 
-状態: 実装済み（P0 + P1。native は共通修正のみ）（管理Web UIは廃止・歴史的記録。Worker管理APIは維持）
-対象: Worker 配信の読み取り専用 harmion-admin
-最終更新: 2026-12-19
-正となる実装: （UIは削除） [crates/worker/src/admin.rs](../../crates/worker/src/admin.rs)、[deploy/cloudflare](../../deploy/cloudflare)
+状態: 歴史的記録（native/Worker の管理 Web UI は廃止。本文の Svelte UI は現存しない。Worker 管理 API の扱いは [cloudflare.md](../core/cloudflare.md) を参照）
+対象: 旧 Worker 配信の読み取り専用 harmion-admin
+最終更新: 2026-12-24
+正となる実装: （管理 Web UI は削除） [deploy/cloudflare](../../deploy/cloudflare)
 
 対象は同じ Svelte UI の 2 つの配信形態。
 

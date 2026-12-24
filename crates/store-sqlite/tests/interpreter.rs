@@ -57,7 +57,7 @@ impl Test {
             next: n * 100_000,
             now: 100,
         };
-        let (_, admin) = app::bootstrap_admin(&mut store, &mut host, 10_000).unwrap();
+        let (_, admin) = app::seed_test_app(&mut store, &mut host, 10_000).unwrap();
         Self {
             path,
             store,

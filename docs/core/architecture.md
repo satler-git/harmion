@@ -6,7 +6,7 @@
 
 native管理クライアントの入口はローカルではUDS、遠隔ではSSH stdioブリッジ。SDKはローカルではHTTP over UDSでApp APIを呼び、Androidはin-processで動く。`crates/local`はdaemonとSDKが共有するUnix所有者限定ファイル操作を持つ。Provider WebSocketはJSON-RPC 2.0でattach・invoke・cancelを実装し、UDSのHTTP upgradeで接続する。
 
-> 2026-12-23: ノード管理とローカル App API のトランスポートは [ノード管理の再設計](node-management.md) に従い実装済み。管理プレーンは UDS / SSH、ローカル App API は HTTP over UDS、管理 UI は CLI/TUI。管理 Web (`apps/admin`) と `local-web` は削除した。Android SDK アプリのデータプレーンだけは別UID制約のため pinned loopback HTTPS を暫定維持する。
+> 2026-12-24: ノード管理とローカル App API のトランスポートは [ノード管理の再設計](node-management.md) に従い実装済み。管理プレーンは UDS / SSH、ローカル App API は HTTP over UDS、管理 UI は CLI/TUI。管理 Web (`apps/admin`)、`local-web`、ブラウザ OAuth、`admin.secret` は削除した。管理プロトコルは購読・進捗通知・キャンセルに対応する。Android の管理は in-process JNI、Android SDK アプリのデータプレーンだけは別UID制約のため pinned loopback HTTPS を暫定維持する。
 
 [仕様](requirements.md)と[内部設計](domain.md)を実装するための構成。ユーザーからの設計委任に基づく初期選定。現在の実装範囲は [ドキュメント索引](../README.md) と [roadmap](../roadmap.md) を参照。実装の細かな型・ライブラリバージョン・wire形式は実装時に確定する。
 
@@ -98,7 +98,7 @@ workspaceの主要なビルド・依存境界を示す。
 | apps/wiki-lsp / harmion-wiki-lsp | Folioのstdio LSPサーバー | wiki-core |
 | crates/worker / harmion-worker | 署名HTTPS Peer v2のDO host境界、SQL上のchallenge store、HTTP非依存のPeer入口、peer-onlyのnode Store（record/cursor/membership/pin）、host専用provisioning、読み取り専用のWorker管理API、wasm-bindgenのDO bridge。App/Query/OAuth面はfail closed。`hub.satler.dev` へデプロイ済みでCloudflare Accessを追加保護に使う。DO起動時の全履歴検証・管理APIのrate limit・DOのタイムトラベル復元は未実装 | domain、node、protocol |
 
-nodeからstore-sqliteやnet-nativeへ依存しない。node側が必要なportを定義し、外側が実装して渡す。clientからnode・DB・irohへ依存しない。CLIもDBを直接開かず、管理権限を持つApp APIクライアントとして操作する。ノード未起動時の初回作成はharmiondの初期化経路に限定する。
+nodeからstore-sqliteやnet-nativeへ依存しない。node側が必要なportを定義し、外側が実装して渡す。clientからnode・DB・irohへ依存しない。CLI/TUI は DB を直接開かず、管理プレーンの所有者クライアントとして操作する。通常アプリは統合接続で得たアプリ資格情報で App API を使う。ノード未起動時の初回作成は harmiond の初期化経路に限定する。
 
 protocolはwire契約の所有者。domainの内部構造をそのまま公開APIにせずDTOと変換を設ける。共有するID等はdomainから利用できるが、クライアントへ内部グラフや秘密情報を無条件にserializeしない。
 
@@ -111,7 +111,7 @@ protocolはwire契約の所有者。domainの内部構造をそのまま公開AP
 | docs/ | ドキュメント索引と各文書 |
 | licenses/ | サードパーティ通知の生成物と定義 |
 
-共通DTOを複数言語から使う場合は contracts の fixture で wire 互換性を確認する。Rustのenum表現の変更をそのまま公開APIの破壊的変更にしない。管理UIはapps配下に置き、SDK経由でノードを操作する。
+共通DTOを複数言語から使う場合は contracts の fixture で wire 互換性を確認する。Rustのenum表現の変更をそのまま公開APIの破壊的変更にしない。管理 UI は `apps/cli` の CLI/TUI（Android はアプリ内の in-process 管理 UI）が管理プレーンを操作し、管理 Web は置かない。
 
 ## 5. node crate内の構造
 
@@ -125,7 +125,7 @@ protocolはwire契約の所有者。domainの内部構造をそのまま公開AP
 | storage | Store / Transaction / ReadSnapshotのport、migrationの契約 |
 | service | 上記を束ねるNodeService、ホストへ渡す通知・処理要求 |
 
-NodeServiceはApp、peer、Provider操作を区別する。一般アプリ操作と管理操作は共通App API内のメソッドとし、それぞれ必要な権限を検査する。ネットワークから渡されたapp_idやadminフラグを権限根拠にしない。認証に成功した内部コンテキストを入口が作り、各ユースケースも必要な権限を検査する。HTTPルーターだけの認可に依存しない。
+NodeService は App API、管理プレーン、Peer、Provider の操作を区別する。管理操作は所有者専用の管理プレーン（UDS peer credential / SSH / Android in-process）から所有者プリンシパルとして呼び、App API はアプリ資格情報と grant だけを検査する。管理権限をアプリ grant に持たせない。ネットワークやフレームから渡された app_id や admin フラグを権限根拠にしない。認証に成功した内部コンテキストを入口が作り、各ユースケースも必要な権限を検査する。HTTP ルーターだけの認可に依存しない。
 
 認証済みコンテキストは外部から任意に構築できない型とし、汎用のbypass_auth boolを設けない。埋込みホストは信頼境界内だが、通常アプリにnode crateの直接実行経路を公開しない。
 
@@ -142,9 +142,7 @@ JSON-RPC 2.0をApp/Provider APIの初期候補とする。ローカル認可は�
 
 net-nativeは受信bytesのサイズ制限・decode・通信認証・NodeService呼出し・応答変換を担当する。リトライやタイマーの実行はhostが行い、同期状態遷移の判断はnodeに置く。
 
-App APIをloopbackにbindしても認証は省略しない。ブラウザからの呼び出しにはHost/Origin検証、必要なoriginだけのCORS、WS接続時のorigin検査を設ける。非ブラウザクライアントはOriginの有無で信頼せず資格情報で認証する。管理操作も共通App APIで提供するが、すべての要求で管理権限を検査する。初回管理権限のbootstrapにOS保護されたIPC等を使う可能性はあるが、通常の管理操作を行う別APIにはしない。
-
-ブラウザのWSには、認証済みHTTP要求で得た短命・用途限定・一回使用の接続ticketを用いる方式を選ぶ。永続トークンをURLやログに載せない。ticketもログから除外する。origin確認のみを認証の代替にしない。
+App API はローカルでは HTTP over UDS、Android SDK アプリのデータプレーンだけは暫定 pinned loopback HTTPS で提供する。loopback に bind しても認証は省略せず、アプリ資格情報と grant を検査する。ブラウザ呼び出し用の Host/Origin/CORS、管理用 loopback HTTPS/CA、ブラウザ WS 接続 ticket は管理 Web・ブラウザ OAuth の廃止とともに削除した。管理操作は共通 App API ではなく所有者専用の管理プレーンで提供する。
 
 Cloudflareでは初期公開面をPeer APIと管理に必要なApp APIメソッドに絞る。一般データ利用のApp APIやInterpreter提供元の常時接続は初期配置に含めず、機能発見ではUnsupportedを返す。これはCoreの機能差ではなくホストの配置方針。端末のアプリはローカルノードへ接続する。
 
@@ -164,7 +162,7 @@ Read<all>やWrite<all>だけではノード追加・grant発行はできない�
 
 アプリは要求する権限を提示し、所有者の承認後にノードローカルの資格情報を受け取る。各ノードがローカルの認可サーバーとリソースサーバーになり、登録・要求・承認・単回code・access/refreshの状態機械をUDSのHTTPで提供する。初回接続はアプリ開始→管理TUI/CLIの承認→アプリのポーリング完了に統合し、Provider登録も同じ承認で行う。
 
-初回管理grantはOS保護されたbootstrapから渡す。承認操作はその資格情報で発行した使い切りリンクでブラウザへ引き継ぐ。ブラウザ用サーバー証明書は専用CAで署名し、所有者はそのCAをブラウザに登録する。コード・トークンの状態遷移と現在のgrantの確定はnodeと保存層、HTTPS・認可画面はnet-nativeが担当する。scope、Filter、redirect、期限の契約は[App API](app-api.md#6-oauthとローカル構成)にまとめる。
+初期の所有者鍵は daemon 停止中の host 専用 `harmiond owner-enroll`（または Android の in-process 初回登録）で登録し、`enforce=1` にする。管理プレーンは OS の UDS peer credential（遠隔は同じユーザーの SSH ログイン）で接続し、R2 はノードが発行した challenge への所有者 SSH 署名で認可する。管理 UI は CLI/TUI と Android アプリ内画面で、管理 Web・ブラウザセッション・専用 CA は持たない。ローカルアプリの接続は App API の `connect-start` → 所有者承認 → `connect-complete` → `oauth-token` の状態遷移を UDS の HTTP で行い、登録・要求・承認・単回 code・access/refresh・回転・再利用検出・期限・失効は node と保存層が担当する。詳細は[App API](app-api.md)と[node-management.md](node-management.md)を参照する。
 
 長期の資格情報は推測困難な秘密として発行し、サーバー側は検証用の値を保存する。資格情報の発行・保存・交換を専門のモジュールへ閉じ込める。具体的な秘密長・検証方式・OS保管APIは実装時に選ぶ。
 
@@ -193,7 +191,7 @@ v1の具体化:
 
 - `provide`と`call`はアプリ単位の独立したgrantで、名前単位のgrantはv1に含めない。承認済みの名前はノード内で一意。同名の未承認登録は共存でき、所有者が`replace`を明示したときだけ既存の承認を置換する。
 - registryはnodeのstorage portとSQLite schema v14に永続化する。接続・invocation・deadline・キャンセルなどの実行時状態はhost（net-native）が所有し、nodeは同期transaction内で検証・スナップショット生成・上限判定を行う。
-- 提供元セッションは`/provider/v1/connect`への認証付きloopback WebSocket。JSON-RPC 2.0の`interpreter.attach`・`interpreter.invoke`・`interpreter.invoke.chunk`・`interpreter.invoke.end`・`interpreter.cancel`を使う。同じProvider IDの新セッションは旧セッションを置換し、旧セッションの呼び出しは利用不能として終了する。
+- 提供元セッションは App API の `/provider/v1/connect` へのアプリ資格情報付き WebSocket（ローカルは HTTP over UDS、Android SDK は暫定 pinned loopback HTTPS）。JSON-RPC 2.0の`interpreter.attach`・`interpreter.invoke`・`interpreter.invoke.chunk`・`interpreter.invoke.end`・`interpreter.cancel`を使う。同じProvider IDの新セッションは旧セッションを置換し、旧セッションの呼び出しは利用不能として終了する。
 - 呼び出し元が渡す編集トークンはbasisを固定するためだけに使い、Providerへ渡さない。ProviderはContent IDから最新値を取り直せない。brokerは渡された入力以外を取得しない。
 - 非ストリーミング入力はContent件数上限256（`MAX_CALL_CONTENTS`）で、呼び出し全体2 MiB（Providerフレーム）、data 1 MiB、display 64 KiB、timeout 100〜30,000 ms、同時呼び出し32件（アプリごと8件）を上限とする。ストリーミング入力は`interpreter-call-stream`で論理上限128 MiB、アップロード期限60秒、同時入力32件（アプリごと8件）とし、超過は部分状態付きの明示エラーにする。
 - Rust SDKはApp用のInterpreter操作、接続要求、Provider用の`ProviderClient`を持つ。管理TUI/CLIは一覧・定義表示・承認と「接続」画面を提供し、呼び出し画面は設けない。

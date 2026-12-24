@@ -135,8 +135,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         now: 1_000_000,
     };
     let mut store = open_store(&path)?;
-    let (_, admin): (_, Credential) =
-        app::bootstrap_admin(&mut store, &mut host, 1_000_000_000_000)?;
+    let (_, admin): (_, Credential) = app::seed_test_app(&mut store, &mut host, 1_000_000_000_000)?;
 
     let seed_start = Instant::now();
     for index in 0..pages {

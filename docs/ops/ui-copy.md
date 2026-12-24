@@ -1,8 +1,8 @@
 # UIコピー監査（調査のみ）
 
-状態: 記録 / 対象: Harmion Android・Mote・管理UI・CLI・Wiki GUI の UI コピー
-最終更新: 2026-11-27（監査時点）
-正となる実装: 各アプリの resources と Svelte コンポーネント（監査結果は本文）
+状態: 記録 / 対象: Harmion Android・Mote・CLI/TUI・Wiki GUI の UI コピー（管理 Web UI は廃止済みで、管理 Web に関する項目は廃止前の履歴）
+最終更新: 2026-11-27（監査時点。2026-12-24 に管理 Web 廃止を追記）
+正となる実装: 各アプリの resources と CLI/TUI コンポーネント（監査結果は本文）
 
 基準: `92ff053`（`fix(android): apply auto-sync changes without an app restart`）と、その時点の作業ツリー。
 監査時点ではアプリコード・文言・リソースを変更していない。実装は末尾「12. 実装状況」に記載した。監査の推奨は「削除 / ヘルプへ移動 / 操作で代替 / 維持」の判断のみで、短縮リライトは行っていない。
@@ -16,8 +16,7 @@
 |---|---|
 | Harmion Androidノード | `android/app/src/main/java/org/harmion/android/{ui,approval,widget,service}/`、`res/layout/activity_harmion_scanner.xml`、`res/values/strings.xml` |
 | Mote Android | `android/mote/src/main/java/org/harmion/mote/` |
-| 管理Web UI | `apps/admin/ui/src/`、`apps/admin/ui/index.html` |
-| native CLI / daemon / admin | `apps/cli/`、`apps/daemon/`、`apps/admin/`、`scripts/harmion-update` |
+| native CLI / daemon / TUI | `apps/cli/`、`apps/daemon/`、`scripts/harmion-update`（管理 Web は削除） |
 | Wiki GUI | `apps/wiki-gui/src/` |
 
 除外: コードコメント、ログ、JSONキー、プロトコル値、テスト、デバッグ専用ソース、`out/`・`build/`。clap自動生成の `Usage:` なども除外した。
@@ -325,7 +324,6 @@
 | `管理コンソール` | `App.svelte:192` | Redundant | 削除 |
 | `WORKSPACE / {page}` | `App.svelte:210` | Redundant | 削除。ナビ選択とh1で自明 |
 | フッター `Harmion / Worker replica (read-only)` / `Local administration` / `Cloudflare Access + 管理者トークン` / `この端末の所有者セッション` | `App.svelte:285-286` | Redundant | 全削除。ヘッダー状態と重複＋実装情報 |
-| `harmion-admin run NODE_DIR` | `App.svelte:183` | Contextual help | 復旧手順としてヘルプへ |
 | `リンクは2分、所有者セッションは30分有効です。` | `App.svelte:184` | Contextual help | ヘッダーの残時間で足りる。リンク期限のみヘルプへ |
 | `承認待ちが {n} 件あります。` / `内容を確認して承認または拒否してください。` | `Connections.svelte:150-151` | Redundant | タブbadgeとカードで自明。削除 |
 | `承認待ちの提供元が {n} 件あります。` / `提供元アプリが登録した内容を確認し…` | `Interpreters.svelte:100-101` | Redundant | 見出しbadgeとカードで自明。削除 |
@@ -362,11 +360,8 @@ CLIは `--help` がヘルプ面なので、Contextual help 86件の大半は「�
 | 文字列 | 場所 | 分類 | 判断 |
 |---|---|---|---|
 | `Request files require an owner-only parent directory and must not exist.` | `apps/cli/src/cli.rs:7` | Contextual help | ルートの `after_help` から対象8コマンドの引数helpへ移動 |
-| `State directory. Defaults to ~/.local/share/harmion/admin-ui.` ×3 | `apps/admin/src/main.rs:32,38,46` | Contextual help | `--ui-dir` をglobalに統合し1箇所へ |
-| `--approval` help後半と `session` variant説明の重複 | `apps/admin/src/main.rs:49-50`、`approval.rs:26-28` | Contextual help | 片方に統合 |
 | `{command}: ノード/証明 {hex}` | `apps/cli/src/main.rs:246` | Redundant | command名とhexの補間を削除。動作名だけ残す |
 | `{command}: {path} の内容を適用` | `apps/cli/src/main.rs:260` | Redundant | 同上。`trust-recovery-peer` では誤説明 |
-| `\n{}`（change-grants のgrants生JSON） | `apps/admin/src/api.rs:482` | Redundant | 端末で読めないJSONダンプ。app_id/revokedのみに |
 | `installed $tag` | `scripts/harmion-update:238` | Redundant | 直後の `harmiond --version` で足りる |
 | `-h, --help  Show this help` | `scripts/harmion-update:38` | Redundant | 自明 |
 | `daemon restart may be required; use --restart or restart harmion@$instance.service` | `scripts/harmion-update:240` | Interaction | `--restart` 使用時/未起動時は出さない |

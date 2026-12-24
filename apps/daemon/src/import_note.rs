@@ -2,7 +2,7 @@
 use super::{Result, SystemHost};
 use harmion_domain::{AttributeValue, ContentId, Field, Value};
 use harmion_node::{
-    access::Credential,
+    access::Actor,
     application::{self, Host},
     attachments,
 };
@@ -48,12 +48,11 @@ fn attr(key: &str, value: AttributeValue) -> (Field, Value) {
 
 fn save(
     store: &mut SqliteStore,
-    credential: &Credential,
     content_id: ContentId,
     fields: BTreeMap<Field, Value>,
 ) -> Result<()> {
     // Reuse matching objects without overwriting local edits.
-    match application::get(store, &mut SystemHost, credential, content_id) {
+    match application::get(store, &mut SystemHost, Actor::Owner, content_id) {
         Ok(view) => {
             if view.deletion_conflict || !view.conflicts.is_empty() {
                 return Err(
@@ -96,7 +95,7 @@ fn save(
                 application::save(
                     store,
                     &mut SystemHost,
-                    credential,
+                    Actor::Owner,
                     &SaveRequest {
                         request_id: RequestId(SystemHost.random_bytes()?),
                         content_id,
@@ -115,7 +114,7 @@ fn save(
     application::save(
         store,
         &mut SystemHost,
-        credential,
+        Actor::Owner,
         &SaveRequest {
             request_id: RequestId(SystemHost.random_bytes()?),
             content_id,
@@ -144,13 +143,7 @@ pub(super) fn run(dir: &str, vault: &Path, note: &Path, source: &str) -> Result<
         directory.path().join(storage::DATABASE_FILE),
         storage::read_config(&directory)?.identity()?,
     )?;
-    let credential = Credential::from_bytes(storage::admin_secret(&directory)?);
-    if !harmion_node::access::permissions(&mut store, &credential, SystemHost.now_micros())?
-        .is_administrator()
-    {
-        return Err("administrator required".into());
-    }
-    let (page, images) = import(&mut store, &credential, vault, note, source)?;
+    let (page, images) = import(&mut store, vault, note, source)?;
     println!(
         "{}",
         serde_json::json!({"page":hex(&page.0),"image_embeds":images})
@@ -160,7 +153,6 @@ pub(super) fn run(dir: &str, vault: &Path, note: &Path, source: &str) -> Result<
 
 fn import(
     store: &mut SqliteStore,
-    credential: &Credential,
     vault: &Path,
     note: &Path,
     source: &str,
@@ -222,7 +214,6 @@ fn import(
         );
         save(
             store,
-            credential,
             image,
             BTreeMap::from([
                 (Field::Kind("attachment".into()), Value::Kind(true)),
@@ -257,7 +248,6 @@ fn import(
     let page = id(source, relative);
     save(
         store,
-        credential,
         page,
         BTreeMap::from([
             (Field::Kind("wiki".into()), Value::Kind(true)),
@@ -294,19 +284,12 @@ mod tests {
                 epoch: LogEpoch([3; 32]),
             },
         )?;
-        let (_, credential) = application::bootstrap_admin(&mut store, &mut SystemHost, i64::MAX)?;
         let image = id("vault", "Attachment/image.svg");
-        let (page, count) = import(
-            &mut store,
-            &credential,
-            vault.path(),
-            Path::new("Note.md"),
-            "vault",
-        )?;
+        let (page, count) = import(&mut store, vault.path(), Path::new("Note.md"), "vault")?;
         assert_eq!(count, 2);
         let expected = body.replace("image.svg", &format!("id:{}", hex(&image.0)));
         assert_eq!(
-            application::get(&mut store, &mut SystemHost, &credential, page)?
+            application::get(&mut store, &mut SystemHost, Actor::Owner, page)?
                 .content
                 .body,
             expected
@@ -317,25 +300,10 @@ mod tests {
             Some(b"<svg/>".to_vec())
         );
         let high = store.transaction(|tx| tx.accepted_high())?;
-        import(
-            &mut store,
-            &credential,
-            vault.path(),
-            Path::new("Note.md"),
-            "vault",
-        )?;
+        import(&mut store, vault.path(), Path::new("Note.md"), "vault")?;
         assert_eq!(store.transaction(|tx| tx.accepted_high())?, high);
         std::fs::write(vault.path().join("Note.md"), "different")?;
-        assert!(
-            import(
-                &mut store,
-                &credential,
-                vault.path(),
-                Path::new("Note.md"),
-                "vault"
-            )
-            .is_err()
-        );
+        assert!(import(&mut store, vault.path(), Path::new("Note.md"), "vault").is_err());
         Ok(())
     }
 }

@@ -84,7 +84,7 @@ impl Test {
             epoch: LogEpoch([2; 32]),
         };
         let mut db = SqliteStore::open(path.join("db"), identity).unwrap();
-        let (_, admin) = application::bootstrap_admin(&mut db, &mut Entropy(10), i64::MAX).unwrap();
+        let (_, admin) = application::seed_test_app(&mut db, &mut Entropy(10), i64::MAX).unwrap();
         membership_state::initialize(&mut db, &signer(2), member(2), true).unwrap();
         membership_state::approve(
             &mut db,
@@ -325,7 +325,7 @@ fn old_database_migration_seeds_only_validated_identities() {
         epoch: LogEpoch([2; 32]),
     };
     let mut db = SqliteStore::open(path.join("db"), identity).unwrap();
-    let (_, _admin) = application::bootstrap_admin(&mut db, &mut Entropy(10), i64::MAX).unwrap();
+    let (_, _admin) = application::seed_test_app(&mut db, &mut Entropy(10), i64::MAX).unwrap();
     // A transport registration made before membership existed has no validated
     // signing key, so it must not be imported into the pin registry.
     membership::approve(

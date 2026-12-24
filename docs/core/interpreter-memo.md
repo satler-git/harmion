@@ -2,10 +2,12 @@
 
 状態: 記録（検討用。契約・決定ではない）
 対象: Interpreterの要件・契約・実装・利用状況の整理と仕様改善の検討材料
-最終更新: 2026-12-20
+最終更新: 2026-12-24
 正となる実装: [Interpreter v1契約](../../contracts/interpreter-v1.md)、[crates/node/src/interpreter](../../crates/node/src/interpreter)、[crates/net-native/src/interpreter](../../crates/net-native/src/interpreter)、[crates/client/src/provider.rs](../../crates/client/src/provider.rs)
 
 このメモは、Interpreterの現状を一枚に整理し、[architecture.md](architecture.md)・[requirements.md](requirements.md)・[domain.md](domain.md) と併せて仕様改善を相談するための材料である。個々の判断や契約の詳細は各正本を参照する。
+
+> 2026-12-24: 管理 Web・ブラウザ OAuth・OAuth origin の Provider ticket は削除済み。管理操作（Provider 承認・統合接続承認）は所有者専用の管理プレーン（CLI/TUI、Android は in-process JNI）、ローカルアプリのデータ通信は HTTP over UDS（Android のサードパーティ SDK データプレーンだけ pinned loopback HTTPS を暫定維持）を使う。以下の現状記述のうち管理UI・ブラウザticket・loopback HTTPS前提の部分はこの更新で置き換える。
 
 ## 1. 要件・設計での位置づけ
 
@@ -17,8 +19,8 @@
   - ProvideとCallは別権限。呼び出しによって提供元にHarmionのデータアクセス権限は付与しない。
   - QueryとInterpreterの組み合わせは呼び出し元アプリが行う。入力は呼び出し元が選んだ版のスナップショットで、提供元がIDから最新値を取り直す契約ではない。
   - 純粋性はアプリ実装が守る契約で、サンドボックスによる強制はしない。未起動なら利用不能を返し、自動起動は後回し。
-  - 初回接続はアプリ開始→管理UI承認→アプリのポーリング完了に統合し、`provide_names`に含まれる名前は追加承認なしでapprovedになる。
-- **アーキテクチャ**（[architecture.md](architecture.md#L7)、[§3](architecture.md#L55-L66)、[§4](architecture.md#L68-L101)）: Interpreterはnode内のモジュールで、登録・発見・提供元選択・呼び出し仲介だけを持ち、計算の実装や勝手なContent取得を持たない。提供元は別プロセスまたは別アプリで、loopback WebSocketのJSON-RPC 2.0（attach・invoke・cancel）で接続する。ブラウザ提供元はOAuth originの単回ticketを使う。Rustのclient crateはアプリ用SDKとProvider SDK、管理クライアントを持つ。実用化の優先順は復帰同期、大容量・長期運用、OS対応（Linux→Android→Windows）の後で、Interpreterは後回しにされている。Androidは断続接続ノードとして扱う。
+  - 初回接続はアプリ開始→所有者の管理プレーン承認（CLI/TUI、Android は in-process）→アプリのポーリング完了に統合し、`provide_names`に含まれる名前は追加承認なしでapprovedになる。
+- **アーキテクチャ**（[architecture.md](architecture.md#L7)、[§3](architecture.md#L55-L66)、[§4](architecture.md#L68-L101)）: Interpreterはnode内のモジュールで、登録・発見・提供元選択・呼び出し仲介だけを持ち、計算の実装や勝手なContent取得を持たない。提供元は別プロセスまたは別アプリで、App API の WebSocket（ローカルは HTTP over UDS、Android SDK は暫定 pinned loopback HTTPS）上の JSON-RPC 2.0（attach・invoke・cancel）で接続する。ブラウザ提供元と OAuth origin の単回 ticket は削除した。Rustのclient crateはアプリ用SDKとProvider SDK、管理クライアントを持つ。実用化の優先順は復帰同期、大容量・長期運用、OS対応（Linux→Android→Windows）の後で、Interpreterは後回しにされている。Androidは断続接続ノードとして扱う。
 - **domainとの接点**（[domain.md](domain.md#L62)、[§3.1](domain.md#L68-L74)）: domainは更新グラフから通常値のスナップショットと固定basisを作る。編集トークンはbasis/frontierを封入する不透明なトークンで、認可・制限・発行はnodeが付ける。v1のInterpreter入力はトークンそのものではなく、nodeがトークンから実体化した通常値だけのスナップショット。提供元にbasis・履歴・競合候補・編集トークンは渡さない。
 - **既存の決定**: [roadmap D-8](../roadmap.md#L23)はLedgerの計算をInterpreterに置かず、hledgerライブラリをAndroidアプリにリンクすると決めた。[L-6](../roadmap.md#L182)も計算をアプリが持ち、Interpreterの有無に依存させない。
 
@@ -27,20 +29,20 @@
 詳細は[Interpreter v1契約](../../contracts/interpreter-v1.md)、App APIの入口は[app-api.md §5](app-api.md#L239-L262)にある。
 
 - **登録と承認**（[契約 §2](../../contracts/interpreter-v1.md#L21-L57)）: manifestは名前（1〜128バイト、ASCIIの小文字英数字と`. _ - /`）、`contract_version`（v1は1のみ）、入力・出力JSON Schema（各64 KiB以下。ノードは解釈せず宣言として扱う）、任意の`default_query`（`{"kinds":[...]}`だけ。ノードは実行しない）。`provide`を持ち`provide_names`が空でないアプリは、その集合に含まれる名前だけ登録でき、含まれる名前は所有者の追加承認なしでapprovedになる。`provide_names`が空（全名）ならpending。承認済みの同じ名前が別にあると`replace`明示時だけ置換する。登録・承認はSQLiteに永続化し、接続セッション・ticket・入力streamはメモリだけに置く。
-- **接続**（[契約 §4.1](../../contracts/interpreter-v1.md#L59-L85)）: 提供元はアプリ資格情報付きで`/provider/v1/connect`にloopback HTTPS WebSocketを開き、`interpreter.attach`する。接続時に登録がapprovedで、所有元アプリが現在`provide`を持つことをDBで再検査する。一つのprovider IDに同時に接続できるセッションは一つで、新しいattachは古いセッションを閉じ、その実行中呼び出しを失敗させる。ノードは20秒ごとにPingを送るが、Pongの期限監視はv1でしない。ブラウザ提供元は30秒・単回のticketをOAuth originの`/provider/connect?ticket=...`で使う。Rustの`ProviderClient`は再接続APIを持つが、呼び出しの並列実行ループや失われたinvocationの自動再送は提供しない。
+- **接続**（[契約 §4.1](../../contracts/interpreter-v1.md#L59-L85)）: 提供元はアプリ資格情報付きで`/provider/v1/connect`にApp APIのWebSocket（ローカルはHTTP over UDS、Android SDKは暫定pinned loopback HTTPS）を開き、`interpreter.attach`する。接続時に登録がapprovedで、所有元アプリが現在`provide`を持つことをDBで再検査する。一つのprovider IDに同時に接続できるセッションは一つで、新しいattachは古いセッションを閉じ、その実行中呼び出しを失敗させる。ノードは20秒ごとにPingを送るが、Pongの期限監視はv1でしない。ブラウザ提供元用の30秒・単回のticketとOAuth originの`/provider/connect`は削除した。Rustの`ProviderClient`は再接続APIを持つが、呼び出しの並列実行ループや失われたinvocationの自動再送は提供しない。
 - **呼び出し**（[契約 §4.2](../../contracts/interpreter-v1.md#L87-L128)、[§5.3](../../contracts/interpreter-v1.md#L206-L226)）: `interpreter-call`は`{provider(名前), input, contents:[{id, token}], timeout_ms}`。ノードがトークンからスナップショットを実体化し、呼び出し元の現在のRead権限で可視か検査し、提供元には`contents`（通常値、`conflict`付き）と`input`だけを送る。トークン自体は送らない。提供元はContent IDから最新値を取りに行けず、ノードも暗黙にQuery/Subscribeを実行しない。`timeout_ms`は100〜30,000 ms（省略時10,000）。非ストリーミングのProviderメッセージは2 MiB以下、明示`input`は深さ128・要素合計32,768・128 KiB以下。
 - **結果とエラー**（[契約 §4.2](../../contracts/interpreter-v1.md#L113-L128)）: `data`は任意JSONで1 MiB以下、`display`は任意（省略可・null可）でmedia typeと64 KiB以下のテキストを持ち、表示専用で逆変換・編集契約はない。提供元アプリのエラーはHTTP 200の`status:"error"`と`code`/`message`/`details`、プロトコル違反は502 `interpreter_invalid_response`。未接続は503 `interpreter_unavailable`、タイムアウトは504 `interpreter_timeout`、キャンセルは409、同時実行超過は429。
 - **大きな入力**（[契約 §4.3](../../contracts/interpreter-v1.md#L130-L168)、[§5.4](../../contracts/interpreter-v1.md#L228-L236)）: 入力が2 MiBを超え得る場合は`interpreter-call-stream`で`start`/`chunk`/`end`/`cancel`を1要求ずつ送る。アップロードは60秒以内、論理上限は128 MiB。ノードは同じWebSocketで`interpreter.invoke`（`stream`記述子）→`interpreter.invoke.chunk`→`interpreter.invoke.end`を送り、提供元は完了まで内容を蓄積してから結果を返す。**出力のストリーミング・部分応答はない。**
 - **キャンセルと冪等性**（[契約 §4.4](../../contracts/interpreter-v1.md#L170-L178)、[§5.5](../../contracts/interpreter-v1.md#L238-L244)）: 呼び出しを開始したアプリだけが`interpreter-cancel`できる。ノードは提供元へ通知し待機を終了するが、純粋性・即時停止は提供元実装の契約で強制しない。呼び出しは冪等ではなく、request receiptもない。同時実行上限はノード全体32件・アプリごと8件・提供元ごと8件。入力streamは全体32件・アプリごと8件。
-- **発見・統合接続**（[契約 §5.1](../../contracts/interpreter-v1.md#L190-L194)、[§6](../../contracts/interpreter-v1.md#L246-L307)）: `interpreter-list`/`interpreter-describe`は承認済み提供元（自分の未承認登録や管理者には追加情報）を返す。`connected`は現在のプロセス内セッションだけを表す。初回接続は`connect-start`→所有者の`connect-list`/`connect-approve`→`connect-status`/`connect-complete`に統合され、OAuthクライアント作成・grant確定・Provider登録/承認を一つのtransactionで行う。Web向けにOAuth originのヘルパーページと`POST /connect/ticket`によるticket再発行がある。
+- **発見・統合接続**（[契約 §5.1](../../contracts/interpreter-v1.md#L190-L194)、[§6](../../contracts/interpreter-v1.md#L246-L307)）: `interpreter-list`/`interpreter-describe`は承認済み提供元（自分の未承認登録や管理者には追加情報）を返す。`connected`は現在のプロセス内セッションだけを表す。初回接続は`connect-start`→所有者の管理プレーン `connect-list`/`connect-approve`→`connect-status`/`connect-complete` に統合され、OAuthクライアント作成・grant確定・Provider登録/承認を一つのtransactionで行う。ブラウザOAuth origin、ヘルパーページ、`POST /connect/ticket` は削除した。
 - **v1の範囲外**（[契約 §7](../../contracts/interpreter-v1.md#L336)）: 遠隔Interpreter、自動起動、出力のストリーミング/部分応答、実行サンドボックス、提供元ごとのgrant・quota・監査、入力Contentのストリーム取得、表示の逆変換、管理UIからの呼び出し補助。
 
 ## 3. 実装・利用の現状（2026-12-20時点）
 
-- **nativeはv1のローカル初期スライスが実装済み。** 契約の型と検証、nodeの登録・承認・セッション・呼び出し、net-nativeのApp API・Provider WebSocket・OAuth ticket、Rust SDK・CLI・管理UIの一覧/定義表示/承認/接続画面が入っている（[R52](../records/implementation-review.md#L451)、[R53](../records/implementation-review.md#L461)、[R54](../records/implementation-review.md#L472)、[R55](../records/implementation-review.md#L480)、[R64](../records/implementation-review.md#L576)、[R74](../records/implementation-review.md#L690)）。ストリーミング入力の実装とテストもある（[interpreter_stream.rs](../../crates/net-native/tests/interpreter_stream.rs)）。
+- **nativeはv1のローカル初期スライスが実装済み。** 契約の型と検証、node の登録・承認・セッション・呼び出し、net-native の App API（HTTP over UDS、Android SDK は暫定 pinned loopback HTTPS）・Provider WebSocket、Rust SDK・CLI・管理プレーンの一覧/定義表示/承認・TUI の接続承認画面が入っている（ブラウザ OAuth origin・OAuth ticket・管理 Web は削除）（[R52](../records/implementation-review.md#L451)、[R53](../records/implementation-review.md#L461)、[R54](../records/implementation-review.md#L472)、[R55](../records/implementation-review.md#L480)、[R64](../records/implementation-review.md#L576)、[R74](../records/implementation-review.md#L690)）。ストリーミング入力の実装とテストもある（[interpreter_stream.rs](../../crates/net-native/tests/interpreter_stream.rs)）。
 - **実行できる範囲は限られる。** Worker/DOはInterpreterと統合接続を提供せず、App APIはfail closed（[R52の限界](../records/implementation-review.md#L459)）。Androidの提供元常駐・実行方式は未検証と明記されている（[requirements §7.3](requirements.md#L260)）。
 - **提供元の実装は少ない。** リポジトリ内で実際に登録・接続する提供元は、wiki-serverの`wiki/backlinks`、`wiki/outline`、`wiki/transclude`の3つ（[provider.rs](../../apps/wiki-server/src/provider.rs#L19)、[provider_loop.rs](../../apps/wiki-server/src/provider_loop.rs)）。提供元を書くための公式SDKはRustの`ProviderClient`だけで、WebやAndroid向けのProvider SDKはこのリポジトリにない。
-- **呼び出し元も限られる。** 通常アプリがnodeの`interpreter-call`を呼ぶ実装はリポジトリ内に見当たらず、CLIの`interpreter-call`とテストが主。wiki-guiの埋め込み表示はwiki-serverのローカル`provider_call` RPCを使っており、nodeのInterpreter API経由ではない（[wiki-gui](../../apps/wiki-gui/src/markdown.rs#L387)、[CLI](../../apps/cli/src/main.rs#L349)）。
+- **呼び出し元も限られる。** 通常アプリがnodeの`interpreter-call`を呼ぶ実装はリポジトリ内に見当たらず、CLIの`interpreter-call`（`--app-token-file`で通常のアプリ資格情報を渡す）とテストが主。wiki-guiの埋め込み表示はwiki-serverのローカル`provider_call` RPCを使っており、nodeのInterpreter API経由ではない（[wiki-gui](../../apps/wiki-gui/src/markdown.rs#L387)、[CLI](../../apps/cli/src/main.rs#L349)）。
 - **利用を後押しする決定がない。** D-8でLedgerの計算はInterpreterから外れ、要件上もInterpreterは任意で、最初の実証アプリは未確定。アーキテクチャの優先順でもInterpreterは後回し。仕組みはあるが、最初の具体的な利用アプリと用途が決まっていない。
 
 ## 4. 文書と実装のずれ・未決事項
@@ -55,7 +57,7 @@
 ### 5.1 提供元の供給
 
 - **未起動なら使えない。** 提供元は別プロセス/別アプリで、自分から接続している間だけ利用可能。ノードが提供元を起動するAPIはなく、自動起動はv1の範囲外。未接続は503になる。Androidではバックグラウンドプロセスが落ちやすく、常に使える計算手段になりにくい。
-- **実装・常駐の負担が大きい。** attach・invoke・chunk・cancel・再接続、loopback TLS、ブラウザ向けにはOAuth ticketまで提供元側が守る必要がある。公式SDKがRustの`ProviderClient`だけでは、WebやAndroidのアプリ作者が提供元を出しにくい。Androidの常駐・実行方式自体も未検証。
+- **実装・常駐の負担が大きい。** attach・invoke・chunk・cancel・再接続、App API のトランスポート（ローカルは HTTP over UDS、Android SDK は暫定 pinned loopback HTTPS）を提供元側が守る必要がある。ブラウザ OAuth origin と ticket は削除済み。公式 SDK が Rust の `ProviderClient` だけでは、Web や Android のアプリ作者が提供元を出しにくい。Android の常駐・実行方式自体も未検証。
 - **名前と承認の運用が重い。** 名前は全アプリ共通のフラットな空間で、承認済みの同名提供元は一つ。置換は所有者の明示操作が要る。アプリ単位の名前空間や、提供元の登録解除・個別承認取消しのAPIも見当たらない。
 - **提供元がデータを取得できない。** 提供元はRead権限を持たず、ノードが代わりにQuery/Subscribeせず、`default_query`も宣言だけで実行されない。呼び出し元が全Contentを選んで渡すため、提供元はデータ選択を内包できず、呼び出し元は同じ選択ロジックを毎回実装する必要がある。
 - **返せる結果が小さい。** `data`は1 MiB、`display.text`は64 KiBで出力ストリーミングもない。入力は128 MiBまで送れるという非対称があり、大きな一覧や集計結果を返す用途は成立しにくい。

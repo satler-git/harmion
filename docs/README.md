@@ -28,7 +28,7 @@
 | [frontier-api.md](core/frontier-api.md) | 同期フロンティアの取得と待機の契約 | 実装済み |
 | [membership.md](core/membership.md) | 参加・退役の設計判断 | 実装済み |
 | [owner-auth.md](core/owner-auth.md) | 所有者認証と R2 承認 | 実装済み（SSH assertion。パスキー以降は設計） |
-| [node-management.md](core/node-management.md) | ノード管理の再設計（管理プレーン・UDS/SSH・TUI・アプリ認可） | 設計 |
+| [node-management.md](core/node-management.md) | ノード管理の再設計（管理プレーン・UDS/SSH・TUI・アプリ認可） | 実装済み |
 | [owner-auth-memo.md](core/owner-auth-memo.md) | 所有者鍵・OS 鍵保管の旧メモ（未採用） | 記録 |
 | [interpreter-memo.md](core/interpreter-memo.md) | Interpreterの現状と仕様改善の検討材料 | 記録 |
 | [search.md](core/search.md) | 標準検索の要件 | 要件 |

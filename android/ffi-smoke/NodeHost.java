@@ -34,6 +34,28 @@ public final class NodeHost {
             System.exit(1);
         }
         long handle = Long.parseLong(matcher.group(1));
+        // Issue an ordinary app credential through the management plane so the
+        // SDK smoke test exercises the normal credential flow.
+        String issueBody =
+                "{\"grants\":{\"read\":{\"type\":\"all\"},\"write\":{\"type\":\"all\"},"
+                        + "\"call\":true,\"provide\":true},"
+                        + "\"expires_at\":\"9999999999999999\"}";
+        String issued =
+                node.manage(
+                        handle,
+                        "issue-app",
+                        hex(issueBody.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                        "",
+                        "");
+        java.util.regex.Matcher credential =
+                java.util.regex.Pattern.compile("\"credential\"\\s*:\\s*\"([0-9a-f]+)\"")
+                        .matcher(issued);
+        if (!issued.contains("\"ok\":true") || !credential.find()) {
+            System.err.println("issue-app failed: " + issued);
+            System.exit(1);
+        }
+        java.nio.file.Files.writeString(
+                new java.io.File(root, "sdk-credential").toPath(), credential.group(1));
         System.out.println("NODE READY");
         System.out.flush();
 
@@ -43,5 +65,13 @@ public final class NodeHost {
         }
         String stopped = node.stop(handle);
         System.out.println("NODE STOPPED " + stopped);
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder builder = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) {
+            builder.append(String.format("%02x", value));
+        }
+        return builder.toString();
     }
 }

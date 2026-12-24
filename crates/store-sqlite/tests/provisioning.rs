@@ -248,7 +248,7 @@ fn export_manifest_builds_the_root_and_admission_chain() {
     let mut store = SqliteStore::open(path.join("db"), identity(2)).unwrap();
     let mut host = Entropy(10);
     let (_, _admin) =
-        harmion_node::application::bootstrap_admin(&mut store, &mut host, i64::MAX).unwrap();
+        harmion_node::application::seed_test_app(&mut store, &mut host, i64::MAX).unwrap();
     membership_state::initialize(&mut store, &signer(2), member(2), true).unwrap();
     membership_state::approve(
         &mut store,

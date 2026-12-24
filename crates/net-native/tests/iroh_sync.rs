@@ -143,7 +143,7 @@ fn store(
         epoch: LogEpoch([n; 32]),
     };
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let (_, admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     (SharedStore::new(db), identity, admin)
 }
 #[tokio::test]

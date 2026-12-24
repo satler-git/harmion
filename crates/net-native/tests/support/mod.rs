@@ -65,6 +65,10 @@ impl OwnerApi {
         &self.client
     }
 
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     pub async fn call(&self, operation: &str, body: &[u8]) -> Result<Value, ClientError> {
         self.client.call(operation, body).await
     }

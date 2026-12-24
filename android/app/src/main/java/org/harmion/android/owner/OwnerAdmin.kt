@@ -11,9 +11,9 @@ import org.json.JSONObject
  * Runs node App API operations with an owner assertion when the node enforces
  * owner approval.
  *
- * The admin credential alone is not enough for owner-required operations; the
- * node issues a single-use challenge, the app shows a biometric prompt, signs
- * the canonical statement with the Keystore-wrapped owner seed, and submits the
+ * Management access alone is not enough for owner-required operations; the node
+ * issues a single-use challenge, the app shows a biometric prompt, signs the
+ * canonical statement with the Keystore-wrapped owner seed, and submits the
  * SSHSIG. When enforcement is off (no owner enrolled) the plain call is used, so
  * first-run onboarding keeps working.
  */

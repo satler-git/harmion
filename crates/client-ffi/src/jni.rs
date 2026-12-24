@@ -109,6 +109,44 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_encodeBatch<'loca
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_encodeSaveRequest<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    request: JString<'local>,
+) -> JString<'local> {
+    call(&mut env, |env| {
+        let request = read(env, &request)?;
+        Ok(api::encode_save_request(&request))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_encodeQueryRequest<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    condition: JString<'local>,
+    limit: jint,
+) -> JString<'local> {
+    call(&mut env, |env| {
+        let condition = read(env, &condition)?;
+        Ok(api::encode_query_request(&condition, limit.max(0) as u32))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_encodeQueryNextRequest<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    cursor: JString<'local>,
+    limit: jint,
+) -> JString<'local> {
+    call(&mut env, |env| {
+        let cursor = read(env, &cursor)?;
+        Ok(api::encode_query_next_request(&cursor, limit.max(0) as u32))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_save<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,

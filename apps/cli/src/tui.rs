@@ -7,9 +7,11 @@ use harmion_client::{
     protocol::{
         self, Command, ConflictView, ReadView, RequestId, SaveRequest,
         connect::ConnectionApproval,
-        domain::{Change, ContentId, Field, Value},
+        domain::{AttributeKey, AttributeValue, Change, ContentId, Field, Number, UpdateId, Value},
         hex,
         query::{Condition, QueryCursor},
+        resolution::{MergeInputRequest, MergePart, MergePlan},
+        search::{SearchCursor, SearchField},
     },
 };
 use rustix::termios::{
@@ -17,7 +19,7 @@ use rustix::termios::{
 };
 use serde_json::{Value as Json, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{IsTerminal as _, Read as _, Write as _},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -71,9 +73,13 @@ impl Screen {
             Self::Approvals => "Enter 承認/拒否  j/k 移動  Tab 切替  q 終了",
             Self::Nodes => "Enter 保留証明を確定/却下  r 退役  j/k 移動  q 終了",
             Self::Apps => "Enter グラントを編集  j/k 移動  Tab 切替  q 終了",
-            Self::Owner => "k 鍵追加  d 失効  e enforce 切替  r 回復コード再発行  c 回復  q 終了",
+            Self::Owner => {
+                "Enter 監査詳細  k 鍵追加  d 失効  e enforce 切替  r 回復コード  c 回復  q 終了"
+            }
             Self::Export => "Enter Export先を入力  q 終了",
-            Self::Content => "Enter 表示  e 編集  c 競合解決  n 次ページ  r 更新  j/k 移動  q 終了",
+            Self::Content => {
+                "Enter 表示  / 検索  i ID復元  e 本文  a 属性  c 競合  m マージ  d 削除  h 保持  u 復元  n 次  r 更新  j/k 移動  q 終了"
+            }
         }
     }
     fn parse(name: &str) -> Option<Screen> {
@@ -121,6 +127,9 @@ enum RowAction {
     Content {
         content: ContentId,
     },
+    Audit {
+        details: String,
+    },
 }
 
 struct Row {
@@ -134,6 +143,8 @@ enum TextPurpose {
     RecoverCode,
     RecoverKey { code_path: String },
     ExportPath,
+    ContentSearch,
+    RestoreContentId,
 }
 
 enum Pending {
@@ -182,8 +193,9 @@ struct App {
     error: Option<String>,
     owner_status: Json,
     export_result: String,
-    content_views: Vec<ReadView>,
     content_next: Option<QueryCursor>,
+    content_search: Option<String>,
+    content_search_next: Option<SearchCursor>,
 }
 
 enum Key {
@@ -378,7 +390,7 @@ impl Drop for TempFile {
     }
 }
 
-fn temp_file_path() -> Result<std::path::PathBuf> {
+fn temp_file_path(extension: &str) -> Result<std::path::PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -395,9 +407,10 @@ fn temp_file_path() -> Result<std::path::PathBuf> {
     #[cfg(not(unix))]
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join(format!(
-        "edit-{}-{}.txt",
+        "edit-{}-{}.{}",
         std::process::id(),
-        EDIT_SEQ.fetch_add(1, Ordering::Relaxed)
+        EDIT_SEQ.fetch_add(1, Ordering::Relaxed),
+        extension
     )))
 }
 
@@ -416,6 +429,351 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(not(unix))]
     std::fs::write(path, bytes)?;
     Ok(())
+}
+
+/// Split `$EDITOR` into a program and arguments using shell-like quoting.
+fn parse_editor_command(input: &str) -> std::result::Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut token = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ch if ch.is_whitespace() => {
+                if token {
+                    args.push(std::mem::take(&mut current));
+                    token = false;
+                }
+            }
+            '\'' => {
+                token = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(ch) => current.push(ch),
+                        None => return Err("単一引用符が閉じていません".into()),
+                    }
+                }
+            }
+            '"' => {
+                token = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(ch @ ('"' | '\\' | '$' | '`' | '\n')) => current.push(ch),
+                            Some(ch) => {
+                                current.push('\\');
+                                current.push(ch);
+                            }
+                            None => return Err("二重引用符が閉じていません".into()),
+                        },
+                        Some(ch) => current.push(ch),
+                        None => return Err("二重引用符が閉じていません".into()),
+                    }
+                }
+            }
+            '\\' => {
+                token = true;
+                match chars.next() {
+                    Some(ch) => current.push(ch),
+                    None => return Err("末尾にバックスラッシュがあります".into()),
+                }
+            }
+            ch => {
+                token = true;
+                current.push(ch);
+            }
+        }
+    }
+    if token {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+fn attribute_json(value: &AttributeValue) -> std::result::Result<Json, String> {
+    Ok(match value {
+        AttributeValue::Null => Json::Null,
+        AttributeValue::Bool(value) => Json::Bool(*value),
+        AttributeValue::Number(number) => Json::Number(
+            number
+                .to_string()
+                .parse()
+                .map_err(|_| "属性の数値を表現できません".to_owned())?,
+        ),
+        AttributeValue::String(text) => Json::String(text.clone()),
+        AttributeValue::Array(values) => Json::Array(
+            values
+                .iter()
+                .map(attribute_json)
+                .collect::<std::result::Result<_, _>>()?,
+        ),
+        AttributeValue::Object(entries) => Json::Object(
+            entries
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), attribute_json(value)?)))
+                .collect::<std::result::Result<_, String>>()?,
+        ),
+    })
+}
+
+fn attribute_from_json(value: &Json) -> std::result::Result<AttributeValue, String> {
+    Ok(match value {
+        Json::Null => AttributeValue::Null,
+        Json::Bool(value) => AttributeValue::Bool(*value),
+        Json::Number(number) => AttributeValue::Number(
+            number
+                .to_string()
+                .parse::<Number>()
+                .map_err(|_| "属性の数値が不正です".to_owned())?,
+        ),
+        Json::String(text) => AttributeValue::String(text.clone()),
+        Json::Array(values) => AttributeValue::Array(
+            values
+                .iter()
+                .map(attribute_from_json)
+                .collect::<std::result::Result<_, _>>()?,
+        ),
+        Json::Object(entries) => AttributeValue::Object(
+            entries
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), attribute_from_json(value)?)))
+                .collect::<std::result::Result<_, String>>()?,
+        ),
+    })
+}
+
+fn attribute_document(view: &ReadView) -> std::result::Result<String, String> {
+    let attributes = view
+        .content
+        .attributes
+        .iter()
+        .map(|(key, value)| {
+            Ok(json!({
+                "namespace": &key.namespace,
+                "key": &key.key,
+                "value": attribute_json(value)?,
+            }))
+        })
+        .collect::<std::result::Result<Vec<_>, String>>()?;
+    let document = json!({
+        "attributes": attributes,
+        "kinds": view.content.kinds.iter().collect::<Vec<_>>(),
+    });
+    serde_json::to_string_pretty(&document).map_err(|error| error.to_string())
+}
+
+/// Converts an edited attributes/kinds document to the minimal `Command::Edit`
+/// field set. Removing an attribute means `Value::Absent`; removing a kind
+/// means `Value::Kind(false)`.
+fn attribute_edit_fields(
+    view: &ReadView,
+    text: &str,
+) -> std::result::Result<BTreeMap<Field, Value>, String> {
+    let document: Json =
+        serde_json::from_str(text).map_err(|error| format!("JSON を解析できません: {error}"))?;
+    let object = document
+        .as_object()
+        .ok_or_else(|| "ルートはオブジェクトにしてください".to_owned())?;
+    if let Some(key) = object
+        .keys()
+        .find(|key| key.as_str() != "attributes" && key.as_str() != "kinds")
+    {
+        return Err(format!("未知のキーです: {key}"));
+    }
+    let attributes = object
+        .get("attributes")
+        .and_then(Json::as_array)
+        .ok_or_else(|| "attributes は配列で指定してください".to_owned())?;
+    let kinds = object
+        .get("kinds")
+        .and_then(Json::as_array)
+        .ok_or_else(|| "kinds は配列で指定してください".to_owned())?;
+    let mut next_attributes = BTreeMap::new();
+    for item in attributes {
+        let entry = item
+            .as_object()
+            .ok_or_else(|| "attributes の要素はオブジェクトにしてください".to_owned())?;
+        if entry.len() != 3
+            || ["namespace", "key", "value"]
+                .iter()
+                .any(|key| !entry.contains_key(*key))
+        {
+            return Err("属性は namespace・key・value だけを指定してください".to_owned());
+        }
+        let namespace = entry
+            .get("namespace")
+            .and_then(Json::as_str)
+            .ok_or_else(|| "namespace は文字列で指定してください".to_owned())?;
+        let key = entry
+            .get("key")
+            .and_then(Json::as_str)
+            .ok_or_else(|| "key は文字列で指定してください".to_owned())?;
+        let value = attribute_from_json(
+            entry
+                .get("value")
+                .ok_or_else(|| "属性の value を指定してください".to_owned())?,
+        )?;
+        let attribute = AttributeKey {
+            namespace: namespace.to_owned(),
+            key: key.to_owned(),
+        };
+        if next_attributes.insert(attribute, value).is_some() {
+            return Err(format!("属性キーが重複しています: {namespace}.{key}"));
+        }
+    }
+    let mut next_kinds = BTreeSet::new();
+    for item in kinds {
+        let kind = item
+            .as_str()
+            .ok_or_else(|| "kinds の要素は文字列で指定してください".to_owned())?;
+        if !next_kinds.insert(kind.to_owned()) {
+            return Err(format!("kind が重複しています: {kind}"));
+        }
+    }
+    let mut fields = BTreeMap::new();
+    for (key, value) in &next_attributes {
+        if view.content.attributes.get(key) != Some(value) {
+            fields.insert(
+                Field::Attribute {
+                    namespace: key.namespace.clone(),
+                    key: key.key.clone(),
+                },
+                Value::Attribute(value.clone()),
+            );
+        }
+    }
+    for key in view.content.attributes.keys() {
+        if !next_attributes.contains_key(key) {
+            fields.insert(
+                Field::Attribute {
+                    namespace: key.namespace.clone(),
+                    key: key.key.clone(),
+                },
+                Value::Absent,
+            );
+        }
+    }
+    for kind in &next_kinds {
+        if !view.content.kinds.contains(kind) {
+            fields.insert(Field::Kind(kind.clone()), Value::Kind(true));
+        }
+    }
+    for kind in &view.content.kinds {
+        if !next_kinds.contains(kind) {
+            fields.insert(Field::Kind(kind.clone()), Value::Kind(false));
+        }
+    }
+    Ok(fields)
+}
+
+fn change_summary(fields: &BTreeMap<Field, Value>) -> String {
+    fields
+        .iter()
+        .map(|(field, value)| match field {
+            Field::Body => match value {
+                Value::Body(_) => "= body".to_owned(),
+                _ => "body".to_owned(),
+            },
+            Field::Attribute { namespace, key } => match value {
+                Value::Absent => format!("- {namespace}.{key}"),
+                _ => format!("= {namespace}.{key}"),
+            },
+            Field::Kind(kind) => match value {
+                Value::Kind(true) => format!("+ kind {kind}"),
+                Value::Kind(false) => format!("- kind {kind}"),
+                _ => format!("kind {kind}"),
+            },
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A restore must supply every head field of the deleted snapshot, not only
+/// the visible values: fields whose current head is absent (`Value::Absent` for
+/// an attribute, `Kind(false)` for a kind) still exist in the update graph and
+/// are required by `Command::Restore`. `ConflictView.candidates` lists those
+/// head fields; combine them with the current readable values.
+fn restore_fields(conflict: &ConflictView) -> BTreeMap<Field, Value> {
+    let view = &conflict.view;
+    let mut fields = BTreeMap::new();
+    fields.insert(Field::Body, Value::Body(view.content.body.clone()));
+    for (key, value) in &view.content.attributes {
+        fields.insert(
+            Field::Attribute {
+                namespace: key.namespace.clone(),
+                key: key.key.clone(),
+            },
+            Value::Attribute(value.clone()),
+        );
+    }
+    for kind in &view.content.kinds {
+        fields.insert(Field::Kind(kind.clone()), Value::Kind(true));
+    }
+    for field in conflict.candidates.keys() {
+        match field {
+            Field::Body => {}
+            Field::Attribute { namespace, key } => {
+                fields.entry(field.clone()).or_insert_with(|| {
+                    let key = AttributeKey {
+                        namespace: namespace.clone(),
+                        key: key.clone(),
+                    };
+                    view.content
+                        .attributes
+                        .get(&key)
+                        .cloned()
+                        .map(Value::Attribute)
+                        .unwrap_or(Value::Absent)
+                });
+            }
+            Field::Kind(kind) => {
+                fields
+                    .entry(field.clone())
+                    .or_insert_with(|| Value::Kind(view.content.kinds.contains(kind)));
+            }
+        }
+    }
+    fields
+}
+
+fn search_row(item: &protocol::search::SearchItem) -> Row {
+    let snippets = item
+        .fields
+        .iter()
+        .filter_map(|entry| {
+            let label = match &entry.field {
+                SearchField::Body => "本文".to_owned(),
+                SearchField::Attribute { namespace, key } => format!("{namespace}.{key}"),
+            };
+            let excerpt = entry.excerpt.as_deref().unwrap_or("");
+            (!excerpt.is_empty()).then(|| format!("{label}: {excerpt}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" / ");
+    Row {
+        title: hex(&item.id.0).chars().take(16).collect(),
+        subtitle: if snippets.is_empty() {
+            "-".to_owned()
+        } else {
+            snippets
+        },
+        action: RowAction::Content { content: item.id },
+    }
+}
+
+/// Detect unresolved two-way conflict markers from the merge tool. A plain
+/// `=======` line can be legitimate Markdown/text, so only the left/right
+/// conflict markers are rejected.
+fn contains_conflict_markers(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        line == "<<<<<<<"
+            || line == ">>>>>>>"
+            || line.starts_with("<<<<<<< ")
+            || line.starts_with(">>>>>>> ")
+    })
 }
 
 impl App {
@@ -460,8 +818,9 @@ impl App {
             error: None,
             owner_status: Json::Null,
             export_result: String::new(),
-            content_views: Vec::new(),
             content_next: None,
+            content_search: None,
+            content_search_next: None,
         })
     }
 
@@ -704,28 +1063,32 @@ impl App {
                         });
                     }
                 }
-                let audit = status["audit"]
-                    .as_array()
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .rev()
-                            .take(6)
-                            .map(|entry| {
-                                format!(
-                                    "{} {} {} -> {}",
-                                    entry["at"].as_str().unwrap_or(""),
-                                    entry["actor"].as_str().unwrap_or(""),
-                                    entry["operation"].as_str().unwrap_or(""),
-                                    entry["result"].as_str().unwrap_or("")
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default();
+                let audit_entries = status["audit"].as_array();
+                if let Some(entries) = audit_entries {
+                    for entry in entries.iter().rev() {
+                        let seq = entry["seq"].as_str().unwrap_or("");
+                        let operation = entry["operation"].as_str().unwrap_or("");
+                        let result = entry["result"].as_str().unwrap_or("");
+                        let at = entry["at"].as_str().unwrap_or("");
+                        let actor = entry["actor"].as_str().unwrap_or("");
+                        let target = entry["target"].as_str().unwrap_or("-");
+                        let details = format!(
+                            "#{seq} {operation} -> {result}\n時刻: {at}\n実行者: {actor}\n対象: {target}\n引数: {}\ncredential: {}\nchallenge: {}\nsession: {}\nentry_hash: {}",
+                            entry["args_sha256"].as_str().unwrap_or("-"),
+                            entry["credential"].as_str().unwrap_or("-"),
+                            entry["challenge"].as_str().unwrap_or("-"),
+                            entry["session"].as_str().unwrap_or("-"),
+                            entry["entry_hash"].as_str().unwrap_or("-"),
+                        );
+                        rows.push(Row {
+                            title: format!("[監査] #{seq} {operation} -> {result}"),
+                            subtitle: format!("{at} {actor} 対象 {target}"),
+                            action: RowAction::Audit { details },
+                        });
+                    }
+                }
                 let detail = format!(
-                    "enforce: {}\n回復コード: {}\n監査チェーン: {}\n==== 最近の操作 ====\n{}",
+                    "enforce: {}\n回復コード: {}\n監査チェーン: {}\n監査: {}件",
                     if self.owner.enforce {
                         "有効"
                     } else {
@@ -741,7 +1104,7 @@ impl App {
                     } else {
                         "破損"
                     },
-                    if audit.is_empty() { "なし" } else { &audit }
+                    audit_entries.map(Vec::len).unwrap_or(0)
                 );
                 Ok((rows, detail))
             }
@@ -758,10 +1121,22 @@ impl App {
                 ),
             )),
             Screen::Content => {
+                if let Some(query) = self.content_search.clone() {
+                    let page = self
+                        .management
+                        .search(&query, None, Condition::And(vec![]), 32)
+                        .await?;
+                    let page =
+                        protocol::search::decode_page(&page).map_err(|_| "検索結果が不正です")?;
+                    self.content_search_next = page.next;
+                    self.content_next = None;
+                    let rows = page.items.iter().map(search_row).collect();
+                    return Ok((rows, format!("検索: {query}")));
+                }
                 let page = self.management.query(Condition::And(vec![]), 32).await?;
                 let views = decode_page(&page)?;
                 self.content_next = next_cursor(&page)?;
-                self.content_views = views.iter().map(|(_, view)| view.clone()).collect();
+                self.content_search_next = None;
                 let rows = views
                     .into_iter()
                     .map(|(id, view)| {
@@ -793,11 +1168,7 @@ impl App {
                         }
                     })
                     .collect();
-                Ok((
-                    rows,
-                    "Enter で本文表示、e で $EDITOR 編集、c で body 競合を解決、n で次ページ。"
-                        .into(),
-                ))
+                Ok((rows, String::new()))
             }
         }
     }
@@ -821,7 +1192,6 @@ impl App {
                 .chars()
                 .take(48)
                 .collect::<String>();
-            self.content_views.push(view);
             self.rows.push(Row {
                 title: format!(
                     "{}  {}",
@@ -831,6 +1201,22 @@ impl App {
                 subtitle: "続き".into(),
                 action: RowAction::Content { content: id },
             });
+        }
+        self.selected = start.min(self.rows.len().saturating_sub(1));
+        Ok(())
+    }
+
+    async fn load_content_search_next(&mut self) -> Result<()> {
+        let Some(cursor) = self.content_search_next else {
+            self.message = "次のページはありません".into();
+            return Ok(());
+        };
+        let page = self.management.search_next(cursor, 32).await?;
+        let page = protocol::search::decode_page(&page).map_err(|_| "検索結果が不正です")?;
+        self.content_search_next = page.next;
+        let start = self.rows.len();
+        for item in &page.items {
+            self.rows.push(search_row(item));
         }
         self.selected = start.min(self.rows.len().saturating_sub(1));
         Ok(())
@@ -988,20 +1374,21 @@ impl App {
     async fn edit_text(
         &mut self,
         initial: &str,
+        extension: &str,
         terminal: &mut Terminal,
     ) -> Result<Option<String>> {
-        let path = temp_file_path()?;
-        write_private(&path, initial.as_bytes())?;
-        let _cleanup = TempFile(path.clone());
-        terminal.suspend()?;
         let editor = std::env::var("EDITOR")
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "vi".to_owned());
-        let mut parts = editor.split_whitespace();
-        let program = parts.next().unwrap_or("vi");
+        let args = parse_editor_command(&editor).map_err(|error| format!("EDITOR: {error}"))?;
+        let program = args.first().ok_or("EDITOR が空です")?;
+        let path = temp_file_path(extension)?;
+        let _cleanup = TempFile(path.clone());
+        write_private(&path, initial.as_bytes())?;
+        terminal.suspend()?;
         let status = std::process::Command::new(program)
-            .args(parts)
+            .args(&args[1..])
             .arg(&path)
             .status();
         let read_back = std::fs::read_to_string(&path);
@@ -1015,6 +1402,95 @@ impl App {
 
     fn selected_action(&self) -> Option<RowAction> {
         self.rows.get(self.selected).map(|row| row.action.clone())
+    }
+
+    fn selected_content(&self) -> Option<ContentId> {
+        match self.selected_action() {
+            Some(RowAction::Content { content }) => Some(content),
+            _ => None,
+        }
+    }
+
+    async fn fetch_view(&self, content: ContentId) -> Result<ReadView> {
+        let value = self.management.get(content).await?;
+        Ok(protocol::decode_read_view(&value)
+            .map_err(|_| harmion_client::Error::InvalidResponse)?)
+    }
+
+    async fn merge_proposal(
+        &self,
+        content: ContentId,
+        token: protocol::EditToken,
+        left: UpdateId,
+        right: UpdateId,
+    ) -> Result<Option<(String, bool)>> {
+        let mut base = None;
+        loop {
+            let request = MergeInputRequest {
+                content,
+                token: token.clone(),
+                left,
+                right,
+                part: MergePart::Base(base),
+            };
+            match self.management.merge_plan(request).await? {
+                MergePlan::Proposed {
+                    text,
+                    has_conflicts,
+                    ..
+                } => {
+                    return Ok(Some((text, has_conflicts)));
+                }
+                MergePlan::NoBase => return Ok(None),
+                MergePlan::ChooseBase { versions } => {
+                    let Some(version) = versions
+                        .iter()
+                        .find_map(|version| protocol::unhex::<32>(version).ok().map(UpdateId))
+                    else {
+                        return Ok(None);
+                    };
+                    if base == Some(version) {
+                        return Ok(None);
+                    }
+                    base = Some(version);
+                }
+            }
+        }
+    }
+
+    async fn prepare_restore(&mut self, content: ContentId) -> Result<()> {
+        let conflict = match self.management.inspect(content).await {
+            Ok(view) => view,
+            Err(error) => {
+                self.set_error(error);
+                return Ok(());
+            }
+        };
+        if !conflict.deleted {
+            self.message = "削除されていません".into();
+            return Ok(());
+        }
+        let fields = restore_fields(&conflict);
+        let request = SaveRequest {
+            request_id: RequestId(harmion_client::random_id()?),
+            content_id: content,
+            command: Command::Restore {
+                token: conflict.view.edit_token,
+                fields,
+            },
+        };
+        self.set_confirm(
+            "Content 復元",
+            format!(
+                "Content {} を削除済み field を含む本文・属性・kind で復元します。",
+                hex(&content.0)
+            ),
+            "復元",
+            None,
+            Pending::SaveRequest { request },
+            None,
+        );
+        Ok(())
     }
 
     async fn handle_key(&mut self, key: Key, terminal: &mut Terminal) -> Result<bool> {
@@ -1033,7 +1509,7 @@ impl App {
                             unreachable!()
                         };
                         let _ = title;
-                        self.finish_text(purpose, buffer);
+                        self.finish_text(purpose, buffer).await;
                     }
                     Key::Backspace => {
                         buffer.pop();
@@ -1080,6 +1556,9 @@ impl App {
                 let index = (ch as u8 - b'1') as usize;
                 self.screen = Screen::ALL[index];
                 self.selected = 0;
+                self.content_search = None;
+                self.content_search_next = None;
+                self.content_next = None;
                 self.message.clear();
                 self.load().await;
             }
@@ -1087,10 +1566,17 @@ impl App {
                 let index = (self.screen.index() + 1) % Screen::ALL.len();
                 self.screen = Screen::ALL[index];
                 self.selected = 0;
+                self.content_search = None;
+                self.content_search_next = None;
+                self.content_next = None;
                 self.message.clear();
                 self.load().await;
             }
             Key::Up => {
+                self.selected = self.selected.saturating_sub(1);
+                self.message.clear();
+            }
+            Key::Char('k') if self.screen != Screen::Owner => {
                 self.selected = self.selected.saturating_sub(1);
                 self.message.clear();
             }
@@ -1132,7 +1618,12 @@ impl App {
                 }
             }
             Key::Char('n') if self.screen == Screen::Content => {
-                if let Err(error) = self.load_content_next().await {
+                let result = if self.content_search.is_some() {
+                    self.load_content_search_next().await
+                } else {
+                    self.load_content_next().await
+                };
+                if let Err(error) = result {
                     self.set_error(error);
                 }
             }
@@ -1186,11 +1677,8 @@ impl App {
                 let Some(RowAction::Content { content }) = self.selected_action() else {
                     return Ok(true);
                 };
-                if matches!(key, Key::Enter) && matches!(self.mode, Mode::Normal) {
-                    match self.management.get(content).await.and_then(|value| {
-                        protocol::decode_read_view(&value)
-                            .map_err(|_| harmion_client::Error::InvalidResponse)
-                    }) {
+                if matches!(key, Key::Enter) {
+                    match self.fetch_view(content).await {
                         Ok(view) => {
                             self.detail = format!(
                                 "id: {}\n更新: {}\n競合: {}\n---- body ----\n{}",
@@ -1203,26 +1691,32 @@ impl App {
                                 },
                                 view.content.body
                             );
-                            self.message = "e: 編集  c: 競合解決".into();
+                            self.message.clear();
                         }
                         Err(error) => self.set_error(error),
                     }
                     return Ok(true);
                 }
                 // `e` edit
-                let view = match self.management.get(content).await.and_then(|value| {
-                    protocol::decode_read_view(&value)
-                        .map_err(|_| harmion_client::Error::InvalidResponse)
-                }) {
+                let view = match self.fetch_view(content).await {
                     Ok(view) => view,
                     Err(error) => {
                         self.set_error(error);
                         return Ok(true);
                     }
                 };
-                let Some(text) = self.edit_text(&view.content.body, terminal).await? else {
-                    return Ok(true);
+                let text = match self.edit_text(&view.content.body, "txt", terminal).await {
+                    Ok(Some(text)) => text,
+                    Ok(None) => return Ok(true),
+                    Err(error) => {
+                        self.set_error(error);
+                        return Ok(true);
+                    }
                 };
+                if text == view.content.body {
+                    self.message = "変更がありません".into();
+                    return Ok(true);
+                }
                 let request = SaveRequest {
                     request_id: RequestId(harmion_client::random_id()?),
                     content_id: content,
@@ -1234,6 +1728,61 @@ impl App {
                 self.set_confirm(
                     "Content 保存",
                     format!("Content {} の本文を保存します。", hex(&content.0)),
+                    "保存",
+                    None,
+                    Pending::SaveRequest { request },
+                    None,
+                );
+            }
+            Key::Char('a') if self.screen == Screen::Content => {
+                let Some(content) = self.selected_content() else {
+                    return Ok(true);
+                };
+                let view = match self.fetch_view(content).await {
+                    Ok(view) => view,
+                    Err(error) => {
+                        self.set_error(error);
+                        return Ok(true);
+                    }
+                };
+                let initial = match attribute_document(&view) {
+                    Ok(document) => document,
+                    Err(error) => {
+                        self.set_error(error);
+                        return Ok(true);
+                    }
+                };
+                let edited = match self.edit_text(&initial, "json", terminal).await {
+                    Ok(Some(text)) => text,
+                    Ok(None) => return Ok(true),
+                    Err(error) => {
+                        self.set_error(error);
+                        return Ok(true);
+                    }
+                };
+                let fields = match attribute_edit_fields(&view, &edited) {
+                    Ok(fields) => fields,
+                    Err(error) => {
+                        self.set_error(format!("属性/kind JSON が不正です: {error}"));
+                        return Ok(true);
+                    }
+                };
+                if fields.is_empty() {
+                    self.message = "変更がありません".into();
+                    return Ok(true);
+                }
+                let summary = change_summary(&fields);
+                let request = SaveRequest {
+                    request_id: RequestId(harmion_client::random_id()?),
+                    content_id: content,
+                    command: Command::Edit {
+                        token: view.edit_token,
+                        fields,
+                    },
+                };
+                self.set_confirm(
+                    "属性/kind 保存",
+                    format!("Content {}: {summary}", hex(&content.0)),
                     "保存",
                     None,
                     Pending::SaveRequest { request },
@@ -1283,8 +1832,13 @@ impl App {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                let Some(text) = self.edit_text(initial, terminal).await? else {
-                    return Ok(true);
+                let text = match self.edit_text(initial, "txt", terminal).await {
+                    Ok(Some(text)) => text,
+                    Ok(None) => return Ok(true),
+                    Err(error) => {
+                        self.set_error(error);
+                        return Ok(true);
+                    }
                 };
                 let replaces = body_candidates
                     .iter()
@@ -1317,6 +1871,188 @@ impl App {
                     Pending::SaveRequest { request },
                     None,
                 );
+            }
+            Key::Char('/') | Key::Char('s') if self.screen == Screen::Content => {
+                self.mode = Mode::Text {
+                    title: "検索".into(),
+                    buffer: String::new(),
+                    purpose: TextPurpose::ContentSearch,
+                };
+                self.message.clear();
+            }
+            Key::Escape if self.screen == Screen::Content => {
+                if self.content_search.is_some() {
+                    self.content_search = None;
+                    self.content_search_next = None;
+                    self.content_next = None;
+                    self.message.clear();
+                    self.load().await;
+                }
+            }
+            Key::Char('m') if self.screen == Screen::Content => {
+                let Some(content) = self.selected_content() else {
+                    return Ok(true);
+                };
+                let conflict = match self.management.inspect(content).await {
+                    Ok(view) => view,
+                    Err(error) => {
+                        self.set_error(error);
+                        return Ok(true);
+                    }
+                };
+                let Some(candidates) = conflict.candidates.get(&Field::Body) else {
+                    self.message = "body の競合はありません".into();
+                    return Ok(true);
+                };
+                if candidates.len() < 2 {
+                    self.message = "body の競合はありません".into();
+                    return Ok(true);
+                }
+                if candidates.len() > 2 {
+                    self.message = "body 候補が3件以上あります (c で解決)".into();
+                    return Ok(true);
+                }
+                let (Some(left), Some(right)) = (
+                    candidates[0].versions.iter().next().copied(),
+                    candidates[1].versions.iter().next().copied(),
+                ) else {
+                    self.message = "body 候補の版がありません".into();
+                    return Ok(true);
+                };
+                let replaces = candidates
+                    .iter()
+                    .flat_map(|candidate| candidate.versions.iter().copied())
+                    .collect::<BTreeSet<_>>();
+                let token = conflict.view.edit_token.clone();
+                let merged = match self
+                    .merge_proposal(content, token.clone(), left, right)
+                    .await
+                {
+                    Ok(Some(text)) => text,
+                    Ok(None) => {
+                        self.message = "共通祖先がありません (c で解決)".into();
+                        return Ok(true);
+                    }
+                    Err(error) => {
+                        self.set_error(error);
+                        return Ok(true);
+                    }
+                };
+                let (merged_text, had_conflicts) = merged;
+                let text = match self.edit_text(&merged_text, "txt", terminal).await {
+                    Ok(Some(text)) => text,
+                    Ok(None) => return Ok(true),
+                    Err(error) => {
+                        self.set_error(error);
+                        return Ok(true);
+                    }
+                };
+                if had_conflicts && contains_conflict_markers(&text) {
+                    self.set_error("競合マーカーが残っています");
+                    return Ok(true);
+                }
+                let changes = BTreeMap::from([(
+                    Field::Body,
+                    Change {
+                        value: Value::Body(text),
+                        replaces,
+                    },
+                )]);
+                let request = SaveRequest {
+                    request_id: RequestId(harmion_client::random_id()?),
+                    content_id: content,
+                    command: Command::Resolve { token, changes },
+                };
+                self.set_confirm(
+                    "body マージ",
+                    format!(
+                        "Content {} の body 候補2件をマージします。",
+                        hex(&content.0)
+                    ),
+                    "解決",
+                    None,
+                    Pending::SaveRequest { request },
+                    None,
+                );
+            }
+            Key::Char('d') if self.screen == Screen::Content => {
+                let Some(content) = self.selected_content() else {
+                    return Ok(true);
+                };
+                let conflict = match self.management.inspect(content).await {
+                    Ok(view) => view,
+                    Err(error) => {
+                        self.set_error(error);
+                        return Ok(true);
+                    }
+                };
+                if conflict.deleted && !conflict.view.deletion_conflict {
+                    self.message = "既に削除されています".into();
+                    return Ok(true);
+                }
+                let request = SaveRequest {
+                    request_id: RequestId(harmion_client::random_id()?),
+                    content_id: content,
+                    command: Command::Delete {
+                        token: conflict.view.edit_token,
+                    },
+                };
+                self.set_confirm(
+                    "Content 削除",
+                    format!("Content {} を削除します。", hex(&content.0)),
+                    "削除",
+                    None,
+                    Pending::SaveRequest { request },
+                    None,
+                );
+            }
+            Key::Char('h') if self.screen == Screen::Content => {
+                let Some(content) = self.selected_content() else {
+                    return Ok(true);
+                };
+                let conflict = match self.management.inspect(content).await {
+                    Ok(view) => view,
+                    Err(error) => {
+                        self.set_error(error);
+                        return Ok(true);
+                    }
+                };
+                if !conflict.view.deletion_conflict {
+                    self.message = "削除競合はありません".into();
+                    return Ok(true);
+                }
+                let request = SaveRequest {
+                    request_id: RequestId(harmion_client::random_id()?),
+                    content_id: content,
+                    command: Command::Keep {
+                        token: conflict.view.edit_token,
+                    },
+                };
+                self.set_confirm(
+                    "Content 保持",
+                    format!(
+                        "Content {} の削除競合で生存側を保持します。",
+                        hex(&content.0)
+                    ),
+                    "保持",
+                    None,
+                    Pending::SaveRequest { request },
+                    None,
+                );
+            }
+            Key::Char('u') if self.screen == Screen::Content => {
+                let Some(content) = self.selected_content() else {
+                    return Ok(true);
+                };
+                self.prepare_restore(content).await?;
+            }
+            Key::Char('i') if self.screen == Screen::Content => {
+                self.mode = Mode::Text {
+                    title: "復元する Content ID (64桁の16進)".into(),
+                    buffer: String::new(),
+                    purpose: TextPurpose::RestoreContentId,
+                };
+                self.message.clear();
             }
             Key::Char('r') if self.screen == Screen::Content => {
                 self.load().await;
@@ -1395,8 +2131,13 @@ impl App {
                         "expires_at": Json::Null,
                     });
                     let initial = serde_json::to_string_pretty(&template)?;
-                    let Some(edited) = self.edit_text(&initial, terminal).await? else {
-                        return Ok(true);
+                    let edited = match self.edit_text(&initial, "json", terminal).await {
+                        Ok(Some(edited)) => edited,
+                        Ok(None) => return Ok(true),
+                        Err(error) => {
+                            self.set_error(error);
+                            return Ok(true);
+                        }
                     };
                     match serde_json::from_str::<protocol::ChangeGrantsRequest>(&edited) {
                         Ok(request) => {
@@ -1447,6 +2188,10 @@ impl App {
                         purpose: TextPurpose::ExportPath,
                     };
                 }
+                (Screen::Owner, Some(RowAction::Audit { details })) => {
+                    self.detail = details;
+                    self.message.clear();
+                }
                 (Screen::Content, Some(RowAction::Content { content })) => {
                     match self.management.get(content).await.and_then(|value| {
                         protocol::decode_read_view(&value)
@@ -1495,7 +2240,7 @@ impl App {
         };
     }
 
-    fn finish_text(&mut self, purpose: TextPurpose, value: String) {
+    async fn finish_text(&mut self, purpose: TextPurpose, value: String) {
         let value = value.trim().to_owned();
         if value.is_empty() {
             self.set_error("入力が空です");
@@ -1548,6 +2293,24 @@ impl App {
                     Pending::Export { path: value },
                     None,
                 );
+            }
+            TextPurpose::ContentSearch => {
+                self.content_search = Some(value);
+                self.content_search_next = None;
+                self.content_next = None;
+                self.load().await;
+            }
+            TextPurpose::RestoreContentId => {
+                let id = match protocol::unhex::<32>(&value) {
+                    Ok(id) => ContentId(id),
+                    Err(_) => {
+                        self.set_error("Content ID は64桁の16進です");
+                        return;
+                    }
+                };
+                if let Err(error) = self.prepare_restore(id).await {
+                    self.set_error(error);
+                }
             }
         }
     }
@@ -1628,7 +2391,7 @@ impl App {
         } else if !self.message.is_empty() {
             lines.push(format!("OK: {}", self.message));
         } else {
-            lines.push(self.screen.help().to_owned());
+            lines.push(String::new());
         }
         match &self.mode {
             Mode::Normal => {
@@ -1696,4 +2459,214 @@ pub(crate) async fn run(cli: &Cli, directory: Option<&Path>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harmion_client::protocol::{
+        EditToken,
+        domain::Content,
+        search::{SearchItem, SearchItemField},
+    };
+
+    fn sample_view() -> ReadView {
+        let mut attributes = BTreeMap::new();
+        attributes.insert(
+            AttributeKey {
+                namespace: "wiki".into(),
+                key: "title".into(),
+            },
+            AttributeValue::String("Page".into()),
+        );
+        attributes.insert(
+            AttributeKey {
+                namespace: "wiki".into(),
+                key: "tags".into(),
+            },
+            AttributeValue::Array(vec![AttributeValue::String("a".into())]),
+        );
+        ReadView {
+            content: Content {
+                id: ContentId([1; 32]),
+                body: "body".into(),
+                attributes,
+                kinds: BTreeSet::from(["wiki".to_owned(), "draft".to_owned()]),
+            },
+            edit_token: EditToken::from([2; 32]),
+            created_at: 1,
+            updated_at: 2,
+            body_update_id: None,
+            conflicts: BTreeSet::new(),
+            deletion_conflict: false,
+        }
+    }
+
+    #[test]
+    fn editor_command_splits_shell_style_arguments() {
+        assert_eq!(
+            parse_editor_command("nvim -u 'none dir' \"quoted arg\"").unwrap(),
+            vec!["nvim", "-u", "none dir", "quoted arg"]
+        );
+        assert_eq!(
+            parse_editor_command("  code   --wait  ").unwrap(),
+            vec!["code", "--wait"]
+        );
+        assert_eq!(parse_editor_command("").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            parse_editor_command(r#"sh -c 'printf "%s" "$1"'"#).unwrap(),
+            vec!["sh", "-c", r#"printf "%s" "$1""#]
+        );
+        assert_eq!(parse_editor_command(r"a\ b c").unwrap(), vec!["a b", "c"]);
+        assert!(parse_editor_command("vi 'open").is_err());
+        assert!(parse_editor_command("vi \"open").is_err());
+        assert!(parse_editor_command("vi \\").is_err());
+    }
+
+    #[test]
+    fn attribute_document_roundtrip_is_minimal() {
+        let view = sample_view();
+        let document = attribute_document(&view).unwrap();
+        assert!(attribute_edit_fields(&view, &document).unwrap().is_empty());
+        let parsed: Json = serde_json::from_str(&document).unwrap();
+        assert_eq!(parsed["attributes"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["kinds"], json!(["draft", "wiki"]));
+    }
+
+    #[test]
+    fn attribute_document_edit_builds_minimal_edit_fields() {
+        let view = sample_view();
+        let edited = json!({
+            "attributes": [
+                {"namespace": "wiki", "key": "title", "value": "New"},
+                {"namespace": "wiki", "key": "tags", "value": ["a"]},
+                {"namespace": "user", "key": "flag", "value": true},
+            ],
+            "kinds": ["wiki", "note"],
+        })
+        .to_string();
+        let fields = attribute_edit_fields(&view, &edited).unwrap();
+        assert_eq!(fields.len(), 4);
+        assert_eq!(
+            fields[&Field::Attribute {
+                namespace: "wiki".into(),
+                key: "title".into()
+            }],
+            Value::Attribute(AttributeValue::String("New".into()))
+        );
+        assert_eq!(
+            fields[&Field::Attribute {
+                namespace: "user".into(),
+                key: "flag".into()
+            }],
+            Value::Attribute(AttributeValue::Bool(true))
+        );
+        assert_eq!(fields[&Field::Kind("draft".into())], Value::Kind(false));
+        assert_eq!(fields[&Field::Kind("note".into())], Value::Kind(true));
+
+        let removed = json!({"attributes": [], "kinds": []}).to_string();
+        let fields = attribute_edit_fields(&view, &removed).unwrap();
+        assert_eq!(
+            fields[&Field::Attribute {
+                namespace: "wiki".into(),
+                key: "title".into()
+            }],
+            Value::Absent
+        );
+        assert_eq!(fields[&Field::Kind("wiki".into())], Value::Kind(false));
+        assert_eq!(fields.len(), 4);
+    }
+
+    #[test]
+    fn attribute_document_rejects_invalid_shapes() {
+        let view = sample_view();
+        for bad in [
+            "[]",
+            "{}",
+            r#"{"attributes":[],"kinds":[],"extra":1}"#,
+            r#"{"attributes":[{"namespace":"a","key":"b"}],"kinds":[]}"#,
+            r#"{"attributes":[{"namespace":"a","key":"b","value":1,"x":2}],"kinds":[]}"#,
+            r#"{"attributes":[{"namespace":"a","key":"b","value":1},{"namespace":"a","key":"b","value":2}],"kinds":[]}"#,
+            r#"{"attributes":[],"kinds":["x","x"]}"#,
+            r#"{"attributes":[],"kinds":[1]}"#,
+            r#"{"attributes":[{"namespace":1,"key":"b","value":1}],"kinds":[]}"#,
+        ] {
+            assert!(attribute_edit_fields(&view, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn restore_fields_include_current_and_absent_head_fields() {
+        let view = sample_view();
+        let mut candidates = BTreeMap::new();
+        candidates.insert(Field::Body, Vec::new());
+        candidates.insert(
+            Field::Attribute {
+                namespace: "wiki".into(),
+                key: "title".into(),
+            },
+            Vec::new(),
+        );
+        candidates.insert(
+            Field::Attribute {
+                namespace: "old".into(),
+                key: "removed".into(),
+            },
+            Vec::new(),
+        );
+        candidates.insert(Field::Kind("wiki".into()), Vec::new());
+        candidates.insert(Field::Kind("retired".into()), Vec::new());
+        let conflict = ConflictView {
+            view,
+            candidates,
+            deleted: true,
+        };
+        let fields = restore_fields(&conflict);
+        assert_eq!(fields.len(), 7);
+        assert_eq!(fields[&Field::Body], Value::Body("body".into()));
+        assert_eq!(
+            fields[&Field::Attribute {
+                namespace: "wiki".into(),
+                key: "title".into()
+            }],
+            Value::Attribute(AttributeValue::String("Page".into()))
+        );
+        assert_eq!(
+            fields[&Field::Attribute {
+                namespace: "old".into(),
+                key: "removed".into()
+            }],
+            Value::Absent
+        );
+        assert_eq!(fields[&Field::Kind("wiki".into())], Value::Kind(true));
+        assert_eq!(fields[&Field::Kind("retired".into())], Value::Kind(false));
+    }
+
+    #[test]
+    fn search_row_shows_id_and_excerpt() {
+        let item = SearchItem {
+            id: ContentId([0xab; 32]),
+            fields: vec![SearchItemField {
+                field: SearchField::Body,
+                matched: true,
+                excerpt: Some("hello world".into()),
+            }],
+        };
+        let row = search_row(&item);
+        assert_eq!(row.title, "ab".repeat(8));
+        assert!(row.subtitle.contains("hello world"));
+        assert!(matches!(
+            row.action,
+            RowAction::Content { content } if content == item.id
+        ));
+    }
+
+    #[test]
+    fn conflict_markers_are_detected() {
+        assert!(contains_conflict_markers("a\n<<<<<<< left\nb"));
+        assert!(contains_conflict_markers(">>>>>>> right"));
+        assert!(!contains_conflict_markers("normal ===== text"));
+        assert!(!contains_conflict_markers("Heading\n=======\nbody"));
+        assert!(!contains_conflict_markers("normal ===== text"));
+    }
 }

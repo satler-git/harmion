@@ -61,7 +61,7 @@ impl Node {
             epoch: LogEpoch([n; 32]),
         };
         let mut db = SqliteStore::open(dir.0.join(format!("{n}.db")), identity).unwrap();
-        let (_, admin) = app::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
+        let (_, admin) = app::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
         let store = SharedStore::new(db);
         let tls = Arc::new(TlsIdentity::generate().unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

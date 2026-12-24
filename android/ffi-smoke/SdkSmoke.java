@@ -44,14 +44,6 @@ public final class SdkSmoke {
         return Long.parseLong(matcher.group(1));
     }
 
-    private static String hex(byte[] bytes) {
-        StringBuilder builder = new StringBuilder(bytes.length * 2);
-        for (byte value : bytes) {
-            builder.append(String.format("%02x", value));
-        }
-        return builder.toString();
-    }
-
     public static void main(String[] args) throws Exception {
         if (args.length != 1) {
             System.err.println("usage: SdkSmoke <node-directory>");
@@ -69,7 +61,8 @@ public final class SdkSmoke {
                         + "\",\"endpoint\":\""
                         + field(ENDPOINT, connection, "endpoint")
                         + "\"}";
-        String credential = hex(Files.readAllBytes(new File(root, "admin.secret").toPath()));
+        String credential =
+                Files.readString(new File(root, "sdk-credential").toPath()).trim();
 
         org.harmion.sdk.core.HarmionNative sdk = new org.harmion.sdk.core.HarmionNative();
         String connected = sdk.connect(info, credential);
