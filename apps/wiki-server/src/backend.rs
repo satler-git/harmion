@@ -982,12 +982,17 @@ fn content_from_view(view: &Json) -> Option<Content> {
     };
     let content_type = attr_string("type").unwrap_or_else(|| "page".to_owned());
     let title = attr_string("title").unwrap_or_else(|| id.clone());
-    // Keep non-wiki attributes (attachment metadata and future namespaces).
+    // Keep every attribute without a dedicated Content field. Besides non-wiki
+    // namespaces (`attachment.*`, `user.*`), this preserves wiki attributes
+    // added for daily notes and templates (`wiki.period`, `wiki.date`,
+    // `wiki.template`) so a page created through `--node` comes back with the
+    // same attributes the local store would keep.
     let attributes = attributes
         .iter()
         .filter_map(|entry| {
             let namespace = entry.get("namespace")?.as_str()?;
-            if namespace == "wiki" {
+            let key = entry.get("key")?.as_str()?;
+            if namespace == "wiki" && is_mapped_wiki_key(key) {
                 return None;
             }
             let extra = entry
@@ -1002,7 +1007,7 @@ fn content_from_view(view: &Json) -> Option<Content> {
                 .unwrap_or_default();
             Some(Attribute {
                 namespace: namespace.to_owned(),
-                key: entry.get("key")?.as_str()?.to_owned(),
+                key: key.to_owned(),
                 value: entry.get("value")?.clone(),
                 extra,
             })
@@ -1044,6 +1049,24 @@ fn content_from_view(view: &Json) -> Option<Content> {
             .and_then(Json::as_str)
             .map(str::to_owned),
     })
+}
+
+/// Wiki attributes that `content_from_view` turns into dedicated `Content`
+/// fields. Every other wiki attribute is kept in `Content::attributes`
+/// verbatim.
+fn is_mapped_wiki_key(key: &str) -> bool {
+    matches!(
+        key,
+        "type"
+            | "title"
+            | "format"
+            | "language"
+            | "tags"
+            | "aliases"
+            | "created_at"
+            | "updated_at"
+            | "updated_label"
+    )
 }
 
 /// One node subscription event after mapping to server Content.
@@ -1221,6 +1244,120 @@ mod tests {
         assert_eq!(other.key, "title");
         assert_eq!(other.value, json!("kept"));
         assert_eq!(other.extra["future"], json!(7));
+    }
+
+    #[test]
+    fn read_view_keeps_daily_page_attributes_that_have_no_dedicated_field() {
+        let view = json!({
+            "content": {
+                "id": "3f2a9c1e00000000000000000000000000000000000000000000000000000001",
+                "body": "",
+                "kinds": ["wiki", "template"],
+                "attributes": [
+                    {"namespace": "wiki", "key": "type", "value": "page"},
+                    {"namespace": "wiki", "key": "title", "value": "2026-12-25"},
+                    {"namespace": "wiki", "key": "period", "value": "daily"},
+                    {"namespace": "wiki", "key": "date", "value": "2026-12-25"},
+                    {"namespace": "wiki", "key": "template", "value": "daily-template"},
+                    {"namespace": "user", "key": "status", "value": "active", "future": 3},
+                    {"namespace": "attachment", "key": "size", "value": 12}
+                ]
+            },
+            "edit_token": "11",
+            "conflicts": [],
+            "deletion_conflict": false
+        });
+        let content = content_from_view(&view).unwrap();
+        assert_eq!(content.kinds, ["wiki", "template"]);
+        assert_eq!(content.title, "2026-12-25");
+        let attribute = |namespace: &str, key: &str| {
+            content
+                .attributes
+                .iter()
+                .find(|attribute| attribute.namespace == namespace && attribute.key == key)
+        };
+        assert_eq!(
+            attribute("wiki", "period").map(|attribute| attribute.value.clone()),
+            Some(json!("daily"))
+        );
+        assert_eq!(
+            attribute("wiki", "date").map(|attribute| attribute.value.clone()),
+            Some(json!("2026-12-25"))
+        );
+        assert_eq!(
+            attribute("wiki", "template").map(|attribute| attribute.value.clone()),
+            Some(json!("daily-template"))
+        );
+        let user = attribute("user", "status").expect("user attribute survives the read view");
+        assert_eq!(user.value, json!("active"));
+        assert_eq!(user.extra["future"], json!(3));
+        assert_eq!(
+            attribute("attachment", "size").map(|attribute| attribute.value.clone()),
+            Some(json!(12))
+        );
+        assert!(
+            attribute("wiki", "title").is_none(),
+            "mapped wiki keys are not duplicated"
+        );
+        assert!(
+            attribute("wiki", "type").is_none(),
+            "mapped wiki keys are not duplicated"
+        );
+    }
+
+    #[test]
+    fn create_fields_carry_daily_page_attributes_and_template_kind() {
+        let content = Content {
+            id: "3f2a9c1e00000000000000000000000000000000000000000000000000000001".into(),
+            content_type: "page".into(),
+            title: "2026-12-25".into(),
+            body: "# 2026-12-25\n".into(),
+            format: None,
+            language: None,
+            kinds: vec!["wiki".into(), "template".into()],
+            tags: vec![],
+            aliases: vec![],
+            attributes: vec![
+                Attribute::new("wiki", "period", json!("daily")),
+                Attribute::new("wiki", "date", json!("2026-12-25")),
+                Attribute::new("wiki", "template", json!("daily-template")),
+                Attribute::new("user", "status", json!("active")),
+            ],
+            extra: std::collections::BTreeMap::new(),
+            rev: 1,
+            created: "2026-12-25".into(),
+            created_at: 0,
+            updated_at: 5,
+            updated_label: "now".into(),
+            edit_token: String::new(),
+            update_id: String::new(),
+            body_update_id: None,
+        };
+        let fields = create_fields(&content).unwrap();
+        assert_eq!(fields[&Field::Kind("template".into())], Value::Kind(true));
+        let attribute = |namespace: &str, key: &str| {
+            fields[&Field::Attribute {
+                namespace: namespace.to_owned(),
+                key: key.to_owned(),
+            }]
+                .clone()
+        };
+        assert_eq!(
+            attribute("wiki", "period"),
+            Value::Attribute(AttributeValue::String("daily".into()))
+        );
+        assert_eq!(
+            attribute("wiki", "date"),
+            Value::Attribute(AttributeValue::String("2026-12-25".into()))
+        );
+        assert_eq!(
+            attribute("wiki", "template"),
+            Value::Attribute(AttributeValue::String("daily-template".into()))
+        );
+        assert_eq!(
+            attribute("user", "status"),
+            Value::Attribute(AttributeValue::String("active".into()))
+        );
     }
 
     #[test]
