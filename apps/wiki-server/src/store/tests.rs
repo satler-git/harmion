@@ -238,6 +238,103 @@ fn create_page_and_snippet() {
 }
 
 #[test]
+fn create_page_with_preserves_daily_attributes_and_template_kind() {
+    use crate::model::Attribute;
+    use serde_json::json;
+
+    let mut state = sample_state();
+    let page = state
+        .create_page_with(
+            "2026-12-01",
+            "# 2026-12-01\n\n".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            vec!["template".to_owned(), "wiki".to_owned()],
+            vec![
+                Attribute::new("wiki", "period", json!("daily")),
+                Attribute::new("wiki", "date", json!("2026-12-01")),
+                Attribute::new(
+                    "wiki",
+                    "template",
+                    json!("3f2a9c1e00000000000000000000000000000000000000000000000000000001"),
+                ),
+                Attribute::new("user", "status", json!("active")),
+            ],
+        )
+        .unwrap();
+    assert_eq!(page.kinds, ["wiki", "template"]);
+    let attribute = |content: &crate::model::Content, key: &str| {
+        content
+            .attributes
+            .iter()
+            .find(|attribute| attribute.namespace == "wiki" && attribute.key == key)
+            .map(|attribute| attribute.value.clone())
+    };
+    assert_eq!(attribute(&page, "period"), Some(json!("daily")));
+    assert_eq!(attribute(&page, "date"), Some(json!("2026-12-01")));
+    assert_eq!(
+        attribute(&page, "template"),
+        Some(json!(
+            "3f2a9c1e00000000000000000000000000000000000000000000000000000001"
+        ))
+    );
+
+    let summary = state
+        .list()
+        .into_iter()
+        .find(|summary| summary.id == page.id)
+        .expect("new page in list");
+    assert_eq!(summary.kinds, ["wiki", "template"]);
+    assert_eq!(summary.attributes.len(), 4);
+    assert!(summary.attributes.iter().any(|attribute| {
+        attribute.namespace == "user"
+            && attribute.key == "status"
+            && attribute.value == json!("active")
+    }));
+
+    let workspace = state.workspace(&page.id).unwrap();
+    assert_eq!(workspace.page.attributes, page.attributes);
+    assert_eq!(workspace.info.attributes, page.attributes);
+}
+
+#[test]
+fn create_page_with_rejects_invalid_kinds_and_empty_attribute_keys() {
+    use crate::model::Attribute;
+    use serde_json::json;
+
+    let mut state = sample_state();
+    let kind_error = state
+        .create_page_with(
+            "Bad kind",
+            "body".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            vec!["bad kind".to_owned()],
+            Vec::new(),
+        )
+        .unwrap_err();
+    assert_eq!(kind_error.code, 400);
+
+    let attribute_error = state
+        .create_page_with(
+            "Bad attribute",
+            "body".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![Attribute::new("wiki", "  ", json!("x"))],
+        )
+        .unwrap_err();
+    assert_eq!(attribute_error.code, 400);
+    assert!(
+        state
+            .list()
+            .iter()
+            .all(|summary| summary.title != "Bad kind" && summary.title != "Bad attribute")
+    );
+}
+
+#[test]
 fn list_reports_outgoing_and_backlink_counts() {
     let a = Content::fixture("a", "page", "A", "[[b]] [[b]] [[missing]]\n".to_owned());
     let b = Content::fixture("b", "page", "B", "[[a]]\n".to_owned());

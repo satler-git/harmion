@@ -4,6 +4,25 @@ use crate::write::{BatchSaveRequest, SaveOperation};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
+fn optional_attributes(params: &Value, key: &str) -> RpcResult<Vec<crate::model::Attribute>> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                serde_json::from_value::<crate::model::Attribute>(item.clone()).map_err(|error| {
+                    RpcError::bad_request(format!(
+                        "parameter {key:?} contains an invalid attribute: {error}"
+                    ))
+                })
+            })
+            .collect(),
+        Some(_) => Err(RpcError::bad_request(format!(
+            "parameter {key:?} must be an array of attributes"
+        ))),
+    }
+}
+
 pub(super) fn serve(
     path: &Path,
     data: Option<PathBuf>,
@@ -528,11 +547,13 @@ pub(super) fn dispatch_result(
             let body = required_str(params, "body")?;
             let tags = optional_str_array(params, "tags")?;
             let aliases = optional_str_array(params, "aliases")?;
+            let kinds = optional_str_array(params, "kinds")?;
+            let attributes = optional_attributes(params, "attributes")?;
             let mut state = state.lock().expect("state lock");
-            Ok(
-                serde_json::to_value(state.create_page(&title, body, tags, aliases)?)
-                    .expect("content serializes"),
+            Ok(serde_json::to_value(
+                state.create_page_with(&title, body, tags, aliases, kinds, attributes)?,
             )
+            .expect("content serializes"))
         }
         "create_snippet" => {
             let title = required_str(params, "title")?;

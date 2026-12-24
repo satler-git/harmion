@@ -594,6 +594,7 @@ impl State {
         Ok(items)
     }
 
+    #[cfg(test)]
     pub fn create_page(
         &mut self,
         title: &str,
@@ -601,8 +602,27 @@ impl State {
         tags: Vec<String>,
         aliases: Vec<String>,
     ) -> RpcResult<Content> {
+        self.create_page_with(title, body, tags, aliases, Vec::new(), Vec::new())
+    }
+
+    /// Creates a page carrying the requested kinds and attributes. `wiki` is
+    /// always included; unknown attributes (including `wiki.period`,
+    /// `wiki.date`, `wiki.template` and `user.*`) are preserved verbatim.
+    pub fn create_page_with(
+        &mut self,
+        title: &str,
+        body: String,
+        tags: Vec<String>,
+        aliases: Vec<String>,
+        kinds: Vec<String>,
+        attributes: Vec<Attribute>,
+    ) -> RpcResult<Content> {
         self.ensure_writable("create_page")?;
         let title = checked_title(title)?;
+        for kind in &kinds {
+            validate_kind(kind)?;
+        }
+        let attributes = normalized_attributes(attributes)?;
         let mut content = Content {
             id: self.fresh_id(),
             content_type: "page".to_owned(),
@@ -610,10 +630,10 @@ impl State {
             body: normalize_body(&body),
             format: None,
             language: None,
-            kinds: vec!["wiki".to_owned()],
+            kinds: with_wiki_kind(kinds),
             tags: normalized_list(tags),
             aliases: normalized_list(aliases),
-            attributes: Vec::new(),
+            attributes,
             extra: BTreeMap::new(),
             rev: 1,
             created: today_utc(),
@@ -1769,6 +1789,39 @@ fn check_size(content: &Content) -> RpcResult<()> {
         ));
     }
     Ok(())
+}
+
+fn normalized_attributes(attributes: Vec<Attribute>) -> RpcResult<Vec<Attribute>> {
+    let mut out = Vec::new();
+    for mut attribute in attributes {
+        attribute.namespace = attribute.namespace.trim().to_owned();
+        attribute.key = attribute.key.trim().to_owned();
+        if attribute.namespace.is_empty() || attribute.key.is_empty() {
+            return Err(RpcError::bad_request(
+                "an attribute needs a namespace and a key",
+            ));
+        }
+        if attribute
+            .namespace
+            .chars()
+            .chain(attribute.key.chars())
+            .any(char::is_control)
+        {
+            return Err(RpcError::bad_request(
+                "an attribute namespace/key must not contain control characters",
+            ));
+        }
+        // Replacing an earlier entry for the same key keeps one value per
+        // attribute key, matching the Content conflict unit.
+        if let Some(existing) = out.iter_mut().find(|existing: &&mut Attribute| {
+            existing.namespace == attribute.namespace && existing.key == attribute.key
+        }) {
+            *existing = attribute;
+        } else {
+            out.push(attribute);
+        }
+    }
+    Ok(out)
 }
 
 fn normalized_list(values: Vec<String>) -> Vec<String> {
