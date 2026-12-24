@@ -500,8 +500,8 @@ fn home_tab(view_id: String) -> FolioTab {
 
 /// One row of the `Ctrl+K` palette (D-54). The palette is one list: a row
 /// either opens a page, creates one, opens today's daily, opens settings,
-/// opens the home tab, opens the active page in Neovim, or jumps to a heading
-/// of the current page.
+/// opens the home tab, opens the active page in Neovim, copies the active
+/// page, or jumps to a heading of the current page.
 #[derive(Clone)]
 enum PaletteAction {
     Page {
@@ -519,6 +519,10 @@ enum PaletteAction {
     Home,
     /// Opens the active page in the external editor (D-51 side route).
     Neovim,
+    /// Copies the active buffer's Markdown source verbatim.
+    CopyPlain,
+    /// Copies the active page with embeds expanded and wiki links resolved.
+    CopyExpanded,
     Heading {
         line: usize,
         level: usize,
@@ -542,6 +546,86 @@ fn is_neovim_query(query: &str) -> bool {
         query.trim().to_ascii_lowercase().as_str(),
         "neovim" | "nvim" | "neovide" | "ネオビム" | "ネオヴィム"
     )
+}
+
+/// Keywords that reveal the pair of copy commands. Both commands are shown
+/// together so the user can choose raw or expanded without knowing two
+/// different search words.
+const COPY_QUERIES: &[&str] = &[
+    "コピー",
+    "copy",
+    "展開",
+    "expand",
+    "plain",
+    "markdown",
+    "md",
+    "raw",
+    "そのまま",
+    "そのままコピー",
+    "展開して",
+    "展開してコピー",
+    "expanded",
+    "ソース",
+    "source",
+];
+
+fn is_copy_query(query: &str) -> bool {
+    let query = query.trim().to_ascii_lowercase();
+    COPY_QUERIES.contains(&query.as_str())
+}
+
+/// Rewrites wiki links in expanded copy text into their visible names.
+/// Internal `[[id:<hex>]]` links use the current Content title; a stored label
+/// wins so `[[id:<hex>|表示名]]` becomes `表示名`. Title links become their
+/// label or written title. Links inside code fences are already skipped by
+/// `parse_links`. Unresolvable internal IDs without a label stay untouched
+/// rather than inventing a name.
+fn rewrite_copy_links(body: &str, titles: &BTreeMap<String, String>) -> String {
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    for link in harmion_wiki_core::parse_links(body)
+        .into_iter()
+        .filter(|link| !link.embed)
+    {
+        let label = link
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        let display = if let Some(id) = link.target.strip_prefix("id:") {
+            let id = id.split('#').next().unwrap_or(id).trim();
+            if let Some(label) = label {
+                Some(label.to_owned())
+            } else {
+                titles.get(id).cloned()
+            }
+        } else if let Some(label) = label {
+            Some(label.to_owned())
+        } else {
+            let title = link
+                .target
+                .split('#')
+                .next()
+                .unwrap_or(link.target.as_str())
+                .trim();
+            (!title.is_empty()).then(|| title.to_owned())
+        };
+        let Some(display) = display else {
+            continue;
+        };
+        replacements.push((link.start, link.end, display));
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0usize;
+    for (start, end, display) in replacements {
+        if start < cursor || end > body.len() || start > end {
+            continue;
+        }
+        out.push_str(&body[cursor..start]);
+        out.push_str(&display);
+        cursor = end;
+    }
+    out.push_str(&body[cursor..]);
+    out
 }
 
 /// A tab that was closed in any window, kept for `Ctrl+Shift+T` (design §3,
@@ -2904,7 +2988,7 @@ impl FolioState {
 
     /// The active tab's Content, or None for the temporary home tab and an
     /// empty window. The external-editor command only exists for a real page.
-    fn active_page_for_editor(&self) -> Option<(String, String)> {
+    fn active_page_content(&self) -> Option<(String, String)> {
         let tabs = self.tabs.get_untracked();
         let tab = tabs.get(self.active_index())?;
         if tab.id == HOME_TAB_ID {
@@ -2917,7 +3001,7 @@ impl FolioState {
     /// opens its ContentId in the external editor. The palette stays open on a
     /// save or launch failure so the error is visible and no edit is dropped.
     fn open_active_in_neovim(&self) {
-        let Some((id, title)) = self.active_page_for_editor() else {
+        let Some((id, title)) = self.active_page_content() else {
             self.palette_notice
                 .set(Some("開いているページがありません".to_owned()));
             return;
@@ -2945,6 +3029,68 @@ impl FolioState {
                     .set(Some("エディタを開けません".to_owned()));
             }
         }
+    }
+
+    /// Titles used when rewriting internal links in expanded copy text. The
+    /// summary list is authoritative for unopened pages; open buffers provide
+    /// the latest saved title when they differ.
+    fn current_display_titles(&self) -> BTreeMap<String, String> {
+        let mut titles: BTreeMap<String, String> = self
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .map(|summary| (summary.id.clone(), summary.title))
+            .collect();
+        for (id, buffer) in self.buffers.borrow().iter() {
+            let title = buffer.saved_title.borrow().clone();
+            if !title.is_empty() {
+                titles.insert(id.clone(), title);
+            }
+        }
+        titles
+    }
+
+    /// Copies the active buffer's Markdown source verbatim, including unsaved
+    /// edits and wiki syntax.
+    fn copy_active_page_raw(&self) {
+        let Some((id, _)) = self.active_page_content() else {
+            self.palette_notice
+                .set(Some("開いているページがありません".to_owned()));
+            return;
+        };
+        let Some(buffer) = self.buffer(&id) else {
+            self.palette_notice
+                .set(Some("ページを読み込めません".to_owned()));
+            return;
+        };
+        set_clipboard(ClipboardKind::Clipboard, buffer.text.get_untracked());
+        self.close_palette();
+    }
+
+    /// Copies the active page after asking the server's `wiki/transclude`
+    /// expansion (depth 3) to inline embeds and snippet fences. Missing
+    /// references and cycles are left as the server's safe comments. Internal
+    /// wiki links are then rewritten to their visible names.
+    fn copy_active_page_expanded(&self) {
+        let Some((id, _)) = self.active_page_content() else {
+            self.palette_notice
+                .set(Some("開いているページがありません".to_owned()));
+            return;
+        };
+        let expanded = match self
+            .source
+            .provider_call("wiki/transclude", &id, "depth: 3")
+        {
+            Ok(result) => result.display,
+            Err(error) => {
+                eprintln!("wiki-gui: transclude copy failed: {error:?}");
+                self.palette_notice.set(Some("展開できません".to_owned()));
+                return;
+            }
+        };
+        let text = rewrite_copy_links(&expanded, &self.current_display_titles());
+        set_clipboard(ClipboardKind::Clipboard, text);
+        self.close_palette();
     }
 
     fn open_palette(&self) {
@@ -3049,7 +3195,8 @@ impl FolioState {
         } else {
             let needle = query.trim();
             let neovim_keyword = is_neovim_query(needle);
-            let neovim = neovim_keyword && self.active_page_for_editor().is_some();
+            let neovim = neovim_keyword && self.active_page_content().is_some();
+            let copy = is_copy_query(needle) && self.active_page_content().is_some();
             if needle.is_empty() {
                 self.refresh_today();
                 for summary in self.frecency_pages().into_iter().take(PALETTE_EMPTY_LIMIT) {
@@ -3131,6 +3278,22 @@ impl FolioState {
                         nested: false,
                     });
                 }
+                if copy {
+                    items.push(PaletteItem {
+                        title: "そのままコピー".to_owned(),
+                        excerpt: String::new(),
+                        action: PaletteAction::CopyPlain,
+                        shortcut: None,
+                        nested: false,
+                    });
+                    items.push(PaletteItem {
+                        title: "展開してコピー".to_owned(),
+                        excerpt: String::new(),
+                        action: PaletteAction::CopyExpanded,
+                        shortcut: None,
+                        nested: false,
+                    });
+                }
                 if search {
                     match self.source.search(needle) {
                         Ok(results) => {
@@ -3138,6 +3301,7 @@ impl FolioState {
                                 && !settings
                                 && !home
                                 && !neovim
+                                && !copy
                                 && exact_page.is_none()
                             {
                                 notice = Some("見つかりません".to_owned());
@@ -3171,7 +3335,7 @@ impl FolioState {
                         }
                     }
                 }
-                if exact_page.is_none() && !settings && !home && !neovim_keyword {
+                if exact_page.is_none() {
                     items.push(PaletteItem {
                         title: format!("『{needle}』を作る"),
                         excerpt: String::new(),
@@ -3256,6 +3420,8 @@ impl FolioState {
                 // so a save or launch failure can be shown in place.
                 self.open_active_in_neovim();
             }
+            PaletteAction::CopyPlain => self.copy_active_page_raw(),
+            PaletteAction::CopyExpanded => self.copy_active_page_expanded(),
             PaletteAction::Heading { line, .. } => {
                 self.close_palette();
                 self.jump_to_heading(line);
@@ -6956,6 +7122,8 @@ fn palette_view(state: &FolioState) -> View {
                     | PaletteAction::Settings
                     | PaletteAction::Home
                     | PaletteAction::Neovim
+                    | PaletteAction::CopyPlain
+                    | PaletteAction::CopyExpanded
             );
             let mut row = palette_row(&results_state, index, item, index == selected, highlight);
             if index > 0 && (compact || previous_compact) {
@@ -7126,12 +7294,17 @@ fn palette_row(
         | PaletteAction::Create { .. }
         | PaletteAction::Settings
         | PaletteAction::Home
-        | PaletteAction::Neovim => {
+        | PaletteAction::Neovim
+        | PaletteAction::CopyPlain
+        | PaletteAction::CopyExpanded => {
             let (symbol, icon_color, label_color, label_font) = match &item.action {
                 PaletteAction::Create { .. } => (icons::ADD, ACCENT, ACCENT, sans()),
                 PaletteAction::Daily { .. } => (icons::CALENDAR_TODAY, TEXT_FAINT, TEXT, mono()),
                 PaletteAction::Home => (icons::HOME, TEXT_MUTED, TEXT, sans()),
                 PaletteAction::Neovim => (icons::OPEN_IN_NEW, TEXT_MUTED, TEXT, sans()),
+                PaletteAction::CopyPlain | PaletteAction::CopyExpanded => {
+                    (icons::CONTENT_COPY, TEXT_MUTED, TEXT, sans())
+                }
                 _ => (icons::SETTINGS, TEXT_MUTED, TEXT, sans()),
             };
             let left = div()
@@ -13346,10 +13519,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing neovim command for {query}"));
             assert_eq!(item.title, "Neovim で開く");
             assert!(
-                items
-                    .iter()
-                    .all(|item| !matches!(item.action, PaletteAction::Create { .. })),
-                "the neovim keyword suppresses creating a page for {query}"
+                items.iter().any(|item| matches!(
+                    &item.action,
+                    PaletteAction::Create { title } if title == query
+                )),
+                "the neovim keyword still offers creating a page for {query}"
             );
         }
 
@@ -13378,10 +13552,11 @@ mod tests {
             "the home tab has no page Content to open"
         );
         assert!(
-            items
-                .iter()
-                .all(|item| !matches!(item.action, PaletteAction::Create { .. })),
-            "the neovim keyword still suppresses the create row on the home tab"
+            items.iter().any(|item| matches!(
+                &item.action,
+                PaletteAction::Create { title } if title == "neovim"
+            )),
+            "the create row stays available even on the home tab"
         );
     }
 
@@ -13459,6 +13634,192 @@ mod tests {
         assert_eq!(
             opened.borrow().as_slice(),
             &[("p1".to_owned(), "Alpha".to_owned())]
+        );
+    }
+
+    #[test]
+    fn palette_copy_commands_are_paired_search_only_and_carry_the_create_row() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        assert!(
+            state
+                .palette_items
+                .get_untracked()
+                .iter()
+                .all(|item| !matches!(
+                    item.action,
+                    PaletteAction::CopyPlain | PaletteAction::CopyExpanded
+                )),
+            "copy commands are hidden on empty input"
+        );
+
+        for query in ["コピー", "copy", "展開", "expand", "plain", "markdown"] {
+            state.set_palette_query(query);
+            ui.update();
+            let items = state.palette_items.get_untracked();
+            assert!(
+                items
+                    .iter()
+                    .any(|item| matches!(item.action, PaletteAction::CopyPlain)),
+                "missing raw copy for {query}"
+            );
+            assert!(
+                items
+                    .iter()
+                    .any(|item| matches!(item.action, PaletteAction::CopyExpanded)),
+                "missing expanded copy for {query}"
+            );
+            assert!(
+                items.iter().any(
+                    |item| matches!(&item.action, PaletteAction::Create { title } if title == query)
+                ),
+                "the create row is not suppressed for {query}"
+            );
+        }
+
+        state.set_palette_query("Alpha");
+        ui.update();
+        assert!(
+            state
+                .palette_items
+                .get_untracked()
+                .iter()
+                .all(|item| !matches!(
+                    item.action,
+                    PaletteAction::CopyPlain | PaletteAction::CopyExpanded
+                )),
+            "a normal page search does not show the copy commands"
+        );
+
+        state.close_palette();
+        state.open_home();
+        shortcut(&mut ui, "k");
+        state.set_palette_query("コピー");
+        ui.update();
+        assert_eq!(state.active_id().as_deref(), Some(HOME_TAB_ID));
+        let items = state.palette_items.get_untracked();
+        assert!(
+            items.iter().all(|item| !matches!(
+                item.action,
+                PaletteAction::CopyPlain | PaletteAction::CopyExpanded
+            )),
+            "the home tab has no page to copy"
+        );
+        assert!(
+            items.iter().any(|item| matches!(
+                &item.action,
+                PaletteAction::Create { title } if title == "コピー"
+            )),
+            "the create row remains usable on the home tab"
+        );
+    }
+
+    #[test]
+    fn palette_copy_plain_copies_the_current_buffer_verbatim_without_saving() {
+        let source = FakeSource::new(&[("p1", "Alpha", "old body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        let draft = "# Alpha\n\n[[id:p2|Beta]]\n\n![[id:p2]]\n".to_owned();
+        p1.text.set(draft.clone());
+        state.on_buffer_change("p1", &draft);
+        assert!(p1.dirty.get());
+
+        shortcut(&mut ui, "k");
+        state.set_palette_query("plain");
+        ui.update();
+        ui.take_requests();
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+
+        assert!(!state.palette_open.get_untracked());
+        let requests = ui.take_requests();
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard {
+                    kind: anti_webui::core::event::ClipboardKind::Clipboard,
+                    text,
+                } if *text == draft
+            )),
+            "the raw Markdown source is copied: {requests:?}"
+        );
+        assert!(p1.dirty.get(), "copying does not save the draft");
+        assert!(source.saves.borrow().is_empty());
+    }
+
+    #[test]
+    fn palette_copy_expanded_uses_transclude_and_resolves_internal_links() {
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "# Alpha\n\n![[id:p2]]\n"),
+            ("p2", "Beta", "beta body"),
+        ]);
+        source.set_provider_result(
+            "wiki/transclude",
+            "# Alpha\n\n+expanded\n\n<!-- transclude cycle: p2 -->\n\n[[id:p2]] / [[id:p2|Beta label]] / [[Alpha|shown]]\n",
+            "text/markdown",
+        );
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        state.set_palette_query("展開");
+        ui.update();
+        ui.take_requests();
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+
+        assert!(!state.palette_open.get_untracked());
+        assert_eq!(
+            source.provider_calls.borrow().as_slice(),
+            &[(
+                "wiki/transclude".to_owned(),
+                "p1".to_owned(),
+                "depth: 3".to_owned()
+            )]
+        );
+        let expected =
+            "# Alpha\n\n+expanded\n\n<!-- transclude cycle: p2 -->\n\nBeta / Beta label / shown\n";
+        let requests = ui.take_requests();
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard {
+                    kind: anti_webui::core::event::ClipboardKind::Clipboard,
+                    text,
+                } if *text == expected
+            )),
+            "the expanded and rewritten text is copied: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn palette_copy_expanded_reports_a_transclude_failure_and_stays_open() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        source.fail_provider(ProviderCallError::Unavailable("offline".to_owned()));
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        state.set_palette_query("コピー");
+        ui.update();
+        ui.take_requests();
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+
+        assert!(state.palette_open.get_untracked());
+        assert_eq!(
+            state.palette_notice.get_untracked().as_deref(),
+            Some("展開できません")
+        );
+        assert!(
+            !ui.take_requests().iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard { .. }
+            )),
+            "nothing is copied when expansion fails"
         );
     }
 
@@ -13601,7 +13962,8 @@ mod tests {
         assert!(
             items
                 .iter()
-                .all(|item| !matches!(item.action, PaletteAction::Create { .. }))
+                .any(|item| matches!(item.action, PaletteAction::Create { .. })),
+            "a command keyword still offers creating a page when no exact page exists"
         );
         press_named(&mut ui, NamedKey::Enter, Modifiers::default());
         ui.update();
@@ -13619,6 +13981,28 @@ mod tests {
                 .borrow()
                 .iter()
                 .any(|entry| entry.id == active && entry.count == 1)
+        );
+
+        shortcut(&mut ui, "k");
+        state.set_palette_query("設定");
+        ui.update();
+        let items = state.palette_items.get_untracked();
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item.action, PaletteAction::Settings))
+        );
+        assert!(
+            items.iter().any(
+                |item| matches!(&item.action, PaletteAction::Page { title, .. } if title == "設定")
+            ),
+            "the exact page is listed as well"
+        );
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Create { .. })),
+            "an existing exact page suppresses only the create row"
         );
     }
 
@@ -13648,10 +14032,11 @@ mod tests {
         assert_eq!(home.shortcut, Some("Ctrl+T"));
         assert!(matches!(home.action, PaletteAction::Home));
         assert!(
-            items
-                .iter()
-                .all(|item| !matches!(item.action, PaletteAction::Create { .. })),
-            "the home command suppresses creating a page with the same title"
+            items.iter().any(|item| matches!(
+                &item.action,
+                PaletteAction::Create { title } if title == "ホーム"
+            )),
+            "the home command still offers creating a page with the same name"
         );
         assert_eq!(state.palette_notice.get_untracked(), None);
 
@@ -13677,9 +14062,11 @@ mod tests {
             .expect("the english home query is case-insensitive");
         assert_eq!(home.shortcut, Some("Ctrl+T"));
         assert!(
-            items
-                .iter()
-                .all(|item| !matches!(item.action, PaletteAction::Create { .. }))
+            items.iter().any(|item| matches!(
+                &item.action,
+                PaletteAction::Create { title } if title == "home"
+            )),
+            "the english home keyword also leaves the create row available"
         );
     }
 

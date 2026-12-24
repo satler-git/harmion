@@ -85,6 +85,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | [2026-12-24-folio-interpreter-fold.md](records/2026-12-24-folio-interpreter-fold.md) | Interpreter 結果の折りたたみ対応（2026-12-24） |
 | [2026-12-24-folio-remove-legacy-shell.md](records/2026-12-24-folio-remove-legacy-shell.md) | 旧シェル削除と Folio 既定化（2026-12-24） |
 | [2026-12-24-folio-neovim-palette-command.md](records/2026-12-24-folio-neovim-palette-command.md) | コマンドパレットの「Neovim で開く」（2026-12-24） |
+| [2026-12-24-folio-palette-create-and-copy.md](records/2026-12-24-folio-palette-create-and-copy.md) | パレットの作成行併記とページコピー2種（2026-12-24） |
 | [2026-12-24-folio-calendar-option-d-and-audit-fixes.md](records/2026-12-24-folio-calendar-option-d-and-audit-fixes.md) | カレンダー案Dの実装、トークン分離・定数化・監査修正（2026-12-24） |
 | [2026-12-24-folio-palette-home-and-calendar-mocks.md](records/2026-12-24-folio-palette-home-and-calendar-mocks.md) | `Ctrl+K` ホームコマンド、ネスト埋め込み Variant 1 改、カレンダー今日/選択/ドット分離3案（2026-12-24） |
 | [2026-12-24-folio-tab-close-and-nested-variants.md](records/2026-12-24-folio-tab-close-and-nested-variants.md) | タブ閉じる右端揃え、カレンダードット仕様確認、ネスト埋め込み背景なし＋左ブラケット Variant 1/2（2026-12-24） |
