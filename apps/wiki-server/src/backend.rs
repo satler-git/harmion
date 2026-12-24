@@ -11,11 +11,14 @@
 //! local conversion orchestration (loose fence -> snippet + canonical host) is
 //! performed in `store.rs`; this module only maps the resulting Content writes.
 //!
-//! Not implemented: `update_meta` (the Wiki RPC has no node-backed metadata
-//! editor yet), subscriptions/resume, and conflict resolution.
+//! Subscriptions use an independent adapter and runtime: the pump waits on the
+//! node without holding the store mutex, then maps snapshot/change/reset events
+//! to server Content changes. Not implemented: `update_meta` (the Wiki RPC has
+//! no node-backed metadata editor yet) and conflict resolution.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use harmion_client::protocol::{
     Command, ConnectionInfo, EditToken, RequestId, SaveRequest,
@@ -30,7 +33,9 @@ use harmion_client::protocol::{
     search::SearchField,
     unhex, unhex_bytes,
 };
-use harmion_client::{ApiErrorCode, Client, Error as ClientError, random_id};
+use harmion_client::{
+    ApiErrorCode, Client, Error as ClientError, Subscription, SubscriptionNotification, random_id,
+};
 use serde_json::Value as Json;
 use serde_json::json;
 
@@ -104,6 +109,10 @@ pub struct NodeAdapter {
     client: Client,
     runtime: std::sync::Arc<tokio::runtime::Runtime>,
 }
+
+/// The token refresh rotates the refresh token, so two adapters (save and the
+/// independent subscription pump) must not refresh concurrently.
+static REFRESH_GATE: OnceLock<Mutex<()>> = OnceLock::new();
 
 impl NodeAdapter {
     /// Load credentials, refresh them if they are at or near expiry, and build
@@ -531,6 +540,26 @@ impl NodeAdapter {
     /// The refresh token changes on every successful use, so a failure to write
     /// the new credentials is fatal for this process.
     fn refresh_credentials(&mut self) -> RpcResult<()> {
+        let gate = REFRESH_GATE.get_or_init(|| Mutex::new(()));
+        let _guard = gate.lock().expect("refresh gate");
+        // Another adapter may already have rotated the pair. Re-read before
+        // consuming the refresh token, and use the fresh access token directly
+        // when it is still valid.
+        self.credentials = Credentials::load(&self.dir).map_err(|error| {
+            RpcError::new(503, format!("cannot reload node credentials: {error}"))
+        })?;
+        if !self.credentials.needs_refresh(auth::now_seconds()) {
+            self.client = Client::new(
+                self.info.clone(),
+                self.credentials
+                    .access_bytes()
+                    .map_err(|message| RpcError::new(500, message))?,
+            )
+            .map_err(|error| {
+                RpcError::new(500, format!("cannot rebuild the node client: {error}"))
+            })?;
+            return Ok(());
+        }
         let info =
             auth::connection_info(&self.dir).map_err(|message| RpcError::new(503, message))?;
         let token_client = Client::anonymous(info).map_err(|error| {
@@ -1015,6 +1044,87 @@ fn content_from_view(view: &Json) -> Option<Content> {
             .and_then(Json::as_str)
             .map(str::to_owned),
     })
+}
+
+/// One node subscription event after mapping to server Content.
+pub(crate) enum NodeSubscriptionEvent {
+    SnapshotChunk,
+    SnapshotEnd(Vec<Content>),
+    Changes {
+        upserts: Vec<Content>,
+        removes: Vec<String>,
+    },
+    Idle,
+    ResetRequired,
+}
+
+pub(crate) trait NodeSubscriptionPump: Send {
+    fn next(&mut self) -> RpcResult<NodeSubscriptionEvent>;
+}
+
+struct AdapterSubscriptionPump {
+    adapter: NodeAdapter,
+    subscription: Subscription,
+}
+
+impl NodeSubscriptionPump for AdapterSubscriptionPump {
+    fn next(&mut self) -> RpcResult<NodeSubscriptionEvent> {
+        let runtime = self.adapter.runtime.clone();
+        let subscription = &mut self.subscription;
+        let notification = self
+            .adapter
+            .call(move |client| runtime.block_on(client.subscription_next(subscription)))?;
+        let contents = || {
+            self.subscription
+                .contents()
+                .map(|contents| {
+                    contents
+                        .values()
+                        .filter_map(content_from_view)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        Ok(match notification {
+            SubscriptionNotification::SnapshotChunk => NodeSubscriptionEvent::SnapshotChunk,
+            SubscriptionNotification::SnapshotEnd => NodeSubscriptionEvent::SnapshotEnd(contents()),
+            SubscriptionNotification::Changes { upserted, removed } => {
+                let map = self.subscription.contents().cloned().unwrap_or_default();
+                let upserts = upserted
+                    .iter()
+                    .filter_map(|id| map.get(id))
+                    .filter_map(content_from_view)
+                    .collect::<Vec<_>>();
+                let removes = removed.iter().map(|id| hex(&id.0)).collect::<Vec<_>>();
+                NodeSubscriptionEvent::Changes { upserts, removes }
+            }
+            SubscriptionNotification::Idle => NodeSubscriptionEvent::Idle,
+            SubscriptionNotification::ResetRequired => NodeSubscriptionEvent::ResetRequired,
+        })
+    }
+}
+
+/// Opens an independent node client and subscription for the server's pump.
+/// It gets its own runtime, so waiting for a node subscription does not occupy
+/// the runtime used by saves and reads.
+pub(crate) fn open_node_subscription(
+    dir: &Path,
+    kind: Option<String>,
+) -> RpcResult<Box<dyn NodeSubscriptionPump>> {
+    let mut adapter = NodeAdapter::connect(dir).map_err(|error| {
+        RpcError::new(
+            503,
+            format!("cannot connect node for subscription: {error}"),
+        )
+    })?;
+    let condition = Condition::Kind(kind.unwrap_or_else(|| "wiki".to_owned()));
+    let runtime = adapter.runtime.clone();
+    let subscription =
+        adapter.call(move |client| runtime.block_on(client.subscribe(condition.clone())))?;
+    Ok(Box::new(AdapterSubscriptionPump {
+        adapter,
+        subscription,
+    }))
 }
 
 impl NodeBackend for NodeAdapter {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::subscription::SubscriptionScope;
 use crate::write::{BatchSaveRequest, SaveOperation};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -304,6 +305,106 @@ pub(super) fn handle_client(
     Ok(())
 }
 
+/// Runs the node call for a batch save without the store mutex, then commits
+/// the result. The store lock is only held for validation and the local
+/// transaction, so a slow node does not block reads or subscriptions.
+fn save_batch_rpc(
+    state: &Arc<Mutex<State>>,
+    request: BatchSaveRequest,
+) -> RpcResult<crate::write::BatchSaveReceipt> {
+    let start = {
+        let state = state.lock().expect("state lock");
+        state.save_batch_start(&request)?
+    };
+    match start {
+        crate::store::BatchSaveStart::Cached(receipt) => Ok(receipt),
+        crate::store::BatchSaveStart::Ready { node: None, .. } => {
+            let mut state = state.lock().expect("state lock");
+            state.save_batch(request)
+        }
+        crate::store::BatchSaveStart::Ready {
+            key,
+            fingerprint,
+            node: Some(node),
+            gate,
+        } => {
+            let _gate = gate.as_ref().map(|gate| gate.lock().expect("node gate"));
+            let saved = {
+                let mut node = node.lock().expect("node lock");
+                node.save_edits(&key, &request.operations)?
+            };
+            let mut state = state.lock().expect("state lock");
+            state.commit_node_batch(key, fingerprint, request, saved)
+        }
+    }
+}
+
+/// Runs a node subscription pump until it resets, disconnects, or fails.
+/// `next()` waits without the store mutex; the mutex is taken only around the
+/// short apply transaction.
+fn run_node_pump(
+    state: &Arc<Mutex<State>>,
+    scope: &SubscriptionScope,
+    mut pump: Box<dyn crate::backend::NodeSubscriptionPump>,
+) -> RpcResult<()> {
+    let apply = |upserts: Vec<crate::model::Content>, removes: Vec<String>| -> RpcResult<()> {
+        // Serialize with node saves through their local commit, so this node
+        // echo is recognised as already saved instead of becoming a second
+        // server sequence. The gate is acquired without the store mutex.
+        let gate = state.lock().expect("state lock").node_gate();
+        let _gate = gate.lock().expect("node gate");
+        let mut state = state.lock().expect("state lock");
+        state.apply_node_changes(upserts, removes)
+    };
+    let result = (|| -> RpcResult<()> {
+        loop {
+            match pump.next()? {
+                crate::backend::NodeSubscriptionEvent::SnapshotChunk
+                | crate::backend::NodeSubscriptionEvent::Idle => {}
+                crate::backend::NodeSubscriptionEvent::SnapshotEnd(items) => {
+                    apply(items, Vec::new())?;
+                }
+                crate::backend::NodeSubscriptionEvent::Changes { upserts, removes } => {
+                    apply(upserts, removes)?;
+                }
+                crate::backend::NodeSubscriptionEvent::ResetRequired => {
+                    return Ok(());
+                }
+            }
+        }
+    })();
+    let state = state.lock().expect("state lock");
+    state.hub().invalidate_scope(scope);
+    result
+}
+
+/// Starts one node subscription pump per scope. The pump never holds the store
+/// mutex while it waits on the node; it only takes it briefly to apply changes.
+fn ensure_node_subscription(state: &Arc<Mutex<State>>, dir: PathBuf, scope: SubscriptionScope) {
+    let start = {
+        let state = state.lock().expect("state lock");
+        state.hub().start_node_pump(&scope)
+    };
+    if !start {
+        return;
+    }
+    let state = Arc::clone(state);
+    thread::spawn(move || {
+        let pump = match crate::backend::open_node_subscription(&dir, scope.kind.clone()) {
+            Ok(pump) => pump,
+            Err(error) => {
+                eprintln!("wiki-server: node subscription could not start: {error:?}");
+                let state = state.lock().expect("state lock");
+                state.hub().invalidate_scope(&scope);
+                return;
+            }
+        };
+        if let Err(error) = run_node_pump(&state, &scope, pump) {
+            eprintln!("wiki-server: node subscription stopped: {error:?}");
+        }
+    });
+}
+
 pub(super) fn dispatch(state: &Arc<Mutex<State>>, request: Request, stop: &AtomicBool) -> Value {
     let request_id = request.id;
     let result = dispatch_result(state, &request, stop);
@@ -352,8 +453,7 @@ pub(super) fn dispatch_result(
                     required_str(params, "edit_token")?,
                     required_str(params, "body")?,
                 );
-                let mut state = state.lock().expect("state lock");
-                return Ok(serde_json::to_value(state.save_batch(request)?)
+                return Ok(serde_json::to_value(save_batch_rpc(state, request)?)
                     .expect("save receipt serializes"));
             }
             let id = required_str(params, "id")?;
@@ -384,11 +484,13 @@ pub(super) fn dispatch_result(
                     body: required_str(item, "body")?,
                 });
             }
-            let mut state = state.lock().expect("state lock");
-            Ok(serde_json::to_value(state.save_batch(BatchSaveRequest {
-                request_id,
-                operations,
-            })?)
+            Ok(serde_json::to_value(save_batch_rpc(
+                state,
+                BatchSaveRequest {
+                    request_id,
+                    operations,
+                },
+            )?)
             .expect("save receipt serializes"))
         }
         "status" => {
@@ -586,6 +688,45 @@ pub(super) fn dispatch_result(
             report.originals = originals;
             Ok(serde_json::to_value(report).expect("import report serializes"))
         }
+        "subscribe" => {
+            let scope = SubscriptionScope::from_params(params).map_err(RpcError::bad_request)?;
+            let snapshot = optional_bool(params, "snapshot")?.unwrap_or(true);
+            let (reply, node) = {
+                let state = state.lock().expect("state lock");
+                let reply = state.subscribe(scope.clone(), snapshot);
+                let node = state.node_dir();
+                (reply, node)
+            };
+            if let Some(dir) = node {
+                ensure_node_subscription(state, dir, scope);
+            }
+            Ok(serde_json::json!({
+                "subscription": reply.subscription,
+                "cursor": reply.cursor,
+                "snapshot_required": reply.snapshot_required,
+                "sequence": reply.sequence,
+            }))
+        }
+        "resume" => {
+            let subscription = required_str(params, "subscription")?;
+            let cursor = required_str(params, "cursor")?;
+            let timeout_ms = optional_u64(params, "timeout_ms")?.unwrap_or(20_000);
+            let requested_scope = if params.get("condition").is_some() {
+                Some(SubscriptionScope::from_params(params).map_err(RpcError::bad_request)?)
+            } else {
+                None
+            };
+            let hub = {
+                let state = state.lock().expect("state lock");
+                state.hub()
+            };
+            Ok(hub.resume(
+                &subscription,
+                &cursor,
+                timeout_ms.clamp(0, 30_000),
+                requested_scope,
+            ))
+        }
         "watch" => {
             let since = optional_u64(params, "since")?.unwrap_or(0);
             let timeout_ms = optional_u64(params, "timeout_ms")?.unwrap_or(20_000);
@@ -766,5 +907,660 @@ mod tests {
             &stop,
         );
         assert_eq!(legacy["result"]["body"], "legacy\n");
+    }
+
+    fn rpc(state: &Arc<Mutex<State>>, method: &str, params: Value) -> Value {
+        let stop = AtomicBool::new(false);
+        dispatch(
+            state,
+            Request {
+                id: 1,
+                method: method.to_owned(),
+                params,
+            },
+            &stop,
+        )
+    }
+
+    fn subscribe(state: &Arc<Mutex<State>>, kind: &str, snapshot: bool) -> (String, String, u64) {
+        let reply = rpc(
+            state,
+            "subscribe",
+            json!({"condition": {"kind": kind}, "snapshot": snapshot}),
+        );
+        let result = &reply["result"];
+        assert!(result.is_object(), "subscribe failed: {reply}");
+        (
+            result["subscription"].as_str().unwrap().to_owned(),
+            result["cursor"].as_str().unwrap().to_owned(),
+            result["sequence"].as_u64().unwrap(),
+        )
+    }
+
+    fn resume_with(
+        state: &Arc<Mutex<State>>,
+        subscription: &str,
+        cursor: &str,
+        timeout_ms: u64,
+        condition: Option<Value>,
+    ) -> Value {
+        let mut params = json!({
+            "subscription": subscription,
+            "cursor": cursor,
+            "timeout_ms": timeout_ms,
+        });
+        if let Some(condition) = condition {
+            params["condition"] = condition;
+        }
+        let reply = rpc(state, "resume", params);
+        assert!(reply.get("error").is_none(), "resume failed: {reply}");
+        reply["result"].clone()
+    }
+
+    fn page_ids(state: &Arc<Mutex<State>>, count: usize) -> Vec<(String, String, u64)> {
+        let state = state.lock().unwrap();
+        state
+            .list()
+            .into_iter()
+            .filter(|summary| summary.content_type == "page")
+            .take(count)
+            .map(|summary| {
+                let page = state.open(&summary.id).unwrap();
+                (summary.id, page.edit_token, page.rev)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_streams_consistently_then_changes_continue_from_its_base() {
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let pages = page_ids(&state, 1);
+        let target = pages[0].0.clone();
+        let token = pages[0].1.clone();
+        let old_body = {
+            let state = state.lock().unwrap();
+            state.open(&target).unwrap().body.clone()
+        };
+        let (subscription, initial_cursor, base_sequence) = subscribe(&state, "wiki", true);
+        let request_id = "a1".repeat(32);
+        let saved = rpc(
+            &state,
+            "save_batch",
+            json!({
+                "request_id": request_id,
+                "operations": [{"id": target, "edit_token": token, "body": "after base\n"}],
+            }),
+        );
+        let save_sequence = saved["result"]["sequence"].as_u64().unwrap();
+        assert!(save_sequence > base_sequence);
+
+        let mut cursor = initial_cursor;
+        let mut saw_begin = false;
+        let mut saw_end = false;
+        let mut snapshot_body = None;
+        let mut snapshot_ids = Vec::new();
+        while !saw_end {
+            let event = resume_with(&state, &subscription, &cursor, 0, None);
+            match event["type"].as_str().unwrap() {
+                "snapshot_begin" => {
+                    assert!(!saw_begin);
+                    saw_begin = true;
+                    assert_eq!(event["sequence"], base_sequence);
+                    cursor = event["cursor"].as_str().unwrap().to_owned();
+                }
+                "snapshot_chunk" => {
+                    assert!(saw_begin, "chunks only follow snapshot_begin");
+                    assert!(!event["items"].as_array().unwrap().is_empty());
+                    for item in event["items"].as_array().unwrap() {
+                        let id = item["id"].as_str().unwrap().to_owned();
+                        if id == target {
+                            snapshot_body = item["body"].as_str().map(str::to_owned);
+                        }
+                        snapshot_ids.push(id);
+                    }
+                    cursor = event["cursor"].as_str().unwrap().to_owned();
+                }
+                "snapshot_end" => {
+                    assert!(saw_begin);
+                    saw_end = true;
+                    assert_eq!(event["sequence"], base_sequence);
+                    cursor = event["cursor"].as_str().unwrap().to_owned();
+                }
+                "changes" => panic!("changes must not cut into a snapshot stream"),
+                other => panic!("unexpected snapshot event: {other}"),
+            }
+        }
+        assert_eq!(snapshot_body.as_deref(), Some(old_body.as_str()));
+        let unique: std::collections::BTreeSet<&String> = snapshot_ids.iter().collect();
+        assert_eq!(
+            unique.len(),
+            snapshot_ids.len(),
+            "no duplicate snapshot chunks"
+        );
+
+        let changes = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(changes["type"], "changes");
+        assert_eq!(changes["sequence"], save_sequence);
+        let changed = changes["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["id"] == target)
+            .expect("the post-snapshot change");
+        assert_eq!(changed["content"]["body"], "after base\n");
+        cursor = changes["cursor"].as_str().unwrap().to_owned();
+        let heartbeat = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(heartbeat["type"], "heartbeat");
+    }
+
+    #[test]
+    fn a_batch_save_is_one_sequence_and_one_change_batch() {
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let pages = page_ids(&state, 2);
+        let (first, first_token, _) = pages[0].clone();
+        let (second, second_token, _) = pages[1].clone();
+        let (subscription, cursor, _) = subscribe(&state, "wiki", false);
+        let request_id = "b2".repeat(32);
+        let saved = rpc(
+            &state,
+            "save_batch",
+            json!({
+                "request_id": request_id,
+                "operations": [
+                    {"id": first, "edit_token": first_token, "body": "batch first\n"},
+                    {"id": second, "edit_token": second_token, "body": "batch second\n"},
+                ],
+            }),
+        );
+        let result = &saved["result"];
+        let sequence = result["sequence"].as_u64().unwrap();
+        assert_eq!(result["operations"].as_array().unwrap().len(), 2);
+        let event = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(event["type"], "changes");
+        assert_eq!(event["sequence"], sequence);
+        let changes = event["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        let ids: std::collections::BTreeSet<&str> = changes
+            .iter()
+            .map(|change| change["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [first.as_str(), second.as_str()].into_iter().collect());
+        assert!(changes.iter().all(|change| change["deleted"] == false));
+        assert!(
+            changes
+                .iter()
+                .all(|change| change["summary"]["id"] == change["id"])
+        );
+        let next_cursor = event["cursor"].as_str().unwrap();
+        let heartbeat = resume_with(&state, &subscription, next_cursor, 0, None);
+        assert_eq!(heartbeat["type"], "heartbeat");
+    }
+
+    #[test]
+    fn old_save_title_update_and_delete_all_emit_changes() {
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let pages = page_ids(&state, 3);
+        let (subscription, mut cursor, _) = subscribe(&state, "wiki", false);
+
+        let (save_id, _, save_rev) = pages[0].clone();
+        let legacy = rpc(
+            &state,
+            "save",
+            json!({"id": save_id, "rev": save_rev, "body": "legacy body\n"}),
+        );
+        assert_eq!(legacy["result"]["body"], "legacy body\n");
+        let event = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(event["type"], "changes");
+        let change = event["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["id"] == save_id)
+            .unwrap();
+        assert_eq!(change["content"]["body"], "legacy body\n");
+        cursor = event["cursor"].as_str().unwrap().to_owned();
+
+        let (title_id, _, title_rev) = pages[1].clone();
+        let updated = rpc(
+            &state,
+            "update_meta",
+            json!({"id": title_id, "rev": title_rev, "title": "購読タイトル"}),
+        );
+        assert_eq!(updated["result"]["title"], "購読タイトル");
+        let event = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(event["type"], "changes");
+        let change = event["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["id"] == title_id)
+            .unwrap();
+        assert_eq!(change["content"]["title"], "購読タイトル");
+        cursor = event["cursor"].as_str().unwrap().to_owned();
+
+        let (delete_id, _, delete_rev) = pages[2].clone();
+        let deleted = rpc(
+            &state,
+            "delete",
+            json!({"id": delete_id, "rev": delete_rev}),
+        );
+        assert_eq!(deleted["result"]["deleted"], true);
+        let event = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(event["type"], "changes");
+        let change = event["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["id"] == delete_id)
+            .unwrap();
+        assert_eq!(change["deleted"], true);
+        assert!(change.get("content").is_none());
+        assert!(!change["kinds"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_scoped_and_restarted_cursors_require_a_reset() {
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let pages = page_ids(&state, 1);
+        let (id, _, mut rev) = pages[0].clone();
+        let (subscription, cursor, _) = subscribe(&state, "wiki", false);
+
+        let changed_scope = resume_with(
+            &state,
+            &subscription,
+            &cursor,
+            0,
+            Some(json!({"kind": "snippet"})),
+        );
+        assert_eq!(changed_scope["type"], "reset_required");
+        let tampered = resume_with(&state, &subscription, "not-a-cursor", 0, None);
+        assert_eq!(tampered["type"], "reset_required");
+
+        let (other_sub, other_cursor, _) = subscribe(&state, "snippet", false);
+        let crossed = resume_with(&state, &subscription, &other_cursor, 0, None);
+        assert_eq!(crossed["type"], "reset_required");
+        let _ = other_sub;
+        let future = resume_with(
+            &state,
+            &subscription,
+            &format!(
+                "{}.{}.{}",
+                cursor.split('.').next().unwrap(),
+                cursor.split('.').nth(1).unwrap(),
+                999_999
+            ),
+            0,
+            None,
+        );
+        assert_eq!(future["type"], "reset_required");
+
+        for index in 0..=512 {
+            let updated = rpc(
+                &state,
+                "update_meta",
+                json!({"id": id, "rev": rev, "title": format!("連番 {index}")}),
+            );
+            rev = updated["result"]["rev"].as_u64().unwrap();
+        }
+        // The cursor still points at the pre-loop point, now pushed out of
+        // the bounded change log.
+        let stale = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(stale["type"], "reset_required");
+
+        let path = std::env::temp_dir().join(format!(
+            "wiki-server-subscription-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let first = Arc::new(Mutex::new(State::load(Some(path.clone())).unwrap()));
+        let (first_sub, first_cursor, _) = subscribe(&first, "wiki", false);
+        let second = Arc::new(Mutex::new(State::load(Some(path.clone())).unwrap()));
+        let restarted = resume_with(&second, &first_sub, &first_cursor, 0, None);
+        assert_eq!(restarted["type"], "reset_required");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_waiting_resume_does_not_hold_the_store_mutex_or_block_saves_and_reads() {
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let pages = page_ids(&state, 1);
+        let (id, token, _) = pages[0].clone();
+        let (subscription, cursor, _) = subscribe(&state, "wiki", false);
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let state_for_resume = Arc::clone(&state);
+        let subscription_for_resume = subscription.clone();
+        let cursor_for_resume = cursor.clone();
+        let waiter = thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let event = dispatch(
+                &state_for_resume,
+                Request {
+                    id: 7,
+                    method: "resume".to_owned(),
+                    params: json!({
+                        "subscription": subscription_for_resume,
+                        "cursor": cursor_for_resume,
+                        "timeout_ms": 2000,
+                    }),
+                },
+                &stop,
+            );
+            event_tx.send(event["result"]["type"].clone()).unwrap();
+        });
+        let ready = std::time::Instant::now();
+        loop {
+            if state.try_lock().is_ok() {
+                break;
+            }
+            assert!(ready.elapsed() < std::time::Duration::from_secs(2));
+            thread::yield_now();
+        }
+        let save = rpc(
+            &state,
+            "save_batch",
+            json!({
+                "request_id": "c3".repeat(32),
+                "operations": [{"id": id, "edit_token": token, "body": "while waiting\n"}],
+            }),
+        );
+        assert!(save.get("error").is_none(), "save blocked: {save}");
+        let listing = rpc(&state, "list", json!({}));
+        assert!(listing["result"]["items"].is_array());
+        let event_type = event_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("resume wakes on the save");
+        assert_eq!(event_type, "changes");
+        waiter.join().unwrap();
+    }
+
+    struct ScriptedPump {
+        ready: std::sync::mpsc::Sender<()>,
+        events: std::sync::mpsc::Receiver<RpcResult<crate::backend::NodeSubscriptionEvent>>,
+    }
+
+    impl crate::backend::NodeSubscriptionPump for ScriptedPump {
+        fn next(&mut self) -> RpcResult<crate::backend::NodeSubscriptionEvent> {
+            let _ = self.ready.send(());
+            self.events.recv().expect("scripted node event")
+        }
+    }
+
+    fn scripted_pump() -> (
+        Box<ScriptedPump>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<RpcResult<crate::backend::NodeSubscriptionEvent>>,
+    ) {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        (
+            Box::new(ScriptedPump {
+                ready: ready_tx,
+                events: event_rx,
+            }),
+            ready_rx,
+            event_tx,
+        )
+    }
+
+    #[test]
+    fn a_node_pump_wait_never_holds_the_store_and_maps_changes_and_reset() {
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let pages = page_ids(&state, 2);
+        let (save_id, save_token, _) = pages[0].clone();
+        let (remote_id, _, _) = pages[1].clone();
+        let remote = {
+            let state = state.lock().unwrap();
+            let mut content = state.open(&remote_id).unwrap();
+            content.body = "from node\n".to_owned();
+            content.edit_token = "node-token".to_owned();
+            content.body_update_id = Some("node-body-update".to_owned());
+            content
+        };
+        let scope = SubscriptionScope {
+            kind: Some("wiki".to_owned()),
+        };
+        let (subscription, cursor, _) = subscribe(&state, "wiki", false);
+        {
+            let state = state.lock().unwrap();
+            assert!(state.hub().start_node_pump(&scope));
+        }
+        let (pump, ready, events) = scripted_pump();
+        let state_for_pump = Arc::clone(&state);
+        let scope_for_pump = scope.clone();
+        let pump_thread =
+            thread::spawn(move || run_node_pump(&state_for_pump, &scope_for_pump, pump as Box<_>));
+        ready
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        // The pump is blocked in node next(); the store is free.
+        assert!(state.try_lock().is_ok());
+
+        let saved = rpc(
+            &state,
+            "save_batch",
+            json!({
+                "request_id": "d4".repeat(32),
+                "operations": [{"id": save_id, "edit_token": save_token, "body": "local while pump waits\n"}],
+            }),
+        );
+        let save_sequence = saved["result"]["sequence"].as_u64().unwrap();
+        let local_change = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(local_change["type"], "changes");
+        assert_eq!(local_change["sequence"], save_sequence);
+        let cursor = local_change["cursor"].as_str().unwrap().to_owned();
+
+        events
+            .send(Ok(crate::backend::NodeSubscriptionEvent::Changes {
+                upserts: vec![remote],
+                removes: Vec::new(),
+            }))
+            .unwrap();
+        ready
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let applied = state.lock().unwrap().open(&remote_id).unwrap();
+        assert_eq!(applied.body, "from node\n");
+        assert_eq!(applied.edit_token, "node-token");
+        let remote_change = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(remote_change["type"], "changes");
+        assert!(
+            remote_change["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| change["id"] == remote_id
+                    && change["content"]["body"] == "from node\n")
+        );
+        assert!(remote_change["sequence"].as_u64().unwrap() > save_sequence);
+
+        events
+            .send(Ok(crate::backend::NodeSubscriptionEvent::ResetRequired))
+            .unwrap();
+        pump_thread.join().unwrap().unwrap();
+        let reset = resume_with(
+            &state,
+            &subscription,
+            remote_change["cursor"].as_str().unwrap(),
+            0,
+            None,
+        );
+        assert_eq!(reset["type"], "reset_required");
+        // Even a subscription issued after the reset cannot reuse a cursor
+        // from before the grant/node generation changed.
+        let (fresh_subscription, _, _) = subscribe(&state, "wiki", false);
+        let old_generation = resume_with(
+            &state,
+            &fresh_subscription,
+            remote_change["cursor"].as_str().unwrap(),
+            0,
+            None,
+        );
+        assert_eq!(old_generation["type"], "reset_required");
+    }
+
+    #[test]
+    fn a_node_disconnect_resets_subscriptions() {
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let scope = SubscriptionScope {
+            kind: Some("wiki".to_owned()),
+        };
+        let (subscription, cursor, _) = subscribe(&state, "wiki", false);
+        {
+            let state = state.lock().unwrap();
+            assert!(state.hub().start_node_pump(&scope));
+        }
+        let (pump, ready, events) = scripted_pump();
+        let state_for_pump = Arc::clone(&state);
+        let scope_for_pump = scope.clone();
+        let pump_thread =
+            thread::spawn(move || run_node_pump(&state_for_pump, &scope_for_pump, pump as Box<_>));
+        ready
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        events
+            .send(Err(crate::error::RpcError::new(503, "node disconnected")))
+            .unwrap();
+        let result = pump_thread.join().unwrap();
+        assert!(result.is_err());
+        let reset = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(reset["type"], "reset_required");
+    }
+
+    struct BlockingNode {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        saved: Option<Vec<crate::backend::NodeSavedOperation>>,
+    }
+
+    impl crate::backend::NodeBackend for BlockingNode {
+        fn dir(&self) -> &Path {
+            Path::new("/tmp/blocking-node")
+        }
+
+        fn save_body(
+            &mut self,
+            _id: &str,
+            _body: &str,
+            _expected_body: &str,
+        ) -> RpcResult<crate::backend::NodeSavedOperation> {
+            Err(RpcError::unsupported("blocking-node"))
+        }
+
+        fn save_edits(
+            &mut self,
+            _request_id: &str,
+            _operations: &[SaveOperation],
+        ) -> RpcResult<Vec<crate::backend::NodeSavedOperation>> {
+            let _ = self.entered.send(());
+            self.release.recv().expect("release blocking node");
+            Ok(self.saved.take().expect("saved result"))
+        }
+
+        fn create_content(
+            &mut self,
+            _content: &crate::model::Content,
+        ) -> RpcResult<crate::model::Content> {
+            Err(RpcError::unsupported("blocking-node"))
+        }
+
+        fn delete_content(&mut self, _id: &str, _expected_body: &str) -> RpcResult<()> {
+            Err(RpcError::unsupported("blocking-node"))
+        }
+
+        fn update_meta(
+            &mut self,
+            _id: &str,
+            _expected_body: &str,
+            _title: Option<&str>,
+            _tags: Option<&[String]>,
+            _aliases: Option<&[String]>,
+        ) -> RpcResult<crate::backend::NodeSavedOperation> {
+            Err(RpcError::unsupported("blocking-node"))
+        }
+
+        fn search(&mut self, _query: &str) -> RpcResult<Vec<String>> {
+            Err(RpcError::unsupported("blocking-node"))
+        }
+
+        fn fetch_content(&mut self, _id: &str) -> RpcResult<crate::model::Content> {
+            Err(RpcError::unsupported("blocking-node"))
+        }
+
+        fn write_unsupported(&self, method: &str) -> RpcError {
+            RpcError::unsupported(method)
+        }
+    }
+
+    #[test]
+    fn a_node_save_releases_the_store_and_its_receipt_matches_the_change_sequence() {
+        let page = crate::model::Content::fixture("p1", "page", "Page", "before\n".to_owned());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let saved = crate::backend::NodeSavedOperation {
+            update_id: "node-update".to_owned(),
+            edit_token: "node-token".to_owned(),
+            body_update_id: Some("node-body".to_owned()),
+            conflicts: Vec::new(),
+            conflicts_omitted: false,
+            deletion_conflict: false,
+            updated_at: 10,
+            view: None,
+        };
+        let state = State::with_node_for_test(
+            [("p1".to_owned(), page)].into_iter().collect(),
+            Box::new(BlockingNode {
+                entered: entered_tx,
+                release: release_rx,
+                saved: Some(vec![saved]),
+            }),
+        );
+        let token = state.open("p1").unwrap().edit_token;
+        let state = Arc::new(Mutex::new(state));
+        let (subscription, cursor) = {
+            let state = state.lock().expect("state lock");
+            let reply = state.subscribe(
+                SubscriptionScope {
+                    kind: Some("wiki".to_owned()),
+                },
+                false,
+            );
+            (reply.subscription, reply.cursor)
+        };
+        let saver_state = Arc::clone(&state);
+        let saver = thread::spawn(move || {
+            save_batch_rpc(
+                &saver_state,
+                BatchSaveRequest {
+                    request_id: "e5".repeat(32),
+                    operations: vec![SaveOperation {
+                        id: "p1".to_owned(),
+                        edit_token: token,
+                        body: "after\n".to_owned(),
+                    }],
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("node save entered");
+        // The node call is blocked, yet the store mutex is free for reads.
+        assert!(state.try_lock().is_ok());
+        release_tx.send(()).unwrap();
+        let receipt = saver.join().unwrap().unwrap();
+        let event = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(event["type"], "changes");
+        assert_eq!(event["sequence"], receipt.sequence);
+        assert_eq!(event["changes"][0]["content"]["edit_token"], "node-token");
+        let cursor = event["cursor"].as_str().unwrap().to_owned();
+        // The node subscription echo of this save carries the same token and
+        // body version. It must not create a second server sequence.
+        let echo = state.lock().unwrap().open("p1").unwrap();
+        state
+            .lock()
+            .unwrap()
+            .apply_node_changes(vec![echo], Vec::new())
+            .unwrap();
+        let after_echo = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(after_echo["type"], "heartbeat");
     }
 }

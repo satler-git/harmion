@@ -17,12 +17,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::attachments::{self, Cas, MAX_ATTACHMENT_BYTES};
-use crate::backend::{NodeAdapter, NodeBackend};
+use crate::backend::{NodeAdapter, NodeBackend, NodeSavedOperation};
 use crate::error::{RpcError, RpcResult};
 use crate::model::{
     Attribute, Content, EmbedView, LinksView, OutlineView, PageInfo, Summary, TwoHopView,
     Workspace, clean_lines, excerpt, with_wiki_kind,
 };
+use crate::subscription::{SubscriptionHub, SubscriptionScope, diff_changes};
 use crate::transclude;
 use crate::transclude::LinkView;
 use crate::write::{
@@ -74,10 +75,26 @@ struct StoreFile {
 }
 
 #[allow(clippy::large_enum_variant)]
+pub(crate) type NodeHandle = Arc<Mutex<Box<dyn NodeBackend>>>;
+
 enum Backend {
     Memory,
-    Json { path: PathBuf },
-    Node(Box<dyn NodeBackend>),
+    Json {
+        path: PathBuf,
+    },
+    /// Shared so a save can be prepared under the store mutex and then run
+    /// against the node without holding that mutex.
+    Node(NodeHandle),
+}
+
+pub(crate) enum BatchSaveStart {
+    Cached(BatchSaveReceipt),
+    Ready {
+        key: String,
+        fingerprint: String,
+        node: Option<NodeHandle>,
+        gate: Option<Arc<Mutex<()>>>,
+    },
 }
 
 pub struct State {
@@ -88,6 +105,13 @@ pub struct State {
     watch: Arc<(Mutex<u64>, Condvar)>,
     conflicts: RefCell<BTreeMap<String, Value>>,
     write_receipts: BTreeMap<String, StoredWriteReceipt>,
+    /// Bounded change history and pull subscriptions. A server restart creates
+    /// a new epoch, so old cursors become reset_required.
+    hub: Arc<SubscriptionHub>,
+    /// Serializes a node save (through its commit) with applying a node
+    /// subscription event. It is never held together with the store mutex
+    /// while a node call is in flight.
+    node_gate: Arc<Mutex<()>>,
 }
 
 impl State {
@@ -105,6 +129,8 @@ impl State {
                 watch: Arc::new((Mutex::new(0), Condvar::new())),
                 conflicts: RefCell::new(BTreeMap::new()),
                 write_receipts: BTreeMap::new(),
+                hub: SubscriptionHub::new(0),
+                node_gate: Arc::new(Mutex::new(())),
             });
         };
         if path.exists() {
@@ -125,6 +151,8 @@ impl State {
                 watch: Arc::new((Mutex::new(loaded.sequence), Condvar::new())),
                 conflicts: RefCell::new(BTreeMap::new()),
                 write_receipts: loaded.receipts,
+                hub: SubscriptionHub::new(loaded.sequence),
+                node_gate: Arc::new(Mutex::new(())),
             });
         }
         let mut contents = fixtures();
@@ -139,6 +167,8 @@ impl State {
             watch: Arc::new((Mutex::new(0), Condvar::new())),
             conflicts: RefCell::new(BTreeMap::new()),
             write_receipts: BTreeMap::new(),
+            hub: SubscriptionHub::new(0),
+            node_gate: Arc::new(Mutex::new(())),
         })
     }
 
@@ -147,7 +177,7 @@ impl State {
     pub fn open_node(dir: PathBuf) -> Result<Self, String> {
         let mut adapter = NodeAdapter::connect(&dir)?;
         let contents = adapter.load_contents()?;
-        let node = Box::new(adapter);
+        let node = Arc::new(Mutex::new(Box::new(adapter) as Box<dyn NodeBackend>));
         Ok(Self {
             contents,
             backend: Backend::Node(node),
@@ -155,6 +185,8 @@ impl State {
             watch: Arc::new((Mutex::new(0), Condvar::new())),
             conflicts: RefCell::new(BTreeMap::new()),
             write_receipts: BTreeMap::new(),
+            hub: SubscriptionHub::new(0),
+            node_gate: Arc::new(Mutex::new(())),
         })
     }
 
@@ -168,7 +200,19 @@ impl State {
             watch: Arc::new((Mutex::new(0), Condvar::new())),
             conflicts: RefCell::new(BTreeMap::new()),
             write_receipts: BTreeMap::new(),
+            hub: SubscriptionHub::new(0),
+            node_gate: Arc::new(Mutex::new(())),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_node_for_test(
+        contents: BTreeMap<String, Content>,
+        node: Box<dyn NodeBackend>,
+    ) -> Self {
+        let mut state = Self::from_contents(contents);
+        state.backend = Backend::Node(Arc::new(Mutex::new(node)));
+        state
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -186,11 +230,22 @@ impl State {
         }
     }
 
-    pub fn node_dir(&self) -> Option<&Path> {
+    pub fn node_dir(&self) -> Option<PathBuf> {
         match &self.backend {
-            Backend::Node(node) => Some(node.dir()),
+            Backend::Node(node) => Some(node.lock().expect("node lock").dir().to_path_buf()),
             _ => None,
         }
+    }
+
+    pub(crate) fn node_handle(&self) -> Option<NodeHandle> {
+        match &self.backend {
+            Backend::Node(node) => Some(Arc::clone(node)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn node_gate(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.node_gate)
     }
 
     pub fn status(&self) -> Value {
@@ -354,7 +409,10 @@ impl State {
     /// caller can drop the store lock before doing CAS I/O and verification.
     pub fn attachment_source(&self, id: &str) -> RpcResult<(Cas, Content)> {
         if let Backend::Node(node) = &self.backend {
-            return Err(node.write_unsupported("attachment_get"));
+            return Err(node
+                .lock()
+                .expect("node lock")
+                .write_unsupported("attachment_get"));
         }
         let content = self.open(id)?;
         Ok((self.cas.clone(), content))
@@ -364,7 +422,10 @@ impl State {
     #[cfg(test)]
     pub fn attachment_get(&self, id: &str) -> RpcResult<Vec<u8>> {
         if let Backend::Node(node) = &self.backend {
-            return Err(node.write_unsupported("attachment_get"));
+            return Err(node
+                .lock()
+                .expect("node lock")
+                .write_unsupported("attachment_get"));
         }
         let content = self.open(id)?;
         attachment_bytes(&self.cas, &content)
@@ -518,6 +579,7 @@ impl State {
                 "search requires the node backend; start wiki-server with --node DIR",
             ));
         };
+        let mut node = node.lock().expect("node lock");
         let ids = node.search(query)?;
         let mut items = Vec::with_capacity(ids.len());
         for id in ids {
@@ -566,7 +628,7 @@ impl State {
         check_size(&content)?;
         let id = content.id.clone();
         if let Backend::Node(node) = &mut self.backend {
-            content = node.create_content(&content)?;
+            content = node.lock().expect("node lock").create_content(&content)?;
         }
         self.mutate(|contents| {
             contents.insert(id, content.clone());
@@ -632,7 +694,7 @@ impl State {
         check_size(&content)?;
         let id = content.id.clone();
         if let Backend::Node(node) = &mut self.backend {
-            content = node.create_content(&content)?;
+            content = node.lock().expect("node lock").create_content(&content)?;
         }
         self.mutate(|contents| {
             contents.insert(id, content.clone());
@@ -759,6 +821,7 @@ impl State {
         let mut node_page_saved = None;
         let mut node_page_error = None;
         if let Backend::Node(node) = &mut self.backend {
+            let mut node = node.lock().expect("node lock");
             if !snippet_was_existing {
                 snippet = node.create_content(&snippet)?;
             }
@@ -861,7 +924,11 @@ impl State {
         check_size(&content)?;
         let previous_rev = content.rev;
         let node_saved = if let Backend::Node(node) = &mut self.backend {
-            Some(node.save_body(id, &content.body, &previous_body)?)
+            Some(
+                node.lock()
+                    .expect("node lock")
+                    .save_body(id, &content.body, &previous_body)?,
+            )
         } else {
             None
         };
@@ -889,6 +956,27 @@ impl State {
         })?;
         self.clear_conflict(id);
         Ok(saved)
+    }
+
+    /// Prepares a batch save without making a node call. The caller releases
+    /// the store mutex before calling the node and comes back to
+    /// `commit_node_batch`.
+    pub(crate) fn save_batch_start(&self, request: &BatchSaveRequest) -> RpcResult<BatchSaveStart> {
+        self.ensure_writable("save")?;
+        let key = request.key()?;
+        let fingerprint = request.fingerprint();
+        if let Some(record) = self.write_receipts.get(&key) {
+            if record.fingerprint != fingerprint {
+                return Err(request_id_reuse(&key));
+            }
+            return Ok(BatchSaveStart::Cached(record.receipt.clone()));
+        }
+        Ok(BatchSaveStart::Ready {
+            key,
+            fingerprint,
+            node: self.node_handle(),
+            gate: Some(Arc::clone(&self.node_gate)),
+        })
     }
 
     /// Commits a batch of body edits as one logical write. Local stores keep
@@ -999,7 +1087,35 @@ impl State {
             Backend::Node(node) => node,
             _ => return Err(RpcError::internal("node save reached a non-node backend")),
         };
-        let saved = node.save_edits(&key, &request.operations)?;
+        let saved = node
+            .lock()
+            .expect("node lock")
+            .save_edits(&key, &request.operations)?;
+        if saved.len() != request.operations.len() {
+            return Err(RpcError::new(
+                502,
+                "node accepted a different number of operations than requested",
+            ));
+        }
+        self.commit_node_batch(key, fingerprint, request, saved)
+    }
+
+    /// Commits a node batch result after the node call has completed outside
+    /// the store mutex. The receipt and the subscription batch share the same
+    /// new sequence.
+    pub(crate) fn commit_node_batch(
+        &mut self,
+        key: String,
+        fingerprint: String,
+        request: BatchSaveRequest,
+        saved: Vec<NodeSavedOperation>,
+    ) -> RpcResult<BatchSaveReceipt> {
+        if let Some(record) = self.write_receipts.get(&key) {
+            if record.fingerprint != fingerprint {
+                return Err(request_id_reuse(&key));
+            }
+            return Ok(record.receipt.clone());
+        }
         if saved.len() != request.operations.len() {
             return Err(RpcError::new(
                 502,
@@ -1136,7 +1252,7 @@ impl State {
             return Err(RpcError::conflict("revision conflict").with_data(conflict));
         }
         let node_saved = if let Backend::Node(node) = &mut self.backend {
-            Some(node.update_meta(
+            Some(node.lock().expect("node lock").update_meta(
                 id,
                 &content.body,
                 title.as_deref(),
@@ -1268,7 +1384,9 @@ impl State {
         self.ensure_writable("delete")?;
         let content = self.open(id)?;
         if let Backend::Node(node) = &mut self.backend {
-            node.delete_content(id, &content.body)?;
+            node.lock()
+                .expect("node lock")
+                .delete_content(id, &content.body)?;
         }
         self.mutate(|contents| {
             contents.remove(id);
@@ -1330,6 +1448,75 @@ impl State {
         crate::export::export(&self.contents, raw, dir, &self.cas)
     }
 
+    pub(crate) fn hub(&self) -> Arc<SubscriptionHub> {
+        self.hub.clone()
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        scope: SubscriptionScope,
+        snapshot: bool,
+    ) -> crate::subscription::SubscribeReply {
+        let sequence = {
+            let (generation, _) = &*self.watch;
+            *generation.lock().expect("watch lock")
+        };
+        let items = snapshot.then(|| {
+            self.contents
+                .values()
+                .filter(|content| scope.matches_kinds(&content.kinds))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        self.hub.subscribe(scope, items, sequence)
+    }
+
+    /// Applies node-originated upserts and removes as one transaction. A node
+    /// echo of a write already committed through this server has the same
+    /// token and body version and is skipped.
+    pub(crate) fn apply_node_changes(
+        &mut self,
+        upserts: Vec<Content>,
+        removes: Vec<String>,
+    ) -> RpcResult<()> {
+        let mut changed = false;
+        {
+            let contents = &self.contents;
+            for content in &upserts {
+                let same = contents.get(&content.id).is_some_and(|existing| {
+                    existing.edit_token == content.edit_token
+                        && existing.body_update_id == content.body_update_id
+                });
+                changed |= !same;
+            }
+            for id in &removes {
+                changed |= contents.contains_key(id);
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.transact(|contents, _, _| {
+            for mut content in upserts {
+                if let Some(existing) = contents.get(&content.id) {
+                    content.rev = existing.rev.saturating_add(1);
+                } else {
+                    content.rev = 1;
+                }
+                if content.update_id.is_empty()
+                    && let Some(body_update_id) = content.body_update_id.clone()
+                {
+                    content.update_id = body_update_id;
+                }
+                contents.insert(content.id.clone(), content);
+            }
+            for id in removes {
+                contents.remove(&id);
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn ensure_writable(&self, method: &str) -> RpcResult<()> {
         match &self.backend {
             Backend::Node(node)
@@ -1345,7 +1532,7 @@ impl State {
             {
                 Ok(())
             }
-            Backend::Node(node) => Err(node.write_unsupported(method)),
+            Backend::Node(node) => Err(node.lock().expect("node lock").write_unsupported(method)),
             _ => Ok(()),
         }
     }
@@ -1370,6 +1557,7 @@ impl State {
         if !matches!(self.backend, Backend::Node(_)) {
             ensure_local_identities(&mut candidate);
         }
+        let mut changes = diff_changes(&self.contents, &candidate);
         if let Backend::Json { path } = &self.backend {
             write_store(path, &candidate, &receipts, sequence).map_err(|error| {
                 RpcError::internal(format!(
@@ -1378,11 +1566,22 @@ impl State {
                 ))
             })?;
         }
+        let links = LinkView::new(&candidate);
+        for change in &mut changes {
+            if let Some(content) = &change.content {
+                let mut summary = Summary::from(content);
+                summary.outgoing_count = Some(links.outgoing(&content.id).len());
+                summary.backlinks_count = Some(links.backlinks(&content.id).len());
+                summary.thumbnail = links.thumbnail(&content.id).map(str::to_owned);
+                change.summary = Some(summary);
+            }
+        }
         self.contents = candidate;
         self.write_receipts = receipts;
         let (generation, changed) = &*self.watch;
         *generation.lock().expect("watch lock") = sequence;
         changed.notify_all();
+        self.hub.record(sequence, changes);
         Ok(value)
     }
 

@@ -1,0 +1,403 @@
+//! Server-side change log and pull subscriptions.
+//!
+//! `resume` waits on this module's condition variable, never on the store
+//! mutex. The store appends a change batch after each committed transaction and
+//! passes the same sequence that its save receipt carries.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::model::{Content, Summary};
+
+const MAX_LOG_BATCHES: usize = 512;
+const SNAPSHOT_CHUNK: usize = 32;
+const DEFAULT_KIND: &str = "wiki";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubscriptionScope {
+    pub(crate) kind: Option<String>,
+}
+
+impl SubscriptionScope {
+    pub(crate) fn from_params(params: &serde_json::Value) -> Result<Self, String> {
+        let kind = params
+            .get("condition")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|condition| condition.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| params.get("condition").and_then(serde_json::Value::as_str));
+        Ok(Self {
+            kind: Some(kind.unwrap_or(DEFAULT_KIND).to_owned()),
+        })
+    }
+
+    fn key(&self) -> String {
+        self.kind.clone().unwrap_or_default()
+    }
+
+    fn hash(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.key().as_bytes());
+        hex(&hash.finalize())
+    }
+
+    pub(crate) fn matches_kinds(&self, kinds: &[String]) -> bool {
+        self.kind
+            .as_ref()
+            .is_none_or(|kind| kinds.iter().any(|existing| existing == kind))
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Change {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) content: Option<Content>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) summary: Option<Summary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) kinds: Vec<String>,
+}
+
+impl Change {
+    fn matches(&self, scope: &SubscriptionScope) -> bool {
+        scope.matches_kinds(&self.kinds)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ChangeBatch {
+    sequence: u64,
+    changes: Vec<Change>,
+}
+
+#[derive(Clone, Debug)]
+struct SnapshotState {
+    items: Vec<Content>,
+    next: usize,
+    started: bool,
+    base: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Subscription {
+    scope: SubscriptionScope,
+    snapshot: Option<SnapshotState>,
+}
+
+struct Inner {
+    epoch: String,
+    latest: u64,
+    log: VecDeque<ChangeBatch>,
+    subscriptions: BTreeMap<String, Subscription>,
+    node_pumps: BTreeSet<String>,
+    /// Grant/reset generation per scope. A node reset increments this, so even
+    /// a cursor presented with a freshly issued subscription is reset.
+    scope_generations: BTreeMap<String, u64>,
+}
+
+pub(crate) struct SubscriptionHub {
+    inner: Mutex<Inner>,
+    changed: Condvar,
+}
+
+pub(crate) struct SubscribeReply {
+    pub(crate) subscription: String,
+    pub(crate) cursor: String,
+    pub(crate) snapshot_required: bool,
+    pub(crate) sequence: u64,
+}
+
+impl SubscriptionHub {
+    pub(crate) fn new(sequence: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Inner {
+                epoch: crate::store::new_content_id(),
+                latest: sequence,
+                log: VecDeque::new(),
+                subscriptions: BTreeMap::new(),
+                node_pumps: BTreeSet::new(),
+                scope_generations: BTreeMap::new(),
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// Appends one committed transaction. The caller supplies the store's new
+    /// sequence, so a save receipt and this batch name the same write.
+    pub(crate) fn record(&self, sequence: u64, changes: Vec<Change>) {
+        let mut inner = self.inner.lock().expect("subscription lock");
+        inner.latest = inner.latest.max(sequence);
+        inner.log.push_back(ChangeBatch { sequence, changes });
+        while inner.log.len() > MAX_LOG_BATCHES {
+            inner.log.pop_front();
+        }
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        scope: SubscriptionScope,
+        snapshot: Option<Vec<Content>>,
+        sequence: u64,
+    ) -> SubscribeReply {
+        let mut inner = self.inner.lock().expect("subscription lock");
+        let id = crate::store::new_content_id();
+        let snapshot_required = snapshot.is_some();
+        let generation = *inner.scope_generations.get(&scope.key()).unwrap_or(&0);
+        inner.latest = inner.latest.max(sequence);
+        inner.subscriptions.insert(
+            id.clone(),
+            Subscription {
+                scope: scope.clone(),
+                snapshot: snapshot.map(|items| SnapshotState {
+                    items,
+                    next: 0,
+                    started: false,
+                    base: sequence,
+                }),
+            },
+        );
+        SubscribeReply {
+            cursor: make_cursor(&inner.epoch, &scope, generation, sequence),
+            subscription: id,
+            snapshot_required,
+            sequence,
+        }
+    }
+
+    pub(crate) fn resume(
+        &self,
+        subscription: &str,
+        cursor: &str,
+        timeout_ms: u64,
+        requested_scope: Option<SubscriptionScope>,
+    ) -> serde_json::Value {
+        let timeout = Duration::from_millis(timeout_ms);
+        let mut inner = self.inner.lock().expect("subscription lock");
+        let parsed = match parse_cursor(cursor) {
+            Some(parsed) => parsed,
+            None => return reset("invalid_cursor"),
+        };
+        let (cursor_epoch, cursor_scope, cursor_generation, mut sequence) = parsed;
+        let deadline = if timeout.is_zero() {
+            None
+        } else {
+            Some(std::time::Instant::now() + timeout)
+        };
+        loop {
+            if cursor_epoch != inner.epoch {
+                return reset("epoch_changed");
+            }
+            let Some(state) = inner.subscriptions.get(subscription) else {
+                return reset("unknown_subscription");
+            };
+            let generation = *inner
+                .scope_generations
+                .get(&state.scope.key())
+                .unwrap_or(&0);
+            if state.scope.hash() != cursor_scope
+                || cursor_generation != generation
+                || requested_scope
+                    .as_ref()
+                    .is_some_and(|requested| requested != &state.scope)
+            {
+                return reset("scope_changed");
+            }
+            if sequence > inner.latest {
+                return reset("future_cursor");
+            }
+            let scope = state.scope.clone();
+            let epoch = inner.epoch.clone();
+            if let Some(snapshot) = inner
+                .subscriptions
+                .get_mut(subscription)
+                .and_then(|state| state.snapshot.as_mut())
+            {
+                let cursor = make_cursor(&epoch, &scope, generation, snapshot.base);
+                if !snapshot.started {
+                    snapshot.started = true;
+                    return serde_json::json!({
+                        "type": "snapshot_begin",
+                        "subscription": subscription,
+                        "cursor": cursor,
+                        "sequence": snapshot.base,
+                    });
+                }
+                if snapshot.next < snapshot.items.len() {
+                    let end = (snapshot.next + SNAPSHOT_CHUNK).min(snapshot.items.len());
+                    let items: Vec<Content> = snapshot.items[snapshot.next..end].to_vec();
+                    snapshot.next = end;
+                    return serde_json::json!({
+                        "type": "snapshot_chunk",
+                        "subscription": subscription,
+                        "cursor": cursor,
+                        "items": items,
+                    });
+                }
+                let base = snapshot.base;
+                inner
+                    .subscriptions
+                    .get_mut(subscription)
+                    .expect("subscription")
+                    .snapshot = None;
+                return serde_json::json!({
+                    "type": "snapshot_end",
+                    "subscription": subscription,
+                    "cursor": make_cursor(&epoch, &scope, generation, base),
+                    "sequence": base,
+                });
+            }
+
+            if !change_log_covers(&inner, sequence) {
+                return reset("cursor_too_old");
+            }
+            if let Some(batch) = inner
+                .log
+                .iter()
+                .find(|batch| {
+                    batch.sequence > sequence
+                        && batch.changes.iter().any(|change| change.matches(&scope))
+                })
+                .cloned()
+            {
+                let changes: Vec<Change> = batch
+                    .changes
+                    .into_iter()
+                    .filter(|change| change.matches(&scope))
+                    .collect();
+                return serde_json::json!({
+                    "type": "changes",
+                    "subscription": subscription,
+                    "sequence": batch.sequence,
+                    "cursor": make_cursor(&inner.epoch, &scope, generation, batch.sequence),
+                    "changes": changes,
+                });
+            }
+            // No change relevant to this scope was missed. Advance past
+            // transactions that only touched other scopes.
+            sequence = inner.latest;
+            if timeout.is_zero() {
+                return serde_json::json!({
+                    "type": "heartbeat",
+                    "cursor": make_cursor(&inner.epoch, &scope, generation, sequence),
+                    "sequence": sequence,
+                });
+            }
+            if let Some(deadline) = deadline {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return serde_json::json!({
+                        "type": "heartbeat",
+                        "cursor": make_cursor(&inner.epoch, &scope, generation, sequence),
+                        "sequence": sequence,
+                    });
+                }
+                let (guard, _) = self
+                    .changed
+                    .wait_timeout(inner, deadline - now)
+                    .expect("subscription wait");
+                inner = guard;
+            }
+        }
+    }
+
+    /// Invalidates every subscription for a scope (node reset, disconnect, or
+    /// a grant change). Waiting `resume` calls wake and see an unknown id.
+    pub(crate) fn invalidate_scope(&self, scope: &SubscriptionScope) {
+        let mut inner = self.inner.lock().expect("subscription lock");
+        inner.subscriptions.retain(|_, state| state.scope != *scope);
+        inner.node_pumps.remove(&scope.key());
+        let generation = inner.scope_generations.entry(scope.key()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn start_node_pump(&self, scope: &SubscriptionScope) -> bool {
+        self.inner
+            .lock()
+            .expect("subscription lock")
+            .node_pumps
+            .insert(scope.key())
+    }
+}
+
+fn change_log_covers(inner: &Inner, sequence: u64) -> bool {
+    match inner.log.front() {
+        Some(oldest) => sequence + 1 >= oldest.sequence,
+        None => sequence >= inner.latest,
+    }
+}
+
+fn reset(reason: &str) -> serde_json::Value {
+    serde_json::json!({"type": "reset_required", "reason": reason})
+}
+
+fn make_cursor(epoch: &str, scope: &SubscriptionScope, generation: u64, sequence: u64) -> String {
+    format!("{epoch}.{}.{generation}.{sequence}", scope.hash())
+}
+
+fn parse_cursor(cursor: &str) -> Option<(String, String, u64, u64)> {
+    let mut parts = cursor.split('.');
+    let epoch = parts.next()?.to_owned();
+    let scope = parts.next()?.to_owned();
+    let generation = parts.next()?.parse().ok()?;
+    let sequence = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || epoch.is_empty() || scope.is_empty() {
+        return None;
+    }
+    Some((epoch, scope, generation, sequence))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Diffs the store before and after one transaction. The caller keeps the
+/// BTreeMap order, so a batch is deterministic.
+pub(crate) fn diff_changes(
+    before: &BTreeMap<String, Content>,
+    after: &BTreeMap<String, Content>,
+) -> Vec<Change> {
+    let ids: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let mut changes = Vec::new();
+    for id in ids {
+        match (before.get(id), after.get(id)) {
+            (Some(old), Some(new)) if old == new => {}
+            (Some(_old), Some(new)) => changes.push(Change {
+                id: id.clone(),
+                deleted: false,
+                content: Some(new.clone()),
+                summary: None,
+                kinds: new.kinds.clone(),
+            }),
+            (Some(old), None) => changes.push(Change {
+                id: id.clone(),
+                deleted: true,
+                content: None,
+                summary: None,
+                kinds: old.kinds.clone(),
+            }),
+            (None, Some(new)) => changes.push(Change {
+                id: id.clone(),
+                deleted: false,
+                content: Some(new.clone()),
+                summary: None,
+                kinds: new.kinds.clone(),
+            }),
+            (None, None) => {}
+        }
+    }
+    changes
+}

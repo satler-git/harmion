@@ -1436,7 +1436,9 @@ fn node_state(saved: Vec<NodeSavedOperation>) -> (State, Arc<std::sync::atomic::
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let page = Content::fixture("p-test", "page", "Test", "before\n".to_owned());
     let mut state = State::from_contents([(page.id.clone(), page)].into_iter().collect());
-    state.backend = Backend::Node(Box::new(StubNode::new(saved, calls.clone())));
+    state.backend = Backend::Node(Arc::new(Mutex::new(
+        Box::new(StubNode::new(saved, calls.clone())) as Box<dyn NodeBackend>,
+    )));
     (state, calls)
 }
 

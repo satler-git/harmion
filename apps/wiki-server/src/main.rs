@@ -16,6 +16,7 @@ mod provider;
 mod provider_loop;
 mod slug;
 mod store;
+mod subscription;
 mod transclude;
 mod write;
 
