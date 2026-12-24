@@ -2259,7 +2259,15 @@ impl FolioState {
         } else {
             self.subscription_snapshot.borrow_mut().take();
         }
-        self.remember_subscription_cursor(Some(subscription), cursor, true);
+        // The cursor of a subscription with a fixed snapshot is only safe to
+        // persist after `snapshot_end` has published the whole set. A cursor
+        // saved at `started` lets the next process resume into the remaining
+        // chunks and publish an incomplete snapshot.
+        self.remember_subscription_cursor(Some(subscription), cursor, !snapshot_required);
+        if snapshot_required {
+            self.source
+                .store_subscription_checkpoint(&self.subscription_condition, None);
+        }
     }
 
     fn remember_subscription_cursor(
@@ -21091,6 +21099,32 @@ mod tests {
         assert_eq!(p1.text.get_untracked(), "after\n");
         assert_eq!(p1.rev.get(), 3);
         assert!(p1.conflict.get_untracked().is_none());
+    }
+
+    #[test]
+    fn a_snapshot_subscription_does_not_persist_its_cursor_before_snapshot_end() {
+        let source = FakeSource::new(&[("p1", "One", "old body")]);
+        let runner = ManualSubscriptionRunner::new();
+        let state = FolioState::new_with_subscription_runner(source.clone(), true, runner.clone());
+        push_started(&runner, "s1", "c1", true, 1);
+        state.pump_subscription_events();
+        assert!(
+            source.subscription_checkpoint("wiki").is_none(),
+            "a cursor saved during an unfinished snapshot makes the next process resume into the remaining chunks only"
+        );
+
+        let base = fake_content(&source, "p1");
+        let snapshot = sub_variant(&base, "snapshot\n", "One", 2, "snap");
+        push_snapshot_events(&runner, "s1", "end1", 1, vec![snapshot]);
+        state.pump_subscription_events();
+        assert_eq!(
+            source.subscription_checkpoint("wiki"),
+            Some(SubscriptionCheckpoint {
+                subscription: "s1".to_owned(),
+                cursor: "end1".to_owned(),
+            }),
+            "a completed snapshot persists its cursor"
+        );
     }
 
     #[test]
