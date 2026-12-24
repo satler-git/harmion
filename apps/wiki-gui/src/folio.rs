@@ -498,6 +498,7 @@ enum PaletteAction {
         title: String,
     },
     Settings,
+    Home,
     Heading {
         line: usize,
         level: usize,
@@ -3009,6 +3010,7 @@ impl FolioState {
                 }
             } else {
                 let settings = needle == "設定";
+                let home = needle == "ホーム" || needle.eq_ignore_ascii_case("home");
                 let exact_page = self
                     .summaries
                     .get_untracked()
@@ -3038,10 +3040,19 @@ impl FolioState {
                         nested: false,
                     });
                 }
+                if home {
+                    items.push(PaletteItem {
+                        title: "ホーム".to_owned(),
+                        excerpt: String::new(),
+                        action: PaletteAction::Home,
+                        shortcut: Some("Ctrl+T"),
+                        nested: false,
+                    });
+                }
                 if search {
                     match self.source.search(needle) {
                         Ok(results) => {
-                            if results.is_empty() && !settings && exact_page.is_none() {
+                            if results.is_empty() && !settings && !home && exact_page.is_none() {
                                 notice = Some("見つかりません".to_owned());
                             }
                             let needle_lower = needle.to_lowercase();
@@ -3073,7 +3084,7 @@ impl FolioState {
                         }
                     }
                 }
-                if exact_page.is_none() && !settings {
+                if exact_page.is_none() && !settings && !home {
                     items.push(PaletteItem {
                         title: format!("『{needle}』を作る"),
                         excerpt: String::new(),
@@ -3148,6 +3159,10 @@ impl FolioState {
                 if let Some(id) = self.open_settings_page(gesture) {
                     self.record_frecency(&id);
                 }
+            }
+            PaletteAction::Home => {
+                self.close_palette();
+                self.open_home();
             }
             PaletteAction::Heading { line, .. } => {
                 self.close_palette();
@@ -6865,6 +6880,7 @@ fn palette_view(state: &FolioState) -> View {
                 PaletteAction::Daily { .. }
                     | PaletteAction::Create { .. }
                     | PaletteAction::Settings
+                    | PaletteAction::Home
             );
             let mut row = palette_row(&results_state, index, item, index == selected, highlight);
             if index > 0 && (compact || previous_compact) {
@@ -7027,10 +7043,14 @@ fn palette_row(
                     weight,
                 ))
         }
-        PaletteAction::Daily { .. } | PaletteAction::Create { .. } | PaletteAction::Settings => {
+        PaletteAction::Daily { .. }
+        | PaletteAction::Create { .. }
+        | PaletteAction::Settings
+        | PaletteAction::Home => {
             let (symbol, icon_color, label_color, label_font) = match &item.action {
                 PaletteAction::Create { .. } => (icons::ADD, ACCENT, ACCENT, sans()),
                 PaletteAction::Daily { .. } => (icons::CALENDAR_TODAY, TEXT_FAINT, TEXT, mono()),
+                PaletteAction::Home => (icons::HOME, TEXT_MUTED, TEXT, sans()),
                 _ => (icons::SETTINGS, TEXT_MUTED, TEXT, sans()),
             };
             let left = div()
@@ -7412,6 +7432,11 @@ fn palette_handle_key(state: &FolioState, event: &KeyboardEvent) {
         key if primary && key.is_char('d') => {
             event.prevent_default();
             state.palette_execute_today();
+        }
+        key if primary && key.is_char('t') => {
+            event.prevent_default();
+            state.close_palette();
+            state.open_home();
         }
         // Keep focus inside the modal: the shell's built-in Tab navigation
         // must not move focus to the editor behind the palette.
@@ -13277,6 +13302,79 @@ mod tests {
                 .iter()
                 .any(|entry| entry.id == active && entry.count == 1)
         );
+    }
+
+    #[test]
+    fn palette_home_command_only_when_searching_home_or_home_in_english() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        assert!(
+            state
+                .palette_items
+                .get_untracked()
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Home)),
+            "the home command is hidden on empty input"
+        );
+
+        state.set_palette_query("ホーム");
+        ui.update();
+        let items = state.palette_items.get_untracked();
+        let home = items
+            .iter()
+            .find(|item| matches!(item.action, PaletteAction::Home))
+            .expect("the home command");
+        assert_eq!(home.title, "ホーム");
+        assert_eq!(home.shortcut, Some("Ctrl+T"));
+        assert!(matches!(home.action, PaletteAction::Home));
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Create { .. })),
+            "the home command suppresses creating a page with the same title"
+        );
+        assert_eq!(state.palette_notice.get_untracked(), None);
+
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert!(!state.palette_open.get_untracked());
+        assert_eq!(state.active_id().as_deref(), Some(HOME_TAB_ID));
+        assert!(
+            state
+                .tabs
+                .get_untracked()
+                .iter()
+                .any(|tab| tab.id == HOME_TAB_ID)
+        );
+
+        shortcut(&mut ui, "k");
+        state.set_palette_query("home");
+        ui.update();
+        let items = state.palette_items.get_untracked();
+        let home = items
+            .iter()
+            .find(|item| matches!(item.action, PaletteAction::Home))
+            .expect("the english home query is case-insensitive");
+        assert_eq!(home.shortcut, Some("Ctrl+T"));
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::Create { .. }))
+        );
+    }
+
+    #[test]
+    fn palette_ctrl_t_opens_home_from_the_keyboard() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        shortcut(&mut ui, "t");
+        ui.update();
+        assert!(!state.palette_open.get_untracked());
+        assert_eq!(state.active_id().as_deref(), Some(HOME_TAB_ID));
     }
 
     #[test]
