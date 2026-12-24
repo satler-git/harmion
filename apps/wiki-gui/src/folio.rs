@@ -323,6 +323,9 @@ struct DocumentBuffer {
     /// once. (The anti-webui bound-signal effect still records an undo step in
     /// the other editor; see the cursor/undo tests.)
     last_change: RefCell<Option<String>>,
+    /// Set while a failed heading rewrite is cancelled: the committed body is
+    /// restored programmatically, not as new user input.
+    restoring_text: Cell<bool>,
     /// A subscription delete removed this Content from the list. The draft and
     /// view stay readable, but no autosave or close flush may write it.
     deleted: Cell<bool>,
@@ -373,6 +376,7 @@ impl DocumentBuffer {
             owner: Cell::new(None),
             pending_workspace: RefCell::new(None),
             last_change: RefCell::new(None),
+            restoring_text: Cell::new(false),
             deleted: Cell::new(false),
         }
     }
@@ -1857,8 +1861,25 @@ impl FolioState {
             // Either the user reverted the buffer to its saved text or this is
             // the editor echoing a programmatic sync from a load/save result.
             if buffer.dirty.get() {
-                buffer.dirty.set(false);
-                buffer.save_error.set(None);
+                let pending = self.pending_write(id).is_some();
+                if pending && !buffer.restoring_text.get() {
+                    // The revert landed while another body is in flight. It is
+                    // new input: give it its own generation so the receipt
+                    // cannot replace it, and save it once the plan settles.
+                    let generation = buffer.save_generation.get().wrapping_add(1);
+                    buffer.save_generation.set(generation);
+                    self.schedule_save(id, AUTOSAVE_DELAY_MS);
+                } else {
+                    if pending {
+                        // A programmatic restore of the committed body (the
+                        // cancelled heading rewrite) invalidates the pending
+                        // plan's generation, but is not a new draft to save.
+                        let generation = buffer.save_generation.get().wrapping_add(1);
+                        buffer.save_generation.set(generation);
+                    }
+                    buffer.dirty.set(false);
+                    buffer.save_error.set(None);
+                }
             }
             self.redecorate_embed_hosts_of(id);
             self.prune_stale_embed_views();
@@ -5321,8 +5342,10 @@ impl FolioState {
                     // must still see a concurrent update as a conflict.
                     let token = buffer.schedule_token.get().wrapping_add(1);
                     buffer.schedule_token.set(token);
+                    buffer.restoring_text.set(true);
                     buffer.text.set(body.clone());
                     self.on_buffer_change(id, &body);
+                    buffer.restoring_text.set(false);
                     buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
                     buffer
                         .title_error
@@ -20830,6 +20853,41 @@ mod tests {
         state.save_document("p1");
         assert_eq!(runner.plans.borrow().len(), 2);
         assert_eq!(runner.plans.borrow()[1].operations[0].body, "two");
+    }
+
+    #[test]
+    fn reverting_to_the_saved_body_during_a_save_is_kept_for_the_next_plan() {
+        let source = FakeSource::new(&[("p1", "One", "old")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source, true, runner.clone());
+        let buffer = edit_buffer(&state, "p1", "draft");
+        state.save_document("p1");
+        let plan = runner.plans.borrow()[0].clone();
+        assert_eq!(plan.operations[0].body, "draft");
+
+        // The user reverts to the committed text while "draft" is in flight.
+        buffer.text.set("old".to_owned());
+        state.on_buffer_change("p1", "old");
+
+        runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Ok(saved_receipt(&plan, 2, "s")),
+        });
+        state.pump_save_events();
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "old",
+            "the receipt must not replace the newer revert with the in-flight body"
+        );
+        assert!(
+            buffer.dirty.get(),
+            "the revert still has to be saved against the receipt's basis"
+        );
+        assert_eq!(buffer.saved_body.borrow().as_str(), "draft");
+
+        state.save_document("p1");
+        assert_eq!(runner.plans.borrow().len(), 2);
+        assert_eq!(runner.plans.borrow()[1].operations[0].body, "old");
     }
 
     #[test]
