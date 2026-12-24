@@ -4382,6 +4382,7 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
             let close_id = close_id.clone();
             div()
                 .size(28.0_f32)
+                .flex_none()
                 .rounded(6.0_f32)
                 .flex()
                 .items_center()
@@ -4408,6 +4409,7 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
         .flex()
         .flex_row()
         .items_center()
+        .justify_between()
         .gap(6.0_f32)
         .cursor(CursorIcon::Pointer)
         .hover(|style| style.bg(SURFACE))
@@ -10257,6 +10259,30 @@ mod tests {
             close_count(),
             1,
             "only the active tab always shows its close button"
+        );
+        let close_glyph_node =
+            find_text_node(&icons::CLOSE.ch.to_string()).expect("active close glyph");
+        let (tab_rect, title_rect, close_rect) = with_doc(|document| {
+            let tab = document.nodes[tab_text].parent.expect("tab entry");
+            let close_icon = document.nodes[close_glyph_node].parent.expect("close icon");
+            let close_button = document.nodes[close_icon].parent.expect("close button");
+            (
+                document.window_rect(tab).expect("tab laid out"),
+                document.window_rect(tab_text).expect("title laid out"),
+                document
+                    .window_rect(close_button)
+                    .expect("close button laid out"),
+            )
+        });
+        assert_eq!(
+            title_rect.x,
+            tab_rect.x + 12,
+            "the short tab title stays left aligned with 12px padding"
+        );
+        assert_eq!(
+            close_rect.x + close_rect.width,
+            tab_rect.x + tab_rect.width - 10,
+            "the close button stays pinned to the right padding even at the 100px minimum"
         );
         let beta = find_text_node("Beta").expect("the inactive tab is drawn");
         let beta_rect = with_doc(|document| {
