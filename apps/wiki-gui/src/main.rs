@@ -18,6 +18,7 @@ mod folio_theme;
 #[cfg(test)]
 mod gui_markdown_tests;
 mod highlight;
+mod icons;
 mod inspector;
 mod markdown;
 mod markdown_render;
@@ -69,7 +70,6 @@ use std::time::Duration;
 
 use anti_webui::prelude::*;
 use anti_webui_markdown::{MarkdownTheme, markdown_view};
-use anti_webui_symbols_outlined as icons;
 use harmion_wiki_core::parse_interpreter_calls;
 use serde_json::{Value, json};
 

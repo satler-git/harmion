@@ -76,7 +76,7 @@ pub(super) fn inspector_column(state: &AppState) -> Option<Div> {
 
 pub(super) fn segment_button(
     state: &AppState,
-    symbol: &'static anti_webui_symbols_outlined::Symbol,
+    symbol: &'static crate::icons::Symbol,
     label: &str,
     shortcut: &str,
     value: Inspector,
@@ -380,7 +380,7 @@ pub(super) fn ordered_groups(workspace: &Workspace) -> Vec<(Summary, Vec<TwoHop>
 pub(super) fn link_row(
     state: &AppState,
     summary: &Summary,
-    arrow: Option<&'static anti_webui_symbols_outlined::Symbol>,
+    arrow: Option<&'static crate::icons::Symbol>,
 ) -> Div {
     let click_state = state.clone();
     let summary = summary.clone();

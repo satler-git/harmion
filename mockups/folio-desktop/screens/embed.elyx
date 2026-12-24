@@ -8,7 +8,6 @@ import "../assets/icons/dots.svg" as iconDots
 import "../assets/icons/pencil.svg" as iconPencil
 import "../assets/icons/unlink.svg" as iconUnlink
 import "../assets/icons/link.svg" as iconLink
-import "../assets/icons/alert.svg" as iconAlert
 import "../assets/icons/check.svg" as iconCheck
 
 // 埋め込み（![[...]] と ! フェンス）の各状態。各面は 1440px 幅のウィンドウ断片で、本文カラムは editor.elyx と同じ中央 800px に置く。
@@ -1778,7 +1777,7 @@ stateDepth4 = frame {
 }
 
 stateUnavailable = frame {
-  doc: "参照不可: 取得できない埋め込み。淡い面に小さなアイコンと短い語だけを出し、削除とは書かない。",
+  doc: "参照不可: キャップを持たない36pxの一行。淡い unlink アイコンと対象名、右にメニューだけを置き、警告色・警告アイコン・開くアイコン・枠線は使わない。",
   left: 280px,
   top: 1380px,
   width: 1440px,
@@ -1791,83 +1790,46 @@ stateUnavailable = frame {
     left: 320px,
     top: 40px,
     width: 800px,
-    layout: {stack: {direction: .column}},
-    corner-radius: 10px,
-    overflow: .clip,
-    children: [unavailableTop, unavailableBody, unavailableBottomLine],
+    height: 36px,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    fill: colorTokens.colors.surface,
+    corner-radius: 8px,
+    padding: [0px, 8px, 0px, 12px],
+    children: [unavailableLeft, unavailableMoreButton],
 
-    unavailableTop = frame {
-      width: 100%,
-      height: 40px,
-      layout: {stack: {justify-content: .space-between, align-items: .center}},
-      fill: colorTokens.colors.surface-raised,
-      padding: [0px, 8px],
-      children: [unavailableTopLeft, unavailableMoreButton],
-
-      unavailableTopLeft = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 6px}},
-        children: [unavailableFoldSpace, unavailableTitle],
-
-        // 折りたたむ中身が無いので、シェブロンのぶんだけ空けてタイトルの位置を揃える。
-        unavailableFoldSpace = frame {
-          width: 28px,
-          height: 28px
-        }
-
-        unavailableTitle = text {
-          fill: colorTokens.colors.text-muted,
-          contents: "見積もり",
-          font-size: typeScale.typeScale.small,
-          font-style: "SemiBold",
-          line-height: 1.4
-        }
-      }
-
-      unavailableMoreButton = frame {
-        width: 28px,
-        height: 28px,
-        layout: {stack: {justify-content: .center, align-items: .center}},
-        corner-radius: 6px,
-        children: unavailableMoreIcon,
-
-        unavailableMoreIcon = asset {
-          width: 15px,
-          height: 15px,
-          fill: colorTokens.colors.text-faint,
-          contents: iconDots
-        }
-      }
-    }
-
-    // 淡い面に、小さなアイコンと短い語だけ。
-    unavailableBody = frame {
-      width: 100%,
-      height: 56px,
-      layout: {
-        stack: {justify-content: .center, align-items: .center, item-gap: 8px}
-      },
-      fill: colorTokens.colors.surface,
-      children: [unavailableIcon, unavailableMessage],
+    unavailableLeft = frame {
+      height: 28px,
+      layout: {stack: {align-items: .center, item-gap: 8px}},
+      children: [unavailableIcon, unavailableTitle],
 
       unavailableIcon = asset {
-        width: 15px,
-        height: 15px,
+        width: 14px,
+        height: 14px,
         fill: colorTokens.colors.text-faint,
-        contents: iconAlert
+        contents: iconUnlink
       }
 
-      unavailableMessage = text {
-        fill: colorTokens.colors.text-faint,
-        contents: "読み込めません",
-        font-size: typeScale.typeScale.small
+      unavailableTitle = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "古いメモ",
+        font-size: typeScale.typeScale.small,
+        line-height: 1.4
       }
     }
 
-    unavailableBottomLine = frame {
-      width: 100%,
-      height: 1px,
-      fill: colorTokens.colors.hairline-strong
+    unavailableMoreButton = frame {
+      width: 28px,
+      height: 28px,
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      corner-radius: 6px,
+      children: unavailableMoreIcon,
+
+      unavailableMoreIcon = asset {
+        width: 14px,
+        height: 14px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconDots
+      }
     }
   }
 }

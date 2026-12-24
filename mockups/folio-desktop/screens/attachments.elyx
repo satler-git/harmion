@@ -482,7 +482,7 @@ attachmentDrop = frame {
 
 // 原本がまだ届いていない状態。
 attachmentPending = frame {
-  doc: "原本がまだ届いていない状態。面は淡く、ファイル名と再読み込みのアイコンだけを置く。強調色は使わない。",
+  doc: "原本がまだ届いていない状態。高さ48pxの一行に、画像アイコン・ファイル名・同期待ち・再読み込みだけを置き、本文の流れを止めない。強調色は使わない。",
   left: 320px,
   top: 2400px,
   width: 1440px,
@@ -510,33 +510,59 @@ attachmentPending = frame {
 
     pendingBlock = frame {
       width: 100%,
-      height: 120px,
-      layout: {
-        stack: {justify-content: .center, align-items: .center, item-gap: 10px}
-      },
-      fill: colorTokens.colors.surface,
-      corner-radius: 8px,
-      children: [pendingFile, pendingRefresh],
+      height: 48px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      corner-radius: 10px,
+      padding: [0px, 12px],
+      children: [pendingLeft, pendingRight],
 
-      pendingFile = text {
-        fill: colorTokens.colors.text-faint,
-        contents: "receipt-2026-11-18.png",
-        font-size: typeScale.typeScale.tab,
-        font-family: "Monaspace Argon"
-      }
-
-      // ヒットエリアは 28px、見た目は 15px。
-      pendingRefresh = frame {
-        width: 28px,
+      pendingLeft = frame {
         height: 28px,
-        layout: {stack: {justify-content: .center, align-items: .center}},
-        children: pendingRefreshIcon,
+        layout: {stack: {align-items: .center, item-gap: 8px}},
+        children: [pendingIcon, pendingFile],
 
-        pendingRefreshIcon = asset {
+        pendingIcon = asset {
           width: 15px,
           height: 15px,
+          fill: colorTokens.colors.text-muted,
+          contents: iconImage
+        }
+
+        pendingFile = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "receipt-2026-11-18.png",
+          font-size: typeScale.typeScale.tab,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      pendingRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        children: [pendingStatus, pendingRefresh],
+
+        pendingStatus = text {
           fill: colorTokens.colors.text-faint,
-          contents: iconRefresh
+          contents: "同期待ち",
+          font-size: 12,
+          line-height: 1.4
+        }
+
+        // ヒットエリアは 28px、見た目は 15px。
+        pendingRefresh = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          corner-radius: 6px,
+          children: pendingRefreshIcon,
+
+          pendingRefreshIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconRefresh
+          }
         }
       }
     }

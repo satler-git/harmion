@@ -20,10 +20,10 @@ use crate::folio_theme::{
     SYNTAX_NUMBER, SYNTAX_STRING, TEXT, TEXT_FAINT, TEXT_MUTED,
 };
 use crate::highlight;
+use crate::icons;
 use crate::source::Conflict;
 use crate::ui::icon;
 use anti_webui::prelude::*;
-use anti_webui_symbols_outlined as icons;
 use harmion_wiki_core::{
     BlockKind, CodeBlock, Embed, FenceSpec, GUIDE_DASH_OFF, GUIDE_DASH_ON, InlineKind, LinkTarget,
     ListMarker, TableBlock, TableCell, embed_removal_range, escape_table_cell, hidden_line_indices,
@@ -457,6 +457,9 @@ pub(crate) struct EditorOptions {
     /// Called when this editor receives focus. The shell keeps the handle so a
     /// modal can return focus to an in-place embed editor as well as the tab body.
     pub(crate) on_focus: Option<Rc<dyn Fn()>>,
+    /// The scrolling body container, for anchoring scroll position when a
+    /// pending attachment is replaced by its image.
+    pub(crate) scroll: Option<NodeRef>,
 }
 
 impl Default for EditorOptions {
@@ -471,6 +474,7 @@ impl Default for EditorOptions {
             focus: None,
             folded: None,
             on_focus: None,
+            scroll: None,
         }
     }
 }
@@ -498,6 +502,7 @@ pub(crate) fn editor_view(
     let focus_signal = options.focus;
     let folded = options.folded;
     let on_focus = options.on_focus;
+    let scroll = options.scroll;
     let last_rows: Rc<RefCell<Option<Vec<Row>>>> = Rc::new(RefCell::new(None));
     let focus = match focus_signal {
         Some(signal) => CellFocus::new().with_subtree_focus(signal, host),
@@ -587,6 +592,7 @@ pub(crate) fn editor_view(
                     &folds,
                     folded,
                     list_metrics,
+                    scroll,
                 )
             })
             // A plain click opens the link in the current tab; the primary modifier
@@ -1178,6 +1184,7 @@ fn decorate_rows(
     folds: &[usize],
     folded: Option<Signal<Vec<usize>>>,
     metrics: ListMetrics,
+    scroll: Option<NodeRef>,
 ) -> Vec<Row> {
     // text-buffer §4.2: while an IME composition is active, keep the rows that
     // were settled before it started. No reparse, no marker/widget/color
@@ -1684,6 +1691,7 @@ fn decorate_rows(
                 parent_host,
                 breakout,
                 Some(editor),
+                scroll,
             );
             rows.push(Row::Block {
                 lines: covered,
@@ -1992,6 +2000,15 @@ pub(crate) trait EmbedResolver {
 
     /// Retries reading a missing attachment original.
     fn retry_attachment(&self, _embed: &EmbedRef) {}
+
+    /// Remembers that this embed occurrence is showing a pending attachment
+    /// row, so the resolved image can anchor the scroll position.
+    fn note_pending_attachment(&self, _path: &str) {}
+
+    /// Whether this occurrence was showing a pending attachment row.
+    fn take_pending_attachment(&self, _path: &str) -> bool {
+        false
+    }
 }
 
 /// An in-memory resolver: the proof fills it directly, the shell backs it with a
@@ -2183,6 +2200,7 @@ fn embed_block_widget(
     parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
     editor: Option<EditorRef>,
+    scroll: Option<NodeRef>,
 ) -> Widget {
     // An editable target keeps its widget across saves: its body comes from
     // the shared buffer, not from the resolved copy, so rebuilding would only
@@ -2233,6 +2251,7 @@ fn embed_block_widget(
             parent_host,
             breakout,
             unlink.clone(),
+            scroll,
         )
     })
 }
@@ -2303,6 +2322,7 @@ fn embed_block_view(
     parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
     unlink: Option<EmbedUnlink>,
+    scroll: Option<NodeRef>,
 ) -> View {
     if matches!(embed, EmbedRef::Interpreter { .. }) {
         return interpreter_block_view(embed, state, source_text, resolver, None, unlink);
@@ -2312,7 +2332,7 @@ fn embed_block_view(
     };
     let content = content.clone();
     if content.kind == "attachment" {
-        return attachment_block_view(embed, &content, resolver, breakout);
+        return attachment_block_view(embed, &content, resolver, breakout, &path, scroll);
     }
     // Only wide attachments break out of the 800px column; tables, code,
     // embeds and Interpreter stay inside it like Elyx's editor column.
@@ -2357,6 +2377,7 @@ fn embed_block_view(
                 parent_host,
                 breakout,
                 focused,
+                scroll,
             )
         }
     });
@@ -2613,6 +2634,8 @@ fn attachment_block_view(
     content: &EmbedContent,
     resolver: Rc<dyn EmbedResolver>,
     breakout: Option<Signal<f32>>,
+    path: &str,
+    scroll: Option<NodeRef>,
 ) -> View {
     let (_sans, mono) = super::fonts();
     let attachment = content.attachment.clone().unwrap_or_default();
@@ -2622,8 +2645,10 @@ fn attachment_block_view(
         attachment.name.clone()
     };
     let Some(bytes) = attachment.bytes.clone() else {
+        resolver.note_pending_attachment(path);
         return pending_attachment_view(embed, &name, mono, resolver);
     };
+    let just_replaced_pending = resolver.take_pending_attachment(path);
     let is_image = attachment.media_type.starts_with("image/");
     if !is_image {
         return div()
@@ -2686,11 +2711,30 @@ fn attachment_block_view(
             )
             .into_view()
     });
-    let root = div()
+    let mut root = div()
         .relative()
         .on_hover(move |value| hovered.set(value))
         .child(picture)
         .child(chip);
+    if just_replaced_pending && let Some(scroll) = scroll {
+        let node = node_ref();
+        let anchor_node = node;
+        let corrected = std::rc::Rc::new(Cell::new(false));
+        root = root.node_ref(node).on_resized(move |_, new_height| {
+            if corrected.replace(true) {
+                return;
+            }
+            let Some(top) = anchor_node.offset_in(scroll).map(|point| point.y) else {
+                corrected.set(false);
+                return;
+            };
+            let offset = scroll.scroll_offset();
+            let delta = new_height - PENDING_ATTACHMENT_HEIGHT;
+            if delta > 0.0 && top < offset.y {
+                scroll.scroll_to(offset.x, offset.y + delta);
+            }
+        });
+    }
     // An image wider than the 800px column breaks out into the free margin
     // (attachments.elyx). An image that fits the column stays inside it.
     let wide = attachment.width.is_some_and(|width| width > 800);
@@ -2700,6 +2744,10 @@ fn attachment_block_view(
         root.w_full().into_view()
     }
 }
+
+/// Height of the compact pending attachment row. The resolved-image anchor
+/// correction uses this to compute the height delta when the original arrives.
+const PENDING_ATTACHMENT_HEIGHT: f32 = 48.0;
 
 fn pending_attachment_view(
     embed: &EmbedRef,
@@ -2721,24 +2769,48 @@ fn pending_attachment_view(
             event.stop_propagation();
             resolver.retry_attachment(&retry_embed);
         })
-        .child(icon(icons::REFRESH, 15.0_f32).text_color(TEXT_FAINT));
+        .child(icon(icons::REFRESH, 15.0_f32).text_color(TEXT_MUTED));
     div()
         .w_full()
-        .h(120.0_f32)
+        .h(PENDING_ATTACHMENT_HEIGHT)
         .flex()
         .flex_row()
         .items_center()
-        .justify_center()
-        .gap(10.0_f32)
-        .bg(SURFACE)
-        .rounded(8.0_f32)
+        .justify_between()
+        .px(12.0_f32)
+        .bg(SURFACE_RAISED)
+        .rounded(10.0_f32)
         .child(
-            text(name.to_owned())
-                .font_family(mono)
-                .text_size(12.0_f32)
-                .text_color(TEXT_FAINT),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(8.0_f32)
+                .min_w(0.0_f32)
+                .child(icon(icons::PHOTO, 15.0_f32).text_color(TEXT_MUTED))
+                .child(
+                    text(name.to_owned())
+                        .font_family(mono)
+                        .text_size(13.0_f32)
+                        .text_color(TEXT_MUTED)
+                        .max_w(560.0_f32),
+                ),
         )
-        .child(retry)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(4.0_f32)
+                .flex_none()
+                .child(
+                    text("同期待ち")
+                        .font_family(super::fonts().0.as_str())
+                        .text_size(12.0_f32)
+                        .text_color(TEXT_FAINT),
+                )
+                .child(retry),
+        )
         .into_view()
 }
 
@@ -2756,6 +2828,7 @@ fn embed_body_view(
     parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
     focused: Signal<bool>,
+    scroll: Option<NodeRef>,
 ) -> View {
     let (sans, mono) = super::fonts();
     let is_snippet = content.kind == "snippet";
@@ -2801,6 +2874,7 @@ fn embed_body_view(
                 focus: Some(focused),
                 folded: None,
                 on_focus,
+                scroll,
             },
         )
         .read_only(false)
@@ -2910,6 +2984,7 @@ fn embed_body_view(
                             parent_host,
                             None,
                             None,
+                            scroll,
                         ))
                         .into_view()
                 };
@@ -3089,74 +3164,71 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
         .into_view()
 }
 
-/// The unresolved target, per the mockup's `stateUnavailable`: a quiet
-/// cap-like row (muted title and the ⋯ menu) over a short alert body. There is
-/// nothing to collapse or open, so neither control is offered.
+/// An unresolved target: one quiet 36px row, without a cap or a warning color.
+/// Only the muted unlink icon, the target name and the menu are shown.
 fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<EmbedUnlink>) -> View {
     let sans = super::fonts().0.as_str();
     let menu = signal(false);
     let title = embed_fallback_title(embed);
+    let copy_text = source_text.to_owned();
+    let menu_unlink = unlink.clone();
+    let popup = div()
+        .absolute()
+        .right(4.0_f32)
+        .top(36.0_f32)
+        .z_index(30)
+        .child(dyn_view(move || {
+            if !menu.get() {
+                return div().into_view();
+            }
+            let copy = copy_text.clone();
+            let mut items = div()
+                .flex()
+                .flex_col()
+                .p(4.0_f32)
+                .gap(2.0_f32)
+                .bg(ELEVATED)
+                .rounded(8.0_f32)
+                .child(embed_menu_item("参照をコピー", sans, move || {
+                    set_clipboard(ClipboardKind::Clipboard, copy.clone());
+                }));
+            if let Some(unlink) = menu_unlink.clone() {
+                items = items.child(embed_menu_item("リンク解除", sans, move || {
+                    menu.set(false);
+                    unlink.run();
+                }));
+            }
+            items.into_view()
+        }));
     let mut left = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(8.0_f32)
-        .min_w(0.0_f32);
+        .min_w(0.0_f32)
+        .child(icon(icons::LINK_OFF, 14.0_f32).text_color(TEXT_FAINT));
     if !title.is_empty() {
         left = left.child(
             text(title)
                 .font_family(sans)
-                .text_size(13.5_f32)
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(13.0_f32)
                 .text_color(TEXT_MUTED)
-                .max_w(480.0_f32),
+                .max_w(560.0_f32),
         );
     }
-    let copy_text = source_text.to_owned();
-    let menu_unlink = unlink.clone();
-    let popup = dyn_view(move || {
-        if !menu.get() {
-            return div().into_view();
-        }
-        let copy = copy_text.clone();
-        let mut items = div()
-            .absolute()
-            .right(6.0_f32)
-            .top(38.0_f32)
-            .z_index(30)
-            .flex()
-            .flex_col()
-            .p(4.0_f32)
-            .gap(2.0_f32)
-            .bg(ELEVATED)
-            .rounded(8.0_f32)
-            .child(embed_menu_item("参照をコピー", sans, move || {
-                set_clipboard(ClipboardKind::Clipboard, copy.clone());
-            }));
-        if let Some(unlink) = menu_unlink.clone() {
-            items = items.child(embed_menu_item("リンク解除", sans, move || {
-                menu.set(false);
-                unlink.run();
-            }));
-        }
-        items.into_view()
-    });
-    let cap = div()
+    div()
+        .w_full()
+        .h(36.0_f32)
         .flex()
         .flex_row()
-        .w_full()
-        .h(40.0_f32)
-        .pl(6.0_f32)
-        .pr(6.0_f32)
         .items_center()
-        .gap(6.0_f32)
-        .bg(SURFACE_RAISED)
-        .rounded_t(BLOCK_RADIUS)
+        .justify_between()
+        .pl(12.0_f32)
+        .pr(8.0_f32)
+        .bg(SURFACE)
+        .rounded(8.0_f32)
         .relative()
-        // The fold column of a resolved cap, kept so the titles line up.
-        .child(div().size(28.0_f32).flex_none())
         .child(left)
-        .child(div().flex_1())
         .child(
             div()
                 .size(28.0_f32)
@@ -3172,35 +3244,9 @@ fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<Emb
                     event.stop_propagation();
                     menu.update(|value| *value = !*value);
                 })
-                .child(icon(icons::MORE_HORIZ, 16.0_f32).text_color(TEXT_FAINT)),
+                .child(icon(icons::MORE_HORIZ, 14.0_f32).text_color(TEXT_FAINT)),
         )
-        .child(popup);
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .child(cap)
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(8.0_f32)
-                .bg(SURFACE)
-                .px(16.0_f32)
-                .py(15.0_f32)
-                .rounded_b(BLOCK_RADIUS)
-                .border_b(1.0_f32)
-                .border_color(HAIRLINE_STRONG)
-                .child(icon(icons::WARNING, 15.0_f32).text_color(TEXT_FAINT))
-                .child(
-                    text("参照不可")
-                        .font_family(sans)
-                        .text_size(13.0_f32)
-                        .text_color(TEXT_FAINT),
-                ),
-        )
+        .child(popup)
         .into_view()
 }
 
@@ -3294,7 +3340,7 @@ fn short_interpreter_error(message: &str) -> String {
 }
 
 fn interpreter_icon_action(
-    symbol: &'static anti_webui_symbols_outlined::Symbol,
+    symbol: &'static icons::Symbol,
     label: &'static str,
     color: Color,
     click: impl Fn() + 'static,
@@ -3440,7 +3486,7 @@ fn interpreter_cap(
 fn interpreter_line_view(
     embed: &EmbedRef,
     provider: &str,
-    symbol: &'static anti_webui_symbols_outlined::Symbol,
+    symbol: &'static icons::Symbol,
     heading: &str,
     detail: Option<String>,
     resolver: Rc<dyn EmbedResolver>,
@@ -4988,12 +5034,24 @@ mod tests {
         ui.update();
         assert_eq!(displayed_rows(&proof)[2], "<block>");
         let texts = text_nodes(&proof);
-        assert!(texts.iter().any(|text| text == "参照不可"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "id:missing"), "{texts:?}");
         assert!(
             texts
                 .iter()
+                .any(|text| *text == icons::LINK_OFF.ch.to_string()),
+            "the quiet row carries the unlink icon: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == icons::MORE_HORIZ.ch.to_string()),
+            "the quiet row keeps the menu: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
                 .any(|text| *text == icons::WARNING.ch.to_string()),
-            "the placeholder carries the quiet alert icon: {texts:?}"
+            "the placeholder has no warning icon: {texts:?}"
         );
     }
 
@@ -5232,6 +5290,45 @@ mod tests {
             radii,
             (BLOCK_RADIUS, BLOCK_RADIUS),
             "a collapsed embed rounds all four corners"
+        );
+    }
+
+    #[test]
+    fn the_embed_fold_button_background_is_hover_only_in_both_states() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:p2]]\n".to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("p2"), resolved("p2", "Two", "body text"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let glyph = icons::EXPAND_MORE.ch.to_string();
+        let icon = find_text_node(&proof, &glyph).expect("fold icon");
+        let button = with_doc(|document| {
+            let mut id = icon;
+            while document.nodes[id].listeners.click.is_none() {
+                id = document.nodes[id].parent.expect("fold button");
+            }
+            id
+        });
+        let rect = with_doc(|document| document.window_rect(button).expect("laid out"));
+        let background = || with_doc(|document| document.nodes[button].computed.background);
+        assert_eq!(background(), Color::TRANSPARENT, "expanded rest has no box");
+        hover_at(&mut ui, at(rect, 0.5, 0.5));
+        assert_eq!(background(), SURFACE_HOVER, "expanded hover shows the box");
+        click(&mut ui, at(rect, 0.5, 0.5), 0);
+        assert_eq!(
+            background(),
+            SURFACE_HOVER,
+            "the collapsed button keeps the same hover box while hovered"
+        );
+        hover_at(&mut ui, PointF::new(2.0, 898.0));
+        assert_eq!(
+            background(),
+            Color::TRANSPARENT,
+            "collapsed rest has no box either"
         );
     }
 
@@ -5856,6 +5953,7 @@ mod tests {
                 resolver,
                 "doc".to_owned(),
                 node_ref(),
+                None,
                 None,
                 None,
             )

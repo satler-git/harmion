@@ -141,6 +141,9 @@ struct BufferView {
     editor: EditorRef,
     host: NodeRef,
     cells: Rc<RefCell<Vec<NodeRef>>>,
+    /// The scrolling body container, used to anchor scroll when pending
+    /// attachments resolve.
+    scroll: NodeRef,
 }
 
 impl BufferView {
@@ -149,6 +152,7 @@ impl BufferView {
             editor: editor_ref(),
             host: node_ref(),
             cells: Rc::new(RefCell::new(Vec::new())),
+            scroll: node_ref(),
         }
     }
 }
@@ -685,6 +689,8 @@ pub(crate) struct FolioState {
     /// Additional windows saved in the session, opened once the first
     /// window's root is built.
     pending_windows: Rc<RefCell<Vec<SessionWindow>>>,
+    /// Embed occurrence paths currently showing a pending attachment row.
+    pending_attachments: Rc<RefCell<BTreeSet<String>>>,
 }
 
 impl Deref for FolioState {
@@ -837,6 +843,7 @@ impl FolioState {
             last_editor_focus: Rc::new(RefCell::new(None)),
             pending_fragment: Rc::new(RefCell::new(None)),
             pending_windows: Rc::new(RefCell::new(Vec::new())),
+            pending_attachments: Rc::new(RefCell::new(BTreeSet::new())),
         }
     }
 
@@ -4422,11 +4429,7 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
         .child(close)
 }
 
-fn icon_button(
-    symbol: &'static anti_webui_symbols_outlined::Symbol,
-    enabled: bool,
-    click: impl Fn() + 'static,
-) -> Div {
+fn icon_button(symbol: &'static icons::Symbol, enabled: bool, click: impl Fn() + 'static) -> Div {
     div()
         .size(36.0_f32)
         .rounded(8.0_f32)
@@ -4560,6 +4563,7 @@ fn document_row(state: &FolioState, id: &str) -> Div {
     let folded = tab.folded;
     let view_id = tab.view_id;
     let view = buffer.view(&view_id);
+    let row = row.node_ref(view.scroll);
     let editor = editor_area(state, id, buffer.clone(), view, view_id, breakout, folded);
     let links = link_section(state, buffer);
     row.child(
@@ -4878,7 +4882,7 @@ fn home_header_inner(state: &FolioState) -> Div {
 fn home_sort_button(
     state: &FolioState,
     sort: HomeSort,
-    symbol: &'static anti_webui_symbols_outlined::Symbol,
+    symbol: &'static icons::Symbol,
     label: &'static str,
 ) -> Div {
     let click_state = state.clone();
@@ -4985,6 +4989,7 @@ fn editor_area(
             focus: None,
             folded: Some(folded),
             on_focus: Some(on_focus),
+            scroll: Some(view.scroll),
         },
     )
     .read_only(false)
@@ -5230,6 +5235,17 @@ impl EmbedResolver for FolioEmbedResolver {
             let next = current.max(summary_rev).wrapping_add(1);
             revs.insert(id, next);
         });
+    }
+
+    fn note_pending_attachment(&self, path: &str) {
+        self.state
+            .pending_attachments
+            .borrow_mut()
+            .insert(path.to_owned());
+    }
+
+    fn take_pending_attachment(&self, path: &str) -> bool {
+        self.state.pending_attachments.borrow_mut().remove(path)
     }
 }
 
@@ -7161,8 +7177,7 @@ fn calendar_view(state: &FolioState) -> View {
         .child(icon(icons::CHEVRON_RIGHT, 14.0_f32).text_color(TEXT_MUTED));
     let today_state = state.clone();
     let today_button = div()
-        .h(28.0_f32)
-        .px(8.0_f32)
+        .size(28.0_f32)
         .rounded(6.0_f32)
         .bg(SURFACE_RAISED)
         .flex()
@@ -7178,13 +7193,10 @@ fn calendar_view(state: &FolioState) -> View {
             today_state.calendar_month.set(first_of_month(today));
             today_state.calendar_selected.set(today);
         })
-        .child(
-            text("今日")
-                .font_family(sans())
-                .text_size(12.0_f32)
-                .text_color(TEXT_MUTED),
-        );
-    let header = div()
+        .child(icon(icons::LOCATE_FIXED, 15.0_f32).text_color(TEXT_MUTED));
+    let month_now = state.calendar_month.get();
+    let showing_current_month = month_now == first_of_month(state.today.get());
+    let mut header = div()
         .w_full()
         .h(32.0_f32)
         .flex()
@@ -7200,8 +7212,10 @@ fn calendar_view(state: &FolioState) -> View {
                 .child(prev)
                 .child(month_label.min_w(112.0_f32).text_align(TextAlign::Center))
                 .child(next),
-        )
-        .child(today_button);
+        );
+    if !showing_current_month {
+        header = header.child(today_button);
+    }
     let mut weekdays = div()
         .w_full()
         .flex()
@@ -7224,7 +7238,6 @@ fn calendar_view(state: &FolioState) -> View {
                 ),
         );
     }
-    let month_now = state.calendar_month.get();
     let offset_now = month_now.weekday().number_from_sunday() as i32 - 1;
     let days_now = (shift_month(month_now, 1) - month_now).whole_days() as i32;
     let weeks = ((offset_now + days_now).max(1) as usize)
@@ -9396,8 +9409,13 @@ mod tests {
         state.refresh_summaries();
         ui.update();
 
-        assert!(visible_text().contains("参照不可"), "{}", visible_text());
-        assert!(!visible_text().contains("referenced"), "{}", visible_text());
+        let text = visible_text();
+        assert!(
+            text.contains(icons::LINK_OFF.ch),
+            "the unresolved row is shown: {text}"
+        );
+        assert!(!text.contains(icons::WARNING.ch), "{text}");
+        assert!(!text.contains("referenced"), "{text}");
         assert_eq!(
             source.workspace_calls.get(),
             calls,
@@ -9411,7 +9429,11 @@ mod tests {
         let fake: Rc<dyn WikiSource> = source.clone();
         let state = FolioState::new(fake, true);
         let mut ui = mount(state.clone());
-        assert!(visible_text().contains("参照不可"), "{}", visible_text());
+        let initial = visible_text();
+        assert!(
+            initial.contains("Missing Page") && initial.contains(icons::LINK_OFF.ch),
+            "{initial}"
+        );
 
         // The page is created elsewhere and appears in the next list refresh.
         source
@@ -9420,12 +9442,9 @@ mod tests {
         state.refresh_summaries();
         ui.update();
 
-        assert!(
-            visible_text().contains("created body"),
-            "{}",
-            visible_text()
-        );
-        assert!(!visible_text().contains("参照不可"), "{}", visible_text());
+        let resolved = visible_text();
+        assert!(resolved.contains("created body"), "{resolved}");
+        assert!(!resolved.contains(icons::LINK_OFF.ch), "{resolved}");
     }
 
     #[test]
@@ -13617,6 +13636,10 @@ mod tests {
             FontWeight::SEMIBOLD,
             "the month label stays SemiBold"
         );
+        assert!(
+            !visible_text().contains(icons::LOCATE_FIXED.ch),
+            "the return button is hidden while showing the current month"
+        );
     }
 
     #[test]
@@ -13703,9 +13726,13 @@ mod tests {
             state.calendar_month.get_untracked(),
             Date::from_calendar_date(2026, Month::November, 1).expect("date")
         );
-        click_text_action(&mut ui, "今日");
+        click_icon_button(&mut ui, &icons::LOCATE_FIXED.ch.to_string());
         assert_eq!(state.calendar_month.get_untracked(), first_of_month(today));
         assert_eq!(state.calendar_selected.get_untracked(), today);
+        assert!(
+            !visible_text().contains(icons::LOCATE_FIXED.ch),
+            "returning to the current month hides the button again"
+        );
 
         click_text_action(&mut ui, "15");
         ui.update();
@@ -14683,8 +14710,8 @@ mod tests {
         let state = FolioState::new(source.clone(), true);
         let mut ui = mount(state.clone());
         assert!(
-            visible_text().contains("参照不可"),
-            "the unresolved embed starts as its quiet placeholder: {}",
+            visible_text().contains(icons::LINK_OFF.ch),
+            "the unresolved embed starts as its quiet row: {}",
             visible_text()
         );
         ui.handle_event(WindowEvent::Ime(ImeUpdate {
@@ -14707,7 +14734,7 @@ mod tests {
         state.refresh_summaries();
         ui.update();
         assert!(
-            visible_text().contains("参照不可"),
+            visible_text().contains(icons::LINK_OFF.ch),
             "the composition keeps the previous decoration: {}",
             visible_text()
         );
@@ -14728,7 +14755,7 @@ mod tests {
             "the settled decoration reappears once composition ends: {}",
             visible_text()
         );
-        assert!(!visible_text().contains("参照不可"));
+        assert!(!visible_text().contains(icons::LINK_OFF.ch));
     }
 
     #[test]
@@ -15792,6 +15819,97 @@ mod tests {
     }
 
     #[test]
+    fn pending_attachment_resolution_keeps_the_scroll_anchor() {
+        let before = (0..18)
+            .map(|index| format!("前の段落 {index} です。\n\n"))
+            .collect::<String>();
+        let after = (0..18)
+            .map(|index| format!("後の段落 {index} です。\n\n"))
+            .collect::<String>();
+        let body = format!("{before}![[id:att-1]]\n\n{after}");
+        let source = FakeSource::new(&[("p1", "One", &body)]);
+        source.add_attachment("att-1", "receipt-2026-11-18.png", "image/png", None);
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            let page = &mut workspaces
+                .get_mut("att-1")
+                .expect("attachment workspace")
+                .page;
+            for attribute in &mut page.attributes {
+                match attribute.key.as_str() {
+                    "width" => attribute.value = json!(800),
+                    "height" => attribute.value = json!(300),
+                    _ => {}
+                }
+            }
+        }
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = state.buffer("p1").expect("page buffer");
+        let scroll = buffer.scroll;
+        let pending_name = find_text_node("receipt-2026-11-18.png").expect("pending row");
+        let pending_y = with_doc(|document| {
+            document
+                .window_rect(pending_name)
+                .expect("pending laid out")
+                .y
+        });
+        let target = pending_y as f32 + 300.0;
+        scroll.scroll_to(0.0, target);
+        ui.update();
+        let scroll_before = scroll.scroll_offset().y;
+        assert!(
+            scroll_before > pending_y as f32,
+            "the pending row starts above the viewport ({scroll_before} vs {pending_y})"
+        );
+        let find_after_paragraph = || {
+            with_doc(|document| {
+                let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(text) = &document.nodes[id].kind
+                        && text.text.contains("後の段落 0 です。")
+                    {
+                        return Some(document.window_rect(id)?.y);
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                None
+            })
+        };
+        let after_y_before = find_after_paragraph().expect("after paragraph laid out");
+
+        source
+            .attachments
+            .borrow_mut()
+            .insert("att-1".to_owned(), tiny_png(4, 3));
+        let rev = state
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == "att-1")
+            .map_or(0, |summary| summary.rev);
+        state.embed_revs.update(|revs| {
+            let current = revs.get("att-1").copied().unwrap_or(0);
+            revs.insert("att-1".to_owned(), current.max(rev).wrapping_add(1));
+        });
+        ui.update();
+
+        assert!(
+            find_image_node().is_some(),
+            "the resolved image is drawn in place of the pending row"
+        );
+        let after_y_after = find_after_paragraph().expect("after paragraph still laid out");
+        assert!(
+            (after_y_after - after_y_before).abs() <= 2,
+            "the content below keeps its viewport position: before {after_y_before}, after {after_y_after}"
+        );
+        assert!(
+            scroll.scroll_offset().y > scroll_before,
+            "the scroll offset was compensated for the taller image"
+        );
+    }
+
+    #[test]
     fn a_missing_attachment_original_shows_the_filename_and_retries() {
         let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
         source.add_attachment("att-1", "receipt.png", "image/png", None);
@@ -15799,7 +15917,13 @@ mod tests {
         let mut ui = mount(state.clone());
 
         assert!(find_image_node().is_none(), "no image without the original");
-        assert!(visible_text().contains("receipt.png"));
+        let pending_text = visible_text();
+        assert!(pending_text.contains("receipt.png"), "{pending_text}");
+        assert!(pending_text.contains("同期待ち"), "{pending_text}");
+        assert!(
+            pending_text.contains(icons::PHOTO.ch) && pending_text.contains(icons::REFRESH.ch),
+            "the compact row has the image and reload icons: {pending_text}"
+        );
         source
             .attachments
             .borrow_mut()

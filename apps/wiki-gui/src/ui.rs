@@ -1,7 +1,7 @@
 //! Shared view primitives, iconography and typography helpers.
 use super::*;
 
-use anti_webui_symbols_outlined::Symbol;
+use crate::icons::Symbol;
 use std::cell::RefCell;
 use std::collections::HashSet;
 
@@ -9,8 +9,8 @@ thread_local! {
     static ICON_FONTS: RefCell<HashSet<*const u8>> = RefCell::new(HashSet::new());
 }
 
-/// Material Symbols are stored one small font per glyph. Each font belongs to the thread that
-/// uses it and is registered once, however many times the icon appears.
+/// Lucide is one shared font. Each thread registers it once, however many
+/// icons it draws.
 pub(super) fn icon(symbol: &'static Symbol, size: f32) -> Div {
     if ICON_FONTS.with(|fonts| fonts.borrow_mut().insert(symbol.font.as_ptr())) {
         register_font_as(symbol.font, symbol.family).expect("the font of an icon");
