@@ -20,7 +20,7 @@
 | D-59 | 配色は **OKLCH ベースの低彩度ダーク**（21トークン、本文と主要 UI は AA 4.5:1 以上）。フォントは本文が IBM Plex Sans JP、コードが Monaspace Argon |
 | D-60 | アクセシビリティ（AT-SPI ブリッジ）は当面対象外。`wiki/workspace`（要件 §16 の Q18）は採らない |
 
-実装メモ（2026-12-24、旧シェル削除）: `wiki-gui` はフラグなしで Folio シェルを起動する。`--folio-shell` は互換のため受け付けるが無操作。旧シェル専用モジュール（`runtime` / `shell` / `workspace_view` / `sidebar` / `inspector` / `palette` / `shelf` / `outline` / `overlays` / `toolbar` / `state_ops` / `markdown` / `markdown_render` / `text`）と旧シェル用ヘルパー・旧アイコン・`app_theme()`・`display()` を削除した。外部 Neovim 連携の `neovide.rs`、LSP、`apps/wiki/nvim` は維持し、`anti-webui` の `code` フィーチャーは `apps/wiki-gui/src/syntax.rs` の `CodeHighlighter` 参照境界として残す。
+実装メモ（2026-12-24、旧シェル削除）: `wiki-gui` はフラグなしで Folio シェルを起動する。旧シェル選択用の互換フラグは 2026-12-24 に削除した。旧シェル専用モジュール（`runtime` / `shell` / `workspace_view` / `sidebar` / `inspector` / `palette` / `shelf` / `outline` / `overlays` / `toolbar` / `state_ops` / `markdown` / `markdown_render` / `text`）と旧シェル用ヘルパー・旧アイコン・`app_theme()`・`display()` を削除した。外部 Neovim 連携の `neovide.rs`、LSP、`apps/wiki/nvim` は維持し、`anti-webui` の `code` フィーチャーは `apps/wiki-gui/src/syntax.rs` の `CodeHighlighter` 参照境界として残す。
 
 実装メモ（2026-12-24、外部 Neovim 副経路）: D-51 の任意の副経路として、`Ctrl+K` のパレットに「Neovim で開く」を追加した。空入力では出さず、`neovim` / `nvim` / `neovide` / `ネオビム` / `ネオヴィム` の完全一致検索で、ホームタブ以外のアクティブページがあるときだけコマンド行を出す。実行時にタイトル下書き・本文・編集可能な埋め込みを flush し、成功後に `neovide::Manager` の既存起動／接続経路で `ContentId` を開いてパレットを閉じる。保存失敗は「保存できません」、起動失敗は「エディタを開けません」をパレット内に出して閉じない。外部 Neovim の保存取り込みは `Ctrl+R` など既存の再読込に限り、常時ポーリング・双方向フォーカス同期は入れない。
 

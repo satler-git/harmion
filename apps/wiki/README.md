@@ -30,10 +30,10 @@ Search (`search` RPC and the GUI palette) requires the node backend
 returns 503 for search, so the GUI does not keep a separate search index.
 
 If the GUI cannot create a window, run it inside `nix develop`; the devShell
-sets the Vulkan/EGL paths. The Folio shell starts by default;
-`--folio-shell` is accepted as a deprecated no-op. `wiki-gui --snapshot PATH`
-renders offscreen, and `--page TITLE`, `--width N` and `--height N` choose the
-page and viewport. `--line-look-proof` runs the editor proof harness.
+sets the Vulkan/EGL paths. The Folio shell starts by default.
+`wiki-gui --snapshot PATH` renders offscreen, and `--page TITLE`, `--width N`
+and `--height N` choose the page and viewport. `--line-look-proof` runs the
+editor proof harness.
 
 Neovim:
 

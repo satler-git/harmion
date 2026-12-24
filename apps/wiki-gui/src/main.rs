@@ -95,9 +95,6 @@ fn main() {
         match argument.as_str() {
             "--snapshot" => snapshot_path = Some(args.next().expect("--snapshot requires a path")),
             "--page" => page = Some(args.next().expect("--page requires a title")),
-            // Accepted for older scripts; the Folio shell has been the default
-            // since 2026-12-24 and the flag has no effect.
-            "--folio-shell" => {}
             "--line-look-proof" => line_look_proof = true,
             "--licenses" => {
                 print!(

@@ -85,7 +85,7 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 
 ### Folio シェル（既定）
 
-Folio シェルは `apps/wiki-gui/src/folio.rs` にあり、フラグなしで起動する。`--folio-shell` は互換のため無操作で受け付ける。実装済み:
+Folio シェルは `apps/wiki-gui/src/folio.rs` にあり、フラグなしで起動する。旧シェル選択用の互換フラグは 2026-12-24 に削除した。実装済み:
 
 - 常設クロームなし。本文は最大 800px の中央カラム、上端 42px（うち上に 2px の余白）をタブ用に予約する。タブが1枚のときはタブ・`+`・戻る/進むを描かず、上端にポインタが乗ったときだけ戻る/進むを出す。タブは高さ 36px・最小 100px・最大 180px、タイトル 13px SemiBold、非アクティブの `×` はホバー時のみ。タブ内部は左右両端揃えで、タイトルは左12px、28px の閉じるボタンは右10pxに固定する。戻る/進む/`+` は 36×36px で、`+` はタブ列の直後に置く。アイコンは Lucide（同梱 `assets/lucide.ttf` の専用フォントグリフを `icons.rs` に集約、Folio とパレットで使う28グリフ。SVG ではない）。
 - 複数タブ、タブごとの戻る/進む履歴、タブの切り替えと終了。スナップショットではなく、保存済みセッションがあれば復元する。履歴先が別タブに開いている場合も元タブの `history_index` を更新する。
@@ -140,7 +140,7 @@ Folio シェルは `apps/wiki-gui/src/folio.rs` にあり、フラグなしで�
 
 ### 旧シェル削除と Folio 既定化（2026-12-24）
 
-- `wiki-gui` はフラグなしで Folio シェルを起動する。`--folio-shell` は互換のため受け付けるが無操作（deprecated）。`--line-look-proof` は編集面の実証ハーネスとして維持する。
+- `wiki-gui` はフラグなしで Folio シェルを起動する。旧シェル選択用の互換フラグは 2026-12-24 に削除した。`--line-look-proof` は編集面の実証ハーネスとして維持する。
 - 旧シェル専用モジュール（`runtime` / `shell` / `workspace_view` / `sidebar` / `inspector` / `palette` / `shelf` / `outline` / `overlays` / `toolbar` / `state_ops` / `markdown` / `markdown_render` / `text`）と `gui_markdown_tests`、旧シェル用 UI ヘルパー・旧シェル専用アイコン、`app_theme()`、`display()`（Noto Serif CJK JP）を削除した。`#![allow(dead_code)]` は撤去し、必要な箇所だけ局所的に許可する。
 - `text::excerpt_of` は `source.rs`、`truncate_chars` は `folio.rs` へ移した。外部 Neovim 連携の `neovide.rs`、LSP、`apps/wiki/nvim` は維持する。`anti-webui` の `code` フィーチャーは `apps/wiki-gui/src/syntax.rs` の `CodeHighlighter` 参照境界として残す。`anti-webui-markdown` は旧シェルと一緒に依存から外した。
 - スナップショットとフラグ: `--snapshot PATH`、`--page TITLE`、`--width N`、`--height N`、`--line-look-proof`、`--licenses`。旧シェル専用の `--search` / `--query` / `--shelf` / `--info` / `--outline` / `--shortcuts` / `--empty` / `--tab` / `--edit` は削除した。
@@ -148,7 +148,7 @@ Folio シェルは `apps/wiki-gui/src/folio.rs` にあり、フラグなしで�
 
 ### 制限（W-11 の残り）
 
-- 既定は Folio シェル。`--folio-shell` は互換のため無操作で受け付ける。D-52 の複数ウィンドウと `Ctrl+Shift+T` の閉じたタブ履歴は W-12 で実装済み（`Shift`＋クリックの新ウィンドウ、全ウィンドウ共有の `closed_tabs`、上限50件の永続化、起動時の複数ウィンドウ復元、元のウィンドウへの復元、任意のウィンドウの独立した close）。
+- 既定は Folio シェル。D-52 の複数ウィンドウと `Ctrl+Shift+T` の閉じたタブ履歴は W-12 で実装済み（`Shift`＋クリックの新ウィンドウ、全ウィンドウ共有の `closed_tabs`、上限50件の永続化、起動時の複数ウィンドウ復元、元のウィンドウへの復元、任意のウィンドウの独立した close）。
 - データ取得は UI スレッドの同期 RPC のまま。worker は無い。
 - `ContentId` ごとの `DocumentBuffer` はプロセス共有で、複数ウィンドウ・複数の面で共有する（W-12）。本文エディタのハンドルは `BufferView` として view_id（タブごと）で保持し、最初のビューを primary として既存の `buffer.host/editor/cells` に残す。2つ目以降のウィンドウは別ハンドルを使う。fold はタブ固有の Signal、埋め込み折りたたみは widget ローカル。バッファのライフサイクルは `FolioCore` の全ウィンドウ tabs からの到達可能性で判定する。`title_draft` / `saved_title` は buffer 単位で、複数 view で共有する。
 - 共有 Undo/Redo は未実装。anti-webui の Undo 履歴は `text_editor` ノード（`EditorRef`）単位で、`EditorData.undo` は private、公開 API は `set_text` / `replace` のみで非記録 setter がない。共有 Signal に束縛された各エディタは他面の編集を programmatic sync として undo 履歴に記録するため、未編集の別ウィンドウで `Ctrl+Z` すると他ウィンドウの編集が戻る。`on_change` の重複通知自体は `DocumentBuffer.last_change` で処理を1回に抑えた（フレームワークの callback は発火する）。`DocumentBuffer` 側の共有 Undo は `Ctrl+Z` 横取り＋per-view undo 実装が必要。
@@ -333,7 +333,7 @@ nix develop .#android --command bash -lc \
 
 - 2026-12-24: Interpreter（`![provider(...)]`）の通常結果表示に折りたたみを追加。`interpreter_block_view` の widget ローカルな `collapsed` シグナルで本文を即時に隠し、上キャップ左端に snippet と同じ28pxシェブロン（通常透明・ホバー時のみ `surface-hover`）を置く。折りたたみ時は上キャップの下2隅も `BLOCK_RADIUS`（10px）にして4隅を揃え、再実行と `⋯` は残す。本文のない結果・エラー・未接続・未解決・深さ4プレーンテキストにはシェブロンを出さない。正本モック `interpreter.elyx` に折りたたみ状態を追加し、`design.md` §5.5 を更新。詳細は [記録](../../records/2026-12-24-folio-interpreter-fold.md)。
 
-- 2026-12-24: 旧シェルを削除し、Folio シェルを `wiki-gui` の既定起動にした。`--folio-shell` は互換のため無操作で受け付ける。旧シェル専用モジュール・UI ヘルパー・旧アイコン・`app_theme()`・`display()` を削除し、`text::excerpt_of` は `source.rs`、`truncate_chars` は `folio.rs` へ移した。`neovide.rs`、LSP、`apps/wiki/nvim` は維持し、`anti-webui` の `code` フィーチャーは `syntax.rs` の `CodeHighlighter` 境界として残す。`anti-webui-markdown` は依存から外した。詳細は [記録](../../records/2026-12-24-folio-remove-legacy-shell.md)。
+- 2026-12-24: 旧シェルを削除し、Folio シェルを `wiki-gui` の既定起動にした。旧シェル専用モジュール・UI ヘルパー・旧アイコン・`app_theme()`・`display()` を削除し、`text::excerpt_of` は `source.rs`、`truncate_chars` は `folio.rs` へ移した。`neovide.rs`、LSP、`apps/wiki/nvim` は維持し、`anti-webui` の `code` フィーチャーは `syntax.rs` の `CodeHighlighter` 境界として残す。`anti-webui-markdown` は依存から外した。詳細は [記録](../../records/2026-12-24-folio-remove-legacy-shell.md)。
 
 - 2026-12-24: コマンドパレットに「Neovim で開く」を追加。空入力・ホームタブでは出さず、`neovim` / `nvim` / `neovide` / `ネオビム` / `ネオヴィム` の完全一致で検索したときだけ、アクティブページがある場合にコマンド行を出す（作成行は抑制）。実行時にタイトル下書き・本文・編集可能な埋め込みを flush してから `neovide::Manager` の既存起動／接続経路で `ContentId` を開き、成功時にパレットを閉じる。保存失敗は「保存できません」、起動失敗は「エディタを開けません」をパレット内に出して閉じない。常時ポーリングや双方向フォーカス同期は入れていない。検証は GUI 347 passed / 1 skipped、server 91 passed（合計 438 passed / 1 skipped）。詳細は [記録](../../records/2026-12-24-folio-neovim-palette-command.md)。
 
