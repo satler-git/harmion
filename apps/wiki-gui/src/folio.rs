@@ -8646,6 +8646,30 @@ mod tests {
         ui.update();
     }
 
+    fn wait_for_grammar(ui: &mut Ui, language: &str, code: &str) {
+        let initially_ready = !crate::syntax::highlight(language, code).is_empty();
+        let before = crate::syntax::ready_count();
+        let _ = crate::syntax::highlight(language, code);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            anti_webui::core::channel::pump();
+            ui.update();
+            if !crate::syntax::highlight(language, code).is_empty()
+                && (initially_ready || crate::syntax::ready_count() > before)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the {language} grammar did not compile in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Drain the ready notification into the editor's redecorate effect too.
+        anti_webui::core::channel::pump();
+        ui.update();
+    }
+
     fn ime_preedit(ui: &mut Ui, text: Option<&str>) {
         ui.handle_event(WindowEvent::Ime(ImeUpdate {
             preedit: text.map(|text| (text.to_owned(), None)),
@@ -9356,6 +9380,11 @@ mod tests {
         view.host.focus();
         view.editor.select(0, 0);
         ui.update();
+        wait_for_grammar(
+            &mut ui,
+            "ledger",
+            "2026-11-16 * Coffee\n    Expenses:Food   $4.50\n    Assets:Cash",
+        );
 
         let colors_containing = |needle: &str| -> Vec<Color> {
             with_doc(|document| {

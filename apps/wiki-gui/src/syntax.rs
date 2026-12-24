@@ -1,25 +1,36 @@
-//! Tree-sitter syntax highlighting for Folio's read-only code previews.
+//! Tree-sitter syntax highlighting for Folio's code previews and editors.
 //!
-//! The anti-webui `CodeHighlighter` owns the grammar compilation, the
-//! off-thread parse warm-up, and the `(language, code hash)` cache for the
-//! built-in languages. Ledger/hledger uses the `tree-sitter-ledger` grammar
-//! directly through tree-sitter's query cursor because anti-webui-code has no
-//! external language registration hook; its result is cached here with the same
-//! `(language, body hash)` key.
+//! Every supported language goes through one direct tree-sitter pipeline:
+//! grammar crates are compiled lazily on a worker thread, a single
+//! `(language, body hash)` cache keeps the resulting token runs, and all
+//! capture names map into one independent [`SyntaxPalette`].
 //!
-//! This module deliberately owns its colour palette instead of deriving it
-//! from the UI tokens in `folio_theme`. The palette is a low-saturation dark
-//! scheme for the `#141419` code background; every token clears WCAG AA.
+//! Only the outermost calls convert token runs into AntiWebUI `Style`s; the
+//! parser, query, cache and palette logic has no UI types so it can later move
+//! to `wiki-core` unchanged.
 
 use super::*;
-use anti_webui::code::{Colors, MONO, SNIPPET_LIMIT};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use tree_sitter::{
-    Language as TreeSitterLanguage, Parser, Query, QueryCursor, StreamingIterator, Tree,
+    Language as TreeSitterLanguage, Node, Parser, Query, QueryCursor, StreamingIterator, Tree,
 };
+
+/// Code longer than this is shown plain instead of being parsed on the UI
+/// thread.
+pub(crate) const SNIPPET_LIMIT: usize = 64 * 1024;
+/// Number of highlighted bodies kept in the single `(language, hash)` cache.
+const KEPT: usize = 512;
+/// A part in another language (injections) is only followed this deep.
+const MAX_INJECTION_DEPTH: u32 = 2;
+
+/// Highlighted byte ranges, in order, with the AntiWebUI style to draw them.
+pub(crate) type Colors = Vec<(Range<usize>, Rc<Style>)>;
 
 /// The code palette, independent of the Folio UI tokens. Values are sRGB.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,157 +82,775 @@ impl Default for SyntaxPalette {
     }
 }
 
-impl SyntaxPalette {
-    /// Builds the `CodeTheme` that anti-webui-code's highlighter expects.
-    pub(crate) fn code_theme(&self) -> CodeTheme {
-        let color = |c: Color| Rc::new(Style::default().text_color(c));
-        let italic = |c: Color| Rc::new(Style::default().text_color(c).italic());
-        let bold = |c: Color| Rc::new(Style::default().text_color(c).bold());
-        let captures: Vec<(&'static str, Rc<Style>)> = vec![
-            ("comment", italic(self.comment)),
-            ("keyword", color(self.keyword)),
-            ("conditional", color(self.keyword)),
-            ("repeat", color(self.keyword)),
-            ("include", color(self.keyword)),
-            ("exception", color(self.keyword)),
-            ("storageclass", color(self.keyword)),
-            ("keyword.import", color(self.keyword)),
-            ("string", color(self.string)),
-            ("character", color(self.string)),
-            ("string.special", color(self.escape)),
-            ("string.escape", color(self.escape)),
-            ("escape", color(self.escape)),
-            ("number", color(self.number)),
-            ("float", color(self.number)),
-            ("boolean", color(self.number)),
-            ("constant", color(self.constant)),
-            ("constant.builtin", color(self.number)),
-            ("function", color(self.function)),
-            ("function.builtin", color(self.function)),
-            ("function.macro", color(self.macro_)),
-            ("function.method", color(self.function)),
-            ("method", color(self.function)),
-            ("constructor", color(self.kind)),
-            ("type", color(self.kind)),
-            ("type.builtin", color(self.kind)),
-            ("type.definition", color(self.kind)),
-            ("namespace", color(self.kind)),
-            ("module", color(self.kind)),
-            ("property", color(self.property)),
-            ("field", color(self.property)),
-            ("variable", color(self.variable)),
-            ("variable.member", color(self.property)),
-            ("variable.parameter", color(self.property)),
-            ("variable.builtin", color(self.constant)),
-            ("label", color(self.attribute)),
-            ("attribute", color(self.attribute)),
-            ("tag", color(self.tag)),
-            ("tag.attribute", color(self.attribute)),
-            ("operator", color(self.operator)),
-            ("punctuation", color(self.punctuation)),
-            ("punctuation.special", color(self.punctuation)),
-            ("embedded", color(self.operator)),
-            ("text.title", bold(self.heading)),
-            ("markup.heading", bold(self.heading)),
-            ("text.literal", color(self.string)),
-            ("markup.raw", color(self.string)),
-            ("text.uri", color(self.link)),
-            ("markup.link.url", color(self.link)),
-            ("text.reference", color(self.link)),
-            ("markup.link.label", color(self.link)),
-            ("text.emphasis", italic(self.foreground)),
-            ("markup.italic", italic(self.foreground)),
-            ("text.strong", bold(self.foreground)),
-            ("markup.strong", bold(self.foreground)),
-            ("markup.list", color(self.keyword)),
-            ("markup.quote", italic(self.comment)),
-        ];
-        CodeTheme {
-            background: self.background,
-            foreground: self.foreground,
-            line_numbers: self.comment,
-            current_line_number: self.variable,
-            current_line: Color::from_rgba(0xffffff0d),
-            selection: Color::from_rgba(0x4f5f8f66),
-            match_background: Color::from_rgba(0xffd47933),
-            current_match_background: Color::from_rgba(0xffd47955),
-            bracket_background: Color::from_rgba(0xffffff14),
-            fold_marker: self.comment,
-            font_family: MONO.to_owned(),
-            font_size: 13.0,
-            captures,
-        }
-    }
-}
-
 /// The default code palette. Kept as a function so the UI can later swap in
 /// another palette without touching the highlighter callers.
 pub(crate) fn palette() -> SyntaxPalette {
     SyntaxPalette::default()
 }
 
-struct Syntax {
-    highlighter: CodeHighlighter,
-    /// Keeps the highlighter's `ready` signal and channel owned for the whole
-    /// thread. Its first access can happen inside a view root that later goes
-    /// away (tests remount UIs); without this detached root the persistent
-    /// thread-local signal would be disposed with the first root.
-    _root: Owner,
-    ledger: RefCell<Option<LedgerState>>,
+/// A capture's colour role. Token runs are cached as these small values and
+/// converted to `Style` only when handed to a view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum TokenKind {
+    Foreground = 0,
+    Keyword,
+    Kind,
+    Function,
+    String,
+    Escape,
+    Number,
+    Constant,
+    Comment,
+    Variable,
+    Property,
+    Operator,
+    Punctuation,
+    Attribute,
+    Macro,
+    Tag,
+    Heading,
+    Link,
+    Emphasis,
+    Strong,
 }
 
-impl Syntax {
-    fn new() -> Self {
-        let palette = SyntaxPalette::default();
-        let (highlighter, root) = create_root(|| CodeHighlighter::new(palette.code_theme()));
-        Self {
-            highlighter,
-            _root: root,
-            ledger: RefCell::new(None),
+const TOKEN_KINDS: [TokenKind; 20] = [
+    TokenKind::Foreground,
+    TokenKind::Keyword,
+    TokenKind::Kind,
+    TokenKind::Function,
+    TokenKind::String,
+    TokenKind::Escape,
+    TokenKind::Number,
+    TokenKind::Constant,
+    TokenKind::Comment,
+    TokenKind::Variable,
+    TokenKind::Property,
+    TokenKind::Operator,
+    TokenKind::Punctuation,
+    TokenKind::Attribute,
+    TokenKind::Macro,
+    TokenKind::Tag,
+    TokenKind::Heading,
+    TokenKind::Link,
+    TokenKind::Emphasis,
+    TokenKind::Strong,
+];
+
+const NONE: u16 = u16::MAX;
+
+impl TokenKind {
+    fn id(self) -> u16 {
+        self as u16
+    }
+
+    fn from_id(id: u16) -> Option<Self> {
+        TOKEN_KINDS.get(id as usize).copied()
+    }
+
+    fn style(self, palette: &SyntaxPalette) -> Rc<Style> {
+        let base = |color: Color| Style::default().text_color(color);
+        let style = match self {
+            TokenKind::Foreground => base(palette.foreground),
+            TokenKind::Keyword => base(palette.keyword),
+            TokenKind::Kind => base(palette.kind),
+            TokenKind::Function => base(palette.function),
+            TokenKind::String => base(palette.string),
+            TokenKind::Escape => base(palette.escape),
+            TokenKind::Number => base(palette.number),
+            TokenKind::Constant => base(palette.constant),
+            TokenKind::Comment => base(palette.comment).italic(),
+            TokenKind::Variable => base(palette.variable),
+            TokenKind::Property => base(palette.property),
+            TokenKind::Operator => base(palette.operator),
+            TokenKind::Punctuation => base(palette.punctuation),
+            TokenKind::Attribute => base(palette.attribute),
+            TokenKind::Macro => base(palette.macro_),
+            TokenKind::Tag => base(palette.tag),
+            TokenKind::Heading => base(palette.heading).bold(),
+            TokenKind::Link => base(palette.link),
+            TokenKind::Emphasis => base(palette.foreground).italic(),
+            TokenKind::Strong => base(palette.foreground).bold(),
+        };
+        Rc::new(style)
+    }
+}
+
+/// Maps a tree-sitter capture name to its token role. Mirrors the previous
+/// `CodeTheme` exact map and its parent-prefix fallback.
+fn capture_token(name: &str) -> Option<TokenKind> {
+    let mut name = name;
+    loop {
+        if let Some(token) = exact_capture(name) {
+            return Some(token);
+        }
+        let dot = name.rfind('.')?;
+        name = &name[..dot];
+    }
+}
+
+fn exact_capture(name: &str) -> Option<TokenKind> {
+    Some(match name {
+        "comment" => TokenKind::Comment,
+        "keyword" | "conditional" | "repeat" | "include" | "exception" | "storageclass"
+        | "keyword.import" | "markup.list" => TokenKind::Keyword,
+        "string" | "character" | "text.literal" | "markup.raw" => TokenKind::String,
+        "string.special" | "string.escape" | "escape" => TokenKind::Escape,
+        "number" | "float" | "boolean" | "constant.builtin" => TokenKind::Number,
+        "constant" => TokenKind::Constant,
+        "function" | "function.builtin" | "function.method" | "method" => TokenKind::Function,
+        "function.macro" => TokenKind::Macro,
+        "constructor" | "type" | "type.builtin" | "type.definition" | "namespace" | "module" => {
+            TokenKind::Kind
+        }
+        "property" | "field" | "variable.member" | "variable.parameter" => TokenKind::Property,
+        "variable" => TokenKind::Variable,
+        "variable.builtin" => TokenKind::Constant,
+        "label" | "attribute" | "tag.attribute" => TokenKind::Attribute,
+        "tag" => TokenKind::Tag,
+        "operator" | "embedded" => TokenKind::Operator,
+        "punctuation" | "punctuation.special" => TokenKind::Punctuation,
+        "text.title" | "markup.heading" => TokenKind::Heading,
+        "text.uri" | "markup.link.url" | "text.reference" | "markup.link.label" => TokenKind::Link,
+        "text.emphasis" | "markup.italic" => TokenKind::Emphasis,
+        "text.strong" | "markup.strong" => TokenKind::Strong,
+        "markup.quote" => TokenKind::Comment,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Language {
+    Rust,
+    C,
+    Cpp,
+    Python,
+    JavaScript,
+    TypeScript,
+    Tsx,
+    Json,
+    Toml,
+    Yaml,
+    Markdown,
+    MarkdownInline,
+    Html,
+    Css,
+    Bash,
+    Go,
+    Nix,
+    Ledger,
+}
+
+struct Grammar {
+    language: TreeSitterLanguage,
+    highlights: String,
+    injections: &'static str,
+}
+
+impl Language {
+    fn from_name(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        Some(match name.as_str() {
+            "rust" | "rs" => Language::Rust,
+            "c" | "h" => Language::C,
+            "cpp" | "c++" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "h++" => Language::Cpp,
+            "python" | "py" | "pyi" | "pyw" => Language::Python,
+            "javascript" | "js" | "mjs" | "cjs" | "jsx" => Language::JavaScript,
+            "typescript" | "ts" | "mts" | "cts" => Language::TypeScript,
+            "tsx" => Language::Tsx,
+            "json" | "jsonc" | "json5" => Language::Json,
+            "toml" => Language::Toml,
+            "yaml" | "yml" => Language::Yaml,
+            "markdown" | "md" | "mkd" | "mdx" => Language::Markdown,
+            "markdown_inline" => Language::MarkdownInline,
+            "html" | "htm" | "xhtml" => Language::Html,
+            "css" => Language::Css,
+            "bash" | "sh" | "zsh" | "shell" | "console" => Language::Bash,
+            "go" | "golang" => Language::Go,
+            "nix" => Language::Nix,
+            "ledger" | "hledger" => Language::Ledger,
+            "text" | "txt" | "plain" | "plaintext" => return None,
+            _ => return None,
+        })
+    }
+
+    fn grammar(self) -> Grammar {
+        let g =
+            |language: TreeSitterLanguage, highlights: String, injections: &'static str| Grammar {
+                language,
+                highlights,
+                injections,
+            };
+        match self {
+            Language::Rust => g(
+                tree_sitter_rust::LANGUAGE.into(),
+                tree_sitter_rust::HIGHLIGHTS_QUERY.to_owned(),
+                tree_sitter_rust::INJECTIONS_QUERY,
+            ),
+            Language::C => g(
+                tree_sitter_c::LANGUAGE.into(),
+                tree_sitter_c::HIGHLIGHT_QUERY.to_owned(),
+                "",
+            ),
+            Language::Cpp => g(
+                tree_sitter_cpp::LANGUAGE.into(),
+                [
+                    tree_sitter_c::HIGHLIGHT_QUERY,
+                    tree_sitter_cpp::HIGHLIGHT_QUERY,
+                ]
+                .join("\n"),
+                "",
+            ),
+            Language::Python => g(
+                tree_sitter_python::LANGUAGE.into(),
+                tree_sitter_python::HIGHLIGHTS_QUERY.to_owned(),
+                "",
+            ),
+            Language::JavaScript => g(
+                tree_sitter_javascript::LANGUAGE.into(),
+                [
+                    tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+                    tree_sitter_javascript::HIGHLIGHT_QUERY,
+                ]
+                .join("\n"),
+                tree_sitter_javascript::INJECTIONS_QUERY,
+            ),
+            Language::TypeScript => g(
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                [
+                    tree_sitter_typescript::HIGHLIGHTS_QUERY,
+                    tree_sitter_javascript::HIGHLIGHT_QUERY,
+                ]
+                .join("\n"),
+                tree_sitter_javascript::INJECTIONS_QUERY,
+            ),
+            Language::Tsx => g(
+                tree_sitter_typescript::LANGUAGE_TSX.into(),
+                [
+                    tree_sitter_typescript::HIGHLIGHTS_QUERY,
+                    tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+                    tree_sitter_javascript::HIGHLIGHT_QUERY,
+                ]
+                .join("\n"),
+                tree_sitter_javascript::INJECTIONS_QUERY,
+            ),
+            Language::Json => g(
+                tree_sitter_json::LANGUAGE.into(),
+                tree_sitter_json::HIGHLIGHTS_QUERY.to_owned(),
+                "",
+            ),
+            Language::Toml => g(
+                tree_sitter_toml_ng::LANGUAGE.into(),
+                tree_sitter_toml_ng::HIGHLIGHTS_QUERY.to_owned(),
+                "",
+            ),
+            Language::Yaml => g(
+                tree_sitter_yaml::LANGUAGE.into(),
+                tree_sitter_yaml::HIGHLIGHTS_QUERY.to_owned(),
+                "",
+            ),
+            Language::Markdown => g(
+                tree_sitter_md::LANGUAGE.into(),
+                tree_sitter_md::HIGHLIGHT_QUERY_BLOCK.to_owned(),
+                tree_sitter_md::INJECTION_QUERY_BLOCK,
+            ),
+            Language::MarkdownInline => g(
+                tree_sitter_md::INLINE_LANGUAGE.into(),
+                tree_sitter_md::HIGHLIGHT_QUERY_INLINE.to_owned(),
+                tree_sitter_md::INJECTION_QUERY_INLINE,
+            ),
+            Language::Html => g(
+                tree_sitter_html::LANGUAGE.into(),
+                tree_sitter_html::HIGHLIGHTS_QUERY.to_owned(),
+                tree_sitter_html::INJECTIONS_QUERY,
+            ),
+            Language::Css => g(
+                tree_sitter_css::LANGUAGE.into(),
+                tree_sitter_css::HIGHLIGHTS_QUERY.to_owned(),
+                "",
+            ),
+            Language::Bash => g(
+                tree_sitter_bash::LANGUAGE.into(),
+                tree_sitter_bash::HIGHLIGHT_QUERY.to_owned(),
+                "",
+            ),
+            Language::Go => g(
+                tree_sitter_go::LANGUAGE.into(),
+                tree_sitter_go::HIGHLIGHTS_QUERY.to_owned(),
+                "",
+            ),
+            Language::Nix => g(
+                tree_sitter_nix::LANGUAGE.into(),
+                tree_sitter_nix::HIGHLIGHTS_QUERY.to_owned(),
+                tree_sitter_nix::INJECTIONS_QUERY,
+            ),
+            Language::Ledger => g(
+                tree_sitter_ledger::LANGUAGE.into(),
+                LEDGER_HIGHLIGHTS.to_owned(),
+                "",
+            ),
         }
     }
 }
 
+/// A language's grammar with its highlight and injection queries, compiled
+/// once for the whole process by the worker thread.
+struct Compiled {
+    grammar: TreeSitterLanguage,
+    highlights: Query,
+    /// For each capture index of `highlights`, its token id or `NONE`.
+    capture_ids: Vec<u16>,
+    /// How specific each highlight pattern is (how long it is written).
+    ranks: Vec<u32>,
+    injections: Option<Query>,
+}
+
+type Table = Mutex<HashMap<Language, Option<Arc<Compiled>>>>;
+
+fn compiled_table() -> &'static Table {
+    static TABLE: OnceLock<Table> = OnceLock::new();
+    TABLE.get_or_init(Table::default)
+}
+
+fn compile_language(language: Language) -> Option<Arc<Compiled>> {
+    if let Some(cached) = compiled_table()
+        .lock()
+        .expect("syntax table lock")
+        .get(&language)
+    {
+        return cached.clone();
+    }
+    let grammar = language.grammar();
+    let compiled = (|| {
+        let highlights = Query::new(&grammar.language, &grammar.highlights)
+            .map_err(|error| {
+                eprintln!("wiki-gui: {language:?} highlight query failed: {error}");
+            })
+            .ok()?;
+        let capture_ids = highlights
+            .capture_names()
+            .iter()
+            .map(|name| capture_token(name).map_or(NONE, TokenKind::id))
+            .collect();
+        let ranks = (0..highlights.pattern_count())
+            .map(|index| {
+                let text = &grammar.highlights[highlights.start_byte_for_pattern(index)
+                    ..highlights.end_byte_for_pattern(index)];
+                text.lines()
+                    .map(|line| line.split(';').next().unwrap_or("").trim().len())
+                    .sum::<usize>() as u32
+            })
+            .collect();
+        let injections = (!grammar.injections.is_empty())
+            .then(|| Query::new(&grammar.language, grammar.injections).ok())
+            .flatten();
+        Some(Arc::new(Compiled {
+            grammar: grammar.language,
+            highlights,
+            capture_ids,
+            ranks,
+            injections,
+        }))
+    })();
+    compiled_table()
+        .lock()
+        .expect("syntax table lock")
+        .insert(language, compiled.clone());
+    compiled
+}
+
+fn compiled_language(language: Language) -> Option<Option<Arc<Compiled>>> {
+    compiled_table()
+        .lock()
+        .expect("syntax table lock")
+        .get(&language)
+        .cloned()
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+fn spawn(job: impl FnOnce() + Send + 'static) {
+    static WORKER: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+    let sender = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("folio-syntax".into())
+            .spawn(move || {
+                for job in rx {
+                    job();
+                }
+            })
+            .expect("a thread for syntax grammar compilation");
+        Mutex::new(tx)
+    });
+    let _ = sender
+        .lock()
+        .expect("syntax worker lock")
+        .send(Box::new(job));
+}
+
+type TokenRuns = Vec<(Range<usize>, TokenKind)>;
+
+#[derive(Default)]
+struct Cache {
+    map: HashMap<(Language, u64), Rc<TokenRuns>>,
+    order: VecDeque<(Language, u64)>,
+}
+
+impl Cache {
+    fn insert(&mut self, key: (Language, u64), runs: Rc<TokenRuns>) {
+        if self.map.contains_key(&key) {
+            return;
+        }
+        self.map.insert(key, runs);
+        self.order.push_back(key);
+        if self.order.len() > KEPT
+            && let Some(old) = self.order.pop_front()
+        {
+            self.map.remove(&old);
+        }
+    }
+}
+
+struct Runtime {
+    ready: Signal<u64>,
+    send: Arc<dyn Fn(Language) + Send + Sync>,
+    asked: RefCell<HashSet<Language>>,
+    cache: RefCell<Cache>,
+    parsers: RefCell<HashMap<Language, Parser>>,
+    styles: Vec<Rc<Style>>,
+    /// Keeps the ready signal and UI channel alive for the thread even when
+    /// the first view root that happened to call us is later dropped.
+    _root: Owner,
+}
+
+impl Runtime {
+    fn new() -> Self {
+        let palette = SyntaxPalette::default();
+        let ((ready, send, styles), root) = create_root(move || {
+            let ready = signal(0u64);
+            let sender = ui_channel(move |_language: Language| {
+                ready.update(|count| *count += 1);
+            });
+            let send: Arc<dyn Fn(Language) + Send + Sync> = Arc::new(move |language| {
+                sender.send(language);
+            });
+            let styles: Vec<Rc<Style>> = TOKEN_KINDS
+                .iter()
+                .map(|token| token.style(&palette))
+                .collect();
+            (ready, send, styles)
+        });
+        Self {
+            ready,
+            send,
+            asked: RefCell::new(HashSet::new()),
+            cache: RefCell::new(Cache::default()),
+            parsers: RefCell::new(HashMap::new()),
+            styles,
+            _root: root,
+        }
+    }
+
+    fn ask(&self, language: Language) {
+        if !self.asked.borrow_mut().insert(language) {
+            return;
+        }
+        let send = self.send.clone();
+        spawn(move || {
+            compile_language(language);
+            send(language);
+        });
+    }
+
+    fn parse_here(&self, language: Language, compiled: &Compiled, code: &str) -> Option<Tree> {
+        let mut parsers = self.parsers.borrow_mut();
+        let parser = parsers.entry(language).or_insert_with(|| {
+            let mut parser = Parser::new();
+            let _ = parser.set_language(&compiled.grammar);
+            parser
+        });
+        parser.parse(code, None)
+    }
+
+    fn styles_for(&self, runs: &[(Range<usize>, TokenKind)]) -> Colors {
+        runs.iter()
+            .map(|(range, token)| (range.clone(), self.styles[token.id() as usize].clone()))
+            .collect()
+    }
+}
+
 thread_local! {
-    static SYNTAX: Syntax = Syntax::new();
+    static RUNTIME: Runtime = Runtime::new();
 }
 
 /// Bumps when an off-thread grammar has been compiled. Views that call
 /// [`highlight`] while a grammar is still compiling read this signal through
 /// the highlighter and re-render when the grammar becomes available.
 pub(crate) fn ready() -> Signal<u64> {
-    SYNTAX.with(|syntax| syntax.highlighter.ready())
+    RUNTIME.with(|runtime| runtime.ready)
+}
+
+/// Test helper: how many grammar-ready notifications the UI has drained.
+#[cfg(test)]
+pub(crate) fn ready_count() -> u64 {
+    RUNTIME.with(|runtime| runtime.ready.get_untracked())
 }
 
 /// Colours `code` for `language`, returning byte ranges in order.
-///
-/// Built-in languages use anti-webui-code's `CodeHighlighter`, which caches
-/// parsed colours by `(Language, code hash)` and compiles grammars off-thread.
-/// Ledger and hledger are handled by [`LedgerState`] with the same cache key.
 pub(crate) fn highlight(language: &str, code: &str) -> Colors {
     if code.is_empty() || code.len() > SNIPPET_LIMIT {
         return Vec::new();
     }
-    if is_ledger(language) {
-        return SYNTAX.with(|syntax| {
-            let mut ledger = syntax.ledger.borrow_mut();
-            if ledger.is_none() {
-                *ledger = LedgerState::new(&palette().code_theme());
+    let name = language
+        .trim_matches(|c| matches!(c, '{' | '}' | '.'))
+        .split([',', ' '])
+        .next()
+        .unwrap_or("");
+    let Some(language) = Language::from_name(name) else {
+        return Vec::new();
+    };
+    let key = (language, hash_of(code));
+    RUNTIME.with(|runtime| {
+        let cached = runtime.cache.borrow().map.get(&key).cloned();
+        if let Some(runs) = cached {
+            return runtime.styles_for(&runs);
+        }
+        let compiled = match compiled_language(language) {
+            Some(Some(compiled)) => compiled,
+            Some(None) => return Vec::new(),
+            None => {
+                runtime.ask(language);
+                let _ = runtime.ready.get();
+                return Vec::new();
             }
-            ledger
-                .as_mut()
-                .map(|state| state.highlight(code))
-                .unwrap_or_default()
-        });
-    }
-    SYNTAX.with(|syntax| syntax.highlighter.highlight(language, code))
+        };
+        let Some(tree) = runtime.parse_here(language, &compiled, code) else {
+            return Vec::new();
+        };
+        let mut out = vec![NONE; code.len()];
+        let mut cursor = QueryCursor::new();
+        let range = 0..code.len();
+        paint_tree(
+            &mut cursor,
+            &compiled,
+            tree.root_node(),
+            code,
+            range.clone(),
+            &mut out,
+        );
+        let mut waiting = false;
+        paint_injections(
+            &mut cursor,
+            runtime,
+            &compiled,
+            &tree,
+            code,
+            range,
+            &mut out,
+            0,
+            &mut waiting,
+        );
+        if waiting {
+            let _ = runtime.ready.get();
+        }
+        let mut runs = Vec::new();
+        let mut index = 0;
+        while index < out.len() {
+            let id = out[index];
+            if id == NONE {
+                index += 1;
+                continue;
+            }
+            let mut end = index + 1;
+            while end < out.len() && out[end] == id {
+                end += 1;
+            }
+            if let Some(token) = TokenKind::from_id(id) {
+                runs.push((index..end, token));
+            }
+            index = end;
+        }
+        let runs = Rc::new(runs);
+        if !waiting {
+            runtime.cache.borrow_mut().insert(key, runs.clone());
+        }
+        runtime.styles_for(&runs)
+    })
 }
 
-fn is_ledger(language: &str) -> bool {
-    matches!(
-        language.trim().to_ascii_lowercase().as_str(),
-        "ledger" | "hledger"
+fn hash_of(code: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    code.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Paints the captures of a tree in `range`: from the outside in, and of the
+/// captures of the same node the most specific pattern wins (the longest),
+/// then the first.
+#[allow(clippy::too_many_arguments)]
+fn paint_tree(
+    cursor: &mut QueryCursor,
+    compiled: &Compiled,
+    root: Node,
+    text: &str,
+    range: Range<usize>,
+    out: &mut [u16],
+) {
+    let query = &compiled.highlights;
+    let mut found: Vec<(usize, usize, usize, u16)> = Vec::new();
+    cursor.set_byte_range(range.clone());
+    let mut captures = cursor.captures(query, root, text.as_bytes());
+    while let Some((matched, index)) = captures.next() {
+        let capture = matched.captures()[*index];
+        let id = compiled
+            .capture_ids
+            .get(capture.index as usize)
+            .copied()
+            .unwrap_or(NONE);
+        if id == NONE {
+            continue;
+        }
+        let (start, end) = (capture.node.start_byte(), capture.node.end_byte());
+        if end <= range.start || start >= range.end || start == end {
+            continue;
+        }
+        found.push((start, end, matched.pattern_index, id));
+    }
+    found.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(b.1.cmp(&a.1))
+            .then(rank(compiled, a.2).cmp(&rank(compiled, b.2)))
+    });
+    for (start, end, _, id) in found {
+        let a = start.max(range.start) - range.start;
+        let b = (end.min(range.end) - range.start).min(out.len());
+        if a < b && a < out.len() {
+            out[a..b].fill(id);
+        }
+    }
+}
+
+fn rank(compiled: &Compiled, pattern: usize) -> (u32, std::cmp::Reverse<usize>) {
+    (
+        compiled.ranks.get(pattern).copied().unwrap_or(0),
+        std::cmp::Reverse(pattern),
     )
+}
+
+/// Follows tree-sitter injection queries for parts written in another
+/// language, such as HTML script/style blocks or Nix indented-string shells.
+#[allow(clippy::too_many_arguments)]
+fn paint_injections(
+    cursor: &mut QueryCursor,
+    runtime: &Runtime,
+    compiled: &Compiled,
+    tree: &Tree,
+    text: &str,
+    range: Range<usize>,
+    out: &mut [u16],
+    depth: u32,
+    waiting: &mut bool,
+) {
+    let Some(query) = &compiled.injections else {
+        return;
+    };
+    if depth > MAX_INJECTION_DEPTH {
+        return;
+    }
+    let found = injections(query, tree.root_node(), text, range.clone());
+    for (name, content) in found {
+        let name = name
+            .trim_matches(|c| matches!(c, '{' | '}' | '.'))
+            .split([',', ' '])
+            .next()
+            .unwrap_or("");
+        let Some(language) = Language::from_name(name) else {
+            continue;
+        };
+        let sub = match compiled_language(language) {
+            Some(Some(compiled)) => compiled,
+            Some(None) => continue,
+            None => {
+                *waiting = true;
+                runtime.ask(language);
+                continue;
+            }
+        };
+        let start = range.start.max(content.start_byte);
+        let end = range.end.min(content.end_byte);
+        if start >= end {
+            continue;
+        }
+        let mut parser = Parser::new();
+        if parser.set_language(&sub.grammar).is_err()
+            || parser.set_included_ranges(&[content]).is_err()
+        {
+            continue;
+        }
+        let Some(child_tree) = parser.parse(text, None) else {
+            continue;
+        };
+        let child_range = start..end;
+        let child_out = &mut out[start - range.start..end - range.start];
+        paint_tree(
+            cursor,
+            &sub,
+            child_tree.root_node(),
+            text,
+            child_range.clone(),
+            child_out,
+        );
+        paint_injections(
+            cursor,
+            runtime,
+            &sub,
+            &child_tree,
+            text,
+            child_range,
+            child_out,
+            depth + 1,
+            waiting,
+        );
+    }
+}
+
+/// The parts in other languages in `range`: the language's name and where it
+/// is.
+fn injections(
+    query: &Query,
+    root: Node,
+    text: &str,
+    range: Range<usize>,
+) -> Vec<(String, tree_sitter::Range)> {
+    let content = query.capture_index_for_name("injection.content");
+    let language = query.capture_index_for_name("injection.language");
+    let mut cursor = QueryCursor::new();
+    cursor.set_byte_range(range);
+    let mut out = Vec::new();
+    let mut matches = cursor.matches(query, root, text.as_bytes());
+    while let Some(matched) = matches.next() {
+        let mut name = query
+            .property_settings(matched.pattern_index)
+            .iter()
+            .find(|property| &*property.key == "injection.language")
+            .and_then(|property| property.value.as_deref().map(str::to_owned));
+        let mut node = None;
+        for capture in matched.captures() {
+            if Some(capture.index) == language {
+                name = Some(text[capture.node.byte_range()].to_owned());
+            } else if Some(capture.index) == content {
+                node = Some(capture.node);
+            }
+        }
+        if let (Some(name), Some(node)) = (name, node)
+            && node.start_byte() < node.end_byte()
+        {
+            out.push((name, node.range()));
+        }
+    }
+    out
 }
 
 const LEDGER_HIGHLIGHTS: &str = r#"
@@ -281,135 +910,26 @@ const LEDGER_HIGHLIGHTS: &str = r#"
 ] @keyword
 "#;
 
-/// Ledger/hledger highlighting, using the grammar directly because
-/// anti-webui-code does not expose external language registration.
-struct LedgerState {
-    parser: Parser,
-    query: Query,
-    styles: Vec<Option<Rc<Style>>>,
-    ranks: Vec<u32>,
-    cursor: QueryCursor,
-    cache: HashMap<(String, u64), Rc<Colors>>,
-    order: VecDeque<(String, u64)>,
-}
-
-const LEDGER_KEPT: usize = 256;
-
-impl LedgerState {
-    fn new(theme: &CodeTheme) -> Option<Self> {
-        let language: TreeSitterLanguage = tree_sitter_ledger::LANGUAGE.into();
-        let query = Query::new(&language, LEDGER_HIGHLIGHTS).ok()?;
-        let mut parser = Parser::new();
-        parser.set_language(&language).ok()?;
-        let styles = query
-            .capture_names()
-            .iter()
-            .map(|name| theme.style_of(name))
-            .collect();
-        let ranks = (0..query.pattern_count())
-            .map(|index| {
-                let text = &LEDGER_HIGHLIGHTS
-                    [query.start_byte_for_pattern(index)..query.end_byte_for_pattern(index)];
-                text.lines()
-                    .map(|line| line.split(';').next().unwrap_or("").trim().len())
-                    .sum::<usize>() as u32
-            })
-            .collect();
-        Some(Self {
-            parser,
-            query,
-            styles,
-            ranks,
-            cursor: QueryCursor::new(),
-            cache: HashMap::new(),
-            order: VecDeque::new(),
-        })
-    }
-
-    fn highlight(&mut self, code: &str) -> Colors {
-        let key = ("ledger".to_owned(), hash_of(code));
-        if let Some(colors) = self.cache.get(&key) {
-            return (**colors).clone();
-        }
-        let colors = self.compute(code);
-        self.cache.insert(key.clone(), Rc::new(colors.clone()));
-        self.order.push_back(key);
-        if self.order.len() > LEDGER_KEPT
-            && let Some(old) = self.order.pop_front()
-        {
-            self.cache.remove(&old);
-        }
-        colors
-    }
-
-    fn compute(&mut self, code: &str) -> Colors {
-        let Some(tree) = self.parser.parse(code, None) else {
-            return Vec::new();
-        };
-        self.query_runs(&tree, code)
-    }
-
-    fn query_runs(&mut self, tree: &Tree, code: &str) -> Colors {
-        let mut found: Vec<(usize, usize, usize, u32)> = Vec::new();
-        let mut captures = self
-            .cursor
-            .captures(&self.query, tree.root_node(), code.as_bytes());
-        while let Some((matched, index)) = captures.next() {
-            let capture = matched.captures()[*index];
-            let style_index = capture.index;
-            if self
-                .styles
-                .get(style_index as usize)
-                .is_none_or(Option::is_none)
-            {
-                continue;
-            }
-            let (start, end) = (capture.node.start_byte(), capture.node.end_byte());
-            if start == end || end > code.len() {
-                continue;
-            }
-            found.push((start, end, matched.pattern_index, style_index));
-        }
-        found.sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(
-                (self.ranks[a.2], std::cmp::Reverse(a.2))
-                    .cmp(&(self.ranks[b.2], std::cmp::Reverse(b.2))),
-            )
-        });
-        let mut ids = vec![u32::MAX; code.len()];
-        for (start, end, _, style_index) in found {
-            ids[start..end].fill(style_index);
-        }
-        let mut colors = Colors::new();
-        let mut i = 0;
-        while i < ids.len() {
-            let id = ids[i];
-            if id == u32::MAX {
-                i += 1;
-                continue;
-            }
-            let mut j = i + 1;
-            while j < ids.len() && ids[j] == id {
-                j += 1;
-            }
-            if let Some(Some(style)) = self.styles.get(id as usize) {
-                colors.push((i..j, style.clone()));
-            }
-            i = j;
-        }
-        colors
-    }
-}
-
-fn hash_of(code: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    code.hash(&mut hasher);
-    hasher.finish()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wait_for_highlight(language: &str, code: &str) -> Colors {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            anti_webui::core::channel::pump();
+            let colors = highlight(language, code);
+            if !colors.is_empty() {
+                return colors;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the {language} grammar did not produce colours in time"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     fn luminance(color: Color) -> f32 {
         let linear = |value: f32| {
@@ -464,9 +984,53 @@ mod tests {
     }
 
     #[test]
+    fn every_builtin_language_compiles_and_colours_a_sample() {
+        let samples = [
+            ("rust", "fn main() { let value = 1; }"),
+            ("c", "int main(void) { return 0; }"),
+            ("cpp", "int main() { return 0; }"),
+            ("python", "def total(items):\n    return len(items)"),
+            ("javascript", "function greet(name) { return name; }"),
+            (
+                "typescript",
+                "function greet(name: string): string { return name; }",
+            ),
+            ("tsx", "export const App = () => <div>Hello</div>;"),
+            ("json", r#"{"title": "Folio", "tabs": 3}"#),
+            ("toml", "title = \"Folio\"\n[tabs]\ncount = 3\n"),
+            ("yaml", "title: Folio\ntabs: 3\n"),
+            ("markdown", "# Title\n\n**bold**\n"),
+            ("html", "<div class=\"card\">Hello</div>"),
+            ("css", "body { color: red; }"),
+            ("bash", "if true; then echo \"hello\"; fi"),
+            ("go", "package main\nfunc main() {}"),
+            (
+                "nix",
+                "{ pkgs ? import <nixpkgs> {} }:\nlet name = \"folio\"; in name",
+            ),
+            (
+                "ledger",
+                "; journal\n2026-12-24 * Coffee\n    Expenses:Food  $4.50\n    Assets:Cash\n",
+            ),
+        ];
+        for (language, code) in samples {
+            let colors = wait_for_highlight(language, code);
+            assert!(
+                colors.iter().any(|(range, style)| {
+                    range.start < range.end
+                        && style
+                            .color
+                            .is_some_and(|color| color != palette().background)
+                }),
+                "{language} produced no coloured tokens"
+            );
+        }
+    }
+
+    #[test]
     fn ledger_highlights_comments_amounts_accounts_and_multiline_blocks() {
         let code = "; a comment\n2026-01-01 * Payee  ; inline\n    Assets:Cash            $10.00\n    Expenses:Food\n\ncomment\n  a block comment\n  spanning lines\nend comment\n";
-        let colors = highlight("ledger", code);
+        let colors = wait_for_highlight("ledger", code);
         let p = palette();
         assert!(!colors.is_empty());
         assert!(
@@ -503,6 +1067,52 @@ mod tests {
     }
 
     #[test]
+    fn nix_highlights_let_attrs_interpolation_paths_and_comments() {
+        let code = r#"{ pkgs ? import <nixpkgs> {} }:
+let
+  # greeting comment
+  name = "folio";
+  path = ./flake.nix;
+  built = builtins.toString 42;
+in {
+  inherit name;
+  message = "Hello ${name}!";
+  value = built;
+}
+"#;
+        let colors = wait_for_highlight("nix", code);
+        let p = palette();
+        let has = |color: Color| colors.iter().any(|(_, style)| style.color == Some(color));
+        assert!(has(p.comment), "comment: {colors:?}");
+        assert!(has(p.keyword), "let/in keyword: {colors:?}");
+        assert!(has(p.string), "string: {colors:?}");
+        assert!(has(p.number), "number: {colors:?}");
+        assert!(has(p.constant), "builtins: {colors:?}");
+        assert!(has(p.function), "builtin function: {colors:?}");
+        assert!(has(p.property), "attrset property: {colors:?}");
+        assert!(has(p.escape), "path: {colors:?}");
+        assert!(has(p.variable), "variable: {colors:?}");
+        assert!(has(p.punctuation), "punctuation/interpolation: {colors:?}");
+        let start = code.find("${name}").expect("interpolation");
+        let end = start + "${name}".len();
+        let inside: Vec<Color> = colors
+            .iter()
+            .filter(|(range, _)| range.start >= start && range.end <= end)
+            .filter_map(|(_, style)| style.color)
+            .collect();
+        assert!(
+            inside.contains(&p.punctuation),
+            "interpolation delimiter: {inside:?}"
+        );
+        assert!(
+            inside.iter().any(|&color| {
+                color == p.variable || color == p.property || color == p.operator
+            }),
+            "interpolation value: {inside:?}"
+        );
+    }
+
+    #[test]
     fn unknown_and_plain_languages_have_no_colors() {
         assert!(highlight("not-a-language", "fn main() {}").is_empty());
         assert!(highlight("text", "fn main() {}").is_empty());
@@ -512,20 +1122,7 @@ mod tests {
     fn tree_sitter_rust_highlights_a_whole_block() {
         let code =
             "// comment\nfn main() {\n    let value: usize = 42;\n    let text = \"hello\";\n}\n";
-        let _ = highlight("rust", code);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let colors = loop {
-            anti_webui::core::channel::pump();
-            let colors = highlight("rust", code);
-            if !colors.is_empty() {
-                break colors;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the rust grammar did not compile in time"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
+        let colors = wait_for_highlight("rust", code);
         let p = palette();
         assert!(
             colors

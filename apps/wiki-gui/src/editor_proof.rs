@@ -5412,12 +5412,16 @@ mod tests {
     }
 
     fn wait_for_grammar(ui: &mut Ui, language: &str, code: &str) {
+        let initially_ready = !crate::syntax::highlight(language, code).is_empty();
+        let before = crate::syntax::ready_count();
         let _ = crate::syntax::highlight(language, code);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             anti_webui::core::channel::pump();
             ui.update();
-            if !crate::syntax::highlight(language, code).is_empty() {
+            if !crate::syntax::highlight(language, code).is_empty()
+                && (initially_ready || crate::syntax::ready_count() > before)
+            {
                 break;
             }
             assert!(
@@ -5426,6 +5430,8 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        // Drain the ready notification into the editor's redecorate effect too.
+        anti_webui::core::channel::pump();
         ui.update();
     }
 
@@ -5481,13 +5487,16 @@ mod tests {
 
     #[test]
     fn a_ledger_snippet_fence_preview_uses_the_syntax_palette() {
-        let source = "intro\n\n!```hledger|ledger\n; comment\n2026-12-16 * 買い物\n    Expenses:Food   $10.00\n    Assets:Cash\n```\n";
+        let ledger =
+            "; comment\n2026-12-16 * 買い物\n    Expenses:Food   $10.00\n    Assets:Cash\n";
+        let source = format!("intro\n\n!```hledger|ledger\n{ledger}```\n");
         let proof = Proof::new();
-        proof.source.set(source.to_owned());
+        proof.source.set(source);
         let mut ui = mount(proof.clone());
         proof.host.focus();
         proof.editor.select(0, 0);
         ui.update();
+        wait_for_grammar(&mut ui, "ledger", ledger);
 
         let p = crate::syntax::palette();
         let comment = rich_span_colors(&proof, "; comment");
@@ -5497,6 +5506,52 @@ mod tests {
         assert!(expense.contains(&p.number), "amount: {expense:?}");
         let cash = rich_span_colors(&proof, "Assets:Cash");
         assert!(cash.contains(&p.property), "account: {cash:?}");
+    }
+
+    #[test]
+    fn a_closed_nix_block_uses_the_tree_sitter_palette_after_its_grammar_arrives() {
+        let nix = "{ pkgs ? import <nixpkgs> {} }:\nlet\n  # greeting comment\n  name = \"folio\";\n  path = ./flake.nix;\n  built = builtins.toString 42;\nin {\n  inherit name;\n  message = \"Hello ${name}!\";\n  value = built;\n}\n";
+        let proof = Proof::new();
+        proof.source.set(format!("intro\n\n```nix\n{nix}```\n"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        wait_for_grammar(&mut ui, "nix", nix);
+
+        let p = crate::syntax::palette();
+        let keyword = rich_span_colors(&proof, "let");
+        assert!(keyword.contains(&p.keyword), "let: {keyword:?}");
+        let comment = rich_span_colors(&proof, "# greeting comment");
+        assert!(comment.contains(&p.comment), "comment: {comment:?}");
+        let string = rich_span_colors(&proof, "name = \"folio\";");
+        assert!(string.contains(&p.string), "string: {string:?}");
+        let path = rich_span_colors(&proof, "path = ./flake.nix;");
+        assert!(path.contains(&p.escape), "path: {path:?}");
+        let builtins = rich_span_colors(&proof, "builtins.toString 42;");
+        assert!(builtins.contains(&p.constant), "builtins: {builtins:?}");
+        assert!(
+            builtins.contains(&p.function),
+            "builtin function: {builtins:?}"
+        );
+        assert!(builtins.contains(&p.number), "number: {builtins:?}");
+        let property = rich_span_colors(&proof, "inherit name;");
+        assert!(property.contains(&p.property), "property: {property:?}");
+        let interpolation = rich_span_colors(&proof, "message = \"Hello ${name}!\";");
+        assert!(
+            interpolation.contains(&p.string),
+            "interpolation string: {interpolation:?}"
+        );
+        assert!(
+            interpolation.contains(&p.punctuation),
+            "interpolation delimiter: {interpolation:?}"
+        );
+        assert!(
+            interpolation.iter().any(|&color| {
+                color == p.variable || color == p.property || color == p.operator
+            }),
+            "interpolation value: {interpolation:?}"
+        );
     }
 
     #[test]
