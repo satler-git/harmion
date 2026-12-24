@@ -112,6 +112,8 @@
 
 記法（単一 `{}`）と置き場所（`template, wiki` の Content）は決定済み（[android-design.md](android-design.md) §22・§25）。
 
+実装（[daily.rs](../../../crates/wiki-core/src/daily.rs)）: 変数は `today` / `yesterday` / `tomorrow` / `now` / `title` / `week`（`YYYY-Www`）/ `month`（`YYYY-MM`）/ `year`、フィルタは strftime の `%Y %m %d %H %M %S %j %a %A %b %B`・`%%` と `title|slug`。`today` / `yesterday` / `tomorrow` の既定は `%Y-%m-%d`、`now` は `%Y-%m-%d %H:%M:%S`。未知の変数は残し、不正な指定子は既定フォーマットへフォールバックする（厳格な `render_template_checked` / `validate_template` は生成を止める）。コードフェンス・インラインコード内は置換せず、`\{` はリテラル。デイリー属性は `wiki.period=daily` と `wiki.date`、テンプレート使用時は `wiki.template`（Content ID）。旧 `wiki.template=daily` は読み、属性の無い ISO タイトルページは検索の後方互換フォールバックで扱う（別日の `wiki.date` を持つページはタイトル一致でも再利用しない）。
+
 ## 6. 更新と保存
 
 - ページを開いたとき合成する。明示の再合成を持つ。
