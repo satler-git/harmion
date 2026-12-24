@@ -25,7 +25,9 @@ use crate::folio_cards::{
 };
 use crate::folio_theme::*;
 use crate::save_worker::{SaveEvent, SaveRunner};
-use crate::source::{ConflictField, attribute as source_attribute, attribute_string, excerpt_of};
+use crate::source::{
+    Attribute, ConflictField, attribute as source_attribute, attribute_string, excerpt_of,
+};
 use crate::subscribe_worker::{
     EmptySubscriptionRunner, SubscriptionChange, SubscriptionCheckpoint, SubscriptionEvent,
     SubscriptionRunner, ThreadedSubscriptionRunner,
@@ -4386,7 +4388,18 @@ impl FolioState {
         body: &str,
         gesture: LinkGesture,
     ) -> Option<String> {
-        match self.source.create_page(title, body) {
+        self.create_page_and_open_with(title, body, &[], &[], gesture)
+    }
+
+    fn create_page_and_open_with(
+        &self,
+        title: &str,
+        body: &str,
+        attributes: &[Attribute],
+        kinds: &[String],
+        gesture: LinkGesture,
+    ) -> Option<String> {
+        match self.source.create_page_with(title, body, attributes, kinds) {
             Ok(content) => {
                 self.new_page_error.set(None);
                 let summary = Summary::from(&content);
@@ -4415,21 +4428,95 @@ impl FolioState {
         }
     }
 
-    /// Opens the daily page for an ISO date, creating it with the minimal body
-    /// when no page has that title. The local server's `create_page` RPC has no
-    /// attributes parameter, so `wiki.period` / `wiki.date` cannot be written
-    /// here; the ISO title is the page's identity.
-    fn open_daily_page(&self, date: &str, gesture: LinkGesture) -> Option<String> {
-        let id = if let Some(summary) = self
-            .summaries
-            .get_untracked()
-            .into_iter()
-            .find(|summary| summary.is_page() && summary.title == date)
-        {
-            self.open_with_gesture(&summary.id, &summary.title, &summary.content_type, gesture);
-            Some(summary.id)
+    /// The configured daily template Content: a `folio-settings` Content (or
+    /// the older 設定 page) carries `user.daily-template`, pointing at a
+    /// template Content. Missing settings, a missing template or a failed read
+    /// falls back to the default daily body.
+    fn daily_template(&self) -> Option<(String, harmion_wiki_core::TemplateContent)> {
+        let summaries = self.summaries.get_untracked();
+        let settings = summaries
+            .iter()
+            .find(|summary| summary.kinds.iter().any(|kind| kind == "folio-settings"))
+            .or_else(|| {
+                summaries
+                    .iter()
+                    .find(|summary| summary.is_page() && summary.title == "設定")
+            })?;
+        let template_id = attribute_string(&settings.attributes, "user", "daily-template")
+            .or_else(|| attribute_string(&settings.attributes, "wiki", "daily-template"))?;
+        let template_id = template_id.trim().to_owned();
+        if template_id.is_empty() || !summaries.iter().any(|summary| summary.id == template_id) {
+            return None;
+        }
+        let workspace = self.source.workspace(&template_id).ok()?;
+        Some((
+            template_id,
+            harmion_wiki_core::parse_template(&workspace.page.body),
+        ))
+    }
+
+    /// The body and attributes for a newly created daily page. A valid
+    /// template expands `{today}` / `{title}` and friends and copies its
+    /// `user.*` frontmatter; a missing or invalid template yields the default
+    /// heading so the page is still created safely.
+    fn daily_page_draft(&self, date: &str) -> (String, Vec<Attribute>) {
+        let date =
+            harmion_wiki_core::normalize_daily_date(date).unwrap_or_else(|| date.trim().to_owned());
+        let mut attributes = vec![
+            attribute_string_value("wiki", "period", "daily"),
+            attribute_string_value("wiki", "date", &date),
+        ];
+        let mut user_attributes = Vec::new();
+        let body = match self.daily_template() {
+            Some((template_id, parsed)) => {
+                attributes.push(attribute_string_value("wiki", "template", &template_id));
+                user_attributes = parsed.attributes;
+                let now = self.daily_now_string(&date);
+                let vars = harmion_wiki_core::TemplateVars::for_day(&date, &date).with_now(&now);
+                match harmion_wiki_core::render_template_checked(&parsed.body, &vars) {
+                    Ok(body) if !body.trim().is_empty() => body,
+                    _ => default_daily_body(&date),
+                }
+            }
+            None => default_daily_body(&date),
+        };
+        for attribute in user_attributes {
+            attributes.push(attribute_string_value(
+                "user",
+                &attribute.key,
+                &attribute.value,
+            ));
+        }
+        (body, attributes)
+    }
+
+    fn daily_now_string(&self, date: &str) -> String {
+        let today = iso_date(self.today.get_untracked());
+        if date == today {
+            let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+            format!(
+                "{date} {:02}:{:02}:{:02}",
+                now.hour(),
+                now.minute(),
+                now.second()
+            )
         } else {
-            self.create_page_and_open(date, &format!("# {date}\n\n"), gesture)
+            format!("{date} 00:00:00")
+        }
+    }
+
+    /// Opens the daily page for an ISO date, creating it from the configured
+    /// template when no page represents that day. Attribute matches win over
+    /// a legacy ISO title, and a page already holding that day is reused so a
+    /// daily is never duplicated.
+    fn open_daily_page(&self, date: &str, gesture: LinkGesture) -> Option<String> {
+        let summaries = self.summaries.get_untracked();
+        let id = if let Some(summary) = find_daily_summary(&summaries, date) {
+            self.open_with_gesture(&summary.id, &summary.title, &summary.content_type, gesture);
+            Some(summary.id.clone())
+        } else {
+            let (body, attributes) = self.daily_page_draft(date);
+            self.create_page_and_open_with(date, &body, &attributes, &[], gesture)
         };
         // Daily opens from Ctrl+D, the calendar and the palette are the same
         // user action, so all three record frecency.
@@ -4701,11 +4788,13 @@ impl FolioState {
                     });
                 }
                 let date = iso_date(self.today.get_untracked());
-                let today_is_listed = items.iter().any(|item| {
-                    matches!(
-                        &item.action,
-                        PaletteAction::Page { title, .. } if title == &date
-                    )
+                let daily = find_daily_summary(&self.summaries.get_untracked(), &date)
+                    .map(|summary| summary.id.clone());
+                let today_is_listed = items.iter().any(|item| match &item.action {
+                    PaletteAction::Page { id, title, .. } => {
+                        title == &date || daily.as_deref() == Some(id.as_str())
+                    }
+                    _ => false,
                 });
                 if !today_is_listed {
                     items.push(PaletteItem {
@@ -5718,6 +5807,51 @@ fn add_days(date: Date, delta: i32) -> Option<Date> {
         };
     }
     Some(current)
+}
+
+fn attribute_string_value(namespace: &str, key: &str, value: &str) -> Attribute {
+    Attribute {
+        namespace: namespace.to_owned(),
+        key: key.to_owned(),
+        value: serde_json::Value::String(value.to_owned()),
+        extra: BTreeMap::new(),
+    }
+}
+
+fn default_daily_body(date: &str) -> String {
+    format!("# {date}\n\n")
+}
+
+/// Priority of a Summary as the daily page for `date`; see
+/// [`harmion_wiki_core::daily_priority_match`].
+fn summary_daily_priority(summary: &Summary, date: &str) -> u8 {
+    if !summary.is_page() {
+        return 0;
+    }
+    let period = attribute_string(&summary.attributes, "wiki", "period");
+    let date_attribute = attribute_string(&summary.attributes, "wiki", "date");
+    let template = attribute_string(&summary.attributes, "wiki", "template");
+    harmion_wiki_core::daily_priority_match(
+        period.as_deref(),
+        date_attribute.as_deref(),
+        template.as_deref(),
+        &summary.title,
+        date,
+    )
+}
+
+/// The page representing `date`, preferring `wiki.period`/`wiki.date` matches
+/// and falling back to a legacy ISO title. Ties keep list order, like the
+/// server's summary order.
+fn find_daily_summary<'a>(summaries: &'a [Summary], date: &str) -> Option<&'a Summary> {
+    let mut best: Option<(u8, &Summary)> = None;
+    for summary in summaries {
+        let priority = summary_daily_priority(summary, date);
+        if priority > 0 && best.is_none_or(|(best_priority, _)| priority > best_priority) {
+            best = Some((priority, summary));
+        }
+    }
+    best.map(|(_, summary)| summary)
 }
 
 fn iso_date(date: Date) -> String {
@@ -9044,7 +9178,7 @@ fn calendar_view(state: &FolioState) -> View {
                 let iso = iso_date(date);
                 let has_daily = summaries
                     .iter()
-                    .any(|summary| summary.is_page() && summary.title == iso);
+                    .any(|summary| summary_daily_priority(summary, &iso) > 0);
                 // Option D (design.md §4): today is accent text + SemiBold +
                 // a 1px accent outline; selected is a neutral surface-hover
                 // fill + text. When today is also selected both axes remain
@@ -9508,6 +9642,62 @@ mod tests {
     }
 
     impl FakeSource {
+        /// Adds one page with explicit kinds and attributes for tests.
+        fn seed_page(
+            &self,
+            id: &str,
+            title: &str,
+            body: &str,
+            kinds: &[&str],
+            attributes: &[(&str, &str, &str)],
+        ) {
+            let mut content = Content {
+                id: id.to_owned(),
+                content_type: "page".to_owned(),
+                title: title.to_owned(),
+                body: body.to_owned(),
+                format: None,
+                language: None,
+                kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
+                tags: Vec::new(),
+                aliases: Vec::new(),
+                attributes: attributes
+                    .iter()
+                    .map(|(namespace, key, value)| attribute_string_value(namespace, key, value))
+                    .collect(),
+                rev: 1,
+                created: String::new(),
+                updated_at: 0,
+                updated_label: String::new(),
+                edit_token: String::new(),
+                update_id: String::new(),
+                body_update_id: None,
+            };
+            Self::rotate_fake_identity(&mut content, true);
+            self.summaries
+                .borrow_mut()
+                .insert(0, Summary::from(&content));
+            let info = PageInfo {
+                attributes: content.attributes.clone(),
+                ..Default::default()
+            };
+            self.workspaces.borrow_mut().insert(
+                id.to_owned(),
+                Workspace {
+                    page: content,
+                    before: Vec::new(),
+                    after: Vec::new(),
+                    snippet: None,
+                    embeds: Vec::new(),
+                    outline: fake_outline(body),
+                    links: Links::default(),
+                    related: Vec::new(),
+                    recent: Vec::new(),
+                    info,
+                },
+            );
+        }
+
         fn rotate_fake_identity(content: &mut Content, body_changed: bool) {
             content.update_id = format!("{}:u{}", content.id, content.rev);
             content.edit_token = format!("{}:t{}", content.id, content.rev);
@@ -10073,6 +10263,16 @@ mod tests {
         }
 
         fn create_page(&self, title: &str, body: &str) -> Result<Content, String> {
+            self.create_page_with(title, body, &[], &[])
+        }
+
+        fn create_page_with(
+            &self,
+            title: &str,
+            body: &str,
+            attributes: &[Attribute],
+            kinds: &[String],
+        ) -> Result<Content, String> {
             if self.fail_create.get() {
                 self.status.set(Source::Offline);
                 return Err("offline create".to_owned());
@@ -10081,6 +10281,12 @@ mod tests {
             let number = self.next_page.get();
             self.next_page.set(number + 1);
             let id = format!("new-{number}");
+            let mut content_kinds = vec!["wiki".to_owned()];
+            for kind in kinds {
+                if kind != "wiki" && !content_kinds.iter().any(|existing| existing == kind) {
+                    content_kinds.push(kind.clone());
+                }
+            }
             let mut content = Content {
                 id: id.clone(),
                 content_type: "page".to_owned(),
@@ -10088,10 +10294,10 @@ mod tests {
                 body: body.to_owned(),
                 format: None,
                 language: None,
-                kinds: vec!["wiki".to_owned()],
+                kinds: content_kinds,
                 tags: Vec::new(),
                 aliases: Vec::new(),
-                attributes: Vec::new(),
+                attributes: attributes.to_vec(),
                 rev: 1,
                 created: String::new(),
                 updated_at: 0,
@@ -16534,6 +16740,233 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn ctrl_d_expands_the_configured_daily_template_and_writes_attributes() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        source.seed_page(
+            "tpl1",
+            "Daily",
+            "---\nuser.status: active\n---\n# {today}\n\n{yesterday} / {title} / {today|%a}\n",
+            &["wiki", "template"],
+            &[],
+        );
+        source.seed_page(
+            "set1",
+            "設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[("user", "daily-template", "tpl1")],
+        );
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source.clone(), true, today);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "d");
+        ui.update();
+
+        let active = state.active_id_untracked().expect("active page");
+        let content = source
+            .workspaces
+            .borrow()
+            .get(&active)
+            .expect("created page")
+            .page
+            .clone();
+        assert_eq!(content.title, "2026-12-21");
+        assert_eq!(
+            content.body,
+            "# 2026-12-21\n\n2026-12-20 / 2026-12-21 / Mon\n"
+        );
+        let attribute = |namespace: &str, key: &str| {
+            content
+                .attributes
+                .iter()
+                .find(|attribute| attribute.namespace == namespace && attribute.key == key)
+                .map(|attribute| attribute.value.clone())
+        };
+        assert_eq!(attribute("wiki", "period"), Some(json!("daily")));
+        assert_eq!(attribute("wiki", "date"), Some(json!("2026-12-21")));
+        assert_eq!(attribute("wiki", "template"), Some(json!("tpl1")));
+        assert_eq!(attribute("user", "status"), Some(json!("active")));
+
+        // A second open reuses the attributed daily and never duplicates it.
+        shortcut(&mut ui, "d");
+        ui.update();
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some(active.as_str())
+        );
+        assert_eq!(
+            source
+                .summaries
+                .borrow()
+                .iter()
+                .filter(|summary| summary.title == "2026-12-21")
+                .count(),
+            1
+        );
+        let summary_attributes = source
+            .summaries
+            .borrow()
+            .iter()
+            .find(|summary| summary.id == active)
+            .expect("summary")
+            .attributes
+            .clone();
+        assert_eq!(summary_attributes, content.attributes);
+    }
+
+    #[test]
+    fn daily_template_missing_or_invalid_falls_back_to_the_default_body() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        source.seed_page(
+            "set1",
+            "設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[("user", "daily-template", "missing")],
+        );
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source.clone(), true, today);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "d");
+        ui.update();
+        let active = state.active_id_untracked().expect("active page");
+        let content = source
+            .workspaces
+            .borrow()
+            .get(&active)
+            .expect("created page")
+            .page
+            .clone();
+        assert_eq!(content.body, "# 2026-12-21\n\n");
+        assert!(content.attributes.iter().any(|attribute| {
+            attribute.namespace == "wiki"
+                && attribute.key == "date"
+                && attribute.value == json!("2026-12-21")
+        }));
+        assert!(
+            !content
+                .attributes
+                .iter()
+                .any(|attribute| { attribute.namespace == "wiki" && attribute.key == "template" })
+        );
+
+        let invalid_source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        invalid_source.seed_page(
+            "tpl-bad",
+            "Bad",
+            "# {today|%Q}\n",
+            &["wiki", "template"],
+            &[],
+        );
+        invalid_source.seed_page(
+            "set2",
+            "設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[("user", "daily-template", "tpl-bad")],
+        );
+        let (state, _) = state_with_today(invalid_source.clone(), true, today);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "d");
+        ui.update();
+        let active = state.active_id_untracked().expect("active page");
+        let content = invalid_source
+            .workspaces
+            .borrow()
+            .get(&active)
+            .expect("created page")
+            .page
+            .clone();
+        assert_eq!(content.body, "# 2026-12-21\n\n");
+        assert!(content.attributes.iter().any(|attribute| {
+            attribute.namespace == "wiki"
+                && attribute.key == "template"
+                && attribute.value == json!("tpl-bad")
+        }));
+    }
+
+    #[test]
+    fn daily_lookup_prefers_attributes_and_reuses_a_legacy_iso_title() {
+        let source = FakeSource::new(&[]);
+        source.seed_page(
+            "d-other",
+            "Today",
+            "existing",
+            &["wiki"],
+            &[("wiki", "period", "daily"), ("wiki", "date", "2026-12-21")],
+        );
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source.clone(), true, today);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "d");
+        ui.update();
+        assert_eq!(state.active_id_untracked().as_deref(), Some("d-other"));
+        assert_eq!(source.workspaces.borrow().len(), 1);
+
+        let legacy = FakeSource::new(&[("d-title", "2026-12-21", "legacy body")]);
+        let (state, _) = state_with_today(legacy.clone(), true, today);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "d");
+        ui.update();
+        assert_eq!(state.active_id_untracked().as_deref(), Some("d-title"));
+        assert_eq!(legacy.workspaces.borrow().len(), 1);
+
+        // A daily attributed to another day is not reopened by a matching title.
+        let other_day = FakeSource::new(&[]);
+        other_day.seed_page(
+            "d-yesterday",
+            "2026-12-21",
+            "wrong day",
+            &["wiki"],
+            &[("wiki", "period", "daily"), ("wiki", "date", "2026-12-20")],
+        );
+        let (state, _) = state_with_today(other_day.clone(), true, today);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "d");
+        ui.update();
+        let active = state.active_id_untracked().expect("created page");
+        assert_ne!(active, "d-yesterday");
+        assert_eq!(
+            other_day
+                .workspaces
+                .borrow()
+                .get(&active)
+                .expect("created")
+                .page
+                .title,
+            "2026-12-21"
+        );
+    }
+
+    #[test]
+    fn calendar_dot_uses_daily_attributes_and_keeps_title_only_pages() {
+        let source = FakeSource::new(&[("d-title", "2026-12-20", "# 2026-12-20\n\n")]);
+        source.seed_page(
+            "d-attr",
+            "Different title",
+            "body",
+            &["wiki"],
+            &[("wiki", "period", "daily"), ("wiki", "date", "2026-12-19")],
+        );
+        let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let (state, _) = state_with_today(source, true, today);
+        let mut ui = mount(state.clone());
+        click_text_action(&mut ui, &jp_date(today));
+        ui.update();
+        let dot_color = |day: &str| {
+            let number = find_text_node(day).expect("day number");
+            with_doc(|document| {
+                let cell = document.nodes[number].parent.expect("cell");
+                let dot = document.nodes[cell].children[1];
+                document.nodes[dot].computed.background
+            })
+        };
+        assert_eq!(dot_color("19"), TEXT_FAINT, "attribute-dated daily");
+        assert_eq!(dot_color("20"), TEXT_FAINT, "legacy ISO title daily");
+        assert_eq!(dot_color("18"), Color::TRANSPARENT);
     }
 
     #[test]

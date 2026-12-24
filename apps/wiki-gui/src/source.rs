@@ -867,6 +867,17 @@ pub(crate) trait WikiSource {
     fn record_save_outcome(&self, _plan: &WritePlan, _result: &Result<WriteReceipt, SourceError>) {}
     fn record_basis_result(&self, _id: &str, _result: &Result<Workspace, String>) {}
     fn create_page(&self, title: &str, body: &str) -> Result<Content, String>;
+    /// Creates a page with explicit attributes (`wiki.*`, `user.*`, ...) and
+    /// kinds. Sources that predate the extension fall back to a plain create.
+    fn create_page_with(
+        &self,
+        title: &str,
+        body: &str,
+        _attributes: &[Attribute],
+        _kinds: &[String],
+    ) -> Result<Content, String> {
+        self.create_page(title, body)
+    }
     /// Stores an attachment original and returns its `kind=attachment` Content.
     fn attachment_put(&self, name: &str, media_type: &str, bytes: &[u8])
     -> Result<Content, String>;
@@ -1435,17 +1446,31 @@ impl WikiSource for LocalSource {
     }
 
     fn create_page(&self, title: &str, body: &str) -> Result<Content, String> {
+        self.create_page_with(title, body, &[], &[])
+    }
+
+    fn create_page_with(
+        &self,
+        title: &str,
+        body: &str,
+        attributes: &[Attribute],
+        kinds: &[String],
+    ) -> Result<Content, String> {
         // Like save, creating a page may reconnect after an offline spell.
-        let value = match rpc_detailed_at(
-            &self.socket,
-            "create_page",
-            json!({
-                "title": title,
-                "body": body,
-                "tags": [],
-                "aliases": [],
-            }),
-        ) {
+        let mut params = json!({
+            "title": title,
+            "body": body,
+            "tags": [],
+            "aliases": [],
+        });
+        if !attributes.is_empty() {
+            params["attributes"] = serde_json::to_value(attributes)
+                .map_err(|error| format!("属性を送れません: {error}"))?;
+        }
+        if !kinds.is_empty() {
+            params["kinds"] = json!(kinds);
+        }
+        let value = match rpc_detailed_at(&self.socket, "create_page", params) {
             Ok(value) => value,
             Err(failure) => {
                 let message = self.note_rpc_failure(&failure, "新規ページの作成に失敗しました");
