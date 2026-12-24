@@ -41,7 +41,7 @@
 - 単一プロセスで複数ウィンドウを管理する。同じ `ContentId` を複数の面で開ける（[text-buffer.md](text-buffer.md)）。
 - ページを開く操作は3系統。そのままクリック／`Enter` は現在のタブ、`Ctrl`/`Cmd`＋クリックは現在のウィンドウの裏タブ、`Shift`＋クリックは新しいウィンドウ（`LinkGesture::NewWindow` → `open_window`。W-12 で実装済み）。中クリックは X11 のプライマリ選択の貼り付けに任せる（AntiWebUI が中押しで貼り付けるため）。「既に開いている別ウィンドウへタブを積む」操作は持たない。
 - タブが1枚のときは**タブバー・戻る/進む・`+` を描かない**。上端 42px（うち上に 2px の余白）は予約し、レイアウトシフトを起こさない。上端の予約領域にポインタが乗ったときだけ戻る/進むを出し、外れてから 0.5 秒は残す。
-- タブバーは高さ 42px（上 2px 余白）。タブは高さ 36px・最小 100px・最大 180px、タイトルは 13px SemiBold。閉じる `×` はアクティブなタブでは常時、非アクティブではホバー時のみ出す。戻る/進む/`+` は 36×36px のアイコンボタン。`+` はタブ列の直後に置く。
+- タブバーは高さ 42px（上 2px 余白）。タブは高さ 36px・最小 100px・最大 180px、タイトルは 13px SemiBold。閉じる `×` はアクティブなタブでは常時、非アクティブではホバー時のみ出す。タブ内部は左右両端揃え（`justify-between`）にし、タイトルは左12px、閉じるボタン（28px、縮小しない）は右10pxに固定する。短いタイトルで最小幅100pxになっても右側に空白が偏らない。戻る/進む/`+` は 36×36px のアイコンボタン。`+` はタブ列の直後に置く。
 - 同じウィンドウで既に開いているページを開いた場合は既存タブへフォーカスを移す。
 - 起動時は最後のウィンドウを復元する。閉じたタブとウィンドウの履歴（`Ctrl+Shift+T`）は永続化し、順に閉じた場合でも戻せる。
 - 画面分割はアプリ内に持たず、タイル型 WM（niri）に委ねる。
@@ -343,7 +343,7 @@ elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tm
 - カレンダー: ヘッダを `‹` / 月ラベル（最小112px・中央寄せ）/ `›` のバランスにし、右上の復帰ボタンは時計アイコンではなくテキスト「今日」。今日のセルは数字の行高を 1.0・ドットとの間隔 3px にして下端の詰まりを解消。週数はその月に必要な 5/6 行だけを描き、パネル高も 316px/362px に伸縮する。5週の月に6行目を出さない。
 - ダイアログ/ライトボックス: 同名リンク選択は選択行の `accent` 枠を外して面の明度差（`surface-hover`、非選択は `surface`、hover は `surface-raised`）に。削除確認のキャンセルは枠線をやめ `surface` 面に。ライトボックスの閉じるボタンを `right:24 / top:40` へ移し、スクリムを `SCRIM_LIGHTBOX`（alpha ≈0.99）にして背面画像の透けを抑える。
 - インスペクタ: 更新/作成はアイコンをやめテキストのみ。`user.*` は read-only の素の行（箱なし）。日時は `PageInfo.created_at`/`updated_at`（UTCマイクロ秒）をローカル `YYYY-MM-DD HH:MM` に統一し、旧データは日付/ラベル文字列へフォールバック。wiki-server `Content.created_at` を追加し、`PageInfo` に両 timestamp を追加。
-- 確認: フォントは IBM Plex Sans JP Regular/SemiBold と Monaspace Argon Regular が同梱実ファイルから解決し、フォールバック・合成 bold なし。raw ソースペインは `--line-look-proof` の撮影用ハーネスのみで本番シェルには出ない。埋め込みの折りたたみにアニメーションは無い。長文カードのフェードは既存のオーバーフロー時のみ・下端26pxで自然に収まることを確認。C の叩き台は `drafts/` に置いた（未解決の non-Interpreter は Option C、pending 添付は Option B を採用。ネスト埋め込みは C/D の新案を下記で再検討）。
+- 確認: フォントは IBM Plex Sans JP Regular/SemiBold と Monaspace Argon Regular が同梱実ファイルから解決し、フォールバック・合成 bold なし。raw ソースペインは `--line-look-proof` の撮影用ハーネスのみで本番シェルには出ない。埋め込みの折りたたみにアニメーションは無い。長文カードのフェードは既存のオーバーフロー時のみ・下端26pxで自然に収まることを確認。C の叩き台は `drafts/` に置いた（未解決の non-Interpreter は Option C、pending 添付は Option B を採用。ネスト埋め込みは背景を塗らず左 `[` ブラケットだけで示す Variant 1/2 を `drafts/nested-embed-drafts.elyx` に再作成し、未実装の叩き台として残す）。
 
 ### 2026-12-24 実UIフィードバック第3弾（Lucide移行・カレンダー復帰・pending/未解決の確定）
 
@@ -351,6 +351,7 @@ elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tm
 
 - アイコン: Material Symbols Outlined から **Lucide** へ全面移行。`lucide.ttf` を同梱し、`icon()` の描画方式（`text(symbol.ch)`、専用フォント family、SVG なし）は維持。全44グリフを `apps/wiki-gui/src/icons.rs` に集約。ライセンスは ISC（`assets/lucide-LICENSE.txt`）。wiki-gui の `anti-webui-symbols-outlined` 依存を削除。将来アイコン追加時も同じ TTF のコードポイントを `icons.rs` に足す。
 - カレンダーの「今日に戻る」: テキスト「今日」を廃止し、`LocateFixed` アイコンの28pxボタンに戻す。**今月表示中は非表示**にし、前月/翌月へ移動したときだけ右上に出す。押すと今月へ戻り再び非表示になる。ヘッダの `‹ 月 ›` バランスと週数可変（5/6行、316/362px）は維持。
+- カレンダーの日付ドット: 非選択・非今日の日では「タイトルが ISO 日付（`YYYY-MM-DD`）と一致するページが存在する日」だけ `text-faint` の淡いドットを出す。今日または選択日は、デイリーページの有無にかかわらず `accent` のドットを出し（選択日は `accent-quiet` 背景・`accent` 数字・SemiBold も付く）、今日/選択の目印を兼ねる。月移動（前月/翌月）は対象月1日を選択にし、開き直しは今日へ戻す。
 - pending 添付: **Option B**（高さ48pxの一行、上記§5.4）。旧120pxの空箱は廃止。正本モック `attachments.elyx` も更新。
 - 未解決/参照不可の非 Interpreter 埋め込み: **Option C**（キャップなし36pxの1行、`LINK_OFF`＋対象名＋`⋯`、警告色/開くアイコンなし、上記§5.3）。`embed.elyx` も更新。Interpreter の未解決プレースホルダ（「参照不可」）は対象外で従来どおり。
 - pending→画像差し替え時のスクロールアンカー補正（上記§5.4）を実装し、画像上端がビューポート上端より上なら高さ増分をスクロールに加える。画像が画面内なら何もしない。
