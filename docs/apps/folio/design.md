@@ -1,6 +1,6 @@
 # Folio Desktop の設計
 
-状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-24
+状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-25
 正となる実装: [mockups/folio-desktop](../../../mockups/folio-desktop)（Elyx の設計。実装後は [apps/wiki-gui](../../../apps/wiki-gui)）
 
 この文書は Folio Desktop GUI（`apps/wiki-gui`）の設計である。2026-12-24 に旧シェルを削除し、Folio シェルを既定起動にした。画面の正本は Elyx のモック（[mockups/folio-desktop](../../../mockups/folio-desktop)）とし、この文書は判断と規則を持つ。2026-12-23 以降は実UIスクリーンショット評価のフィードバックをモックより優先し、モック未追随の差分は §12 に記録する。本文テキストの正本をどこに置くかは [text-buffer.md](text-buffer.md) を正とする。
@@ -59,7 +59,13 @@
 - **起動時復元**: `SessionFile` に `windows: Vec<SessionWindow>` を追加し、旧 `tabs`/`active` も後方互換で読む。最初のウィンドウは同期復元し、残りは layout 内で `open_window` して復元する。`closed_tabs` も復元する。snapshot モードは従来どおりセッションを無視する。最後のウィンドウを閉じるときは、そのウィンドウのタブを `SessionFile` のフォールバックとして保存する。旧シェルは 2026-12-24 に削除した。`SessionFile` の旧 `tabs`/`active` は後方互換で読む。
 - **ウィンドウの close**: `on_close_request` → `close_window`。ウィンドウは閉じる順序を問わず独立して閉じられ、最後のウィンドウを閉じるとアプリが終了する。非最後のウィンドウは自分のタブと到達可能な埋め込みだけを flush し、他ウィンドウの保存失敗で閉じられない。最後のウィンドウは全 buffer を flush する。閉じたウィンドウのタブは `closed_tabs` に記録し、その view のハンドルを破棄して core から登録解除し、到達不能なバッファを解放してセッションを保存する。任意のウィンドウを閉じられるよう `anti-webui-app` 0.1.0 を `third_party/anti-webui-app` に vendoring し、workspace の `[patch."https://github.com/bea4dev/AntiWebUI"]` で差し替えた。変更は runner のウィンドウ終了処理のみで、最初のウィンドウの終了で全ウィンドウを閉じる特別扱いを削除し、最後のウィンドウが閉じたときにスレッドを終える（`Command::Close` も通常のウィンドウとして閉じる）。
 - **バッファの到達可能性と削除**: バッファを解放してよいかは `FolioCore` の全ウィンドウの tabs から判定する。ウィンドウ／タブを閉じると、その view_id のハンドルと `@{view_id}/` の埋め込みビューだけを破棄し、他ウィンドウが参照する `DocumentBuffer` は残す。削除は全ウィンドウのタブ・履歴・`closed_tabs`・view に波及し、`discard_view` は全 buffer の views/embed_views から `@{view_id}/` を除去する。`all_view_handles` は views に登録中のものだけを返し、`document_row` のタブ不在フォールバックは view を登録しない。
-- **残制限**: Undo/Redo の共有は未達（[text-buffer.md](text-buffer.md) §6）。W-4 購読は未着手、W-10/C-8 の未変換フェンス遷移は範囲外。詳細は [記録](../../records/2026-12-22-folio-desktop-w12.md)。
+- **残制限**: Undo/Redo の共有は未達（[text-buffer.md](text-buffer.md) §6）。W-10 の未変換フェンス遷移は範囲外。詳細は [記録](../../records/2026-12-22-folio-desktop-w12.md)。
+
+実装メモ（2026-12-25、データ層。コミット 3b77b97・5ba418f・f6428b2 と Step 4）:
+
+- **保存**: GUI の保存は WritePlan（`request_id` / `edit_token` / `basis`）を保存 worker で送り、結果不明は同一 `request_id` で再試行する。server の `save_batch` は複数 Content を1トランザクションで確定し、受領結果と変更ログに同じ `sequence` を付ける。
+- **購読**: server に `subscribe` / `resume`（初期スナップショットの分割、`changes`、`heartbeat`、`reset_required`、有界変更ログ、接続先/条件/世代付きカーソル）と node 購読ポンプを追加した。GUI は専用 worker で subscribe/resume ループを回し、snapshot を `snapshot_end` で一括公開、`changes` を `sequence` 単位で適用する。自分の保存エコーと未確定保存は WriteLog・`sequence`・保留で扱い、dirty な外部更新は下書きを保って競合へ、削除は下書きを残して編集停止、`reset_required` ではカーソルと basis を破棄して初期スナップショットをやり直す。
+- **フォールバック**: `subscribe` / `resume` を持たない server では既存 `watch` または明示 refresh にフォールバックし、編集・保存は止めない。詳細は [text-buffer.md](text-buffer.md) §5・[status.md](status.md) と [記録](../../records/2026-12-25-folio-data-layer.md)。
 
 実装メモ（2026-12-23、モック寄せ。コミット 86cfa48・df9a5fe・71ae80c・e4f56b2）:
 
@@ -340,7 +346,7 @@
 3. 土台: `WikiSource` の境界を切ってデータ層を移し、シェルとタブを新しい骨格で作る。
 4. 編集面: 単一ページの Live Preview と自動保存 → 表・コード → 埋め込み → 競合の取り込み。
 5. 周辺: ホーム・`Ctrl+K`・リンク領域・添付・Interpreter・ダイアログ。
-6. ギャップ: W-4（Subscribe）・W-5（添付）・W-10（1回保存）。
+6. 残り: W-10（1回保存）と W-11 の残制限。W-4（Subscribe）は 2026-12-25 に完了した。
 
 作業項目の ID と完了条件は [roadmap.md](../../roadmap.md) を正とする。
 実装状況は [status.md](status.md) §3 を参照する。

@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-12-24
+最終更新: 2026-12-25
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md) は入口だけを持つ。
 
@@ -81,6 +81,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-25-folio-data-layer.md](records/2026-12-25-folio-data-layer.md) | Folio の保存 worker・C-8 サーバ契約・購読（W-4）（2026-12-25） |
 | [2026-12-24-folio-nested-embed-variant1-and-mock-sync.md](records/2026-12-24-folio-nested-embed-variant1-and-mock-sync.md) | ネスト埋め込み Variant 1 改の実装と正本モック・トークン・ドキュメント同期（2026-12-24） |
 | [2026-12-24-folio-interpreter-fold.md](records/2026-12-24-folio-interpreter-fold.md) | Interpreter 結果の折りたたみ対応（2026-12-24） |
 | [2026-12-24-folio-remove-legacy-shell.md](records/2026-12-24-folio-remove-legacy-shell.md) | 旧シェル削除と Folio 既定化（2026-12-24） |

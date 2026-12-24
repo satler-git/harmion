@@ -26,6 +26,10 @@ use crate::folio_cards::{
 use crate::folio_theme::*;
 use crate::save_worker::{SaveEvent, SaveRunner};
 use crate::source::{ConflictField, attribute as source_attribute, attribute_string, excerpt_of};
+use crate::subscribe_worker::{
+    EmptySubscriptionRunner, SubscriptionChange, SubscriptionCheckpoint, SubscriptionEvent,
+    SubscriptionRunner, ThreadedSubscriptionRunner,
+};
 use crate::write::{
     OperationReceipt, PendingWrite, WriteBasis, WriteLog, WriteOperation, WritePlan, WriteReceipt,
     WriteStatus,
@@ -163,6 +167,22 @@ struct PendingWorkspace {
     /// waits invalidates the held body so a late install cannot erase what the
     /// user typed after the composition settled.
     generation: u64,
+}
+
+/// One subscription change held back until a pending write settles or an IME
+/// composition ends. Only the newest event per Content is kept.
+#[derive(Clone)]
+struct DeferredSubscription {
+    sequence: u64,
+    change: SubscriptionChange,
+    summary: Option<Summary>,
+}
+
+/// Chunks accumulated between snapshot_begin and snapshot_end. Nothing here is
+/// published to the visible list or buffers until the end event arrives.
+#[derive(Clone, Default)]
+struct SubscriptionSnapshot {
+    items: Vec<(Content, Option<Summary>)>,
 }
 /// One attachment opened in the full-screen viewer.
 #[derive(Clone, Debug)]
@@ -303,6 +323,9 @@ struct DocumentBuffer {
     /// once. (The anti-webui bound-signal effect still records an undo step in
     /// the other editor; see the cursor/undo tests.)
     last_change: RefCell<Option<String>>,
+    /// A subscription delete removed this Content from the list. The draft and
+    /// view stay readable, but no autosave or close flush may write it.
+    deleted: Cell<bool>,
 }
 
 impl Deref for DocumentBuffer {
@@ -350,6 +373,7 @@ impl DocumentBuffer {
             owner: Cell::new(None),
             pending_workspace: RefCell::new(None),
             last_change: RefCell::new(None),
+            deleted: Cell::new(false),
         }
     }
 
@@ -746,6 +770,24 @@ pub(crate) struct FolioCore {
     /// Pacing for draining worker results without busy-looping on the UI thread.
     save_pump_scheduled: Cell<bool>,
     save_pump_active: Cell<bool>,
+    /// Background subscribe/resume worker and its plain event channel.
+    subscription_runner: Rc<dyn SubscriptionRunner>,
+    subscription_condition: String,
+    subscription_checkpoint: RefCell<Option<SubscriptionCheckpoint>>,
+    /// True when the connected server has no subscribe/resume and the explicit
+    /// refresh fallback is in use.
+    subscription_fallback: Cell<bool>,
+    subscription_pump_scheduled: Cell<bool>,
+    subscription_pump_active: Cell<bool>,
+    /// The last sequence applied from the subscription stream. Receipts do not
+    /// advance this; per-Content positions do, so an unrelated save cannot
+    /// skip older events for another Content.
+    subscription_sequence: Cell<u64>,
+    subscription_positions: RefCell<BTreeMap<String, u64>>,
+    subscription_snapshot: RefCell<Option<SubscriptionSnapshot>>,
+    subscription_deferred: RefCell<BTreeMap<String, DeferredSubscription>>,
+    subscription_preedit: RefCell<BTreeMap<String, DeferredSubscription>>,
+    fallback_refresh_scheduled: Cell<bool>,
 }
 
 impl FolioCore {
@@ -889,18 +931,50 @@ impl FolioState {
         snapshot: bool,
         runner: Rc<dyn SaveRunner>,
     ) -> Self {
-        Self::new_with_clock_and_runner(source, snapshot, Rc::new(local_today), Some(runner))
+        Self::new_with_clock_and_runners(source, snapshot, Rc::new(local_today), Some(runner), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_subscription_runner(
+        source: Rc<dyn WikiSource>,
+        snapshot: bool,
+        subscription: Rc<dyn SubscriptionRunner>,
+    ) -> Self {
+        Self::new_with_clock_and_runners(
+            source,
+            snapshot,
+            Rc::new(local_today),
+            None,
+            Some(subscription),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_runners(
+        source: Rc<dyn WikiSource>,
+        snapshot: bool,
+        save: Rc<dyn SaveRunner>,
+        subscription: Rc<dyn SubscriptionRunner>,
+    ) -> Self {
+        Self::new_with_clock_and_runners(
+            source,
+            snapshot,
+            Rc::new(local_today),
+            Some(save),
+            Some(subscription),
+        )
     }
 
     fn new_with_clock(source: Rc<dyn WikiSource>, snapshot: bool, clock: TodayClock) -> Self {
-        Self::new_with_clock_and_runner(source, snapshot, clock, None)
+        Self::new_with_clock_and_runners(source, snapshot, clock, None, None)
     }
 
-    fn new_with_clock_and_runner(
+    fn new_with_clock_and_runners(
         source: Rc<dyn WikiSource>,
         snapshot: bool,
         clock: TodayClock,
         runner: Option<Rc<dyn SaveRunner>>,
+        subscription_runner: Option<Rc<dyn SubscriptionRunner>>,
     ) -> Self {
         let summaries = source.summaries();
         let frecency = source.frecency();
@@ -967,6 +1041,26 @@ impl FolioState {
                 )),
                 None => Rc::new(crate::save_worker::ImmediateSaveRunner::new(source.clone())),
             });
+        let condition = source.subscription_condition();
+        let initial_checkpoint = source.subscription_checkpoint(&condition);
+        let (subscription_runner, subscription_fallback): (Rc<dyn SubscriptionRunner>, bool) =
+            if let Some(runner) = subscription_runner {
+                (runner, false)
+            } else if let Some(transport) = source.subscription_transport() {
+                (
+                    Rc::new(ThreadedSubscriptionRunner::new(
+                        transport,
+                        condition.clone(),
+                        initial_checkpoint.clone(),
+                        Duration::from_millis(AUTOSAVE_DELAY_MS),
+                        Duration::from_millis(MAX_RETRY_DELAY_MS),
+                        1000,
+                    )),
+                    false,
+                )
+            } else {
+                (Rc::new(EmptySubscriptionRunner), true)
+            };
         let core = Rc::new(FolioCore {
             source,
             snapshot,
@@ -993,11 +1087,28 @@ impl FolioState {
             next_basis_check: Cell::new(0),
             save_pump_scheduled: Cell::new(false),
             save_pump_active: Cell::new(false),
+            subscription_runner,
+            subscription_condition: condition,
+            subscription_checkpoint: RefCell::new(initial_checkpoint),
+            subscription_fallback: Cell::new(subscription_fallback),
+            subscription_pump_scheduled: Cell::new(false),
+            subscription_pump_active: Cell::new(false),
+            subscription_sequence: Cell::new(0),
+            subscription_positions: RefCell::new(BTreeMap::new()),
+            subscription_snapshot: RefCell::new(None),
+            subscription_deferred: RefCell::new(BTreeMap::new()),
+            subscription_preedit: RefCell::new(BTreeMap::new()),
+            fallback_refresh_scheduled: Cell::new(false),
         });
         core.status.set(core.source.status());
         let state = Self::new_window_state_with_id(core, saved_first_id);
         state.restore_initial();
         state.schedule_midnight_refresh();
+        if state.subscription_fallback.get() {
+            state.schedule_fallback_refresh();
+        } else {
+            state.ensure_subscription_pump();
+        }
         state
     }
 
@@ -1384,15 +1495,15 @@ impl FolioState {
     }
 
     fn update_tab_meta(&self, id: &str, title: &str, kind: &str) {
-        let Some(index) = self.find_tab(id) else {
-            return;
-        };
-        self.tabs.update(|tabs| {
-            if let Some(tab) = tabs.get_mut(index) {
-                tab.title = title.to_owned();
-                tab.kind = kind.to_owned();
-            }
-        });
+        let windows: Vec<WindowRegistry> = self.windows.borrow().clone();
+        for window in windows {
+            window.tabs.update(|tabs| {
+                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+                    tab.title = title.to_owned();
+                    tab.kind = kind.to_owned();
+                }
+            });
+        }
     }
 
     /// Loads the workspace metadata for `id` without touching the editor
@@ -1576,6 +1687,18 @@ impl FolioState {
     /// Installs one workspace read into its buffer. `reload` runs the extra
     /// follow-up a conflict reload needs (embeds, summaries and other tabs).
     fn install_workspace(&self, id: &str, workspace: Workspace, reload: bool) -> (String, String) {
+        self.install_workspace_with_summary(id, workspace, reload, true)
+    }
+
+    /// Subscription changes already carry the authoritative Summary. Do not
+    /// recompute counts from the old `buffer.links` while installing them.
+    fn install_workspace_with_summary(
+        &self,
+        id: &str,
+        workspace: Workspace,
+        reload: bool,
+        update_summary_counts: bool,
+    ) -> (String, String) {
         let buffer = self.buffer_for(id);
         let Workspace {
             page,
@@ -1608,12 +1731,15 @@ impl FolioState {
         *buffer.saved_kind.borrow_mut() = page.content_type.clone();
         buffer.rev.set(page.rev);
         buffer.dirty.set(false);
+        buffer.deleted.set(false);
         buffer.save_error.set(None);
         buffer.conflict.set(None);
         buffer.load_error.set(None);
         buffer.title_error.set(None);
         buffer.title_draft.set(page.title.clone());
-        self.update_summary_counts(id, &links);
+        if update_summary_counts {
+            self.update_summary_counts(id, &links);
+        }
         buffer.links.set(links);
         buffer.outline.set(outline);
         buffer.info.set(info);
@@ -1744,7 +1870,11 @@ impl FolioState {
         buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
         let generation = buffer.save_generation.get().wrapping_add(1);
         buffer.save_generation.set(generation);
-        self.schedule_save(id, AUTOSAVE_DELAY_MS);
+        if buffer.deleted.get() {
+            buffer.save_error.set(Some("削除されました".to_owned()));
+        } else {
+            self.schedule_save(id, AUTOSAVE_DELAY_MS);
+        }
         self.redecorate_embed_hosts_of(id);
         self.prune_stale_embed_views();
     }
@@ -1791,7 +1921,7 @@ impl FolioState {
         // A conflicted Content does not autosave: retrying would either loop on
         // the same 409 or overwrite the other device. Only the explicit
         // 「この端末の下書きで上書き」 action retries.
-        if buffer.conflict.get_untracked().is_some() {
+        if buffer.conflict.get_untracked().is_some() || buffer.deleted.get() {
             return;
         }
         let token = buffer.schedule_token.get().wrapping_add(1);
@@ -1826,6 +1956,11 @@ impl FolioState {
             return;
         };
         if !buffer.dirty.get() && !allow_conflicted {
+            return;
+        }
+        if buffer.deleted.get() {
+            buffer.save_error.set(Some("削除されました".to_owned()));
+            self.status.set(self.source.status());
             return;
         }
         if !allow_conflicted && buffer.conflict.get_untracked().is_some() {
@@ -2008,6 +2143,715 @@ impl FolioState {
             || !self.pending_basis.borrow().is_empty()
     }
 
+    // ------------------------------------------------------------------
+    // Subscription worker: plain events on the UI thread
+    // ------------------------------------------------------------------
+
+    fn ensure_subscription_pump(&self) {
+        if self.subscription_fallback.get() || self.subscription_pump_scheduled.get() {
+            return;
+        }
+        self.subscription_pump_scheduled.set(true);
+        let state = self.clone();
+        set_timeout(Duration::from_millis(100), move || {
+            state.subscription_pump_scheduled.set(false);
+            state.pump_subscription_events();
+        });
+    }
+
+    /// Drains subscription worker events. Tests call this directly, just like
+    /// `pump_save_events`, so no real-time wait is required.
+    pub(crate) fn pump_subscription_events(&self) {
+        if self.subscription_pump_active.replace(true) {
+            return;
+        }
+        while let Some(event) = self.subscription_runner.try_take() {
+            self.handle_subscription_event(event);
+        }
+        self.subscription_pump_active.set(false);
+        if !self.subscription_fallback.get() {
+            self.ensure_subscription_pump();
+        }
+    }
+
+    fn handle_subscription_event(&self, event: SubscriptionEvent) {
+        match event {
+            SubscriptionEvent::Started {
+                subscription,
+                cursor,
+                snapshot_required,
+                sequence,
+            } => self.handle_subscription_started(
+                &subscription,
+                &cursor,
+                snapshot_required,
+                sequence,
+            ),
+            SubscriptionEvent::SnapshotBegin {
+                subscription,
+                cursor,
+                sequence,
+            } => {
+                self.remember_subscription_cursor(Some(&subscription), &cursor, false);
+                let _ = sequence;
+                *self.subscription_snapshot.borrow_mut() =
+                    Some(SubscriptionSnapshot { items: Vec::new() });
+            }
+            SubscriptionEvent::SnapshotChunk {
+                subscription,
+                cursor,
+                items,
+                summaries,
+            } => {
+                self.remember_subscription_cursor(Some(&subscription), &cursor, false);
+                let mut snapshot = self.subscription_snapshot.borrow_mut();
+                let snapshot = snapshot.get_or_insert_with(SubscriptionSnapshot::default);
+                for (index, content) in items.into_iter().enumerate() {
+                    let summary = summaries.get(index).cloned();
+                    snapshot.items.push((content, summary));
+                }
+            }
+            SubscriptionEvent::SnapshotEnd {
+                subscription,
+                cursor,
+                sequence,
+            } => self.publish_subscription_snapshot(&subscription, &cursor, sequence),
+            SubscriptionEvent::Changes {
+                subscription,
+                cursor,
+                sequence,
+                changes,
+                summaries,
+            } => {
+                self.remember_subscription_cursor(Some(&subscription), &cursor, false);
+                self.handle_subscription_changes(sequence, changes, summaries);
+                self.remember_subscription_cursor(Some(&subscription), &cursor, true);
+            }
+            SubscriptionEvent::Heartbeat { cursor, sequence } => {
+                if !cursor.is_empty() {
+                    self.remember_subscription_cursor(None, &cursor, false);
+                }
+                if sequence > self.subscription_sequence.get() {
+                    self.subscription_sequence.set(sequence);
+                }
+            }
+            SubscriptionEvent::Reset { .. } => self.handle_subscription_reset(),
+            SubscriptionEvent::Unsupported => self.handle_subscription_unsupported(),
+        }
+    }
+
+    fn handle_subscription_started(
+        &self,
+        subscription: &str,
+        cursor: &str,
+        snapshot_required: bool,
+        sequence: u64,
+    ) {
+        self.subscription_positions.borrow_mut().clear();
+        self.subscription_deferred.borrow_mut().clear();
+        self.subscription_preedit.borrow_mut().clear();
+        self.subscription_sequence.set(sequence);
+        self.subscription_fallback.set(false);
+        if snapshot_required {
+            let _ = sequence;
+            *self.subscription_snapshot.borrow_mut() =
+                Some(SubscriptionSnapshot { items: Vec::new() });
+        } else {
+            self.subscription_snapshot.borrow_mut().take();
+        }
+        self.remember_subscription_cursor(Some(subscription), cursor, true);
+    }
+
+    fn remember_subscription_cursor(
+        &self,
+        subscription: Option<&str>,
+        cursor: &str,
+        persist: bool,
+    ) {
+        let checkpoint = {
+            let mut guard = self.subscription_checkpoint.borrow_mut();
+            let checkpoint = guard.get_or_insert_with(SubscriptionCheckpoint::default);
+            if let Some(subscription) = subscription {
+                checkpoint.subscription = subscription.to_owned();
+            }
+            checkpoint.cursor = cursor.to_owned();
+            checkpoint.clone()
+        };
+        if persist {
+            self.source
+                .store_subscription_checkpoint(&self.subscription_condition, Some(checkpoint));
+        }
+    }
+
+    fn clear_subscription_checkpoint(&self) {
+        self.subscription_checkpoint.borrow_mut().take();
+        self.source
+            .store_subscription_checkpoint(&self.subscription_condition, None);
+    }
+
+    fn handle_subscription_reset(&self) {
+        self.subscription_snapshot.borrow_mut().take();
+        self.subscription_deferred.borrow_mut().clear();
+        self.subscription_preedit.borrow_mut().clear();
+        self.subscription_positions.borrow_mut().clear();
+        self.subscription_sequence.set(0);
+        self.clear_subscription_checkpoint();
+        for buffer in self.buffers.borrow().values() {
+            *buffer.basis.borrow_mut() = WriteBasis::default();
+            buffer.basis_needs_check.set(true);
+        }
+    }
+
+    fn handle_subscription_unsupported(&self) {
+        self.subscription_fallback.set(true);
+        self.subscription_snapshot.borrow_mut().take();
+        self.clear_subscription_checkpoint();
+        self.schedule_fallback_refresh();
+    }
+
+    fn schedule_fallback_refresh(&self) {
+        if !self.subscription_fallback.get() {
+            return;
+        }
+        let Some(interval) = self.source.subscription_fallback_interval() else {
+            return;
+        };
+        if self.fallback_refresh_scheduled.get() {
+            return;
+        }
+        self.fallback_refresh_scheduled.set(true);
+        let state = self.clone();
+        set_timeout(interval, move || {
+            state.fallback_refresh_scheduled.set(false);
+            if state.subscription_fallback.get() {
+                state.refresh_summaries();
+                state.schedule_fallback_refresh();
+            }
+        });
+    }
+
+    fn subscription_position(&self, id: &str) -> u64 {
+        self.subscription_positions
+            .borrow()
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn set_subscription_position(&self, id: &str, sequence: u64) {
+        let mut positions = self.subscription_positions.borrow_mut();
+        let entry = positions.entry(id.to_owned()).or_insert(0);
+        if sequence > *entry {
+            *entry = sequence;
+        }
+    }
+
+    fn own_subscription_change(&self, change: &SubscriptionChange) -> bool {
+        let Some(content) = &change.content else {
+            return false;
+        };
+        let identity = self.source.identity();
+        let log = self.write_log.borrow();
+        log.is_own_version(
+            &identity,
+            &change.id,
+            &content.update_id,
+            content.body_update_id.as_deref(),
+        ) || log.is_own_body(&identity, &change.id, &content.body)
+    }
+
+    fn handle_subscription_changes(
+        &self,
+        sequence: u64,
+        changes: Vec<SubscriptionChange>,
+        summaries: Vec<Summary>,
+    ) {
+        if sequence <= self.subscription_sequence.get() {
+            return;
+        }
+        let positions = self.subscription_positions.borrow().clone();
+        let pending_ids: BTreeSet<String> = changes
+            .iter()
+            .filter(|change| {
+                self.pending_write(&change.id).is_some() || self.pending_basis(&change.id)
+            })
+            .map(|change| change.id.clone())
+            .collect();
+        let stale_ids: BTreeSet<String> = changes
+            .iter()
+            .filter(|change| positions.get(&change.id).is_some_and(|p| *p >= sequence))
+            .map(|change| change.id.clone())
+            .collect();
+        let own_ids: BTreeSet<String> = changes
+            .iter()
+            .filter(|change| {
+                !stale_ids.contains(&change.id)
+                    && !pending_ids.contains(&change.id)
+                    && self.own_subscription_change(change)
+            })
+            .map(|change| change.id.clone())
+            .collect();
+
+        let mut summary_map: BTreeMap<String, Summary> = summaries
+            .into_iter()
+            .map(|summary| (summary.id.clone(), summary))
+            .collect();
+        for change in &changes {
+            if let Some(summary) = change.summary.clone() {
+                summary_map.entry(change.id.clone()).or_insert(summary);
+            }
+        }
+        let summary_by_id = summary_map.clone();
+
+        // Apply summaries before touching buffers. Deleted ids disappear from
+        // the list and the title/link indices together.
+        for change in &changes {
+            if stale_ids.contains(&change.id)
+                || pending_ids.contains(&change.id)
+                || own_ids.contains(&change.id)
+            {
+                continue;
+            }
+            if change.deleted {
+                self.remove_summary(&change.id);
+                summary_map.remove(&change.id);
+            } else if let Some(summary) = summary_map.remove(&change.id) {
+                self.upsert_summary(summary);
+            }
+        }
+        let changed_ids: BTreeSet<String> =
+            changes.iter().map(|change| change.id.clone()).collect();
+        for (id, summary) in summary_map {
+            if changed_ids.contains(&id)
+                || pending_ids.contains(&id)
+                || stale_ids.contains(&id)
+                || own_ids.contains(&id)
+            {
+                continue;
+            }
+            if positions.get(&id).is_some_and(|p| *p >= sequence) {
+                continue;
+            }
+            self.upsert_summary(summary);
+        }
+        self.rebuild_titles();
+        self.sync_link_indexes();
+        for id in &changed_ids {
+            if let Some(summary) = self
+                .summaries
+                .get_untracked()
+                .iter()
+                .find(|summary| summary.id == *id)
+                .cloned()
+            {
+                self.update_tab_meta(&summary.id, &summary.title, &summary.content_type);
+            }
+        }
+
+        for change in changes {
+            if stale_ids.contains(&change.id) {
+                continue;
+            }
+            if pending_ids.contains(&change.id) {
+                let summary = summary_by_id.get(&change.id).cloned();
+                self.defer_subscription(sequence, change, summary);
+                continue;
+            }
+            if own_ids.contains(&change.id) {
+                // Our receipt already applied this version. Skip it rather
+                // than moving a basis or body back to an older save.
+                self.set_subscription_position(&change.id, sequence);
+                continue;
+            }
+            if change.deleted {
+                self.mark_content_deleted(&change.id);
+                self.set_subscription_position(&change.id, sequence);
+                continue;
+            }
+            let Some(content) = change.content.clone() else {
+                self.set_subscription_position(&change.id, sequence);
+                continue;
+            };
+            if self
+                .buffer(&change.id)
+                .is_some_and(|buffer| buffer.in_preedit())
+            {
+                self.defer_subscription_preedit(
+                    sequence,
+                    SubscriptionChange {
+                        id: change.id,
+                        deleted: false,
+                        content: Some(content),
+                        summary: None,
+                        kinds: change.kinds,
+                    },
+                    None,
+                );
+                continue;
+            }
+            self.apply_external_content(&change.id, &content);
+            self.set_subscription_position(&change.id, sequence);
+        }
+        self.subscription_sequence
+            .set(self.subscription_sequence.get().max(sequence));
+    }
+
+    fn publish_subscription_snapshot(&self, subscription: &str, cursor: &str, sequence: u64) {
+        let Some(snapshot) = self.subscription_snapshot.borrow_mut().take() else {
+            return;
+        };
+        let positions = self.subscription_positions.borrow().clone();
+        let current_summaries: BTreeMap<String, Summary> = self
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .map(|summary| (summary.id.clone(), summary))
+            .collect();
+        let mut summary_by_id = BTreeMap::new();
+        let mut contents = BTreeMap::new();
+        let mut ordered_summaries = Vec::with_capacity(snapshot.items.len());
+        for (content, summary) in snapshot.items {
+            let id = content.id.clone();
+            let summary = if positions.get(&id).is_some_and(|p| *p > sequence) {
+                current_summaries
+                    .get(&id)
+                    .cloned()
+                    .or(summary)
+                    .unwrap_or_else(|| Summary::from(&content))
+            } else {
+                summary.unwrap_or_else(|| Summary::from(&content))
+            };
+            summary_by_id.insert(id.clone(), summary.clone());
+            contents.insert(id, content);
+            ordered_summaries.push(summary);
+        }
+        self.summaries.set(ordered_summaries);
+        self.rebuild_titles();
+        for summary in self.summaries.get_untracked() {
+            self.update_tab_meta(&summary.id, &summary.title, &summary.content_type);
+        }
+        self.sync_link_indexes();
+
+        let buffer_ids: Vec<String> = self.buffers.borrow().keys().cloned().collect();
+        for id in buffer_ids {
+            if self.subscription_position(&id) > sequence {
+                continue;
+            }
+            if let Some(content) = contents.get(&id).cloned() {
+                if self.pending_write(&id).is_some() || self.pending_basis(&id) {
+                    let change = SubscriptionChange {
+                        id: id.clone(),
+                        deleted: false,
+                        content: Some(content),
+                        summary: summary_by_id.get(&id).cloned(),
+                        kinds: Vec::new(),
+                    };
+                    self.defer_subscription(sequence, change, summary_by_id.get(&id).cloned());
+                    continue;
+                }
+                if self.buffer(&id).is_some_and(|buffer| buffer.in_preedit()) {
+                    let change = SubscriptionChange {
+                        id: id.clone(),
+                        deleted: false,
+                        content: Some(content),
+                        summary: None,
+                        kinds: Vec::new(),
+                    };
+                    self.defer_subscription_preedit(sequence, change, None);
+                    continue;
+                }
+                self.apply_external_content(&id, &content);
+            } else {
+                if self.pending_write(&id).is_some() || self.pending_basis(&id) {
+                    let change = SubscriptionChange {
+                        id: id.clone(),
+                        deleted: true,
+                        content: None,
+                        summary: None,
+                        kinds: Vec::new(),
+                    };
+                    self.defer_subscription(sequence, change, None);
+                    continue;
+                }
+                self.mark_content_deleted(&id);
+            }
+        }
+        self.subscription_positions
+            .borrow_mut()
+            .retain(|_, position| *position > sequence);
+        self.subscription_sequence.set(sequence);
+        self.remember_subscription_cursor(Some(subscription), cursor, true);
+    }
+
+    fn apply_external_content(&self, id: &str, content: &Content) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        buffer.deleted.set(false);
+        if buffer.dirty.get() {
+            let title_draft = buffer.title_draft.get_untracked();
+            let old_title = buffer.saved_title.borrow().clone();
+            if title_draft == old_title {
+                *buffer.saved_title.borrow_mut() = content.title.clone();
+                buffer.title_draft.set(content.title.clone());
+            }
+            *buffer.saved_kind.borrow_mut() = content.content_type.clone();
+            let conflict = Conflict {
+                fields: vec![ConflictField::Body],
+                current_rev: content.rev,
+                updated_label: content.updated_label.clone(),
+            };
+            buffer
+                .schedule_token
+                .set(buffer.schedule_token.get().wrapping_add(1));
+            self.note_conflict(id, &conflict);
+            self.update_tab_meta(id, &content.title, &content.content_type);
+            return;
+        }
+        let workspace = Workspace {
+            page: content.clone(),
+            before: Vec::new(),
+            after: Vec::new(),
+            snippet: None,
+            embeds: Vec::new(),
+            outline: buffer.outline.get_untracked(),
+            links: buffer.links.get_untracked(),
+            related: Vec::new(),
+            recent: Vec::new(),
+            info: buffer.info.get_untracked(),
+        };
+        self.install_workspace_with_summary(id, workspace, false, false);
+        self.update_tab_meta(id, &content.title, &content.content_type);
+        self.embed_revs
+            .update(|revs| revs.insert(id.to_owned(), content.rev));
+        self.mark_other_buffers_stale(id);
+        self.redecorate_embed_hosts_of(id);
+    }
+
+    fn mark_content_deleted(&self, id: &str) {
+        self.subscription_preedit.borrow_mut().remove(id);
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        buffer.deleted.set(true);
+        buffer.pending_workspace.borrow_mut().take();
+        buffer.conflict.set(None);
+        buffer.save_error.set(Some("削除されました".to_owned()));
+        buffer.title_error.set(None);
+        buffer
+            .schedule_token
+            .set(buffer.schedule_token.get().wrapping_add(1));
+        buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
+    }
+
+    fn upsert_summary(&self, incoming: Summary) {
+        self.summaries.update(|items| {
+            if let Some(existing) = items.iter_mut().find(|summary| summary.id == incoming.id) {
+                let mut next = incoming;
+                if next.outgoing_count.is_none() {
+                    next.outgoing_count = existing.outgoing_count;
+                }
+                if next.backlinks_count.is_none() {
+                    next.backlinks_count = existing.backlinks_count;
+                }
+                if next.thumbnail.is_none() {
+                    next.thumbnail = existing.thumbnail.clone();
+                }
+                *existing = next;
+            } else {
+                items.insert(0, incoming);
+            }
+        });
+    }
+
+    fn remove_summary(&self, id: &str) {
+        self.summaries
+            .update(|items| items.retain(|summary| summary.id != id));
+    }
+
+    fn sync_link_indexes(&self) {
+        let summaries: BTreeMap<String, Summary> = self
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .map(|summary| (summary.id.clone(), summary))
+            .collect();
+        for buffer in self.buffers.borrow().values() {
+            let mut links = buffer.links.get_untracked();
+            let before = links.clone();
+            links
+                .outgoing
+                .retain(|entry| summaries.contains_key(&entry.id));
+            links
+                .backlinks
+                .retain(|entry| summaries.contains_key(&entry.id));
+            for entry in &mut links.outgoing {
+                if let Some(new) = summaries.get(&entry.id)
+                    && entry != new
+                {
+                    *entry = new.clone();
+                }
+            }
+            for entry in &mut links.backlinks {
+                if let Some(new) = summaries.get(&entry.id)
+                    && entry != new
+                {
+                    *entry = new.clone();
+                }
+            }
+            links.two_hop.retain(|row| {
+                summaries.contains_key(&row.via.id) && summaries.contains_key(&row.target.id)
+            });
+            for row in &mut links.two_hop {
+                if let Some(new) = summaries.get(&row.via.id)
+                    && row.via != *new
+                {
+                    row.via = new.clone();
+                }
+                if let Some(new) = summaries.get(&row.target.id)
+                    && row.target != *new
+                {
+                    row.target = new.clone();
+                }
+            }
+            let changed = serde_json::to_value(&before).ok() != serde_json::to_value(&links).ok();
+            if changed {
+                buffer.links.set(links);
+                buffer.redecorate_all();
+            }
+        }
+    }
+
+    fn defer_subscription(
+        &self,
+        sequence: u64,
+        change: SubscriptionChange,
+        summary: Option<Summary>,
+    ) {
+        let id = change.id.clone();
+        let deferred = DeferredSubscription {
+            sequence,
+            change,
+            summary,
+        };
+        let mut map = self.subscription_deferred.borrow_mut();
+        match map.get(&id) {
+            Some(existing) if existing.sequence > sequence => {}
+            _ => {
+                map.insert(id, deferred);
+            }
+        }
+    }
+
+    fn defer_subscription_preedit(
+        &self,
+        sequence: u64,
+        change: SubscriptionChange,
+        summary: Option<Summary>,
+    ) {
+        let id = change.id.clone();
+        let deferred = DeferredSubscription {
+            sequence,
+            change,
+            summary,
+        };
+        let mut map = self.subscription_preedit.borrow_mut();
+        let insert = map
+            .get(&id)
+            .is_none_or(|existing| existing.sequence <= sequence);
+        if insert {
+            map.insert(id.clone(), deferred);
+        }
+        drop(map);
+        self.schedule_pending_subscription(&id);
+    }
+
+    fn schedule_pending_subscription(&self, id: &str) {
+        let state = self.clone();
+        let id = id.to_owned();
+        set_timeout(Duration::from_millis(PREEDIT_SETTLE_MS), move || {
+            let Some(buffer) = state.buffer(&id) else {
+                return;
+            };
+            if buffer.in_preedit() {
+                state.schedule_pending_subscription(&id);
+                return;
+            }
+            let pending = state.subscription_preedit.borrow_mut().remove(&id);
+            if let Some(pending) = pending {
+                state.apply_deferred_subscription(pending);
+            }
+        });
+    }
+
+    fn apply_deferred_after_write(&self, id: &str) {
+        if self.pending_write(id).is_some() || self.pending_basis(id) {
+            return;
+        }
+        let deferred = self.subscription_deferred.borrow_mut().remove(id);
+        if let Some(deferred) = deferred {
+            self.apply_deferred_subscription(deferred);
+        }
+    }
+
+    fn apply_deferred_subscription(&self, deferred: DeferredSubscription) {
+        let id = deferred.change.id.clone();
+        if self.pending_write(&id).is_some() || self.pending_basis(&id) {
+            self.defer_subscription(deferred.sequence, deferred.change, deferred.summary);
+            return;
+        }
+        let position = self.subscription_position(&id);
+        if deferred.sequence < position {
+            return;
+        }
+        if self.own_subscription_change(&deferred.change) && deferred.sequence > position {
+            // An own echo whose sequence is not the receipt sequence has no
+            // causal ordering to apply safely. Keep the newer local state.
+            self.set_subscription_position(&id, deferred.sequence);
+            return;
+        }
+        if deferred.change.deleted {
+            self.remove_summary(&id);
+            self.rebuild_titles();
+            self.sync_link_indexes();
+            self.mark_content_deleted(&id);
+            self.set_subscription_position(&id, deferred.sequence);
+            return;
+        }
+        if let Some(summary) = deferred.summary.clone()
+            && deferred.sequence >= position
+        {
+            self.update_tab_meta(&summary.id, &summary.title, &summary.content_type);
+            self.upsert_summary(summary);
+            self.rebuild_titles();
+            self.sync_link_indexes();
+        }
+        if deferred.sequence <= position {
+            self.set_subscription_position(&id, deferred.sequence.max(position));
+            return;
+        }
+        let Some(content) = deferred.change.content else {
+            self.set_subscription_position(&id, deferred.sequence);
+            return;
+        };
+        if self.buffer(&id).is_some_and(|buffer| buffer.in_preedit()) {
+            self.defer_subscription_preedit(
+                deferred.sequence,
+                SubscriptionChange {
+                    id,
+                    deleted: false,
+                    content: Some(content),
+                    summary: None,
+                    kinds: deferred.change.kinds,
+                },
+                None,
+            );
+            return;
+        }
+        self.apply_external_content(&id, &content);
+        self.set_subscription_position(&id, deferred.sequence);
+    }
+
     fn handle_save_event(&self, event: SaveEvent) {
         match event {
             SaveEvent::Plan { request_id, result } => self.handle_plan_event(&request_id, result),
@@ -2058,7 +2902,14 @@ impl FolioState {
         self.source.record_save_outcome(&pending.plan, &result);
         match result {
             Ok(receipt) => {
+                let sequence = receipt.sequence;
                 self.apply_receipt(&id, &pending.plan, pending.generation, receipt);
+                for operation in &pending.plan.operations {
+                    self.set_subscription_position(&operation.id, sequence);
+                }
+                for operation in &pending.plan.operations {
+                    self.apply_deferred_after_write(&operation.id);
+                }
             }
             Err(error) => {
                 if error.is_unknown() {
@@ -2096,11 +2947,13 @@ impl FolioState {
                 if let Some(conflict) = error.conflict() {
                     eprintln!("wiki-gui: save conflict for {id}: {error}");
                     self.note_conflict(&id, conflict);
+                    self.apply_deferred_after_write(&id);
                     self.status.set(self.source.status());
                     return;
                 }
                 eprintln!("wiki-gui: save failed for {id}: {error}");
                 self.note_save_failure(&id);
+                self.apply_deferred_after_write(&id);
                 self.status.set(self.source.status());
             }
         }
@@ -2251,6 +3104,7 @@ impl FolioState {
                 BasisOutcome::Unverified => self.note_save_failure(id),
             },
         }
+        self.apply_deferred_after_write(id);
         self.status.set(self.source.status());
     }
 
@@ -8639,6 +9493,7 @@ mod tests {
         /// Runs while save_plan is inside the "network" call, to model local
         /// input arriving before the receipt returns.
         during_save: RefCell<Option<Box<dyn FnOnce()>>>,
+        subscription_checkpoints: RefCell<BTreeMap<String, SubscriptionCheckpoint>>,
     }
 
     fn fake_outline(body: &str) -> Vec<OutlineItem> {
@@ -8762,6 +9617,7 @@ mod tests {
                 conflicted_accept: Cell::new(false),
                 conflicts_omitted: Cell::new(false),
                 during_save: RefCell::new(None),
+                subscription_checkpoints: RefCell::new(BTreeMap::new()),
             })
         }
 
@@ -8996,6 +9852,30 @@ mod tests {
     impl WikiSource for FakeSource {
         fn identity(&self) -> String {
             "fake".to_owned()
+        }
+
+        fn subscription_checkpoint(&self, condition: &str) -> Option<SubscriptionCheckpoint> {
+            self.subscription_checkpoints
+                .borrow()
+                .get(condition)
+                .cloned()
+        }
+
+        fn store_subscription_checkpoint(
+            &self,
+            condition: &str,
+            checkpoint: Option<SubscriptionCheckpoint>,
+        ) {
+            match checkpoint {
+                Some(checkpoint) => {
+                    self.subscription_checkpoints
+                        .borrow_mut()
+                        .insert(condition.to_owned(), checkpoint);
+                }
+                None => {
+                    self.subscription_checkpoints.borrow_mut().remove(condition);
+                }
+            }
         }
 
         fn status(&self) -> Source {
@@ -20029,5 +20909,739 @@ mod tests {
             Some(&update_id),
         ));
         assert!(state.writes.borrow().is_empty());
+    }
+
+    struct ManualSubscriptionRunner {
+        events: RefCell<VecDeque<SubscriptionEvent>>,
+    }
+
+    impl ManualSubscriptionRunner {
+        fn new() -> Rc<Self> {
+            Rc::new(Self {
+                events: RefCell::new(VecDeque::new()),
+            })
+        }
+
+        fn push(&self, event: SubscriptionEvent) {
+            self.events.borrow_mut().push_back(event);
+        }
+    }
+
+    impl SubscriptionRunner for ManualSubscriptionRunner {
+        fn try_take(&self) -> Option<SubscriptionEvent> {
+            self.events.borrow_mut().pop_front()
+        }
+    }
+
+    fn fake_content(source: &FakeSource, id: &str) -> Content {
+        source
+            .workspaces
+            .borrow()
+            .get(id)
+            .expect("workspace")
+            .page
+            .clone()
+    }
+
+    fn sub_variant(base: &Content, body: &str, title: &str, rev: u64, tag: &str) -> Content {
+        let mut content = base.clone();
+        content.body = body.to_owned();
+        content.title = title.to_owned();
+        content.rev = rev;
+        content.update_id = format!("{tag}-{}:u{rev}", content.id);
+        content.edit_token = format!("{tag}-{}:t{rev}", content.id);
+        content.body_update_id = Some(content.update_id.clone());
+        content.updated_label = "たった今".to_owned();
+        content
+    }
+
+    fn content_from_receipt(base: &Content, receipt: &WriteReceipt) -> Content {
+        let operation = &receipt.operations[0];
+        let mut content = base.clone();
+        content.body = operation
+            .stored_body
+            .clone()
+            .unwrap_or_else(|| base.body.clone());
+        content.rev = operation.rev;
+        content.update_id = operation.update_id.clone();
+        content.edit_token = operation.edit_token.clone();
+        content.body_update_id = operation.body_update_id.clone();
+        content.updated_at = operation.updated_at;
+        content.updated_label = "たった今".to_owned();
+        content
+    }
+
+    fn sub_change(content: &Content) -> SubscriptionChange {
+        SubscriptionChange {
+            id: content.id.clone(),
+            deleted: false,
+            content: Some(content.clone()),
+            summary: Some(Summary::from(content)),
+            kinds: content.kinds.clone(),
+        }
+    }
+
+    fn push_started(
+        runner: &Rc<ManualSubscriptionRunner>,
+        subscription: &str,
+        cursor: &str,
+        snapshot_required: bool,
+        sequence: u64,
+    ) {
+        runner.push(SubscriptionEvent::Started {
+            subscription: subscription.to_owned(),
+            cursor: cursor.to_owned(),
+            snapshot_required,
+            sequence,
+        });
+    }
+
+    fn push_snapshot_events(
+        runner: &Rc<ManualSubscriptionRunner>,
+        subscription: &str,
+        cursor: &str,
+        sequence: u64,
+        contents: Vec<Content>,
+    ) {
+        runner.push(SubscriptionEvent::SnapshotBegin {
+            subscription: subscription.to_owned(),
+            cursor: cursor.to_owned(),
+            sequence,
+        });
+        let summaries = contents.iter().map(Summary::from).collect();
+        runner.push(SubscriptionEvent::SnapshotChunk {
+            subscription: subscription.to_owned(),
+            cursor: cursor.to_owned(),
+            items: contents,
+            summaries,
+        });
+        runner.push(SubscriptionEvent::SnapshotEnd {
+            subscription: subscription.to_owned(),
+            cursor: cursor.to_owned(),
+            sequence,
+        });
+    }
+
+    fn push_changes(
+        runner: &Rc<ManualSubscriptionRunner>,
+        sequence: u64,
+        changes: Vec<SubscriptionChange>,
+        summaries: Vec<Summary>,
+    ) {
+        runner.push(SubscriptionEvent::Changes {
+            subscription: "sub".to_owned(),
+            cursor: format!("c{sequence}"),
+            sequence,
+            changes,
+            summaries,
+        });
+    }
+
+    #[test]
+    fn subscription_snapshot_is_only_published_at_end_then_changes_continue() {
+        let source = FakeSource::new(&[("p1", "One", "old body"), ("p2", "Two", "second")]);
+        let runner = ManualSubscriptionRunner::new();
+        let state = FolioState::new_with_subscription_runner(source.clone(), true, runner.clone());
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        let base = fake_content(&source, "p1");
+        let snapshot = sub_variant(&base, "snapshot\n", "One", 2, "snap");
+
+        push_started(&runner, "sub", "c1", true, 1);
+        runner.push(SubscriptionEvent::SnapshotBegin {
+            subscription: "sub".to_owned(),
+            cursor: "c1".to_owned(),
+            sequence: 1,
+        });
+        runner.push(SubscriptionEvent::SnapshotChunk {
+            subscription: "sub".to_owned(),
+            cursor: "c1".to_owned(),
+            items: vec![snapshot.clone()],
+            summaries: vec![Summary::from(&snapshot)],
+        });
+        state.pump_subscription_events();
+        ui.update();
+        assert_eq!(p1.text.get_untracked(), "old body");
+        assert!(state.summaries.get_untracked().iter().any(|s| s.id == "p2"));
+
+        runner.push(SubscriptionEvent::SnapshotEnd {
+            subscription: "sub".to_owned(),
+            cursor: "c1".to_owned(),
+            sequence: 1,
+        });
+        state.pump_subscription_events();
+        ui.update();
+        assert_eq!(p1.text.get_untracked(), "snapshot\n");
+        assert_eq!(p1.saved_body.borrow().as_str(), "snapshot\n");
+        assert!(state.summaries.get_untracked().iter().any(|s| s.id == "p1"));
+        assert!(
+            !state.summaries.get_untracked().iter().any(|s| s.id == "p2"),
+            "the snapshot is the fixed set for the scope"
+        );
+
+        let after = sub_variant(&base, "after\n", "One", 3, "after");
+        push_changes(
+            &runner,
+            2,
+            vec![sub_change(&after)],
+            vec![Summary::from(&after)],
+        );
+        state.pump_subscription_events();
+        ui.update();
+        assert_eq!(p1.text.get_untracked(), "after\n");
+        assert_eq!(p1.rev.get(), 3);
+        assert!(p1.conflict.get_untracked().is_none());
+    }
+
+    #[test]
+    fn a_save_echo_before_its_receipt_waits_for_the_receipt() {
+        let source = FakeSource::new(&[("p1", "One", "old")]);
+        let save_runner = ManualRunner::new(true);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state = FolioState::new_with_runners(
+            source.clone(),
+            true,
+            save_runner.clone(),
+            sub_runner.clone(),
+        );
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let buffer = edit_buffer(&state, "p1", "draft");
+        let old_basis = buffer.basis.borrow().clone();
+        state.save_document("p1");
+        let plan = save_runner.plans.borrow()[0].clone();
+        let receipt = saved_receipt(&plan, 2, "s");
+        let base = fake_content(&source, "p1");
+        let echo = content_from_receipt(&base, &receipt);
+
+        push_changes(
+            &sub_runner,
+            2,
+            vec![sub_change(&echo)],
+            vec![Summary::from(&echo)],
+        );
+        state.pump_subscription_events();
+        assert_eq!(buffer.text.get_untracked(), "draft");
+        assert_eq!(buffer.saved_body.borrow().as_str(), "old");
+        assert_eq!(buffer.basis.borrow().edit_token, old_basis.edit_token);
+        assert!(buffer.dirty.get());
+        assert!(buffer.conflict.get_untracked().is_none());
+
+        save_runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Ok(receipt.clone()),
+        });
+        state.pump_save_events();
+        assert_eq!(buffer.text.get_untracked(), "draft");
+        assert_eq!(buffer.saved_body.borrow().as_str(), "draft");
+        assert_eq!(
+            buffer.basis.borrow().edit_token,
+            receipt.operations[0].edit_token
+        );
+        assert!(!buffer.dirty.get());
+        assert!(buffer.conflict.get_untracked().is_none());
+    }
+
+    #[test]
+    fn an_old_own_echo_after_a_receipt_does_not_roll_back() {
+        let source = FakeSource::new(&[("p1", "One", "old")]);
+        let save_runner = ManualRunner::new(true);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state = FolioState::new_with_runners(
+            source.clone(),
+            true,
+            save_runner.clone(),
+            sub_runner.clone(),
+        );
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let buffer = edit_buffer(&state, "p1", "one");
+        state.save_document("p1");
+        let first = save_runner.plans.borrow()[0].clone();
+        let first_receipt = saved_receipt(&first, 2, "first");
+        save_runner.push(SaveEvent::Plan {
+            request_id: first.request_id.clone(),
+            result: Ok(first_receipt.clone()),
+        });
+        state.pump_save_events();
+        let base = fake_content(&source, "p1");
+        let first_echo = content_from_receipt(&base, &first_receipt);
+
+        edit_buffer(&state, "p1", "two");
+        state.save_document("p1");
+        let second = save_runner.plans.borrow()[1].clone();
+        let second_receipt = saved_receipt(&second, 3, "second");
+        save_runner.push(SaveEvent::Plan {
+            request_id: second.request_id.clone(),
+            result: Ok(second_receipt.clone()),
+        });
+        state.pump_save_events();
+        assert_eq!(buffer.text.get_untracked(), "two");
+        assert_eq!(
+            buffer.basis.borrow().edit_token,
+            second_receipt.operations[0].edit_token
+        );
+
+        push_changes(
+            &sub_runner,
+            4,
+            vec![sub_change(&first_echo)],
+            vec![Summary::from(&first_echo)],
+        );
+        state.pump_subscription_events();
+        assert_eq!(buffer.text.get_untracked(), "two");
+        assert_eq!(buffer.saved_body.borrow().as_str(), "two");
+        assert_eq!(
+            buffer.basis.borrow().edit_token,
+            second_receipt.operations[0].edit_token
+        );
+        assert!(!buffer.dirty.get());
+        assert!(buffer.conflict.get_untracked().is_none());
+    }
+
+    #[test]
+    fn an_external_update_during_a_lost_reply_recovery_is_applied_after_the_receipt() {
+        let source = FakeSource::new(&[("p1", "One", "old")]);
+        let save_runner = ManualRunner::new(true);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state = FolioState::new_with_runners(
+            source.clone(),
+            true,
+            save_runner.clone(),
+            sub_runner.clone(),
+        );
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let buffer = edit_buffer(&state, "p1", "draft");
+        state.save_document("p1");
+        let plan = save_runner.plans.borrow()[0].clone();
+        save_runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Err(SourceError::plain("response lost")),
+        });
+        state.pump_save_events();
+        assert!(buffer.pending_write.borrow().is_some());
+        assert!(buffer.dirty.get(), "the draft remains pending");
+        assert_eq!(buffer.text.get_untracked(), "draft");
+
+        let base = fake_content(&source, "p1");
+        let external = sub_variant(&base, "remote\n", "One", 3, "ext");
+        push_changes(
+            &sub_runner,
+            3,
+            vec![sub_change(&external)],
+            vec![Summary::from(&external)],
+        );
+        state.pump_subscription_events();
+        assert_eq!(buffer.text.get_untracked(), "draft");
+        assert_eq!(buffer.saved_body.borrow().as_str(), "old");
+        assert!(buffer.conflict.get_untracked().is_none());
+
+        // The same request is retried, and its receipt names the earlier
+        // accepted server sequence. The newer external change comes after it.
+        state.save_document("p1");
+        assert_eq!(save_runner.plans.borrow().len(), 2);
+        assert_eq!(save_runner.plans.borrow()[1].request_id, plan.request_id);
+        let receipt = saved_receipt(&plan, 2, "s");
+        save_runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Ok(receipt),
+        });
+        state.pump_save_events();
+        assert_eq!(buffer.text.get_untracked(), "remote\n");
+        assert_eq!(buffer.saved_body.borrow().as_str(), "remote\n");
+        assert_eq!(buffer.basis.borrow().edit_token, external.edit_token);
+        assert!(!buffer.dirty.get());
+        assert!(buffer.conflict.get_untracked().is_none());
+    }
+
+    #[test]
+    fn a_clean_external_update_clears_undo_and_updates_every_shared_view() {
+        let source = FakeSource::new(&[("p1", "Alpha", "old body")]);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+        let state2 = state.window_opening("p1", "Alpha", "page");
+        let mut ui = mount(state.clone());
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        ui.update();
+        type_text(&mut ui, "x");
+        assert_eq!(buffer.text.get_untracked(), "xold body");
+        state.save_active();
+        ui.update();
+        assert!(!buffer.dirty.get());
+
+        let base = fake_content(&source, "p1");
+        let external = sub_variant(&base, "server body", "Alpha2", 2, "ext");
+        push_changes(
+            &sub_runner,
+            2,
+            vec![sub_change(&external)],
+            vec![Summary::from(&external)],
+        );
+        state.pump_subscription_events();
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "server body");
+        assert_eq!(buffer.rev.get(), 2);
+        let other = state2.buffer("p1").expect("the other window's buffer");
+        assert!(Rc::ptr_eq(&buffer, &other));
+        assert_eq!(other.text.get_untracked(), "server body");
+        assert!(
+            state
+                .tabs
+                .get_untracked()
+                .iter()
+                .any(|tab| tab.id == "p1" && tab.title == "Alpha2")
+        );
+        assert!(
+            state2
+                .tabs
+                .get_untracked()
+                .iter()
+                .any(|tab| tab.id == "p1" && tab.title == "Alpha2")
+        );
+        // A clean external install is a new document, so the old saved text
+        // cannot come back through Undo.
+        shortcut(&mut ui, "z");
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "server body");
+    }
+
+    #[test]
+    fn a_dirty_external_update_keeps_the_draft_and_enters_conflict() {
+        let source = FakeSource::new(&[("p1", "Alpha", "old body")]);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+        let mut ui = mount(state.clone());
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        ui.update();
+        type_text(&mut ui, "x");
+        assert!(buffer.dirty.get());
+
+        let base = fake_content(&source, "p1");
+        let external = sub_variant(&base, "remote body", "Alpha", 2, "ext");
+        push_changes(
+            &sub_runner,
+            2,
+            vec![sub_change(&external)],
+            vec![Summary::from(&external)],
+        );
+        state.pump_subscription_events();
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "xold body");
+        assert!(buffer.dirty.get());
+        assert_eq!(buffer.saved_body.borrow().as_str(), "old body");
+        let conflict = buffer.conflict.get_untracked().expect("conflict");
+        assert_eq!(conflict.fields, vec![ConflictField::Body]);
+        assert_eq!(conflict.current_rev, 2);
+        assert_eq!(buffer.save_error.get_untracked(), None);
+
+        advance_ui(&mut ui, 1000);
+        assert_eq!(
+            source.save_attempts.get(),
+            0,
+            "autosave stays stopped while the conflict is open"
+        );
+        state.save_document("p1");
+        assert_eq!(source.save_attempts.get(), 0);
+    }
+
+    #[test]
+    fn preedit_holds_only_the_newest_external_change_and_preserves_later_input() {
+        let source = FakeSource::new(&[("p1", "Alpha", "old body")]);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+        let mut ui = mount(state.clone());
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        ui.update();
+        ime_preedit(&mut ui, Some("にほ"));
+
+        let base = fake_content(&source, "p1");
+        let second = sub_variant(&base, "second body", "Alpha", 2, "two");
+        push_changes(
+            &sub_runner,
+            2,
+            vec![sub_change(&second)],
+            vec![Summary::from(&second)],
+        );
+        state.pump_subscription_events();
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "old body");
+        assert_eq!(state.subscription_preedit.borrow().len(), 1);
+
+        let third = sub_variant(&base, "third body", "Alpha", 3, "three");
+        push_changes(
+            &sub_runner,
+            3,
+            vec![sub_change(&third)],
+            vec![Summary::from(&third)],
+        );
+        state.pump_subscription_events();
+        assert_eq!(state.subscription_preedit.borrow().len(), 1);
+        assert_eq!(
+            state
+                .subscription_preedit
+                .borrow()
+                .get("p1")
+                .and_then(|pending| pending.change.content.as_ref())
+                .map(|content| content.body.as_str()),
+            Some("third body")
+        );
+        ime_preedit(&mut ui, None);
+        advance_ui(&mut ui, PREEDIT_SETTLE_MS);
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "third body");
+        assert_eq!(buffer.rev.get(), 3);
+        assert!(!buffer.dirty.get());
+        assert!(buffer.conflict.get_untracked().is_none());
+
+        // A new external change held across another composition must not
+        // overwrite text the user enters after the composition settles.
+        buffer.host.focus();
+        ui.update();
+        ime_preedit(&mut ui, Some("にほ"));
+        let fourth = sub_variant(&base, "fourth body", "Alpha", 4, "four");
+        push_changes(
+            &sub_runner,
+            4,
+            vec![sub_change(&fourth)],
+            vec![Summary::from(&fourth)],
+        );
+        state.pump_subscription_events();
+        ime_preedit(&mut ui, None);
+        type_text(&mut ui, "x");
+        advance_ui(&mut ui, PREEDIT_SETTLE_MS);
+        ui.update();
+        assert!(buffer.text.get_untracked().starts_with('x'));
+        assert!(buffer.dirty.get());
+        assert!(buffer.conflict.get_untracked().is_some());
+    }
+
+    #[test]
+    fn two_windows_share_an_external_conflict_and_cannot_flush_the_draft() {
+        let source = FakeSource::new(&[("p1", "Alpha", "old body")]);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+        let state2 = state.window_opening("p1", "Alpha", "page");
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let buffer = edit_buffer(&state, "p1", "local draft");
+        let base = fake_content(&source, "p1");
+        let external = sub_variant(&base, "remote body", "Renamed", 2, "ext");
+        push_changes(
+            &sub_runner,
+            2,
+            vec![sub_change(&external)],
+            vec![Summary::from(&external)],
+        );
+        state.pump_subscription_events();
+        let other = state2.buffer("p1").expect("shared buffer");
+        assert!(Rc::ptr_eq(&buffer, &other));
+        assert_eq!(other.text.get_untracked(), "local draft");
+        assert!(other.dirty.get());
+        assert!(other.conflict.get_untracked().is_some());
+        assert!(
+            state
+                .tabs
+                .get_untracked()
+                .iter()
+                .any(|tab| tab.id == "p1" && tab.title == "Renamed")
+        );
+        assert!(
+            state2
+                .tabs
+                .get_untracked()
+                .iter()
+                .any(|tab| tab.id == "p1" && tab.title == "Renamed")
+        );
+        assert!(!state.flush_all());
+        assert_eq!(source.save_attempts.get(), 0);
+        assert_eq!(buffer.text.get_untracked(), "local draft");
+    }
+
+    #[test]
+    fn a_same_sequence_batch_and_a_deletion_apply_together_and_keep_a_dirty_tab() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "one"),
+            ("p2", "Two", "two"),
+            ("p3", "Three", "three"),
+        ]);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+        push_started(&sub_runner, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        state.open("p2", "Two", "page", true);
+        let p1 = buffer_of(&state, "p1");
+        let p2 = state.buffer_for("p2");
+        let base1 = fake_content(&source, "p1");
+        let base2 = fake_content(&source, "p2");
+        let next1 = sub_variant(&base1, "one new", "One", 2, "batch-a");
+        let next2 = sub_variant(&base2, "two new", "Two", 2, "batch-b");
+        let mut count_only = Summary::from(&fake_content(&source, "p3"));
+        count_only.backlinks_count = Some(7);
+        push_changes(
+            &sub_runner,
+            2,
+            vec![sub_change(&next1), sub_change(&next2)],
+            vec![Summary::from(&next1), Summary::from(&next2), count_only],
+        );
+        state.pump_subscription_events();
+        assert_eq!(p1.text.get_untracked(), "one new");
+        assert_eq!(p2.text.get_untracked(), "two new");
+        assert!(!p1.dirty.get());
+        assert!(!p2.dirty.get());
+        assert_eq!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .find(|summary| summary.id == "p3")
+                .and_then(|summary| summary.backlinks_count),
+            Some(7),
+            "link-count-only summaries ride the same batch"
+        );
+
+        let draft = edit_buffer(&state, "p2", "local draft");
+        assert!(draft.dirty.get());
+        push_changes(
+            &sub_runner,
+            3,
+            vec![SubscriptionChange {
+                id: "p2".to_owned(),
+                deleted: true,
+                content: None,
+                summary: None,
+                kinds: vec!["wiki".to_owned()],
+            }],
+            Vec::new(),
+        );
+        state.pump_subscription_events();
+        assert_eq!(draft.text.get_untracked(), "local draft");
+        assert!(draft.dirty.get());
+        assert!(draft.deleted.get());
+        assert_eq!(
+            draft.save_error.get_untracked().as_deref(),
+            Some("削除されました")
+        );
+        assert!(draft.conflict.get_untracked().is_none());
+        assert!(
+            !state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == "p2"),
+            "the deleted Content leaves the list"
+        );
+        assert!(!state.titles.borrow().contains("Two"));
+        assert!(
+            state.find_tab("p2").is_some(),
+            "the open tab survives so the draft is not lost"
+        );
+        let attempts = source.save_attempts.get();
+        state.save_document("p2");
+        assert_eq!(
+            source.save_attempts.get(),
+            attempts,
+            "a deleted Content no longer autosaves"
+        );
+    }
+
+    #[test]
+    fn reset_required_discards_the_cursor_and_replays_a_fresh_snapshot() {
+        let source = FakeSource::new(&[("p1", "One", "old body")]);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+        let base = fake_content(&source, "p1");
+        let first = sub_variant(&base, "first snapshot", "One", 2, "first");
+        push_started(&sub_runner, "s1", "c1", true, 1);
+        push_snapshot_events(&sub_runner, "s1", "c1", 1, vec![first.clone()]);
+        state.pump_subscription_events();
+        let buffer = buffer_of(&state, "p1");
+        assert_eq!(buffer.text.get_untracked(), "first snapshot");
+        assert_eq!(
+            source.subscription_checkpoint("wiki"),
+            Some(SubscriptionCheckpoint {
+                subscription: "s1".to_owned(),
+                cursor: "c1".to_owned(),
+            })
+        );
+
+        sub_runner.push(SubscriptionEvent::Reset {
+            reason: "grant changed".to_owned(),
+        });
+        state.pump_subscription_events();
+        assert!(source.subscription_checkpoint("wiki").is_none());
+        assert!(state.subscription_checkpoint.borrow().is_none());
+        assert!(buffer.basis.borrow().edit_token.is_empty());
+        assert!(buffer.basis_needs_check.get());
+        assert_eq!(buffer.text.get_untracked(), "first snapshot");
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == "p1"),
+            "the old published set stays until the new snapshot ends"
+        );
+
+        let replays = sub_variant(&base, "replayed", "One", 5, "five");
+        push_started(&sub_runner, "s2", "c5", true, 5);
+        push_snapshot_events(&sub_runner, "s2", "end5", 5, vec![replays.clone()]);
+        state.pump_subscription_events();
+        assert_eq!(buffer.text.get_untracked(), "replayed");
+        assert_eq!(buffer.basis.borrow().edit_token, replays.edit_token);
+        assert_eq!(buffer.rev.get(), 5);
+        assert_eq!(
+            source.subscription_checkpoint("wiki"),
+            Some(SubscriptionCheckpoint {
+                subscription: "s2".to_owned(),
+                cursor: "end5".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn an_unsupported_subscription_falls_back_without_blocking_edits() {
+        let source = FakeSource::new(&[("p1", "One", "old")]);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+        sub_runner.push(SubscriptionEvent::Unsupported);
+        state.pump_subscription_events();
+        assert!(state.subscription_fallback.get());
+        assert!(source.subscription_checkpoint("wiki").is_none());
+
+        let buffer = edit_buffer(&state, "p1", "edited after fallback");
+        state.save_active();
+        assert!(source.save_attempts.get() > 0);
+        assert_eq!(buffer.saved_body.borrow().as_str(), "edited after fallback");
+        assert!(!buffer.dirty.get());
+        state.refresh_summaries();
+        assert_eq!(state.refresh_error.get_untracked(), None);
+    }
+
+    #[test]
+    fn a_source_without_a_subscription_transport_uses_the_fallback_from_start() {
+        let source = FakeSource::new(&[("p1", "One", "old")]);
+        let state = FolioState::new(source.clone(), true);
+        assert!(state.subscription_fallback.get());
+        let buffer = edit_buffer(&state, "p1", "still editable");
+        state.save_active();
+        assert!(source.save_attempts.get() > 0);
+        assert_eq!(buffer.saved_body.borrow().as_str(), "still editable");
     }
 }

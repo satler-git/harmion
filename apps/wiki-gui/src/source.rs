@@ -15,6 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::save_worker::SaveTransport;
+use crate::subscribe_worker::{
+    SubscribeStart, SubscriptionCallError, SubscriptionCheckpoint, SubscriptionEvent,
+    SubscriptionTransport,
+};
 
 use crate::write::{WritePlan, WriteReceipt, WriteStatus};
 use harmion_wiki_core::normalize_body;
@@ -60,7 +64,7 @@ pub(crate) fn attribute_string(
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub(crate) struct Summary {
     pub(crate) id: String,
     #[serde(rename = "type")]
@@ -301,6 +305,11 @@ pub(crate) struct CacheFile {
     /// one cache write carries both.
     #[serde(default)]
     pub(crate) frecency: Vec<FrecencyEntry>,
+    /// Subscription checkpoints keyed by `identity|condition`. They are kept
+    /// beside, but with a separate lifetime from, the offline body cache:
+    /// clearing a cursor never discards readable workspaces.
+    #[serde(default)]
+    pub(crate) subscriptions: BTreeMap<String, SubscriptionCheckpoint>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -831,6 +840,28 @@ pub(crate) trait WikiSource {
     fn save_transport(&self) -> Option<Arc<dyn SaveTransport>> {
         None
     }
+    /// A Send transport for the background subscribe/resume worker. Sources
+    /// without one use the explicit-refresh fallback.
+    fn subscription_transport(&self) -> Option<Arc<dyn SubscriptionTransport>> {
+        None
+    }
+    fn subscription_condition(&self) -> String {
+        "wiki".to_owned()
+    }
+    fn subscription_checkpoint(&self, _condition: &str) -> Option<SubscriptionCheckpoint> {
+        None
+    }
+    fn store_subscription_checkpoint(
+        &self,
+        _condition: &str,
+        _checkpoint: Option<SubscriptionCheckpoint>,
+    ) {
+    }
+    /// Poll interval for servers without subscribe/resume. `None` means the
+    /// explicit refresh action is the fallback.
+    fn subscription_fallback_interval(&self) -> Option<Duration> {
+        None
+    }
     /// Records a completed worker result on the source's cache/connection
     /// state. The result itself is applied to the buffers on the UI thread.
     fn record_save_outcome(&self, _plan: &WritePlan, _result: &Result<WriteReceipt, SourceError>) {}
@@ -865,6 +896,57 @@ pub(crate) trait WikiSource {
     fn frecency(&self) -> Vec<FrecencyEntry>;
     /// Replaces the cached palette frecency.
     fn store_frecency(&self, entries: Vec<FrecencyEntry>);
+}
+
+/// Pure subscribe/resume RPC used by the background subscription worker. It
+/// never touches the source's RefCell cache or status.
+pub(crate) struct RpcSubscriptionTransport {
+    socket: String,
+}
+
+impl RpcSubscriptionTransport {
+    pub(crate) fn new(socket: String) -> Self {
+        Self { socket }
+    }
+}
+
+impl SubscriptionTransport for RpcSubscriptionTransport {
+    fn subscribe(&self, condition: &str) -> Result<SubscribeStart, SubscriptionCallError> {
+        match rpc_detailed_at(
+            &self.socket,
+            "subscribe",
+            json!({"condition": {"kind": condition}, "snapshot": true}),
+        ) {
+            Ok(value) => serde_json::from_value(value)
+                .map_err(|error| SubscriptionCallError::Other(error.to_string())),
+            Err(failure) if failure.code == Some(404) => Err(SubscriptionCallError::Unsupported),
+            Err(failure) => Err(SubscriptionCallError::Other(failure.message)),
+        }
+    }
+
+    fn resume(
+        &self,
+        subscription: &str,
+        cursor: &str,
+        timeout_ms: u64,
+        condition: &str,
+    ) -> Result<SubscriptionEvent, SubscriptionCallError> {
+        match rpc_detailed_at(
+            &self.socket,
+            "resume",
+            json!({
+                "subscription": subscription,
+                "cursor": cursor,
+                "timeout_ms": timeout_ms,
+                "condition": {"kind": condition},
+            }),
+        ) {
+            Ok(value) => serde_json::from_value(value)
+                .map_err(|error| SubscriptionCallError::Other(error.to_string())),
+            Err(failure) if failure.code == Some(404) => Err(SubscriptionCallError::Unsupported),
+            Err(failure) => Err(SubscriptionCallError::Other(failure.message)),
+        }
+    }
 }
 
 pub(crate) struct LocalSource {
@@ -1288,6 +1370,38 @@ impl WikiSource for LocalSource {
 
     fn save_transport(&self) -> Option<Arc<dyn SaveTransport>> {
         Some(Arc::new(RpcSaveTransport::new(self.socket.clone())))
+    }
+
+    fn subscription_transport(&self) -> Option<Arc<dyn SubscriptionTransport>> {
+        Some(Arc::new(RpcSubscriptionTransport::new(self.socket.clone())))
+    }
+
+    fn subscription_checkpoint(&self, condition: &str) -> Option<SubscriptionCheckpoint> {
+        let key = format!("{}|{condition}", self.socket);
+        self.cache.borrow().subscriptions.get(&key).cloned()
+    }
+
+    fn store_subscription_checkpoint(
+        &self,
+        condition: &str,
+        checkpoint: Option<SubscriptionCheckpoint>,
+    ) {
+        let key = format!("{}|{condition}", self.socket);
+        let mut cache = self.cache.borrow_mut();
+        let changed = match checkpoint {
+            Some(checkpoint) => {
+                cache.subscriptions.insert(key, checkpoint);
+                true
+            }
+            None => cache.subscriptions.remove(&key).is_some(),
+        };
+        if changed && let Err(error) = write_cache(&cache) {
+            eprintln!("wiki-gui: subscription checkpoint write failed: {error}");
+        }
+    }
+
+    fn subscription_fallback_interval(&self) -> Option<Duration> {
+        Some(Duration::from_millis(2000))
     }
 
     fn record_save_outcome(&self, plan: &WritePlan, result: &Result<WriteReceipt, SourceError>) {

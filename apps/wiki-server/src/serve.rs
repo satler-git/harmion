@@ -1563,4 +1563,47 @@ mod tests {
         let after_echo = resume_with(&state, &subscription, &cursor, 0, None);
         assert_eq!(after_echo["type"], "heartbeat");
     }
+
+    #[test]
+    fn changes_carry_affected_link_count_summaries() {
+        let mut store = State::load(None).unwrap();
+        let first = store
+            .create_page("Link Source", String::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let second = store
+            .create_page("Link Target", String::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let first_id = first.id.clone();
+        let second_id = second.id.clone();
+        let token = store.open(&first_id).unwrap().edit_token;
+        let state = Arc::new(Mutex::new(store));
+        let (subscription, cursor, _) = subscribe(&state, "wiki", false);
+        let saved = rpc(
+            &state,
+            "save_batch",
+            json!({
+                "request_id": "f6".repeat(32),
+                "operations": [{
+                    "id": first_id,
+                    "edit_token": token,
+                    "body": format!("[[{second_id}]]\n"),
+                }],
+            }),
+        );
+        let sequence = saved["result"]["sequence"].as_u64().unwrap();
+        let event = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(event["type"], "changes");
+        assert_eq!(event["sequence"], sequence);
+        let summaries = event["summaries"].as_array().unwrap();
+        let first_summary = summaries
+            .iter()
+            .find(|summary| summary["id"] == first_id)
+            .expect("changed page summary");
+        assert_eq!(first_summary["outgoing_count"], 1);
+        let second_summary = summaries
+            .iter()
+            .find(|summary| summary["id"] == second_id)
+            .expect("backlink page summary");
+        assert_eq!(second_summary["backlinks_count"], 1);
+    }
 }

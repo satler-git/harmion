@@ -75,11 +75,21 @@ impl Change {
 struct ChangeBatch {
     sequence: u64,
     changes: Vec<Change>,
+    summaries: Vec<Summary>,
+}
+
+/// The fixed set captured by subscribe. The summaries carry the link counts
+/// and excerpts that a client needs to publish the snapshot without another
+/// read.
+pub(crate) struct SnapshotData {
+    pub(crate) items: Vec<Content>,
+    pub(crate) summaries: Vec<Summary>,
 }
 
 #[derive(Clone, Debug)]
 struct SnapshotState {
     items: Vec<Content>,
+    summaries: Vec<Summary>,
     next: usize,
     started: bool,
     base: u64,
@@ -131,10 +141,14 @@ impl SubscriptionHub {
 
     /// Appends one committed transaction. The caller supplies the store's new
     /// sequence, so a save receipt and this batch name the same write.
-    pub(crate) fn record(&self, sequence: u64, changes: Vec<Change>) {
+    pub(crate) fn record(&self, sequence: u64, changes: Vec<Change>, summaries: Vec<Summary>) {
         let mut inner = self.inner.lock().expect("subscription lock");
         inner.latest = inner.latest.max(sequence);
-        inner.log.push_back(ChangeBatch { sequence, changes });
+        inner.log.push_back(ChangeBatch {
+            sequence,
+            changes,
+            summaries,
+        });
         while inner.log.len() > MAX_LOG_BATCHES {
             inner.log.pop_front();
         }
@@ -144,7 +158,7 @@ impl SubscriptionHub {
     pub(crate) fn subscribe(
         &self,
         scope: SubscriptionScope,
-        snapshot: Option<Vec<Content>>,
+        snapshot: Option<SnapshotData>,
         sequence: u64,
     ) -> SubscribeReply {
         let mut inner = self.inner.lock().expect("subscription lock");
@@ -156,8 +170,9 @@ impl SubscriptionHub {
             id.clone(),
             Subscription {
                 scope: scope.clone(),
-                snapshot: snapshot.map(|items| SnapshotState {
-                    items,
+                snapshot: snapshot.map(|snapshot| SnapshotState {
+                    items: snapshot.items,
+                    summaries: snapshot.summaries,
                     next: 0,
                     started: false,
                     base: sequence,
@@ -233,12 +248,14 @@ impl SubscriptionHub {
                 if snapshot.next < snapshot.items.len() {
                     let end = (snapshot.next + SNAPSHOT_CHUNK).min(snapshot.items.len());
                     let items: Vec<Content> = snapshot.items[snapshot.next..end].to_vec();
+                    let summaries: Vec<Summary> = snapshot.summaries[snapshot.next..end].to_vec();
                     snapshot.next = end;
                     return serde_json::json!({
                         "type": "snapshot_chunk",
                         "subscription": subscription,
                         "cursor": cursor,
                         "items": items,
+                        "summaries": summaries,
                     });
                 }
                 let base = snapshot.base;
@@ -272,12 +289,21 @@ impl SubscriptionHub {
                     .into_iter()
                     .filter(|change| change.matches(&scope))
                     .collect();
+                // Summaries are scope-filtered by their kinds too. Link-count
+                // changes on a Content whose body did not change are included
+                // here so a client's list and link index stay current.
+                let summaries: Vec<Summary> = batch
+                    .summaries
+                    .into_iter()
+                    .filter(|summary| scope.matches_kinds(&summary.kinds))
+                    .collect();
                 return serde_json::json!({
                     "type": "changes",
                     "subscription": subscription,
                     "sequence": batch.sequence,
                     "cursor": make_cursor(&inner.epoch, &scope, generation, batch.sequence),
                     "changes": changes,
+                    "summaries": summaries,
                 });
             }
             // No change relevant to this scope was missed. Advance past

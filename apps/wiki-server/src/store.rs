@@ -23,7 +23,7 @@ use crate::model::{
     Attribute, Content, EmbedView, LinksView, OutlineView, PageInfo, Summary, TwoHopView,
     Workspace, clean_lines, excerpt, with_wiki_kind,
 };
-use crate::subscription::{SubscriptionHub, SubscriptionScope, diff_changes};
+use crate::subscription::{SnapshotData, SubscriptionHub, SubscriptionScope, diff_changes};
 use crate::transclude;
 use crate::transclude::LinkView;
 use crate::write::{
@@ -1461,14 +1461,25 @@ impl State {
             let (generation, _) = &*self.watch;
             *generation.lock().expect("watch lock")
         };
-        let items = snapshot.then(|| {
-            self.contents
+        let snapshot = snapshot.then(|| {
+            let links = LinkView::new(&self.contents);
+            let mut items = Vec::new();
+            let mut summaries = Vec::new();
+            for content in self
+                .contents
                 .values()
                 .filter(|content| scope.matches_kinds(&content.kinds))
-                .cloned()
-                .collect::<Vec<_>>()
+            {
+                let mut summary = Summary::from(content);
+                summary.outgoing_count = Some(links.outgoing(&content.id).len());
+                summary.backlinks_count = Some(links.backlinks(&content.id).len());
+                summary.thumbnail = links.thumbnail(&content.id).map(str::to_owned);
+                items.push(content.clone());
+                summaries.push(summary);
+            }
+            SnapshotData { items, summaries }
         });
-        self.hub.subscribe(scope, items, sequence)
+        self.hub.subscribe(scope, snapshot, sequence)
     }
 
     /// Applies node-originated upserts and removes as one transaction. A node
@@ -1558,6 +1569,7 @@ impl State {
             ensure_local_identities(&mut candidate);
         }
         let mut changes = diff_changes(&self.contents, &candidate);
+        let summaries = changed_summaries(&self.contents, &candidate);
         if let Backend::Json { path } = &self.backend {
             write_store(path, &candidate, &receipts, sequence).map_err(|error| {
                 RpcError::internal(format!(
@@ -1581,7 +1593,7 @@ impl State {
         let (generation, changed) = &*self.watch;
         *generation.lock().expect("watch lock") = sequence;
         changed.notify_all();
-        self.hub.record(sequence, changes);
+        self.hub.record(sequence, changes, summaries);
         Ok(value)
     }
 
@@ -2016,6 +2028,40 @@ fn write_store(
 }
 
 mod fixtures;
+/// Every Summary whose public list view changed, including Contents whose
+/// body did not change but whose link counts/title did. This is what keeps a
+/// subscriber's list and link index consistent with the store.
+fn changed_summaries(
+    before: &BTreeMap<String, Content>,
+    after: &BTreeMap<String, Content>,
+) -> Vec<Summary> {
+    let before_links = LinkView::new(before);
+    let after_links = LinkView::new(after);
+    let ids: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let summarize = |content: &Content, links: &LinkView| {
+        let mut summary = Summary::from(content);
+        summary.outgoing_count = Some(links.outgoing(&content.id).len());
+        summary.backlinks_count = Some(links.backlinks(&content.id).len());
+        summary.thumbnail = links.thumbnail(&content.id).map(str::to_owned);
+        summary
+    };
+    let mut summaries = Vec::new();
+    for id in ids {
+        let old = before
+            .get(id)
+            .map(|content| summarize(content, &before_links));
+        let new = after
+            .get(id)
+            .map(|content| summarize(content, &after_links));
+        if let Some(new) = new
+            && old.as_ref() != Some(&new)
+        {
+            summaries.push(new);
+        }
+    }
+    summaries
+}
+
 #[cfg(test)]
 mod tests;
 use fixtures::fixtures;

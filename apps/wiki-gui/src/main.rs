@@ -17,6 +17,7 @@ mod icons;
 mod neovide;
 mod save_worker;
 mod source;
+mod subscribe_worker;
 mod syntax;
 mod ui;
 mod write;

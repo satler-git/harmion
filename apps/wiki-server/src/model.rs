@@ -138,7 +138,7 @@ impl Content {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Summary {
     pub id: String,
     #[serde(rename = "type")]
