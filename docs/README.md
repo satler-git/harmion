@@ -82,6 +82,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | 文書 | 内容 |
 |---|---|
 | [2026-12-25-folio-daily-attributes-template.md](records/2026-12-25-folio-daily-attributes-template.md) | デイリー属性・テンプレート展開エンジン（FR-56・FR-58）（2026-12-25） |
+| [2026-12-25-folio-query-composition.md](records/2026-12-25-folio-query-composition.md) | `!{{ query }}` 合成ブロックのパース・評価・Live Preview（FR-57・D-36）（2026-12-25） |
 | [2026-12-25-folio-data-layer.md](records/2026-12-25-folio-data-layer.md) | Folio の保存 worker・C-8 サーバ契約・購読（W-4）（2026-12-25） |
 | [2026-12-24-folio-nested-embed-variant1-and-mock-sync.md](records/2026-12-24-folio-nested-embed-variant1-and-mock-sync.md) | ネスト埋め込み Variant 1 改の実装と正本モック・トークン・ドキュメント同期（2026-12-24） |
 | [2026-12-24-folio-interpreter-fold.md](records/2026-12-24-folio-interpreter-fold.md) | Interpreter 結果の折りたたみ対応（2026-12-24） |

@@ -114,6 +114,8 @@
 
 実装（[daily.rs](../../../crates/wiki-core/src/daily.rs)）: 変数は `today` / `yesterday` / `tomorrow` / `now` / `title` / `week`（`YYYY-Www`）/ `month`（`YYYY-MM`）/ `year`、フィルタは strftime の `%Y %m %d %H %M %S %j %a %A %b %B`・`%%` と `title|slug`。`today` / `yesterday` / `tomorrow` の既定は `%Y-%m-%d`、`now` は `%Y-%m-%d %H:%M:%S`。未知の変数は残し、不正な指定子は既定フォーマットへフォールバックする（厳格な `render_template_checked` / `validate_template` は生成を止める）。コードフェンス・インラインコード内は置換せず、`\{` はリテラル。デイリー属性は `wiki.period=daily` と `wiki.date`、テンプレート使用時は `wiki.template`（Content ID）。旧 `wiki.template=daily` は読み、属性の無い ISO タイトルページは検索の後方互換フォールバックで扱う（別日の `wiki.date` を持つページはタイトル一致でも再利用しない）。
 
+実装（[collection.rs](../../../crates/wiki-core/src/collection.rs)）: `!{{ query }}` は `kind=<kind>` と `<namespace>.<key>=<値>` の完全一致をカンマ区切り AND で評価し、Content ID 昇順・重複除去・祖先（自己・循環）除外、表示上限 100 件。本文は購読済み summaries の kind・属性だけで候補を選び、一致項目の本文は前読み時に既存バッファまたは `workspace` から読んでキャッシュする。構文エラーは `terms = None` として静かなエラー行、0件・読み込み不能・深さ4以上も静かに表示する。Desktop は結果を Variant 1 の読み取り専用項目として描き、条件行にカーソルがある間はソース編集する。一般の比較条件と `sort=` は未決のまま未実装。
+
 ## 6. 更新と保存
 
 - ページを開いたとき合成する。明示の再合成を持つ。
