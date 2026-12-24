@@ -917,7 +917,19 @@ impl State {
 
     pub fn save(&mut self, id: &str, rev: u64, body: String) -> RpcResult<Content> {
         self.ensure_writable("save")?;
-        let current = self.open(id)?;
+        let current = match self.open(id) {
+            Ok(current) => current,
+            Err(error) if error.code == 404 => {
+                return Err(RpcError::conflict("deletion conflict").with_data(json!({
+                    "type": "deletion_conflict",
+                    "deletion_conflict": true,
+                    "id": id,
+                    "provided_rev": rev,
+                    "resolution": "reload or discard the local draft; the Content was deleted",
+                })));
+            }
+            Err(error) => return Err(error),
+        };
         let body = normalize_body(&body);
         if current.rev != rev {
             let conflict = json!({
@@ -1030,7 +1042,19 @@ impl State {
         let mut replacements = Vec::with_capacity(request.operations.len());
         let mut operations = Vec::with_capacity(request.operations.len());
         for operation in &request.operations {
-            let current = self.open(&operation.id)?;
+            let current = match self.open(&operation.id) {
+                Ok(current) => current,
+                Err(error) if error.code == 404 => {
+                    return Err(RpcError::conflict("deletion conflict").with_data(json!({
+                        "type": "deletion_conflict",
+                        "deletion_conflict": true,
+                        "id": operation.id,
+                        "provided_edit_token": operation.edit_token,
+                        "resolution": "reload or discard the local draft; the Content was deleted",
+                    })));
+                }
+                Err(error) => return Err(error),
+            };
             if current.edit_token != operation.edit_token {
                 let conflict = json!({
                     "type": "revision_conflict",
@@ -1546,6 +1570,29 @@ impl State {
             }
             Ok(())
         })
+    }
+
+    /// Applies a node subscription's fixed initial snapshot for one scope as
+    /// one transaction. Contents of that scope absent from the snapshot were
+    /// deleted while the pump was not running, so they are removed together
+    /// with the upserts. Changes made on the node after the snapshot was
+    /// captured arrive as later `Changes` events.
+    pub(crate) fn apply_node_snapshot(
+        &mut self,
+        scope: &SubscriptionScope,
+        upserts: Vec<Content>,
+    ) -> RpcResult<()> {
+        let snapshot_ids: BTreeSet<&str> =
+            upserts.iter().map(|content| content.id.as_str()).collect();
+        let removes: Vec<String> = self
+            .contents
+            .iter()
+            .filter(|(id, content)| {
+                scope.matches_kinds(&content.kinds) && !snapshot_ids.contains(id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.apply_node_changes(upserts, removes)
     }
 
     pub(crate) fn ensure_writable(&self, method: &str) -> RpcResult<()> {

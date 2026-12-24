@@ -536,6 +536,9 @@ pub(crate) enum WriteFailureKind {
     Rejected,
     TokenExpired,
     Conflict,
+    /// The Content no longer exists. The save was not accepted and the local
+    /// draft must stop autosaving as a deletion conflict.
+    DeletionConflict,
 }
 
 impl SourceError {
@@ -574,6 +577,10 @@ impl SourceError {
         self.kind == WriteFailureKind::TokenExpired
     }
 
+    pub(crate) fn is_deletion_conflict(&self) -> bool {
+        self.kind == WriteFailureKind::DeletionConflict
+    }
+
     /// The error a JSON-RPC error response carries. Parsing `code` and `data`
     /// here keeps the raw payload away from the UI.
     #[cfg(test)]
@@ -581,7 +588,9 @@ impl SourceError {
         let conflict = conflict_from_error(error);
         Self {
             message: error_message(error),
-            kind: if conflict.is_some() {
+            kind: if is_deletion_conflict_error(error) {
+                WriteFailureKind::DeletionConflict
+            } else if conflict.is_some() {
                 WriteFailureKind::Conflict
             } else if error.get("code").and_then(Value::as_i64) == Some(410) {
                 WriteFailureKind::TokenExpired
@@ -604,6 +613,30 @@ impl SourceError {
 }
 
 impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Why a fresh workspace read (basis verification) failed. A JSON-RPC error
+/// from a healthy server must not flip the connection to offline; a transport
+/// failure must.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BasisFailure {
+    pub(crate) message: String,
+    pub(crate) affects_status: bool,
+}
+
+impl BasisFailure {
+    pub(crate) fn unhealthy(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            affects_status: true,
+        }
+    }
+}
+
+impl std::fmt::Display for BasisFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
@@ -675,6 +708,23 @@ fn conflict_from_error(error: &Value) -> Option<Conflict> {
     })
 }
 
+/// A save whose Content is gone. The local store answers a deletion conflict
+/// (`409` with `data.type = "deletion_conflict"`), while a node or an older
+/// server answers `404`; both mean the same thing for the draft.
+fn is_deletion_conflict_error(error: &Value) -> bool {
+    let code = error.get("code").and_then(Value::as_u64);
+    if code == Some(404) {
+        return true;
+    }
+    if code != Some(409) {
+        return false;
+    }
+    error.get("data").is_some_and(|data| {
+        data.get("deletion_conflict").and_then(Value::as_bool) == Some(true)
+            || data.get("type").and_then(Value::as_str) == Some("deletion_conflict")
+    })
+}
+
 /// Appends one known field name, dropping unknown ones and duplicates.
 fn push_conflict_field(fields: &mut Vec<ConflictField>, name: Option<&str>) {
     if let Some(field) = name.and_then(ConflictField::from_wire)
@@ -694,6 +744,8 @@ struct RpcFailure {
     affects_status: bool,
     message: String,
     conflict: Option<Conflict>,
+    /// The server answered that the Content to save no longer exists.
+    deletion_conflict: bool,
     /// The JSON-RPC error code, when the server answered with an error.
     code: Option<i64>,
 }
@@ -704,6 +756,7 @@ impl RpcFailure {
             affects_status: true,
             message: message.into(),
             conflict: None,
+            deletion_conflict: false,
             code: None,
         }
     }
@@ -713,6 +766,7 @@ impl RpcFailure {
             affects_status: false,
             message: error_message(error),
             conflict: conflict_from_error(error),
+            deletion_conflict: is_deletion_conflict_error(error),
             code: error.get("code").and_then(Value::as_i64),
         }
     }
@@ -854,7 +908,7 @@ pub(crate) trait WikiSource {
     /// Reads the current view even when the source still considers itself
     /// offline. Basis verification must not accept the offline cache as proof
     /// that a write token is current.
-    fn fresh_workspace(&self, id: &str) -> Result<Workspace, String>;
+    fn fresh_workspace(&self, id: &str) -> Result<Workspace, BasisFailure>;
     fn search(&self, query: &str) -> Result<Vec<Summary>, String>;
     /// Sends one logical write under the new save contract. A failed write
     /// whose outcome is unknown is not retried by the source; the coordinator
@@ -890,7 +944,20 @@ pub(crate) trait WikiSource {
     /// Records a completed worker result on the source's cache/connection
     /// state. The result itself is applied to the buffers on the UI thread.
     fn record_save_outcome(&self, _plan: &WritePlan, _result: &Result<WriteReceipt, SourceError>) {}
-    fn record_basis_result(&self, _id: &str, _result: &Result<Workspace, String>) {}
+    fn record_basis_result(&self, _id: &str, _result: &Result<Workspace, BasisFailure>) {}
+    /// Writes subscription-applied server state into the source's offline
+    /// cache. Called before the subscription cursor is persisted so an
+    /// offline restart cannot show older content than the cursor promises.
+    fn record_subscription_state(
+        &self,
+        _contents: &[Content],
+        _summaries: &[Summary],
+        _removed: &[String],
+    ) {
+    }
+    /// Replaces the offline cache's list with one fixed subscription snapshot
+    /// and keeps only the cached bodies the snapshot still contains.
+    fn replace_subscription_snapshot(&self, _contents: &[Content], _summaries: &[Summary]) {}
     fn create_page(&self, title: &str, body: &str) -> Result<Content, String>;
     /// Creates a page with explicit attributes (`wiki.*`, `user.*`, ...) and
     /// kinds. Sources that predate the extension fall back to a plain create.
@@ -1037,6 +1104,8 @@ pub(crate) fn send_save_plan_at(
             let has_conflict = failure.conflict.is_some();
             let kind = if failure.affects_status || failure.code.is_some_and(|code| code >= 500) {
                 WriteFailureKind::Unknown
+            } else if failure.deletion_conflict {
+                WriteFailureKind::DeletionConflict
             } else if has_conflict {
                 WriteFailureKind::Conflict
             } else if failure.code == Some(410) {
@@ -1066,10 +1135,15 @@ pub(crate) fn send_save_plan_at(
     Ok(receipt)
 }
 
-fn fetch_workspace_at(socket: &str, id: &str) -> Result<Workspace, String> {
-    let value = rpc_detailed_at(socket, "workspace", json!({ "id": id }))
-        .map_err(|failure| failure.message)?;
-    serde_json::from_value(value).map_err(|error| format!("workspace の解釈に失敗: {error}"))
+fn fetch_workspace_at(socket: &str, id: &str) -> Result<Workspace, BasisFailure> {
+    let value = rpc_detailed_at(socket, "workspace", json!({ "id": id })).map_err(|failure| {
+        BasisFailure {
+            message: failure.message,
+            affects_status: failure.affects_status,
+        }
+    })?;
+    serde_json::from_value(value)
+        .map_err(|error| BasisFailure::unhealthy(format!("workspace の解釈に失敗: {error}")))
 }
 
 /// Send-capable transport for the production save worker.
@@ -1088,7 +1162,7 @@ impl SaveTransport for RpcSaveTransport {
         send_save_plan_at(&self.socket, plan)
     }
 
-    fn fresh_workspace(&self, id: &str) -> Result<Workspace, String> {
+    fn fresh_workspace(&self, id: &str) -> Result<Workspace, BasisFailure> {
         fetch_workspace_at(&self.socket, id)
     }
 }
@@ -1307,6 +1381,102 @@ impl LocalSource {
     }
 }
 
+/// Upserts one Summary into the cached list, keeping link counts the incoming
+/// value omitted. Returns whether the list changed.
+fn upsert_cached_summary(summaries: &mut Vec<Summary>, incoming: &Summary) -> bool {
+    if let Some(existing) = summaries
+        .iter_mut()
+        .find(|summary| summary.id == incoming.id)
+    {
+        let mut next = incoming.clone();
+        if next.outgoing_count.is_none() {
+            next.outgoing_count = existing.outgoing_count;
+        }
+        if next.backlinks_count.is_none() {
+            next.backlinks_count = existing.backlinks_count;
+        }
+        if next.thumbnail.is_none() {
+            next.thumbnail = existing.thumbnail.clone();
+        }
+        if *existing == next {
+            return false;
+        }
+        *existing = next;
+        true
+    } else {
+        summaries.insert(0, incoming.clone());
+        true
+    }
+}
+
+/// Applies one subscription batch to the offline cache. Cached bodies are
+/// updated for Contents that already have a workspace; a Content never read
+/// keeps no body cache. Returns whether the cache changed.
+fn apply_subscription_cache(
+    cache: &mut CacheFile,
+    contents: &[Content],
+    summaries: &[Summary],
+    removed: &[String],
+) -> bool {
+    let mut changed = false;
+    for content in contents {
+        if let Some(workspace) = cache.workspaces.get_mut(&content.id) {
+            workspace.page = content.clone();
+            changed = true;
+        }
+    }
+    for summary in summaries {
+        changed |= upsert_cached_summary(&mut cache.summaries, summary);
+    }
+    for id in removed {
+        changed |= cache.workspaces.remove(id).is_some();
+        let before = cache.summaries.len();
+        cache.summaries.retain(|summary| summary.id != *id);
+        changed |= before != cache.summaries.len();
+    }
+    changed
+}
+
+/// Replaces the cached list with a fixed subscription snapshot. Cached bodies
+/// outside the snapshot (deleted or no longer in the scope) are dropped.
+fn replace_subscription_snapshot_cache(
+    cache: &mut CacheFile,
+    contents: &[Content],
+    summaries: &[Summary],
+) -> bool {
+    let by_id: BTreeMap<&str, &Content> = contents
+        .iter()
+        .map(|content| (content.id.as_str(), content))
+        .collect();
+    cache.workspaces.retain(|id, workspace| {
+        if let Some(content) = by_id.get(id.as_str()) {
+            workspace.page = (*content).clone();
+            true
+        } else {
+            false
+        }
+    });
+    let old = std::mem::take(&mut cache.summaries);
+    let mut next = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        let mut item = summary.clone();
+        if let Some(previous) = old.iter().find(|previous| previous.id == item.id) {
+            if item.outgoing_count.is_none() {
+                item.outgoing_count = previous.outgoing_count;
+            }
+            if item.backlinks_count.is_none() {
+                item.backlinks_count = previous.backlinks_count;
+            }
+            if item.thumbnail.is_none() {
+                item.thumbnail = previous.thumbnail.clone();
+            }
+        }
+        next.push(item);
+    }
+    cache.summaries = next;
+    true
+}
+
 impl WikiSource for LocalSource {
     fn status(&self) -> Source {
         self.status.get()
@@ -1346,7 +1516,7 @@ impl WikiSource for LocalSource {
         }
     }
 
-    fn fresh_workspace(&self, id: &str) -> Result<Workspace, String> {
+    fn fresh_workspace(&self, id: &str) -> Result<Workspace, BasisFailure> {
         let result = fetch_workspace_at(&self.socket, id);
         self.record_basis_result(id, &result);
         result
@@ -1451,7 +1621,7 @@ impl WikiSource for LocalSource {
         }
     }
 
-    fn record_basis_result(&self, id: &str, result: &Result<Workspace, String>) {
+    fn record_basis_result(&self, id: &str, result: &Result<Workspace, BasisFailure>) {
         match result {
             Ok(workspace) => {
                 self.mark_connected();
@@ -1466,7 +1636,35 @@ impl WikiSource for LocalSource {
                     eprintln!("wiki-gui: cache write failed: {error}");
                 }
             }
-            Err(error) => self.note_failure(error),
+            Err(error) if error.affects_status => self.note_failure(&error.message),
+            Err(error) => {
+                // The server answered with an error (for example 404 for a
+                // Content that was deleted). The connection is healthy.
+                self.mark_connected();
+                eprintln!("wiki-gui: basis read failed: {}", error.message);
+            }
+        }
+    }
+
+    fn record_subscription_state(
+        &self,
+        contents: &[Content],
+        summaries: &[Summary],
+        removed: &[String],
+    ) {
+        let mut cache = self.cache.borrow_mut();
+        let changed = apply_subscription_cache(&mut cache, contents, summaries, removed);
+        if changed && let Err(error) = write_cache(&cache) {
+            eprintln!("wiki-gui: subscription cache write failed: {error}");
+        }
+    }
+
+    fn replace_subscription_snapshot(&self, contents: &[Content], summaries: &[Summary]) {
+        let mut cache = self.cache.borrow_mut();
+        if replace_subscription_snapshot_cache(&mut cache, contents, summaries)
+            && let Err(error) = write_cache(&cache)
+        {
+            eprintln!("wiki-gui: subscription cache write failed: {error}");
         }
     }
 
@@ -1997,6 +2195,64 @@ mod tests {
         (socket, handle)
     }
 
+    fn mock_error_server(
+        name: &str,
+        code: i64,
+        message: &str,
+    ) -> (String, std::thread::JoinHandle<Value>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let path =
+            std::env::temp_dir().join(format!("wiki-gui-error-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        let socket = path.to_string_lossy().into_owned();
+        let message = message.to_owned();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone stream"))
+                .read_line(&mut line)
+                .expect("read request");
+            let request: Value = serde_json::from_str(&line).expect("request json");
+            let response = json!({"id": 1, "error": {"code": code, "message": message}});
+            let mut bytes = serde_json::to_vec(&response).expect("response serializes");
+            bytes.push(b'\n');
+            stream.write_all(&bytes).expect("write response");
+            request
+        });
+        (socket, handle)
+    }
+
+    #[test]
+    fn a_workspace_server_error_does_not_mark_the_source_offline() {
+        let (socket, handle) = mock_error_server("missing-workspace", 404, "not found");
+        let source = test_local_source(&socket);
+        let error = source
+            .fresh_workspace("missing")
+            .expect_err("404 workspace");
+        assert_eq!(error.message, "not found");
+        assert!(
+            !error.affects_status,
+            "a JSON-RPC error from a healthy server is not a connection failure"
+        );
+        assert_eq!(
+            source.status.get(),
+            Source::Server,
+            "a server error keeps the connection healthy"
+        );
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+
+        let source = test_local_source("/nonexistent/wiki-audit-basis.sock");
+        let error = source
+            .fresh_workspace("p1")
+            .expect_err("a missing socket is a transport failure");
+        assert!(error.affects_status);
+        assert_ne!(source.status.get(), Source::Server);
+    }
+
     #[test]
     fn save_plan_uses_the_new_contract_and_parses_the_receipt() {
         let request_id = "11".repeat(32);
@@ -2146,5 +2402,96 @@ mod tests {
             attachment_binding("att-1", b"bytes"),
             attachment_binding("att-1", b"bytes")
         );
+    }
+
+    fn cached_workspace(content: &Content) -> Workspace {
+        serde_json::from_value(json!({"page": content})).expect("workspace")
+    }
+
+    #[test]
+    fn subscription_state_is_written_to_the_offline_cache() {
+        let old: Content = serde_json::from_value(json!({
+            "id": "p1",
+            "type": "page",
+            "title": "Old",
+            "body": "old\n",
+            "rev": 1,
+            "edit_token": "t1",
+        }))
+        .expect("content");
+        let mut cache = CacheFile::default();
+        cache.summaries.push(Summary::from(&old));
+        cache
+            .workspaces
+            .insert("p1".to_owned(), cached_workspace(&old));
+
+        let fresh: Content = serde_json::from_value(json!({
+            "id": "p1",
+            "type": "page",
+            "title": "Fresh",
+            "body": "fresh\n",
+            "rev": 2,
+            "edit_token": "t2",
+        }))
+        .expect("content");
+        assert!(apply_subscription_cache(
+            &mut cache,
+            std::slice::from_ref(&fresh),
+            &[Summary::from(&fresh)],
+            &[],
+        ));
+        assert_eq!(cache.workspaces["p1"].page.body, "fresh\n");
+        let summary = cache
+            .summaries
+            .iter()
+            .find(|summary| summary.id == "p1")
+            .expect("summary");
+        assert_eq!(summary.title, "Fresh");
+        assert_eq!(summary.rev, 2);
+
+        assert!(apply_subscription_cache(
+            &mut cache,
+            &[],
+            &[],
+            &["p1".to_owned()],
+        ));
+        assert!(!cache.workspaces.contains_key("p1"));
+        assert!(cache.summaries.iter().all(|summary| summary.id != "p1"));
+
+        let second: Content = serde_json::from_value(json!({
+            "id": "p2",
+            "type": "page",
+            "title": "Second",
+            "body": "second\n",
+            "rev": 1,
+            "edit_token": "t3",
+        }))
+        .expect("content");
+        cache
+            .workspaces
+            .insert("p2".to_owned(), cached_workspace(&second));
+        cache.summaries.push(Summary::from(&second));
+        cache
+            .workspaces
+            .insert("p1".to_owned(), cached_workspace(&fresh));
+        cache.summaries.push(Summary::from(&fresh));
+        let snapshot: Content = serde_json::from_value(json!({
+            "id": "p1",
+            "type": "page",
+            "title": "Snapshot",
+            "body": "snapshot\n",
+            "rev": 3,
+            "edit_token": "t4",
+        }))
+        .expect("content");
+        assert!(replace_subscription_snapshot_cache(
+            &mut cache,
+            std::slice::from_ref(&snapshot),
+            &[Summary::from(&snapshot)],
+        ));
+        assert_eq!(cache.workspaces.len(), 1);
+        assert_eq!(cache.workspaces["p1"].page.body, "snapshot\n");
+        assert_eq!(cache.summaries.len(), 1);
+        assert_eq!(cache.summaries[0].title, "Snapshot");
     }
 }

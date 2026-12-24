@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -16,6 +16,13 @@ use crate::model::{Content, Summary};
 const MAX_LOG_BATCHES: usize = 512;
 const SNAPSHOT_CHUNK: usize = 32;
 const DEFAULT_KIND: &str = "wiki";
+/// Upper bound for live subscriptions. A client that dies without resuming
+/// leaves its subscription (including an unfinished snapshot) behind.
+const MAX_SUBSCRIPTIONS: usize = 256;
+/// A subscription that has not been resumed for this long is forgotten. A
+/// long-lived client resumes far more often; the bound only reclaims abandoned
+/// state and is deliberately generous.
+const SUBSCRIPTION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SubscriptionScope {
@@ -99,6 +106,7 @@ struct SnapshotState {
 struct Subscription {
     scope: SubscriptionScope,
     snapshot: Option<SnapshotState>,
+    last_used: Instant,
 }
 
 struct Inner {
@@ -110,6 +118,30 @@ struct Inner {
     /// Grant/reset generation per scope. A node reset increments this, so even
     /// a cursor presented with a freshly issued subscription is reset.
     scope_generations: BTreeMap<String, u64>,
+}
+
+impl Inner {
+    /// Drops subscriptions whose client stopped resuming and then the oldest
+    /// ones until the map fits. A dropped subscription answers the next
+    /// `resume` with `reset_required`, like every other unknown subscription.
+    fn prune_subscriptions(&mut self, now: Instant) {
+        self.subscriptions.retain(|_, subscription| {
+            now.saturating_duration_since(subscription.last_used) < SUBSCRIPTION_IDLE_TTL
+        });
+        while self.subscriptions.len() > MAX_SUBSCRIPTIONS {
+            let oldest = self
+                .subscriptions
+                .iter()
+                .min_by_key(|(_, subscription)| subscription.last_used)
+                .map(|(id, _)| id.clone());
+            match oldest {
+                Some(id) => {
+                    self.subscriptions.remove(&id);
+                }
+                None => break,
+            }
+        }
+    }
 }
 
 pub(crate) struct SubscriptionHub {
@@ -162,6 +194,8 @@ impl SubscriptionHub {
         sequence: u64,
     ) -> SubscribeReply {
         let mut inner = self.inner.lock().expect("subscription lock");
+        let now = Instant::now();
+        inner.prune_subscriptions(now);
         let id = crate::store::new_content_id();
         let snapshot_required = snapshot.is_some();
         let generation = *inner.scope_generations.get(&scope.key()).unwrap_or(&0);
@@ -177,8 +211,10 @@ impl SubscriptionHub {
                     started: false,
                     base: sequence,
                 }),
+                last_used: now,
             },
         );
+        inner.prune_subscriptions(now);
         SubscribeReply {
             cursor: make_cursor(&inner.epoch, &scope, generation, sequence),
             subscription: id,
@@ -196,6 +232,11 @@ impl SubscriptionHub {
     ) -> serde_json::Value {
         let timeout = Duration::from_millis(timeout_ms);
         let mut inner = self.inner.lock().expect("subscription lock");
+        let now = Instant::now();
+        inner.prune_subscriptions(now);
+        if let Some(state) = inner.subscriptions.get_mut(subscription) {
+            state.last_used = now;
+        }
         let parsed = match parse_cursor(cursor) {
             Some(parsed) => parsed,
             None => return reset("invalid_cursor"),
@@ -280,7 +321,11 @@ impl SubscriptionHub {
                 .iter()
                 .find(|batch| {
                     batch.sequence > sequence
-                        && batch.changes.iter().any(|change| change.matches(&scope))
+                        && (batch.changes.iter().any(|change| change.matches(&scope))
+                            || batch
+                                .summaries
+                                .iter()
+                                .any(|summary| scope.matches_kinds(&summary.kinds)))
                 })
                 .cloned()
             {
@@ -356,7 +401,7 @@ impl SubscriptionHub {
 
 fn change_log_covers(inner: &Inner, sequence: u64) -> bool {
     match inner.log.front() {
-        Some(oldest) => sequence + 1 >= oldest.sequence,
+        Some(oldest) => sequence.saturating_add(1) >= oldest.sequence,
         None => sequence >= inner.latest,
     }
 }
@@ -426,4 +471,49 @@ pub(crate) fn diff_changes(
         }
     }
     changes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wiki_scope() -> SubscriptionScope {
+        SubscriptionScope {
+            kind: Some("wiki".to_owned()),
+        }
+    }
+
+    #[test]
+    fn an_idle_subscription_is_pruned_and_its_resume_requires_a_reset() {
+        let hub = SubscriptionHub::new(0);
+        let subscription = hub.subscribe(wiki_scope(), None, 0);
+        let future = Instant::now() + SUBSCRIPTION_IDLE_TTL + Duration::from_secs(1);
+        {
+            let mut inner = hub.inner.lock().expect("subscription lock");
+            inner.prune_subscriptions(future);
+            assert!(
+                !inner.subscriptions.contains_key(&subscription.subscription),
+                "an idle subscription is forgotten"
+            );
+        }
+        let reset = hub.resume(&subscription.subscription, &subscription.cursor, 0, None);
+        assert_eq!(reset["type"], "reset_required");
+    }
+
+    #[test]
+    fn the_subscription_map_is_capped_and_keeps_the_newest_entries() {
+        let hub = SubscriptionHub::new(0);
+        for _ in 0..(MAX_SUBSCRIPTIONS + 10) {
+            let _ = hub.subscribe(wiki_scope(), None, 0);
+        }
+        let inner = hub.inner.lock().expect("subscription lock");
+        assert_eq!(inner.subscriptions.len(), MAX_SUBSCRIPTIONS);
+    }
+
+    #[test]
+    fn a_maximum_cursor_sequence_does_not_overflow_the_log_coverage_check() {
+        let hub = SubscriptionHub::new(u64::MAX);
+        let inner = hub.inner.lock().expect("subscription lock");
+        assert!(change_log_covers(&inner, u64::MAX));
+    }
 }

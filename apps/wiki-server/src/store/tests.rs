@@ -1392,6 +1392,32 @@ fn batch_save_is_atomic_and_replays_its_receipt() {
 }
 
 #[test]
+fn a_save_to_a_deleted_content_reports_a_deletion_conflict() {
+    let mut state = sample_state();
+    let old_token = state.open("p-test").unwrap().edit_token;
+    state.delete("p-test").unwrap();
+
+    let request = BatchSaveRequest {
+        request_id: request_hex(8),
+        operations: vec![crate::write::SaveOperation {
+            id: "p-test".to_owned(),
+            edit_token: old_token,
+            body: "after delete\n".to_owned(),
+        }],
+    };
+    let error = state.save_batch(request).unwrap_err();
+    assert_eq!(error.code, 409);
+    let data = error.data.expect("deletion conflict data");
+    assert_eq!(data["type"], "deletion_conflict");
+    assert_eq!(data["deletion_conflict"], true);
+    assert_eq!(data["id"], "p-test");
+
+    let error = state.save("p-test", 1, "legacy\n".to_owned()).unwrap_err();
+    assert_eq!(error.code, 409);
+    assert_eq!(error.data.unwrap()["type"], "deletion_conflict");
+}
+
+#[test]
 fn a_stale_token_in_a_batch_rejects_every_operation() {
     let mut state = sample_state();
     let second = state

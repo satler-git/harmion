@@ -19,7 +19,10 @@ use crate::write::{WritePlan, WriteReceipt};
 /// A blocking save transport that is safe to call from a worker thread.
 pub(crate) trait SaveTransport: Send + Sync {
     fn save_plan(&self, plan: &WritePlan) -> Result<WriteReceipt, SourceError>;
-    fn fresh_workspace(&self, id: &str) -> Result<crate::source::Workspace, String>;
+    fn fresh_workspace(
+        &self,
+        id: &str,
+    ) -> Result<crate::source::Workspace, crate::source::BasisFailure>;
 }
 
 pub(crate) enum SaveRequest {
@@ -42,7 +45,7 @@ pub(crate) enum SaveEvent {
     Basis {
         id: String,
         check_id: u64,
-        result: Box<Result<crate::source::Workspace, String>>,
+        result: Box<Result<crate::source::Workspace, crate::source::BasisFailure>>,
     },
 }
 
@@ -229,8 +232,11 @@ mod tests {
             receiver.recv().expect("response")
         }
 
-        fn fresh_workspace(&self, _id: &str) -> Result<crate::source::Workspace, String> {
-            Err("not used".to_owned())
+        fn fresh_workspace(
+            &self,
+            _id: &str,
+        ) -> Result<crate::source::Workspace, crate::source::BasisFailure> {
+            Err(crate::source::BasisFailure::unhealthy("not used"))
         }
     }
 
