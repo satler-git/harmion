@@ -280,7 +280,11 @@ impl SubscriptionHub {
                 .iter()
                 .find(|batch| {
                     batch.sequence > sequence
-                        && batch.changes.iter().any(|change| change.matches(&scope))
+                        && (batch.changes.iter().any(|change| change.matches(&scope))
+                            || batch
+                                .summaries
+                                .iter()
+                                .any(|summary| scope.matches_kinds(&summary.kinds)))
                 })
                 .cloned()
             {

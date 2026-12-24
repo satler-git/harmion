@@ -1165,6 +1165,60 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_only_in_scope_update_is_delivered_without_an_in_scope_change() {
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let (wiki_id, wiki_token) = {
+            let mut state = state.lock().unwrap();
+            let page = state
+                .create_page("Wiki Only", String::new(), vec![], vec![])
+                .unwrap();
+            (page.id, page.edit_token)
+        };
+        let ledger_id = {
+            let mut state = state.lock().unwrap();
+            state
+                .create_snippet(
+                    "Ledger Target",
+                    "x\n".to_owned(),
+                    None,
+                    None,
+                    vec!["ledger".to_owned()],
+                )
+                .unwrap()
+                .id
+        };
+        let (subscription, cursor, _) = subscribe(&state, "ledger", false);
+        let saved = rpc(
+            &state,
+            "save_batch",
+            json!({
+                "request_id": "e5".repeat(32),
+                "operations": [{
+                    "id": wiki_id,
+                    "edit_token": wiki_token,
+                    "body": format!("[[id:{ledger_id}]]\n"),
+                }],
+            }),
+        );
+        let sequence = saved["result"]["sequence"].as_u64().unwrap();
+
+        let event = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(event["type"], "changes", "summary update: {event}");
+        assert_eq!(event["sequence"], sequence);
+        assert!(
+            event["changes"].as_array().unwrap().is_empty(),
+            "the changed page is outside the ledger scope"
+        );
+        let summary = event["summaries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|summary| summary["id"] == ledger_id)
+            .expect("the ledger page's backlink count changed");
+        assert_eq!(summary["backlinks_count"], 1);
+    }
+
+    #[test]
     fn stale_scoped_and_restarted_cursors_require_a_reset() {
         let state = Arc::new(Mutex::new(State::load(None).unwrap()));
         let pages = page_ids(&state, 1);
