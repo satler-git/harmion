@@ -81,6 +81,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-24-folio-palette-home-and-calendar-mocks.md](records/2026-12-24-folio-palette-home-and-calendar-mocks.md) | `Ctrl+K` ホームコマンド、ネスト埋め込み Variant 1 改、カレンダー今日/選択/ドット分離3案（2026-12-24） |
 | [2026-12-24-folio-tab-close-and-nested-variants.md](records/2026-12-24-folio-tab-close-and-nested-variants.md) | タブ閉じる右端揃え、カレンダードット仕様確認、ネスト埋め込み背景なし＋左ブラケット Variant 1/2（2026-12-24） |
 | [2026-12-24-folio-desktop-lucide-embeds.md](records/2026-12-24-folio-desktop-lucide-embeds.md) | Lucide 移行、カレンダー復帰ボタン、pending/未解決埋め込みの確定とネスト再検討（2026-12-24） |
 | [2026-12-24-folio-desktop-ui-feedback-2.md](records/2026-12-24-folio-desktop-ui-feedback-2.md) | 実UIフィードバック第2弾の調査と修正、Elyx 叩き台（2026-12-24） |

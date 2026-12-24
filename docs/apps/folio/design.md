@@ -60,7 +60,7 @@
 実装メモ（2026-12-23、モック寄せ。コミット 86cfa48・df9a5fe・71ae80c・e4f56b2）:
 
 - 上端の予約を 42px に統一し、editor / home / links / calendar / palette / attachments の全画面で同じにした。タブは高さ 36px、タイトル 13px SemiBold、最小 100px・最大 180px。非アクティブの `×` はホバー時のみ（アクティブは常時）。戻る/進む/`+` は 36×36px で、`+` はタブ列の直後に置く。
-- アイコンは **Lucide** に差し替えた（2026-12-24）。`apps/wiki-gui/assets/lucide.ttf`（lucide-static 1.96.0 の公式 TTF、ISC。`assets/lucide-LICENSE.txt` を同梱）を1つの共有フォント family `lucide-local` として登録し、`apps/wiki-gui/src/icons.rs` が使うグリフ（43個＋カレンダー復帰用 `LocateFixed` の計44個）のコードポイントを定義する。`icon(icons::...)` が `text(symbol.ch)` で描く方式は従来と同じで、SVG パスではない。`anti-webui-symbols-outlined` は wiki-gui の依存から外した。画面の記号はすべて `icon(icons::...)` で、テキスト文字/絵文字の記号は使わない（`#` の見出しマーカー、折りたたみの「 …」、区切りの「·」「—」は文字）。主な対応は 閉じる=`X`、追加=`Plus`、戻る/進む=`ArrowLeft/ArrowRight`、警告=`TriangleAlert`、チェック=`Check`、メニュー=`Ellipsis`、開く=`ExternalLink`、コピー=`Copy`、カレンダー=`Calendar`、カレンダー復帰=`LocateFixed`、検索=`Search`、設定=`Settings`、並び替え=`ArrowUpDown`、削除=`Trash2`、画像=`Image`、再読み込み=`RefreshCw`、リンク解除=`Unlink`。モックの `typeScale.tab` も 13 に揃えた。
+- アイコンは **Lucide** に差し替えた（2026-12-24）。`apps/wiki-gui/assets/lucide.ttf`（lucide-static 1.96.0 の公式 TTF、ISC。`assets/lucide-LICENSE.txt` を同梱）を1つの共有フォント family `lucide-local` として登録し、`apps/wiki-gui/src/icons.rs` が使うグリフ（43個＋カレンダー復帰用 `LocateFixed`・ホーム用 `House` の計45個）のコードポイントを定義する。`icon(icons::...)` が `text(symbol.ch)` で描く方式は従来と同じで、SVG パスではない。`anti-webui-symbols-outlined` は wiki-gui の依存から外した。画面の記号はすべて `icon(icons::...)` で、テキスト文字/絵文字の記号は使わない（`#` の見出しマーカー、折りたたみの「 …」、区切りの「·」「—」は文字）。主な対応は 閉じる=`X`、追加=`Plus`、戻る/進む=`ArrowLeft/ArrowRight`、警告=`TriangleAlert`、チェック=`Check`、メニュー=`Ellipsis`、開く=`ExternalLink`、コピー=`Copy`、カレンダー=`Calendar`、カレンダー復帰=`LocateFixed`、検索=`Search`、設定=`Settings`、ホーム=`House`、並び替え=`ArrowUpDown`、削除=`Trash2`、画像=`Image`、再読み込み=`RefreshCw`、リンク解除=`Unlink`。モックの `typeScale.tab` も 13 に揃えた。
 - 詳細と残制限は [記録](../../records/2026-12-23-folio-desktop-mock-audit.md)。
 
 ## 4. 画面骨格
@@ -186,6 +186,7 @@
 - 空入力のときは **Frecency 順**（頻度×直近、現在のページに依存しない）。末尾に**日付タイトルのデイリー行**（例 `2026-12-21`）と `Ctrl+D` を置く。
 - 作成の行（`『X』を作る`、`Ctrl+Enter`）は、**入力語と完全一致するページが無いときだけ**出す。
 - **設定は常時表示しない**。「設定」と検索したときだけコマンドとして現れる。
+- **ホームも常時表示しない**。空入力では出さず、`ホーム` または `home`（大小文字区別なし）と検索したときだけ、`Ctrl+T` のショートカットヒント付きコマンド行として現れる。選ぶと一時ホーム（カードグリッド一覧）を開く。設定と同じく、同じ語の完全一致ページがあってもコマンド行を出し、作成行は抑制する。
 - 見出しジャンプ: `#` を入力する（または `Ctrl+Shift+O`）と現在のページの見出しが候補に出て、選ぶとその見出しへ移動する。**常設の目次を置かない代わり**の移動手段である。
 - 検索結果の専用画面は作らない。このパネル内で完結させる。
 
@@ -194,6 +195,7 @@
 - 空入力の Frecency は上位20件までに制限する。今日のページがその一覧に含まれるときは、重複を避けるため末尾のデイリー行を出さない（[記録](../../records/2026-12-22-folio-desktop-home-links-palette.md)）。
 - デイリー行と `Ctrl+D` が作るページは、Desktop のローカルサーバの `create_page` が属性を取れないため、ISO 日付タイトルと `# YYYY-MM-DD\n\n` の本文だけの暫定。`wiki.period` / `wiki.date` / `wiki.template` とテンプレート生成は未実装で、既存デイリーも ISO タイトル一致で探す（[daily-note.md](daily-note.md) §8 Must / FR-56 との乖離）。
 - 「設定」コマンドは、タイトル「設定」のページを開く／作る暫定（Desktop に設定画面が無いため）。
+- 「ホーム」コマンドは `Ctrl+T` と同じ一時ホームを開く。検索語が `ホーム` / `home` のときだけコマンド行（アイコン `HOUSE`、ヒント `Ctrl+T`）を出し、検索結果・作成行は設定と同じ規則で扱う。パレット内で `Ctrl+T` を押してもホームを開く。
 - 検索入力欄（高さ56px）と候補リストの間に 1px `hairline-strong` の区切り線を引く。選択行は枠線を付けず面の明度差だけで示す（選択=`surface-hover`、非選択は透明、非選択 hover も `surface-hover`）。
 - 見出しジャンプ時は入力欄左のアイコンを `#`（等幅 `accent`）にし、候補行の先頭に等幅10px `text-faint` の `H1` / `H2` … のレベル手がかりを添える。入れ子見出しのインデントは 28px。
 
@@ -343,20 +345,20 @@ elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tm
 - カレンダー: ヘッダを `‹` / 月ラベル（最小112px・中央寄せ）/ `›` のバランスにし、右上の復帰ボタンは時計アイコンではなくテキスト「今日」。今日のセルは数字の行高を 1.0・ドットとの間隔 3px にして下端の詰まりを解消。週数はその月に必要な 5/6 行だけを描き、パネル高も 316px/362px に伸縮する。5週の月に6行目を出さない。
 - ダイアログ/ライトボックス: 同名リンク選択は選択行の `accent` 枠を外して面の明度差（`surface-hover`、非選択は `surface`、hover は `surface-raised`）に。削除確認のキャンセルは枠線をやめ `surface` 面に。ライトボックスの閉じるボタンを `right:24 / top:40` へ移し、スクリムを `SCRIM_LIGHTBOX`（alpha ≈0.99）にして背面画像の透けを抑える。
 - インスペクタ: 更新/作成はアイコンをやめテキストのみ。`user.*` は read-only の素の行（箱なし）。日時は `PageInfo.created_at`/`updated_at`（UTCマイクロ秒）をローカル `YYYY-MM-DD HH:MM` に統一し、旧データは日付/ラベル文字列へフォールバック。wiki-server `Content.created_at` を追加し、`PageInfo` に両 timestamp を追加。
-- 確認: フォントは IBM Plex Sans JP Regular/SemiBold と Monaspace Argon Regular が同梱実ファイルから解決し、フォールバック・合成 bold なし。raw ソースペインは `--line-look-proof` の撮影用ハーネスのみで本番シェルには出ない。埋め込みの折りたたみにアニメーションは無い。長文カードのフェードは既存のオーバーフロー時のみ・下端26pxで自然に収まることを確認。C の叩き台は `drafts/` に置いた（未解決の non-Interpreter は Option C、pending 添付は Option B を採用。ネスト埋め込みは背景を塗らず左 `[` ブラケットだけで示す Variant 1/2 を `drafts/nested-embed-drafts.elyx` に再作成し、未実装の叩き台として残す）。
+- 確認: フォントは IBM Plex Sans JP Regular/SemiBold と Monaspace Argon Regular が同梱実ファイルから解決し、フォールバック・合成 bold なし。raw ソースペインは `--line-look-proof` の撮影用ハーネスのみで本番シェルには出ない。埋め込みの折りたたみにアニメーションは無い。長文カードのフェードは既存のオーバーフロー時のみ・下端26pxで自然に収まることを確認。C の叩き台は `drafts/` に置いた（未解決の non-Interpreter は Option C、pending 添付は Option B を採用。ネスト埋め込みは字下げなし・背景なしで左 `[` ブラケットだけを示す Variant 1 改を `drafts/nested-embed-variant1-revised.elyx`、カレンダーの今日/選択/ドット分離3案を `drafts/calendar-today-indicators.elyx` に置き、未実装の叩き台として残す）。
 
 ### 2026-12-24 実UIフィードバック第3弾（Lucide移行・カレンダー復帰・pending/未解決の確定）
 
 2026-12-24 の依頼による変更。正本モックの `attachments.elyx`（attachmentPending）と `embed.elyx`（stateUnavailable）は更新済み。旧ドラフト `pending-unresolved-drafts.elyx` と旧ネスト A/B ドラフトは整理した。
 
-- アイコン: Material Symbols Outlined から **Lucide** へ全面移行。`lucide.ttf` を同梱し、`icon()` の描画方式（`text(symbol.ch)`、専用フォント family、SVG なし）は維持。全44グリフを `apps/wiki-gui/src/icons.rs` に集約。ライセンスは ISC（`assets/lucide-LICENSE.txt`）。wiki-gui の `anti-webui-symbols-outlined` 依存を削除。将来アイコン追加時も同じ TTF のコードポイントを `icons.rs` に足す。
+- アイコン: Material Symbols Outlined から **Lucide** へ全面移行。`lucide.ttf` を同梱し、`icon()` の描画方式（`text(symbol.ch)`、専用フォント family、SVG なし）は維持。現在45グリフを `apps/wiki-gui/src/icons.rs` に集約。ライセンスは ISC（`assets/lucide-LICENSE.txt`）。wiki-gui の `anti-webui-symbols-outlined` 依存を削除。将来アイコン追加時も同じ TTF のコードポイントを `icons.rs` に足す。
 - カレンダーの「今日に戻る」: テキスト「今日」を廃止し、`LocateFixed` アイコンの28pxボタンに戻す。**今月表示中は非表示**にし、前月/翌月へ移動したときだけ右上に出す。押すと今月へ戻り再び非表示になる。ヘッダの `‹ 月 ›` バランスと週数可変（5/6行、316/362px）は維持。
 - カレンダーの日付ドット: 非選択・非今日の日では「タイトルが ISO 日付（`YYYY-MM-DD`）と一致するページが存在する日」だけ `text-faint` の淡いドットを出す。今日または選択日は、デイリーページの有無にかかわらず `accent` のドットを出し（選択日は `accent-quiet` 背景・`accent` 数字・SemiBold も付く）、今日/選択の目印を兼ねる。月移動（前月/翌月）は対象月1日を選択にし、開き直しは今日へ戻す。
 - pending 添付: **Option B**（高さ48pxの一行、上記§5.4）。旧120pxの空箱は廃止。正本モック `attachments.elyx` も更新。
 - 未解決/参照不可の非 Interpreter 埋め込み: **Option C**（キャップなし36pxの1行、`LINK_OFF`＋対象名＋`⋯`、警告色/開くアイコンなし、上記§5.3）。`embed.elyx` も更新。Interpreter の未解決プレースホルダ（「参照不可」）は対象外で従来どおり。
 - pending→画像差し替え時のスクロールアンカー補正（上記§5.4）を実装し、画像上端がビューポート上端より上なら高さ増分をスクロールに加える。画像が画面内なら何もしない。
 - 折りたたみシェブロンの背景は開閉状態で変えず、通常透明・ホバー時のみ `surface-hover`。旧撮影で折りたたみ直後にホバー背景が見えたのは、クリック直後のポインタがボタン上にあったため（撮影ではポインタを外して再確認した）。
-- ネスト埋め込み（深さ2〜3）は右端フル幅・右パディングなし・左の極小マークのみの2案（Option C=`[`ブラケット、Option D=左端に細い縦線 n 本）を `mockups/folio-desktop/drafts/nested-embed-drafts.elyx` に作成中。通常幅1440×900と狭い窓720×900を併記し、実装は承認後。
+- ネスト埋め込みは当初 C/D を叩き台にしたが、その後 Variant 1 改（字下げなし・背景なし・左 `[` ブラケット）へ更新した（`mockups/folio-desktop/drafts/nested-embed-variant1-revised.elyx`、未実装）。
 
 ## 13. 参照
 
