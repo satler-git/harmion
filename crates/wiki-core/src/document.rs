@@ -959,6 +959,22 @@ mod tests {
     }
 
     #[test]
+    fn query_embeds_respect_fences_inline_context_and_syntax_errors() {
+        let body = "```\n!{{ kind=wiki }}\n```\n\n!{{ kind=wiki }} trailing\n\n文中の !{{ kind=wiki }} は段落\n\n!{{ kind=wiki, user.score > 5 }}\n";
+        let doc = parse_document(body).unwrap();
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Code(_)));
+        assert!(matches!(doc.blocks[1].kind, BlockKind::Paragraph { .. }));
+        assert!(matches!(doc.blocks[2].kind, BlockKind::Paragraph { .. }));
+        assert_eq!(
+            doc.blocks[3].kind,
+            BlockKind::Embed(Embed::Query {
+                text: "kind=wiki, user.score > 5".into(),
+                terms: None,
+            })
+        );
+    }
+
+    #[test]
     fn inline_embeds_stay_in_the_paragraph() {
         let doc = parse_document("今日は ![[買い物メモ]] を見た。\n").unwrap();
         assert!(matches!(doc.blocks[0].kind, BlockKind::Paragraph { .. }));
