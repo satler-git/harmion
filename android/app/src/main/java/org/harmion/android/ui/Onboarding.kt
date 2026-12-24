@@ -46,6 +46,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.fragment.app.FragmentActivity
+import org.harmion.android.HarmionApplication
 import org.harmion.android.core.NodeRuntimeController
 import org.harmion.android.core.runCatchingCancellable
 import org.json.JSONObject
@@ -72,7 +74,14 @@ fun OnboardingScreen(
             busy = true
             error = null
             message = null
-            runCatchingCancellable { joinCluster(controller, value) }
+            runCatchingCancellable {
+                joinCluster(
+                    controller,
+                    context.applicationContext as HarmionApplication,
+                    context as? FragmentActivity,
+                    value,
+                )
+            }
                 .onSuccess {
                     val code = PeerCode.encode(it)
                     PendingJoin.save(context, code)
@@ -295,7 +304,12 @@ private fun RowBusy(label: String) {
     }
 }
 
-private suspend fun joinCluster(controller: NodeRuntimeController, text: String): ByteArray =
+private suspend fun joinCluster(
+    controller: NodeRuntimeController,
+    application: HarmionApplication,
+    activity: FragmentActivity?,
+    text: String,
+): ByteArray =
     withContext(Dispatchers.IO) {
         val registration =
             PeerCode.decode(text)
@@ -311,7 +325,10 @@ private suspend fun joinCluster(controller: NodeRuntimeController, text: String)
         }
         val admin = controller.adminClient()
         try {
-            admin.join(registration).toString().toByteArray(Charsets.UTF_8)
+            application.ownerAdmin
+                .call(admin, activity, "join", registration)
+                .toString()
+                .toByteArray(Charsets.UTF_8)
         } finally {
             admin.close()
         }

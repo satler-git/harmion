@@ -2,7 +2,7 @@
 //! by the transport host; every operation also checks this durable membership table.
 use crate::{
     Error,
-    access::{Credential, authenticate},
+    access::authenticate,
     replication,
     storage::{Store, Transaction},
 };
@@ -63,13 +63,14 @@ pub struct Peer {
 pub fn approve(
     store: &mut impl Store,
     now: i64,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     cluster: ClusterId,
     peer: Peer,
 ) -> Result<(), Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
         if tx.membership_identity()?.is_some() { return Err(Error::InvalidRequest); }
-        if !authenticate(tx, credential, now)?.app.grants.manage_nodes {
+        if !authenticate(tx, actor, now)?.owner {
             return Err(Error::Forbidden);
         }
         if cluster != tx.identity().cluster || peer.node == tx.identity().node {
@@ -105,14 +106,15 @@ pub fn approve(
 pub fn retire(
     store: &mut impl Store,
     now: i64,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     node: NodeId,
 ) -> Result<(), Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
         if tx.membership_identity()?.is_some() {
             return Err(Error::InvalidRequest);
         }
-        if !authenticate(tx, credential, now)?.app.grants.manage_nodes {
+        if !authenticate(tx, actor, now)?.owner {
             return Err(Error::Forbidden);
         }
         let mut peer = tx.peer(node)?.ok_or(Error::NotFound)?;

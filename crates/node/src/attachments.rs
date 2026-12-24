@@ -123,9 +123,10 @@ pub fn binding(id: harmion_domain::ContentId, bytes: &[u8]) -> String {
 pub fn prepare_image(
     store: &mut impl Store,
     host: &mut impl crate::application::Host,
-    credential: &crate::access::Credential,
+    actor: impl Into<crate::access::Actor>,
     body: &[u8],
 ) -> Result<Vec<u8>, Error> {
+    let actor = actor.into();
     use harmion_domain::ContentId;
     let header = body.get(..36).ok_or(Error::InvalidRequest)?;
     let id = ContentId(header[..32].try_into().unwrap());
@@ -143,7 +144,7 @@ pub fn prepare_image(
     let hash = digest(data)?;
     let descriptor = image_request(id, name, media, hash, data)?;
     store.transaction(|tx| {
-        let principal = crate::access::authenticate(tx, credential, host.now_micros())?;
+        let principal = crate::access::authenticate(tx, actor, host.now_micros())?;
         let content = harmion_domain::Content {
             id,
             body: String::new(),
@@ -229,13 +230,14 @@ fn verify_descriptor(
 
 pub fn open(
     store: &mut impl Store,
-    credential: &crate::access::Credential,
+    actor: impl Into<crate::access::Actor>,
     now: i64,
     id: harmion_domain::ContentId,
 ) -> Result<Vec<u8>, Error> {
+    let actor = actor.into();
     use harmion_domain::{AttributeKey, AttributeValue};
     store.transaction(|tx| {
-        let principal = crate::access::authenticate(tx, credential, now)?;
+        let principal = crate::access::authenticate(tx, actor, now)?;
         if principal.app.grants.read.is_none() {
             return Err(Error::NotFound);
         }
@@ -273,10 +275,11 @@ pub fn open(
 pub fn commit(
     store: &mut impl Store,
     host: &mut impl crate::application::Host,
-    credential: &crate::access::Credential,
+    actor: impl Into<crate::access::Actor>,
     mut body: &[u8],
     format: crate::application::TokenFormat,
 ) -> Result<(crate::application::SaveResult, bool), Error> {
+    let actor = actor.into();
     use harmion_protocol::{Command, decode_save_request};
     fn take<'a>(buf: &mut &'a [u8], count: usize) -> Result<&'a [u8], Error> {
         let (head, tail) = buf.split_at_checked(count).ok_or(Error::InvalidRequest)?;
@@ -317,7 +320,7 @@ pub fn commit(
         let (result, inserted) = save_in_transaction(
             tx,
             host,
-            credential,
+            actor.clone(),
             &page,
             SaveMode::AttachmentPage(identity.finalize().into()),
             format,
@@ -325,7 +328,7 @@ pub fn commit(
         if inserted {
             for (image, _) in images.into_values() {
                 verify_descriptor(tx, &image)?;
-                let (_, created) = save_in_transaction(tx, host, credential, &image, SaveMode::Content, format)?;
+                let (_, created) = save_in_transaction(tx, host, actor.clone(), &image, SaveMode::Content, format)?;
                 if !created {
                     // A new page edit may reuse an already committed image after
                     // an acknowledgement was lost. Its reference must still be live.

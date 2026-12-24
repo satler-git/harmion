@@ -6,6 +6,7 @@ pub mod connect;
 pub mod https_peer;
 pub mod interpreter;
 mod json;
+pub mod management;
 pub mod membership;
 pub mod metrics;
 pub mod owner;
@@ -20,8 +21,8 @@ pub use app_view::{
     save_result_json, snapshot_conflict_view_size, snapshot_read_view_size,
 };
 pub use discovery::{
-    ChangeGrantsRequest, ConnectionInfo, FilterSpec, GrantSpec, IssueAppRequest,
-    MAX_APP_RESPONSE_BYTES, OAuthRegistration, PeerBinding, PeerRegistration, TLS_NAME, hex, unhex,
+    CONNECTION_INFO_VERSION, ChangeGrantsRequest, ConnectionInfo, FilterSpec, GrantSpec,
+    IssueAppRequest, MAX_APP_RESPONSE_BYTES, PeerBinding, PeerRegistration, TLS_NAME, hex, unhex,
     unhex_bytes,
 };
 pub use harmion_domain as domain;

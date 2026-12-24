@@ -35,20 +35,9 @@ public class HarmionNative {
 
     public native String connectComplete(long handle, String request);
 
-    public native String connectList(long handle);
+    public native String tokenExchange(String connection, String clientId, String code);
 
-    public native String connectApprove(long handle, String approval);
-
-    public native String syncStatus(long handle, String update);
-
-    public native String oauthRefresh(
-            String origin, String root, String clientId, String refreshToken);
+    public native String tokenRefresh(String connection, String clientId, String refreshToken);
 
     public native String randomHex(int count);
-
-    public native String ownerChallenge(
-            long handle, String operation, String target, String body, String session);
-
-    public native String callWithOwner(
-            long handle, String operation, String body, String challenge, String signature);
 }

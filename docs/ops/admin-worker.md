@@ -1,9 +1,9 @@
 # Worker 管理画面の情報設計
 
-状態: 実装済み（P0 + P1。native は共通修正のみ）
+状態: 実装済み（P0 + P1。native は共通修正のみ）（管理Web UIは廃止・歴史的記録。Worker管理APIは維持）
 対象: Worker 配信の読み取り専用 harmion-admin
 最終更新: 2026-12-19
-正となる実装: [apps/admin/ui](../../apps/admin/ui)、[crates/worker/src/admin.rs](../../crates/worker/src/admin.rs)、[deploy/cloudflare](../../deploy/cloudflare)
+正となる実装: （UIは削除） [crates/worker/src/admin.rs](../../crates/worker/src/admin.rs)、[deploy/cloudflare](../../deploy/cloudflare)
 
 対象は同じ Svelte UI の 2 つの配信形態。
 
@@ -22,7 +22,7 @@ Worker mode では `capabilities.sections` により **概要** と **Peer** だ
 | `provisioned_state` と env の一致 | `/ready` が判定 | 出ない | env 変更後の再登録漏れに気づけない |
 | 初期設定日時・受付状態 | KV に `provisioned_at`、env に `ALLOW_PROVISION` | 「設定済み/未設定」だけ | いつ・何が設定済みか分からない |
 | 自分の参加状態 | `members.nodes` に含まれる | 一覧の中に混ざる | 未承認・退役・競合が目立たない |
-| 署名公開鍵 | `overview.identity.signing_key` | 出る | UI は top-level の `identity.signing_key` を参照する（[Overview.svelte:253](../../apps/admin/ui/src/pages/Overview.svelte#L253)、[admin.rs:268](../../crates/worker/src/admin.rs#L268)） |
+| 署名公開鍵 | `overview.identity.signing_key` | 出る | UI は top-level の `identity.signing_key` を参照する（`Overview.svelte:253`、[admin.rs:268](../../crates/worker/src/admin.rs#L268)） |
 | Cluster Root / Epoch | `cluster_root` / `identity` | 出ない | 監査時に不足 |
 | メンバーの binding・公開鍵 | `members` は node/state のみ | 出ない | 誰がどの入口か分からない |
 | Peer の pin 状態 | `peers` にある | 出る | 良い |
@@ -34,7 +34,7 @@ Worker mode では `capabilities.sections` により **概要** と **Peer** だ
 | 受信方向・同期間隔 | `SYNC_INTERVAL_MS`、alarm、schedule | 出ない | 「同期できない」理由が分からない |
 | 最新の受信更新 | `accept_log` から取得可能 | 出ない | 個別の同期確認ができない |
 
-`members` は `capabilities` で `true` だが `Page` 型に存在せず、独立した画面にはなっていない（[types.ts:1](../../apps/admin/ui/src/lib/types.ts#L1)）。現状は Peer 画面に混在している。
+`members` は `capabilities` で `true` だが `Page` 型に存在せず、独立した画面にはなっていない（`types.ts:1`）。現状は Peer 画面に混在している。
 
 ## 2. 足りない情報の優先順位
 

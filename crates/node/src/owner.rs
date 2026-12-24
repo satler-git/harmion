@@ -8,7 +8,7 @@
 
 use crate::{
     Error,
-    access::{self, Credential},
+    access::{self},
     storage::Transaction,
 };
 use harmion_protocol::{
@@ -164,13 +164,13 @@ pub fn status(tx: &mut dyn Transaction) -> Result<OwnerStatus, Error> {
 /// Issue a single-use challenge for one owner-required operation.
 pub fn challenge(
     tx: &mut dyn Transaction,
-    credential: &Credential,
+    actor: impl Into<access::Actor>,
     request: ChallengeRequest,
     id: [u8; 32],
     now: i64,
 ) -> Result<Challenge, Error> {
-    let principal = access::authenticate(tx, credential, now)?;
-    if !principal.app.grants.is_administrator() {
+    let principal = access::authenticate(tx, actor, now)?;
+    if !principal.owner {
         return Err(Error::Forbidden);
     }
     if !protocol::valid_operation(&request.operation) {
@@ -235,7 +235,7 @@ pub fn challenge(
 #[allow(clippy::too_many_arguments)]
 pub fn authorize(
     tx: &mut dyn Transaction,
-    credential: &Credential,
+    principal_actor: impl Into<access::Actor>,
     operation: &str,
     body: &[u8],
     challenge_id: Option<[u8; 32]>,
@@ -246,8 +246,8 @@ pub fn authorize(
     // Even when owner enforcement is off, an R2 operation must be made with an
     // administrator credential. Otherwise any 32-byte bearer could revoke an
     // owner or disable enforcement before the first owner is enrolled.
-    let principal = access::authenticate(tx, credential, now)?;
-    if !principal.app.grants.is_administrator() {
+    let principal = access::authenticate(tx, principal_actor, now)?;
+    if !principal.owner {
         return Err(Error::Forbidden);
     }
     let policy = tx.owner_policy()?;

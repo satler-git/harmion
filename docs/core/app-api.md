@@ -1,12 +1,12 @@
 # App APIの契約
 
-状態: 実装済み（契約）/ 対象: App API（native HTTPS）
-最終更新: 2026-12-20
+状態: 実装済み（契約）/ 対象: App API（native: HTTP over UDS、Android SDKデータプレーンは暫定pinned loopback HTTPS）
+最終更新: 2026-12-24
 正となる実装: [crates/net-native/src/app.rs](../../crates/net-native/src/app.rs)、[crates/protocol](../../crates/protocol)
 
-現在のnative実装では、証明書を固定したloopback HTTPSの`POST /app/v1/{operation}`を使う。保存要求はHRQ-v1（32バイトトークン）またはHRQ-v2（可変長トークン）で、返却値は明示的なJSON view。App APIはHostを検査しOrigin付き要求を拒否する。ブラウザで行うOAuth認可には専用のHTTPS入口を使う。有効にしたノードのcapabilitiesは `oauth: true` と `oauth_origin` を返す。
+現在のnative実装では、ローカル App API は Unix Domain Socket 上の HTTP `POST /app/v1/{operation}` を使う（証明書固定の loopback HTTPS・Host/Origin 検査・ブラウザ OAuth は廃止）。保存要求はHRQ-v1（32バイトトークン）またはHRQ-v2（可変長トークン）で、返却値は明示的なJSON view。接続要求は `connect-start`（version 2 offer）→所有者承認→`connect-status`→`connect-complete`（単回 code）→ローカル token endpoint `oauth-token` で access/refresh に交換する。Android SDK アプリは別UIDでノードアプリのUDSに届かないため、当面は証明書固定のloopback HTTPSを暫定維持する。
 
-会話で合意した取得・編集・購読・検索・OAuthの契約。公開済みの Query・Search・Subscribe の転送形式はそれぞれの節に記録する。未公開のメソッドの転送形式・期限・サイズは実装時に定める。
+取得・編集・購読・検索・接続認可の契約。公開済みの Query・Search・Subscribe の転送形式はそれぞれの節に記録する。管理操作（承認、アプリ・grant、所有者、export、sync-status、members 等）は App API ではなく所有者専用の管理プレーン（UDS / SSH stdio、[node-management.md](node-management.md)）が提供する。
 
 ## 1. 操作の分類
 
@@ -15,10 +15,10 @@
 | Content | get、create、edit、get_conflicts、resolve、delete、keep、restore、save-batch |
 | 読み出し・購読 | query、search、subscribe、resume、unsubscribe |
 | Interpreter | list、describe、call、cancel、提供元の登録・接続 |
-| 接続・同期状態 | capabilities、permissions、sync_status、frontier、frontier-wait |
-| 管理 | アプリ認可・失効、ノード追加・退役、export |
+| 接続・同期状態 | capabilities、permissions、frontier、frontier-wait、connect-start/status/complete、oauth-token |
+| 管理（所有者専用・管理プレーン） | アプリ認可・失効・grant変更、承認受信箱、ノード追加・退役、Provider承認、sync-status、metrics、export、所有者鍵・enforce |
 
-管理操作も共通App APIで必要な権限を検査する。OAuthの認可・トークンendpointはOAuthのHTTP契約を使う。利用アプリの入口とノード間Peer APIは区別する。
+App API はアプリ資格情報と grant だけを検査する。管理操作や管理権限をアプリ grant に付与しない（`manage_apps`/`manage_nodes` は廃止）。利用アプリの入口とノード間 Peer API は区別する。
 
 ## 2. 取得と編集
 
@@ -169,7 +169,7 @@ SDKは通知を適用してから対応カーソルを保存する。購読キ�
 
 ### ノードの状態指標
 
-`POST /app/v1/metrics` は本文なしで呼び、全管理権限を必要とする。Content の総数 `contents`、表示中の数 `visible_contents`、受理済み更新数 `accepted_updates`、更新レコードのバイト合計 `record_bytes`、期限内かつ失効していないアプリ登録数 `active_apps` を返す。数は精度を保つため10進文字列。ノードの同一トランザクションで集計し、DB の余白・索引サイズやプロセスの CPU・メモリ使用量は集計範囲外。
+管理プレーンの `metrics` は本文なしで呼び、所有者権限を必要とする。Content の総数 `contents`、表示中の数 `visible_contents`、受理済み更新数 `accepted_updates`、更新レコードのバイト合計 `record_bytes`、期限内かつ失効していないアプリ登録数 `active_apps` を返す。数は精度を保つため10進文字列。ノードの同一トランザクションで集計し、DB の余白・索引サイズやプロセスの CPU・メモリ使用量は集計範囲外。
 
 ### 所有者承認（owner-*）
 
@@ -198,25 +198,31 @@ statementは`HOA1\0`に続けて`cluster`、`node`、`operation`、`target`、`a
 
 エラーは、assertionなし/不一致がHTTP 403 `owner_assertion_required`・`owner_assertion_invalid`、challenge期限切れが410 `owner_challenge_expired`、使用済みが409 `owner_challenge_used`、回復コード不一致が403 `owner_recovery_invalid`、保留challenge過多が429 `owner_capacity`、`ssh-keygen`不在が503 `owner_verifier_unavailable`。
 
-### 管理 Web アプリの接続コード
+### ローカル接続認可（旧管理Web・ブラウザOAuthは廃止）
 
-Peer の接続コードは `harmion-peer:v1:z:BASE64URL`。ペイロードは公開 `PeerRegistration` の UTF-8 JSON を gzip 圧縮し、パディングなし Base64url で符号化したもの。展開後のデータは1 MiBまで。圧縮なしの `harmion-peer:v1:BASE64URL` も読み取れる。管理 Web アプリの `peer-preview` はクラスタ・Node ID・公開鍵を表示する単回の確認値を作る。変更を行う `peer-confirm` はその値を消費し、既存の App API の参加・承認処理を呼ぶ。読み取り・プレビューだけでは参加状態を更新しない。
+ブラウザリダイレクト、PKCE challenge、loopback callback、OAuth origin、管理用 loopback HTTPS/CA、管理 Web アプリは削除した。接続の状態機械（要求 → 所有者承認 → 単回 code → access/refresh → 回転・再利用検出・期限・失効）は保持し、入口をローカル App API の UDS HTTP と所有者管理プレーンに置く。
 
-登録JSONのversion 3はnativeのTLS証明書またはiroh Endpoint IDを`binding`に持つ。version 4は`binding: {"transport": "signed_https", "origin": "https://..."}`を持ち、トップレベルの`signing_key`を必須とする。originは標準URL parserでcanonicalなHTTPS DNS originとして検証し、署名鍵はEd25519の公開鍵として使えることを確認する。versionとbinding種別の取り違え、Ed25519として無効な鍵、非canonicalなoriginは登録前に拒否する。v4の承認はHMC v2の`SignedHttps` bindingと署名identityのpinを作る。v3の既存経路は維持する。[署名HTTPSのdraft](../../contracts/https-peer-v2-draft.md)
+1. アプリは App API の `connect-start` に version 2 offer（アプリ名、grant、任意の Provider manifest）を送る。App API は `connection_id` と `request_secret` を返す（redirect_uri/web_origin/PKCE/state はない）。
+2. 所有者は管理 TUI (`harmion tui`) または管理 CLI の `connect-list` / `connect-approve` で要求を確認・承認/拒否する。承認は所有者プリンシパルで実行される。
+3. アプリは `request_secret` を付けて `connect-status` を確認し、承認後に `connect-complete` を呼ぶ。応答は `code`、`client_id`、`provider`/`providers` であり、access/refresh token は直接返さない。
+4. アプリは App API のローカル token endpoint `POST /app/v1/oauth-token` に JSON で `grant_type`、`client_id`、`code`（または `refresh_token`）を送り、access/refresh token と期限・scope を得る。code は60秒・単回。refresh は回転し、120秒以内の再送は失われた応答の再試行として同じ系列を維持し、それを過ぎた再利用は系列を失効させる。
+5. access token は App API の `Authorization: Bearer` に使う。grant 変更・アプリ失効・Provider 承認は管理プレーンの所有者操作で行う。アプリ自身は `revoke-self` で自分の grant/OAuth 系列を失効できる。
 
-アプリの登録コードは `harmion-app:v1:BASE64URL`。`name` と `redirect_uri` の JSON を同じ方式で符号化する。アプリが認可を開始した後は、認可画面の `harmion-auth:v1:REQUEST_ID` を所有者が管理画面に貼り付ける。`POST /app/v1/oauth-preview` は32バイトの要求IDを受け取り、ManageApps 権限を検査した上で要求元と権限を返す。所有者の確認後は既存の認可画面で許可・拒否し、登録済み callback へ戻る。
+### 旧管理 Web アプリの記録（廃止）
+
+`harmion-peer:v1:z:BASE64URL` の Peer 接続コードと `harmion-app:v1:BASE64URL` / `harmion-auth:v1:REQUEST_ID` / `oauth-preview` は旧管理 Web 用の入力形式であり、現行の管理プレーン/CLI/TUI は使用しない。管理 UI の画面・ブラウザセッション・起動端末確認も [node-management.md](node-management.md) に従い削除した。
 
 ### Worker向けprovisioning manifest
 
-`POST /app/v1/provision-manifest` は、ManageNodes を持つ所有者が、すでに承認済みでActiveな SignedHttps Peer の v4 登録JSONを本文に指定して呼ぶ。応答は Worker の `/provision` にそのまま渡せる JSON で、`own`（対象のmember）、`root`（クラスタanchorの証明書、16進）、`evidence`（anchorから対象までのAdmit証明書列、root-first、16進の配列）、`contacts`（現在Activeな他のmember）を含む。秘密は含まない。
+管理プレーンの `provision-manifest` は、所有者がすでに承認済みでActiveな SignedHttps Peer の v4 登録JSONを本文に指定して呼ぶ。App API の `provision-manifest` は削除した。応答は Worker の `/provision` にそのまま渡せる JSON で、`own`（対象のmember）、`root`（クラスタanchorの証明書、16進）、`evidence`（anchorから対象までのAdmit証明書列、root-first、16進の配列）、`contacts`（現在Activeな他のmember）を含む。秘密は含まない。
 
 対象が未承認・未Active・別identityの場合は発行しない。権限不足は HTTP 403、資格情報の失効は HTTP 401。CLI は `harmion provision-manifest <登録JSONファイル|harmion-peer:v1:z:コード> [--out PATH]` で、`--out` を省略すると標準出力へ返す。承認（`approve`）の後に実行し、得たJSONを `/provision` のbootstrap要求へ渡す。再適用の冪等性と競合拒否は `/provision` 側の契約に従う。
 
-capabilitiesはAPI版・対応操作・上限、permissionsは自分のgrantを返す。
+管理プレーンの `capabilities` は `merge-plan`・`provision-manifest` 等の対応操作と上限を返し、`apps` は内部管理アプリを `internal: true` で示す。App API の `capabilities` はアプリ向け対応操作・上限を返し、`permissions` は自分の grant を返す。
 
 ### 所有者向け同期状態・更新の受領確認
 
-`POST /app/v1/sync-status` は、本文なしでノード全体の状態、または32バイトの更新 ID を本文に指定してその更新の受領確認を取得する。Content ID ではなく、保存結果の `update_id` を指定する。初版は全管理権限を持つ所有者に限定し、一般アプリへのPeer情報公開や保存結果単位の公開権限は導入しない。権限不足は HTTP 403、失効・期限切れ資格情報は HTTP 401、未知の更新 ID は HTTP 404、不正な本文長は HTTP 400。
+管理プレーンの `sync-status` は、本文なしでノード全体の状態、または32バイトの更新 ID を本文に指定してその更新の受領確認を取得する。App API の `sync-status` は削除した。Content ID ではなく、保存結果の `update_id` を指定する。所有者専用の管理操作であり、一般アプリへのPeer情報公開や保存結果単位の公開権限は導入しない。権限不足は HTTP 403、失効・期限切れ資格情報は HTTP 401、未知の更新 ID は HTTP 404、不正な本文長は HTTP 400。
 
 - 応答は `node`、`local_epoch`、`local_high`、指定した `update`（未指定は `null`）、既知のPeerごとの `peers`。IDとepochは16進、件数・位置・UTCマイクロ秒の時刻は10進文字列。
 - 各Peerは `node`、`retired`、`last_success_at`、`last_failure`、`local_epoch`、`acknowledged_through`、`remote_epoch`、`remote_high`、`received_through`、`unconfirmed_local`、`update_confirmed` を持つ。`retired` は保存されたPeerの退役フラグであり、参加状態の全情報や現在の到達性ではない。保留等の参加状態は `members` で確認する。
@@ -248,65 +254,50 @@ Rust SDK は `Client::frontier()` と `Client::frontier_wait(&Frontier, Option<u
 
 Interpreterのcallは渡された入力を計算し、Query/Subscribeを暗黙に実行しない。デフォルトQueryとユーザー条件は通常ANDで絞り、置き換えは明示指定とする。提供元と呼び出し元の契約・型定義・エラー詳細は[Interpreter v1](../../contracts/interpreter-v1.md)に定める。
 
-nativeのApp APIは次の操作を提供する。証明書固定のloopback HTTPSを使う。Interpreter操作はアプリ資格情報を必要とし、統合接続の開始・状態・完了だけは要求secretを資格情報とする。
+nativeのApp APIは次の操作を提供する。ローカルアプリはUDS上のHTTPを使い、Android SDKアプリだけは別UID制約のため暫定で証明書固定のloopback HTTPSを使う。Interpreter操作はアプリ資格情報を必要とし、統合接続の開始・状態・完了だけは要求secretを資格情報とする。`interpreter-approve` は管理プレーンの所有者操作へ移した。
 
 | 操作 | 権限 | 本文と応答 |
 |---|---|---|
 | `interpreter-list` | 認証済み | 本文なし。承認済みProvider（自分・管理者には未承認も）を返す。 |
 | `interpreter-describe` | 認証済み | 32バイトのprovider ID。スキーマ・デフォルトQuery・接続状態を返す。 |
 | `interpreter-register` | `provide` | 登録JSON。`provider_id`と`status`を返す。同名の別登録は承認まで共存する。 |
-| `interpreter-approve` | `manage_apps` | `{"provider_id":"hex","replace":bool}`。同名の承認済みProviderの明示置換だけを許す。 |
+| `interpreter-approve`（管理プレーン） | 所有者 | `{"provider_id":"hex","replace":bool}`。同名の承認済みProviderの明示置換だけを許す。 |
 | `interpreter-call` | `call` | Provider名、明示入力、固定したContentのIDと編集トークン、timeout。Content件数上限は256（`MAX_CALL_CONTENTS`）で、1 MiBのApp本文と2 MiBのProviderフレームの範囲内でも超える指定は拒否する。成功時は`invocation_id`・`status`・`data`・`display`。 |
 | `interpreter-call-stream` | `call` | `frame`（`start`/`chunk`/`end`/`cancel`）を1要求ずつ送るストリーミング入力。論理上限128 MiB、アップロード期限60秒。成功時は`stream_id`付きの通常の呼び出し結果。 |
 | `interpreter-cancel` | `call`（開始したアプリのみ） | 32バイトのinvocation ID。Providerへ通知し、待機中の呼び出しを409で終了する。 |
-| `interpreter-ticket` | `provide` | 32バイトのprovider ID（または`{"provider_id":"hex"}`）。ブラウザ用の単回ticketとOAuth originの`websocket_url`を返す。WebはOAuth originの`/connect/ticket`でaccess tokenから再発行できる。 |
 
-Providerは`GET /provider/v1/connect`へアプリ資格情報付きのloopback WebSocketを開き、`interpreter.attach`で接続する。ブラウザProviderは`interpreter-ticket`または統合接続の完了応答が返す`wss://.../provider/connect?ticket=...`を使う。ticketを失った場合やWebSocket接続に失敗した場合は、OAuth originの`POST /connect/ticket`へ`Authorization: Bearer <access token>`と`{"provider_id":"hex"}`を送って再発行する。ticketは30秒・単回・アプリごと8件・全体128件。ノード再起動でメモリ上のticketは失効する。ノードは現在の`provide`・`provide_names`と承認状態をDBで再検査する。callの本文は`get`/`query`で得た編集トークンが固定したスナップショットを使い、ProviderへトークンやRead権限を渡さない。非ストリーミングのContent件数上限は256（`MAX_CALL_CONTENTS`）とし、1 MiBのApp本文と2 MiBのProviderフレームに収まる範囲で1回の`interpreter.invoke`で送る。上限は敵対的レビュー H-05 の増幅緩和として設ける。より大きい入力は`interpreter-call-stream`の`start`/`chunk`/`end`/`cancel`フレームで送り、論理上限は128 MiB、アップロード期限は60秒。超過は`stream_limit_exceeded`と`partial:true`を含む明示エラーで、無言の切り捨てはない。ノードはProviderへ`interpreter.invoke`の`stream`記述子、`interpreter.invoke.chunk`、`interpreter.invoke.end`を順に送り、Provider SDKは完了した入力を組み立てる。`data`は1 MiB、`display.text`は64 KiBまで。timeoutは100〜30,000 ms（既定10,000 ms）で`end`後から適用。ノード全体32件・アプリごと8件・Providerごと8件の同時実行上限と、全体32件・アプリごと8件のストリーミング入力上限を持つ。ノードはProviderへ20秒ごとにPingを送る。
+ProviderはApp API（ローカルはHTTP over UDS、Android SDKは暫定pinned loopback HTTPS）の`GET /provider/v1/connect`へアプリ資格情報付きのWebSocketを開き、`interpreter.attach`で接続する。ブラウザProvider用の`interpreter-ticket`とOAuth originの`/connect/ticket`は削除した。ノードは現在の`provide`・`provide_names`と承認状態をDBで再検査する。callの本文は`get`/`query`で得た編集トークンが固定したスナップショットを使い、ProviderへトークンやRead権限を渡さない。非ストリーミングのContent件数上限は256（`MAX_CALL_CONTENTS`）とし、1 MiBのApp本文と2 MiBのProviderフレームに収まる範囲で1回の`interpreter.invoke`で送る。上限は敵対的レビュー H-05 の増幅緩和として設ける。より大きい入力は`interpreter-call-stream`の`start`/`chunk`/`end`/`cancel`フレームで送り、論理上限は128 MiB、アップロード期限は60秒。超過は`stream_limit_exceeded`と`partial:true`を含む明示エラーで、無言の切り捨てはない。ノードはProviderへ`interpreter.invoke`の`stream`記述子、`interpreter.invoke.chunk`、`interpreter.invoke.end`を順に送り、Provider SDKは完了した入力を組み立てる。`data`は1 MiB、`display.text`は64 KiBまで。timeoutは100〜30,000 ms（既定10,000 ms）で`end`後から適用。ノード全体32件・アプリごと8件・Providerごと8件の同時実行上限と、全体32件・アプリごと8件のストリーミング入力上限を持つ。ノードはProviderへ20秒ごとにPingを送る。
 
 未接続は503 `interpreter_unavailable`、タイムアウトは504 `interpreter_timeout`、キャンセルは409 `interpreter_cancelled`、Providerのアプリケーションエラーは200で`status:"error"`を返す。呼び出しは冪等ではなく、v1にrequest receiptはない。capabilitiesは`interpreter: true`と契約バージョン・上限を返す。
 
 grant JSONの`call`と`provide`、`provide_names`は追加フィールドで、false・空のときは従来どおり出力しない。`provide_names`を列挙したアプリが同じ名前のProviderを登録すると、所有者承認を待たずにapprovedになる。grant変更で外れた名前の登録はsupersededになる。`call`/`provide`はRead/Writeを含意せず、所有者の管理権限判定は従来のread/write/manageで維持する。
 
-Rust SDKは`Client::interpreter_list`・`interpreter_describe`・`interpreter_register`・`interpreter_approve`・`interpreter_call`・`interpreter_cancel`と、Provider用の`ProviderClient`を提供する。ストリーミング入力は`Client::call("interpreter-call-stream", frame_json)`で`start`/`chunk`/`end`/`cancel`を送る。CLIは`interpreter-list`・`interpreter-describe`・`interpreter-register`・`interpreter-approve`・`interpreter-call`・`interpreter-cancel`を提供する。管理UIは一覧・定義表示・承認だけを行う。
+Rust SDKは`Client::interpreter_list`・`interpreter_describe`・`interpreter_register`・`interpreter_approve`・`interpreter_call`・`interpreter_cancel`と、Provider用の`ProviderClient`を提供する。ストリーミング入力は`Client::call("interpreter-call-stream", frame_json)`で`start`/`chunk`/`end`/`cancel`を送る。CLIは`interpreter-list`・`interpreter-describe`・`interpreter-register`・`interpreter-approve`・`interpreter-call`・`interpreter-cancel`を提供する。管理プレーン/TUI は一覧・定義表示・承認を行う。
 
 ### 統合接続
 
-アプリの初回接続とProvider登録を、所有者の1回の承認にまとめる。詳細なJSONとエラーは[Interpreter v1 §6](../../contracts/interpreter-v1.md#6-統合接続)に定める。nativeのApp APIでは`connect-start`・`connect-status`・`connect-complete`を資格情報なしで呼べる。要求secretが状態と完了を認可する。`connect-list`・`connect-approve`は`manage_apps`を必要とする管理操作。
+アプリの初回接続とProvider登録を、所有者の1回の承認にまとめる。詳細なJSONとエラーは[Interpreter v1 §6](../../contracts/interpreter-v1.md#6-統合接続)に定める。nativeのApp APIでは`connect-start`・`connect-status`・`connect-complete`をアプリ資格情報なしで呼べる。要求secretが状態と完了を認可する。`connect-list`・`connect-approve`は所有者管理プレーンの操作。
 
-1. アプリが`connect-start`へアプリ名、loopback callback、任意の`web_origin`、PKCE challenge、state、grant、任意のProvider manifest（`providers`最大8件）を送る。応答の`connection_id`と`request_secret`を保持する。OAuth originが有効なら`verification_url`も返る。
-2. 所有者は管理UIの「接続」画面で内容を確認し、承認・拒否する。承認はOAuthクライアント作成、grant確定、Provider登録・承認を1つのDB transactionで行う。各Provider名の置換は所有者が明示的に選ぶ。1要求で全manifestを同じtransactionで登録する。
-3. アプリは`connect-status`をポーリングするか、Webアプリは`verification_url`をポップアップで開く。ヘルパーページは承認を`window.opener.postMessage`で通知するが、secretやトークンは渡さない。
-4. アプリは`connect-complete`へsecretとPKCE verifierを送り、access token・refresh token・Provider ticketを受け取る。同じsecretとverifierの再送は60秒間同じ応答を返す（プロセス内キャッシュ）。60秒経過後やノード再起動後は要求を作り直す。Provider ticketだけを失った場合は、OAuth originの`/connect/ticket`へaccess tokenを提示して再発行できる。
+1. アプリが`connect-start`へ version 2 offer（アプリ名、grant、任意のProvider manifest、`providers`最大8件）を送る。loopback callback、`web_origin`、PKCE challenge、state はない。応答の`connection_id`と`request_secret`を保持する。
+2. 所有者は管理 TUI の承認受信箱または管理 CLI で内容を確認し、承認・拒否する。承認は OAuthクライアント/アプリの grant 確定、Provider登録・承認を1つのDB transactionで行う。各Provider名の置換は所有者が明示的に選ぶ。
+3. アプリは`request_secret`を付けて`connect-status`をポーリングする。承認後、`connect-complete`へ`request_secret`を付けて呼び、単回の`code`、`client_id`、`provider`/`providers`を受け取る。同じ要求の再送は60秒間同じ応答を返す（プロセス内キャッシュ）。60秒経過後やノード再起動後は要求を作り直す。
+4. アプリは同じApp APIの`POST /app/v1/oauth-token`で`code`をaccess/refresh tokenへ交換する。以後の保存・取得・Interpreter呼び出しはaccess tokenを使う。
 
-OAuth専用originでは同じ操作を`/connect/start`・`/connect/status`・`/connect/complete`として提供し、loopback originにだけCORSを許可する。認証情報・Cookieは使わない。ticket再発行だけは`/connect/ticket`で`Authorization: Bearer`を受け付ける。
+## 6. 接続認可とトークン
 
-## 6. OAuthとローカル構成
-
-各ノードがnative public clientを Authorization Code＋PKCE S256 で認可する。登録、grant、コード、トークンは発行ノードに保存する。管理権限はOS所有者のbootstrap経路で設定し、OAuthはRead/Writeに加えてInterpreterの`call`と名前付き`provide`を発行できる。
-
-### 登録と認可
-
-1. ManageAppsを持つ所有者がApp APIの `oauth-register` を呼ぶ。JSONに `name` と `redirect_uri` を指定し、応答の `client_id`、`authorization_endpoint`、`token_endpoint` をアプリに渡す。登録時の権限は空。
-2. アプリがブラウザで `GET /oauth/authorize` を開く。必須パラメーターは `response_type=code`、`client_id`、`redirect_uri`、`state`、`scope`、`code_challenge`、`code_challenge_method=S256`。アプリは高エントロピーのverifierとstateを生成し、受け取ったstateを照合する。
-3. 所有者が画面に表示された要求IDをCLIの `oauth-consent` に渡し、応答のリンクをブラウザで開く。リンクは要求と管理資格情報に結び付け、2分以内かつ一度の承認・拒否に限って使える。画面で名前、client ID、callback、grantを確認する。元の要求の期限は5分。
-4. 承認時はcallbackに `code` と `state` を返す。拒否時は `error=access_denied` と `state` を返す。
-5. アプリは `POST /oauth/token` にフォーム形式で `grant_type=authorization_code`、`client_id`、`code`、`redirect_uri`、`code_verifier` を送る。redirect URIは手順2と同じ文字列にする。応答の `access_token` をApp APIへの `Authorization: Bearer ACCESS_TOKEN` に使う。応答には `token_type=Bearer`、`expires_in`（秒）、`refresh_token`、`scope` も含まれる。
-
-callbackには `http://127.0.0.1:PORT/PATH` や `http://[::1]:PORT/PATH` など、IPリテラルのloopback HTTPを使う。登録時と認可時でIP、パス、クエリを照合し、アプリはOSが選んだポートを認可時に指定できる。callbackのHTTP例外はRFC 8252に従う。認可、トークン交換、App APIはHTTPSで行う。
-
-scopeは空白区切りで `read:all`、`write:all`、`read:kind:BASE64URL`、`write:kind:BASE64URL`、`call`、`provide:BASE64URL`、`provide:all` を指定する。`BASE64URL` はkind名またはProvider名のUTF-8をパディングなしで符号化する。kind集合には同じ操作のkind scopeを複数指定する。同じ操作のallとkindは排他的。grantは登録単位で、異なるscopeへの再承認は既存の資格情報を失効させる。管理者はApp APIの `change-grants` で縮小・失効できる。一般アプリは本文なしの `revoke-self` で自分のgrantとOAuth系列を失効できる。管理者credentialは `revoke-self` を使えない。拡大には改めて所有者の承認を要する。
+各ノードはローカルアプリを単回接続コードとローカル token endpoint で認可する。登録・grant・コード・トークンは発行ノードに保存し、管理操作は所有者専用の管理プレーンで行う。ブラウザOAuth（登録・認可エンドポイント・PKCE・redirect URI・専用CA/HTTPS origin）は削除した。
 
 ### トークン
 
-コードは60秒、access tokenは最長10分、refresh tokenの系列は初回発行から最長30日。refreshは `grant_type=refresh_token`、`client_id`、`refresh_token` を同じtoken endpointに送る。refresh tokenは使用のたびに回転する。timeout・suspend・ノード再起動で応答を取りこぼしたクライアントは手元のtokenで再試行するため、消費から120秒以内の再送は同じ系列の再試行として扱い、系列を失効させずに新しい組を発行する。120秒を超えた消費済みrefresh tokenの再送は再利用とみなし、その系列のaccess tokenとrefresh tokenを失効させる。有効期限内の消費済みコードの再送も、同じクライアント・redirect・PKCEを照合できた場合は、そのコードが発行した系列を失効させる。消費、ローテーション、再利用時の失効は発行ノードのDBトランザクションで処理する。App APIとSubscribeは資格情報の期限と現在のgrantを検査する。
+アクセスコードは60秒・単回。access tokenは最長10分、refresh tokenの系列は初回発行から最長30日。token endpoint `POST /app/v1/oauth-token` はJSONで `grant_type=authorization_code`（`client_id`、`code`）または `grant_type=refresh_token`（`client_id`、`refresh_token`）を受け取る。応答は `token_type=Bearer`、`access_token`、`refresh_token`、`expires_in`（秒）、`scope`、`client_id`。
 
-### ブラウザの信頼
+refresh tokenは使用のたびに回転する。timeout・suspend・ノード再起動で応答を取りこぼしたクライアントは手元のtokenで再試行するため、消費から120秒以内の再送は同じ系列の再試行として扱い、系列を失効させずに新しい組を発行する。120秒を超えた消費済みrefresh tokenの再送は再利用とみなし、その系列のaccess tokenとrefresh tokenを失効させる。有効期限内の消費済みコードの再送は、そのコードが発行した系列を失効させる。消費、ローテーション、再利用時の失効は発行ノードのDBトランザクションで処理する。App APIとSubscribeは資格情報の期限と現在のgrantを検査する。
 
-ブラウザ用HTTPSは `127.0.0.1` に限定した専用リスナーで、既存App・Peer用の証明書と分ける。所有者がノードで生成した専用CAを直接取得し、使うブラウザでWebサイト識別用に明示的に信頼する。CAはloopbackのIP制約と下位CAの禁止を持ち、署名鍵はサーバー証明書を1枚発行した後に破棄する。ノードに残るのは有効期間1年のサーバー証明書とその秘密鍵、および公開CA証明書。導入・更新手順は[native実行手順](../ops/native-quickstart.md#oauthを有効にする)を参照。
+grantは読み取り/書き込みの対象kind、`call`、`provide`、名前付き`providers`で構成する。管理者は管理プレーンの `change-grants` で縮小・失効・失効復帰（grant変更はR2所有者署名）を行える。一般アプリは本文なしの `revoke-self` で自分のgrantとOAuth系列を失効できる。管理者の内部アプリ行は管理プレーンの `apps` に `internal: true` で現れ、通常アプリの編集対象にしない。grantの拡大には改めて所有者の承認を要する。
 
-認可サーバーはHostを検査し、承認操作には同一originと一時リンクを要求する。トークン交換はnativeアプリからのHTTPSリクエストで行う。統合接続の開始・状態・完了は要求secretで認可し、loopback WebアプリにはCORSを許可する。アプリはトークンをOSで保護し、URLやログへ載せない。クライアント名とIDは登録を識別するための値であり、所有者は自分が開始した要求を確認する。同じOSユーザーとして動くプログラムは所有者と同じ信頼境界にある。統合接続によるクライアント作成は所有者承認時だけ行う。動的クライアント登録、ブラウザからの直接App API（統合接続を除く）、外部公開用の認可サーバーは今後の範囲とする。
+### ローカル構成とAndroid例外
 
-[RFC 6749](https://www.rfc-editor.org/rfc/rfc6749.html)、[RFC 7636](https://www.rfc-editor.org/rfc/rfc7636.html)、[RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html)、[RFC 9700](https://www.rfc-editor.org/rfc/rfc9700.html)。
+Linux/macOSのネイティブアプリは UDS 上の HTTP `POST /app/v1/{operation}` を `Authorization: Bearer` で呼ぶ。Android SDK アプリはノードアプリと別UIDでそのUDSに到達できないため、Binder FDブリッジを実装するまで証明書固定の loopback HTTPS データプレーンを暫定維持する（管理プレーンは in-process JNI）。この例外は [node-management.md](node-management.md) §5.2/§5.4 に記録する。アプリはトークンをOSで保護し、URLやログへ載せない。同じOSユーザーとして動くプログラムは所有者と同じ信頼境界にある。
 
 ## 一括保存
 

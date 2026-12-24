@@ -30,7 +30,7 @@ public final class Smoke {
         String path = root.getAbsolutePath();
         String options =
                 "{\"use_iroh\":false,\"public_lookup\":false,\"sync_seconds\":0,"
-                        + "\"oauth_listen\":\"off\",\"worker_threads\":1}";
+                        + "\"worker_threads\":1}";
 
         HarmionNative harmion = new HarmionNative();
         String identifiers = harmion.identifiers(path);

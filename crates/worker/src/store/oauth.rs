@@ -11,24 +11,6 @@ impl harmion_node::oauth::Storage for WorkerTransaction<'_> {
     fn put_oauth_client(&mut self, _client: &harmion_node::oauth::Client) -> Result<(), Error> {
         Err(Error::Storage(UNSUPPORTED.into()))
     }
-    fn oauth_pending(
-        &mut self,
-        _request: [u8; 32],
-    ) -> Result<Option<harmion_node::oauth::Authorization>, Error> {
-        Err(Error::Storage(UNSUPPORTED.into()))
-    }
-    fn oauth_pending_count(&mut self, _now: i64) -> Result<usize, Error> {
-        Err(Error::Storage(UNSUPPORTED.into()))
-    }
-    fn put_oauth_pending(
-        &mut self,
-        _authorization: &harmion_node::oauth::Authorization,
-    ) -> Result<(), Error> {
-        Err(Error::Storage(UNSUPPORTED.into()))
-    }
-    fn delete_oauth_pending(&mut self, _request: [u8; 32]) -> Result<(), Error> {
-        Err(Error::Storage(UNSUPPORTED.into()))
-    }
     fn oauth_code(
         &mut self,
         _digest: [u8; 32],

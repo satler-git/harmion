@@ -7,6 +7,9 @@ use harmion_store_sqlite::SqliteStore;
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, time::timeout};
 
+mod support;
+use support::OwnerApi;
+
 #[tokio::test]
 async fn pinned_app_api_save_replay_permissions_and_revocation() {
     let identity = Identity {
@@ -21,12 +24,12 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
     let info = ConnectionInfo {
-        version: 1,
+        version: 2,
         cluster_id: hex(&identity.cluster.0),
         node_id: hex(&identity.node.0),
-        certificate: hex(tls.certificate()),
-        endpoint: endpoint.clone(),
-        oauth_origin: None,
+        certificate: Some(hex(tls.certificate())),
+        endpoint: Some(endpoint.clone()),
+        socket: None,
     };
     let registration = PeerRegistration {
         signing_key: None,
@@ -35,12 +38,13 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         cluster_id: info.cluster_id.clone(),
         node_id: info.node_id.clone(),
         binding: PeerBinding::Https {
-            certificate: info.certificate.clone(),
+            certificate: info.certificate.clone().unwrap(),
             endpoint,
         },
     };
+    let owner = OwnerApi::start(store.clone(), tls.clone(), registration.clone(), None).await;
     let (stop, receiver) = watch::channel(false);
-    let server = tokio::spawn(app::serve(
+    let server = tokio::spawn(app::serve_tls(
         listener,
         store.clone(),
         tls,
@@ -49,24 +53,33 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     ));
     let client = Client::new(info.clone(), *admin.expose_bytes()).unwrap();
     let capabilities = client.call("capabilities", &[]).await.unwrap();
-    assert_eq!(capabilities["oauth"], false);
+    assert!(capabilities.get("oauth").is_none());
     assert_eq!(capabilities["query"], true);
-    assert!(
-        capabilities["methods"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|method| method == "sync-status")
-    );
-    let status = client.sync_status(None).await.unwrap();
+    let methods = capabilities["methods"].as_array().unwrap();
+    assert!(methods.iter().any(|method| method == "search"));
+    for management in [
+        "sync-status",
+        "metrics",
+        "issue-app",
+        "change-grants",
+        "inspect",
+        "apps",
+        "export",
+    ] {
+        assert!(
+            !methods.iter().any(|method| method == management),
+            "{management}"
+        );
+    }
+    let status = owner.management().sync_status(None).await.unwrap();
     assert_eq!(status.local_high, "0");
     assert!(status.peers.is_empty());
     assert!(matches!(
-        client.call("sync-status", &[0; 31]).await,
+        owner.call("sync-status", &[0; 31]).await,
         Err(error) if error.is_status(400)
     ));
     assert!(matches!(
-        client.sync_status(Some(UpdateId([99; 32]))).await,
+        owner.management().sync_status(Some(UpdateId([99; 32]))).await,
         Err(error) if error.is_status(404)
     ));
     let content = ContentId([4; 32]);
@@ -128,7 +141,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         .unwrap();
     assert_eq!(typed_tail.items[0].content.id, second.content_id);
     assert!(typed_tail.next.is_none());
-    let inspect = client.inspect(content).await.unwrap();
+    let inspect = owner.management().inspect(content).await.unwrap();
     assert_eq!(inspect.view.content.id, content);
     assert!(inspect.candidates.contains_key(&Field::Body));
     assert!(!inspect.deleted);
@@ -154,7 +167,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         Some(&harmion_client::ApiErrorCode::Unauthenticated)
     );
     let mut wrong_pin = info.clone();
-    wrong_pin.certificate = hex(TlsIdentity::generate().unwrap().certificate());
+    wrong_pin.certificate = Some(hex(TlsIdentity::generate().unwrap().certificate()));
     assert!(matches!(
         Client::new(wrong_pin, *admin.expose_bytes())
             .unwrap()
@@ -162,7 +175,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
             .await,
         Err(harmion_client::Error::Transport)
     ));
-    let issued = client
+    let issued = owner
         .call(
             "issue-app",
             &serde_json::to_vec(&IssueAppRequest {
@@ -172,8 +185,6 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
                     call: false,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 expires_at: i64::MAX.to_string(),
             })
@@ -186,31 +197,35 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         unhex(issued["credential"].as_str().unwrap()).unwrap(),
     )
     .unwrap();
-    assert!(matches!(
-        reader.call("metrics", &[]).await,
-        Err(error) if error.is_status(403)
-    ));
-    assert!(matches!(
-        reader.sync_status(None).await,
-        Err(error) if error.is_status(403)
-    ));
+    for operation in [
+        "metrics",
+        "sync-status",
+        "sync",
+        "inspect",
+        "issue-app",
+        "change-grants",
+        "apps",
+    ] {
+        let error = reader.call(operation, &[7; 32]).await.unwrap_err();
+        assert_eq!(error.status(), Some(400), "{operation}");
+        assert_eq!(
+            error.api_code(),
+            Some(&harmion_client::ApiErrorCode::InvalidRequest),
+            "{operation}"
+        );
+    }
     let saved_update = UpdateId(unhex(saved["update_id"].as_str().unwrap()).unwrap());
-    let status = client.sync_status(Some(saved_update)).await.unwrap();
+    let status = owner
+        .management()
+        .sync_status(Some(saved_update))
+        .await
+        .unwrap();
     assert_eq!(status.local_high, "2");
     assert_eq!(status.update, Some(hex(&saved_update.0)));
-    let metrics = client.call("metrics", &[]).await.unwrap();
+    let metrics = owner.call("metrics", &[]).await.unwrap();
     assert_eq!(metrics["contents"], "2");
     assert_eq!(metrics["visible_contents"], "2");
     assert_eq!(metrics["accepted_updates"], "2");
-    let mut export_records = 0;
-    let export = reader
-        .export(|_| {
-            export_records += 1;
-            Ok(())
-        })
-        .await;
-    assert!(matches!(export, Err(error) if error.is_status(403)));
-    assert_eq!(export_records, 0);
     assert_eq!(
         reader.get(content).await.unwrap()["content"]["body"],
         "initial"
@@ -225,10 +240,6 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
             .is_err(),
         "replayed or rejected save triggered synchronization"
     );
-    assert!(matches!(
-        reader.call("sync", &[7; 32]).await,
-        Err(error) if error.is_status(403)
-    ));
     assert_eq!(capabilities["subscriptions"], true);
     let mut sub = reader
         .subscribe(query::Condition::And(vec![]))
@@ -272,7 +283,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     let latest = &sub.contents().unwrap()[&content];
     assert_eq!(latest["content"]["body"], "during long poll");
     assert_ne!(latest["edit_token"], frozen_edit);
-    client
+    owner
         .call(
             "change-grants",
             &serde_json::to_vec(&ChangeGrantsRequest {
@@ -283,8 +294,6 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
                     call: false,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 revoked: true,
                 expires_at: None,
@@ -328,12 +337,14 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
             .len(),
         800_000
     );
-    for operation in ["conflicts", "inspect"] {
-        assert!(matches!(
-            client.call(operation, &oversized.0).await,
-            Err(error) if error.is_status(413)
-        ));
-    }
+    assert!(matches!(
+        client.call("conflicts", &oversized.0).await,
+        Err(error) if error.is_status(413)
+    ));
+    assert!(matches!(
+        owner.management().inspect(oversized).await,
+        Err(error) if error.is_status(413)
+    ));
     let edit = SaveRequest {
         request_id: RequestId([12; 32]),
         content_id: oversized,
@@ -355,12 +366,16 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     assert_eq!(receipt["view_error"], "response_too_large");
     assert_eq!(client.save(&edit).await.unwrap(), receipt);
     for _ in 0..2 {
-        for operation in ["get", "conflicts", "inspect"] {
+        for operation in ["get", "conflicts"] {
             assert!(matches!(
                 client.call(operation, &oversized.0).await,
                 Err(error) if error.is_status(413)
             ));
         }
+        assert!(matches!(
+            owner.management().inspect(oversized).await,
+            Err(error) if error.is_status(413)
+        ));
     }
     // Rejected large reads must neither change the durable receipt nor reveal
     // response size to a credential that has already been revoked.
@@ -378,7 +393,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     upload.extend(9_u16.to_be_bytes());
     upload.extend(b"a.pngimage/png");
     upload.extend(bytes);
-    let issued = client
+    let issued = owner
         .call(
             "issue-app",
             &serde_json::to_vec(&IssueAppRequest {
@@ -388,8 +403,6 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
                     call: false,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 expires_at: i64::MAX.to_string(),
             })
@@ -503,7 +516,8 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         Err(error) if error.is_status(404)
     ));
     let mut original = None;
-    client
+    owner
+        .management()
         .export(|record| {
             if record["type"] == "original_chunk" {
                 assert_eq!(record["offset"], 0);
@@ -518,7 +532,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
     assert!(wrong.open_original(image).await.is_err());
     // The writer retained an edit token but no longer has read permission.
     // A conflict visible only in the authoritative graph must roll back.
-    client
+    owner
         .call(
             "change-grants",
             &serde_json::to_vec(&ChangeGrantsRequest {
@@ -529,8 +543,6 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
                     call: false,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 revoked: false,
                 expires_at: None,
@@ -560,7 +572,7 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
         receipt["view"]["content"]
     );
     assert_eq!(capabilities["save_batch_v1"], true);
-    exercise_save_batch(&writer, &client).await;
+    exercise_save_batch(&writer, &client, &owner).await;
     stop.send(true).unwrap();
     server.await.unwrap().unwrap();
 }
@@ -579,12 +591,12 @@ async fn display_only_reads_omit_the_edit_token() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
     let info = ConnectionInfo {
-        version: 1,
+        version: 2,
         cluster_id: hex(&identity.cluster.0),
         node_id: hex(&identity.node.0),
-        certificate: hex(tls.certificate()),
-        endpoint: endpoint.clone(),
-        oauth_origin: None,
+        certificate: Some(hex(tls.certificate())),
+        endpoint: Some(endpoint.clone()),
+        socket: None,
     };
     let registration = PeerRegistration {
         signing_key: None,
@@ -593,12 +605,12 @@ async fn display_only_reads_omit_the_edit_token() {
         cluster_id: info.cluster_id.clone(),
         node_id: info.node_id.clone(),
         binding: PeerBinding::Https {
-            certificate: info.certificate.clone(),
+            certificate: info.certificate.clone().unwrap(),
             endpoint,
         },
     };
     let (stop, receiver) = watch::channel(false);
-    let server = tokio::spawn(app::serve(
+    let server = tokio::spawn(app::serve_tls(
         listener,
         store.clone(),
         tls,
@@ -659,12 +671,12 @@ async fn negotiated_token_format_flows_through_get_save_and_query() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
     let info = ConnectionInfo {
-        version: 1,
+        version: 2,
         cluster_id: hex(&identity.cluster.0),
         node_id: hex(&identity.node.0),
-        certificate: hex(tls.certificate()),
-        endpoint: endpoint.clone(),
-        oauth_origin: None,
+        certificate: Some(hex(tls.certificate())),
+        endpoint: Some(endpoint.clone()),
+        socket: None,
     };
     let registration = PeerRegistration {
         signing_key: None,
@@ -673,12 +685,12 @@ async fn negotiated_token_format_flows_through_get_save_and_query() {
         cluster_id: info.cluster_id.clone(),
         node_id: info.node_id.clone(),
         binding: PeerBinding::Https {
-            certificate: info.certificate.clone(),
+            certificate: info.certificate.clone().unwrap(),
             endpoint,
         },
     };
     let (stop, receiver) = watch::channel(false);
-    let server = tokio::spawn(app::serve(
+    let server = tokio::spawn(app::serve_tls(
         listener,
         store.clone(),
         tls,
@@ -757,7 +769,7 @@ async fn negotiated_token_format_flows_through_get_save_and_query() {
     server.await.unwrap().unwrap();
 }
 
-async fn exercise_save_batch(client: &Client, admin: &Client) {
+async fn exercise_save_batch(client: &Client, admin: &Client, owner: &OwnerApi) {
     use batch::{BatchOperation, SaveBatch, encode_save_batch};
     let source = ContentId([220; 32]);
     let copy = ContentId([221; 32]);
@@ -815,7 +827,12 @@ async fn exercise_save_batch(client: &Client, admin: &Client) {
         client.save_batch(&oversized_record).await,
         Err(error) if error.is_status(413)
     ));
-    let high = admin.sync_status(None).await.unwrap().local_high;
+    let high = owner
+        .management()
+        .sync_status(None)
+        .await
+        .unwrap()
+        .local_high;
     assert!(matches!(
         client
             .call("save-batch", &encode_save_batch(&request).unwrap())
@@ -823,7 +840,15 @@ async fn exercise_save_batch(client: &Client, admin: &Client) {
         Err(error) if error.is_status(409)
     ));
     assert!(admin.get(copy).await.is_err());
-    assert_eq!(admin.sync_status(None).await.unwrap().local_high, high);
+    assert_eq!(
+        owner
+            .management()
+            .sync_status(None)
+            .await
+            .unwrap()
+            .local_high,
+        high
+    );
     request.operations[1].command = Command::Edit {
         token: basis,
         fields: [(
@@ -855,7 +880,8 @@ async fn exercise_save_batch(client: &Client, admin: &Client) {
             .contains(&serde_json::json!({"namespace":"capture","key":"archived","value":true}))
     );
     assert_eq!(
-        admin
+        owner
+            .management()
             .sync_status(None)
             .await
             .unwrap()
@@ -895,7 +921,7 @@ async fn verify_batch_body_limit(info: &ConnectionInfo, credential: &[u8; 32]) {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(rustls::pki_types::CertificateDer::from(
-            unhex_bytes(&info.certificate, 65536).unwrap(),
+            unhex_bytes(info.certificate.as_deref().unwrap(), 65536).unwrap(),
         ))
         .unwrap();
     let config =
@@ -904,7 +930,7 @@ async fn verify_batch_body_limit(info: &ConnectionInfo, credential: &[u8; 32]) {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-    let tcp = tokio::net::TcpStream::connect(&info.endpoint)
+    let tcp = tokio::net::TcpStream::connect(info.endpoint.as_deref().unwrap())
         .await
         .unwrap();
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
@@ -943,12 +969,12 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
     let info = ConnectionInfo {
-        version: 1,
+        version: 2,
         cluster_id: hex(&identity.cluster.0),
         node_id: hex(&identity.node.0),
-        certificate: hex(tls.certificate()),
-        endpoint: endpoint.clone(),
-        oauth_origin: None,
+        certificate: Some(hex(tls.certificate())),
+        endpoint: Some(endpoint.clone()),
+        socket: None,
     };
     let registration = PeerRegistration {
         signing_key: None,
@@ -957,12 +983,13 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
         cluster_id: info.cluster_id.clone(),
         node_id: info.node_id.clone(),
         binding: PeerBinding::Https {
-            certificate: info.certificate.clone(),
+            certificate: info.certificate.clone().unwrap(),
             endpoint,
         },
     };
+    let owner = OwnerApi::start(store.clone(), tls.clone(), registration.clone(), None).await;
     let (stop, receiver) = watch::channel(false);
-    let server = tokio::spawn(app::serve(
+    let server = tokio::spawn(app::serve_tls(
         listener,
         store.clone(),
         tls,
@@ -1067,7 +1094,7 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
             .await,
         Err(error) if error.is_status(401)
     ));
-    let reader_issued = client
+    let reader_issued = owner
         .call(
             "issue-app",
             &serde_json::to_vec(&IssueAppRequest {
@@ -1077,8 +1104,6 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
                     call: false,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 expires_at: i64::MAX.to_string(),
             })
@@ -1102,7 +1127,7 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
         matches!(foreign, Err(ref error) if error.is_status(410)),
         "foreign cursor result: {foreign:?}"
     );
-    let writer_issued = client
+    let writer_issued = owner
         .call(
             "issue-app",
             &serde_json::to_vec(&IssueAppRequest {
@@ -1112,8 +1137,6 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
                     call: false,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 expires_at: i64::MAX.to_string(),
             })

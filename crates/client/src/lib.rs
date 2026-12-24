@@ -2,9 +2,9 @@
 pub use harmion_local::ProtectedDir;
 pub use harmion_protocol as protocol;
 mod error;
-mod export;
 mod export_directory;
 mod frontier;
+pub mod management;
 mod oauth;
 mod provider;
 mod resolution;
@@ -13,7 +13,8 @@ mod subscription_cache;
 mod view;
 pub use error::{ApiError, ApiErrorCode, Error};
 pub use frontier::FrontierWait;
-pub use oauth::{OAuthTokenClient, OAuthTokens};
+pub use management::ManagementClient;
+pub use oauth::OAuthTokens;
 pub use protocol::frontier::Frontier;
 pub use provider::{ProviderClient, ProviderEvent};
 pub use subscription::{Subscription, SubscriptionCheckpoint, SubscriptionNotification};
@@ -28,14 +29,14 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, body::Incoming};
 use hyper_util::rt::TokioIo;
-use protocol::connect::{
-    ConnectionApproval, ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest,
-};
+use protocol::connect::{ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest};
 use protocol::interpreter::{CallRequest, InvocationId, ProviderId, ProviderRegistration};
-use protocol::owner::{Challenge, ChallengeRequest};
 use protocol::query::{Condition, QueryCursor, QueryRequest};
 use protocol::search::{SearchCursor, SearchField, SearchPage, SearchRequest};
-use protocol::{ConnectionInfo, GrantSpec, MAX_APP_RESPONSE_BYTES, MAX_RECORD_BYTES, TLS_NAME};
+use protocol::{
+    CONNECTION_INFO_VERSION, ConnectionInfo, GrantSpec, MAX_APP_RESPONSE_BYTES, MAX_RECORD_BYTES,
+    TLS_NAME,
+};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 use std::{
     fs,
@@ -45,7 +46,11 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream, UnixStream},
+    time::timeout,
+};
 use tokio_rustls::TlsConnector;
 
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -96,11 +101,32 @@ pub(crate) async fn api_error(response: Response<Incoming>) -> Error {
 
 /// No Debug implementation: the bearer credential must never enter diagnostics.
 pub struct Client {
-    endpoint: SocketAddr,
-    certificate: Vec<u8>,
+    transport: Transport,
     credential: [u8; 32],
-    tls: Arc<ClientConfig>,
     token_format: protocol::TokenFormat,
+}
+
+enum Transport {
+    Unix(PathBuf),
+    Tls {
+        endpoint: SocketAddr,
+        certificate: Vec<u8>,
+        tls: Arc<ClientConfig>,
+    },
+}
+
+/// Type-erased bidirectional stream for the two supported local transports.
+pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+impl Client {
+    pub fn new(info: ConnectionInfo, credential: [u8; 32]) -> Result<Self, Error> {
+        Ok(Self {
+            transport: parse_connection(&info)?,
+            credential,
+            token_format: protocol::TokenFormat::V1,
+        })
+    }
 }
 
 pub struct QueryPage {
@@ -327,17 +353,7 @@ impl Client {
             .map_err(|_| Error::InvalidDiscovery)
     }
 
-    pub fn new(info: ConnectionInfo, credential: [u8; 32]) -> Result<Self, Error> {
-        let pinned = PinnedEndpoint::new(&info)?;
-        Ok(Self {
-            endpoint: pinned.endpoint,
-            certificate: pinned.certificate,
-            credential,
-            tls: pinned.tls,
-            token_format: protocol::TokenFormat::V1,
-        })
-    }
-
+    /// Request self-describing edit tokens where the node supports them. Old
     /// Request self-describing edit tokens where the node supports them. Old
     /// nodes ignore the header and keep returning V1 tokens.
     pub fn with_token_format(mut self, format: protocol::TokenFormat) -> Self {
@@ -386,52 +402,6 @@ impl Client {
         .map_err(|_| Error::Timeout)?
     }
 
-    pub async fn owner_status(&self) -> Result<serde_json::Value, Error> {
-        self.call("owner-status", &[]).await
-    }
-
-    pub async fn owner_challenge(
-        &self,
-        operation: &str,
-        target: Option<[u8; 32]>,
-        body: &[u8],
-        session: Option<[u8; 32]>,
-    ) -> Result<Challenge, Error> {
-        let request = ChallengeRequest {
-            operation: operation.to_owned(),
-            target: target.map(|target| protocol::hex(&target)),
-            args_sha256: protocol::hex(&protocol::owner::args_hash(body)),
-            session: session.map(|session| protocol::hex(&session)),
-        };
-        let value = self
-            .call("owner-challenge", &serde_json::to_vec(&request)?)
-            .await?;
-        serde_json::from_value(value).map_err(|_| Error::InvalidResponse)
-    }
-
-    /// Request a challenge, sign its canonical statement and submit the
-    /// operation with the owner assertion. The caller must have already shown
-    /// the terminal summary; the signature is the node-verifiable proof.
-    pub async fn call_owner(
-        &self,
-        operation: &str,
-        body: &[u8],
-        target: Option<[u8; 32]>,
-        session: Option<[u8; 32]>,
-        signer: &dyn OwnerSigner,
-    ) -> Result<serde_json::Value, Error> {
-        let challenge = self
-            .owner_challenge(operation, target, body, session)
-            .await?;
-        let statement = protocol::unhex_bytes(&challenge.statement, MAX_RECORD_BYTES)?;
-        let signature = signer.sign(&statement)?;
-        let assertion = OwnerAssertion {
-            challenge: protocol::unhex(&challenge.challenge)?,
-            signature,
-        };
-        self.call_with(operation, body, Some(&assertion)).await
-    }
-
     /// Verify the pinned TLS leaf before constructing or sending Authorization.
     async fn request(
         &self,
@@ -456,25 +426,8 @@ impl Client {
         {
             return Err(Error::InvalidRequest);
         }
-        let tcp = TcpStream::connect(self.endpoint).await?;
-        let tls = TlsConnector::from(self.tls.clone())
-            .connect(
-                TLS_NAME.try_into().map_err(|_| Error::InvalidDiscovery)?,
-                tcp,
-            )
-            .await
-            .map_err(|_| Error::Transport)?;
-        if tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|c| c.first())
-            .map(|c| c.as_ref())
-            != Some(self.certificate.as_slice())
-        {
-            return Err(Error::InvalidResponse);
-        }
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        let stream = open_transport(&self.transport).await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|_| Error::Transport)?;
         let connection = tokio::spawn(async move {
@@ -635,18 +588,6 @@ impl Client {
         self.call("connect-complete", &bytes).await
     }
 
-    pub async fn connect_list(&self) -> Result<serde_json::Value, Error> {
-        self.call("connect-list", &[]).await
-    }
-
-    pub async fn connect_approve(
-        &self,
-        approval: &ConnectionApproval,
-    ) -> Result<serde_json::Value, Error> {
-        let bytes = serde_json::to_vec(approval).map_err(|_| Error::InvalidRequest)?;
-        self.call("connect-approve", &bytes).await
-    }
-
     /// Revoke the calling app's grant and OAuth family. This is the only
     /// management-like operation available to a non-administrator app.
     pub async fn revoke_self(&self) -> Result<serde_json::Value, Error> {
@@ -672,19 +613,6 @@ impl Client {
         self.call("interpreter-register", &bytes).await
     }
 
-    pub async fn interpreter_approve(
-        &self,
-        provider: ProviderId,
-        replace: bool,
-    ) -> Result<serde_json::Value, Error> {
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "provider_id": provider,
-            "replace": replace,
-        }))
-        .map_err(|_| Error::InvalidRequest)?;
-        self.call("interpreter-approve", &bytes).await
-    }
-
     pub async fn interpreter_call(
         &self,
         request: &CallRequest,
@@ -698,24 +626,6 @@ impl Client {
         invocation: InvocationId,
     ) -> Result<serde_json::Value, Error> {
         self.call("interpreter-cancel", &invocation.0).await
-    }
-
-    pub async fn interpreter_ticket(
-        &self,
-        provider: ProviderId,
-    ) -> Result<serde_json::Value, Error> {
-        self.call("interpreter-ticket", &provider.0).await
-    }
-
-    /// Read owner-only historical replication confirmations without contacting peers.
-    /// An unconfirmed update may already have arrived through another node.
-    pub async fn sync_status(
-        &self,
-        update: Option<protocol::domain::UpdateId>,
-    ) -> Result<protocol::sync_status::SyncStatus, Error> {
-        let body = update.as_ref().map_or(&[][..], |id| id.0.as_slice());
-        serde_json::from_value(self.call("sync-status", body).await?)
-            .map_err(|_| Error::InvalidResponse)
     }
 
     pub async fn query(&self, condition: Condition, limit: u32) -> Result<QueryPage, Error> {
@@ -801,38 +711,94 @@ impl Client {
     }
 }
 
-/// A loopback App/Provider TLS endpoint with a pinned leaf certificate.
-pub(crate) struct PinnedEndpoint {
-    pub endpoint: SocketAddr,
-    pub certificate: Vec<u8>,
-    pub tls: Arc<ClientConfig>,
+/// Validate connection discovery fields before attempting to connect.
+pub fn validate_connection(info: &ConnectionInfo) -> Result<(), Error> {
+    parse_connection(info).map(|_| ())
 }
-impl PinnedEndpoint {
-    pub(crate) fn new(info: &ConnectionInfo) -> Result<Self, Error> {
-        let endpoint: SocketAddr = info.endpoint.parse().map_err(|_| Error::InvalidDiscovery)?;
-        if info.version != 1
-            || !endpoint.ip().is_loopback()
-            || endpoint.port() == 0
-            || protocol::unhex::<32>(&info.cluster_id).is_err()
-            || protocol::unhex::<32>(&info.node_id).is_err()
-        {
-            return Err(Error::InvalidDiscovery);
+
+fn parse_connection(info: &ConnectionInfo) -> Result<Transport, Error> {
+    if info.version != CONNECTION_INFO_VERSION
+        || protocol::unhex::<32>(&info.cluster_id).is_err()
+        || protocol::unhex::<32>(&info.node_id).is_err()
+    {
+        return Err(Error::InvalidDiscovery);
+    }
+    match (&info.socket, &info.endpoint, &info.certificate) {
+        (Some(socket), None, None) => {
+            if socket.is_empty()
+                || socket.len() > 4096
+                || socket.contains('\0')
+                || !socket.starts_with('/')
+            {
+                return Err(Error::InvalidDiscovery);
+            }
+            Ok(Transport::Unix(PathBuf::from(socket)))
         }
-        let certificate = protocol::unhex_bytes(&info.certificate, 64 * 1024)
-            .map_err(|_| Error::InvalidDiscovery)?;
-        let mut roots = RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(certificate.clone()))
-            .map_err(|_| Error::InvalidDiscovery)?;
-        let tls = ClientConfig::builder_with_provider(crypto_provider().into())
-            .with_safe_default_protocol_versions()
-            .map_err(|_| Error::InvalidDiscovery)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Ok(Self {
-            endpoint,
-            certificate,
-            tls: Arc::new(tls),
-        })
+        (None, Some(endpoint), Some(certificate)) => {
+            let endpoint: SocketAddr = endpoint.parse().map_err(|_| Error::InvalidDiscovery)?;
+            if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
+                return Err(Error::InvalidDiscovery);
+            }
+            let certificate = protocol::unhex_bytes(certificate, 64 * 1024)
+                .map_err(|_| Error::InvalidDiscovery)?;
+            let mut roots = RootCertStore::empty();
+            roots
+                .add(CertificateDer::from(certificate.clone()))
+                .map_err(|_| Error::InvalidDiscovery)?;
+            let tls = ClientConfig::builder_with_provider(crypto_provider().into())
+                .with_safe_default_protocol_versions()
+                .map_err(|_| Error::InvalidDiscovery)?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(Transport::Tls {
+                endpoint,
+                certificate,
+                tls: Arc::new(tls),
+            })
+        }
+        _ => Err(Error::InvalidDiscovery),
     }
 }
+
+pub(crate) async fn open_transport(transport: &Transport) -> Result<Box<dyn Io>, Error> {
+    match transport {
+        Transport::Unix(socket) => {
+            let stream = UnixStream::connect(socket).await.map_err(Error::Io)?;
+            Ok(Box::new(stream))
+        }
+        Transport::Tls {
+            endpoint,
+            certificate,
+            tls,
+        } => {
+            let tcp = TcpStream::connect(endpoint).await.map_err(Error::Io)?;
+            let stream = TlsConnector::from(tls.clone())
+                .connect(
+                    TLS_NAME.try_into().map_err(|_| Error::InvalidDiscovery)?,
+                    tcp,
+                )
+                .await
+                .map_err(|_| Error::Transport)?;
+            if stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .map(|c| c.as_ref())
+                != Some(certificate.as_slice())
+            {
+                return Err(Error::InvalidResponse);
+            }
+            Ok(Box::new(stream))
+        }
+    }
+}
+
+/// Build a stream for an arbitrary ConnectionInfo (used by ProviderClient).
+pub(crate) async fn open_connection_stream(info: &ConnectionInfo) -> Result<Box<dyn Io>, Error> {
+    open_transport(&parse_connection(info)?).await
+}
+
+// Keep TcpListener referenced so the import stays valid when feature sets vary.
+#[allow(dead_code)]
+fn _listener(_: TcpListener) {}

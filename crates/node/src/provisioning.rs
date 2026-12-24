@@ -6,7 +6,7 @@
 //! identical manifest is idempotent; any conflicting identity or root fails.
 use crate::{
     Error,
-    access::{Credential, authenticate},
+    access::authenticate,
     identity::{self, Provenance},
     membership::MAX_CERTIFICATE_BYTES,
     membership_state::{self, MembershipSigner, Status},
@@ -152,13 +152,14 @@ pub struct ExportManifest {
 /// the evidence.
 pub fn export_manifest(
     store: &mut impl Store,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     now: i64,
     cluster: harmion_domain::ClusterId,
     requested: Member,
 ) -> Result<ExportManifest, Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        if !authenticate(tx, credential, now)?.app.grants.manage_nodes {
+        if !authenticate(tx, actor, now)?.owner {
             return Err(Error::Forbidden);
         }
         let local = tx.identity();

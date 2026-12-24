@@ -11,7 +11,7 @@ fn search_ranks_fields_terms_typos_aliases_and_excerpts() {
     let (_, reader) = app::issue_app(
         &mut t.store,
         &mut t.host,
-        &admin,
+        Actor::Owner,
         Grants {
             read: Some(wiki()),
             write: Some(wiki()),
@@ -230,7 +230,7 @@ fn search_pages_fix_the_set_and_recheck_current_read_and_app() {
     let (_, reader) = app::issue_app(
         &mut t.store,
         &mut t.host,
-        &admin,
+        Actor::Owner,
         Grants {
             read: Some(wiki()),
             write: Some(wiki()),
@@ -424,7 +424,7 @@ fn search_sessions_are_bounded_and_expired_sessions_are_reclaimed() {
     let (_, reader) = app::issue_app(
         &mut t.store,
         &mut t.host,
-        &admin,
+        Actor::Owner,
         Grants {
             read: Some(Filter::All),
             ..Grants::default()
@@ -510,7 +510,7 @@ fn active_search_budget_is_per_app() {
         app::issue_app(
             &mut t.store,
             &mut t.host,
-            &admin,
+            Actor::Owner,
             grants.clone(),
             node_search::SEARCH_TTL_MICROS * 4,
         )
@@ -805,7 +805,7 @@ fn version_6_database_gains_the_search_index_before_projection() {
              DROP TABLE oauth_access;
              DROP TABLE oauth_families;
              DROP TABLE oauth_codes;
-             DROP TABLE oauth_pending;
+            
              DROP TABLE oauth_clients;
              DROP TABLE grant_generations;
              DROP TABLE content_changes;
@@ -1001,7 +1001,7 @@ fn search_index_tracks_deletion_and_restoration() {
     assert_eq!(search(&mut t, &sessions), 1);
     t.save(&admin, 20, Command::Delete { token }).unwrap();
     assert_eq!(search(&mut t, &sessions), 0);
-    let inspect = app::inspect(&mut t.store, &mut t.host, &admin, content()).unwrap();
+    let inspect = app::inspect(&mut t.store, &mut t.host, Actor::Owner, content()).unwrap();
     t.save(
         &admin,
         21,

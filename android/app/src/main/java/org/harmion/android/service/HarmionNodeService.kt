@@ -170,28 +170,12 @@ class HarmionNodeService : Service() {
             val connection =
                 controller.nodeConnection()
                     ?: return failure("not_running", "the node has no discovery information")
-            val identity = callerIdentity(uid)
-            val approved =
-                identity != null &&
-                    CallerAccess.isAllowed(
-                        this@HarmionNodeService,
-                        identity.packageName,
-                        identity.certificateSha256,
-                    )
             return JSONObject()
                 .put("ok", true)
                 .put("endpoint", connection.endpoint)
                 .put("certificate", Hex.encode(connection.certificate))
                 .put("node_id", connection.nodeId)
                 .put("cluster_id", connection.clusterId)
-                .apply {
-                    // OAuth trust material is only useful after approval; keep it
-                    // out of the unauthenticated discovery response.
-                    if (approved) {
-                        connection.oauthOrigin?.let { put("oauth_origin", it) }
-                        connection.oauthRoot?.let { put("oauth_root", Hex.encode(it)) }
-                    }
-                }
                 .toString()
         }
 
@@ -353,13 +337,10 @@ class HarmionNodeService : Service() {
                     val admin = controller.adminClient()
                     try {
                         admin
-                            .call(
-                                "connect-status",
+                            .connectStatus(
                                 JSONObject()
                                     .put("connection_id", connectionId)
-                                    .put("request_secret", requestSecret)
-                                    .toString()
-                                    .toByteArray(Charsets.UTF_8),
+                                    .put("request_secret", requestSecret),
                             )
                             .optString("status") == "pending"
                     } finally {
@@ -397,13 +378,10 @@ class HarmionNodeService : Service() {
                     try {
                         val status =
                             admin
-                                .call(
-                                    "connect-status",
+                                .connectStatus(
                                     JSONObject()
                                         .put("connection_id", connectionId)
-                                        .put("request_secret", requestSecret)
-                                        .toString()
-                                        .toByteArray(Charsets.UTF_8),
+                                        .put("request_secret", requestSecret),
                                 )
                                 .optString("status")
                         if (status != "completed") {

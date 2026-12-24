@@ -1,7 +1,7 @@
 # Harmion — 現時点の仕様と設計方針
 
 状態: 要件 / 対象: Harmion 全体（仕様と設計方針）
-最終更新: 2026-12-08
+最終更新: 2026-12-23
 正となる実装: [docs/README.md](../README.md) の各文書と [crates/](../../crates/)
 
 この文書は設計合意のスナップショットであり、実装済み機能の説明ではない。最新のユーザーの訂正・承認を優先し、通信形式・内部データ構造などの例示を確定仕様として扱わない。
@@ -186,8 +186,8 @@ kindは所属の有無とその更新関係を扱う。初期に検討したカ�
 | Write<Filter> | 作成、変更、削除、競合解決。Readとは独立 |
 | Call<Interpreter> | 指定Interpreterの呼び出し。all指定も初期案に含む |
 | Provide<Interpreter> | 指定した名前のInterpreter提供元になる。複数名を列挙でき、空は全名を意味する |
-| ManageApps | アプリの認可・失効等の管理操作 |
-| ManageNodes | ノードの追加・退役等の管理操作 |
+
+管理操作はアプリの grant に含めない。所有者専用の管理プレーンで行う（[ノード管理の再設計](node-management.md)）。
 
 - Filterはall、または指定したkindsのいずれかを含む条件。Query相当の条件式は提供しない。
 - 許可はContent全体に対するもの。ledgerとwiki両方のkindを持つContentは、ledger権限でwiki用属性も読める。
@@ -200,28 +200,28 @@ kindは所属の有無とその更新関係を扱う。初期に検討したカ�
 - 保存時に認可されて保存した更新は、後からkindの並行更新が届いて権限外になっても取り消さない。以後のアクセスを、その時点の権限判定に従って制限する。
 - 許可の根拠となる最後のkindを外す操作等は、より広い権限を持つ管理ツールで行う。
 - 購読対象から外れた場合は、その事実だけ通知し、新しい非公開内容は渡さない。
-- アプリ認可はノードローカルであり、同期しない。各ノードを認可サーバーとし、OAuth Authorization Code＋PKCE S256を使う。ローカルの認可・トークン交換とApp APIにはHTTPSを使う。ブラウザは所有者が取得したノード専用CAを明示的に信頼する。loopback HTTPはnativeアプリのcallbackに使える。ノード間通信はHTTPSまたはirohを使う。認可とトークンの契約は[App API](app-api.md)を参照。
+- アプリ認可はノードローカルであり、同期しない。登録・要求・所有者承認・単回code・access/refresh・期限・失効・監査の状態機械を持ち、ローカルの認可・トークン交換とApp APIはUDSのHTTPで提供する。ブラウザリダイレクト、PKCE、loopback callback、OAuth origin、ノード専用CAは使わない。ノード間通信はHTTPSまたはirohを使う。認可とトークンの契約は[App API](app-api.md)と[ノード管理の再設計](node-management.md)を参照。
 - ノード追加やアプリ認可は通常のアプリ権限と分けたユーザーの管理操作。
-- 管理ツールも通常アプリと同じApp API・SDKを使い、必要な全権限をgrantする。専用Admin APIは設けない。Read/Writeのall FilterだけではManageApps/ManageNodesを意味しない。管理権限名と細分化は初期案であり、bootstrapは通常の管理APIとは別に定める。
+- 管理ツールは通常アプリのgrantではなく、所有者専用の管理プレーンを使う。管理操作はApp APIに含めず、`ManageApps`と`ManageNodes`はアプリのgrantに含めない。管理プレーンの認可・承認は[ノード管理の再設計](node-management.md)を参照。
 
 ### 6.3 所有者とローカル管理の信頼境界
 
 - 初期版ではOSユーザーの実行環境を信頼する。同じOSユーザーで動く悪意あるプログラムからの隔離までは保証しない。アプリ認可は、正規のAPIを通じたアクセスを制限する。
 - ローカル端末のHarmionはOSユーザーごとのプロセスとして動かし、最初のノードを作成したOSユーザーをそのノードの所有者とする。所有者確認のための独自アカウント基盤やsudo・OS管理者権限を初期版の必須条件にしない。
-- 初回起動時に、そのユーザー用の保存領域へノード鍵と管理用の資格情報を作る。付属管理ツールはその資格情報で管理操作を行う。
-- 別のOSユーザーや、ネットワーク・localhostへ接続できるだけの相手には管理権限を与えない。資格情報の保存と管理接続を保護する具体的なOS別方式は実装時に定める。
+- 初回起動時に、そのユーザー用の保存領域へノード鍵を作る。管理操作は所有者専用の管理プレーンで行い、ローカルはUDSのpeer credential、遠隔はSSHログインでチャネルを認証する。管理用の資格情報をブラウザやアプリへ渡さない。
+- 別のOSユーザーや、ネットワーク・localhostへ接続できるだけの相手には管理権限を与えない。管理用のネットワークリスナーを開かず、ローカルはUDSのpeer credential、遠隔はSSHログインで保護する。
 - ノード追加・アプリ認可は所有者が管理ツールで明示的に承認する。他ノードは信頼済みノードの参加証明を検証し、ユーザーによる承認の確認は承認元ノードに委ねる。
-- Cloudflare等の遠隔ノードへローカル端末のOS所有者モデルをそのまま適用しない。遠隔ノードの初期管理資格情報の受け渡しは別途具体化する。
+- 所有者鍵はSSH公開鍵とSSHSIGで、R2は所有者署名を要求する。管理ツールはその署名をクライアント側で行う。AndroidもKeystoreで包んだseedのSSHSIGで同じR2を満たす。
+- Cloudflare等の遠隔ノードへローカル端末のOS所有者モデルをそのまま適用しない。nativeの遠隔ノードはSSHログインを管理チャネルの入口とし、初期化と最初の所有者鍵登録をホスト上で行う。Cloudflareは別系統の管理APIを使う。
 
-### 6.4 ローカル管理 Web アプリ
+### 6.4 ローカル管理 CLI/TUI
 
-- 所有者が起動するローカルプロセスが管理資格情報を読み、既存 SDK と App API で Harmion に接続する。ブラウザ UI は管理専用の loopback HTTPS で配信する。ブラウザにノードの管理資格情報を渡さない。
-- 所有者の起動操作で短命かつ単回の起動リンクを発行する。引き換え後の管理 UI セッションは短命で、プロセス終了時に失効する。秘密はサーバーログや永続ブラウザストレージへ保存しない。認証には UI が同一オリジンの要求に明示的に添付するセッション値を使う。同じホストの別ポートへの送信を避けるため、管理セッションを Cookie で配布しない。
-- loopback への到達、URL・Content ID の提示、または一般アプリの OAuth トークンでは管理セッションを発行しない。管理データの参照と操作の両方でセッションと Host・Origin を検査する。外部オリジンへの CORS は提供しない。
-- UI のスクリプトとスタイルは管理アプリ自身が配信し、本文・属性・候補はテキストとして表示する。外部スクリプトとフレーム埋め込みを禁止する。
-- 一般アプリからの誘導は対象 Content を開くために使う。参照・変更には所有者セッションが必要で、変更は管理 UI 上の明示操作で行う。管理プロセスは UI の個々の操作を App API に変換する。任意の App API 操作を中継する入口や、取得した候補・履歴を呼び出し元へ返す入口は設けない。
-- 同一 OS ユーザー内の隔離範囲は §6.3 に従う。所有者プロセスと同等の OS アクセスを持つアプリからも保護する場合は、ノードディレクトリ・管理プロセス・ブラウザセッションを OS の別権限境界で保護する設計が必要になる。
-- 管理 UI はダークテーマを標準にし、コンテンツの閲覧と競合の編集を別画面にする。状態指標は取得したノード・時刻・集計範囲を表示する。Peer の QR・接続コードは公開登録情報を運び、読み取り後に Node ID・Cluster ID・公開鍵と操作を確認してから登録する。アプリ認可は1行の要求から要求元と権限を確認し、所有者の許可操作へ進む。
+- 所有者はCLIまたはTUIで管理する。管理ツールは管理プレーンに接続し、App APIを管理の入口にしない。
+- ローカルはUDS、遠隔はSSH stdioブリッジで同じ管理プレーンに接続する。管理用のネットワークリスナーは開かない。
+- R2はTUI/CLIが操作の要約を表示し、所有者が確認してから所有者SSH鍵で署名する。端末確認のための別プロセスやブラウザセッションは置かない。
+- Contentの編集は一時ファイルと`$EDITOR`で行い、既存のedit tokenとbasisを使う。競合時は保存せず競合UIに戻す。
+- 管理UIは承認受信箱、ノード、アプリ、所有者、export、Contentの閲覧・競合・編集、監査を持つ。GUIと管理Webは置かない。通知は外部フックでよい。
+- 管理プレーンと管理UIの詳細は[ノード管理の再設計](node-management.md)を参照する。
 
 ## 7. Interpreter
 
@@ -252,8 +252,8 @@ kindは所属の有無とその更新関係を扱う。初期に検討したカ�
 
 ### 7.3 IPC
 
-- App APIは証明書固定のloopback HTTPSで、`interpreter-list`・`describe`・`register`・`approve`・`call`・`call-stream`・`cancel`・`ticket`と、統合接続の`connect-list`・`connect-approve`を提供する。呼び出しには`call`、登録には`provide`、承認には`manage_apps`を要する。`connect-start`・`connect-status`・`connect-complete`は要求secretで認可する。
-- Interpreter提供元はノードへアプリ資格情報付きのloopback WebSocketを開き、JSON-RPC 2.0の`interpreter.attach`で接続する。ノードは承認済み登録と現在の`provide`・`provide_names`をDBで検査する。ブラウザProviderはOAuth originの単回・30秒ticketで接続する。
+- App APIはローカルではHTTP over UDSで、`interpreter-list`・`describe`・`register`・`approve`・`call`・`call-stream`・`cancel`・`ticket`と、統合接続の`connect-list`・`connect-approve`を提供する。呼び出しには`call`、登録には`provide`、承認には所有者の管理プレーンを要する。`connect-start`・`connect-status`・`connect-complete`は要求secretで認可する。
+- Interpreter提供元はノードへアプリ資格情報付きのUDSのHTTP upgradeのWebSocketを開き、JSON-RPC 2.0の`interpreter.attach`で接続する。ノードは承認済み登録と現在の`provide`・`provide_names`をDBで検査する。
 - ノードからProviderへは`interpreter.invoke`要求と`interpreter.cancel`通知を送る。ストリーミング入力では`interpreter.invoke`の`stream`記述子に続けて`interpreter.invoke.chunk`と`interpreter.invoke.end`通知を送る。Providerは同じ接続でJSON-RPC結果を返す。メッセージはテキストフレーム、2 MiB以下。拡張・サブプロトコルは使わない。
 - 同じProvider IDに接続できるセッションは一つ。新しい接続は古い接続を置換し、古い接続の実行中呼び出しは利用不能として終了する。未接続・再起動・提供元交代時の挙動はこの契約に従う。
 - これはノード間同期の通信路とは別。ノード間をHTTPポーリングから始める方針と矛盾しない。

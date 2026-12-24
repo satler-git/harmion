@@ -1,7 +1,7 @@
 //! Membership is derived from signed records, never from receipt order.
 use crate::Error;
 use crate::{
-    access::{Credential, authenticate},
+    access::authenticate,
     membership::{Peer, PeerKey},
     storage::{Store, Transaction},
 };
@@ -768,14 +768,15 @@ pub fn initialize(
 pub fn join(
     store: &mut impl Store,
     now: i64,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     cluster: ClusterId,
     contact: Member,
     root: Certificate,
     recovery: bool,
 ) -> Result<(), Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        if !authenticate(tx, credential, now)?.app.grants.manage_nodes {
+        if !authenticate(tx, actor, now)?.owner {
             return Err(Error::Forbidden);
         }
         if cluster != tx.identity().cluster || contact.node == tx.identity().node {
@@ -828,11 +829,11 @@ pub fn join(
 
 pub fn authorize(
     tx: &mut dyn Transaction,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     now: i64,
     signer: &MembershipSigner,
 ) -> Result<Membership, Error> {
-    if !authenticate(tx, credential, now)?.app.grants.manage_nodes {
+    if !authenticate(tx, actor, now)?.owner {
         return Err(Error::Forbidden);
     }
     let current = state(tx)?.ok_or(Error::InvalidRequest)?;
@@ -844,11 +845,12 @@ pub fn authorize(
 
 pub fn inspect(
     store: &mut impl Store,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     now: i64,
 ) -> Result<Membership, Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        if !authenticate(tx, credential, now)?.app.grants.manage_nodes {
+        if !authenticate(tx, actor, now)?.owner {
             return Err(Error::Forbidden);
         }
         state(tx)?.ok_or(Error::InvalidRequest)
@@ -861,14 +863,15 @@ pub fn inspect(
 pub fn trust_recovery_peer(
     store: &mut impl Store,
     now: i64,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     signer: &MembershipSigner,
     cluster: ClusterId,
     member: Member,
     nonce: [u8; 32],
 ) -> Result<(), Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        if !authenticate(tx, credential, now)?.app.grants.manage_nodes {
+        if !authenticate(tx, actor, now)?.owner {
             return Err(Error::Forbidden);
         }
         if cluster != tx.identity().cluster {
@@ -910,14 +913,15 @@ pub fn trust_recovery_peer(
 pub fn approve(
     store: &mut impl Store,
     now: i64,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     signer: &MembershipSigner,
     cluster: ClusterId,
     member: Member,
     nonce: [u8; 32],
 ) -> Result<(), Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        let current = authorize(tx, credential, now, signer)?;
+        let current = authorize(tx, actor, now, signer)?;
         if cluster != tx.identity().cluster || member.node == tx.identity().node {
             return Err(Error::IdentityMismatch);
         }
@@ -955,13 +959,14 @@ pub fn approve(
 pub fn retire(
     store: &mut impl Store,
     now: i64,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     signer: &MembershipSigner,
     node: NodeId,
     nonce: [u8; 32],
 ) -> Result<(), Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        let current = authorize(tx, credential, now, signer)?;
+        let current = authorize(tx, actor, now, signer)?;
         if node == tx.identity().node {
             return Err(Error::InvalidRequest);
         }
@@ -995,14 +1000,15 @@ pub fn retire(
 pub fn resolve_retirement(
     store: &mut impl Store,
     now: i64,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     signer: &MembershipSigner,
     id: CertificateId,
     confirm: bool,
     nonce: [u8; 32],
 ) -> Result<(), Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        let current = authorize(tx, credential, now, signer)?;
+        let current = authorize(tx, actor, now, signer)?;
         let (_, target) = *current
             .pending_retirements
             .get(&id)

@@ -1,8 +1,6 @@
 package org.harmion.sdk
 
-import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -37,7 +35,7 @@ data class AuthorizationRequest(
         }
     }
 
-    internal fun toOfferJson(appName: String, challenge: String, state: String): JSONObject {
+    internal fun toOfferJson(appName: String): JSONObject {
         val grants =
             JSONObject().apply {
                 read?.let { put("read", it.toJson()) }
@@ -49,24 +47,13 @@ data class AuthorizationRequest(
                 }
             }
         return JSONObject()
-            .put("version", 1)
+            .put("version", 2)
             .put("name", appName)
-            .put("redirect_uri", REDIRECT_URI)
-            .put("challenge", challenge)
-            .put("state", state)
             .put("grants", grants)
             .put("providers", JSONArray(providers))
             .put("provider_replace", providerReplace)
     }
 
-    companion object {
-        /**
-         * Loopback HTTP redirect required by the core's offer validation.
-         * Native apps never receive the authorization code here: the code is
-         * exchanged by the approval flow through the local SDK.
-         */
-        const val REDIRECT_URI: String = "http://127.0.0.1/harmion-sdk/callback"
-    }
 }
 
 /** Helpers that build the JSON specs understood by the native bridge. */
@@ -75,17 +62,6 @@ object Requests {
 
     fun randomIdHex(bytes: Int = 32): String =
         ByteArray(bytes).also(random::nextBytes).toHex()
-
-    /** PKCE S256 verifier: 43 unreserved characters as required by the core. */
-    fun pkceVerifier(): String {
-        val bytes = ByteArray(32).also(random::nextBytes)
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-    }
-
-    fun pkceChallenge(verifier: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
-    }
 
     fun body(text: String): JSONObject = JSONObject().put("field", "body").put("text", text)
 

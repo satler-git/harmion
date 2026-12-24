@@ -48,7 +48,13 @@ internal object HarmionNative {
 
     external fun config(root: String): String
 
-    external fun oauthRoot(root: String): String
+    external fun manage(
+        handle: Long,
+        operation: String,
+        bodyHex: String,
+        challengeHex: String,
+        signature: String,
+    ): String
 
     external fun ownerPublicKey(seedHex: String): String
 
@@ -69,7 +75,7 @@ data class RuntimeSnapshot(
     val running: Boolean,
     val clusterId: String,
     val nodeId: String,
-    val appEndpoint: String,
+    val appSocket: String,
     val membership: String,
     val peers: Int,
     val syncEnabled: Boolean,
@@ -97,7 +103,7 @@ data class RuntimeSnapshot(
                 running = json.optBoolean("running"),
                 clusterId = json.optString("cluster_id"),
                 nodeId = json.optString("node_id"),
-                appEndpoint = json.optString("app_endpoint"),
+                appSocket = json.optString("app_socket"),
                 membership = json.optString("membership", "unknown"),
                 peers = json.optInt("peers", 0),
                 syncEnabled = sync.optBoolean("enabled"),
@@ -128,7 +134,7 @@ data class RuntimeSnapshot(
                 running = status.running,
                 clusterId = status.clusterId,
                 nodeId = status.nodeId,
-                appEndpoint = "",
+                appSocket = "",
                 membership = status.membership,
                 peers = status.peers,
                 syncEnabled = status.syncEnabled,
@@ -146,12 +152,10 @@ data class RuntimeSnapshot(
 }
 
 /** Discovery data plus the OAuth trust root handed to client apps. */
-internal fun nodeConnection(connectionJson: JSONObject, oauthRootHex: String?): NodeConnection =
+internal fun nodeConnection(connectionJson: JSONObject): NodeConnection =
     NodeConnection(
         endpoint = connectionJson.getString("endpoint"),
         certificate = org.harmion.sdk.Hex.decode(connectionJson.getString("certificate")),
         nodeId = connectionJson.getString("node_id"),
         clusterId = connectionJson.getString("cluster_id"),
-        oauthOrigin = connectionJson.optString("oauth_origin").ifEmpty { null },
-        oauthRoot = oauthRootHex?.takeIf { it.isNotEmpty() }?.let(org.harmion.sdk.Hex::decode),
     )

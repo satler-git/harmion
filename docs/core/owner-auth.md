@@ -3,9 +3,11 @@
 状態: 実装済み（R2端末承認・監査とノード検証SSH assertion。WebAuthn/Passkey・OS鍵保管・Cluster Owner・thresholdは設計）
 対象: 所有者認証と管理操作の承認
 最終更新: 2026-12-19
-正となる実装: [crates/node/src/owner.rs](../../crates/node/src/owner.rs)、[crates/node/src/sshsig.rs](../../crates/node/src/sshsig.rs)、[apps/admin](../../apps/admin)
+正となる実装: [crates/node/src/owner.rs](../../crates/node/src/owner.rs)、[crates/node/src/sshsig.rs](../../crates/node/src/sshsig.rs)、管理プレーン [crates/net-native/src/management.rs](../../crates/net-native/src/management.rs)
 
 この文書は実装の根拠と残りの設計を記録する。
+
+> 2026-12-23: 管理プレーン、トランスポート、管理 UI、アプリ認可は [ノード管理の再設計](node-management.md) で置き換える。SSH assertion、監査、回復、membership の内容はこの文書のとおり維持する。以下の管理 Web とブラウザセッションの記述は現行実装の記録である。
 
 ## 1. 要約
 
@@ -111,8 +113,8 @@ membership v1はEd25519署名、root-firstのAdmission証明列、退役、未�
 | クラス | 対象 | 必要なもの |
 |---|---|---|
 | R0 読み取り | overview、members、contents、inspect、metrics、connect-list、interpreter-list/describe、peer-preview | セッション |
-| R1 内容変更 | resolve、merge、merge-base、oauth-register、node sync | セッション + 監査 |
-| R2 権限・信頼・持ち出し | change-grants、node approve/join/retire/confirm-retirement/dismiss-retirement、peer-confirm、oauth-consent、connect-approve、interpreter-approve、export | セッション + 操作単位の端末承認 + 監査 |
+| R1 内容変更 | resolve、merge、merge-base、node sync、ローカル接続要求の作成 | 所有者管理セッション + 監査（通常アプリは自分のgrant内で操作） |
+| R2 権限・信頼・持ち出し | change-grants、issue-app、node approve/join/retire/confirm-retirement/dismiss-retirement、connect-approve、interpreter-approve、export、所有者鍵・enforce | 管理プレーン所有者セッション + 操作単位の端末確認 + 所有者 SSH 署名 + 監査 |
 
 削除・復元（`resolve`のDelete/Restore）をR1に置くかR2に上げるかは未決とする。履歴は残るが、失いたくない場合はR2にする。所有者credential自体の管理（`owner-enroll`、`owner-revoke`、`owner-recover`、`owner-rotate-recovery`、`owner-enforce`）もR2とする（§4.8.10）。
 
@@ -126,7 +128,7 @@ Admin server -> 起動端末: 操作・対象・差分を表示し、[y/N]を待
 Owner -> 起動端末: y
 Admin server -> SSH agent: statementへ署名（SSH署名。touch/PIN/確認）
 Admin server -> Node: change-grants + assertion
-Node: challenge・署名・本文hashを検証し、同じtransactionで実行
+Node: challenge・署名・本文hashを検証・消費し、所有者権限で実行（複数transactionにまたがる操作は事前の認可transactionで消費し、失敗してもchallengeは再利用できない）
 Admin server -> Browser: 成功
 ```
 
@@ -179,7 +181,7 @@ Admin server -> Browser: 成功
 1. 管理サーバーまたはCLIが、実行したいR2の`operation`・`target`・本文の`args_sha256`・`session`をノードへ送り、challengeを発行してもらう。
 2. ノードはchallengeをDBへ保存し、canonical statementを返す。
 3. 所有者はstatementをSSH鍵などで署名する。署名の前に、管理サーバー/CLIが操作内容を端末へ表示する。
-4. R2要求にchallenge IDと署名を付け、ノードが同じtransactionで検証・消費してから操作を実行する。
+4. R2要求にchallenge IDと署名を付け、ノードが検証・消費してから操作を実行する。challenge消費と`authorized`監査は同じtransactionで確定し、操作本体が複数transactionにまたがる場合や途中失敗しても消費済みchallengeは再実行に使えない。
 
 ```text
 POST /app/v1/owner-challenge

@@ -106,11 +106,7 @@ fun AppsScreen(controller: NodeRuntimeController) {
             .toSet()
     val visibleApps =
         apps.filterNot { app ->
-            if (app.optBoolean("revoked")) return@filterNot true
-            val grants = app.optJSONObject("grants")
-            app.isNull("name") &&
-                grants?.optBoolean("manage_nodes") == true &&
-                grants.optBoolean("manage_apps")
+            app.optBoolean("revoked") || app.optBoolean("internal")
         }
     // A revoked credential invalidates its existing connection; keep it out of the
     // active list instead of showing an approved connection that can no longer work.
@@ -360,13 +356,6 @@ private fun PendingCard(
         } else {
             lines.forEach { Text("・$it", style = MaterialTheme.typography.bodySmall) }
         }
-        if (grants?.optBoolean("manage_apps") == true || grants?.optBoolean("manage_nodes") == true) {
-            Text(
-                "強い権限を要求しています",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(
                 onClick = { onAllow(false) },
@@ -440,8 +429,6 @@ private fun AppManageSheet(
         }
     var call by remember(app) { mutableStateOf(grants.optBoolean("call")) }
     var provide by remember(app) { mutableStateOf(grants.optBoolean("provide")) }
-    var manageApps by remember(app) { mutableStateOf(grants.optBoolean("manage_apps")) }
-    var manageNodes by remember(app) { mutableStateOf(grants.optBoolean("manage_nodes")) }
     var extension by remember(app) { mutableStateOf(0) }
 
     androidx.compose.material3.ModalBottomSheet(
@@ -459,8 +446,6 @@ private fun AppManageSheet(
             )
             SheetSwitch("Interpreterを呼び出す", call) { call = it }
             SheetSwitch("Interpreterを提供する", provide) { provide = it }
-            SheetSwitch("他のアプリの認可を管理", manageApps) { manageApps = it }
-            SheetSwitch("ノード管理", manageNodes) { manageNodes = it }
             Text("認可期限", style = MaterialTheme.typography.labelLarge)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(0 to "変更なし", 30 to "30日", 90 to "90日", 365 to "1年").forEach { (days, label) ->
@@ -480,8 +465,6 @@ private fun AppManageSheet(
                     onClick = {
                         grants.put("call", call)
                         grants.put("provide", provide)
-                        grants.put("manage_apps", manageApps)
-                        grants.put("manage_nodes", manageNodes)
                         val expiresAt =
                             if (extension > 0) {
                                 ((System.currentTimeMillis() + extension * 86_400_000L) * 1000).toString()

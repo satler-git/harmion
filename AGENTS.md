@@ -22,7 +22,7 @@
 nix develop              # rustc/cargo/clippy/rustfmt (wasm32 std), node/npm, python3, C toolchain
 nix develop .#android    # JDK, NDK, Gradle
 nix develop .#cranelift  # nightly + rustc_codegen_cranelift (faster debug test runs)
-nix build .#harmiond .#harmion .#harmion-admin .#mote .#mote-hud
+nix build .#harmiond .#harmion .#mote .#mote-hud
 ```
 
 - Keep `flake.nix` and `flake.lock` tracked by git.
@@ -47,9 +47,6 @@ cargo nextest run --workspace --locked -E 'test(sigterm)'
 - Test binaries run concurrently, so a timing-sensitive test can fail only in a
   workspace run. Re-check it with `cargo nextest run -p <crate> --test <binary>`
   before treating it as a real failure.
-- `apps/admin/build.rs` asserts `apps/admin/ui/node_modules`, so
-  `npm ci --prefix apps/admin/ui` has to run before a workspace run — the same
-  requirement as `cargo test --workspace`.
 
 `nix develop .#cranelift` swaps the stable toolchain for a nightly one with the
 `rustc_codegen_cranelift` backend, which compiles debug builds faster:

@@ -5,7 +5,7 @@
 use harmion_domain::{ClusterId, NodeId};
 use harmion_node::{
     Error,
-    access::Credential,
+    access::{Actor, Credential},
     application::{self, Host},
     https_peer::{self, ChallengeStore, Config, ExchangeOutcome, PeerV2Response},
     membership::{self, PeerKey},
@@ -82,6 +82,7 @@ struct Test {
     identity: Identity,
     server: MembershipSigner,
     client: MembershipSigner,
+    #[allow(dead_code)]
     admin: Credential,
 }
 impl Test {
@@ -120,7 +121,7 @@ impl Test {
         membership_state::approve(
             &mut db,
             0,
-            &admin,
+            Actor::Owner,
             &server,
             CLUSTER,
             Member {
@@ -452,7 +453,7 @@ fn cold_start_preserves_generation_rows_and_high_water() {
 #[test]
 fn retirement_blocks_data_but_allows_pinned_evidence_transport() {
     let mut t = Test::new();
-    membership_state::retire(&mut t.db, 0, &t.admin, &t.server, node(3), [7; 32]).unwrap();
+    membership_state::retire(&mut t.db, 0, Actor::Owner, &t.server, node(3), [7; 32]).unwrap();
     assert!(matches!(
         t.db.transaction(|tx| Ok(
             membership_state::state(tx).unwrap().unwrap().nodes[&node(3)].clone()

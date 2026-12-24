@@ -22,11 +22,10 @@ internal data class StoredCredentials(
     val scope: String,
 )
 
-/** In-flight PKCE approval that can be resumed after process death. */
+/** In-flight approval that can be resumed after process death. */
 internal data class PendingApproval(
     val connectionId: String,
     val requestSecret: String,
-    val verifier: String,
     val nodeId: String,
     val clusterId: String,
     val createdAtMillis: Long,
@@ -88,7 +87,6 @@ internal class TokenStore(context: Context) {
             PendingApproval(
                 connectionId = json.getString("connection_id"),
                 requestSecret = json.getString("request_secret"),
-                verifier = json.getString("verifier"),
                 nodeId = json.getString("node_id"),
                 clusterId = json.getString("cluster_id"),
                 createdAtMillis = json.getLong("created_at"),
@@ -104,7 +102,6 @@ internal class TokenStore(context: Context) {
             JSONObject()
                 .put("connection_id", pending.connectionId)
                 .put("request_secret", pending.requestSecret)
-                .put("verifier", pending.verifier)
                 .put("node_id", pending.nodeId)
                 .put("cluster_id", pending.clusterId)
                 .put("created_at", pending.createdAtMillis)

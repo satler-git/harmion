@@ -1,4 +1,4 @@
-use harmion_client::Client;
+use harmion_client::{Client, ManagementClient};
 use harmion_domain::*;
 use harmion_local::ProtectedDir;
 use harmion_node::{
@@ -41,18 +41,23 @@ impl Drop for Base {
     }
 }
 
-fn options() -> RuntimeOptions {
+fn options(root: &Path) -> RuntimeOptions {
     RuntimeOptions {
+        management_socket: Some(root.join("management.sock")),
+        app_socket: Some(root.join("app.sock")),
         overrides: ConfigOverrides {
             use_iroh: Some(false),
             public_lookup: Some(false),
             relay_urls: Some(Vec::new()),
             sync_seconds: Some(0),
-            oauth_listen: Some(None),
             ..ConfigOverrides::default()
         },
         ..RuntimeOptions::default()
     }
+}
+
+fn admin(root: &Path) -> ManagementClient {
+    ManagementClient::unix(root.join("management.sock"))
 }
 
 fn client(root: &Path) -> Client {
@@ -79,7 +84,6 @@ async fn initialize_start_status_stop_and_restart() {
         "private-key.der",
         "admin.secret",
         "iroh.secret",
-        "oauth-identity.json",
         "node.json",
     ] {
         assert!(root.join(file).is_file(), "{file} must exist");
@@ -87,25 +91,25 @@ async fn initialize_start_status_stop_and_restart() {
     // Initialization is not idempotent: a second attempt must not rewrite keys.
     assert!(initialize(&root, &InitializeOptions::default()).is_err());
 
-    let runtime = NodeRuntime::start(&root, options()).await.unwrap();
+    let runtime = NodeRuntime::start(&root, options(&root)).await.unwrap();
     let status = runtime.status().await.unwrap();
     assert!(status.running);
     assert_eq!(status.membership, "active");
     assert_eq!(status.peers, 0);
     assert_eq!(status.node_id, initialized.config.node_id);
     assert!(status.storage.database_bytes > 0);
-    assert!(status.app_endpoint.starts_with("127.0.0.1:"));
-    assert!(status.oauth_origin.is_none());
+    assert!(status.app_socket.ends_with("/app.sock"));
     assert!(!status.sync.enabled);
 
     // A second runtime must not open a second writer for the same directory.
-    assert!(NodeRuntime::start(&root, options()).await.is_err());
+    assert!(NodeRuntime::start(&root, options(&root)).await.is_err());
 
     let connection: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("connection.json")).unwrap()).unwrap();
+    assert_eq!(connection["version"], 2);
     assert_eq!(
-        connection["endpoint"].as_str().unwrap(),
-        runtime.ready().app_endpoint
+        connection["socket"].as_str().unwrap(),
+        runtime.ready().app_socket
     );
     assert_eq!(
         connection["node_id"].as_str().unwrap(),
@@ -117,7 +121,7 @@ async fn initialize_start_status_stop_and_restart() {
     assert!(!runtime.status().await.unwrap().running);
 
     // Durable state reopens without replay, and the identity is stable.
-    let restarted = NodeRuntime::start(&root, options()).await.unwrap();
+    let restarted = NodeRuntime::start(&root, options(&root)).await.unwrap();
     assert_eq!(restarted.ready().peer.node_id, initialized.config.node_id);
     restarted.shutdown().await.unwrap();
 }
@@ -136,24 +140,26 @@ async fn join_approve_and_sync_both_directions_through_the_app_api() {
     assert!(!b.config.founder);
     assert_eq!(b.config.cluster_id, a.config.cluster_id);
 
-    let a_runtime = NodeRuntime::start(&a_root, options()).await.unwrap();
-    let b_runtime = NodeRuntime::start(&b_root, options()).await.unwrap();
+    let a_runtime = NodeRuntime::start(&a_root, options(&a_root)).await.unwrap();
+    let b_runtime = NodeRuntime::start(&b_root, options(&b_root)).await.unwrap();
     // A joiner is not active until the existing cluster admits it.
     assert_eq!(b_runtime.status().await.unwrap().membership, "unconfirmed");
 
     let a_client = client(&a_root);
     let b_client = client(&b_root);
+    let a_admin = admin(&a_root);
+    let b_admin = admin(&b_root);
     let a_registration = std::fs::read(a_root.join("peer.json")).unwrap();
     let b_directory = ProtectedDir::open(&b_root).unwrap();
-    b_client
-        .join_directory(&b_directory, &a_registration, false)
-        .await
+    let joined = b_admin.call("join", &a_registration).await.unwrap();
+    b_directory
+        .replace("peer.json", &serde_json::to_vec(&joined).unwrap())
         .unwrap();
     // The registration now carries the cluster root the owner verified.
     let b_registration: serde_json::Value =
         serde_json::from_slice(&std::fs::read(b_root.join("peer.json")).unwrap()).unwrap();
     assert!(b_registration["cluster_root"].is_string());
-    let approved = a_client
+    let approved = a_admin
         .call("approve", &serde_json::to_vec(&b_registration).unwrap())
         .await
         .unwrap();
@@ -209,7 +215,7 @@ async fn join_approve_and_sync_both_directions_through_the_app_api() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn startup_repairs_a_host_admin_credential_without_management_grants() {
+async fn startup_accepts_a_legacy_admin_row_without_management_flags() {
     let base = Base::new();
     let root = base.node("node");
     let initialized = initialize(&root, &InitializeOptions::default()).unwrap();
@@ -234,17 +240,19 @@ async fn startup_repairs_a_host_admin_credential_without_management_grants() {
             .unwrap();
     }
 
-    let runtime = NodeRuntime::start(&root, options()).await.unwrap();
-    let client = client(&root);
-    let apps = client.call("apps", &[]).await.unwrap();
+    let runtime = NodeRuntime::start(&root, options(&root)).await.unwrap();
+    // The management plane lists the legacy app row regardless of its app
+    // grants, and does not silently rewrite them.
+    let admin = admin(&root);
+    let apps = admin.call("apps", &[]).await.unwrap();
     assert!(
         apps["apps"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|app| app["grants"]["manage_apps"] == true)
+            .any(|app| app["revoked"] == false)
     );
-    let connections = client.connect_list().await.unwrap();
+    let connections = admin.call("connect-list", &[]).await.unwrap();
     assert!(connections["connections"].as_array().unwrap().is_empty());
     runtime.shutdown().await.unwrap();
 }
@@ -266,24 +274,26 @@ async fn manual_sync_ignores_the_host_policy_but_gated_sync_obeys_it() {
         &a_root,
         RuntimeOptions {
             sync_blocked: Some(BlockReason::new("wifi_only")),
-            ..options()
+            ..options(&a_root)
         },
     )
     .await
     .unwrap();
-    let b_runtime = NodeRuntime::start(&b_root, options()).await.unwrap();
+    let b_runtime = NodeRuntime::start(&b_root, options(&b_root)).await.unwrap();
 
-    let a_client = client(&a_root);
-    let b_client = client(&b_root);
+    let _a_client = client(&a_root);
+    let _b_client = client(&b_root);
+    let a_admin = admin(&a_root);
+    let b_admin = admin(&b_root);
     let a_registration = std::fs::read(a_root.join("peer.json")).unwrap();
     let b_directory = ProtectedDir::open(&b_root).unwrap();
-    b_client
-        .join_directory(&b_directory, &a_registration, false)
-        .await
+    let joined = b_admin.call("join", &a_registration).await.unwrap();
+    b_directory
+        .replace("peer.json", &serde_json::to_vec(&joined).unwrap())
         .unwrap();
     let b_registration: serde_json::Value =
         serde_json::from_slice(&std::fs::read(b_root.join("peer.json")).unwrap()).unwrap();
-    a_client
+    a_admin
         .call("approve", &serde_json::to_vec(&b_registration).unwrap())
         .await
         .unwrap();

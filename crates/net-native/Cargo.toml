@@ -6,11 +6,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+diffy.workspace = true
 base64.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
 harmion-domain.workspace = true
-harmion-local-web.workspace = true
 harmion-node.workspace = true
 harmion-protocol.workspace = true
 http-body-util.workspace = true
@@ -29,8 +29,8 @@ tracing.workspace = true
 url.workspace = true
 webpki-roots.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["time"] }
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { workspace = true, features = ["time", "process"] }
 
 [dev-dependencies]
 harmion-client.workspace = true

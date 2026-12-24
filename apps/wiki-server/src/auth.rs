@@ -18,11 +18,9 @@ use harmion_client::protocol::interpreter::ProviderId;
 use harmion_client::protocol::{self, ConnectionInfo, FilterSpec};
 use harmion_client::{Error as ClientError, OAuthTokens, ProtectedDir};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub const CREDENTIALS_FILE: &str = "credentials.json";
 pub const CONNECTION_FILE: &str = "connection.json";
-pub const OAUTH_IDENTITY_FILE: &str = "oauth-identity.json";
 const CREDENTIALS_VERSION: u32 = 1;
 const MAX_CREDENTIALS_BYTES: usize = 64 * 1024;
 /// Refresh shortly before the node would reject the access token.
@@ -45,8 +43,6 @@ pub struct Credentials {
     /// Unix seconds, as reported by the node's `expires_in`.
     pub expires_at: i64,
     pub scope: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth_origin: Option<String>,
     /// Provider registered by the integrated connection, if any. This is an
     /// identifier, not a token; it is persisted so `serve --node` can attach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,20 +59,10 @@ impl fmt::Debug for Credentials {
             .field("refresh_token", &"[redacted]")
             .field("expires_at", &self.expires_at)
             .field("scope", &self.scope)
-            .field("oauth_origin", &self.oauth_origin)
             .field("provider_id", &self.provider_id)
             .field("providers", &self.providers)
             .finish()
     }
-}
-
-struct OAuthIdentity {
-    root_der: Vec<u8>,
-}
-
-#[derive(Deserialize)]
-struct OAuthIdentityFile {
-    root_der: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -171,17 +157,6 @@ impl Credentials {
         if self.expires_at <= 0 {
             return Err("credentials contain an invalid expiry".to_owned());
         }
-        if let Some(origin) = &self.oauth_origin {
-            let authority = origin
-                .strip_prefix("https://")
-                .ok_or_else(|| "credentials contain a non-HTTPS OAuth origin".to_owned())?;
-            let endpoint: std::net::SocketAddr = authority
-                .parse()
-                .map_err(|_| "credentials contain an invalid OAuth origin".to_owned())?;
-            if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
-                return Err("credentials contain a non-loopback OAuth origin".to_owned());
-            }
-        }
         Ok(())
     }
 
@@ -253,29 +228,6 @@ fn parse_write_access(scope: &str) -> WriteAccess {
     }
 }
 
-pub struct Pkce {
-    pub verifier: String,
-    pub challenge: String,
-}
-
-/// RFC 7636 S256 verifier/challenge. A 32-byte random verifier encodes to 43
-/// base64url characters, inside the 43..=128 contract range.
-pub fn generate_pkce() -> Result<Pkce, String> {
-    let verifier =
-        URL_SAFE_NO_PAD.encode(harmion_client::random_id().map_err(|error| error.to_string())?);
-    let digest = Sha256::digest(verifier.as_bytes());
-    Ok(Pkce {
-        challenge: URL_SAFE_NO_PAD.encode(digest),
-        verifier,
-    })
-}
-
-pub fn random_state() -> Result<String, String> {
-    Ok(protocol::hex(
-        &harmion_client::random_id().map_err(|error| error.to_string())?,
-    ))
-}
-
 pub fn now_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -298,50 +250,13 @@ pub fn connection_info(dir: &Path) -> Result<ConnectionInfo, String> {
             dir.join(CONNECTION_FILE).display()
         )
     })?;
-    if info.endpoint.parse::<std::net::SocketAddr>().is_err() {
-        return Err(format!(
-            "{} contains an invalid endpoint",
-            dir.join(CONNECTION_FILE).display()
-        ));
-    }
-    Ok(info)
-}
-
-/// Read the OAuth trust root from the same owner-only file that
-/// `harmiond oauth-root` prints as PEM. The daemon stores the CA DER here so no
-/// separate trust-store import is needed for native app refreshes.
-pub fn load_oauth_root(dir: &Path) -> Result<Vec<u8>, String> {
-    let directory = ProtectedDir::open(dir)
-        .map_err(|error| format!("cannot open node directory {}: {error}", dir.display()))?;
-    let bytes = directory
-        .read(OAUTH_IDENTITY_FILE, 65_536)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                format!(
-                    "node has no OAuth trust root ({}); run `harmiond oauth-provision {}` and retry",
-                    dir.join(OAUTH_IDENTITY_FILE).display(),
-                    dir.display()
-                )
-            } else {
-                format!(
-                    "cannot read {}: {error}",
-                    dir.join(OAUTH_IDENTITY_FILE).display()
-                )
-            }
-        })?;
-    let identity: OAuthIdentityFile = serde_json::from_slice(&bytes).map_err(|_| {
+    harmion_client::validate_connection(&info).map_err(|_| {
         format!(
-            "{} is not a valid OAuth identity file",
-            dir.join(OAUTH_IDENTITY_FILE).display()
+            "{} contains an invalid connection",
+            dir.join(CONNECTION_FILE).display()
         )
     })?;
-    let root = OAuthIdentity {
-        root_der: identity.root_der,
-    };
-    if root.root_der.is_empty() {
-        return Err("OAuth identity file contains an empty trust root".to_owned());
-    }
-    Ok(root.root_der)
+    Ok(info)
 }
 
 /// Return true exactly once for a 401: the caller refreshes and retries. A
@@ -363,14 +278,14 @@ pub fn refresh_failure_message(dir: &Path, error: &ClientError) -> String {
         ClientError::OAuth(code) if code == "invalid_grant" => reconnect,
         ClientError::Api(api) if api.status == 400 => reconnect,
         ClientError::Transport | ClientError::Timeout => format!(
-            "cannot reach the node OAuth endpoint ({}); the saved credentials were not changed",
+            "cannot reach the node token endpoint ({}); the saved credentials were not changed",
             dir.display()
         ),
         ClientError::Api(api) => format!(
-            "node OAuth endpoint returned HTTP {}; the saved credentials were not changed",
+            "node token endpoint returned HTTP {}; the saved credentials were not changed",
             api.status
         ),
-        _ => format!("node OAuth refresh failed ({error}); the saved credentials were not changed"),
+        _ => format!("node token refresh failed ({error}); the saved credentials were not changed"),
     }
 }
 
@@ -404,7 +319,6 @@ mod tests {
             refresh_token: REFRESH.to_owned(),
             expires_at: 1_000,
             scope: "read:kind:d2lraQ write:all".to_owned(),
-            oauth_origin: Some("https://127.0.0.1:8788".to_owned()),
             provider_id: None,
             providers: Vec::new(),
         }
@@ -431,29 +345,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
-    }
-
-    #[test]
-    fn pkce_matches_the_rfc_7636_s256_vector() {
-        // RFC 7636 Appendix B.
-        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
-        let generated = generate_pkce().unwrap();
-        assert_eq!(generated.verifier.len(), 43);
-        assert_eq!(generated.challenge.len(), 43);
-        assert_eq!(
-            URL_SAFE_NO_PAD
-                .encode(Sha256::digest(generated.verifier.as_bytes()))
-                .as_str(),
-            generated.challenge
-        );
-        assert!(
-            generated
-                .verifier
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
-        );
     }
 
     #[test]

@@ -9,6 +9,9 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio::{net::TcpListener, sync::watch};
 
+mod support;
+use support::OwnerApi;
+
 #[tokio::test]
 async fn provider_sdk_attaches_invokes_and_observes_timeout_cancel() {
     let identity = Identity {
@@ -23,12 +26,12 @@ async fn provider_sdk_attaches_invokes_and_observes_timeout_cancel() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
     let info = ConnectionInfo {
-        version: 1,
+        version: 2,
         cluster_id: hex(&identity.cluster.0),
         node_id: hex(&identity.node.0),
-        certificate: hex(tls.certificate()),
-        endpoint: endpoint.clone(),
-        oauth_origin: None,
+        certificate: Some(hex(tls.certificate())),
+        endpoint: Some(endpoint.clone()),
+        socket: None,
     };
     let registration = PeerRegistration {
         signing_key: None,
@@ -37,12 +40,13 @@ async fn provider_sdk_attaches_invokes_and_observes_timeout_cancel() {
         cluster_id: info.cluster_id.clone(),
         node_id: info.node_id.clone(),
         binding: PeerBinding::Https {
-            certificate: info.certificate.clone(),
+            certificate: info.certificate.clone().unwrap(),
             endpoint,
         },
     };
+    let owner = OwnerApi::start(store.clone(), tls.clone(), registration.clone(), None).await;
     let (stop, receiver) = watch::channel(false);
-    let server = tokio::spawn(app::serve(
+    let server = tokio::spawn(app::serve_tls(
         listener,
         store.clone(),
         tls,
@@ -56,8 +60,8 @@ async fn provider_sdk_attaches_invokes_and_observes_timeout_cancel() {
             expires_at: i64::MAX.to_string(),
         })
         .unwrap();
-        let admin_client = &admin_client;
-        async move { admin_client.call("issue-app", &body).await.unwrap() }
+        let owner = &owner;
+        async move { owner.call("issue-app", &body).await.unwrap() }
     };
     let provider = issue(GrantSpec {
         read: None,
@@ -65,8 +69,6 @@ async fn provider_sdk_attaches_invokes_and_observes_timeout_cancel() {
         call: false,
         provide: true,
         provide_names: Vec::new(),
-        manage_apps: false,
-        manage_nodes: false,
     })
     .await;
     let provider_credential: [u8; 32] =
@@ -77,8 +79,6 @@ async fn provider_sdk_attaches_invokes_and_observes_timeout_cancel() {
         call: true,
         provide: false,
         provide_names: Vec::new(),
-        manage_apps: false,
-        manage_nodes: false,
     })
     .await;
     let caller_credential: [u8; 32] =
@@ -109,7 +109,7 @@ async fn provider_sdk_attaches_invokes_and_observes_timeout_cancel() {
             code: RPC_NOT_APPROVED
         })
     ));
-    admin_client
+    owner
         .call(
             "interpreter-approve",
             &serde_json::to_vec(&json!({"provider_id": hex(&provider_id)})).unwrap(),

@@ -1,6 +1,6 @@
 # Interpreter v1 契約
 
-更新日: 2026-11-23
+更新日: 2026-12-24
 
 この文書は、一つのHarmionノード内でInterpreterの登録・発見・呼び出しを仲介するv1契約を定める。Interpreterは計算を提供する別プロセスまたは別アプリであり、ノード内に動的ライブラリとしてロードしない。遠隔ノード上のInterpreterを探すこと、未起動の提供元を自動起動することはv1の範囲外。
 
@@ -8,13 +8,13 @@
 
 - **呼び出し元アプリ**: アプリ資格情報で認証され、`call` grantを持つ。
 - **提供元アプリ**: アプリ資格情報で認証され、`provide` grantを持つ。`provide_names`を列挙した場合は、その名前だけを提供できる。Provider APIのWebSocketを自分から開く。
-- **所有者**: `manage_apps`を持つ管理資格情報。Provider登録の承認・同名提供元の選択を行う。
+- **所有者**: 管理プレーン（UDS / SSH stdio、所有者プリンシパル）。Provider登録の承認・同名提供元の選択を所有者管理操作として行う。アプリ grant に `manage_apps`/`manage_nodes` はない。
 - Providerは`call`や`read`を必要としない。逆に、呼び出し元は`provide`を必要としない。
 - 呼び出しによってProviderへHarmionのRead/Write権限を渡さない。Providerが受け取るのは、呼び出し元が固定したContentスナップショットと明示入力だけである。
-- Provider接続は`/provider/v1/connect`へのloopback HTTPS WebSocket。アプリ資格情報を`Authorization: Bearer`で提示する。ブラウザOrigin付き接続は拒否する。ブラウザで動くProviderは、OAuth専用originの`GET /provider/connect?ticket=...`へ単回・短命のticketで接続する。
+- Provider接続は `/provider/v1/connect` へのWebSocket（ローカルアプリは HTTP over UDS、Android SDK のデータプレーンは別UID制約のため暫定 pinned loopback HTTPS）。アプリ資格情報を `Authorization: Bearer` で提示する。Origin付き接続は拒否する。ブラウザProvider用の OAuth origin/ticket 再発行は削除した。
 - grant変更・失効時、提供元セッションは次の呼び出し前にDBで再検査される。資格情報の失効または`provide`の削除で、そのアプリの確立済みセッションは閉じ、実行中の呼び出しは503または401で終了する。`call`の削除・失効では、そのアプリの実行中の呼び出しを終了する。`provide_names`の縮小でも、許可されなくなったProviderのセッションは閉じ、実行中の呼び出しを503で終了する。`provide`全体の削除・アプリ失効では、そのアプリの全Providerセッションを閉じる。
 
-grantはアプリ単位の`call`と`provide`、および`provide`時の任意の許可名`provide_names`を持つ。`provide_names`が空なら全Provider名を提供できる（OAuthの`provide:all`）。名前を列挙した場合はその名前だけを提供でき、同じ名前のProvider登録は所有者承認を待たずにapprovedになる。`call`/`provide`はRead/Writeを含意しない。grant変更で`provide_names`から外れた登録は同一transactionでsupersededになる。呼び出し回数・課金・監査、遠隔ノードへの委譲はv1に含めない。
+grantはアプリ単位の`call`と`provide`、および`provide`時の任意の許可名`provide_names`を持つ。`provide_names`が空なら全Provider名を提供できる。名前を列挙した場合はその名前だけを提供でき、同じ名前のProvider登録は所有者承認を待たずにapprovedになる。`call`/`provide`はRead/Writeを含意しない。grant変更で`provide_names`から外れた登録は同一transactionでsupersededになる。呼び出し回数・課金・監査、遠隔ノードへの委譲はv1に含めない。
 
 ## 2. Provider登録
 
@@ -60,11 +60,9 @@ grantはアプリ単位の`call`と`provide`、および`provide`時の任意の
 
 ### 4.1 ハンドシェイク
 
-`GET /provider/v1/connect`をTLS上で開き、HTTP/1.1 Upgradeを行う。
+`GET /provider/v1/connect` を開き、HTTP/1.1 Upgrade を行う（native ローカルは UDS 上の HTTP、Android SDK は暫定 pinned loopback HTTPS）。
 
-必須ヘッダー: `Host: harmion.local`、`Authorization: Bearer <app credential>`、`Upgrade: websocket`、`Connection: Upgrade`、`Sec-WebSocket-Version: 13`、`Sec-WebSocket-Key`。`Origin`は禁止。認証失敗は401、Upgrade不正は400。
-
-ブラウザProviderは、App APIの`interpreter-ticket`または統合接続の完了応答で得た`websocket_url`を使う。URLはOAuth専用originの`/provider/connect?ticket=...`で、ticketは30秒・単回使用。ticketはアプリと`provider_id`を束縛し、接続時に現在の`provide`・`provide_names`・承認状態をDBで再検査する。ticketをURL・ログへ長期保存しない。
+必須ヘッダー: `Authorization: Bearer <app credential>`、`Upgrade: websocket`、`Connection: Upgrade`、`Sec-WebSocket-Version: 13`、`Sec-WebSocket-Key`。`Origin` は禁止。認証失敗は401、Upgrade不正は400。旧ブラウザProvider用の `interpreter-ticket` / OAuth origin `/provider/connect?ticket=...` / `/connect/ticket` は削除した。接続時に現在の `provide`・`provide_names`・承認状態をDBで再検査する。
 
 101応答後、最初のテキストメッセージを10秒以内に送る。
 
@@ -193,15 +191,9 @@ Providerは処理を中止するよう努める。応答はない。キャンセ
 - `POST /app/v1/interpreter-describe`（本文は32バイトのprovider ID）: `provider_id`、`name`、`contract_version`、`status`、`connected`、`input_schema`、`output_schema`、`default_query`。
 - `connected`は現在のプロセス内セッションだけを表す。過去の接続・到達性・実行保証ではない。
 
-### 5.2 Provider ticket
+### 5.2 Provider ticket（廃止）
 
-`POST /app/v1/interpreter-ticket`（`provide`と承認済みProviderが必要）の本文は32バイトのprovider ID、またはJSON `{"provider_id":"hex"}`。
-
-応答は`ticket`、`expires_in`（秒）、`websocket_url`。OAuth専用originが無効なノードでは400。ブラウザProviderはこのURLへ接続し、`interpreter.attach`を送る。
-
-OAuth originでは、access tokenで同じticketを再発行できる。
-
-`POST /connect/ticket`。ヘッダー`Authorization: Bearer <access token>`、本文`{"provider_id":"hex"}`。CORSはloopback originにだけ許可し、`Authorization`ヘッダーを許可する。ticketは30秒・単回・アプリごと8件・全体128件まで。`connect-complete`の応答を失った場合やWebSocket接続に失敗した場合、再起動後にaccess tokenが残っていれば、このendpointでticketを取り直せる。ticket自体はノードのメモリだけに保持し、ノード再起動では失効する。
+ブラウザProvider用の `interpreter-ticket` と OAuth origin の `/connect/ticket` は削除した。現在のProviderはアプリ資格情報付きで `/provider/v1/connect` に直接接続する。
 
 ### 5.3 呼び出し
 
@@ -245,21 +237,17 @@ OAuth originでは、access tokenで同じticketを再発行できる。
 
 ## 6. 統合接続
 
-アプリの初回接続とProvider登録を、所有者の1回の承認にまとめる。アプリは`connect-start`で要求を作り、所有者は管理UIの「接続」画面で承認・拒否し、アプリは`connect-status`・`connect-complete`で結果を受け取る。
+アプリの初回接続とProvider登録を、所有者の1回の承認にまとめる。アプリはApp APIの`connect-start`で要求を作り、所有者は管理プレーン（TUIの承認受信箱または管理CLI）で承認・拒否し、アプリは`connect-status`・`connect-complete`で単回codeを受け取ってApp APIのローカルtoken endpointでトークンに交換する。旧OAuth origin、ブラウザヘルパーページ、CORS、PKCE、loopback callbackは削除した。
 
 ### 6.1 開始
 
-`POST /app/v1/connect-start`（App APIでは資格情報不要）またはOAuth専用originの`POST /connect/start`。本文は次のJSON。
+`POST /app/v1/connect-start`（App APIでは資格情報不要）。本文は次のJSON（version 2）。
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "name": "AntiWebUI",
-  "redirect_uri": "http://127.0.0.1:43123/callback",
-  "web_origin": "http://127.0.0.1:43123",
   "client_id": "省略可: 既存OAuthクライアントID hex",
-  "challenge": "PKCE S256 challenge 43文字",
-  "state": "アプリが生成したstate",
   "grants": {"read": {"type":"all"}, "call": true, "provide": true, "provide_names": ["ledger/balance"]},
   "providers": [
     {"name": "ledger/balance", "contract_version": 1, "input_schema": {}, "output_schema": {}, "default_query": {"kinds": ["ledger"]}},
@@ -269,42 +257,29 @@ OAuth originでは、access tokenで同じticketを再発行できる。
 }
 ```
 
-- `version`は1。`name`は1〜128バイト。`redirect_uri`はIPリテラルのloopback HTTP。`web_origin`を指定する場合は`redirect_uri`と同じoriginの`http://127.0.0.1:PORT`または`http://[::1]:PORT`で、パス・クエリを持たない。
+- `version`は2。`name`は1〜128バイトで制御文字なし。redirect_uri/web_origin/PKCE challenge/stateはない。
 - `grants`に`manage_apps`/`manage_nodes`は指定できない。`call`/`provide`はRead/Writeを含意しない。`provide`をtrueにする場合は`provide_names`を1〜32個列挙する。`providers`は最大8件で、各名前が`provide_names`に含まれること。名前の重複は拒否する。旧クライアント用の単数`provider`も受け付けるが、`providers`とは同時に指定できない。
 - `provider_replace`はアプリからの置換希望であり、`providers`の全名前に適用される。所有者の承認時に明示的な`replace`がなければ置換しない。
-- `state`は1〜512バイト、制御文字なし。`challenge`は32バイトのS256。本文は192 KiB以下。未知フィールドは拒否する。
-- 応答は`connection_id`、`request_secret`（アプリだけが保持）、`expires_at`、任意で`verification_url`。要求は15分で失効し、同時に32件まで。`request_secret`はURL・ログへ出さない（`verification_url`はフラグメントに含める）。
-- 既存`client_id`を指定した場合、登録済みの名前・redirectと一致しなければならない。未指定の場合、承認時にOAuthクライアントを作成する。
+- 本文は192 KiB以下。未知フィールドは拒否する。
+- 応答は`connection_id`、`request_secret`（アプリだけが保持）、`expires_at`、`name`、`grants`。要求は15分で失効し、同時に32件まで。`request_secret`はURL・ログへ出さない。
+- 既存`client_id`を指定した場合、登録済みの名前と一致しなければならない。未指定の場合、承認時にOAuthクライアントを作成する。
 
-### 6.2 所有者の承認
+### 6.2 所有者の承認（管理プレーン）
 
-- `POST /app/v1/connect-list`（`manage_apps`）: `{"connections":[...]}`。保留・承認済み・拒否・完了・期限切れを新しい順に最大32件返す。アプリ名、callback、web origin、grant、Provider manifest、状態、期限を含む。`request_secret`は返さない。
-- `POST /app/v1/connect-approve`（`manage_apps`）: `{"connection_id":"hex","allow":true|false,"replace":false}`。
+- 管理プレーンの `connect-list`（所有者）: `{"connections":[...]}`。保留・承認済み・拒否・完了・期限切れを新しい順に最大32件返す。アプリ名、app_id/client_id、grant、Provider manifest、状態、期限を含む。`request_secret`と旧redirect_uri/web_originは返さない。
+- 管理プレーンの `connect-approve`（所有者、R2）: `{"connection_id":"hex","allow":true|false,"replace":false,"expires_at":null}`。enforce有効時は所有者署名が必要。
   - 承認時、OAuthクライアントの作成（必要時）、grantの確定、Provider登録・承認を1つのDB transactionで行う。`provide_names`にあるProvider名は自動承認される。同名の承認済みProviderが別にあり`replace`がfalseなら409 `interpreter_name_conflict`。`replace`がtrueなら既存をsupersededにし、実行中セッションを閉じる。
   - 拒否時は資格情報もProviderも発行しない。
   - 承認・拒否は冪等ではなく、pending以外は409/410。
-- 承認後、アプリは`connect-status`で`approved`を確認する。
 
 ### 6.3 状態と完了
 
-- `POST /app/v1/connect-status`（App APIでは資格情報不要）またはOAuth origin`POST /connect/status`。本文は`{"connection_id":"hex","request_secret":"hex"}`。応答は`connection_id`、`status`（`pending`/`approved`/`denied`/`completed`/`expired`）、`name`、`web_origin`、`provider_name`（先頭）、`provider_names`（全件）、`expires_at`。secret不一致は404。
-- `POST /app/v1/connect-complete`またはOAuth origin`POST /connect/complete`。本文は`{"connection_id":"hex","request_secret":"hex","code_verifier":"PKCE verifier"}`。
-  - 承認済みでsecretとPKCEが一致した場合だけ、access token（10分）、refresh token（30日系列）、scope、`client_id`、Providerごとの`provider_id`・`name`・任意の`ticket`/`websocket_url`を返す。`providers`が全件で、単数`provider`は先頭の互換エイリアス。完了は単回で、応答を失った場合は要求を作り直す。
+- `POST /app/v1/connect-status`（App APIでは資格情報不要）。本文は`{"connection_id":"hex","request_secret":"hex"}`。応答は`connection_id`、`status`（`pending`/`approved`/`denied`/`completed`/`expired`）、`name`、`provider_name`（先頭）、`provider_names`（全件）、`expires_at`。secret不一致は404。
+- `POST /app/v1/connect-complete`。本文は`{"connection_id":"hex","request_secret":"hex"}`（PKCE verifierはない）。
+  - 承認済みでsecretが一致した場合だけ、単回の`code`（60秒）、`client_id`、`provider`/`providers`（各`provider_id`・`name`）を返す。access/refresh tokenは直接返さない。完了は単回で、応答を失った場合は要求を作り直す。
   - 未承認は409 `connection_pending`、拒否は403 `connection_denied`、期限切れは410 `connection_expired`、完了済みは409 `connection_completed`。secret不一致は404。
-  - 応答のscopeは承認時のgrantを表す。App APIの認証時はDBの現在grantを再検査するため、以後の縮小・失効は既存access tokenにも及ぶ。
-  - 同じ`connection_id`・request secret・PKCE verifierの完了要求は、成功後60秒間プロセス内キャッシュから同じ応答を返す。ノード再起動後はキャッシュが消えるため409 `connection_completed`になる。
-
-### 6.4 Webアプリの完了通知
-
-OAuth専用originは`GET /connect`に小さなヘルパーページを返す。Webアプリは`verification_url`をポップアップで開く。ページはフラグメントの`connection_id`・`request_secret`・`state`を使い、`/connect/status`をポーリングする。承認・拒否・期限切れになると、`web_origin`をtargetOriginにして次を`window.opener.postMessage`する。
-
-```json
-{"type":"harmion-connect","status":"approved","connection_id":"hex","state":"..."}
-```
-
-- ページは`request_secret`やトークンをopenerへ送らない。アプリはメッセージの`event.origin`がOAuth origin、`state`が自分で生成した値であることを確認し、自分で`connect-complete`を呼ぶ。
-- ポップアップが使えない場合は、アプリが直接`connect-status`をポーリングしてもよい。
-- `connect-start`・`connect-status`・`connect-complete`・`connect-ticket`はCORSを許可する。Originはloopbackのhttp/httpsだけ。`connect-ticket`だけは`Authorization: Bearer`を受け付け、他はCookie・資格情報を受け付けない。
+  - 同じ`connection_id`・request secretの完了要求は、成功後60秒間プロセス内キャッシュから同じ応答を返す。ノード再起動後はキャッシュが消えるため409 `connection_completed`になる。
+- アプリは `POST /app/v1/oauth-token` に `{"grant_type":"authorization_code","client_id":"hex","code":"hex"}` を送り、`token_type`、`access_token`、`refresh_token`、`expires_in`、`scope`、`client_id` を得る。refreshは `{"grant_type":"refresh_token","client_id":"hex","refresh_token":"hex"}`。コード・トークンの期限と再利用検出は App API の契約に従う。
 
 ## 7. エラーと限界
 

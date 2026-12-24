@@ -1028,8 +1028,15 @@ impl Transaction for SqlTransaction<'_> {
         Ok(())
     }
     fn has_apps(&mut self) -> Result<bool, Error> {
+        // The hidden owner principal row is internal plumbing for scoped
+        // receipts/sessions and must not make bootstrap_admin think a user app
+        // already exists.
         self.sql
-            .query_row("SELECT EXISTS(SELECT 1 FROM apps)", [], |r| r.get(0))
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM apps WHERE app_id != ?1)",
+                rusqlite::params![harmion_node::access::OWNER_APP_ID.0],
+                |r| r.get(0),
+            )
             .map_err(db)
     }
     fn app_by_verifier(&mut self, verifier: [u8; 32]) -> Result<Option<App>, Error> {

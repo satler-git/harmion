@@ -1,7 +1,7 @@
 use harmion_domain::{ClusterId, NodeId};
 use harmion_node::{
     Error,
-    access::Credential,
+    access::{Actor, Credential},
     application::{self, Host},
     membership, membership_log,
     membership_state::{self, MembershipSigner, Status},
@@ -56,6 +56,7 @@ struct Test {
     path: PathBuf,
     identity: Identity,
     db: SqliteStore,
+    #[allow(dead_code)]
     admin: Credential,
 }
 impl Test {
@@ -74,8 +75,16 @@ impl Test {
         let mut db = SqliteStore::open(path.join("db"), identity).unwrap();
         let (_, admin) = application::bootstrap_admin(&mut db, &mut Entropy(10), i64::MAX).unwrap();
         membership_state::initialize(&mut db, &signer(2), member(2), true).unwrap();
-        membership_state::approve(&mut db, 0, &admin, &signer(2), CLUSTER, member(3), [1; 32])
-            .unwrap();
+        membership_state::approve(
+            &mut db,
+            0,
+            Actor::Owner,
+            &signer(2),
+            CLUSTER,
+            member(3),
+            [1; 32],
+        )
+        .unwrap();
         Self {
             path,
             identity,
@@ -198,7 +207,7 @@ fn cutoff_revokes_a_previously_seen_but_unretained_admission() {
     membership_state::approve(
         &mut t.db,
         0,
-        &t.admin,
+        Actor::Owner,
         &signer(2),
         CLUSTER,
         member(4),
@@ -211,7 +220,7 @@ fn cutoff_revokes_a_previously_seen_but_unretained_admission() {
         membership_state::approve(
             &mut t.db,
             0,
-            &t.admin,
+            Actor::Owner,
             &signer(2),
             CLUSTER,
             member(3),
@@ -238,7 +247,7 @@ fn self_retirement_blocks_data_and_management_but_not_evidence_exchange() {
         membership_state::approve(
             &mut t.db,
             0,
-            &t.admin,
+            Actor::Owner,
             &signer(2),
             CLUSTER,
             member(4),
@@ -673,21 +682,38 @@ fn a_joined_node_cannot_use_its_local_identity_as_cluster_authority() {
         epoch: LogEpoch([4; 32]),
     };
     let mut c = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::bootstrap_admin(&mut c, &mut Entropy(20), i64::MAX).unwrap();
+    let (_, _admin) = application::bootstrap_admin(&mut c, &mut Entropy(20), i64::MAX).unwrap();
     membership_state::initialize(&mut c, &signer(4), member(4), false).unwrap();
     assert!(matches!(
-        membership_state::approve(&mut c, 0, &admin, &signer(4), CLUSTER, member(5), [8; 32]),
+        membership_state::approve(
+            &mut c,
+            0,
+            Actor::Owner,
+            &signer(4),
+            CLUSTER,
+            member(5),
+            [8; 32]
+        ),
         Err(Error::Unauthenticated)
     ));
     let root =
         a.db.transaction(|tx| tx.membership_root())
             .unwrap()
             .unwrap();
-    membership_state::join(&mut c, 0, &admin, CLUSTER, member(2), root.clone(), false).unwrap();
+    membership_state::join(
+        &mut c,
+        0,
+        Actor::Owner,
+        CLUSTER,
+        member(2),
+        root.clone(),
+        false,
+    )
+    .unwrap();
     membership_state::approve(
         &mut a.db,
         0,
-        &a.admin,
+        Actor::Owner,
         &signer(2),
         CLUSTER,
         member(4),
@@ -709,7 +735,9 @@ fn a_joined_node_cannot_use_its_local_identity_as_cluster_authority() {
     })
     .unwrap();
     assert!(matches!(
-        membership_state::inspect(&mut c, &admin, 0).unwrap().nodes[&member(4).node],
+        membership_state::inspect(&mut c, Actor::Owner, 0)
+            .unwrap()
+            .nodes[&member(4).node],
         Status::Active(_)
     ));
     // B's cut knows A's approval of B but not A's approval of C.
@@ -723,11 +751,21 @@ fn a_joined_node_cannot_use_its_local_identity_as_cluster_authority() {
     c.transaction(|tx| membership_state::apply(tx, &[retire_a]))
         .unwrap();
     assert_eq!(
-        membership_state::inspect(&mut c, &admin, 0).unwrap().nodes[&member(4).node],
+        membership_state::inspect(&mut c, Actor::Owner, 0)
+            .unwrap()
+            .nodes[&member(4).node],
         Status::Unconfirmed
     );
     assert!(matches!(
-        membership_state::approve(&mut c, 0, &admin, &signer(4), CLUSTER, member(5), [9; 32]),
+        membership_state::approve(
+            &mut c,
+            0,
+            Actor::Owner,
+            &signer(4),
+            CLUSTER,
+            member(5),
+            [9; 32]
+        ),
         Err(Error::Unauthenticated)
     ));
     // Restart initialization cannot turn a joined node into a new founder.
@@ -737,7 +775,9 @@ fn a_joined_node_cannot_use_its_local_identity_as_cluster_authority() {
         root
     );
     assert_eq!(
-        membership_state::inspect(&mut c, &admin, 0).unwrap().nodes[&member(4).node],
+        membership_state::inspect(&mut c, Actor::Owner, 0)
+            .unwrap()
+            .nodes[&member(4).node],
         Status::Unconfirmed
     );
 }
@@ -806,7 +846,7 @@ fn a_dismissal_cannot_release_hidden_admissions_past_the_member_budget() {
         apply(&mut t, &[dismiss]),
         Err(Error::InvalidRequest)
     ));
-    let live = membership_state::inspect(&mut t.db, &t.admin, 0)
+    let live = membership_state::inspect(&mut t.db, Actor::Owner, 0)
         .unwrap()
         .nodes
         .values()
@@ -824,14 +864,14 @@ fn a_join_with_a_distinct_anchor_projects_the_anchor_into_the_peer_table() {
         epoch: LogEpoch([5; 32]),
     };
     let mut b = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::bootstrap_admin(&mut b, &mut Entropy(30), i64::MAX).unwrap();
+    let (_, _admin) = application::bootstrap_admin(&mut b, &mut Entropy(30), i64::MAX).unwrap();
     membership_state::initialize(&mut b, &signer(5), member(5), false).unwrap();
     let root =
         a.db.transaction(|tx| tx.membership_root())
             .unwrap()
             .unwrap();
     // contact is member 3; the root certificate admits anchor member 2.
-    membership_state::join(&mut b, 0, &admin, CLUSTER, member(3), root, false).unwrap();
+    membership_state::join(&mut b, 0, Actor::Owner, CLUSTER, member(3), root, false).unwrap();
     b.transaction(|tx| {
         assert!(tx.peer(member(3).node)?.is_some(), "contact is projected");
         assert!(

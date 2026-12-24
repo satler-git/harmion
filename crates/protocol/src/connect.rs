@@ -1,34 +1,30 @@
-//! Integrated OAuth connection offer and status contract.
 use crate::interpreter::{ProviderRegistration, validate_provider_name};
 use crate::{CodecError, GrantSpec, hex, unhex};
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use url::{Host as UrlHost, Url};
 
-pub const CONNECTION_VERSION: u32 = 1;
+pub const CONNECTION_VERSION: u32 = 2;
 pub const MAX_OFFER_BYTES: usize = 192 * 1024;
-pub const MAX_CONNECTION_STATE: usize = 512;
 pub const MAX_CONNECTION_NAME: usize = 128;
 pub const CONNECTION_TTL_SECONDS: i64 = 15 * 60;
 pub const MAX_PENDING_CONNECTIONS: usize = 32;
 /// One connection offer may register at most this many Provider manifests.
 pub const MAX_CONNECTION_PROVIDERS: usize = 8;
+/// Authorization code lifetime after an approved connection completes.
+pub const AUTHORIZATION_CODE_TTL_SECONDS: i64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ConnectionId(pub [u8; 32]);
 
+/// An app asks for local grants. There is no browser redirect or PKCE: the app
+/// proves the one-time request secret and exchanges the issued code over the
+/// local App API Unix socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionOffer {
     pub version: u32,
     pub name: String,
-    pub redirect_uri: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web_origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
-    pub challenge: String,
-    pub state: String,
     pub grants: GrantSpec,
     /// Legacy single-Provider manifest. New clients send `providers` instead;
     /// the two fields are mutually exclusive.
@@ -95,15 +91,13 @@ pub struct ConnectionStarted {
     pub connection_id: String,
     pub request_secret: String,
     pub expires_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verification_url: Option<String>,
 }
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ConnectionStatusView {
     pub connection_id: String,
     pub status: &'static str,
     pub name: String,
-    pub web_origin: Option<String>,
     /// First Provider name, retained for older clients.
     pub provider_name: Option<String>,
     /// Every Provider name requested by this connection, in offer order.
@@ -121,33 +115,11 @@ pub fn validate_offer(offer: &ConnectionOffer) -> Result<(), CodecError> {
     {
         return Err(CodecError::InvalidFieldValue);
     }
-    validate_redirect(&offer.redirect_uri)?;
-    if let Some(origin) = &offer.web_origin {
-        validate_web_origin(origin, &offer.redirect_uri)?;
-    }
     if let Some(client) = &offer.client_id {
         unhex::<32>(client)?;
     }
-    if offer.challenge.len() != 43 {
-        return Err(CodecError::InvalidFieldValue);
-    }
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&offer.challenge)
-        .map_err(|_| CodecError::InvalidFieldValue)?;
-    if challenge.len() != 32 {
-        return Err(CodecError::InvalidFieldValue);
-    }
-    if offer.state.is_empty()
-        || offer.state.len() > MAX_CONNECTION_STATE
-        || offer.state.chars().any(char::is_control)
-    {
-        return Err(CodecError::InvalidFieldValue);
-    }
     let grants = &offer.grants;
-    if grants.manage_apps
-        || grants.manage_nodes
-        || (grants.read.is_none() && grants.write.is_none() && !grants.call && !grants.provide)
-    {
+    if grants.read.is_none() && grants.write.is_none() && !grants.call && !grants.provide {
         return Err(CodecError::InvalidFieldValue);
     }
     if grants.provide {
@@ -183,58 +155,6 @@ pub fn validate_offer(offer: &ConnectionOffer) -> Result<(), CodecError> {
     Ok(())
 }
 
-pub fn validate_redirect(redirect: &str) -> Result<(), CodecError> {
-    if redirect.len() > 2048 || !redirect.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(CodecError::InvalidFieldValue);
-    }
-    let parsed = Url::parse(redirect).map_err(|_| CodecError::InvalidFieldValue)?;
-    if parsed.scheme() != "http"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err(CodecError::InvalidFieldValue);
-    }
-    let loopback = match parsed.host() {
-        Some(UrlHost::Ipv4(ip)) => ip.is_loopback(),
-        Some(UrlHost::Ipv6(ip)) => ip.is_loopback(),
-        _ => false,
-    };
-    if !loopback || parsed.port() == Some(0) {
-        return Err(CodecError::InvalidFieldValue);
-    }
-    Ok(())
-}
-
-pub fn validate_web_origin(origin: &str, redirect: &str) -> Result<(), CodecError> {
-    let url = Url::parse(origin).map_err(|_| CodecError::InvalidFieldValue)?;
-    if url.scheme() != "http"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.port() == Some(0)
-    {
-        return Err(CodecError::InvalidFieldValue);
-    }
-    // The contract names exactly `http://127.0.0.1:PORT` or `http://[::1]:PORT`;
-    // any other loopback literal is rejected (PD-8).
-    let loopback = match url.host() {
-        Some(UrlHost::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
-        Some(UrlHost::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
-        _ => false,
-    };
-    if !loopback {
-        return Err(CodecError::InvalidFieldValue);
-    }
-    let redirect = Url::parse(redirect).map_err(|_| CodecError::InvalidFieldValue)?;
-    if redirect.origin() != url.origin() {
-        return Err(CodecError::InvalidFieldValue);
-    }
-    Ok(())
-}
-
 pub fn decode_offer(bytes: &[u8]) -> Result<ConnectionOffer, CodecError> {
     if bytes.len() > MAX_OFFER_BYTES {
         return Err(CodecError::TooLarge);
@@ -265,28 +185,22 @@ pub struct ConnectionStatusRequest {
 pub struct ConnectionCompleteRequest {
     pub connection_id: String,
     pub request_secret: String,
-    pub code_verifier: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderConnectionInfo {
     pub provider_id: String,
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ticket: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub websocket_url: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// Result of completing an owner-approved connection. The app exchanges the
+/// single-use code at the local token endpoint for access and refresh tokens.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConnectionCompletion {
-    pub token_type: &'static str,
-    pub access_token: String,
-    pub refresh_token: String,
+    pub code: String,
     pub expires_in: i64,
-    pub scope: String,
     pub client_id: String,
-    /// First Provider connection, retained for older clients.
+    /// First Provider connection, retained for compatibility.
     pub provider: Option<ProviderConnectionInfo>,
     /// Every Provider registered by the approval, in offer order.
     pub providers: Vec<ProviderConnectionInfo>,
@@ -304,8 +218,27 @@ pub struct ConnectionApproval {
     pub expires_at: Option<String>,
 }
 
+/// Local token endpoint request. Authorization codes are single-use and bound
+/// to the client id; refresh tokens rotate on every use.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderTicketRequest {
-    pub provider_id: String,
+#[serde(tag = "grant_type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TokenRequest {
+    AuthorizationCode {
+        client_id: String,
+        code: String,
+    },
+    RefreshToken {
+        client_id: String,
+        refresh_token: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TokenResponse {
+    pub token_type: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in: i64,
+    pub scope: String,
+    pub client_id: String,
 }

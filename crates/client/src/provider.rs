@@ -1,10 +1,11 @@
 //! Rust Provider SDK: authenticated loopback WebSocket to one local node.
-use crate::{Connection, Error, PinnedEndpoint, protocol, random_id};
+use crate::{Connection, Error, protocol, random_id};
 use base64::Engine;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{Request, header, upgrade::on};
 use hyper_util::rt::TokioIo;
+use protocol::ConnectionInfo;
 use protocol::interpreter::{
     Display, InvocationId, InvokeChunkParams, InvokeEndParams, InvokeParams, InvokeStream,
     ProviderFailure, ProviderId, RPC_ATTACH, RPC_CANCEL, RPC_INVOKE, RPC_INVOKE_CHUNK,
@@ -12,15 +13,12 @@ use protocol::interpreter::{
     rpc_error, rpc_request, rpc_result, validate_invoke_stream,
 };
 use protocol::websocket::{Frame, MAX_FRAME_PAYLOAD, Opcode, encode_frame, parse_frame};
-use protocol::{ConnectionInfo, TLS_NAME};
 use serde_json::{Value as Json, json};
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
     time::{sleep, timeout},
 };
-use tokio_rustls::TlsConnector;
 
 const CONNECT_DEADLINE: Duration = Duration::from_secs(60);
 const ATTACH_DEADLINE: Duration = Duration::from_secs(10);
@@ -58,26 +56,8 @@ impl ProviderClient {
         provider: ProviderId,
     ) -> Result<Self, Error> {
         let provider_id = provider;
-        let pinned = PinnedEndpoint::new(&info)?;
-        let tcp = TcpStream::connect(pinned.endpoint).await?;
-        let tls = TlsConnector::from(pinned.tls.clone())
-            .connect(
-                TLS_NAME.try_into().map_err(|_| Error::InvalidDiscovery)?,
-                tcp,
-            )
-            .await
-            .map_err(|_| Error::Transport)?;
-        if tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certificates| certificates.first())
-            .map(|certificate| certificate.as_ref())
-            != Some(pinned.certificate.as_slice())
-        {
-            return Err(Error::InvalidResponse);
-        }
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        let stream = crate::open_connection_stream(&info).await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|_| Error::Transport)?;
         let connection = Connection(tokio::spawn(async move {
@@ -94,7 +74,7 @@ impl ProviderClient {
         let request = Request::builder()
             .method(hyper::Method::GET)
             .uri("/provider/v1/connect")
-            .header(header::HOST, TLS_NAME)
+            .header(header::HOST, protocol::TLS_NAME)
             .header(header::AUTHORIZATION, authorization)
             .header(header::UPGRADE, "websocket")
             .header(header::CONNECTION, "Upgrade")

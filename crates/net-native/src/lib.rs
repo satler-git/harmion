@@ -1,12 +1,14 @@
 //! Native HTTP/TLS host adapters. Shared node semantics remain in harmion-node.
 pub mod app;
 mod connect;
-mod export;
+mod error_map;
+pub use error_map::code as error_code;
 mod frontier;
 mod interpreter;
 pub mod iroh_peer;
+pub mod management;
+pub mod management_server;
 mod membership_sync;
-pub mod oauth_browser;
 pub mod peer;
 pub mod peer_v2;
 pub mod recovery;
@@ -149,7 +151,6 @@ pub struct SharedStore<S> {
     sync: Arc<Mutex<RoundLocks>>,
     local_save: Arc<tokio::sync::Notify>,
     changes: tokio::sync::watch::Sender<()>,
-    oauth: Arc<std::sync::OnceLock<Arc<oauth_browser::Service>>>,
     /// Peers that sent an authenticated sync command since the scheduler last
     /// looked. The scheduler uses this to clear a failure backoff without
     /// another database read on every inbound request.
@@ -163,7 +164,6 @@ impl<S> Clone for SharedStore<S> {
             sync: self.sync.clone(),
             local_save: self.local_save.clone(),
             changes: self.changes.clone(),
-            oauth: self.oauth.clone(),
             seen: self.seen.clone(),
         }
     }
@@ -176,7 +176,6 @@ impl<S: Store + Send + 'static> SharedStore<S> {
             sync: Arc::new(Mutex::new(RoundLocks::new())),
             local_save: Arc::new(tokio::sync::Notify::new()),
             changes: tokio::sync::watch::Sender::new(()),
-            oauth: Arc::new(std::sync::OnceLock::new()),
             seen: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
         }
     }
@@ -276,3 +275,6 @@ impl<S: Store + Send + 'static> SharedStore<S> {
         f(&mut *store)
     }
 }
+
+/// HTTP response body type shared by the App API and WebSocket transport.
+pub(crate) type Body = http_body_util::combinators::UnsyncBoxBody<bytes::Bytes, std::io::Error>;

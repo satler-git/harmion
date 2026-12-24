@@ -188,7 +188,7 @@ fn indexed_legacy_versions_still_migrate_after_stream_verification() {
         if version < 9 {
             sql.execute_batch(
                 "DROP TABLE oauth_refresh; DROP TABLE oauth_access; DROP TABLE oauth_families;
-                DROP TABLE oauth_codes; DROP TABLE oauth_pending; DROP TABLE oauth_clients;",
+                DROP TABLE oauth_codes; DROP TABLE oauth_clients;",
             )
             .unwrap();
         }

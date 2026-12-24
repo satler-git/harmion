@@ -144,14 +144,15 @@ fn insert_app(
 pub fn issue_app(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     grants: Grants,
     expires_at: i64,
 ) -> Result<(AppId, Credential), Error> {
     validate_grants(&grants)?;
+    let actor = actor.into();
     store.transaction(|tx| {
-        let principal = authenticate(tx, credential, host.now_micros())?;
-        if !principal.app.grants.manage_apps {
+        let principal = authenticate(tx, actor, host.now_micros())?;
+        if !principal.owner {
             return Err(Error::Forbidden);
         }
         insert_app(tx, host, grants, expires_at)
@@ -160,7 +161,7 @@ pub fn issue_app(
 pub fn change_grants(
     store: &mut impl Store,
     now: i64,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     id: AppId,
     grants: Grants,
     revoked: bool,
@@ -173,16 +174,17 @@ pub fn change_grants(
             return Err(Error::InvalidRequest);
         }
     }
+    let actor = actor.into();
     store.transaction(|tx| {
-        let principal = authenticate(tx, credential, now)?;
-        if !principal.app.grants.manage_apps {
+        let principal = authenticate(tx, actor, now)?;
+        if !principal.owner {
             return Err(Error::Forbidden);
         }
         let mut app = tx.app_by_id(id)?.ok_or(Error::NotFound)?;
-        // An app must not lock the management surface out of itself. This used to
-        // let the hidden Android admin credential drop manage_apps/manage_nodes
-        // or shorten its own deadline and make Apps/Peers/approval fail with 403.
-        if app.id == principal.app.id
+        // A legacy app credential must not lock itself out; the owner channel
+        // has no app row and may revoke or shorten any app.
+        if !principal.owner
+            && app.id == principal.app.id
             && (revoked || !grants.manage_apps || !grants.manage_nodes || expires_at.is_some())
         {
             return Err(Error::Forbidden);
@@ -211,11 +213,12 @@ pub fn change_grants(
 pub fn revoke_self(
     store: &mut impl Store,
     now: i64,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
 ) -> Result<AppId, Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        let principal = authenticate(tx, credential, now)?;
-        if principal.app.grants.is_administrator() {
+        let principal = authenticate(tx, actor, now)?;
+        if principal.owner || principal.app.grants.is_administrator() {
             return Err(Error::Forbidden);
         }
         let mut app = tx.app_by_id(principal.app.id)?.ok_or(Error::NotFound)?;
@@ -234,23 +237,24 @@ pub fn revoke_self(
 pub fn get(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     id: ContentId,
 ) -> Result<ReadView, Error> {
-    get_with_tokens(store, host, credential, id, true, TokenFormat::V1)
+    get_with_tokens(store, host, actor, id, true, TokenFormat::V1)
 }
 
 /// `edit_tokens = false` serves a display-only view without minting a token.
 pub fn get_with_tokens(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     id: ContentId,
     edit_tokens: bool,
     format: TokenFormat,
 ) -> Result<ReadView, Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        let principal = authenticate(tx, credential, host.now_micros())?;
+        let principal = authenticate(tx, actor, host.now_micros())?;
         let grants = &principal.app.grants;
         // Cheap checks before materializing the whole history: an app without
         // Read cannot learn anything from it, and an oversized history is
@@ -290,52 +294,49 @@ pub fn get_with_tokens(
 pub fn get_conflicts(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     id: ContentId,
 ) -> Result<ConflictView, Error> {
-    get_conflicts_with_format(store, host, credential, id, TokenFormat::V1)
+    get_conflicts_with_format(store, host, actor, id, TokenFormat::V1)
 }
 
 pub fn get_conflicts_with_format(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     id: ContentId,
     format: TokenFormat,
 ) -> Result<ConflictView, Error> {
-    read_conflicts(store, host, credential, id, false, format)
+    read_conflicts(store, host, actor, id, false, format)
 }
 /// Owner management tool can inspect deleted contents and obtain a restore token.
 pub fn inspect(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     id: ContentId,
 ) -> Result<ConflictView, Error> {
-    inspect_with_format(store, host, credential, id, TokenFormat::V1)
+    inspect_with_format(store, host, actor, id, TokenFormat::V1)
 }
 
 pub fn inspect_with_format(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     id: ContentId,
     format: TokenFormat,
 ) -> Result<ConflictView, Error> {
-    read_conflicts(store, host, credential, id, true, format)
+    read_conflicts(store, host, actor, id, true, format)
 }
 
 pub fn metrics(
     store: &mut impl Store,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     now: i64,
 ) -> Result<harmion_protocol::metrics::NodeMetrics, Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        if !authenticate(tx, credential, now)?
-            .app
-            .grants
-            .is_administrator()
-        {
+        if !authenticate(tx, actor, now)?.owner {
             return Err(Error::Forbidden);
         }
         tx.node_metrics(now)
@@ -344,15 +345,16 @@ pub fn metrics(
 fn read_conflicts(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     id: ContentId,
     management: bool,
     format: TokenFormat,
 ) -> Result<ConflictView, Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        let principal = authenticate(tx, credential, host.now_micros())?;
+        let principal = authenticate(tx, actor, host.now_micros())?;
         let grants = &principal.app.grants;
-        if management && !grants.is_administrator() {
+        if management && !principal.owner {
             return Err(Error::Forbidden);
         }
         let snapshot = read_content_graph(tx, id)?
@@ -430,16 +432,13 @@ fn candidate_value<'a>(
 /// the fixed management snapshot. Concurrent arrivals cannot change the pair.
 pub fn merge_input(
     store: &mut impl Store,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     now: i64,
     request: MergeInputRequest,
 ) -> Result<MergeInput, Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        if !authenticate(tx, credential, now)?
-            .app
-            .grants
-            .is_administrator()
-        {
+        if !authenticate(tx, actor, now)?.owner {
             return Err(Error::Forbidden);
         }
         let graph = read_content_graph(tx, request.content)?;
@@ -526,32 +525,31 @@ fn save_response(
 pub fn save(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     request: &SaveRequest,
 ) -> Result<SaveResult, Error> {
-    save_with_outcome(store, host, credential, request).map(|(result, _)| result)
+    save_with_outcome(store, host, actor, request).map(|(result, _)| result)
 }
 
 /// Returns the receipt and whether the transaction committed a new update.
 pub fn save_with_outcome(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     request: &SaveRequest,
 ) -> Result<(SaveResult, bool), Error> {
-    save_with_outcome_format(store, host, credential, request, TokenFormat::V1)
+    save_with_outcome_format(store, host, actor, request, TokenFormat::V1)
 }
 
 pub fn save_with_outcome_format(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     request: &SaveRequest,
     format: TokenFormat,
 ) -> Result<(SaveResult, bool), Error> {
-    store.transaction(|tx| {
-        save_in_transaction(tx, host, credential, request, SaveMode::Content, format)
-    })
+    let actor = actor.into();
+    store.transaction(|tx| save_in_transaction(tx, host, actor, request, SaveMode::Content, format))
 }
 
 pub(crate) enum SaveMode {
@@ -564,12 +562,12 @@ pub(crate) enum SaveMode {
 pub(crate) fn save_in_transaction(
     tx: &mut dyn Transaction,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     request: &SaveRequest,
     mode: SaveMode,
     format: TokenFormat,
 ) -> Result<(SaveResult, bool), Error> {
-    let principal = authenticate(tx, credential, host.now_micros())?;
+    let principal = authenticate(tx, actor, host.now_micros())?;
     let grants = &principal.app.grants;
     let (bytes, policy) = match mode {
         SaveMode::Content => (encode_save_request(request)?, ConflictPolicy::Allow),
@@ -851,15 +849,20 @@ fn write_new(
 /// `manage_apps`; it never exposes verifiers or tokens.
 pub fn list_apps(
     store: &mut impl Store,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     now: i64,
 ) -> Result<Vec<crate::access::App>, Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        let principal = authenticate(tx, credential, now)?;
-        if !principal.app.grants.manage_apps {
+        let principal = authenticate(tx, actor, now)?;
+        if !principal.owner {
             return Err(Error::Forbidden);
         }
-        tx.apps()
+        Ok(tx
+            .apps()?
+            .into_iter()
+            .filter(|app| app.id != crate::access::OWNER_APP_ID)
+            .collect())
     })
 }
 
@@ -882,10 +885,11 @@ impl std::fmt::Debug for BatchItemResult {
 pub fn save_batch(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     body: &[u8],
     format: TokenFormat,
 ) -> Result<(Vec<BatchItemResult>, bool), Error> {
+    let actor = actor.into();
     use sha2::{Digest, Sha256};
     let batch = harmion_protocol::batch::decode_save_batch_indexed(body).map_err(|err| {
         let source = Error::Codec(err.source);
@@ -902,7 +906,7 @@ pub fn save_batch(
     let mut identity = b"HBS\0".to_vec();
     identity.extend(Sha256::digest(body));
     store.transaction(|tx| {
-        let principal = authenticate(tx, credential, host.now_micros())?;
+        let principal = authenticate(tx, actor, host.now_micros())?;
         if let Some(receipt) = tx.request(principal.app.id, batch.request_id)? {
             let payload = receipt
                 .request

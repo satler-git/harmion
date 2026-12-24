@@ -90,7 +90,7 @@
             # ring's wasm C sources need an unwrapped clang; the wrapped
             # compiler injects x86 hardening flags that wasm rejects.
             pkgs.llvmPackages.clang-unwrapped
-            # apps/admin/build.rs shells out to npm to build the Svelte UI.
+            # Cloudflare Worker tooling (wrangler) and node --check.
             pkgs.nodejs
             # Cloudflare Workers/DO の OAuth ログインと deploy。
             pkgs.wrangler
@@ -217,20 +217,6 @@
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rust;
             rustc = rust;
-          };
-
-          admin-ui = pkgs.buildNpmPackage {
-            pname = "harmion-admin-ui";
-            version = workspaceVersion;
-            src = ./apps/admin/ui;
-            npmDepsHash = "sha256-29UcJ5Ke057WbB1jbzeCNz5SohTfA9+SfiYfeuvhVco=";
-            npmBuildScript = "build";
-            installPhase = ''
-              runHook preInstall
-              mkdir -p $out
-              cp -r dist/. $out/
-              runHook postInstall
-            '';
           };
 
           hudFonts = pkgs.symlinkJoin {
@@ -381,27 +367,13 @@
             '';
           };
 
-          harmion-admin = mkHarmion {
-            pname = "harmion-admin";
-            package = "harmion-admin";
-            bins = [ "harmion-admin" ];
-            extraInstall = ''
-              install -Dm644 ${./licenses/harmion-admin/THIRD-PARTY-NOTICES.txt} $out/share/licenses/harmion-admin/THIRD-PARTY-NOTICES.txt
-            '';
-            extraAttrs = {
-              HARMION_ADMIN_UI_DIST = "${admin-ui}";
-            };
-          };
-
           harmion-update = pkgs.writeShellScriptBin "harmion-update" (
             builtins.readFile ./scripts/harmion-update
           );
         in
         {
           inherit
-            admin-ui
             harmion
-            harmion-admin
             harmion-update
             harmiond
             mote
@@ -416,7 +388,6 @@
               harmion
               mote
               mote-hud
-              harmion-admin
               harmion-update
               notes-import
             ];

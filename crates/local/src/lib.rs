@@ -56,6 +56,83 @@ pub fn list_nodes() -> std::io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// Per-user runtime directory holding the node sockets. It must live on a
+/// local filesystem and remain owned by this user with mode 0700; the socket
+/// directories are created inside it.
+#[cfg(unix)]
+pub fn runtime_dir() -> std::io::Result<PathBuf> {
+    let path = if let Some(root) = std::env::var_os("HARMION_RUNTIME_DIR") {
+        PathBuf::from(root)
+    } else {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))?;
+        PathBuf::from(base).join("harmion")
+    };
+    ensure_private_dir(&path)?;
+    Ok(path)
+}
+
+#[cfg(not(unix))]
+pub fn runtime_dir() -> std::io::Result<PathBuf> {
+    Err(io::Error::other(
+        "runtime sockets are not implemented on this OS yet",
+    ))
+}
+
+#[cfg(unix)]
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(invalid("runtime directory must be an owned directory"));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Directory for one node's sockets, named by the first 16 hex characters of
+/// its Node ID. Rejects malformed ids so a named node cannot select another
+/// directory.
+#[cfg(unix)]
+pub fn node_socket_dir(node_id_hex: &str) -> std::io::Result<PathBuf> {
+    if node_id_hex.len() < 16
+        || !node_id_hex.as_bytes()[..16]
+            .iter()
+            .all(u8::is_ascii_hexdigit)
+    {
+        return Err(invalid("invalid node id for socket directory"));
+    }
+    let dir = runtime_dir()?.join(&node_id_hex[..16]);
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(not(unix))]
+pub fn node_socket_dir(_node_id_hex: &str) -> std::io::Result<PathBuf> {
+    Err(io::Error::other(
+        "runtime sockets are not implemented on this OS yet",
+    ))
+}
+
+/// Management-plane Unix socket for a node.
+pub fn management_socket(node_id_hex: &str) -> std::io::Result<PathBuf> {
+    Ok(node_socket_dir(node_id_hex)?.join("management.sock"))
+}
+
+/// Local App API Unix socket for a node.
+pub fn app_socket(node_id_hex: &str) -> std::io::Result<PathBuf> {
+    Ok(node_socket_dir(node_id_hex)?.join("app.sock"))
+}
+
 #[derive(Clone, Debug)]
 pub struct ProtectedDir {
     root: PathBuf,

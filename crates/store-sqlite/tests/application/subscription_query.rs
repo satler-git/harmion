@@ -146,7 +146,7 @@ fn subscription_connects_frozen_snapshot_to_changes_and_rechecks_read() {
     app::change_grants(
         &mut t.store,
         t.host.now,
-        &admin,
+        Actor::Owner,
         app_id,
         Grants::default(),
         false,
@@ -156,7 +156,7 @@ fn subscription_connects_frozen_snapshot_to_changes_and_rechecks_read() {
     app::change_grants(
         &mut t.store,
         t.host.now,
-        &admin,
+        Actor::Owner,
         app_id,
         grants,
         false,
@@ -321,7 +321,7 @@ fn query_pages_freeze_membership_value_and_edit_basis_with_current_read_checks()
     let (_, reader) = app::issue_app(
         &mut t.store,
         &mut t.host,
-        &admin,
+        Actor::Owner,
         Grants {
             read: Some(wiki()),
             write: Some(wiki()),
@@ -529,7 +529,7 @@ fn export_pins_all_content_at_start_and_reauthorizes_each_read() {
     app::change_grants(
         &mut t.store,
         t.host.now,
-        &admin,
+        Actor::Owner,
         owner_id,
         Grants::administrator(),
         true,
@@ -558,7 +558,7 @@ fn migration_preserves_v1_records_and_cursor_generation() {
     db.execute_batch(
         "DROP TABLE sync_failures; DROP TABLE sync_observations;
         DROP TABLE oauth_refresh; DROP TABLE oauth_access; DROP TABLE oauth_families;
-        DROP TABLE oauth_codes; DROP TABLE oauth_pending; DROP TABLE oauth_clients;
+        DROP TABLE oauth_codes; DROP TABLE oauth_clients;
         DROP TABLE grant_generations; DROP TABLE content_changes;
         DROP TABLE query_cursors; DROP TABLE query_basis; DROP TABLE query_sessions;
         DROP TABLE search_basis; DROP TABLE content_records;
@@ -588,7 +588,7 @@ fn migration_preserves_v1_records_and_cursor_generation() {
 #[test]
 fn granting_read_later_does_not_add_historical_content_to_a_write_only_receipt() {
     let mut t = Test::new();
-    let admin = t.admin.clone();
+    let _admin = t.admin.clone();
     let (writer_id, writer) = t.issue(Grants {
         write: Some(Filter::All),
         ..Grants::default()
@@ -599,7 +599,7 @@ fn granting_read_later_does_not_add_historical_content_to_a_write_only_receipt()
     app::change_grants(
         &mut t.store,
         t.host.now,
-        &admin,
+        Actor::Owner,
         writer_id,
         read_write(),
         false,
@@ -759,7 +759,7 @@ fn retention_reclaims_old_tokens_and_receipts_and_keeps_grandfathered_rows() {
 fn admin_can_list_app_credentials_without_exposing_secrets() {
     let mut t = Test::new();
     let (id, _credential) = t.issue(read_write());
-    let apps = app::list_apps(&mut t.store, &t.admin, t.host.now).unwrap();
+    let apps = app::list_apps(&mut t.store, Actor::Owner, t.host.now).unwrap();
     // The bootstrap credential is itself an app; the issued one is also listed.
     assert_eq!(apps.len(), 2);
     let issued = apps
@@ -781,61 +781,58 @@ fn admin_can_list_app_credentials_without_exposing_secrets() {
 }
 
 #[test]
-fn change_grants_cannot_remove_the_callers_own_management_grants() {
+fn only_the_owner_channel_can_change_grants_or_revoke_apps() {
     let mut t = Test::new();
     let admin = t.admin.clone();
     let id = t
         .store
         .transaction(|tx| Ok(tx.app_by_verifier(admin.verifier())?.unwrap().id))
         .unwrap();
-    let error = app::change_grants(
-        &mut t.store,
-        t.host.now,
-        &admin,
-        id,
-        Grants::administrator(),
-        true,
-        None,
-    )
-    .unwrap_err();
-    assert!(matches!(error, Error::Forbidden));
-
-    let error = app::change_grants(
-        &mut t.store,
-        t.host.now,
-        &admin,
-        id,
-        read_write(),
-        false,
-        None,
-    )
-    .unwrap_err();
-    assert!(matches!(error, Error::Forbidden));
-    let error = app::change_grants(
-        &mut t.store,
-        t.host.now,
-        &admin,
-        id,
-        Grants::administrator(),
-        false,
-        Some(t.host.now + 1_000_000),
-    )
-    .unwrap_err();
-    assert!(matches!(error, Error::Forbidden));
-    // The credential still manages other apps and itself keeps its grants.
-    let (other, _) = t.issue(read_write());
+    // An app credential, even the bootstrap administrator, is not the owner
+    // management channel and cannot manage apps.
+    assert!(matches!(
+        app::change_grants(
+            &mut t.store,
+            t.host.now,
+            &admin,
+            id,
+            read_write(),
+            false,
+            None,
+        ),
+        Err(Error::Forbidden)
+    ));
+    // The owner channel may revoke any app, including the bootstrap app.
     app::change_grants(
         &mut t.store,
         t.host.now,
-        &admin,
-        other,
+        Actor::Owner,
+        id,
         read_write(),
         true,
         None,
     )
     .unwrap();
-    let current = t.store.transaction(|tx| tx.app_by_id(id)).unwrap().unwrap();
-    assert!(current.grants.is_administrator());
+    let revoked = t.store.transaction(|tx| tx.app_by_id(id)).unwrap().unwrap();
+    assert!(revoked.revoked);
+    // And may narrow or extend other apps without self-lockout restrictions.
+    let (other, _) = t.issue(read_write());
+    app::change_grants(
+        &mut t.store,
+        t.host.now,
+        Actor::Owner,
+        other,
+        read_write(),
+        false,
+        Some(t.host.now + 1_000_000),
+    )
+    .unwrap();
+    let current = t
+        .store
+        .transaction(|tx| tx.app_by_id(other))
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.expires_at, t.host.now + 1_000_000);
     assert!(!current.revoked);
 }
 
@@ -843,12 +840,12 @@ fn change_grants_cannot_remove_the_callers_own_management_grants() {
 fn change_grants_can_extend_expiry_within_bounds() {
     let mut t = Test::new();
     let (id, _) = t.issue(read_write());
-    let admin = t.admin.clone();
+    let _admin = t.admin.clone();
     let now = t.host.now;
     app::change_grants(
         &mut t.store,
         now,
-        &admin,
+        Actor::Owner,
         id,
         read_write(),
         false,
@@ -866,7 +863,7 @@ fn change_grants_can_extend_expiry_within_bounds() {
         app::change_grants(
             &mut t.store,
             now,
-            &admin,
+            Actor::Owner,
             id,
             read_write(),
             false,
@@ -878,7 +875,7 @@ fn change_grants_can_extend_expiry_within_bounds() {
         app::change_grants(
             &mut t.store,
             now,
-            &admin,
+            Actor::Owner,
             id,
             read_write(),
             false,

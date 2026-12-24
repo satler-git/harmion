@@ -68,15 +68,17 @@ internal object HarmionNative {
 
     external fun connectComplete(handle: Long, request: String): String
 
-    external fun connectList(handle: Long): String
 
-    external fun connectApprove(handle: Long, approval: String): String
 
-    external fun syncStatus(handle: Long, update: String): String
 
-    external fun oauthRefresh(
-        origin: String,
-        root: String,
+    external fun tokenExchange(
+        connection: String,
+        clientId: String,
+        code: String,
+    ): String
+
+    external fun tokenRefresh(
+        connection: String,
         clientId: String,
         refreshToken: String,
     ): String
@@ -106,21 +108,7 @@ internal object HarmionNative {
         base: String,
     ): String
 
-    external fun ownerChallenge(
-        handle: Long,
-        operation: String,
-        target: String,
-        body: String,
-        session: String,
-    ): String
 
-    external fun callWithOwner(
-        handle: Long,
-        operation: String,
-        body: String,
-        challenge: String,
-        signature: String,
-    ): String
 }
 
 internal inline fun <T> nativeReply(raw: String, parse: (JSONObject) -> T): T {

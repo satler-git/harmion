@@ -20,18 +20,15 @@ data class NodeConnection(
     val certificate: ByteArray,
     val nodeId: String,
     val clusterId: String,
-    val oauthOrigin: String?,
-    val oauthRoot: ByteArray?,
 ) {
     /** Discovery JSON accepted by the native bridge (`ConnectionInfo`). */
     internal fun discoveryJson(): String =
         JSONObject()
-            .put("version", 1)
+            .put("version", 2)
             .put("cluster_id", clusterId)
             .put("node_id", nodeId)
             .put("certificate", certificate.joinToString("") { "%02x".format(it) })
             .put("endpoint", endpoint)
-            .apply { oauthOrigin?.let { put("oauth_origin", it) } }
             .toString()
 
     override fun equals(other: Any?): Boolean =
@@ -68,8 +65,6 @@ data class NodeConnection(
                     ?: throw HarmionException("invalid_connection", "missing certificate"),
                 nodeId = requireHex("node_id"),
                 clusterId = requireHex("cluster_id"),
-                oauthOrigin = json.optString("oauth_origin").ifEmpty { null },
-                oauthRoot = bytes("oauth_root"),
             )
         }
     }

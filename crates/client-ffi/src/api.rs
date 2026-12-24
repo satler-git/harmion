@@ -5,14 +5,12 @@
 //! certificate pinning and the subscription cache.
 use crate::spec;
 use harmion_client::{
-    CacheNotification, CachePrincipal, Client, OAuthTokenClient, Subscription, SubscriptionCache,
+    CacheNotification, CachePrincipal, Client, Subscription, SubscriptionCache,
     SubscriptionCacheState, SubscriptionNotification,
 };
 use harmion_protocol::{
     ConnectionInfo, MAX_EDIT_TOKEN_BYTES,
-    connect::{
-        ConnectionApproval, ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest,
-    },
+    connect::{ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest},
     domain::ContentId,
     hex,
     query::QueryCursor,
@@ -154,13 +152,6 @@ fn client_handle(handle: u64) -> Result<Arc<ClientHandle>, String> {
         .get(&handle)
         .cloned()
         .ok_or_else(|| error_reply("unknown_handle", format!("no client for handle {handle}")))
-}
-
-pub(crate) fn parse_optional_id(text: &str) -> Result<Option<[u8; 32]>, ()> {
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    unhex::<32>(text).map(Some).map_err(|_| ())
 }
 
 mod approvals;

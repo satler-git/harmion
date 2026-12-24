@@ -25,14 +25,15 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 /// Validate host-specific routing and certificate syntax before persisting approval.
 pub async fn approve<S: Store + Send + 'static>(
     store: &SharedStore<S>,
-    credential: harmion_node::access::Credential,
+    actor: impl Into<harmion_node::access::Actor>,
     now: i64,
     cluster: harmion_domain::ClusterId,
     peer: Peer,
 ) -> Result<(), Error> {
+    let actor = actor.into();
     validate_binding(&peer)?;
     store
-        .run(move |s| membership::approve(s, now, &credential, cluster, peer))
+        .run(move |s| membership::approve(s, now, actor.clone(), cluster, peer))
         .await
 }
 

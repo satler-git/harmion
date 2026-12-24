@@ -4,7 +4,9 @@
 最終更新: 2026-12-19
 正となる実装: [Cargo.toml](../../Cargo.toml)、[android/](../../android)、[flake.nix](../../flake.nix)
 
-native管理クライアントの入口は証明書を固定したloopback HTTPS。SDKはTLS検証とleaf完全一致を確認してからBearerを送る。`crates/local`はdaemonとSDKが共有するUnix所有者限定ファイル操作を持つ。ブラウザOAuthは所有者が専用CAを信頼する別のloopback HTTPSで提供する。Provider WebSocketはJSON-RPC 2.0でattach・invoke・cancelを実装し、ブラウザProviderはOAuth originの単回ticketで接続する。
+native管理クライアントの入口はローカルではUDS、遠隔ではSSH stdioブリッジ。SDKはローカルではHTTP over UDSでApp APIを呼び、Androidはin-processで動く。`crates/local`はdaemonとSDKが共有するUnix所有者限定ファイル操作を持つ。Provider WebSocketはJSON-RPC 2.0でattach・invoke・cancelを実装し、UDSのHTTP upgradeで接続する。
+
+> 2026-12-23: ノード管理とローカル App API のトランスポートは [ノード管理の再設計](node-management.md) に従い実装済み。管理プレーンは UDS / SSH、ローカル App API は HTTP over UDS、管理 UI は CLI/TUI。管理 Web (`apps/admin`) と `local-web` は削除した。Android SDK アプリのデータプレーンだけは別UID制約のため pinned loopback HTTPS を暫定維持する。
 
 [仕様](requirements.md)と[内部設計](domain.md)を実装するための構成。ユーザーからの設計委任に基づく初期選定。現在の実装範囲は [ドキュメント索引](../README.md) と [roadmap](../roadmap.md) を参照。実装の細かな型・ライブラリバージョン・wire形式は実装時に確定する。
 
@@ -31,7 +33,7 @@ Linuxのユーザー常駐設定は所有者が明示的に導入する。Cloudf
 ```mermaid
 flowchart TD
     App["利用アプリ / SDK"] -->|"App API"| Node["Harmionノード"]
-    Admin["付属管理ツール"] -->|"App API・管理権限"| Node
+    Admin["付属管理ツール"] -->|"管理プレーン"| Node
     Provider["Interpreter提供元"] -->|"Provider接続"| Node
     Node --> Store["ノード専用ストレージ"]
     Node <-->|"Peer API"| Peer["別の信頼済みノード"]
@@ -46,7 +48,7 @@ flowchart TD
 | Cloudflare | Worker入口＋クラスタに対応するDurable Object | 永続レプリカ、認証済みPeer API、必要な管理経路 |
 | Wiki等 | 別アプリ | Contentの意味、編集・表示、Queryの選択 |
 | Interpreter提供元 | 別プロセスまたは別アプリ | 入力スナップショットの計算 |
-| 管理ツール | harmion CLI・ローカル管理 Web アプリ | 認可、参加、退役、export、競合解決 |
+| 管理ツール | harmion CLI・TUI | 認可、参加、退役、export、競合解決 |
 
 CloudflareのDOは初期構成で1クラスタにつき1つとし、その中のHarmion Node IDを永続化する。DOの再起動で新ノードにしない。DOのルーティングIDやURL自体は認証情報ではない。Cloudflareだけをprimaryにしない。
 
@@ -72,12 +74,12 @@ workspaceの主要なビルド・依存境界を示す。
 | 配置 / package | 内容 | 直接依存するHarmion package |
 |---|---|---|
 | crates/domain / harmion-domain | ID、Content、更新、項目・存在グラフ、純粋な検証 | なし |
-| crates/protocol / harmion-protocol | App/Provider/Peer APIとOAuthのDTO、codec、形式バージョン | domain |
+| crates/protocol / harmion-protocol | App/Provider/Peer APIとローカル接続認可・トークンのDTO、codec、形式バージョン | domain |
 | crates/node / harmion-node | application、access、membership、interpreter、replication、storage port | domain、protocol |
 | crates/store-sqlite / harmion-store-sqlite | nativeのDB接続・transaction・migration・FTS5検索索引 | domain、node |
-| crates/net-native / harmion-net-native | nativeのHTTP/WS、iroh、署名HTTPS Peer v2、App API、OAuth、InterpreterのProviderセッション | node、protocol、domain、local-web |
+| crates/net-native / harmion-net-native | nativeのUDS管理プレーン、HTTP over UDSのApp API、iroh、署名HTTPS Peer v2、InterpreterのProviderセッション | node、protocol、domain |
 | crates/local / harmion-local | daemon・SDKが共有するUnix所有者限定のファイル操作、ロック、snapshot補助 | なし |
-| crates/local-web / harmion-local-web | ブラウザOAuth・管理UI用のloopback TLS証明書発行 | なし |
+| （削除）crates/local-web | ブラウザOAuth・管理UI用のloopback TLS証明書発行は廃止（Android SDKデータプレーンのpinned loopback HTTPSはnet-nativeが保持） | — |
 | crates/client / harmion-client | Rustのアプリ用SDK・Provider SDK・管理クライアント | protocol |
 | crates/runtime / harmion-runtime | ノードの初期化・起動・停止、同期スケジューラ、同期ポリシーゲート（daemonとAndroidで共有） | node、store-sqlite、net-native |
 | crates/android / harmion-android | Androidノード用のJNI cdylib。JSON APIとJNIの薄い層 | runtime |
@@ -86,7 +88,7 @@ workspaceの主要なビルド・依存境界を示す。
 | crates/client-ffi / harmion-sdk-native | Android SDK の JNI データプレーン（App API・購読・キャッシュ）。文書解析は持たない | client、protocol |
 | crates/folio-ffi / harmion-folio-ffi | Folio の文書セマンティクスを UniFFI で公開（`libfolio_core`）。Folio だけが使う | wiki-core |
 | apps/daemon / harmiond | nativeノードの構成・起動・設定 | node、store-sqlite、net-native |
-| apps/admin / harmion-admin | 所有者セッション、標準競合解決UI、管理操作、接続・承認の管理画面 | client、local-web |
+| （削除）apps/admin | 管理 Web は CLI/TUI に置き換え、`apps/admin` は削除 | — |
 | apps/cli / harmion | 管理・診断・export等のCLI | client |
 | apps/mote / mote | Mote CaptureのLinux CLI | client、mote-core |
 | apps/mote-hud / mote-hud | MoteデスクトップHUD（AntiWebUI/Wayland、常駐デーモンとIPC） | client、mote-core、protocol |
@@ -131,12 +133,12 @@ NodeServiceはApp、peer、Provider操作を区別する。一般アプリ操作
 
 | API | 呼び出し元 | 初期通信 | 認証・権限 |
 |---|---|---|---|
-| App API | Wiki等と付属管理ツール | 証明書固定のloopback HTTPS | アプリ資格情報、Read/Write/Call、管理操作には管理権限 |
-| OAuth | native/Webアプリの認可、トークン交換、統合接続 | 所有者が信頼する専用CAのloopback HTTPS | public clientの登録、所有者による承認、PKCE S256、単回接続要求 |
-| Provider API | Interpreter提供元 | 提供元発のloopback WS（ブラウザはOAuth originのticket WS） | アプリ資格情報、Provide、`provide_names`、承認済み名前 |
+| App API | Wiki等のアプリ | HTTP over UDS（ローカル） | アプリ資格情報、Read/Write/Call |
+| ローカル認可 | nativeアプリの認可、トークン交換、統合接続 | UDSのHTTP | 登録、所有者の承認、単回code、access/refresh、統合接続要求 |
+| Provider API | Interpreter提供元 | 提供元発のUDS WS | アプリ資格情報、Provide、`provide_names`、承認済み名前 |
 | Peer API | 別ノード | native間iroh、HTTPS（署名HTTPS v2を含む） | ノード本人確認＋クラスタ参加資格 |
 
-JSON-RPC 2.0をApp/Provider APIの初期候補とする。OAuthの認可・トークンエンドポイントはOAuthのHTTP契約に従い、独自RPCへ置き換えない。Peer APIは同期のページ・ACK等の専用メッセージ契約とし、RPC方式の統一は強制しない。論理プロトコルと通信のframingを分ける。
+JSON-RPC 2.0をApp/Provider APIの初期候補とする。ローカル認可は登録・要求・所有者承認・単回code・access/refreshというOAuthの状態遷移を保ち、ブラウザリダイレクトとPKCEを使わないUDSのHTTPで提供する。Peer APIは同期のページ・ACK等の専用メッセージ契約とし、RPC方式の統一は強制しない。論理プロトコルと通信のframingを分ける。
 
 net-nativeは受信bytesのサイズ制限・decode・通信認証・NodeService呼出し・応答変換を担当する。リトライやタイマーの実行はhostが行い、同期状態遷移の判断はnodeに置く。
 
@@ -154,13 +156,13 @@ Cloudflareでは初期公開面をPeer APIと管理に必要なApp APIメソッ�
 - AppPrincipal: ノードローカルのapp_idとgrant。秘密の資格情報から認証する。
 - Provider: AppPrincipalの接続にProvide権限と登録名を結び付ける。Read権限は自動付与しない。
 - PeerPrincipal: 本人確認済みNode IDと参加資格。アプリ権限とは独立。
-- 管理ツール: 管理権限を含む全grantを持つAppPrincipal。専用AdminPrincipalには分けない。
+- 管理ツール: 所有者専用の管理プレーンを使う。管理ツールを全grantを持つAppPrincipalにはしない。
 
-Read<all>やWrite<all>だけではノード追加・grant発行はできない。ManageApps、ManageNodes等の管理権限は同じgrant体系の中で区別する。管理ツールへの誘導やInterpreter呼出しによって呼び出し元に管理権限を移さない。
+Read<all>やWrite<all>だけではノード追加・grant発行はできない。管理操作はアプリのgrantに含めず、所有者専用の管理プレーンで行う。管理ツールへの誘導やInterpreter呼出しによって呼び出し元に管理権限を移さない。
 
 ### アプリの登録・失効
 
-アプリは要求する権限を提示し、所有者の承認後にノードローカルの資格情報を受け取る。各ノードがOAuth Authorization Code＋PKCE S256の認可サーバーとリソースサーバーになる。初回接続はアプリ開始→管理UI承認→アプリのポーリング完了に統合し、Provider登録も同じ承認で行う。管理ツールも同じApp APIとgrant体系を使う。
+アプリは要求する権限を提示し、所有者の承認後にノードローカルの資格情報を受け取る。各ノードがローカルの認可サーバーとリソースサーバーになり、登録・要求・承認・単回code・access/refreshの状態機械をUDSのHTTPで提供する。初回接続はアプリ開始→管理TUI/CLIの承認→アプリのポーリング完了に統合し、Provider登録も同じ承認で行う。
 
 初回管理grantはOS保護されたbootstrapから渡す。承認操作はその資格情報で発行した使い切りリンクでブラウザへ引き継ぐ。ブラウザ用サーバー証明書は専用CAで署名し、所有者はそのCAをブラウザに登録する。コード・トークンの状態遷移と現在のgrantの確定はnodeと保存層、HTTPS・認可画面はnet-nativeが担当する。scope、Filter、redirect、期限の契約は[App API](app-api.md#6-oauthとローカル構成)にまとめる。
 
@@ -180,7 +182,7 @@ Cloudflare管理では、最初のノード鍵・参加情報の導入をデプ�
 
 InterpreterをRustの動的ライブラリとしてノード内にロードする構成は採らない。標準は別プロセス・別アプリからのProvider接続。純粋性は提供元の契約であり、プロセス分離はサンドボックスの保証ではない。
 
-1. 提供元の名前と契約を所有者が`manage_apps`で承認し、`provide`を付与する。
+1. 提供元の名前と契約を所有者が管理プレーンの `interpreter-approve`（TUI/CLI）で承認し、アプリ grant に `provide` を付与する。
 2. 提供元が接続するとregistryはその名前をオンライン状態にする。切断しても承認は残す。
 3. 呼び出し元は定義とデフォルトQueryを取得する。
 4. 呼び出し元が自身のRead範囲でQueryし、選んだ版のスナップショットを組み立てる。
@@ -194,7 +196,7 @@ v1の具体化:
 - 提供元セッションは`/provider/v1/connect`への認証付きloopback WebSocket。JSON-RPC 2.0の`interpreter.attach`・`interpreter.invoke`・`interpreter.invoke.chunk`・`interpreter.invoke.end`・`interpreter.cancel`を使う。同じProvider IDの新セッションは旧セッションを置換し、旧セッションの呼び出しは利用不能として終了する。
 - 呼び出し元が渡す編集トークンはbasisを固定するためだけに使い、Providerへ渡さない。ProviderはContent IDから最新値を取り直せない。brokerは渡された入力以外を取得しない。
 - 非ストリーミング入力はContent件数上限256（`MAX_CALL_CONTENTS`）で、呼び出し全体2 MiB（Providerフレーム）、data 1 MiB、display 64 KiB、timeout 100〜30,000 ms、同時呼び出し32件（アプリごと8件）を上限とする。ストリーミング入力は`interpreter-call-stream`で論理上限128 MiB、アップロード期限60秒、同時入力32件（アプリごと8件）とし、超過は部分状態付きの明示エラーにする。
-- Rust SDKはApp用のInterpreter操作、接続要求、Provider用の`ProviderClient`を持つ。管理UIは一覧・定義表示・承認と「接続」画面を提供し、呼び出し画面は設けない。WebアプリはOAuth originの`/connect`ヘルパーで承認を`postMessage`できる。
+- Rust SDKはApp用のInterpreter操作、接続要求、Provider用の`ProviderClient`を持つ。管理TUI/CLIは一覧・定義表示・承認と「接続」画面を提供し、呼び出し画面は設けない。
 
 デフォルトQueryは入力候補の宣言。brokerは勝手にデータを取り足さない。ユーザー条件とは通常ANDで結合し、上書きは明示指定とする。Content以外の明示入力だけで呼べるInterpreterにRead権限を要求しない。
 
@@ -220,7 +222,7 @@ DBのschema version、更新形式、Peer API、App/Provider APIを別々に管�
 
 ### 端末
 
-harmiondがruntime、DB、HTTP/WS、OAuth入口、bootstrap、iroh、タイマーを構成する。Tokio等の具体runtimeはnative側で選ぶ。共有nodeが自ら常駐taskを無制限にspawnしない。
+harmiondがruntime、DB、UDSのHTTP/WS、管理プレーン、bootstrap、iroh、タイマーを構成する。Tokio等の具体runtimeはnative側で選ぶ。共有nodeが自ら常駐taskを無制限にspawnしない。
 
 AndroidはPCのdaemonをそのまま常駐させる前提にしない。OSホストがRustサービスのライフサイクル、ネットワーク復帰、実行可能な同期時間を通知する。一般アプリは従来のApp APIを使い、OS内の起動通知や管理操作の接続はプラットフォームadapterで扱う。常時バックグラウンド同期は保証しない。
 
@@ -257,7 +259,7 @@ workers-rsで必要なSQL transaction境界を表せない場合は、薄いJS/T
 
 ## 12. ライブラリとStorage Backendの選定
 
-- native OAuthは対象をpublic clientのAuthorization Code＋PKCE S256とrefreshに限定し、既存の暗号・URLライブラリとDBトランザクションで実装する。SDKには取得済みaccess tokenでのApp API接続を追加する。OAuthクライアントライブラリとの互換性は検証が残る。
+- nativeのローカル認可は登録・要求・所有者承認・単回code・access/refreshとrefreshの回転・再利用検出を既存のDBトランザクションで実装する。ブラウザリダイレクト、PKCE、loopback callbackは使わない。SDKには取得済みaccess tokenでのApp API接続を追加する。
 - 端末の保存はSQLite＋rusqliteを選ぶ。bundledでSQLiteを同梱する案とし、nativeではDB専用スレッドで短い同期トランザクションを実行する。
 - CloudflareはSQLite-backed Durable ObjectsのSQL APIを使う。rusqliteで別DBを作らず、DO固有のtransaction adapterを実装する。
 - 初期は正本、再構築可能な現在値・索引、OAuth等のローカル状態をノードDB内の別テーブルへ格納する。同期するレコードを明示し、DBファイル全体を同期しない。ノード秘密鍵は別途OS・実行環境に適した保管方法を選ぶ。

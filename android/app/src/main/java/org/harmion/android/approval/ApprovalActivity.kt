@@ -569,8 +569,6 @@ private fun sanitizeUntrusted(raw: String): String {
 private fun PermissionsCard(request: JSONObject) {
     val grants = request.optJSONObject("grants")
     val lines = grantSummary(grants)
-    val strong =
-        grants?.optBoolean("manage_apps") == true || grants?.optBoolean("manage_nodes") == true
     val providers = request.optJSONArray("provider_names")
     HarmionCard {
         SectionHeader("要求された権限")
@@ -608,26 +606,6 @@ private fun PermissionsCard(request: JSONObject) {
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 lines.forEach { GrantLine(it) }
-            }
-        }
-        if (strong) {
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = MaterialTheme.colorScheme.errorContainer,
-                contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        Icons.Rounded.WarningAmber,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Text("強い権限を要求しています", style = MaterialTheme.typography.titleSmall)
-                }
             }
         }
         if (providers != null && providers.length() > 0) {

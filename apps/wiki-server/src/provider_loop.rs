@@ -23,7 +23,7 @@ use harmion_client::protocol::interpreter::{
     validate_provider_name, validate_registration,
 };
 use harmion_client::protocol::{self, ConnectionInfo};
-use harmion_client::{Error as ClientError, OAuthTokenClient, ProviderClient, ProviderEvent};
+use harmion_client::{Error as ClientError, ProviderClient, ProviderEvent};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::sleep;
@@ -494,17 +494,11 @@ impl ProviderLoop {
     /// Refresh and persist a rotated token pair before the next attach. The
     /// stored credentials are only replaced after the new pair is on disk.
     async fn refresh(&mut self) -> Result<(), String> {
-        let origin = self.credentials.oauth_origin.clone().ok_or_else(|| {
-            format!(
-                "the node published no OAuth origin; run `wiki-server connect --node {}` again",
-                self.dir.display()
-            )
-        })?;
-        let root = auth::load_oauth_root(&self.dir)?;
-        let oauth = OAuthTokenClient::new(&origin, &root)
-            .map_err(|error| format!("cannot configure the node OAuth client: {error}"))?;
-        let tokens = oauth
-            .refresh(&self.credentials.client_id, &self.credentials.refresh_token)
+        let info = auth::connection_info(&self.dir)?;
+        let client = harmion_client::Client::anonymous(info)
+            .map_err(|error| format!("cannot open the node token endpoint: {error}"))?;
+        let tokens = client
+            .token_refresh(&self.credentials.client_id, &self.credentials.refresh_token)
             .await
             .map_err(|error| auth::refresh_failure_message(&self.dir, &error))?;
         let mut updated = self.credentials.clone();

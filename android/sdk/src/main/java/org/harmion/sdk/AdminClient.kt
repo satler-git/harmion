@@ -1,5 +1,6 @@
 package org.harmion.sdk
 
+import java.security.MessageDigest
 import org.harmion.sdk.core.HarmionNative
 import org.harmion.sdk.core.nativeReply
 import org.json.JSONArray
@@ -8,17 +9,17 @@ import org.json.JSONObject
 /**
  * Owner-side client for the embedded node.
  *
- * Only the node app holds the administrative credential; this class exists so
- * the management UI and approval activity can reuse the same pinned client as
- * third-party apps instead of talking to SQLite directly.
+ * Management operations run through the node's in-process management plane
+ * (`ownerInvoke`), not through the App API or a management credential. Content
+ * browsing and saves that the management UI shares with the app data path use
+ * the pinned SDK client handle.
  */
-class HarmionAdminClient private constructor(private val handle: Long) : AutoCloseable {
+class HarmionAdminClient private constructor(
+    private val handle: Long,
+    private val ownerInvoke: (operation: String, body: ByteArray, challengeHex: String, signaturePem: String) -> JSONObject,
+) : AutoCloseable {
     fun call(operation: String, body: ByteArray = ByteArray(0)): JSONObject =
-        nativeReply(
-            HarmionNative.callRaw(handle, operation, body.toHex()),
-        ) {
-            it.getJSONObject("response")
-        }
+        ownerInvoke(operation, body, "", "")
 
     fun callJson(operation: String, body: JSONObject = JSONObject()): JSONObject =
         call(operation, body.toString().toByteArray(Charsets.UTF_8))
@@ -40,16 +41,30 @@ class HarmionAdminClient private constructor(private val handle: Long) : AutoClo
 
     fun ownerStatus(): JSONObject = call("owner-status")
 
+    /**
+     * Public connection status (no management credential). The request secret
+     * authorizes the query; use it from host services validating app approval.
+     */
+    fun connectStatus(request: JSONObject): JSONObject =
+        nativeReply(HarmionNative.connectStatus(handle, request.toString())) {
+            it.getJSONObject("response")
+        }
+
     /** Asks the node for an owner challenge. The returned `statement` is hex-encoded. */
     fun ownerChallenge(
         operation: String,
         body: ByteArray = ByteArray(0),
         targetHex: String = "",
         sessionHex: String = "",
-    ): JSONObject =
-        nativeReply(HarmionNative.ownerChallenge(handle, operation, targetHex, body.toHex(), sessionHex)) {
-            it.getJSONObject("response")
-        }
+    ): JSONObject {
+        val request =
+            JSONObject()
+                .put("operation", operation)
+                .put("args_sha256", sha256Hex(body))
+        if (targetHex.isNotEmpty()) request.put("target", targetHex)
+        if (sessionHex.isNotEmpty()) request.put("session", sessionHex)
+        return callJson("owner-challenge", request)
+    }
 
     /** Submits an operation with an armored SSHSIG owner assertion. */
     fun callWithOwner(
@@ -57,14 +72,12 @@ class HarmionAdminClient private constructor(private val handle: Long) : AutoClo
         body: ByteArray,
         challengeHex: String,
         signaturePem: String,
-    ): JSONObject =
-        nativeReply(HarmionNative.callWithOwner(handle, operation, body.toHex(), challengeHex, signaturePem)) {
-            it.getJSONObject("response")
-        }
+    ): JSONObject = ownerInvoke(operation, body, challengeHex, signaturePem)
 
     /** App credentials and their grants (management read). */
     fun apps(): List<JSONObject> =
         call("apps").optJSONArray("apps")?.toJsonObjectList() ?: emptyList()
+
     fun memberView(): JSONObject = call("members")
 
     /** Conflict view for one content. */
@@ -72,8 +85,10 @@ class HarmionAdminClient private constructor(private val handle: Long) : AutoClo
         nativeReply(HarmionNative.conflicts(handle, contentHex)) { it.getJSONObject("response") }
 
     /** Management conflict view (Manage token) required for three-way merge. */
-    fun inspect(contentHex: String): JSONObject =
-        nativeReply(HarmionNative.inspect(handle, contentHex)) { it.getJSONObject("response") }
+    fun inspect(contentHex: String): JSONObject {
+        val bytes = decodeId(contentHex, "content id")
+        return call("inspect", bytes)
+    }
 
     fun mergeInput(
         contentHex: String,
@@ -82,9 +97,7 @@ class HarmionAdminClient private constructor(private val handle: Long) : AutoClo
         rightHex: String,
         baseHex: String = "",
     ): JSONObject =
-        nativeReply(
-            HarmionNative.mergeInput(handle, contentHex, tokenHex, leftHex, rightHex, baseHex),
-        ) { it.getJSONObject("response") }
+        call("merge-input", mergeRequest(contentHex, tokenHex, leftHex, rightHex, baseHex))
 
     fun mergePlan(
         contentHex: String,
@@ -93,9 +106,7 @@ class HarmionAdminClient private constructor(private val handle: Long) : AutoClo
         rightHex: String,
         baseHex: String = "",
     ): JSONObject =
-        nativeReply(
-            HarmionNative.mergePlan(handle, contentHex, tokenHex, leftHex, rightHex, baseHex),
-        ) { it.getJSONObject("response") }
+        call("merge-plan", mergeRequest(contentHex, tokenHex, leftHex, rightHex, baseHex))
 
     fun query(conditionJson: String, limit: Int = 32): JSONObject =
         nativeReply(HarmionNative.query(handle, conditionJson, limit)) { it }
@@ -150,21 +161,72 @@ class HarmionAdminClient private constructor(private val handle: Long) : AutoClo
     /** Joins a cluster using a peer registration (QR payload decoded by the caller). */
     fun join(registrationJson: ByteArray): JSONObject = call("join", registrationJson)
 
-    fun provisionManifest(): JSONObject = call("provision-manifest")
+    fun provisionManifest(registrationJson: ByteArray): JSONObject =
+        call("provision-manifest", registrationJson)
 
     override fun close() {
         runCatching { HarmionNative.close(handle) }
     }
 
     companion object {
-        fun connect(connection: NodeConnection, credentialHex: String): HarmionAdminClient {
+        fun connect(
+            connection: NodeConnection,
+            credentialHex: String,
+            ownerInvoke: (operation: String, body: ByteArray, challengeHex: String, signaturePem: String) -> JSONObject,
+        ): HarmionAdminClient {
             val handle =
                 nativeReply(HarmionNative.connect(connection.discoveryJson(), credentialHex)) {
                     it.getLong("handle")
                 }
-            return HarmionAdminClient(handle)
+            return HarmionAdminClient(handle, ownerInvoke)
         }
     }
+}
+
+private fun sha256Hex(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
+
+private fun decodeId(hex: String, name: String): ByteArray {
+    val bytes =
+        try {
+            hex.hexToBytes()
+        } catch (_: IllegalArgumentException) {
+            throw HarmionException("invalid_request", "$name must be 32 hex bytes")
+        }
+    if (bytes.size != 32) throw HarmionException("invalid_request", "$name must be 32 hex bytes")
+    return bytes
+}
+
+/**
+ * Binary `MergeInputRequest`: content, token, left, right (32 bytes each) and a
+ * part tag: 0 = base (no explicit version), 1 = explicit base version, 2 = left,
+ * 3 = right.
+ */
+private fun mergeRequest(
+    contentHex: String,
+    tokenHex: String,
+    leftHex: String,
+    rightHex: String,
+    baseHex: String,
+): ByteArray {
+    val content = decodeId(contentHex, "content id")
+    val token = decodeId(tokenHex, "edit token")
+    val left = decodeId(leftHex, "left version")
+    val right = decodeId(rightHex, "right version")
+    val base = if (baseHex.isBlank()) null else decodeId(baseHex, "base version")
+    val out = ByteArray(4 * 32 + 1 + (base?.size ?: 0))
+    var offset = 0
+    for (part in listOf(content, token, left, right)) {
+        part.copyInto(out, offset)
+        offset += part.size
+    }
+    if (base == null) {
+        out[offset] = 0
+    } else {
+        out[offset] = 1
+        base.copyInto(out, offset + 1)
+    }
+    return out
 }
 
 internal fun JSONArray.toJsonObjectList(): List<JSONObject> =

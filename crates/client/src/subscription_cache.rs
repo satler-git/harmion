@@ -632,7 +632,7 @@ mod tests {
     use super::*;
     use crate::protocol::query::Condition;
     use serde_json::json;
-    use std::{path::PathBuf, sync::Arc};
+    use std::path::PathBuf;
 
     fn temp_dir() -> PathBuf {
         let nanos = SystemTime::now()
@@ -657,16 +657,11 @@ mod tests {
 
     /// A client whose transport never connects, so `subscribe` always fails.
     fn failing_client() -> Client {
-        let tls = rustls::ClientConfig::builder_with_provider(crate::crypto_provider().into())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
         Client {
-            endpoint: "127.0.0.1:0".parse().unwrap(),
-            certificate: Vec::new(),
+            transport: crate::Transport::Unix(std::path::PathBuf::from(
+                "/nonexistent-harmion-subscription-test.sock",
+            )),
             credential: [0; 32],
-            tls: Arc::new(tls),
             token_format: protocol::TokenFormat::V1,
         }
     }

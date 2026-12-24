@@ -11,7 +11,7 @@ root、システム全体のサービス、独自ログイン基盤は必要な�
 
 ## 配置と instance
 
-- 実行ファイル: `~/.local/bin/harmiond`、`harmion`、`harmion-admin`
+- 実行ファイル: `~/.local/bin/harmiond`、`harmion`（管理TUI/CLIを含む）
 - unit: `~/.config/systemd/user/harmion@.service`
 - instance `main` のノード: `~/.local/share/harmion/main`
 - サービス名: `harmion@main.service`
@@ -27,13 +27,10 @@ instance は `main` や `work` のような単純な英数字・ハイフン・�
 リポジトリのルートで、開発用依存が利用できる環境から実行する。
 
 ```sh
-npm ci --prefix apps/admin/ui
 cargo build --release --workspace
 ```
 
-管理 UI は Cargo のビルド時に組み込まれる。Node.js/npm はビルド時に必要だが、
-完成した管理アプリの実行時には不要。実行先と同じアーキテクチャ・互換ライブラリ環境で
-ビルドし、別ホストでの動作は別途確認する。初期段階で汎用の静的バイナリ互換性は保証しない。
+管理 Web アプリは廃止したため npm ビルドは不要。実行先と同じアーキテクチャ・互換ライブラリ環境でビルドし、別ホストでの動作は別途確認する。初期段階で汎用の静的バイナリ互換性は保証しない。
 
 ## 所有者による初回導入
 
@@ -45,7 +42,6 @@ install -d -m 700 "$HOME/.local/bin" "$HOME/.local/share/harmion" \
   "$HOME/.config/systemd/user"
 install -m 700 target/release/harmiond "$HOME/.local/bin/harmiond"
 install -m 700 target/release/harmion "$HOME/.local/bin/harmion"
-install -m 700 target/release/harmion-admin "$HOME/.local/bin/harmion-admin"
 install -m 600 deploy/systemd/harmion@.service \
   "$HOME/.config/systemd/user/harmion@.service"
 
@@ -57,8 +53,7 @@ install -m 600 deploy/systemd/harmion@.service \
 参加承認と `join`、iroh relay/discovery、OAuth の詳細は
 [native の手順](native-quickstart.md#起動と参加)に従う。unit は保存済み設定を使う。
 初期設定は n0 公開リレー・探索を使う開発用構成であり、本番の到達性保証ではない。
-OAuth は既定で有効だが、OAuth と管理 UI の CA は別途所有者がブラウザへ登録する。
-このサービスは CA の登録や管理 UI の自動起動をしない。
+ブラウザ OAuth・管理 Web の CA 登録・管理 UI 自動起動は廃止した。管理は `harmion tui` / 管理 CLI を UDS で使う。
 
 内容を確認した後、**所有者が任意で**ユーザーサービスを登録・起動する。
 
@@ -288,19 +283,70 @@ systemctl --user stop harmion@main.service
 systemctl --user start harmion@main.service
 ```
 
-## OAuth と管理 UI の証明書
+## 廃止した OAuth CA と管理 UI
 
-- OAuth: `https://127.0.0.1:8788`（`main`）。CA は `~/harmion-oauth-root.pem`。
-  再取得は `harmiond oauth-root ~/.local/share/harmion/main`。
-- 管理 UI: `~/harmion-admin-root.pem`。OAuth の CA とは別物。
-- ブラウザには両方（使うものだけ）を Web サイト用 CA として登録する。
-- 新規ノードは OAuth が既定で有効。`oauth-provision` は既存 CA を返すので、
-  CA を更新するときだけ `--replace` を付ける。
+ブラウザ OAuth 用 loopback HTTPS/CA、`oauth-provision`/`oauth-root`、管理 Web アプリ (`harmion-admin`) と管理 UI 用 CA は削除した。ローカルアプリの接続認可は App API の HTTP over UDS と `harmion tui`/管理 CLI の所有者承認で行う。Android SDK アプリのデータプレーンだけは別UID制約のため暫定 pinned loopback HTTPS を維持する（詳細は [node-management.md](../core/node-management.md)）。
+
+ホストに残る旧管理 Web の symlink・状態ディレクトリ・旧 CA root PEM、ノード内の旧 `oauth-identity.json` は
+`scripts/cleanup-legacy-admin.sh` で整理できる。既定は dry-run で、内容を確認してから `--apply` を付ける。
+ノードの `node.json`・`connection.json`・`admin.secret`・`node.db` は変更しない。ブラウザや OS の
+信頼ストアへ登録した旧 CA は手動で削除する。
+
+```sh
+scripts/cleanup-legacy-admin.sh
+scripts/cleanup-legacy-admin.sh --apply
+```
+
+`$HOME/.local/share/harmion/*/node.json` を持つノードを自動で走査する。別の場所のノードは `--node DIR` を
+指定する。`harmion-admin` が symlink でなく通常ファイルの場合は消さず警告だけ出す。
+
+## 既存ノードを管理プレーンへ移行する
+
+管理プレーンの再設計 (C-12〜C-17) は互換期間を設けない。旧バイナリと旧 App API/ブラウザ OAuth の
+クライアントは新ノードでは動かないため、ノードと利用アプリを一斉に切り替える。
+
+1. サービスを停止し、ノードディレクトリ全体を所有者限定のバックアップへコピーする
+   （[更新・バックアップ・失敗時の対応](#更新バックアップ失敗時の対応)の停止・バックアップ手順に従う）。
+2. 新バイナリをビルドしてインストールする。`harmion-update --from-local .` は git 追跡ファイルだけを
+   ビルドするため、変更はコミットしてから使う。旧 `harmion-admin` は新しい profile に含まれない。
+3. `scripts/cleanup-legacy-admin.sh` を dry-run で確認してから `--apply` を実行する。
+   旧 `harmion-admin` symlink、`~/.local/share/harmion/admin-ui`、旧管理/OAuth の root PEM、
+   ノード内の `oauth-identity.json` を削除する。ブラウザ/OS の旧 CA 信頼は手動で外す。
+4. サービスを起動する。新 daemon は起動時に次を自動で処理する。
+   - `node.json` の旧 `app_listen` / `oauth_listen` を無視し、次回書き込みで消す
+   - `connection.json` を旧 `version:1` endpoint から `version:2` の UDS `socket` へ書き換える
+   - SQLite は schema v25 のまま。所有者 credential・`enforce`・監査・Content・アプリ行・
+     既存 OAuth 行を保持する。旧 `oauth_pending` テーブルは未使用のまま残ってよい
+   - 既存の所有者 credential があれば offline の再登録は不要。管理は `harmion tui` / 管理 CLI の
+     所有者承認へ切り替わる。`admin.secret` は内部 App API の資格情報として残り、管理操作には使えない
+5. 次で移行を確認する。
+
+   ```sh
+   systemctl --user is-active harmion@main.service
+   harmion --node "$HOME/.local/share/harmion/main" owner-status
+   harmion --node "$HOME/.local/share/harmion/main" capabilities
+   harmion --node "$HOME/.local/share/harmion/main" tui
+   ```
+
+   `owner-status` が `enforce` と所有者 credential を保持し、`capabilities` に `merge-plan`/`export` が
+   出て、TUI で既存の Content とアプリを閲覧できればよい。UDS は runtime dir の 0700 ディレクトリに
+   0600 で作られる。
+6. ローカルアプリを新バイナリへ更新し、新しい UDS 接続フロー
+   (`connect-start` → 所有者承認 → `connect-complete` → `POST /app/v1/oauth-token`) で再接続する。
+   旧ブラウザ OAuth・旧 `connection.json` を使うアプリはそのままでは動かない。Android も新 APK を
+   インストールし、SDK アプリは新接続フロー対応ビルドで承認し直す。
+7. 旧バイナリでの起動は保証しない。切り戻す場合は新 daemon を停止し、手順 1 のバックアップを使って
+   所有者が復旧方針を決める。データだけを別ノードへ戻す場合は `harmiond restore` を使う
+   （新しい Node ID と再承認が必要）。
+
+再現可能な移行チェックは `cargo build -p harmiond -p harmion` の後に
+`python3 design_checks/migration_process.py` で実行できる。旧レイアウトのノードを作り、
+Content・所有者・アプリ/OAuth 行を保持したまま新管理プレーンへ移行することを確認する。
 
 ## 更新・バックアップ・失敗時の対応
 
 1. 新しい release をビルドし、検証結果を確認する。旧バイナリも別の場所に保管する。
-2. 所有者がサービスを停止する。管理アプリなどの操作も止め、daemon が終了したことを確認する。
+2. 所有者がサービスを停止する。TUI/CLI などの操作も止め、daemon が終了したことを確認する。
 3. **停止済みのノード directory 全体**を新しい所有者限定のバックアップ先へコピーする。
    DB だけでなく sidecar・鍵・設定・ローカル状態を含める。稼働中の単純ファイルコピーは
    coherent backup と扱わない。秘密を含むため共有・クラウド公開しない。
@@ -319,7 +365,6 @@ cp -a "$HOME/.local/share/harmion/main" \
 # バックアップの所有者・mode とコピー完了を確認してから更新する。
 install -m 700 target/release/harmiond "$HOME/.local/bin/harmiond"
 install -m 700 target/release/harmion "$HOME/.local/bin/harmion"
-install -m 700 target/release/harmion-admin "$HOME/.local/bin/harmion-admin"
 systemctl --user start harmion@main.service
 ```
 

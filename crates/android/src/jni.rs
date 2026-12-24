@@ -164,14 +164,27 @@ pub extern "system" fn Java_org_harmion_android_core_HarmionNative_config<'local
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_harmion_android_core_HarmionNative_oauthRoot<'local>(
+pub extern "system" fn Java_org_harmion_android_core_HarmionNative_manage<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
-    root: JString<'local>,
+    handle: jlong,
+    operation: JString<'local>,
+    body: JString<'local>,
+    challenge: JString<'local>,
+    signature: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let root = read(env, &root)?;
-        Ok(api::oauth_root(&root))
+        let operation = read(env, &operation)?;
+        let body = read(env, &body)?;
+        let challenge = read(env, &challenge)?;
+        let signature = read(env, &signature)?;
+        Ok(api::manage(
+            handle as u64,
+            &operation,
+            &body,
+            &challenge,
+            &signature,
+        ))
     })
 }
 

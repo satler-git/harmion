@@ -144,13 +144,14 @@ pub(crate) fn reconcile_grants(
 pub fn approve(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     provider: ProviderId,
     replace: bool,
 ) -> Result<(Registration, Option<ProviderId>), Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        let principal = authenticate(tx, credential, host.now_micros())?;
-        if !principal.app.grants.manage_apps {
+        let principal = authenticate(tx, actor, host.now_micros())?;
+        if !principal.owner {
             return Err(Error::Forbidden);
         }
         let (registration, replaced) = approve_in_tx(tx, host, provider, replace)?;
@@ -211,12 +212,13 @@ pub(crate) fn approve_in_tx(
 /// apps' unapproved manifests.
 pub fn list(
     store: &mut impl Store,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     now: i64,
 ) -> Result<Vec<Registration>, Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        let principal = authenticate(tx, credential, now)?;
-        let admin = principal.app.grants.manage_apps || principal.app.grants.is_administrator();
+        let principal = authenticate(tx, actor, now)?;
+        let admin = principal.owner;
         let own = principal.app.id;
         Ok(tx
             .interpreter_registrations()?
@@ -230,18 +232,19 @@ pub fn list(
 
 pub fn describe(
     store: &mut impl Store,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     now: i64,
     provider: ProviderId,
 ) -> Result<Registration, Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        let principal = authenticate(tx, credential, now)?;
+        let principal = authenticate(tx, actor, now)?;
         let registration = tx
             .interpreter_registration(provider)?
             .ok_or(Error::NotFound)?;
         let visible = registration.status == ProviderStatus::Approved
             || registration.app == principal.app.id
-            || principal.app.grants.manage_apps;
+            || principal.owner;
         if visible {
             Ok(registration)
         } else {

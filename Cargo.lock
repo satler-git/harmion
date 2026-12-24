@@ -1782,32 +1782,9 @@ dependencies = [
  "flate2",
  "harmion-client",
  "harmion-local",
+ "rustix",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "harmion-admin"
-version = "0.3.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "clap",
- "flate2",
- "harmion-client",
- "harmion-local",
- "harmion-local-web",
- "http-body-util",
- "hyper",
- "hyper-util",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1873,25 +1850,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "harmion-local-web"
-version = "0.3.0"
-dependencies = [
- "base64 0.22.1",
- "rcgen",
- "rustls",
- "time",
-]
-
-[[package]]
 name = "harmion-net-native"
 version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "diffy",
  "getrandom 0.3.4",
  "harmion-client",
  "harmion-domain",
- "harmion-local-web",
  "harmion-node",
  "harmion-protocol",
  "harmion-sdk-native",
@@ -1931,7 +1898,6 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-casefold",
  "unicode-normalization",
- "url",
 ]
 
 [[package]]

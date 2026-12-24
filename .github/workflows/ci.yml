@@ -36,10 +36,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: harmion-rust
-      - name: Build admin UI for the build script
-        run: |
-          set -euo pipefail
-          echo "HARMION_ADMIN_UI_DIST=$(nix build .#admin-ui --no-link --print-out-paths)" >> "$GITHUB_ENV"
       - name: Format, clippy, test
         run: |
           set -euo pipefail
@@ -182,14 +178,6 @@ jobs:
           nix develop --command bash -euo pipefail -c '
             node --check deploy/cloudflare/src/worker.js
             node --check deploy/cloudflare/src/host-api.js
-          '
-
-      - name: Audit admin UI dependencies
-        run: |
-          set -euo pipefail
-          nix develop --command bash -euo pipefail -c '
-            cd apps/admin/ui
-            npm audit --audit-level=moderate
           '
 
   # AU-13: the flake is the source of truth for the toolchain, so evaluate all

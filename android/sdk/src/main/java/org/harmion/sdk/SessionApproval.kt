@@ -57,10 +57,7 @@ private suspend fun HarmionSession.startApproval(
     request: AuthorizationRequest,
     appName: String,
 ): CompletedApproval {
-    val verifier = Requests.pkceVerifier()
-    val challenge = Requests.pkceChallenge(verifier)
-    val state = Requests.randomIdHex(16)
-    val offer = request.toOfferJson(appName, challenge, state)
+    val offer = request.toOfferJson(appName)
     val started =
         nativeReply(HarmionNative.connectStart(anonymous, offer.toString())) {
             it.getJSONObject("response")
@@ -69,7 +66,6 @@ private suspend fun HarmionSession.startApproval(
         PendingApproval(
             connectionId = started.getString("connection_id"),
             requestSecret = started.getString("request_secret"),
-            verifier = verifier,
             nodeId = connection.nodeId,
             clusterId = connection.clusterId,
             createdAtMillis = System.currentTimeMillis(),
@@ -203,7 +199,6 @@ private suspend fun HarmionSession.completeApproval(anonymous: Long, pending: Pe
             JSONObject()
                 .put("connection_id", pending.connectionId)
                 .put("request_secret", pending.requestSecret)
-                .put("code_verifier", pending.verifier)
                 .toString(),
         ),
     ) { it.getJSONObject("response") }
@@ -213,16 +208,20 @@ private suspend fun HarmionSession.finishApproval(
     approval: CompletedApproval,
 ): Authorization {
     val reply = approval.reply
+    val clientId = reply.getString("client_id")
+    val code = reply.getString("code")
+    val tokens =
+        nativeReply(HarmionNative.tokenExchange(connection.discoveryJson(), clientId, code)) { it }
+    val expiresInSeconds = tokens.optLong("expires_in", 600L).coerceAtLeast(1L)
     val stored =
         StoredCredentials(
             nodeId = connection.nodeId,
             clusterId = connection.clusterId,
-            clientId = reply.getString("client_id"),
-            accessToken = reply.getString("access_token"),
-            refreshToken = reply.getString("refresh_token"),
-            expiresAtMillis =
-                System.currentTimeMillis() + reply.optLong("expires_in", 600L) * 1000L,
-            scope = reply.optString("scope"),
+            clientId = clientId,
+            accessToken = tokens.getString("access_token"),
+            refreshToken = tokens.getString("refresh_token"),
+            expiresAtMillis = System.currentTimeMillis() + expiresInSeconds * 1000L,
+            scope = tokens.optString("scope"),
         )
     if (!stored.identity().matches(connection)) {
         throw HarmionException("not_authorized", "the node changed during approval")
@@ -264,7 +263,7 @@ private suspend fun HarmionSession.finishApproval(
         clientId = stored.clientId,
         accessToken = stored.accessToken,
         refreshToken = stored.refreshToken,
-        expiresInSeconds = reply.optLong("expires_in", 600L),
+        expiresInSeconds = expiresInSeconds,
         scope = stored.scope,
     )
 }

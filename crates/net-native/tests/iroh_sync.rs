@@ -46,7 +46,7 @@ async fn sync_works_through_a_custom_relay_with_no_direct_ip_transport() {
     .unwrap();
     assert_eq!(a.addr().ip_addrs().count(), 0);
     assert_eq!(b.addr().ip_addrs().count(), 0);
-    let (sa, ia, admin_a) = store(12);
+    let (sa, ia, _admin_a) = store(12);
     let (sb, ib, admin_b) = store(13);
     let pa = Peer {
         node: ia.node,
@@ -60,11 +60,11 @@ async fn sync_works_through_a_custom_relay_with_no_direct_ip_transport() {
         endpoint: url.to_string(),
         retired: false,
     };
-    sa.run(move |s| membership::approve(s, 0, &admin_a, ia.cluster, pb))
+    sa.run(move |s| membership::approve(s, 0, harmion_node::access::Actor::Owner, ia.cluster, pb))
         .await
         .unwrap();
-    let credential = admin_b.clone();
-    sb.run(move |s| membership::approve(s, 0, &credential, ib.cluster, pa))
+    let _credential = admin_b.clone();
+    sb.run(move |s| membership::approve(s, 0, harmion_node::access::Actor::Owner, ib.cluster, pa))
         .await
         .unwrap();
     sb.run(move |s| {
@@ -153,7 +153,7 @@ async fn endpoint_identity_survives_ip_change_without_reapproval() {
     let b = endpoint(3, "127.0.0.1", lookup.clone()).await;
     lookup.set_endpoint_info(a.addr());
     lookup.set_endpoint_info(b.addr());
-    let (sa, ia, admin_a) = store(2);
+    let (sa, ia, _admin_a) = store(2);
     let (sb, ib, admin_b) = store(3);
     let pa = Peer {
         node: ia.node,
@@ -169,13 +169,29 @@ async fn endpoint_identity_survives_ip_change_without_reapproval() {
     };
     let approve_b = pb.clone();
     let approve_a = pa.clone();
-    sa.run(move |s| membership::approve(s, 0, &admin_a, ia.cluster, approve_b))
-        .await
-        .unwrap();
-    let credential_b = admin_b.clone();
-    sb.run(move |s| membership::approve(s, 0, &credential_b, ib.cluster, approve_a))
-        .await
-        .unwrap();
+    sa.run(move |s| {
+        membership::approve(
+            s,
+            0,
+            harmion_node::access::Actor::Owner,
+            ia.cluster,
+            approve_b,
+        )
+    })
+    .await
+    .unwrap();
+    let _credential_b = admin_b.clone();
+    sb.run(move |s| {
+        membership::approve(
+            s,
+            0,
+            harmion_node::access::Actor::Owner,
+            ib.cluster,
+            approve_a,
+        )
+    })
+    .await
+    .unwrap();
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(iroh_peer::serve(b.clone(), sb.clone(), rx));
     let transport = IrohTransport {

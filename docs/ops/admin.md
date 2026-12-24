@@ -1,16 +1,20 @@
 # harmion-admin 管理画面 再設計案
 
+状態: 歴史的記録（管理 Web は廃止し `harmion tui` / 管理 CLI へ移行済み。ソース `apps/admin` は削除）
+
 状態: 実装済み（パスキーと承認フロー変更は設計）
 対象: harmion-admin（native 管理 Web アプリ）
 最終更新: 2026-12-19
-正となる実装: [apps/admin](../../apps/admin)、[apps/admin/ui](../../apps/admin/ui)
+正となる実装: `apps/admin`、`apps/admin/ui`
 
 ナビと各画面の見た目は実装済み。パスキーと承認フローは提案であり、現行は端末承認（および SSH assertion）を使う。
+
+> 2026-12-23: 管理 Web アプリは [ノード管理の再設計](../core/node-management.md) の設計で CLI/TUI に置き換える。この文書は現行の管理 Web の実装記録である。
 
 > 実装済み: ナビの 5 + Export 化、承認ページ（接続 / Provider）の統合、ノード表記、Content の検索位置と競合フィルタ、文言整理、概要の整理。
 > 今回は変更しない: パスキー認可と、端末 `y` を含む承認フロー。現行の端末確認をそのまま使う。
 
-- OpenPencil: [harmion-admin.fig](../assets/source/harmion-admin.fig)
+- OpenPencil: `harmion-admin.fig`
 - 全画面: [harmion-admin-design.png](../assets/admin/harmion-admin-design.png)
 - 画面: [概要](../assets/admin/harmion-admin-overview.png) / [承認](../assets/admin/harmion-admin-approvals.png) / [承認確認](../assets/admin/harmion-admin-approval.png) / [ノード](../assets/admin/harmion-admin-nodes.png) / [ノード追加](../assets/admin/harmion-admin-node-add.png) / [アプリ](../assets/admin/harmion-admin-apps.png) / [Content](../assets/admin/harmion-admin-content.png)
 

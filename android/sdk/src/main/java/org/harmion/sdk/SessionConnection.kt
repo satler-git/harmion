@@ -143,12 +143,12 @@ private suspend fun HarmionSession.refresh(auth: CheckedAuthorization): CheckedA
     return withContext(NonCancellable) {
         val stored = auth.stored
         val connection = auth.connection
-        val origin = connection.oauthOrigin
-            ?: throw HarmionException("not_authorized", "the node has no OAuth origin")
-        val root = connection.oauthRoot
-            ?: throw HarmionException("not_authorized", "the node has no OAuth trust root")
         val reply = nativeReply(
-            HarmionNative.oauthRefresh(origin, root.toHex(), stored.clientId, stored.refreshToken),
+            HarmionNative.tokenRefresh(
+                connection.discoveryJson(),
+                stored.clientId,
+                stored.refreshToken,
+            ),
         ) { it }
         val current = checkedAuthorization(stored.identity())
         if (current.stored != stored) return@withContext current

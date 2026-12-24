@@ -3,9 +3,9 @@
 use crate::{SqlTransaction, db, fixed};
 use harmion_node::{
     Error,
-    oauth::{Access, Authorization, Client, Code, Refresh, Storage},
+    oauth::{Access, Client, Code, Refresh, Storage},
 };
-use harmion_protocol::{AppId, GrantSpec};
+use harmion_protocol::AppId;
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) fn initialize(sql: &Connection) -> Result<(), Error> {
@@ -13,12 +13,6 @@ pub(super) fn initialize(sql: &Connection) -> Result<(), Error> {
         "CREATE TABLE oauth_clients (
             app BLOB PRIMARY KEY NOT NULL REFERENCES apps(app_id),
             name TEXT NOT NULL, redirect TEXT NOT NULL);
-        CREATE TABLE oauth_pending (
-            request BLOB PRIMARY KEY NOT NULL CHECK(length(request)=32),
-            app BLOB NOT NULL REFERENCES oauth_clients(app),
-            redirect TEXT NOT NULL, challenge BLOB NOT NULL CHECK(length(challenge)=32),
-            state TEXT NOT NULL, grants TEXT NOT NULL, expires_at INTEGER NOT NULL);
-        CREATE INDEX oauth_pending_expiry ON oauth_pending(expires_at);
         CREATE TABLE oauth_codes (
             digest BLOB PRIMARY KEY NOT NULL CHECK(length(digest)=32),
             app BLOB NOT NULL REFERENCES oauth_clients(app),
@@ -71,66 +65,6 @@ impl Storage for SqlTransaction<'_> {
                 "INSERT INTO oauth_clients VALUES (?1,?2,?3)",
                 params![client.id.0, client.name, client.redirect],
             )
-            .map_err(db)?;
-        Ok(())
-    }
-
-    fn oauth_pending(&mut self, request: [u8; 32]) -> Result<Option<Authorization>, Error> {
-        let row = self.sql.query_row(
-            "SELECT app,redirect,challenge,state,grants,expires_at FROM oauth_pending WHERE request=?1",
-            [request], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get(1)?, row.get::<_, Vec<u8>>(2)?,
-                row.get(3)?, row.get::<_, String>(4)?, row.get(5)?)),
-        ).optional().map_err(db)?;
-        row.map(|(app, redirect, challenge, state, grants, expires_at)| {
-            let grants: GrantSpec = serde_json::from_str(&grants).map_err(|_| Error::CorruptLog)?;
-            Ok(Authorization {
-                request,
-                client: AppId(fixed(app)?),
-                redirect,
-                challenge: fixed(challenge)?,
-                state,
-                grants: grants.into(),
-                expires_at,
-            })
-        })
-        .transpose()
-    }
-
-    fn oauth_pending_count(&mut self, now: i64) -> Result<usize, Error> {
-        let count: i64 = self
-            .sql
-            .query_row(
-                "SELECT COUNT(*) FROM oauth_pending WHERE expires_at>?1",
-                [now],
-                |row| row.get(0),
-            )
-            .map_err(db)?;
-        count.try_into().map_err(|_| Error::CorruptLog)
-    }
-
-    fn put_oauth_pending(&mut self, authorization: &Authorization) -> Result<(), Error> {
-        let grants = serde_json::to_string(&GrantSpec::from(authorization.grants.clone()))
-            .map_err(|_| Error::InvalidRequest)?;
-        self.sql
-            .execute(
-                "INSERT INTO oauth_pending VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    authorization.request,
-                    authorization.client.0,
-                    authorization.redirect,
-                    authorization.challenge,
-                    authorization.state,
-                    grants,
-                    authorization.expires_at
-                ],
-            )
-            .map_err(db)?;
-        Ok(())
-    }
-
-    fn delete_oauth_pending(&mut self, request: [u8; 32]) -> Result<(), Error> {
-        self.sql
-            .execute("DELETE FROM oauth_pending WHERE request=?1", [request])
             .map_err(db)?;
         Ok(())
     }
@@ -297,19 +231,11 @@ impl Storage for SqlTransaction<'_> {
         self.sql
             .execute("DELETE FROM oauth_codes WHERE app=?1", [app.0])
             .map_err(db)?;
-        self.sql
-            .execute("DELETE FROM oauth_pending WHERE app=?1", [app.0])
-            .map_err(db)?;
         Ok(())
     }
 
     fn prune_oauth(&mut self, now: i64) -> Result<(), Error> {
-        for table in [
-            "oauth_pending",
-            "oauth_codes",
-            "oauth_access",
-            "oauth_families",
-        ] {
+        for table in ["oauth_codes", "oauth_access", "oauth_families"] {
             self.sql
                 .execute(&format!("DELETE FROM {table} WHERE expires_at<=?1"), [now])
                 .map_err(db)?;

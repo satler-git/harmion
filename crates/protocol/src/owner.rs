@@ -52,7 +52,6 @@ pub fn risk(operation: &str) -> Risk {
         | "provision-manifest"
         | "connect-approve"
         | "interpreter-approve"
-        | "oauth-consent"
         | "export"
         | "owner-enroll"
         | "owner-revoke"
@@ -72,10 +71,8 @@ pub fn risk(operation: &str) -> Risk {
         | "merge-plan"
         | "resolve"
         | "merge-input"
-        | "oauth-register"
         | "sync"
         | "interpreter-register"
-        | "interpreter-ticket"
         | "interpreter-call"
         | "interpreter-call-stream"
         | "interpreter-cancel"
@@ -105,8 +102,7 @@ pub fn risk(operation: &str) -> Risk {
         | "interpreter-list"
         | "interpreter-describe"
         | "owner-status"
-        | "owner-challenge"
-        | "oauth-preview" => Risk::Read,
+        | "owner-challenge" => Risk::Read,
         _ => Risk::Owner,
     }
 }
@@ -198,7 +194,6 @@ mod tests {
             "retire",
             "connect-approve",
             "interpreter-approve",
-            "oauth-consent",
             "export",
             "owner-enroll",
             "owner-rotate-recovery",

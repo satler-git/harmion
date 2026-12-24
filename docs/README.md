@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-12-22
+最終更新: 2026-12-23
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md) は入口だけを持つ。
 
@@ -28,6 +28,7 @@
 | [frontier-api.md](core/frontier-api.md) | 同期フロンティアの取得と待機の契約 | 実装済み |
 | [membership.md](core/membership.md) | 参加・退役の設計判断 | 実装済み |
 | [owner-auth.md](core/owner-auth.md) | 所有者認証と R2 承認 | 実装済み（SSH assertion。パスキー以降は設計） |
+| [node-management.md](core/node-management.md) | ノード管理の再設計（管理プレーン・UDS/SSH・TUI・アプリ認可） | 設計 |
 | [owner-auth-memo.md](core/owner-auth-memo.md) | 所有者鍵・OS 鍵保管の旧メモ（未採用） | 記録 |
 | [interpreter-memo.md](core/interpreter-memo.md) | Interpreterの現状と仕様改善の検討材料 | 記録 |
 | [search.md](core/search.md) | 標準検索の要件 | 要件 |
@@ -67,8 +68,8 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 | 文書 | 内容 | 状態 |
 |---|---|---|
 | [shipping.md](ops/shipping.md) | 出荷（CI/CD・署名・secret）の設計 | 設計（実装済み） |
-| [admin.md](ops/admin.md) | harmion-admin の再設計 | 実装済み（パスキーは設計） |
-| [admin-worker.md](ops/admin-worker.md) | Worker 管理画面の情報設計 | 実装済み（P0 + P1） |
+| [admin.md](ops/admin.md) | harmion-admin の再設計 | 歴史的記録（管理 Web は廃止し CLI/TUI に置換） |
+| [admin-worker.md](ops/admin-worker.md) | Worker 管理 API の情報設計 | 歴史的記録（Worker管理APIは維持、同梱Web UIは廃止） |
 | [ui-copy.md](ops/ui-copy.md) | UI コピーの監査と方針 | 記録（P0 実装済み） |
 | [linux-service.md](ops/linux-service.md) | Linux user service と日常運用 | 手順 |
 | [native-quickstart.md](ops/native-quickstart.md) | native 複数ノード同期 | 手順 |

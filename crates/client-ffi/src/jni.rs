@@ -333,60 +333,34 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_connectComplete<'
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_connectList<'local>(
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_tokenExchange<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
-    handle: jlong,
-) -> JString<'local> {
-    call(&mut env, |_| Ok(api::connect_list(handle as u64)))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_connectApprove<'local>(
-    mut env: EnvUnowned<'local>,
-    _this: JObject<'local>,
-    handle: jlong,
-    approval: JString<'local>,
+    connection: JString<'local>,
+    client_id: JString<'local>,
+    code: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let approval = read(env, &approval)?;
-        Ok(api::connect_approve(handle as u64, &approval))
+        let connection = read(env, &connection)?;
+        let client_id = read(env, &client_id)?;
+        let code = read(env, &code)?;
+        Ok(api::token_exchange(&connection, &client_id, &code))
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_syncStatus<'local>(
+pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_tokenRefresh<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
-    handle: jlong,
-    update: JString<'local>,
-) -> JString<'local> {
-    call(&mut env, |env| {
-        let update = read(env, &update)?;
-        Ok(api::sync_status(handle as u64, &update))
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_oauthRefresh<'local>(
-    mut env: EnvUnowned<'local>,
-    _this: JObject<'local>,
-    origin: JString<'local>,
-    root: JString<'local>,
+    connection: JString<'local>,
     client_id: JString<'local>,
     refresh_token: JString<'local>,
 ) -> JString<'local> {
     call(&mut env, |env| {
-        let origin = read(env, &origin)?;
-        let root = read(env, &root)?;
+        let connection = read(env, &connection)?;
         let client_id = read(env, &client_id)?;
         let refresh_token = read(env, &refresh_token)?;
-        Ok(api::oauth_refresh(
-            &origin,
-            &root,
-            &client_id,
-            &refresh_token,
-        ))
+        Ok(api::token_refresh(&connection, &client_id, &refresh_token))
     })
 }
 
@@ -397,56 +371,6 @@ pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_randomHex<'local>
     count: jint,
 ) -> JString<'local> {
     call(&mut env, |_| Ok(api::random_hex(count.max(0) as u32)))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_ownerChallenge<'local>(
-    mut env: EnvUnowned<'local>,
-    _this: JObject<'local>,
-    handle: jlong,
-    operation: JString<'local>,
-    target: JString<'local>,
-    body: JString<'local>,
-    session: JString<'local>,
-) -> JString<'local> {
-    call(&mut env, |env| {
-        let operation = read(env, &operation)?;
-        let target = read(env, &target)?;
-        let body = read(env, &body)?;
-        let session = read(env, &session)?;
-        Ok(api::owner_challenge(
-            handle as u64,
-            &operation,
-            &target,
-            &body,
-            &session,
-        ))
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_harmion_sdk_core_HarmionNative_callWithOwner<'local>(
-    mut env: EnvUnowned<'local>,
-    _this: JObject<'local>,
-    handle: jlong,
-    operation: JString<'local>,
-    body: JString<'local>,
-    challenge: JString<'local>,
-    signature: JString<'local>,
-) -> JString<'local> {
-    call(&mut env, |env| {
-        let operation = read(env, &operation)?;
-        let body = read(env, &body)?;
-        let challenge = read(env, &challenge)?;
-        let signature = read(env, &signature)?;
-        Ok(api::call_with_owner(
-            handle as u64,
-            &operation,
-            &body,
-            &challenge,
-            &signature,
-        ))
-    })
 }
 
 #[unsafe(no_mangle)]

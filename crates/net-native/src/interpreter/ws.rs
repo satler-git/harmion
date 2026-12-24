@@ -1,5 +1,5 @@
 //! Bounded RFC 6455 server connection over a hyper-upgraded TLS stream.
-use crate::export::Body;
+use crate::Body;
 use bytes::Bytes;
 use harmion_protocol::websocket::{Frame, MAX_FRAME_PAYLOAD, Opcode, encode_frame, parse_frame};
 use http_body_util::{BodyExt, Full};

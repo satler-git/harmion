@@ -1,20 +1,37 @@
-use harmion_client::{Client, ProviderClient, ProviderEvent};
+use harmion_client::{Client, ManagementClient, ProviderClient, ProviderEvent};
 use harmion_domain::*;
-use harmion_net_native::{SharedStore, SystemHost, app, tls::TlsIdentity};
-use harmion_node::{application, oauth, storage::Identity};
-use harmion_protocol::connect::{
-    ConnectionApproval, ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest,
+use harmion_net_native::{
+    NativeTransport, SharedStore, SystemHost, app, management, management_server, tls::TlsIdentity,
 };
+use harmion_node::{application, storage::Identity};
+use harmion_protocol::connect::{ConnectionApproval, ConnectionCompleteRequest, ConnectionOffer};
 use harmion_protocol::interpreter::{
     CONTRACT_VERSION, DefaultQuery, ProviderId, ProviderRegistration,
 };
 use harmion_protocol::{self as protocol, *};
 use harmion_store_sqlite::SqliteStore;
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::watch};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::{net::UnixListener, sync::watch};
 
-const VERIFIER: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+fn temp_socket(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "harmion-connect-flow-{name}-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
+struct Sockets(PathBuf, PathBuf);
+impl Drop for Sockets {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.1);
+    }
+}
 
 #[tokio::test]
 async fn integrated_connection_approval_registers_provider_and_call_works() {
@@ -27,15 +44,16 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
     let (_, admin) = application::bootstrap_admin(&mut db, &mut SystemHost, i64::MAX).unwrap();
     let store = SharedStore::new(db);
     let tls = Arc::new(TlsIdentity::generate().unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = listener.local_addr().unwrap().to_string();
+    let sockets = Sockets(temp_socket("app"), temp_socket("management"));
+    let app_listener = UnixListener::bind(&sockets.0).unwrap();
+    let management_listener = UnixListener::bind(&sockets.1).unwrap();
     let info = ConnectionInfo {
-        version: 1,
+        version: 2,
         cluster_id: hex(&identity.cluster.0),
         node_id: hex(&identity.node.0),
-        certificate: hex(tls.certificate()),
-        endpoint: endpoint.clone(),
-        oauth_origin: None,
+        certificate: None,
+        endpoint: None,
+        socket: Some(sockets.0.to_string_lossy().into_owned()),
     };
     let registration = PeerRegistration {
         signing_key: None,
@@ -44,36 +62,45 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
         cluster_id: info.cluster_id.clone(),
         node_id: info.node_id.clone(),
         binding: PeerBinding::Https {
-            certificate: info.certificate.clone(),
-            endpoint,
+            certificate: hex(tls.certificate()),
+            endpoint: "127.0.0.1:0".into(),
         },
     };
     let (stop, receiver) = watch::channel(false);
-    let server = tokio::spawn(app::serve(
-        listener,
+    let transport = Arc::new(NativeTransport {
+        membership_signer: None,
+        tls: tls.clone(),
+        iroh: None,
+        signed_https_roots: Vec::new(),
+    });
+    let context = Arc::new(management::Context::new(
         store.clone(),
-        tls,
+        transport,
+        registration.clone(),
+    ));
+    let management_task = tokio::spawn(management_server::serve(
+        management_listener,
+        context,
+        receiver.clone(),
+    ));
+    let server = tokio::spawn(app::serve(
+        app_listener,
+        store.clone(),
         registration,
         receiver,
     ));
-    let admin_client = Client::new(info.clone(), *admin.expose_bytes()).unwrap();
+    let admin_client = ManagementClient::unix(&sockets.1);
     let anonymous = Client::anonymous(info.clone()).unwrap();
     let offer = ConnectionOffer {
-        version: 1,
+        version: 2,
         name: "AntiWebUI".into(),
-        redirect_uri: "http://127.0.0.1:43123/callback".into(),
-        web_origin: Some("http://127.0.0.1:43123".into()),
         client_id: None,
-        challenge: oauth::pkce_challenge(VERIFIER).unwrap(),
-        state: "state".into(),
         grants: GrantSpec {
             read: Some(FilterSpec::All),
             write: None,
             call: true,
             provide: true,
             provide_names: vec!["ledger/balance".into(), "ledger/audit".into()],
-            manage_apps: false,
-            manage_nodes: false,
         },
         provider: None,
         providers: vec![
@@ -100,7 +127,7 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
     assert!(started.get("verification_url").is_none());
     let connection_id = started["connection_id"].as_str().unwrap().to_owned();
     let request_secret = started["request_secret"].as_str().unwrap().to_owned();
-    let listed = admin_client.connect_list().await.unwrap();
+    let listed = admin_client.call("connect-list", &[]).await.unwrap();
     assert_eq!(listed["connections"][0]["name"], "AntiWebUI");
     assert_eq!(listed["connections"][0]["status"], "pending");
     assert_eq!(
@@ -108,12 +135,16 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
         json!(["ledger/balance", "ledger/audit"])
     );
     let approved = admin_client
-        .connect_approve(&ConnectionApproval {
-            connection_id: connection_id.clone(),
-            allow: true,
-            replace: false,
-            expires_at: None,
-        })
+        .call(
+            "connect-approve",
+            &serde_json::to_vec(&ConnectionApproval {
+                connection_id: connection_id.clone(),
+                allow: true,
+                replace: false,
+                expires_at: None,
+            })
+            .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(approved["status"], "approved");
@@ -125,10 +156,14 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
     let provider_id = approved["provider_id"].as_str().unwrap().to_owned();
     assert_eq!(approved["provider_ids"][0], provider_id);
     let status = anonymous
-        .connect_status(&ConnectionStatusRequest {
-            connection_id: connection_id.clone(),
-            request_secret: request_secret.clone(),
-        })
+        .call(
+            "connect-status",
+            &serde_json::to_vec(&protocol::connect::ConnectionStatusRequest {
+                connection_id: connection_id.clone(),
+                request_secret: request_secret.clone(),
+            })
+            .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(status["status"], "approved");
@@ -140,13 +175,11 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
     let complete_request = ConnectionCompleteRequest {
         connection_id,
         request_secret,
-        code_verifier: VERIFIER.into(),
     };
     let completed = anonymous.connect_complete(&complete_request).await.unwrap();
     let retried = anonymous.connect_complete(&complete_request).await.unwrap();
-    assert_eq!(retried["access_token"], completed["access_token"]);
-    assert_eq!(retried["refresh_token"], completed["refresh_token"]);
-    assert_eq!(completed["token_type"], "Bearer");
+    assert_eq!(retried["code"], completed["code"]);
+    assert_eq!(retried["client_id"], completed["client_id"]);
     assert_eq!(completed["provider"]["name"], "ledger/balance");
     assert!(completed["provider"].get("ticket").is_none());
     assert_eq!(
@@ -156,7 +189,10 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
             {"provider_id": approved["provider_ids"][1], "name": "ledger/audit"},
         ])
     );
-    let access: [u8; 32] = protocol::unhex(completed["access_token"].as_str().unwrap()).unwrap();
+    let client_id = completed["client_id"].as_str().unwrap();
+    let code = completed["code"].as_str().unwrap();
+    let tokens = anonymous.token_exchange(client_id, code).await.unwrap();
+    let access: [u8; 32] = protocol::unhex(&tokens.access_token).unwrap();
     let app_client = Client::new(info.clone(), access).unwrap();
     let permissions = app_client.call("permissions", &[]).await.unwrap();
     assert_eq!(permissions["call"], true);
@@ -210,23 +246,16 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
 
     // Re-approving the same OAuth client without Provide must close the live
     // Provider session, not merely reject the next call.
-    let client_id = completed["client_id"].as_str().unwrap().to_owned();
     let reduced = ConnectionOffer {
-        version: 1,
+        version: 2,
         name: "AntiWebUI".into(),
-        redirect_uri: "http://127.0.0.1:43123/callback".into(),
-        web_origin: Some("http://127.0.0.1:43123".into()),
-        client_id: Some(client_id),
-        challenge: oauth::pkce_challenge(VERIFIER).unwrap(),
-        state: "state-2".into(),
+        client_id: Some(client_id.to_owned()),
         grants: GrantSpec {
             read: Some(FilterSpec::All),
             write: None,
             call: false,
             provide: false,
             provide_names: Vec::new(),
-            manage_apps: false,
-            manage_nodes: false,
         },
         provider: None,
         providers: Vec::new(),
@@ -234,12 +263,16 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
     };
     let started = anonymous.connect_start(&reduced).await.unwrap();
     admin_client
-        .connect_approve(&ConnectionApproval {
-            connection_id: started["connection_id"].as_str().unwrap().into(),
-            allow: true,
-            replace: false,
-            expires_at: None,
-        })
+        .call(
+            "connect-approve",
+            &serde_json::to_vec(&ConnectionApproval {
+                connection_id: started["connection_id"].as_str().unwrap().into(),
+                allow: true,
+                replace: false,
+                expires_at: None,
+            })
+            .unwrap(),
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -250,6 +283,8 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
         ProviderEvent::Closed
     ));
     tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = admin;
     stop.send(true).unwrap();
     server.await.unwrap().unwrap();
+    management_task.abort();
 }

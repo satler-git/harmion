@@ -22,6 +22,9 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::watch};
 
+mod support;
+use support::OwnerApi;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Directory(PathBuf);
 impl Directory {
@@ -44,6 +47,7 @@ struct Node {
     identity: Identity,
     store: SharedStore<SqliteStore>,
     tls: Arc<TlsIdentity>,
+    #[allow(dead_code)]
     admin: Credential,
     endpoint: String,
     stop: watch::Sender<bool>,
@@ -85,7 +89,7 @@ impl Node {
     async fn approve(&self, other: &Node) {
         peer::approve(
             &self.store,
-            self.admin.clone(),
+            harmion_node::access::Actor::Owner,
             SystemHost.now_micros(),
             self.identity.cluster,
             other.binding(),
@@ -142,12 +146,12 @@ impl Node {
         let endpoint = listener.local_addr().unwrap();
         let client = harmion_client::Client::new(
             ConnectionInfo {
-                version: 1,
+                version: 2,
                 cluster_id: hex(&self.identity.cluster.0),
                 node_id: hex(&self.identity.node.0),
-                certificate: hex(self.tls.certificate()),
-                endpoint: endpoint.to_string(),
-                oauth_origin: None,
+                certificate: Some(hex(self.tls.certificate())),
+                endpoint: Some(endpoint.to_string()),
+                socket: None,
             },
             *self.admin.expose_bytes(),
         )
@@ -164,7 +168,7 @@ impl Node {
             },
         };
         let (stop, receiver) = watch::channel(false);
-        let task = tokio::spawn(harmion_net_native::app::serve(
+        let task = tokio::spawn(harmion_net_native::app::serve_tls(
             listener,
             self.store.clone(),
             self.tls.clone(),
@@ -172,6 +176,21 @@ impl Node {
             receiver,
         ));
         (client, stop, task)
+    }
+
+    async fn owner_api(&self) -> OwnerApi {
+        let registration = PeerRegistration {
+            version: 2,
+            signing_key: None,
+            cluster_root: None,
+            cluster_id: hex(&self.identity.cluster.0),
+            node_id: hex(&self.identity.node.0),
+            binding: PeerBinding::Https {
+                certificate: hex(self.tls.certificate()),
+                endpoint: self.endpoint.clone(),
+            },
+        };
+        OwnerApi::start(self.store.clone(), self.tls.clone(), registration, None).await
     }
 
     async fn finish(self) {
@@ -197,12 +216,12 @@ async fn peer_push_and_pull_wake_an_app_subscription() {
     let app_endpoint = listener.local_addr().unwrap();
     let client = Client::new(
         ConnectionInfo {
-            version: 1,
+            version: 2,
             cluster_id: hex(&b.identity.cluster.0),
             node_id: hex(&b.identity.node.0),
-            certificate: hex(b.tls.certificate()),
-            endpoint: app_endpoint.to_string(),
-            oauth_origin: None,
+            certificate: Some(hex(b.tls.certificate())),
+            endpoint: Some(app_endpoint.to_string()),
+            socket: None,
         },
         *b.admin.expose_bytes(),
     )
@@ -219,7 +238,7 @@ async fn peer_push_and_pull_wake_an_app_subscription() {
         },
     };
     let (stop, receiver) = watch::channel(false);
-    let app_task = tokio::spawn(harmion_net_native::app::serve(
+    let app_task = tokio::spawn(harmion_net_native::app::serve_tls(
         listener,
         b.store.clone(),
         b.tls.clone(),
@@ -311,7 +330,7 @@ async fn peer_push_and_pull_wake_an_app_subscription() {
     app_task.await.unwrap().unwrap();
     let listener = TcpListener::bind(app_endpoint).await.unwrap();
     let (stop, receiver) = watch::channel(false);
-    let app_task = tokio::spawn(harmion_net_native::app::serve(
+    let app_task = tokio::spawn(harmion_net_native::app::serve_tls(
         listener,
         b.store.clone(),
         b.tls.clone(),
@@ -440,14 +459,14 @@ async fn unknown_certificate_wrong_cluster_and_node_claims_cannot_sync() {
             .is_err()
     );
     // All Read/Write rights still do not grant ManageNodes.
-    let admin = a.admin.clone();
+    let _admin = a.admin.clone();
     let (_, limited) = a
         .store
         .run(move |s| {
             app::issue_app(
                 s,
                 &mut SystemHost,
-                &admin,
+                harmion_node::access::Actor::Owner,
                 Grants {
                     read: Some(Filter::All),
                     write: Some(Filter::All),
@@ -572,10 +591,17 @@ async fn retirement_revokes_existing_tls_connection_and_node_id_cannot_rejoin() 
     let response = client.send_request(request()).await.unwrap();
     assert_eq!(response.status(), 200);
     response.into_body().collect().await.unwrap();
-    let admin = b.admin.clone();
+    let _admin = b.admin.clone();
     let node = a.identity.node;
     b.store
-        .run(move |s| membership::retire(s, SystemHost.now_micros(), &admin, node))
+        .run(move |s| {
+            membership::retire(
+                s,
+                SystemHost.now_micros(),
+                harmion_node::access::Actor::Owner,
+                node,
+            )
+        })
         .await
         .unwrap();
     let response = client.send_request(request()).await.unwrap();
@@ -584,7 +610,7 @@ async fn retirement_revokes_existing_tls_connection_and_node_id_cannot_rejoin() 
     assert!(
         peer::approve(
             &b.store,
-            b.admin.clone(),
+            harmion_node::access::Actor::Owner,
             SystemHost.now_micros(),
             b.identity.cluster,
             a.binding()
@@ -786,8 +812,9 @@ async fn ui_shaped_select_request_resolves_a_body_conflict() {
     b.approve(&a).await;
     make_body_conflict(&a, &b).await;
     let (client, stop, task) = a.start_app_api().await;
+    let owner = a.owner_api().await;
     let id = ContentId([1; 32]);
-    let view = client.call("inspect", &id.0).await.unwrap();
+    let view = owner.inspect(id).await.unwrap();
     let (token, versions, group) = body_versions(&view);
     let chosen = group["candidates"]
         .as_array()
@@ -836,8 +863,9 @@ async fn ui_shaped_merge_plan_and_resolve_clear_a_body_conflict() {
     b.approve(&a).await;
     make_body_conflict(&a, &b).await;
     let (client, stop, task) = a.start_app_api().await;
+    let owner = a.owner_api().await;
     let id = ContentId([1; 32]);
-    let view = client.call("inspect", &id.0).await.unwrap();
+    let view = owner.inspect(id).await.unwrap();
     let (token, versions, group) = body_versions(&view);
     let left = group["candidates"]
         .as_array()
@@ -859,7 +887,7 @@ async fn ui_shaped_merge_plan_and_resolve_clear_a_body_conflict() {
         .to_owned();
     let mut part = MergePart::Base(None);
     let text = loop {
-        let plan = client
+        let plan = owner
             .merge_plan(MergeInputRequest {
                 content: id,
                 token: EditToken::from(unhex(&token).unwrap()),

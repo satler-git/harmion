@@ -26,19 +26,13 @@ pub(crate) enum Command {
     },
     /// Restore a backup into a new node directory.
     Restore { backup_dir: String, new_dir: String },
+    /// Proxy the node management socket to stdin/stdout (used by SSH).
+    ManagementBridge { node: Option<String> },
     /// Reset the signed-HTTPS replay clock after a wall-clock reversal.
     /// The daemon must be stopped; live challenges are invalidated.
     ResetPeerV2 { dir: String },
     /// Write a consistent snapshot of a running node to a new directory.
     Snapshot { dir: String, out: String },
-    /// Provision the OAuth browser TLS identity and print its trust root.
-    OauthProvision {
-        dir: String,
-        #[arg(long)]
-        replace: bool,
-    },
-    /// Print the OAuth browser trust root as PEM.
-    OauthRoot { dir: String },
     /// Enroll the first owner SSH key. Run while the daemon is stopped.
     OwnerEnroll {
         dir: String,
@@ -57,10 +51,6 @@ pub(crate) enum Command {
 
 #[derive(Args, Debug, Default)]
 pub(crate) struct RunOptions {
-    #[arg(long)]
-    pub app_listen: Option<SocketAddr>,
-    #[arg(long, value_name = "127.0.0.1:PORT|off")]
-    pub oauth_listen: Option<OAuthListen>,
     #[arg(long)]
     pub peer_listen: Option<SocketAddr>,
     #[arg(long, value_parser = clap::value_parser!(u64).range(0..=3600))]
@@ -90,28 +80,6 @@ pub(crate) enum Discovery {
     None,
 }
 
-/// An omitted option retains the saved address; `off` explicitly disables it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct OAuthListen(Option<SocketAddr>);
-
-impl OAuthListen {
-    pub fn address(self) -> Option<SocketAddr> {
-        self.0
-    }
-}
-
-impl std::str::FromStr for OAuthListen {
-    type Err = std::net::AddrParseError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value == "off" {
-            Ok(Self(None))
-        } else {
-            value.parse().map(|address| Self(Some(address)))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,8 +90,6 @@ mod tests {
             "harmiond",
             "run",
             "node",
-            "--oauth-listen",
-            "off",
             "--bootstrap-cluster-root",
             "false",
             "--sync-seconds",
@@ -138,7 +104,6 @@ mod tests {
             panic!("expected run")
         };
         assert_eq!(dir, "node");
-        assert!(options.oauth_listen.unwrap().address().is_none());
         assert_eq!(options.bootstrap_cluster_root, Some(false));
         assert_eq!(options.sync_seconds, Some(0));
         assert!(matches!(options.peer_transport, Some(PeerTransport::Https)));
@@ -151,7 +116,6 @@ mod tests {
         let Command::Run { options, .. } = cli.command else {
             panic!("expected run")
         };
-        assert!(options.oauth_listen.is_none());
         assert!(options.bootstrap_cluster_root.is_none());
         assert!(options.sync_seconds.is_none());
     }
@@ -162,7 +126,6 @@ mod tests {
             vec!["--sync-seconds", "3601"],
             vec!["--peer-transport", "other"],
             vec!["--discovery", "other"],
-            vec!["--oauth-listen", "invalid"],
             vec!["--bootstrap-cluster-root"],
             vec!["--unknown", "value"],
         ] {

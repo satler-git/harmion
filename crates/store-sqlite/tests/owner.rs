@@ -1,4 +1,5 @@
 use harmion_domain::{ClusterId, NodeId};
+use harmion_node::access::Actor;
 use harmion_node::{
     Error,
     access::Credential,
@@ -37,6 +38,7 @@ struct Test {
     keys: PathBuf,
     store: SqliteStore,
     host: TestHost,
+    #[allow(dead_code)]
     admin: Credential,
 }
 impl Test {
@@ -113,9 +115,8 @@ impl Test {
             session: None,
         };
         let id = self.host.random_bytes().unwrap();
-        let credential = self.admin.clone();
         self.store
-            .transaction(move |tx| owner::challenge(tx, &credential, request, id, 200))
+            .transaction(move |tx| owner::challenge(tx, Actor::Owner, request, id, 200))
             .unwrap()
     }
 }
@@ -147,12 +148,12 @@ fn ssh_owner_assertion_is_single_use_and_bound_to_the_body() {
     let signature = test.sign(&statement(&challenge));
     let replay = signature.clone();
     let id = harmion_protocol::unhex(&challenge.challenge).unwrap();
-    let credential = test.admin.clone();
+    let _credential = test.admin.clone();
     test.store
         .transaction(move |tx| {
             owner::authorize(
                 tx,
-                &credential,
+                Actor::Owner,
                 "change-grants",
                 body,
                 Some(id),
@@ -164,13 +165,13 @@ fn ssh_owner_assertion_is_single_use_and_bound_to_the_body() {
         .unwrap();
 
     // The same challenge cannot authorize a second operation.
-    let credential = test.admin.clone();
+    let _credential = test.admin.clone();
     let error = test
         .store
         .transaction(move |tx| {
             owner::authorize(
                 tx,
-                &credential,
+                Actor::Owner,
                 "change-grants",
                 body,
                 Some(id),
@@ -187,13 +188,13 @@ fn ssh_owner_assertion_is_single_use_and_bound_to_the_body() {
     let challenge = test.challenge("change-grants", other);
     let signature = test.sign(&statement(&challenge));
     let id = harmion_protocol::unhex(&challenge.challenge).unwrap();
-    let credential = test.admin.clone();
+    let _credential = test.admin.clone();
     let error = test
         .store
         .transaction(move |tx| {
             owner::authorize(
                 tx,
-                &credential,
+                Actor::Owner,
                 "change-grants",
                 body,
                 Some(id),
@@ -214,12 +215,12 @@ fn status_reports_enforcement_and_the_audit_chain() {
     let challenge = test.challenge("export", body);
     let signature = test.sign(&statement(&challenge));
     let id = harmion_protocol::unhex(&challenge.challenge).unwrap();
-    let credential = test.admin.clone();
+    let _credential = test.admin.clone();
     test.store
         .transaction(move |tx| {
             owner::authorize(
                 tx,
-                &credential,
+                Actor::Owner,
                 "export",
                 body,
                 Some(id),
@@ -329,19 +330,18 @@ fn disabled_enforcement_still_requires_an_administrator() {
         .unwrap();
 
     let body = b"{}";
-    let credential = test.admin.clone();
     test.store
-        .transaction(move |tx| {
-            owner::authorize(tx, &credential, "export", body, None, None, "test", 200)
+        .transaction(|tx| {
+            owner::authorize(tx, Actor::Owner, "export", body, None, None, "test", 200)
         })
         .unwrap();
 
-    let unknown = Credential::from_bytes([9; 32]);
+    // Disabling enforcement does not let an app credential use R2 operations;
+    // the separate management channel is the only owner principal.
+    let app = test.admin.clone();
     let error = test
         .store
-        .transaction(move |tx| {
-            owner::authorize(tx, &unknown, "export", body, None, None, "test", 200)
-        })
+        .transaction(move |tx| owner::authorize(tx, &app, "export", body, None, None, "test", 200))
         .unwrap_err();
-    assert!(matches!(error, Error::Unauthenticated | Error::Forbidden));
+    assert!(matches!(error, Error::Forbidden));
 }

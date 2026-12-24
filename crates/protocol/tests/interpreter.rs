@@ -231,7 +231,7 @@ fn websocket_accept_key_and_frame_shapes_are_the_rfc_ones() {
 
 #[test]
 fn interpreter_grants_are_an_additive_optional_extension_of_grant_json() {
-    let old = r#"{"read":{"type":"all"},"write":null,"manage_apps":false,"manage_nodes":false}"#;
+    let old = r#"{"read":{"type":"all"},"write":null}"#;
     let spec: harmion_protocol::GrantSpec = serde_json::from_str(old).unwrap();
     assert!(!spec.call);
     assert!(!spec.provide);
@@ -241,8 +241,6 @@ fn interpreter_grants_are_an_additive_optional_extension_of_grant_json() {
         call: false,
         provide: false,
         provide_names: Vec::new(),
-        manage_apps: false,
-        manage_nodes: false,
     })
     .unwrap();
     assert!(encoded.get("call").is_none());
@@ -253,8 +251,6 @@ fn interpreter_grants_are_an_additive_optional_extension_of_grant_json() {
         call: true,
         provide: true,
         provide_names: Vec::new(),
-        manage_apps: false,
-        manage_nodes: false,
     })
     .unwrap();
     assert_eq!(encoded["call"], true);

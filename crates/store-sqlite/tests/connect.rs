@@ -1,7 +1,7 @@
 use harmion_domain::*;
 use harmion_node::{
     Error,
-    access::{self, Credential, Filter},
+    access::{self, Credential, Filter, Grants},
     application::{self as app, Host},
     connect,
     interpreter::registry,
@@ -23,8 +23,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const VERIFIER: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
-
 struct TestHost {
     next: u64,
     now: i64,
@@ -45,6 +43,7 @@ struct Test {
     path: PathBuf,
     store: SqliteStore,
     host: TestHost,
+    #[allow(dead_code)]
     admin: Credential,
 }
 impl Test {
@@ -95,21 +94,15 @@ fn manifest_named(name: &str) -> ProviderRegistration {
 }
 fn multi_offer(name: &str, provider_names: &[&str]) -> ConnectionOffer {
     ConnectionOffer {
-        version: 1,
+        version: harmion_protocol::connect::CONNECTION_VERSION,
         name: name.into(),
-        redirect_uri: "http://127.0.0.1:43123/callback".into(),
-        web_origin: Some("http://127.0.0.1:43123".into()),
         client_id: None,
-        challenge: oauth::pkce_challenge(VERIFIER).unwrap(),
-        state: "state".into(),
         grants: GrantSpec {
             read: Some(FilterSpec::All),
             write: None,
             call: true,
             provide: true,
             provide_names: provider_names.iter().map(|name| (*name).into()).collect(),
-            manage_apps: false,
-            manage_nodes: false,
         },
         provider: None,
         providers: provider_names
@@ -121,13 +114,9 @@ fn multi_offer(name: &str, provider_names: &[&str]) -> ConnectionOffer {
 }
 fn offer(name: &str, provider: bool) -> ConnectionOffer {
     ConnectionOffer {
-        version: 1,
+        version: harmion_protocol::connect::CONNECTION_VERSION,
         name: name.into(),
-        redirect_uri: "http://127.0.0.1:43123/callback".into(),
-        web_origin: Some("http://127.0.0.1:43123".into()),
         client_id: None,
-        challenge: oauth::pkce_challenge(VERIFIER).unwrap(),
-        state: "state".into(),
         grants: GrantSpec {
             read: Some(FilterSpec::All),
             write: None,
@@ -138,8 +127,6 @@ fn offer(name: &str, provider: bool) -> ConnectionOffer {
             } else {
                 Vec::new()
             },
-            manage_apps: false,
-            manage_nodes: false,
         },
         provider: provider.then(manifest),
         providers: Vec::new(),
@@ -160,7 +147,7 @@ fn integrated_connection_grants_app_and_provider_and_issues_tokens() {
         "pending"
     );
     assert_eq!(
-        connect::list(&mut t.store, &t.admin, t.host.now)
+        connect::list(&mut t.store, harmion_node::access::Actor::Owner, t.host.now)
             .unwrap()
             .len(),
         1
@@ -168,7 +155,7 @@ fn integrated_connection_grants_app_and_provider_and_issues_tokens() {
     let approved = connect::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin,
+        harmion_node::access::Actor::Owner,
         started.id,
         true,
         false,
@@ -178,23 +165,24 @@ fn integrated_connection_grants_app_and_provider_and_issues_tokens() {
     assert_eq!(approved.status, ConnectionStatus::Approved);
     let provider = approved.provider.unwrap();
     assert_eq!(
-        registry::describe(&mut t.store, &t.admin, t.host.now, provider)
-            .unwrap()
-            .status,
+        registry::describe(
+            &mut t.store,
+            harmion_node::access::Actor::Owner,
+            t.host.now,
+            provider
+        )
+        .unwrap()
+        .status,
         ProviderStatus::Approved
     );
-    let completion = connect::complete(
-        &mut t.store,
-        &mut t.host,
-        started.id,
-        started.secret,
-        VERIFIER,
-    )
-    .unwrap();
+    let completion =
+        connect::complete(&mut t.store, &mut t.host, started.id, started.secret).unwrap();
     assert_eq!(completion.provider, Some(provider));
     assert_eq!(completion.provider_name.as_deref(), Some("ledger/balance"));
-    let permissions =
-        access::permissions(&mut t.store, &completion.tokens.access, t.host.now).unwrap();
+    let tokens =
+        oauth::exchange_connection_code(&mut t.store, &mut t.host, completion.app, completion.code)
+            .unwrap();
+    let permissions = access::permissions(&mut t.store, &tokens.access, t.host.now).unwrap();
     assert_eq!(permissions.read, Some(Filter::All));
     assert!(permissions.call);
     assert!(permissions.provide);
@@ -203,13 +191,7 @@ fn integrated_connection_grants_app_and_provider_and_issues_tokens() {
         ["ledger/balance".to_string()].into()
     );
     assert!(matches!(
-        connect::complete(
-            &mut t.store,
-            &mut t.host,
-            started.id,
-            started.secret,
-            VERIFIER
-        ),
+        connect::complete(&mut t.store, &mut t.host, started.id, started.secret),
         Err(Error::ConnectionCompleted)
     ));
     assert!(matches!(
@@ -225,7 +207,7 @@ fn connection_denial_and_expiry_are_terminal() {
     connect::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin,
+        harmion_node::access::Actor::Owner,
         denied.id,
         false,
         false,
@@ -233,13 +215,7 @@ fn connection_denial_and_expiry_are_terminal() {
     )
     .unwrap();
     assert!(matches!(
-        connect::complete(
-            &mut t.store,
-            &mut t.host,
-            denied.id,
-            denied.secret,
-            VERIFIER
-        ),
+        connect::complete(&mut t.store, &mut t.host, denied.id, denied.secret),
         Err(Error::ConnectionDenied)
     ));
     let expired = connect::start(&mut t.store, &mut t.host, offer("Expired", false)).unwrap();
@@ -251,18 +227,13 @@ fn connection_denial_and_expiry_are_terminal() {
         "expired"
     );
     assert!(matches!(
-        connect::complete(
-            &mut t.store,
-            &mut t.host,
-            expired.id,
-            expired.secret,
-            VERIFIER
-        ),
+        connect::complete(&mut t.store, &mut t.host, expired.id, expired.secret),
         Err(Error::ConnectionExpired)
     ));
     t.host.now += 8 * 24 * 60 * 60 * 1_000_000;
     let fresh = connect::start(&mut t.store, &mut t.host, offer("Fresh", false)).unwrap();
-    let listed = connect::list(&mut t.store, &t.admin, t.host.now).unwrap();
+    let listed =
+        connect::list(&mut t.store, harmion_node::access::Actor::Owner, t.host.now).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, fresh.id);
 }
@@ -274,7 +245,7 @@ fn provider_replacement_requires_explicit_owner_approval() {
     let first_approval = connect::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin,
+        harmion_node::access::Actor::Owner,
         first.id,
         true,
         false,
@@ -282,14 +253,14 @@ fn provider_replacement_requires_explicit_owner_approval() {
     )
     .unwrap();
     let first_provider = first_approval.provider.unwrap();
-    connect::complete(&mut t.store, &mut t.host, first.id, first.secret, VERIFIER).unwrap();
+    connect::complete(&mut t.store, &mut t.host, first.id, first.secret).unwrap();
 
     let second = connect::start(&mut t.store, &mut t.host, offer("Second", true)).unwrap();
     assert!(matches!(
         connect::approve(
             &mut t.store,
             &mut t.host,
-            &t.admin,
+            harmion_node::access::Actor::Owner,
             second.id,
             true,
             false,
@@ -300,7 +271,7 @@ fn provider_replacement_requires_explicit_owner_approval() {
     let second_approval = connect::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin,
+        harmion_node::access::Actor::Owner,
         second.id,
         true,
         true,
@@ -309,9 +280,14 @@ fn provider_replacement_requires_explicit_owner_approval() {
     .unwrap();
     assert_eq!(second_approval.replaced, Some(first_provider));
     assert_eq!(
-        registry::describe(&mut t.store, &t.admin, t.host.now, first_provider)
-            .unwrap()
-            .status,
+        registry::describe(
+            &mut t.store,
+            harmion_node::access::Actor::Owner,
+            t.host.now,
+            first_provider
+        )
+        .unwrap()
+        .status,
         ProviderStatus::Superseded
     );
 }
@@ -325,13 +301,14 @@ fn multi_provider_connection_registers_all_and_persists_ids() {
         .map(|name| (*name).to_string())
         .collect::<Vec<_>>();
     let started = connect::start(&mut t.store, &mut t.host, multi_offer("Wiki", &names)).unwrap();
-    let pending = connect::list(&mut t.store, &t.admin, t.host.now).unwrap();
+    let pending =
+        connect::list(&mut t.store, harmion_node::access::Actor::Owner, t.host.now).unwrap();
     assert_eq!(pending[0].provider_names().unwrap(), expected_names);
 
     let approved = connect::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin,
+        harmion_node::access::Actor::Owner,
         started.id,
         true,
         false,
@@ -345,9 +322,14 @@ fn multi_provider_connection_registers_all_and_persists_ids() {
     assert_eq!(approved.replaced_providers, Vec::new());
     for provider in &providers {
         assert_eq!(
-            registry::describe(&mut t.store, &t.admin, t.host.now, *provider)
-                .unwrap()
-                .status,
+            registry::describe(
+                &mut t.store,
+                harmion_node::access::Actor::Owner,
+                t.host.now,
+                *provider
+            )
+            .unwrap()
+            .status,
             ProviderStatus::Approved
         );
     }
@@ -358,19 +340,14 @@ fn multi_provider_connection_registers_all_and_persists_ids() {
     // The unpacked `providers` column must round-trip through a real reopen.
     let path = t.path.join("node.db");
     t.store = SqliteStore::open(&path, identity()).unwrap();
-    let listed = connect::list(&mut t.store, &t.admin, t.host.now).unwrap();
+    let listed =
+        connect::list(&mut t.store, harmion_node::access::Actor::Owner, t.host.now).unwrap();
     assert_eq!(listed[0].provider_ids, providers);
     assert_eq!(listed[0].provider_id, Some(providers[0]));
     assert_eq!(listed[0].provider_names().unwrap(), expected_names);
 
-    let completion = connect::complete(
-        &mut t.store,
-        &mut t.host,
-        started.id,
-        started.secret,
-        VERIFIER,
-    )
-    .unwrap();
+    let completion =
+        connect::complete(&mut t.store, &mut t.host, started.id, started.secret).unwrap();
     assert_eq!(completion.providers, providers);
     assert_eq!(completion.provider_names, expected_names);
     assert_eq!(completion.provider, Some(providers[0]));
@@ -389,7 +366,7 @@ fn one_provider_name_conflict_rejects_the_whole_multi_provider_request() {
     let first_provider = connect::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin,
+        harmion_node::access::Actor::Owner,
         first.id,
         true,
         false,
@@ -409,7 +386,7 @@ fn one_provider_name_conflict_rejects_the_whole_multi_provider_request() {
         connect::approve(
             &mut t.store,
             &mut t.host,
-            &t.admin,
+            harmion_node::access::Actor::Owner,
             second.id,
             true,
             false,
@@ -418,14 +395,15 @@ fn one_provider_name_conflict_rejects_the_whole_multi_provider_request() {
         Err(Error::InterpreterNameConflict)
     ));
     // The conflicting approval must not leave the other manifest registered.
-    let registrations = registry::list(&mut t.store, &t.admin, t.host.now).unwrap();
+    let registrations =
+        registry::list(&mut t.store, harmion_node::access::Actor::Owner, t.host.now).unwrap();
     assert_eq!(registrations.len(), 1);
     assert_eq!(registrations[0].provider, first_provider);
 
     let approved = connect::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin,
+        harmion_node::access::Actor::Owner,
         second.id,
         true,
         true,
@@ -454,7 +432,7 @@ fn legacy_single_object_manifest_row_still_approves_and_completes() {
     let approved = connect::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin,
+        harmion_node::access::Actor::Owner,
         started.id,
         true,
         false,
@@ -471,14 +449,8 @@ fn legacy_single_object_manifest_row_still_approves_and_completes() {
     .unwrap();
     drop(sql);
 
-    let completion = connect::complete(
-        &mut t.store,
-        &mut t.host,
-        started.id,
-        started.secret,
-        VERIFIER,
-    )
-    .unwrap();
+    let completion =
+        connect::complete(&mut t.store, &mut t.host, started.id, started.secret).unwrap();
     assert_eq!(completion.providers, vec![provider]);
     assert_eq!(completion.provider, Some(provider));
     assert_eq!(completion.provider_name.as_deref(), Some("ledger/balance"));
@@ -518,7 +490,8 @@ fn schema_v17_database_upgrades_and_keeps_existing_connection_rows() {
     assert_eq!(columns, 1);
     drop(sql);
 
-    let listed = connect::list(&mut t.store, &t.admin, t.host.now).unwrap();
+    let listed =
+        connect::list(&mut t.store, harmion_node::access::Actor::Owner, t.host.now).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, started.id);
     assert_eq!(
@@ -526,58 +499,6 @@ fn schema_v17_database_upgrades_and_keeps_existing_connection_rows() {
         ["ledger/balance".to_string()]
     );
     assert!(listed[0].provider_ids.is_empty());
-}
-
-#[test]
-fn oauth_authorization_grants_call_and_named_provide() {
-    let mut t = Test::new();
-    let admin = t.admin.clone();
-    let client = oauth::register(
-        &mut t.store,
-        &mut t.host,
-        &admin,
-        "Web app".into(),
-        "http://127.0.0.1:43123/callback".into(),
-    )
-    .unwrap();
-    let grants = GrantSpec {
-        read: Some(FilterSpec::All),
-        write: None,
-        call: true,
-        provide: true,
-        provide_names: vec!["ledger/balance".into()],
-        manage_apps: false,
-        manage_nodes: false,
-    };
-    let pending = oauth::start(
-        &mut t.store,
-        &mut t.host,
-        oauth::Start {
-            client: client.id,
-            redirect: client.redirect.clone(),
-            challenge: oauth::pkce_challenge(VERIFIER).unwrap(),
-            state: "state".into(),
-            grants: grants.clone().into(),
-        },
-    )
-    .unwrap();
-    let decision = oauth::decide(&mut t.store, &mut t.host, &admin, pending.request, true).unwrap();
-    let tokens = oauth::exchange(
-        &mut t.store,
-        &mut t.host,
-        client.id,
-        decision.code.unwrap(),
-        &client.redirect,
-        VERIFIER,
-    )
-    .unwrap();
-    let permissions = access::permissions(&mut t.store, &tokens.access, t.host.now).unwrap();
-    assert!(permissions.call);
-    assert!(permissions.provide);
-    assert_eq!(
-        permissions.provide_names,
-        ["ledger/balance".to_string()].into()
-    );
 }
 
 #[test]
@@ -589,7 +510,7 @@ fn approval_can_set_an_app_deadline() {
     let approved = connect::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin,
+        harmion_node::access::Actor::Owner,
         started.id,
         true,
         false,
@@ -597,7 +518,8 @@ fn approval_can_set_an_app_deadline() {
     )
     .unwrap();
     let app = approved.app.expect("approved app");
-    let apps = app::list_apps(&mut t.store, &t.admin, t.host.now).unwrap();
+    let apps =
+        app::list_apps(&mut t.store, harmion_node::access::Actor::Owner, t.host.now).unwrap();
     let stored = apps.iter().find(|candidate| candidate.id == app).unwrap();
     assert_eq!(stored.expires_at, deadline);
 
@@ -606,7 +528,7 @@ fn approval_can_set_an_app_deadline() {
         connect::approve(
             &mut t.store,
             &mut t.host,
-            &t.admin,
+            harmion_node::access::Actor::Owner,
             other.id,
             true,
             false,
@@ -652,4 +574,74 @@ fn capacity_evicts_the_oldest_unapproved_connection() {
             .is_some(),
         "the new request is accepted"
     );
+}
+
+#[test]
+fn connection_code_is_single_use_and_expires_after_sixty_seconds() {
+    let mut t = Test::new();
+    let started = connect::start(&mut t.store, &mut t.host, offer("Code expiry", false)).unwrap();
+    connect::approve(
+        &mut t.store,
+        &mut t.host,
+        harmion_node::access::Actor::Owner,
+        started.id,
+        true,
+        false,
+        None,
+    )
+    .unwrap();
+    let completion =
+        connect::complete(&mut t.store, &mut t.host, started.id, started.secret).unwrap();
+    assert!(matches!(
+        connect::complete(&mut t.store, &mut t.host, started.id, started.secret),
+        Err(Error::ConnectionCompleted)
+    ));
+    let issued_at = t.host.now;
+    t.host.now = issued_at + 60 * 1_000_000;
+    assert!(matches!(
+        oauth::exchange_connection_code(&mut t.store, &mut t.host, completion.app, completion.code),
+        Err(Error::OAuthInvalidGrant)
+    ));
+}
+
+#[test]
+fn replaying_a_consumed_connection_code_revokes_the_family() {
+    let mut t = Test::new();
+    let started = connect::start(&mut t.store, &mut t.host, offer("Code replay", false)).unwrap();
+    connect::approve(
+        &mut t.store,
+        &mut t.host,
+        harmion_node::access::Actor::Owner,
+        started.id,
+        true,
+        false,
+        None,
+    )
+    .unwrap();
+    let completion =
+        connect::complete(&mut t.store, &mut t.host, started.id, started.secret).unwrap();
+    let tokens =
+        oauth::exchange_connection_code(&mut t.store, &mut t.host, completion.app, completion.code)
+            .unwrap();
+    assert_eq!(
+        access::permissions(&mut t.store, &tokens.access, t.host.now).unwrap(),
+        Grants {
+            read: Some(Filter::All),
+            call: true,
+            provide: false,
+            ..Grants::default()
+        }
+    );
+    assert!(matches!(
+        oauth::exchange_connection_code(&mut t.store, &mut t.host, completion.app, completion.code),
+        Err(Error::OAuthInvalidGrant)
+    ));
+    assert!(matches!(
+        access::permissions(&mut t.store, &tokens.access, t.host.now),
+        Err(Error::Unauthenticated)
+    ));
+    assert!(matches!(
+        oauth::refresh(&mut t.store, &mut t.host, completion.app, tokens.refresh),
+        Err(Error::OAuthInvalidGrant)
+    ));
 }

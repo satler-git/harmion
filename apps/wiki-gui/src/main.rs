@@ -106,10 +106,10 @@ fn fonts() -> &'static (String, String) {
                 Err(error) => eprintln!("wiki-gui: sans font failed: {error}"),
             }
         }
-        if !bundled::SANS_SEMIBOLD.is_empty() {
-            if let Err(error) = register_font_as(bundled::SANS_SEMIBOLD, "IBM Plex Sans JP") {
-                eprintln!("wiki-gui: sans semibold font failed: {error}");
-            }
+        if !bundled::SANS_SEMIBOLD.is_empty()
+            && let Err(error) = register_font_as(bundled::SANS_SEMIBOLD, "IBM Plex Sans JP")
+        {
+            eprintln!("wiki-gui: sans semibold font failed: {error}");
         }
         if !bundled::MONO.is_empty() {
             match register_font(bundled::MONO) {

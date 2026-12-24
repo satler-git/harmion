@@ -12,6 +12,7 @@ use harmion_runtime::{
 };
 use harmion_store_sqlite::SqliteStore;
 use std::io::{self, Write};
+use tokio::io::AsyncWriteExt;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -95,7 +96,6 @@ fn snapshot(path: &str, destination: &str) -> Result<()> {
         storage::IROH_SECRET_FILE,
         storage::CONNECTION_FILE,
         storage::PEER_FILE,
-        storage::OAUTH_IDENTITY_FILE,
     ] {
         match directory.read(name, 16 * 1024 * 1024) {
             Ok(bytes) => output.write_new(name, &bytes)?,
@@ -110,30 +110,6 @@ fn snapshot(path: &str, destination: &str) -> Result<()> {
     Ok(())
 }
 
-fn provision_oauth(path: &str, replace: bool) -> Result<()> {
-    let directory = storage::open_node(path)?;
-    let _lock = directory.lock()?;
-    let config = storage::read_config(&directory)?;
-    config.identity()?;
-    if replace {
-        let label = format!("OAuth {}", &config.node_id[..8.min(config.node_id.len())]);
-        let tls = harmion_net_native::tls::BrowserTls::generate(&label)?;
-        storage::write_oauth_identity(&directory, &tls, true)?;
-        print!("{}", tls.root_pem());
-    } else {
-        let (_tls, pem) = storage::oauth_tls(&directory)?;
-        print!("{pem}");
-    }
-    Ok(())
-}
-
-fn print_oauth_root(path: &str) -> Result<()> {
-    let directory = storage::open_node(path)?;
-    let (_tls, pem) = storage::oauth_tls(&directory)?;
-    print!("{pem}");
-    Ok(())
-}
-
 fn enroll_owner(path: &str, key_path: &str, label: &str) -> Result<()> {
     let directory = storage::open_node(path)?;
     // Hold the daemon lock: enrollment writes the DB directly and must not race
@@ -145,13 +121,9 @@ fn enroll_owner(path: &str, key_path: &str, label: &str) -> Result<()> {
         storage::verify_database_files(&directory)?;
         SqliteStore::open(directory.path().join(storage::DATABASE_FILE), identity)?
     };
-    let secret = storage::admin_secret(&directory)?;
-    let credential = harmion_node::access::Credential::from_bytes(secret);
-    let now = SystemHost.now_micros();
-    let grants = harmion_node::access::permissions(&mut store, &credential, now)?;
-    if !grants.is_administrator() {
-        return Err(harmion_node::Error::Forbidden.into());
-    }
+    // Initial owner enrollment is an offline host operation authenticated by
+    // the node-directory lock, not by the App API admin credential. A node
+    // that already has owner credentials rejects this in enroll_initial.
     let public_key = std::fs::read_to_string(key_path)?;
     if public_key.len() > 16 * 1024 {
         return Err("SSH public key is too large".into());
@@ -186,8 +158,6 @@ fn read_trust_root(path: &std::path::Path) -> Result<Vec<u8>> {
 
 fn run_options(options: &RunOptions) -> Result<RuntimeOptions> {
     let overrides = ConfigOverrides {
-        app_listen: options.app_listen,
-        oauth_listen: options.oauth_listen.map(|listen| listen.address()),
         peer_listen: options.peer_listen,
         sync_seconds: options.sync_seconds,
         use_iroh: options
@@ -205,6 +175,9 @@ fn run_options(options: &RunOptions) -> Result<RuntimeOptions> {
         .map(|path| read_trust_root(path))
         .collect::<Result<Vec<_>>>()?;
     Ok(RuntimeOptions {
+        management_socket: None,
+        app_socket: None,
+        app_tls_listen: None,
         overrides,
         signed_https_roots,
         sync_gate: None,
@@ -213,15 +186,20 @@ fn run_options(options: &RunOptions) -> Result<RuntimeOptions> {
 }
 
 async fn run(path: &str, options: RunOptions) -> Result<()> {
-    let runtime = NodeRuntime::start(path, run_options(&options)?).await?;
+    let directory = storage::open_node(path)?;
+    let config = storage::read_config(&directory)?;
+    let mut options = run_options(&options)?;
+    options.management_socket = Some(harmion_local::management_socket(&config.node_id)?);
+    options.app_socket = Some(harmion_local::app_socket(&config.node_id)?);
+    let runtime = NodeRuntime::start(path, options).await?;
     let ready = runtime.ready();
     println!(
         "{}",
         serde_json::json!({
             "ready": true,
-            "app_endpoint": ready.app_endpoint,
+            "app_socket": ready.app_socket,
             "peer": ready.peer,
-            "oauth_origin": ready.oauth_origin,
+            "management_endpoint": ready.management_endpoint,
         })
     );
     io::stdout().flush()?;
@@ -244,6 +222,25 @@ async fn run(path: &str, options: RunOptions) -> Result<()> {
         Err(error) => Err(error),
         Ok(()) => shutdown.map_err(Into::into),
     }
+}
+
+async fn management_bridge(node: Option<&str>) -> Result<()> {
+    let directory = harmion_local::resolve_node(node.unwrap_or("main"))?;
+    let config = storage::read_config(&ProtectedDir::open(directory)?)?;
+    let path = harmion_local::management_socket(&config.node_id)?;
+    let stream = tokio::net::UnixStream::connect(&path).await?;
+    let (mut reader, mut writer) = stream.into_split();
+    let stdin_task = tokio::spawn(async move {
+        let mut stdin = tokio::io::stdin();
+        let _ = tokio::io::copy(&mut stdin, &mut writer).await;
+        let _ = writer.shutdown().await;
+    });
+    let mut stdout = tokio::io::stdout();
+    let outcome = tokio::io::copy(&mut reader, &mut stdout).await;
+    stdin_task.abort();
+    outcome?;
+    io::stdout().flush()?;
+    Ok(())
 }
 
 async fn shutdown_signal() -> io::Result<()> {
@@ -282,10 +279,9 @@ async fn main() {
             backup_dir,
             new_dir,
         } => restore_node(&backup_dir, &new_dir),
+        Command::ManagementBridge { node } => management_bridge(node.as_deref()).await,
         Command::ResetPeerV2 { dir } => reset_peer_v2(&dir),
         Command::Snapshot { dir, out } => snapshot(&dir, &out),
-        Command::OauthProvision { dir, replace } => provision_oauth(&dir, replace),
-        Command::OauthRoot { dir } => print_oauth_root(&dir),
         Command::OwnerEnroll {
             dir,
             ssh_key,

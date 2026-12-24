@@ -48,9 +48,8 @@ fn unknown_handles_and_bad_inputs_are_json_errors() {
         "invalid_connection"
     );
     assert_eq!(
-        serde_json::from_str::<Value>(&oauth_refresh("https://example.com", "00", "aa", "bb"))
-            .unwrap()["error"]["code"],
-        "invalid_discovery"
+        serde_json::from_str::<Value>(&token_refresh("{}", "aa", "bb")).unwrap()["error"]["code"],
+        "invalid_connection"
     );
     assert!(random_hex(32).contains("\"hex\""));
 }

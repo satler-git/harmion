@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 import org.harmion.sdk.HarmionAdminClient
+import org.harmion.sdk.HarmionException
 import org.harmion.sdk.Hex
 import org.harmion.sdk.NodeConnection
 import org.json.JSONObject
@@ -243,8 +244,6 @@ class NodeRuntimeController(
                         put("use_iroh", useIroh)
                         put("public_lookup", useIroh)
                         put("sync_seconds", settings.syncSeconds())
-                        put("app_listen", "127.0.0.1:0")
-                        put("oauth_listen", "127.0.0.1:0")
                     }
                     .toString()
             native(HarmionNative.initialize(nodeRoot.path, options)).require()
@@ -728,13 +727,7 @@ class NodeRuntimeController(
             val connection =
                 native(HarmionNative.connection(nodeRoot.path)).require()
                     .getJSONObject("connection")
-            val root =
-                runCatching { native(HarmionNative.oauthRoot(nodeRoot.path)) }
-                    .getOrNull()
-                    ?.takeIf { it.ok }
-                    ?.json
-                    ?.optString("root")
-            nodeConnection(connection, root)
+            nodeConnection(connection)
         }.getOrNull()
 
     /** Derives the OpenSSH public key and fingerprint for an Ed25519 seed. */
@@ -765,7 +758,18 @@ class NodeRuntimeController(
 
     fun adminClient(): HarmionAdminClient {
         val connection = nodeConnection() ?: throw NativeFailure("not_initialized", "node is not initialized")
-        return HarmionAdminClient.connect(connection, adminCredentialHex())
+        val invoke: (String, ByteArray, String, String) -> JSONObject = { operation, body, challengeHex, signature ->
+            val current = handle
+            if (current == 0L) throw HarmionException("not_running", "node is not running")
+            try {
+                native(HarmionNative.manage(current, operation, Hex.encode(body), challengeHex, signature))
+                    .require()
+                    .getJSONObject("response")
+            } catch (error: NativeFailure) {
+                throw HarmionException(error.code, error.message ?: "")
+            }
+        }
+        return HarmionAdminClient.connect(connection, adminCredentialHex(), invoke)
     }
 
     suspend fun shutdown() {
@@ -808,11 +812,6 @@ class NodeRuntimeController(
                 put("use_iroh", useIroh)
                 put("public_lookup", useIroh)
                 put("sync_seconds", settings.syncSeconds())
-                // Bind the loopback App API to an ephemeral port on every start.
-                // Reusing the resolved port persisted by the previous start can
-                // collide with another socket and wedge every recovery attempt.
-                put("app_listen", "127.0.0.1:0")
-                put("oauth_listen", "127.0.0.1:0")
                 put("worker_threads", 2)
                 if (!decision.permitted) {
                     put("sync_blocked_code", decision.code ?: "policy")

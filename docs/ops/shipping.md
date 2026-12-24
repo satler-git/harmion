@@ -1,5 +1,7 @@
 # Harmion の出荷（CI/CD）設計
 
+> 2026-12-24 更新: 管理 Web アプリ (`harmion-admin` / `apps/admin/ui`)、ブラウザ OAuth、管理用 loopback TLS/CA は削除した。以下に残る admin UI・`npm ci --prefix apps/admin/ui`・`harmion-admin` の記述は移行前の歴史的記録であり、現行の native 構成は `harmiond` / `harmion` CLI・TUI / `mote` / `mote-hud` である。
+
 状態: 設計（実装済み）/ 対象: このリポジトリ全体 / 最終更新: 2026-12-19
 正となる実装: [.github/workflows](../../.github/workflows)、[scripts/](../../scripts)、[android/release-apps.toml](../../android/release-apps.toml)
 

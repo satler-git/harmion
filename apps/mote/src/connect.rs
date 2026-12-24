@@ -11,41 +11,21 @@ pub(super) async fn connect_cmd(
     // the new one is saved. Otherwise every reconnect leaves a second app and
     // family behind, which the admin UI then shows as another connection.
     let previous = Credentials::load(&directory)?;
-    // The integrated flow returns tokens from connect-complete. Bind a
-    // loopback port only to satisfy the offer's redirect URI; no callback is
-    // served.
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-    let port = listener.local_addr()?.port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/mote/callback");
-    let Pkce {
-        verifier,
-        challenge,
-    } = auth::generate_pkce()?;
-    let state = auth::random_state()?;
-    let offer = auth::offer(&args.name, &redirect_uri, &challenge, &state)?;
+    let offer = auth::offer(&args.name)?;
     let client = Client::anonymous(info.clone())?;
     let started = client.connect_start(&offer).await?;
     let connection_id = json_string(&started, "connection_id")?;
     let request_secret = json_string(&started, "request_secret")?;
-    let verification_url = started
-        .get("verification_url")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
     let mut output_handle: Box<dyn Write> = if output.json {
         Box::new(io::stderr())
     } else {
         Box::new(io::stdout())
     };
     writeln!(output_handle, "connection: {connection_id}")?;
-    if let Some(url) = &verification_url {
-        writeln!(output_handle, "Open this URL to approve Mote:")?;
-        writeln!(output_handle, "  {url}")?;
-    } else {
-        writeln!(
-            output_handle,
-            "Approve this request in Harmion Admin > Connect (no verification URL was published)."
-        )?;
-    }
+    writeln!(
+        output_handle,
+        "Approve this request in the Harmion management TUI/CLI."
+    )?;
     writeln!(
         output_handle,
         "Waiting for owner approval (up to {}s)...",
@@ -99,33 +79,23 @@ pub(super) async fn connect_cmd(
     }
 
     let completion = client
-        .connect_complete(&auth::complete_request(
-            &connection_id,
-            &request_secret,
-            &verifier,
-        ))
+        .connect_complete(&auth::complete_request(&connection_id, &request_secret))
         .await?;
     let client_id = json_string(&completion, "client_id")?;
-    let access_token = json_string(&completion, "access_token")?;
-    let refresh_token = json_string(&completion, "refresh_token")?;
-    let expires_in = completion
-        .get("expires_in")
-        .and_then(Value::as_i64)
-        .filter(|seconds| *seconds > 0)
-        .ok_or_else(|| Error::Message("connect-complete returned no valid expires_in".into()))?;
-    let scope = completion
-        .get("scope")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    let code = json_string(&completion, "code")?;
+    let tokens = client.token_exchange(&client_id, &code).await?;
+    if tokens.expires_in <= 0 {
+        return Err(Error::Message(
+            "the local token endpoint returned no valid lifetime".into(),
+        ));
+    }
     let credentials = Credentials {
         version: 1,
         client_id,
-        access_token,
-        refresh_token,
-        expires_at: auth::now_seconds().saturating_add(expires_in),
-        scope,
-        oauth_origin: info.oauth_origin.clone(),
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
+        expires_at: auth::now_seconds().saturating_add(tokens.expires_in),
+        scope: tokens.scope,
     };
     // Revoke the old grant before saving the replacement: `revoke_credentials`
     // may refresh the stored credential, and after the save it would reload the
@@ -140,11 +110,6 @@ pub(super) async fn connect_cmd(
         );
     }
     credentials.save(&directory)?;
-    if info.oauth_origin.is_none() {
-        eprintln!(
-            "mote: warning: node published no OAuth origin; automatic refresh is unavailable and re-connect is required after expiry"
-        );
-    }
     if output.json {
         writeln!(
             io::stdout(),
@@ -154,12 +119,19 @@ pub(super) async fn connect_cmd(
                 "client_id": credentials.client_id,
                 "expires_at": credentials.expires_at,
                 "scope": credentials.scope,
-                "refresh": info.oauth_origin.is_some(),
+                "refresh": true,
                 "credentials_file": directory.join(auth::CREDENTIALS_FILE).display().to_string(),
             }))?
         )?;
     } else {
-        writeln!(io::stdout(), "connected Mote to {}", info.endpoint)?;
+        writeln!(
+            io::stdout(),
+            "connected Mote to {}",
+            info.socket
+                .as_deref()
+                .or(info.endpoint.as_deref())
+                .unwrap_or("the node")
+        )?;
         writeln!(
             io::stdout(),
             "credentials: {} (mode 0600)",
@@ -168,13 +140,8 @@ pub(super) async fn connect_cmd(
         writeln!(io::stdout(), "client_id: {}", credentials.client_id)?;
         writeln!(
             io::stdout(),
-            "access token expires at unix {}; refresh {}",
+            "access token expires at unix {}; refresh enabled",
             credentials.expires_at,
-            if info.oauth_origin.is_some() {
-                "enabled"
-            } else {
-                "unavailable"
-            }
         )?;
     }
     Ok(())
@@ -196,7 +163,7 @@ pub(super) async fn auth_cmd(
                         "client_id": credentials.client_id,
                         "expires_at": credentials.expires_at,
                         "scope": credentials.scope,
-                        "refresh": credentials.oauth_origin.is_some(),
+                        "refresh": true,
                     }),
                     None => json!({"connected": false}),
                 };
@@ -214,15 +181,7 @@ pub(super) async fn auth_cmd(
                         "valid"
                     }
                 )?;
-                writeln!(
-                    io::stdout(),
-                    "refresh: {}",
-                    if credentials.oauth_origin.is_some() {
-                        "enabled"
-                    } else {
-                        "unavailable"
-                    }
-                )?;
+                writeln!(io::stdout(), "refresh: enabled")?;
                 writeln!(io::stdout(), "scope: {}", one_line(&credentials.scope))?;
             } else {
                 writeln!(io::stdout(), "not connected; run `mote connect`")?;
@@ -263,15 +222,8 @@ pub(super) async fn revoke_credentials(
     credentials: &mut Credentials,
 ) -> Result<()> {
     if credentials.expires_at <= auth::now_seconds() {
-        if !credentials.refresh_available() {
-            return Err(Error::Message(
-                "access token expired and no OAuth origin is available; cannot revoke the node grant. Revoke the app in Harmion Admin, then remove the local credential."
-                    .into(),
-            ));
-        }
         credentials.refresh(directory).await?;
     } else if credentials.needs_refresh()
-        && credentials.refresh_available()
         && let Err(error) = credentials.refresh(directory).await
     {
         eprintln!(
@@ -355,15 +307,8 @@ pub(super) async fn open_client(
                 ))
             })?;
             if credentials.expires_at <= auth::now_seconds() {
-                if !credentials.refresh_available() {
-                    return Err(Error::Message(
-                        "Mote access token expired and no OAuth origin is available; run `mote connect` again"
-                            .into(),
-                    ));
-                }
                 credentials.refresh(&directory).await?;
             } else if credentials.needs_refresh()
-                && credentials.refresh_available()
                 && let Err(error) = credentials.refresh(&directory).await
             {
                 eprintln!(

@@ -1,7 +1,7 @@
 use harmion_domain::*;
 use harmion_node::{
     Error,
-    access::{Credential, Filter, Grants},
+    access::{Actor, Credential, Filter, Grants},
     application::{self as app, Host, TokenFormat},
     storage::{Identity, Store, read_graph},
 };
@@ -32,102 +32,75 @@ impl Host for TestHost {
 }
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+fn connection_tokens(t: &mut Test) -> (AppId, harmion_node::oauth::Tokens) {
+    let offer = harmion_protocol::connect::ConnectionOffer {
+        version: harmion_protocol::connect::CONNECTION_VERSION,
+        name: "example".into(),
+        client_id: None,
+        grants: harmion_protocol::GrantSpec {
+            read: Some(harmion_protocol::FilterSpec::All),
+            write: Some(harmion_protocol::FilterSpec::All),
+            call: false,
+            provide: false,
+            provide_names: Vec::new(),
+        },
+        provider: None,
+        providers: Vec::new(),
+        provider_replace: false,
+    };
+    let started = harmion_node::connect::start(&mut t.store, &mut t.host, offer).unwrap();
+    harmion_node::connect::approve(
+        &mut t.store,
+        &mut t.host,
+        Actor::Owner,
+        started.id,
+        true,
+        false,
+        None,
+    )
+    .unwrap();
+    let completion =
+        harmion_node::connect::complete(&mut t.store, &mut t.host, started.id, started.secret)
+            .unwrap();
+    let tokens = harmion_node::oauth::exchange_connection_code(
+        &mut t.store,
+        &mut t.host,
+        completion.app,
+        completion.code,
+    )
+    .unwrap();
+    (completion.app, tokens)
+}
+
 #[test]
-fn oauth_expiry_uses_persisted_deadlines_and_ipv6_loopback_callback() {
+fn connection_tokens_use_persisted_deadlines_and_expire_access() {
     use harmion_node::{access, oauth};
     let mut t = Test::new();
-    let admin = t.admin.clone();
-    let registered = "http://[::1]:49152/callback";
-    let callback = "http://[::1]:49152/callback";
-    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-    let challenge = oauth::pkce_challenge(verifier).unwrap();
-    assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
-    let client = oauth::register(
-        &mut t.store,
-        &mut t.host,
-        &admin,
-        "example".into(),
-        registered.into(),
-    )
-    .unwrap();
-    // The registered callback is port-exact: a different local port must not
-    // receive the authorization code.
-    assert!(matches!(
-        oauth::start(
-            &mut t.store,
-            &mut t.host,
-            oauth::Start {
-                client: client.id,
-                redirect: "http://[::1]:49153/callback".into(),
-                challenge: challenge.clone(),
-                state: "state".into(),
-                grants: read_write(),
-            },
-        ),
-        Err(Error::InvalidRequest)
-    ));
-    let mut code = || {
-        let authorization = oauth::start(
-            &mut t.store,
-            &mut t.host,
-            oauth::Start {
-                client: client.id,
-                redirect: callback.into(),
-                challenge: challenge.clone(),
-                state: "state".into(),
-                grants: read_write(),
-            },
-        )
-        .unwrap();
-        oauth::decide(
-            &mut t.store,
-            &mut t.host,
-            &admin,
-            authorization.request,
-            true,
-        )
-        .unwrap()
-        .code
-        .unwrap()
-    };
-    let fresh = code();
-    let unused = code();
+    let (app, tokens) = connection_tokens(&mut t);
     let issued_at = t.host.now;
-    let tokens = oauth::exchange(
-        &mut t.store,
-        &mut t.host,
-        client.id,
-        fresh,
-        callback,
-        verifier,
-    )
-    .unwrap();
+    assert_eq!(
+        access::permissions(&mut t.store, &tokens.access, t.host.now).unwrap(),
+        read_write()
+    );
     t.restart();
     t.host.now = issued_at + 60_000_000;
-    assert!(matches!(
-        oauth::exchange(
-            &mut t.store,
-            &mut t.host,
-            client.id,
-            unused,
-            callback,
-            verifier
-        ),
-        Err(Error::OAuthInvalidGrant)
-    ));
+    assert_eq!(
+        access::permissions(&mut t.store, &tokens.access, t.host.now).unwrap(),
+        read_write()
+    );
     t.host.now = issued_at + 600_000_000;
     assert!(matches!(
         access::permissions(&mut t.store, &tokens.access, t.host.now),
         Err(Error::Unauthenticated)
     ));
-    let rotated = oauth::refresh(&mut t.store, &mut t.host, client.id, tokens.refresh).unwrap();
+    let rotated = oauth::refresh(&mut t.store, &mut t.host, app, tokens.refresh).unwrap();
     assert_eq!(
         access::permissions(&mut t.store, &rotated.access, t.host.now).unwrap(),
         read_write()
     );
     t.host.now = issued_at + 30 * 24 * 60 * 60 * 1_000_000;
     assert!(matches!(
-        oauth::refresh(&mut t.store, &mut t.host, client.id, rotated.refresh),
+        oauth::refresh(&mut t.store, &mut t.host, app, rotated.refresh),
         Err(Error::OAuthInvalidGrant)
     ));
 }
@@ -136,81 +109,39 @@ fn oauth_expiry_uses_persisted_deadlines_and_ipv6_loopback_callback() {
 fn replaying_a_just_rotated_refresh_token_does_not_revoke_the_family() {
     use harmion_node::{access, oauth};
     let mut t = Test::new();
-    let admin = t.admin.clone();
-    let redirect = "http://127.0.0.1:49152/callback";
-    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-    let challenge = oauth::pkce_challenge(verifier).unwrap();
-    let client = oauth::register(
-        &mut t.store,
-        &mut t.host,
-        &admin,
-        "mote".into(),
-        redirect.into(),
-    )
-    .unwrap();
-    let authorization = oauth::start(
-        &mut t.store,
-        &mut t.host,
-        oauth::Start {
-            client: client.id,
-            redirect: redirect.into(),
-            challenge,
-            state: "state".into(),
-            grants: read_write(),
-        },
-    )
-    .unwrap();
-    let code = oauth::decide(
-        &mut t.store,
-        &mut t.host,
-        &admin,
-        authorization.request,
-        true,
-    )
-    .unwrap()
-    .code
-    .unwrap();
-    let tokens = oauth::exchange(
-        &mut t.store,
-        &mut t.host,
-        client.id,
-        code,
-        redirect,
-        verifier,
-    )
-    .unwrap();
+    let (client, tokens) = connection_tokens(&mut t);
     let now = t.host.now;
     assert!(
         t.store
-            .transaction(|tx| tx.oauth_app_has_family(client.id, now))
+            .transaction(|tx| tx.oauth_app_has_family(client, now))
             .unwrap()
     );
 
     // The first rotation consumes the original refresh token.
-    let rotated = oauth::refresh(&mut t.store, &mut t.host, client.id, tokens.refresh).unwrap();
+    let rotated = oauth::refresh(&mut t.store, &mut t.host, client, tokens.refresh).unwrap();
     // Retrying with that token inside the grace window is a lost response, not
     // reuse: it gets a fresh pair and the family survives.
-    let replayed = oauth::refresh(&mut t.store, &mut t.host, client.id, tokens.refresh).unwrap();
+    let replayed = oauth::refresh(&mut t.store, &mut t.host, client, tokens.refresh).unwrap();
     assert_eq!(
         access::permissions(&mut t.store, &replayed.access, t.host.now).unwrap(),
         read_write()
     );
-    oauth::refresh(&mut t.store, &mut t.host, client.id, rotated.refresh).unwrap();
+    oauth::refresh(&mut t.store, &mut t.host, client, rotated.refresh).unwrap();
 
     // Past the window the same presentation is reuse and revokes the family.
     t.host.now += oauth::REFRESH_REPLAY_GRACE + 1;
     assert!(matches!(
-        oauth::refresh(&mut t.store, &mut t.host, client.id, tokens.refresh),
+        oauth::refresh(&mut t.store, &mut t.host, client, tokens.refresh),
         Err(Error::OAuthInvalidGrant)
     ));
     assert!(matches!(
-        oauth::refresh(&mut t.store, &mut t.host, client.id, replayed.refresh),
+        oauth::refresh(&mut t.store, &mut t.host, client, replayed.refresh),
         Err(Error::OAuthInvalidGrant)
     ));
     let now = t.host.now;
     assert!(
         !t.store
-            .transaction(|tx| tx.oauth_app_has_family(client.id, now))
+            .transaction(|tx| tx.oauth_app_has_family(client, now))
             .unwrap()
     );
 }
@@ -219,12 +150,12 @@ fn replaying_a_just_rotated_refresh_token_does_not_revoke_the_family() {
 fn v3_peer_migration_preserves_tls_binding_and_separates_iroh_keys() {
     use harmion_node::membership::{self, Peer, PeerKey};
     let mut t = Test::new();
-    let admin = t.admin.clone();
+    let _admin = t.admin.clone();
     // Simulate a deployed v3 database, retaining all other state.
     let db = rusqlite::Connection::open(t.path.join("node.db")).unwrap();
     db.execute_batch("DROP TABLE sync_failures; DROP TABLE sync_observations;
         DROP TABLE oauth_refresh; DROP TABLE oauth_access; DROP TABLE oauth_families;
-        DROP TABLE oauth_codes; DROP TABLE oauth_pending; DROP TABLE oauth_clients;
+        DROP TABLE oauth_codes; DROP TABLE oauth_clients;
         DROP TABLE grant_generations; DROP TABLE content_changes;
         DROP TABLE query_cursors; DROP TABLE query_basis; DROP TABLE query_sessions;
         DROP TABLE search_basis; DROP TABLE content_records;
@@ -249,7 +180,14 @@ fn v3_peer_migration_preserves_tls_binding_and_separates_iroh_keys() {
         endpoint: String::new(),
         retired: false,
     };
-    membership::approve(&mut t.store, 100, &admin, identity().cluster, peer.clone()).unwrap();
+    membership::approve(
+        &mut t.store,
+        100,
+        Actor::Owner,
+        identity().cluster,
+        peer.clone(),
+    )
+    .unwrap();
     t.restart();
     assert_eq!(
         t.store.transaction(|tx| tx.peer(peer.node)).unwrap(),
@@ -260,12 +198,18 @@ fn v3_peer_migration_preserves_tls_binding_and_separates_iroh_keys() {
         ..peer.clone()
     };
     assert!(matches!(
-        membership::approve(&mut t.store, 100, &admin, identity().cluster, replacement),
+        membership::approve(
+            &mut t.store,
+            100,
+            Actor::Owner,
+            identity().cluster,
+            replacement
+        ),
         Err(Error::IdentityMismatch)
     ));
-    membership::retire(&mut t.store, 100, &admin, peer.node).unwrap();
+    membership::retire(&mut t.store, 100, Actor::Owner, peer.node).unwrap();
     assert!(matches!(
-        membership::approve(&mut t.store, 100, &admin, identity().cluster, peer),
+        membership::approve(&mut t.store, 100, Actor::Owner, identity().cluster, peer),
         Err(Error::PeerRetired)
     ));
 }
@@ -273,6 +217,7 @@ struct Test {
     path: PathBuf,
     store: SqliteStore,
     host: TestHost,
+    #[allow(dead_code)]
     admin: Credential,
 }
 impl Test {
@@ -295,7 +240,7 @@ impl Test {
         }
     }
     fn issue(&mut self, grants: Grants) -> (AppId, Credential) {
-        app::issue_app(&mut self.store, &mut self.host, &self.admin, grants, 1000).unwrap()
+        app::issue_app(&mut self.store, &mut self.host, Actor::Owner, grants, 1000).unwrap()
     }
     fn create(&mut self) -> app::SaveResult {
         app::save(

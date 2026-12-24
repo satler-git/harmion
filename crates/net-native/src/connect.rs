@@ -1,16 +1,15 @@
 //! HTTP adapters for integrated OAuth connection requests.
 use crate::{Error, SharedStore, SystemHost};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use harmion_node::access::Credential;
+use harmion_node::access::{Credential, Filter, Grants};
 use harmion_node::application::Host;
-use harmion_node::{connect as node_connect, interpreter::registry, storage::Store};
+use harmion_node::{connect as node_connect, storage::Store};
 use harmion_protocol::connect::{
     ConnectionApproval, ConnectionCompleteRequest, ConnectionCompletion, ConnectionStarted,
-    ConnectionStatusRequest, ProviderConnectionInfo, ProviderTicketRequest, decode_offer,
+    ConnectionStatusRequest, ProviderConnectionInfo, TokenRequest, TokenResponse, decode_offer,
     hex_connection_id,
 };
-use harmion_protocol::interpreter::ProviderId;
-use harmion_protocol::{GrantSpec, hex, unhex};
+use harmion_protocol::{AppId, GrantSpec, hex, unhex};
 use serde_json::{Value as Json, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -56,7 +55,6 @@ fn allow_connect_start(now: i64) -> bool {
 }
 
 struct CachedCompletion {
-    verifier: String,
     expires_at: i64,
     response: Json,
 }
@@ -66,21 +64,15 @@ fn completion_cache() -> &'static Mutex<BTreeMap<[u8; 32], CachedCompletion>> {
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn cached_completion(key: [u8; 32], verifier: &str, now: i64) -> Result<Option<Json>, Error> {
+fn cached_completion(key: [u8; 32], now: i64) -> Result<Option<Json>, Error> {
     let mut cache = completion_cache()
         .lock()
         .map_err(|_| harmion_node::Error::Storage("completion cache poisoned".into()))?;
     cache.retain(|_, entry| entry.expires_at > now);
-    let Some(entry) = cache.get(&key) else {
-        return Ok(None);
-    };
-    if entry.verifier != verifier {
-        return Err(harmion_node::Error::InvalidRequest.into());
-    }
-    Ok(Some(entry.response.clone()))
+    Ok(cache.get(&key).map(|entry| entry.response.clone()))
 }
 
-fn remember_completion(key: [u8; 32], verifier: String, response: Json) {
+fn remember_completion(key: [u8; 32], response: Json) {
     let Ok(mut cache) = completion_cache().lock() else {
         return;
     };
@@ -97,7 +89,6 @@ fn remember_completion(key: [u8; 32], verifier: String, response: Json) {
     cache.insert(
         key,
         CachedCompletion {
-            verifier,
             expires_at: now.saturating_add(COMPLETION_CACHE_TTL),
             response,
         },
@@ -115,28 +106,13 @@ pub(crate) async fn handle_public<S: Store + Send + 'static>(
                 return Err(Error::ConnectionCapacity);
             }
             let offer = decode_offer(&body)?;
-            let state = offer.state.clone();
             let started = store
                 .run(move |s| node_connect::start(s, &mut SystemHost, offer))
                 .await?;
-            let connection_id = hex_connection_id(started.id);
-            let request_secret = hex(&started.secret);
-            let verification_url = store.oauth.get().and_then(|oauth| {
-                let payload = json!({
-                    "connection_id": connection_id,
-                    "request_secret": request_secret,
-                    "state": state,
-                });
-                serde_json::to_vec(&payload).ok().map(|bytes| {
-                    let encoded = URL_SAFE_NO_PAD.encode(bytes);
-                    format!("{}/connect#{encoded}", oauth.origin())
-                })
-            });
             Ok(serde_json::to_value(ConnectionStarted {
-                connection_id,
-                request_secret,
+                connection_id: hex_connection_id(started.id),
+                request_secret: hex(&started.secret),
                 expires_at: started.expires_at.to_string(),
-                verification_url,
             })
             .map_err(|_| harmion_node::Error::InvalidRequest)?)
         }
@@ -153,56 +129,14 @@ pub(crate) async fn handle_public<S: Store + Send + 'static>(
             let request: ConnectionCompleteRequest = decode(&body)?;
             let id = harmion_protocol::connect::connection_id(&request.connection_id)?;
             let secret = unhex(&request.request_secret)?;
-            let verifier = request.code_verifier;
             let key = Credential::from_bytes(secret).verifier();
             let now = SystemHost.now_micros();
-            if let Some(response) = cached_completion(key, &verifier, now)? {
+            if let Some(response) = cached_completion(key, now)? {
                 return Ok(response);
             }
-            let verifier_for_node = verifier.clone();
             let completion = store
-                .run(move |s| {
-                    node_connect::complete(s, &mut SystemHost, id, secret, &verifier_for_node)
-                })
+                .run(move |s| node_connect::complete(s, &mut SystemHost, id, secret))
                 .await?;
-            let provider_info =
-                |provider: ProviderId, name: String| -> Result<ProviderConnectionInfo, Error> {
-                    match store.oauth.get() {
-                        Some(oauth) => {
-                            match oauth.issue_provider_ticket(completion.app, provider, now) {
-                                Ok((ticket, _)) => {
-                                    let url = oauth.provider_websocket_url(&ticket);
-                                    Ok(ProviderConnectionInfo {
-                                        provider_id: hex(&provider.0),
-                                        name,
-                                        ticket: Some(ticket),
-                                        websocket_url: Some(url),
-                                    })
-                                }
-                                Err(error) => {
-                                    // Tokens are already issued and the request is
-                                    // single-use. Never discard them because the
-                                    // optional browser ticket could not be minted.
-                                    tracing::warn!(%error, "provider ticket issuance failed");
-                                    Ok(ProviderConnectionInfo {
-                                        provider_id: hex(&provider.0),
-                                        name,
-                                        ticket: None,
-                                        websocket_url: None,
-                                    })
-                                }
-                            }
-                        }
-                        None => Ok(ProviderConnectionInfo {
-                            provider_id: hex(&provider.0),
-                            name,
-                            ticket: None,
-                            websocket_url: None,
-                        }),
-                    }
-                };
-            // `providers` is authoritative; the singular field is a compatibility
-            // fallback for rows approved before multi-Provider support.
             let provider_ids = if completion.providers.is_empty() {
                 completion.provider.into_iter().collect()
             } else {
@@ -211,48 +145,117 @@ pub(crate) async fn handle_public<S: Store + Send + 'static>(
             let providers = provider_ids
                 .iter()
                 .enumerate()
-                .map(|(index, provider)| {
-                    provider_info(
-                        *provider,
-                        completion
-                            .provider_names
-                            .get(index)
-                            .cloned()
-                            .unwrap_or_default(),
-                    )
+                .map(|(index, provider)| ProviderConnectionInfo {
+                    provider_id: hex(&provider.0),
+                    name: completion
+                        .provider_names
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_default(),
                 })
-                .collect::<Result<Vec<_>, Error>>()?;
+                .collect::<Vec<_>>();
             let provider = providers.first().cloned();
-            let tokens = completion.tokens;
             let response = serde_json::to_value(ConnectionCompletion {
-                token_type: "Bearer",
-                access_token: hex(tokens.access.expose_bytes()),
-                refresh_token: hex(&tokens.refresh),
-                expires_in: tokens.expires_in,
-                scope: crate::oauth_browser::format_scope(&tokens.grants),
+                code: hex(&completion.code),
+                expires_in: harmion_protocol::connect::AUTHORIZATION_CODE_TTL_SECONDS,
                 client_id: hex(&completion.app.0),
                 provider,
                 providers,
             })
             .map_err(|_| harmion_node::Error::InvalidRequest)?;
-            remember_completion(key, verifier, response.clone());
+            remember_completion(key, response.clone());
             Ok(response)
         }
         _ => Err(harmion_node::Error::InvalidRequest.into()),
     }
 }
 
+/// Local token endpoint. Authorization codes and refresh tokens are the proof;
+/// there is no redirect URI or PKCE verifier. Responses keep the OAuth-shaped
+/// JSON (`grant_type`, access/refresh tokens, scope, expiry).
+pub(crate) async fn handle_token<S: Store + Send + 'static>(
+    store: &SharedStore<S>,
+    body: &[u8],
+) -> Result<Json, Error> {
+    let request: TokenRequest = decode(body)?;
+    let (client, tokens) = match request {
+        TokenRequest::AuthorizationCode { client_id, code } => {
+            let client = AppId(unhex(&client_id).map_err(|_| harmion_node::Error::InvalidRequest)?);
+            let code: [u8; 32] =
+                unhex(&code).map_err(|_| harmion_node::Error::OAuthInvalidGrant)?;
+            let tokens = store
+                .run(move |s| {
+                    harmion_node::oauth::exchange_connection_code(s, &mut SystemHost, client, code)
+                })
+                .await?;
+            (client, tokens)
+        }
+        TokenRequest::RefreshToken {
+            client_id,
+            refresh_token,
+        } => {
+            let client = AppId(unhex(&client_id).map_err(|_| harmion_node::Error::InvalidRequest)?);
+            let refresh: [u8; 32] =
+                unhex(&refresh_token).map_err(|_| harmion_node::Error::OAuthInvalidGrant)?;
+            let tokens = store
+                .run(move |s| harmion_node::oauth::refresh(s, &mut SystemHost, client, refresh))
+                .await?;
+            (client, tokens)
+        }
+    };
+    serde_json::to_value(TokenResponse {
+        token_type: "Bearer".to_owned(),
+        access_token: hex(tokens.access.expose_bytes()),
+        refresh_token: hex(&tokens.refresh),
+        expires_in: tokens.expires_in,
+        scope: format_scope(&tokens.grants),
+        client_id: hex(&client.0),
+    })
+    .map_err(|_| harmion_node::Error::InvalidRequest.into())
+}
+
+fn format_scope(grants: &Grants) -> String {
+    let mut scopes = Vec::new();
+    for (permission, filter) in [("read", &grants.read), ("write", &grants.write)] {
+        match filter {
+            Some(Filter::All) => scopes.push(format!("{permission}:all")),
+            Some(Filter::Kinds(kinds)) => scopes.extend(
+                kinds
+                    .iter()
+                    .map(|kind| format!("{permission}:kind:{}", URL_SAFE_NO_PAD.encode(kind))),
+            ),
+            None => {}
+        }
+    }
+    if grants.call {
+        scopes.push("call".into());
+    }
+    if grants.provide {
+        if grants.provide_names.is_empty() {
+            scopes.push("provide:all".into());
+        } else {
+            scopes.extend(
+                grants
+                    .provide_names
+                    .iter()
+                    .map(|name| format!("provide:{}", URL_SAFE_NO_PAD.encode(name))),
+            );
+        }
+    }
+    scopes.join(" ")
+}
+
 pub(crate) async fn handle_admin<S: Store + Send + 'static>(
     store: &SharedStore<S>,
-    credential: Credential,
     operation: &str,
     body: Vec<u8>,
 ) -> Result<Json, Error> {
+    let actor = harmion_node::access::Actor::Owner;
     match operation {
         "connect-list" if body.is_empty() => {
             let now = SystemHost.now_micros();
             let requests = store
-                .run(move |s| node_connect::list(s, &credential, now))
+                .run(move |s| node_connect::list(s, actor.clone(), now))
                 .await?;
             let active_apps = store
                 .run(move |s| {
@@ -292,7 +295,7 @@ pub(crate) async fn handle_admin<S: Store + Send + 'static>(
                     node_connect::approve(
                         s,
                         &mut SystemHost,
-                        &credential,
+                        actor.clone(),
                         id,
                         allow,
                         replace,
@@ -333,39 +336,6 @@ pub(crate) async fn handle_admin<S: Store + Send + 'static>(
     }
 }
 
-/// Issue a short-lived browser Provider ticket for an already approved Provider.
-pub(crate) async fn provider_ticket<S: Store + Send + 'static>(
-    store: &SharedStore<S>,
-    credential: Credential,
-    body: Vec<u8>,
-) -> Result<Json, Error> {
-    let provider = if body.len() == 32 {
-        ProviderId(
-            body.as_slice()
-                .try_into()
-                .map_err(|_| harmion_node::Error::InvalidRequest)?,
-        )
-    } else {
-        let request: ProviderTicketRequest = decode(&body)?;
-        ProviderId(unhex(&request.provider_id)?)
-    };
-    let now = SystemHost.now_micros();
-    let registration = store
-        .run(move |s| registry::authorize_attach(s, &credential, now, provider))
-        .await?;
-    let oauth = store
-        .oauth
-        .get()
-        .cloned()
-        .ok_or(harmion_node::Error::InvalidRequest)?;
-    let (ticket, expires_at) = oauth.issue_provider_ticket(registration.app, provider, now)?;
-    Ok(json!({
-        "ticket": ticket,
-        "expires_in": (expires_at - now) / 1_000_000,
-        "websocket_url": oauth.provider_websocket_url(&ticket),
-    }))
-}
-
 fn connection_json(
     request: &node_connect::ConnectionRequest,
     active_apps: &HashSet<[u8; 32]>,
@@ -387,8 +357,6 @@ fn connection_json(
     Ok(json!({
         "connection_id": hex_connection_id(request.id),
         "name": request.name,
-        "redirect_uri": request.redirect,
-        "web_origin": request.web_origin,
         "client_id": request.client.map(|app| hex(&app.0)),
         "status": request.status.as_str(),
         "active": active,

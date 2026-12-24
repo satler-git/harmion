@@ -13,7 +13,7 @@ public final class NodeHost {
         root.getParentFile().mkdirs();
         String options =
                 "{\"use_iroh\":false,\"public_lookup\":false,\"sync_seconds\":0,"
-                        + "\"oauth_listen\":\"off\",\"worker_threads\":1}";
+                        + "\"worker_threads\":1}";
         org.harmion.android.core.HarmionNative node =
                 new org.harmion.android.core.HarmionNative();
         System.out.flush();

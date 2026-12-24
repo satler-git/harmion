@@ -12,7 +12,6 @@
 |---|---|---|
 | `harmion` CLI | `apps/cli/Cargo.toml` | バイナリに埋め込み、`harmion licenses` で表示。Nix では `share/licenses/harmion/` にも配置 |
 | `harmiond` | `apps/daemon/Cargo.toml` | Nix の `share/licenses/harmiond/` |
-| `harmion-admin` | `apps/admin/Cargo.toml` | Nix の `share/licenses/harmion-admin/` |
 | `mote` CLI | `apps/mote/Cargo.toml` | Nix の `share/licenses/mote/` |
 | `mote-hud` | `apps/mote-hud/Cargo.toml` | Nix の `share/licenses/mote-hud/` |
 | `notes-import` | `apps/notes-import/Cargo.toml` | Nix の `share/licenses/notes-import/` |
@@ -46,7 +45,6 @@ about.hbs                         # 単体配布物用テンプレート
 about-component.hbs               # Android ネイティブの連結用
 licenses/harmion/THIRD-PARTY-NOTICES.txt
 licenses/harmiond/THIRD-PARTY-NOTICES.txt
-licenses/harmion-admin/THIRD-PARTY-NOTICES.txt
 licenses/wiki-gui/THIRD-PARTY-NOTICES.txt
 licenses/mote/THIRD-PARTY-NOTICES.txt
 licenses/mote-hud/THIRD-PARTY-NOTICES.txt
@@ -93,7 +91,7 @@ Gradle 依存は AboutLibraries が自動収集する。Rust のネイティブ�
 
 ## 未対応
 
-- `harmion-admin` の Svelte UI（npm 依存）は Rust の通知に含まれない。`apps/admin/ui/package-lock.json` から標準ツール（`generate-license-file` など）で別途生成し、`harmion-admin` の同梱物に追加する必要がある。
+- 管理 Web UI (`apps/admin/ui`) は廃止・削除したため、npm 依存の別途通知はない。
 - Cloudflare Worker（`crates/worker`）は利用者に配布するバイナリではないため対象外。必要になった時点で `--manifest-path crates/worker/Cargo.toml` と wasm ターゲットを追加する。
 - Gradle 依存のライセンスは POM と JAR/AAR 内のファイルに依存する。POM が `NOASSERTION` の依存が増えた場合は、AboutLibraries の `config/licenses` で補う。
 - `glance-appwidget-external-protobuf`（BSD-3-Clause）は POM が著作権者行のない SPDX テンプレートしか提供しない。条文はローカルで読めるが、著作権者表示を厳密に求める場合は `android/licenses` で個別に上書きする。

@@ -2,7 +2,7 @@
 
 use crate::{
     Error,
-    access::{Credential, Grants, authenticate},
+    access::{Grants, authenticate},
     application::Host,
     storage::{Store, Transaction, read_content_graph},
 };
@@ -806,13 +806,14 @@ pub fn start(
     sessions: &Sessions,
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    credential: impl Into<crate::access::Actor>,
     text: &str,
     fields: Option<&[SearchField]>,
     condition: &Condition,
     limit: u32,
 ) -> Result<SearchPage, Error> {
     validate_limit(limit)?;
+    let credential = credential.into();
     let query = parse_query(text, fields, condition)?;
     sessions.lock()?.purge(host.now_micros());
     let (app_id, expires_at, results, outcome) = store.transaction(|tx| {
@@ -872,11 +873,12 @@ pub fn next(
     sessions: &Sessions,
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    credential: impl Into<crate::access::Actor>,
     cursor: SearchCursor,
     limit: u32,
 ) -> Result<SearchPage, Error> {
     validate_limit(limit)?;
+    let credential = credential.into();
     // Lock order contract: the sessions mutex is always taken before a store
     // transaction and never while one is held (`start` releases it before its
     // transaction). Keeping this order everywhere prevents an ABBA cycle; the

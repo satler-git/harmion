@@ -17,10 +17,9 @@ use futures_util::FutureExt;
 use harmion_domain::{ClusterId, NodeId};
 use harmion_local::ProtectedDir;
 use harmion_net_native::{
-    NativeTransport, SharedStore, SystemHost, app, iroh_peer, oauth_browser, peer, recovery, sync,
+    NativeTransport, SharedStore, SystemHost, app, iroh_peer, peer, recovery, sync,
 };
 use harmion_node::{
-    access::Credential,
     application::Host,
     membership_state::{self, MembershipSigner},
     storage::Store,
@@ -40,14 +39,24 @@ pub const TOKEN_RETENTION_MICROS: i64 = 30 * 24 * 60 * 60 * 1_000_000;
 pub const TOKEN_GC_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 #[derive(Clone, Debug, Serialize)]
 pub struct ReadyInfo {
-    pub app_endpoint: String,
+    /// Bound local App API Unix socket path.
+    pub app_socket: String,
     pub peer: PeerRegistration,
-    pub oauth_origin: Option<String>,
-    /// PEM trust root for the browser OAuth listener, when enabled.
-    pub oauth_trust_root: Option<String>,
+    /// Bound management-plane Unix socket, when enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub management_endpoint: Option<String>,
 }
 #[derive(Clone, Default)]
 pub struct RuntimeOptions {
+    /// Bind the owner-only management Unix socket at this path. The daemon
+    /// sets it; embedded (Android) runtimes use the in-process management path.
+    pub management_socket: Option<PathBuf>,
+    /// Bind the local App API Unix socket at this path. When omitted the socket
+    /// is derived from the node id and the user runtime directory.
+    pub app_socket: Option<PathBuf>,
+    /// Android platform transport: bind the pinned loopback HTTPS App API here
+    /// instead of a Unix socket (cross-app file sockets are unavailable).
+    pub app_tls_listen: Option<std::net::SocketAddr>,
     pub overrides: ConfigOverrides,
     /// Additional DER trust anchors for signed-HTTPS peers (private CA).
     pub signed_https_roots: Vec<Vec<u8>>,
@@ -87,6 +96,7 @@ pub struct NodeRuntime {
     ready: ReadyInfo,
     started_at: i64,
     store: SharedStore<SqliteStore>,
+    management: Arc<harmion_net_native::management::Context<SqliteStore>>,
     transport: Arc<NativeTransport>,
     policy: Arc<PolicyGate>,
     gate: Arc<dyn SyncGate>,
@@ -96,37 +106,37 @@ pub struct NodeRuntime {
     parts: Mutex<Option<Parts>>,
 }
 
-/// Restore the host admin credential's management grants.
-///
-/// `admin.secret` is the host's root App credential and is never managed by the
-/// UI. Older Android builds exposed that hidden app in the grant editor and let
-/// the owner remove `manage_apps`/`manage_nodes` from it, after which Apps,
-/// Peers and the approval screen failed with HTTP 403. Restore only those two
-/// flags so a deliberate revocation, expiry or narrower Read/Write grant is not
-/// silently undone.
-async fn reconcile_host_admin(store: &SharedStore<SqliteStore>, secret: [u8; 32]) -> Result<()> {
-    store
-        .run(move |store| {
-            store.transaction(|tx| {
-                let credential = Credential::from_bytes(secret);
-                let Some(mut app) = tx.app_by_verifier(credential.verifier())? else {
-                    return Err(harmion_node::Error::Unauthenticated);
-                };
-                if app.revoked || app.expires_at != i64::MAX {
-                    return Ok(());
-                }
-                if app.grants.manage_apps && app.grants.manage_nodes {
-                    return Ok(());
-                }
-                tracing::warn!("restoring the host admin credential's management grants");
-                app.grants.manage_apps = true;
-                app.grants.manage_nodes = true;
-                tx.update_app(&app)?;
-                Ok(())
-            })
-        })
-        .await?;
-    Ok(())
+#[cfg(unix)]
+fn bind_unix_socket(path: &Path, label: &str) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_socket() {
+                std::fs::remove_file(path)
+                    .map_err(|error| Error::Start(format!("{label} socket cleanup: {error}")))?;
+            } else {
+                return Err(Error::Start(format!(
+                    "{label} socket path exists and is not a socket"
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(Error::Start(format!("{label} socket path: {error}")));
+        }
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .map_err(|error| Error::Start(format!("{label} listener: {error}")))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| Error::Start(format!("{label} socket permissions: {error}")))?;
+    Ok(listener)
+}
+
+#[cfg(not(unix))]
+fn bind_unix_socket(_path: &Path, _label: &str) -> Result<tokio::net::UnixListener> {
+    Err(Error::Start(
+        "management socket is not implemented on this OS yet".into(),
+    ))
 }
 
 impl NodeRuntime {
@@ -151,23 +161,24 @@ impl NodeRuntime {
             directory.path().join(crate::config::DATABASE_FILE),
             identity,
         )?);
-        reconcile_host_admin(&store, storage::admin_secret(&directory)?).await?;
-        let app_listener = TcpListener::bind(config.app_listen)
-            .await
-            .map_err(|error| Error::Start(format!("app listener: {error}")))?;
-        let mut oauth_trust_root = None;
-        let oauth_listener = if let Some(address) = config.oauth_listen {
-            let (tls, trust_root) = storage::oauth_tls(&directory)?;
-            oauth_trust_root = Some(trust_root);
+        enum AppBinding {
+            Unix(tokio::net::UnixListener, PathBuf),
+            Tls(TcpListener, String),
+        }
+        let app_binding = if let Some(address) = options.app_tls_listen {
             let listener = TcpListener::bind(address)
                 .await
-                .map_err(|error| Error::Start(format!("oauth listener: {error}")))?;
+                .map_err(|error| Error::Start(format!("app TLS listener: {error}")))?;
             let actual = listener.local_addr()?;
-            let origin = oauth_browser::configure(&store, actual)?;
-            config.oauth_listen = Some(actual);
-            Some((listener, tls, origin))
+            AppBinding::Tls(listener, actual.to_string())
         } else {
-            None
+            let app_socket_path = match options.app_socket.clone() {
+                Some(path) => path,
+                None => harmion_local::app_socket(&config.node_id)
+                    .map_err(|error| Error::Start(format!("app socket: {error}")))?,
+            };
+            let listener = bind_unix_socket(&app_socket_path, "app")?;
+            AppBinding::Unix(listener, app_socket_path)
         };
         let peer_listener = if config.use_iroh {
             None
@@ -194,17 +205,26 @@ impl NodeRuntime {
         } else {
             None
         };
-        config.app_listen = app_listener.local_addr()?;
         if let Some(listener) = &peer_listener {
             config.peer_listen = listener.local_addr()?;
         }
-        let connection = harmion_protocol::ConnectionInfo {
-            version: 1,
-            cluster_id: config.cluster_id.clone(),
-            node_id: config.node_id.clone(),
-            certificate: hex(tls.certificate()),
-            endpoint: config.app_listen.to_string(),
-            oauth_origin: oauth_listener.as_ref().map(|(_, _, origin)| origin.clone()),
+        let connection = match &app_binding {
+            AppBinding::Unix(_, path) => harmion_protocol::ConnectionInfo {
+                version: harmion_protocol::CONNECTION_INFO_VERSION,
+                cluster_id: config.cluster_id.clone(),
+                node_id: config.node_id.clone(),
+                socket: Some(path.to_string_lossy().into_owned()),
+                endpoint: None,
+                certificate: None,
+            },
+            AppBinding::Tls(_, endpoint) => harmion_protocol::ConnectionInfo {
+                version: harmion_protocol::CONNECTION_INFO_VERSION,
+                cluster_id: config.cluster_id.clone(),
+                node_id: config.node_id.clone(),
+                socket: None,
+                endpoint: Some(endpoint.clone()),
+                certificate: Some(hex(tls.certificate())),
+            },
         };
         let mut registration = PeerRegistration {
             version: 3,
@@ -259,41 +279,63 @@ impl NodeRuntime {
             crate::config::PEER_FILE,
             &serde_json::to_vec(&registration)?,
         )?;
+        let management_endpoint = options
+            .management_socket
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        let app_address = match &app_binding {
+            AppBinding::Unix(_, path) => path.to_string_lossy().into_owned(),
+            AppBinding::Tls(_, endpoint) => endpoint.clone(),
+        };
         let ready = ReadyInfo {
-            app_endpoint: config.app_listen.to_string(),
+            app_socket: app_address,
             peer: registration.clone(),
-            oauth_origin: connection.oauth_origin.clone(),
-            oauth_trust_root,
+            management_endpoint,
         };
         let (stop, receiver) = watch::channel(false);
         let (failure_tx, failure_rx) = watch::channel::<Option<String>>(None);
         let mut tasks: JoinSet<Result<()>> = JoinSet::new();
-        if let Some((listener, oauth_tls, _origin)) = oauth_listener {
-            spawn_server(&mut tasks, &failure_tx, &receiver, {
-                let store = store.clone();
-                let stop = receiver.clone();
-                async move {
-                    oauth_browser::serve(listener, store, oauth_tls, stop)
-                        .await
-                        .map_err(Error::Transport)
-                }
-            });
-        }
         let transport = Arc::new(NativeTransport {
             membership_signer: Some(membership_signer),
             tls: tls.clone(),
             iroh: iroh_endpoint.clone(),
             signed_https_roots: options.signed_https_roots,
         });
+        let management = Arc::new(harmion_net_native::management::Context::new(
+            store.clone(),
+            transport.clone(),
+            registration.clone(),
+        ));
+        if let Some(path) = &options.management_socket {
+            let listener = bind_unix_socket(path, "management")?;
+            spawn_server(&mut tasks, &failure_tx, &receiver, {
+                let stop = receiver.clone();
+                let management = management.clone();
+                async move {
+                    harmion_net_native::management_server::serve(listener, management, stop)
+                        .await
+                        .map_err(Error::Transport)
+                }
+            });
+        }
         spawn_server(&mut tasks, &failure_tx, &receiver, {
             let store = store.clone();
-            let transport = transport.clone();
+            let tls = tls.clone();
             let registration = registration.clone();
             let stop = receiver.clone();
             async move {
-                app::serve_with_transport(app_listener, store, transport, registration, stop)
-                    .await
-                    .map_err(Error::Transport)
+                match app_binding {
+                    AppBinding::Unix(listener, _) => {
+                        app::serve(listener, store, registration, stop)
+                            .await
+                            .map_err(Error::Transport)
+                    }
+                    AppBinding::Tls(listener, _) => {
+                        app::serve_tls(listener, store, tls, registration, stop)
+                            .await
+                            .map_err(Error::Transport)
+                    }
+                }
             }
         });
         if let Some(listener) = peer_listener {
@@ -394,6 +436,7 @@ impl NodeRuntime {
             ready,
             started_at: SystemHost.now_micros(),
             store,
+            management,
             transport,
             policy,
             gate,
@@ -567,9 +610,8 @@ impl NodeRuntime {
             cluster_id: self.config.cluster_id.clone(),
             node_id: self.config.node_id.clone(),
             founder: self.config.founder,
-            app_endpoint: self.config.app_listen.to_string(),
+            app_socket: self.ready.app_socket.clone(),
             peer: self.ready.peer.clone(),
-            oauth_origin: self.ready.oauth_origin.clone(),
             membership,
             peers: peers.len(),
             sync: state.view(),
@@ -719,6 +761,29 @@ impl std::fmt::Debug for OwnerEnrollment {
     }
 }
 impl NodeRuntime {
+    /// Run one management-plane operation in-process (embedded hosts such as
+    /// Android). The OS process boundary is the channel; R2 operations still
+    /// require the owner challenge signature.
+    pub async fn manage(
+        &self,
+        operation: &str,
+        body: Vec<u8>,
+        challenge: Option<[u8; 32]>,
+        signature: Option<Vec<u8>>,
+    ) -> std::result::Result<serde_json::Value, harmion_net_native::Error> {
+        use harmion_net_native::management;
+        if operation == "export" || !harmion_protocol::management::validate_operation(operation) {
+            return Err(harmion_net_native::Error::Node(
+                harmion_node::Error::InvalidRequest,
+            ));
+        }
+        if management::requires_owner_assertion(operation) {
+            management::authorize(&self.store, operation, &body, challenge, signature.clone())
+                .await?;
+        }
+        management::dispatch(&self.management, operation, body, challenge, signature).await
+    }
+
     /// Enrolls the first owner credential through the running store.
     ///
     /// Enrollment is host-only and requires the node to be running: the runtime
@@ -727,18 +792,13 @@ impl NodeRuntime {
     pub async fn enroll_owner(&self, public_key: &str, label: &str) -> Result<OwnerEnrollment> {
         let public_key = public_key.to_owned();
         let label = label.to_owned();
-        // Owner enrollment is a host-only operation, but it still requires the
-        // administrative credential: a restored node has zero credentials, and
-        // an embedded host must not bypass the same check the daemon performs.
-        let secret = storage::admin_secret(&self.directory)?;
+        // First enrollment is authorized by the in-process management channel
+        // (the node app on Android, the stopped host on desktop), not by an app
+        // credential. It only succeeds while no owner credential exists.
         self.store
             .run(move |store| {
                 let mut host = SystemHost;
                 let now = host.now_micros();
-                let credential = harmion_node::access::Credential::from_bytes(secret);
-                if !harmion_node::access::permissions(store, &credential, now)?.is_administrator() {
-                    return Err(harmion_node::Error::Forbidden);
-                }
                 let recovery = host.random_bytes()?;
                 let id = host.random_bytes()?;
                 let enrolled = store.transaction(|tx| {

@@ -260,6 +260,66 @@ impl Service {
         }))
     }
 
+    /// Management-plane interpreter operations. Runs as the owner principal.
+    pub async fn manage<S: Store + Send + 'static>(
+        &self,
+        store: &SharedStore<S>,
+        operation: &str,
+        body: Vec<u8>,
+    ) -> Result<Json, Error> {
+        let actor = harmion_node::access::Actor::Owner;
+        match operation {
+            "interpreter-list" if body.is_empty() => {
+                let registrations = store
+                    .run(move |s| registry::list(s, actor.clone(), SystemHost.now_micros()))
+                    .await?;
+                let inner = self.lock()?;
+                let providers = registrations
+                    .iter()
+                    .map(|registration| {
+                        registration
+                            .summary(inner.sessions.is_connected(registration.provider))
+                            .map_err(Error::Node)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(json!({"providers": providers}))
+            }
+            "interpreter-describe" => {
+                let provider: [u8; 32] = body
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| harmion_node::Error::InvalidRequest)?;
+                let provider = ProviderId(provider);
+                let registration = store
+                    .run(move |s| {
+                        registry::describe(s, actor.clone(), SystemHost.now_micros(), provider)
+                    })
+                    .await?;
+                let connected = self.lock()?.sessions.is_connected(provider);
+                Ok(serde_json::to_value(registration.describe(connected)?)
+                    .map_err(|_| harmion_node::Error::InvalidRequest)?)
+            }
+            "interpreter-approve" => {
+                let (provider, replace) = decode_approve(&body)?;
+                let (registration, replaced) = store
+                    .run(move |s| {
+                        registry::approve(s, &mut SystemHost, actor.clone(), provider, replace)
+                    })
+                    .await?;
+                if let Some(provider) = replaced {
+                    self.close_provider(provider);
+                }
+                Ok(json!({
+                    "provider_id": registration.provider,
+                    "name": registration.name,
+                    "status": registration.status.as_str(),
+                    "approved": true,
+                }))
+            }
+            _ => Err(harmion_node::Error::InvalidRequest.into()),
+        }
+    }
+
     async fn call<S: Store + Send + 'static>(
         &self,
         store: &SharedStore<S>,
@@ -723,38 +783,6 @@ impl Service {
         let now = SystemHost.now_micros();
         let registration = match store
             .run(move |s| registry::authorize_attach(s, &credential, now, provider_id))
-            .await
-        {
-            Ok(registration) => registration,
-            Err(error) => {
-                reject_attach(&mut ws, &request_id, &error).await;
-                return Ok(());
-            }
-        };
-        self.serve_attached(ws, request_id, provider_id, registration)
-            .await
-    }
-
-    /// Browser-origin Provider connection authorized by a single-use ticket.
-    pub(crate) async fn serve_provider_ticket<S: Store + Send + 'static>(
-        self: Arc<Self>,
-        store: SharedStore<S>,
-        ticket: crate::oauth_browser::ProviderTicket,
-        upgrade: Upgraded,
-    ) -> Result<(), Error> {
-        let mut ws = WsConnection::accept(upgrade).await.map_err(ws_error)?;
-        let Some((request_id, provider_id)) = read_attach(&mut ws).await? else {
-            return Ok(());
-        };
-        if provider_id != ticket.provider {
-            let error = wire::rpc_error(&request_id, wire::RPC_NOT_APPROVED, "provider mismatch");
-            let _ = send_json(&mut ws, &error).await;
-            let _ = ws.send_close(1008, "attach rejected").await;
-            return Ok(());
-        }
-        let now = SystemHost.now_micros();
-        let registration = match store
-            .run(move |s| registry::authorize_attach_app(s, ticket.app, now, ticket.provider))
             .await
         {
             Ok(registration) => registration,

@@ -5,10 +5,11 @@ use strict; use warnings;
 use File::Spec; use File::Basename; use File::Find;
 
 my $root = File::Spec->canonpath(File::Spec->rel2abs(File::Spec->catdir(dirname(__FILE__), '..')));
+# docs/records is append-only history: it may reference files removed by later decisions.
 my @files;
 find({ no_chdir => 1, wanted => sub {
   return unless /\.(md|html)$/;
-  return if m{/target/|node_modules|/\.git/};
+  return if m{/target/|node_modules|/\.git/|/docs/records/};
   push @files, $_;
 } }, $root);
 

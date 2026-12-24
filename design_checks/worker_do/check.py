@@ -211,12 +211,6 @@ def unauthorized(url: str):
 def main():
     executable = runtime_default().resolve()
     require(executable.is_file(), "run the locked npm ci in design_checks/worker_sql first")
-    ui = HERE / "ui"
-    if ui.exists():
-        shutil.rmtree(ui)
-    source = REPO / "apps/admin/ui/dist"
-    require(source.is_dir(), "build the admin UI first: npm run build in apps/admin/ui")
-    shutil.copytree(source, ui)
     for artifact in ("harmion_worker_do.js", "harmion_worker_do_bg.wasm"):
         require(
             (HERE / "pkg" / artifact).is_file(),
@@ -241,7 +235,6 @@ def main():
                 print("PASS: host status rejects a wrong bearer", flush=True)
                 unauthorized_internal(runtime.url)
                 print("PASS: outbound sync requires the app-layer bearer", flush=True)
-                static_assets(runtime.url)
                 client(runtime.url)
                 admin_host_status(runtime.url)
                 runtime.stop()

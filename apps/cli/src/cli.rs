@@ -14,6 +14,10 @@ pub(crate) struct Cli {
     /// key file. Defaults to HARMION_OWNER_SSH_KEY, an ssh-agent identity, or ~/.ssh/id_ed25519.pub.
     #[arg(long, value_name = "PATH")]
     pub owner_key: Option<String>,
+    /// Connect to a remote node's management socket through SSH instead of a
+    /// local node directory. Node operations other than management are local only.
+    #[arg(long, value_name = "HOST")]
+    pub ssh: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -41,10 +45,6 @@ pub(crate) enum Command {
     JoinRecovery { path: String },
     /// Export into a new owner-only directory.
     Export { path: String },
-    /// Register an OAuth application.
-    OauthRegister { name: String, redirect: String },
-    /// Approve an OAuth consent request.
-    OauthConsent { request: String },
     /// Get content.
     Get { id: String },
     /// Read content conflicts.
@@ -181,6 +181,11 @@ pub(crate) enum Command {
         selections: String,
         request_file: String,
     },
+    /// Open the interactive management TUI.
+    Tui {
+        /// Initial screen: approvals, nodes, apps, owner, export, or content.
+        screen: Option<String>,
+    },
     /// Read merge inputs.
     MergeBase {
         id: String,
@@ -217,8 +222,6 @@ impl Command {
             Self::Join { .. } => "join",
             Self::JoinRecovery { .. } => "join-recovery",
             Self::Export { .. } => "export",
-            Self::OauthRegister { .. } => "oauth-register",
-            Self::OauthConsent { .. } => "oauth-consent",
             Self::Get { .. } => "get",
             Self::Conflicts { .. } => "conflicts",
             Self::Inspect { .. } => "inspect",
@@ -253,6 +256,7 @@ impl Command {
             Self::Keep { .. } => "keep",
             Self::Resolve { .. } => "resolve",
             Self::Select { .. } => "select",
+            Self::Tui { .. } => "tui",
             Self::MergeBase { .. } => "merge-base",
             Self::MergePlan { .. } => "merge-plan",
         }

@@ -76,10 +76,3 @@ internal suspend fun HarmionSession.queryAllContent(
     return items
 }
 
-/** Owner-only historical replication confirmation. */
-internal suspend fun HarmionSession.syncStatusContent(updateId: String?): JSONObject =
-    authed { handle ->
-        nativeReply(HarmionNative.syncStatus(handle, updateId.orEmpty())) {
-            it.getJSONObject("response")
-        }
-    }

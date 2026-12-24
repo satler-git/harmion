@@ -14,6 +14,9 @@ use harmion_store_sqlite::SqliteStore;
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, time::timeout};
 
+mod support;
+use support::OwnerApi;
+
 fn key(n: u8) -> [u8; 32] {
     MembershipSigner::from_bytes(&[n; 32]).public_key()
 }
@@ -61,23 +64,30 @@ async fn registration_v4_is_validated_signed_and_owner_pinned() {
             endpoint: endpoint.clone(),
         },
     };
+    let owner = OwnerApi::start(
+        store.clone(),
+        tls.clone(),
+        registration.clone(),
+        Some(signer.clone()),
+    )
+    .await;
     let (stop, receiver) = watch::channel(false);
-    let server = tokio::spawn(app::serve_with_transport(
+    let server = tokio::spawn(app::serve_tls(
         listener,
         store.clone(),
-        transport,
+        transport.tls.clone(),
         registration,
         receiver,
     ));
     let info = ConnectionInfo {
-        version: 1,
+        version: 2,
         cluster_id: hex(&identity.cluster.0),
         node_id: hex(&identity.node.0),
-        certificate: hex(tls.certificate()),
-        endpoint,
-        oauth_origin: None,
+        certificate: Some(hex(tls.certificate())),
+        endpoint: Some(endpoint),
+        socket: None,
     };
-    let client = Client::new(info, *admin.expose_bytes()).unwrap();
+    let _client = Client::new(info, *admin.expose_bytes()).unwrap();
 
     let cloud = [9u8; 32];
     let cloud_key = key(9);
@@ -88,7 +98,7 @@ async fn registration_v4_is_validated_signed_and_owner_pinned() {
         "signing_key": hex(&cloud_key),
         "binding": {"transport": "signed_https", "origin": "https://replica.example"},
     });
-    client
+    owner
         .call("approve", &serde_json::to_vec(&v4).unwrap())
         .await
         .unwrap();
@@ -132,7 +142,7 @@ async fn registration_v4_is_validated_signed_and_owner_pinned() {
     for document in [v3, missing, non_canonical, ip_literal] {
         assert!(
             matches!(
-                client
+                owner
                     .call("approve", &serde_json::to_vec(&document).unwrap())
                     .await,
                 Err(error) if error.is_status(400)

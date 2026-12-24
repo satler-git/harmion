@@ -28,8 +28,6 @@ pub enum Error {
     UnsupportedConfig(u32),
     #[error("App must be loopback; Peer needs a concrete IP; sync seconds must be 0..3600")]
     InvalidListenerConfig,
-    #[error("OAuth must listen on 127.0.0.1")]
-    InvalidOAuthListener,
     #[error("discovery none requires at least one explicit relay URL")]
     MissingRelay,
     #[error("invalid {0} key length")]

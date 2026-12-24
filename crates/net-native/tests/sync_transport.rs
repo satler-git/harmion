@@ -17,6 +17,7 @@ struct Node {
     store: SharedStore<SqliteStore>,
     identity: Identity,
     binding: Peer,
+    #[allow(dead_code)]
     admin: Credential,
 }
 impl Node {
@@ -41,18 +42,21 @@ impl Node {
         }
     }
     async fn approve(&self, other: &Node) {
-        let credential = self.admin.clone();
+        let _credential = self.admin.clone();
         let peer = other.binding.clone();
         let cluster = self.identity.cluster;
         self.store
-            .run(move |s| membership::approve(s, 0, &credential, cluster, peer))
+            .run(move |s| {
+                membership::approve(s, 0, harmion_node::access::Actor::Owner, cluster, peer)
+            })
             .await
             .unwrap();
     }
     async fn status(&self) -> harmion_protocol::sync_status::SyncStatus {
-        let credential = self.admin.clone();
         self.store
-            .run(move |s| harmion_node::sync_status::get(s, &credential, 0, None))
+            .run(move |s| {
+                harmion_node::sync_status::get(s, harmion_node::access::Actor::Owner, 0, None)
+            })
             .await
             .unwrap()
     }
@@ -158,11 +162,11 @@ impl PeerTransport for InProcess<'_> {
         assert_eq!(response.node, peer.node);
         assert_eq!(response.cluster, local.cluster);
         if self.retire_on_page && is_page {
-            let credential = self.local.admin.clone();
+            let _credential = self.local.admin.clone();
             let node = peer.node;
             self.local
                 .store
-                .run(move |s| membership::retire(s, 0, &credential, node))
+                .run(move |s| membership::retire(s, 0, harmion_node::access::Actor::Owner, node))
                 .await?;
         }
         Ok(response.reply)

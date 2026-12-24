@@ -24,6 +24,9 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 
+mod support;
+use support::OwnerApi;
+
 struct TestProvider {
     io: TokioIo<Upgraded>,
     buffer: Vec<u8>,
@@ -162,12 +165,12 @@ async fn streaming_input_is_ordered_bounded_and_compatible_with_legacy_calls() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
     let info = ConnectionInfo {
-        version: 1,
+        version: 2,
         cluster_id: hex(&identity.cluster.0),
         node_id: hex(&identity.node.0),
-        certificate: hex(tls.certificate()),
-        endpoint: endpoint.clone(),
-        oauth_origin: None,
+        certificate: Some(hex(tls.certificate())),
+        endpoint: Some(endpoint.clone()),
+        socket: None,
     };
     let registration = PeerRegistration {
         signing_key: None,
@@ -176,12 +179,13 @@ async fn streaming_input_is_ordered_bounded_and_compatible_with_legacy_calls() {
         cluster_id: info.cluster_id.clone(),
         node_id: info.node_id.clone(),
         binding: PeerBinding::Https {
-            certificate: info.certificate.clone(),
+            certificate: info.certificate.clone().unwrap(),
             endpoint: endpoint.clone(),
         },
     };
     let (stop, receiver) = watch::channel(false);
-    let server = tokio::spawn(app::serve(
+    let owner = OwnerApi::start(store.clone(), tls.clone(), registration.clone(), None).await;
+    let server = tokio::spawn(app::serve_tls(
         listener,
         store.clone(),
         tls.clone(),
@@ -195,10 +199,8 @@ async fn streaming_input_is_ordered_bounded_and_compatible_with_legacy_calls() {
         call: false,
         provide: true,
         provide_names: Vec::new(),
-        manage_apps: false,
-        manage_nodes: false,
     };
-    let issued = admin_client
+    let issued = owner
         .call(
             "issue-app",
             &serde_json::to_vec(&IssueAppRequest {
@@ -212,7 +214,7 @@ async fn streaming_input_is_ordered_bounded_and_compatible_with_legacy_calls() {
     let provider_credential: [u8; 32] =
         protocol::unhex(issued["credential"].as_str().unwrap()).unwrap();
     let provider_client = Client::new(info.clone(), provider_credential).unwrap();
-    let caller_issued = admin_client
+    let caller_issued = owner
         .call(
             "issue-app",
             &serde_json::to_vec(&IssueAppRequest {
@@ -222,8 +224,6 @@ async fn streaming_input_is_ordered_bounded_and_compatible_with_legacy_calls() {
                     call: true,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 expires_at: i64::MAX.to_string(),
             })
@@ -252,7 +252,7 @@ async fn streaming_input_is_ordered_bounded_and_compatible_with_legacy_calls() {
         .await
         .unwrap();
     let provider_id = registered["provider_id"].as_str().unwrap().to_owned();
-    admin_client
+    owner
         .call(
             "interpreter-approve",
             &serde_json::to_vec(&json!({"provider_id": provider_id})).unwrap(),

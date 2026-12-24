@@ -3,6 +3,7 @@
 use harmion_domain::{ClusterId, NodeId};
 use harmion_node::{
     Error,
+    access::Actor,
     identity::Provenance,
     membership_state::{self, MembershipSigner, Status},
     provisioning::{self, Manifest},
@@ -246,13 +247,13 @@ fn export_manifest_builds_the_root_and_admission_chain() {
     std::fs::create_dir_all(&path).unwrap();
     let mut store = SqliteStore::open(path.join("db"), identity(2)).unwrap();
     let mut host = Entropy(10);
-    let (_, admin) =
+    let (_, _admin) =
         harmion_node::application::bootstrap_admin(&mut store, &mut host, i64::MAX).unwrap();
     membership_state::initialize(&mut store, &signer(2), member(2), true).unwrap();
     membership_state::approve(
         &mut store,
         0,
-        &admin,
+        Actor::Owner,
         &signer(2),
         CLUSTER,
         member(3),
@@ -260,7 +261,8 @@ fn export_manifest_builds_the_root_and_admission_chain() {
     )
     .unwrap();
 
-    let export = provisioning::export_manifest(&mut store, &admin, 0, CLUSTER, member(3)).unwrap();
+    let export =
+        provisioning::export_manifest(&mut store, Actor::Owner, 0, CLUSTER, member(3)).unwrap();
     assert_eq!(export.own, member(3));
     // The founder's root is its deterministic self-admission (nonce zero), not
     // the helper's synthetic admit certificate.
@@ -303,19 +305,19 @@ fn export_manifest_builds_the_root_and_admission_chain() {
 
     // Unapproved, mismatched and unauthenticated requests never export an anchor.
     assert!(matches!(
-        provisioning::export_manifest(&mut store, &admin, 0, CLUSTER, member(4)),
+        provisioning::export_manifest(&mut store, Actor::Owner, 0, CLUSTER, member(4)),
         Err(Error::InvalidRequest)
     ));
     let mut changed = member(3);
     changed.endpoint = "https://other.example".to_owned();
     assert!(matches!(
-        provisioning::export_manifest(&mut store, &admin, 0, CLUSTER, changed),
+        provisioning::export_manifest(&mut store, Actor::Owner, 0, CLUSTER, changed),
         Err(Error::IdentityMismatch)
     ));
     let stranger = harmion_node::access::Credential::from_bytes([0; 32]);
     assert!(provisioning::export_manifest(&mut store, &stranger, 0, CLUSTER, member(3)).is_err());
     assert!(matches!(
-        provisioning::export_manifest(&mut store, &admin, 0, ClusterId([9; 32]), member(3)),
+        provisioning::export_manifest(&mut store, Actor::Owner, 0, ClusterId([9; 32]), member(3)),
         Err(Error::InvalidRequest)
     ));
 

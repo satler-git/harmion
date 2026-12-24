@@ -18,7 +18,7 @@ use harmion_client::{
     },
     random_id,
 };
-use mote::auth::{self, Credentials, Pkce};
+use mote::auth::{self, Credentials};
 use mote::spool::{PendingCapture, Spool};
 use mote::{Error, MAX_CAPTURE_BYTES, Result, now_micros};
 use mote_core::{Capture, Filter, Sort};

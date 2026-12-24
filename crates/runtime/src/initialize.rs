@@ -7,16 +7,13 @@ use crate::{
     Result,
     config::{
         ADMIN_SECRET_FILE, CERTIFICATE_FILE, CONFIG_FILE, DATABASE_FILE, IROH_SECRET_FILE,
-        NodeConfig, OAUTH_IDENTITY_FILE, PRIVATE_KEY_FILE,
+        NodeConfig, PRIVATE_KEY_FILE,
     },
-    storage::{self, OAuthIdentity},
+    storage,
 };
 use harmion_domain::{ClusterId, NodeId};
 use harmion_local::ProtectedDir;
-use harmion_net_native::{
-    SystemHost,
-    tls::{BrowserTls, TlsIdentity},
-};
+use harmion_net_native::{SystemHost, tls::TlsIdentity};
 use harmion_node::{application, application::Host, storage::Identity};
 use harmion_store_sqlite::SqliteStore;
 use std::{net::SocketAddr, path::Path};
@@ -31,9 +28,7 @@ pub struct InitializeOptions {
     pub sync_seconds: u64,
     pub relay_urls: Option<Vec<String>>,
     pub public_lookup: bool,
-    pub app_listen: SocketAddr,
     pub peer_listen: SocketAddr,
-    pub oauth_listen: Option<SocketAddr>,
 }
 
 impl Default for InitializeOptions {
@@ -44,9 +39,7 @@ impl Default for InitializeOptions {
             sync_seconds: 30,
             relay_urls: None,
             public_lookup: true,
-            app_listen: "127.0.0.1:0".parse().expect("literal address"),
             peer_listen: "127.0.0.1:0".parse().expect("literal address"),
-            oauth_listen: Some("127.0.0.1:0".parse().expect("literal address")),
         }
     }
 }
@@ -72,8 +65,6 @@ pub fn initialize(root: impl AsRef<Path>, options: &InitializeOptions) -> Result
         cluster_id: harmion_protocol::hex(&cluster),
         node_id: harmion_protocol::hex(&SystemHost.random_bytes()?),
         log_epoch: harmion_protocol::hex(&SystemHost.random_bytes()?),
-        app_listen: options.app_listen,
-        oauth_listen: options.oauth_listen,
         peer_listen: options.peer_listen,
         sync_seconds: options.sync_seconds,
         use_iroh: options.use_iroh,
@@ -84,7 +75,6 @@ pub fn initialize(root: impl AsRef<Path>, options: &InitializeOptions) -> Result
     config.validate()?;
     let identity = config.identity()?;
     let tls = TlsIdentity::generate()?;
-    let oauth_tls = BrowserTls::generate(&format!("OAuth {}", &config.node_id[..4]))?;
     let directory = ProtectedDir::create(root)?;
     let _lock = directory.lock()?;
     storage::create_database_file(&directory)?;
@@ -94,16 +84,6 @@ pub fn initialize(root: impl AsRef<Path>, options: &InitializeOptions) -> Result
     directory.write_new(PRIVATE_KEY_FILE, tls.private_key_der())?;
     directory.write_new(ADMIN_SECRET_FILE, credential.expose_bytes())?;
     directory.write_new(IROH_SECRET_FILE, &SystemHost.random_bytes()?)?;
-    directory.write_new(
-        OAUTH_IDENTITY_FILE,
-        &serde_json::to_vec(&OAuthIdentity {
-            root_der: oauth_tls.root_der.clone(),
-            leaf_der: oauth_tls.leaf_der.clone(),
-            private_key_der: oauth_tls.private_key_der.clone(),
-            root_key_der: oauth_tls.root_key_der.clone(),
-            leaf_not_after: oauth_tls.leaf_not_after,
-        })?,
-    )?;
     // Last file is the initialization marker. Partial initialization never opens as a valid node.
     directory.write_new(CONFIG_FILE, &serde_json::to_vec(&config)?)?;
     Ok(InitializedNode { config })
@@ -133,8 +113,6 @@ pub fn restore(
         cluster_id: config.cluster_id.clone(),
         node_id: harmion_protocol::hex(&SystemHost.random_bytes()?),
         log_epoch: harmion_protocol::hex(&SystemHost.random_bytes()?),
-        app_listen: options.app_listen,
-        oauth_listen: options.oauth_listen,
         peer_listen: options.peer_listen,
         sync_seconds: options.sync_seconds,
         use_iroh: options.use_iroh,
@@ -149,7 +127,6 @@ pub fn restore(
         epoch: restored_config.identity()?.epoch,
     };
     let tls = TlsIdentity::generate()?;
-    let oauth_tls = BrowserTls::generate(&format!("OAuth {}", &restored_config.node_id[..8]))?;
     let directory = ProtectedDir::create(destination)?;
     let _lock = directory.lock()?;
     storage::create_database_file(&directory)?;
@@ -160,16 +137,6 @@ pub fn restore(
     directory.write_new(PRIVATE_KEY_FILE, tls.private_key_der())?;
     directory.write_new(ADMIN_SECRET_FILE, credential.expose_bytes())?;
     directory.write_new(IROH_SECRET_FILE, &SystemHost.random_bytes()?)?;
-    directory.write_new(
-        OAUTH_IDENTITY_FILE,
-        &serde_json::to_vec(&OAuthIdentity {
-            root_der: oauth_tls.root_der.clone(),
-            leaf_der: oauth_tls.leaf_der.clone(),
-            private_key_der: oauth_tls.private_key_der.clone(),
-            root_key_der: oauth_tls.root_key_der.clone(),
-            leaf_not_after: oauth_tls.leaf_not_after,
-        })?,
-    )?;
     directory.write_new(CONFIG_FILE, &serde_json::to_vec(&restored_config)?)?;
     Ok(InitializedNode {
         config: restored_config,

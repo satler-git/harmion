@@ -21,7 +21,6 @@ subtle.workspace = true
 thiserror.workspace = true
 unicode-casefold.workspace = true
 unicode-normalization.workspace = true
-url.workspace = true
 
 [lints]
 workspace = true

@@ -1,5 +1,5 @@
 use crate::{
-    Client, Error, OwnerAssertion, ProtectedDir,
+    Error, ManagementClient, OwnerAssertion, ProtectedDir,
     protocol::{export as format, hex, unhex},
 };
 use serde_json::{Value, json};
@@ -8,7 +8,7 @@ use std::{
     io::{self, BufWriter, Write},
 };
 
-impl Client {
+impl ManagementClient {
     /// Write a completed owner export to a new local directory.
     pub async fn export_directory(&self, path: &str) -> Result<Value, Error> {
         self.export_directory_with(path, None).await
@@ -36,15 +36,21 @@ impl Client {
         owner: Option<OwnerAssertion>,
     ) -> Result<Value, Error> {
         let mut output = None;
-        self.export_with(owner.as_ref(), |record| {
+        let consume = |record: serde_json::Value| -> std::io::Result<()> {
             if record["type"] == "header" {
                 output = Some(Output::new(path)?);
                 Ok(())
             } else {
                 output.as_mut().ok_or_else(invalid)?.record(record)
             }
-        })
-        .await?;
+        };
+        match owner {
+            Some(owner) => {
+                self.export_signed(owner.challenge, owner.signature, consume)
+                    .await?
+            }
+            None => self.export(consume).await?,
+        }
         let manifest = output.ok_or_else(invalid)?.finish()?;
         Ok(json!({"directory":path, "export":manifest}))
     }

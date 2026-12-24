@@ -2,15 +2,7 @@ use super::*;
 
 pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error::Error>> {
     let info = auth::connection_info(&options.node)?;
-    if info.oauth_origin.is_none() {
-        eprintln!(
-            "warning: this node has no OAuth origin; connect will still issue tokens, \
-             but they cannot be refreshed and `serve --node` will require a new connect"
-        );
-    }
     let client = Client::anonymous(info.clone())?;
-    let pkce = auth::generate_pkce()?;
-    let state = auth::random_state()?;
 
     let read_kind = if options.read_kind.is_empty() {
         vec!["wiki".to_owned()]
@@ -46,17 +38,11 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
         call: options.call,
         provide: options.provide,
         provide_names,
-        manage_apps: false,
-        manage_nodes: false,
     };
     let offer = ConnectionOffer {
-        version: 1,
+        version: harmion_client::protocol::connect::CONNECTION_VERSION,
         name: options.name,
-        redirect_uri: options.redirect_uri,
-        web_origin: None,
         client_id: None,
-        challenge: pkce.challenge,
-        state,
         grants,
         provider: None,
         providers: registrations.clone(),
@@ -74,17 +60,11 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
     let completion = runtime.block_on(connect_async(
         &client,
         &offer,
-        &pkce.verifier,
         options.timeout_secs,
         options.poll_secs,
     ))?;
 
     let now = auth::now_seconds();
-    let expires_in = completion
-        .get("expires_in")
-        .and_then(Value::as_i64)
-        .filter(|seconds| *seconds > 0)
-        .ok_or("node connect-complete returned no valid expires_in")?;
     let expected_names = registrations
         .iter()
         .map(|manifest| manifest.name.clone())
@@ -102,18 +82,21 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
              `serve --node` will not attach a Provider"
         );
     }
+    let client_id = json_string(&completion, "client_id")?;
+    let code = json_string(&completion, "code")?;
+    let tokens = runtime
+        .block_on(client.token_exchange(&client_id, &code))
+        .map_err(|error| format!("local token exchange failed: {error}"))?;
+    if tokens.expires_in <= 0 {
+        return Err("local token endpoint returned no valid expires_in".into());
+    }
     let credentials = auth::Credentials {
         version: 1,
-        client_id: json_string(&completion, "client_id")?,
-        access_token: json_string(&completion, "access_token")?,
-        refresh_token: json_string(&completion, "refresh_token")?,
-        expires_at: now.saturating_add(expires_in),
-        scope: completion
-            .get("scope")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        oauth_origin: info.oauth_origin.clone(),
+        client_id,
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
+        expires_at: now.saturating_add(tokens.expires_in),
+        scope: tokens.scope,
         provider_id,
         providers,
     };
@@ -126,7 +109,14 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
             missing.join(", ")
         );
     }
-    println!("connected {} to {}", offer.name, info.endpoint);
+    println!(
+        "connected {} to {}",
+        offer.name,
+        info.socket
+            .clone()
+            .or(info.endpoint.clone())
+            .unwrap_or_default()
+    );
     println!(
         "credentials: {} (mode 0600)",
         options.node.join(auth::CREDENTIALS_FILE).display()
@@ -146,16 +136,12 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
         "access token expires at {} (unix seconds); it will refresh automatically",
         credentials.expires_at
     );
-    if credentials.oauth_origin.is_none() {
-        eprintln!("warning: no OAuth origin was published; automatic refresh is unavailable");
-    }
     Ok(())
 }
 
 pub(super) async fn connect_async(
     client: &Client,
     offer: &ConnectionOffer,
-    verifier: &str,
     timeout_secs: u64,
     poll_secs: u64,
 ) -> Result<Value, Box<dyn std::error::Error>> {
@@ -166,18 +152,8 @@ pub(super) async fn connect_async(
     let connection_id = json_string(&started, "connection_id")?;
     let request_secret = json_string(&started, "request_secret")?;
     println!("connection: {connection_id}");
-    match started.get("verification_url").and_then(Value::as_str) {
-        Some(url) => {
-            println!("Open this URL, then approve the request in Harmion Admin > Connect:");
-            println!("  {url}");
-        }
-        None => println!(
-            "Approve this request in Harmion Admin > Connect (no OAuth verification URL was published)."
-        ),
-    }
-    println!(
-        "Waiting for owner approval (up to {timeout_secs}s; no browser is opened automatically)..."
-    );
+    println!("Approve this request in the Harmion management TUI/CLI.");
+    println!("Waiting for owner approval (up to {timeout_secs}s)...");
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     let mut last_status = String::new();
     loop {
@@ -226,7 +202,6 @@ pub(super) async fn connect_async(
     let request = ConnectionCompleteRequest {
         connection_id,
         request_secret,
-        code_verifier: verifier.to_owned(),
     };
     client
         .connect_complete(&request)

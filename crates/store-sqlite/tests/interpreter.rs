@@ -1,7 +1,7 @@
 use harmion_domain::*;
 use harmion_node::{
     Error,
-    access::{Credential, Filter, Grants},
+    access::{Actor, Credential, Filter, Grants},
     application::{self as app, Host},
     interpreter::{invocation, registry},
     storage::{Identity, Store},
@@ -41,6 +41,7 @@ struct Test {
     path: PathBuf,
     store: SqliteStore,
     host: TestHost,
+    #[allow(dead_code)]
     admin: Credential,
 }
 impl Test {
@@ -65,7 +66,7 @@ impl Test {
         }
     }
     fn issue(&mut self, grants: Grants) -> Credential {
-        app::issue_app(&mut self.store, &mut self.host, &self.admin, grants, 1000)
+        app::issue_app(&mut self.store, &mut self.host, Actor::Owner, grants, 1000)
             .unwrap()
             .1
     }
@@ -151,7 +152,7 @@ fn registration_needs_provide_and_owner_approval_and_names_are_unique() {
             .is_empty()
     );
     assert_eq!(
-        registry::list(&mut t.store, &t.admin.clone(), t.host.now)
+        registry::list(&mut t.store, Actor::Owner, t.host.now)
             .unwrap()
             .len(),
         1
@@ -160,7 +161,7 @@ fn registration_needs_provide_and_owner_approval_and_names_are_unique() {
     let (approved, _) = registry::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin.clone(),
+        Actor::Owner,
         registration.provider,
         false,
     )
@@ -185,7 +186,7 @@ fn registration_needs_provide_and_owner_approval_and_names_are_unique() {
         registry::approve(
             &mut t.store,
             &mut t.host,
-            &t.admin.clone(),
+            Actor::Owner,
             replacement.provider,
             false
         ),
@@ -194,7 +195,7 @@ fn registration_needs_provide_and_owner_approval_and_names_are_unique() {
     let (replaced, superseded) = registry::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin.clone(),
+        Actor::Owner,
         replacement.provider,
         true,
     )
@@ -204,7 +205,7 @@ fn registration_needs_provide_and_owner_approval_and_names_are_unique() {
     assert_eq!(
         registry::describe(
             &mut t.store,
-            &t.admin.clone(),
+            Actor::Owner,
             t.host.now,
             registration.provider
         )
@@ -235,7 +236,7 @@ fn approved_manifest_change_requires_reapproval() {
     registry::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin.clone(),
+        Actor::Owner,
         registration.provider,
         false,
     )
@@ -264,7 +265,7 @@ fn approved_manifest_change_requires_reapproval() {
 
     // The status must persist, not only be reflected in the returned value.
     t.restart();
-    let stored = registry::list(&mut t.store, &t.admin.clone(), t.host.now).unwrap();
+    let stored = registry::list(&mut t.store, Actor::Owner, t.host.now).unwrap();
     assert!(stored.iter().any(|registration| {
         registration.provider == updated.provider && registration.status == ProviderStatus::Pending
     }));
@@ -289,7 +290,7 @@ fn call_materializes_the_caller_selected_snapshot_and_checks_read() {
     registry::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin.clone(),
+        Actor::Owner,
         registration.provider,
         false,
     )
@@ -301,7 +302,7 @@ fn call_materializes_the_caller_selected_snapshot_and_checks_read() {
     let edited = app::save(
         &mut t.store,
         &mut t.host,
-        &t.admin.clone(),
+        t.admin.clone(),
         &SaveRequest {
             request_id: RequestId([2; 32]),
             content_id: content,
@@ -375,7 +376,7 @@ fn approval_and_grants_survive_restart_and_revoked_provider_is_unavailable() {
     registry::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin.clone(),
+        Actor::Owner,
         registration.provider,
         false,
     )
@@ -406,7 +407,7 @@ fn approval_and_grants_survive_restart_and_revoked_provider_is_unavailable() {
     app::change_grants(
         &mut t.store,
         t.host.now,
-        &t.admin.clone(),
+        Actor::Owner,
         provider_id,
         Grants::default(),
         false,
@@ -485,16 +486,21 @@ fn v13_database_gains_interpreter_columns_and_registry_without_losing_admin() {
     registry::approve(
         &mut t.store,
         &mut t.host,
-        &admin,
+        Actor::Owner,
         registration.provider,
         false,
     )
     .unwrap();
     t.restart();
     assert_eq!(
-        registry::describe(&mut t.store, &admin, t.host.now, registration.provider)
-            .unwrap()
-            .status,
+        registry::describe(
+            &mut t.store,
+            Actor::Owner,
+            t.host.now,
+            registration.provider
+        )
+        .unwrap()
+        .status,
         ProviderStatus::Approved
     );
 }
@@ -539,7 +545,7 @@ fn manual_registration_and_approval_respect_provide_names() {
     let (allowed_app, allowed) = app::issue_app(
         &mut t.store,
         &mut t.host,
-        &t.admin,
+        Actor::Owner,
         Grants {
             provide: true,
             provide_names: ["allowed/name".into()].into(),
@@ -563,15 +569,21 @@ fn manual_registration_and_approval_respect_provide_names() {
 
     // A pending registration created before a grant narrowing becomes
     // superseded and cannot be approved manually while the name is disallowed.
-    let (broad_app, broad) =
-        app::issue_app(&mut t.store, &mut t.host, &t.admin, provide_only(), 1000).unwrap();
+    let (broad_app, broad) = app::issue_app(
+        &mut t.store,
+        &mut t.host,
+        Actor::Owner,
+        provide_only(),
+        1000,
+    )
+    .unwrap();
     let pending =
         registry::register(&mut t.store, &mut t.host, &broad, manifest("allowed/name")).unwrap();
     assert_eq!(pending.status, ProviderStatus::Pending);
     app::change_grants(
         &mut t.store,
         t.host.now,
-        &t.admin,
+        Actor::Owner,
         broad_app,
         Grants {
             provide: true,
@@ -583,11 +595,17 @@ fn manual_registration_and_approval_respect_provide_names() {
     )
     .unwrap();
     assert!(matches!(
-        registry::approve(&mut t.store, &mut t.host, &t.admin, pending.provider, false),
+        registry::approve(
+            &mut t.store,
+            &mut t.host,
+            Actor::Owner,
+            pending.provider,
+            false
+        ),
         Err(Error::InterpreterNotApproved)
     ));
     assert_eq!(
-        registry::describe(&mut t.store, &t.admin, t.host.now, approved.provider)
+        registry::describe(&mut t.store, Actor::Owner, t.host.now, approved.provider)
             .unwrap()
             .app,
         allowed_app
@@ -609,7 +627,7 @@ fn stream_prepare_accounts_exact_content_bytes_and_reports_limits() {
     registry::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin.clone(),
+        Actor::Owner,
         registration.provider,
         false,
     )
@@ -679,7 +697,7 @@ fn call_rejects_content_that_lost_its_current_read_visibility() {
     registry::approve(
         &mut t.store,
         &mut t.host,
-        &t.admin.clone(),
+        Actor::Owner,
         registration.provider,
         false,
     )
@@ -693,7 +711,7 @@ fn call_rejects_content_that_lost_its_current_read_visibility() {
     app::save(
         &mut t.store,
         &mut t.host,
-        &t.admin.clone(),
+        t.admin.clone(),
         &SaveRequest {
             request_id: RequestId([3; 32]),
             content_id: content,

@@ -19,7 +19,6 @@ pub const ADMIN_SECRET_FILE: &str = "admin.secret";
 pub const CERTIFICATE_FILE: &str = "certificate.der";
 pub const PRIVATE_KEY_FILE: &str = "private-key.der";
 pub const IROH_SECRET_FILE: &str = "iroh.secret";
-pub const OAUTH_IDENTITY_FILE: &str = "oauth-identity.json";
 pub const MAX_CONFIG_BYTES: usize = 4096;
 pub const MAX_SECRET_BYTES: usize = 65536;
 
@@ -34,9 +33,6 @@ pub struct NodeConfig {
     pub cluster_id: String,
     pub node_id: String,
     pub log_epoch: String,
-    pub app_listen: SocketAddr,
-    #[serde(default)]
-    pub oauth_listen: Option<SocketAddr>,
     pub peer_listen: SocketAddr,
     pub sync_seconds: u64,
     #[serde(default)]
@@ -56,8 +52,6 @@ impl NodeConfig {
             cluster_id: harmion_protocol::hex(&cluster.0),
             node_id: harmion_protocol::hex(&node.0),
             log_epoch: harmion_protocol::hex(&epoch.0),
-            app_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            oauth_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             peer_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             sync_seconds: 30,
             use_iroh: true,
@@ -81,17 +75,8 @@ impl NodeConfig {
     /// Rejects listener and transport combinations that would expose the App
     /// API beyond loopback or make peer sync ambiguous.
     pub fn validate(&self) -> Result<()> {
-        if !self.app_listen.ip().is_loopback()
-            || self.peer_listen.ip().is_unspecified()
-            || self.sync_seconds > 3600
-        {
+        if self.peer_listen.ip().is_unspecified() || self.sync_seconds > 3600 {
             return Err(Error::InvalidListenerConfig);
-        }
-        if self
-            .oauth_listen
-            .is_some_and(|address| address.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST))
-        {
-            return Err(Error::InvalidOAuthListener);
         }
         if self.use_iroh
             && !self.public_lookup
@@ -104,12 +89,6 @@ impl NodeConfig {
 
     /// Applies host overrides before validation. `None` keeps the saved value.
     pub fn apply(&mut self, overrides: &ConfigOverrides) {
-        if let Some(address) = overrides.app_listen {
-            self.app_listen = address;
-        }
-        if let Some(address) = overrides.oauth_listen {
-            self.oauth_listen = address;
-        }
         if let Some(address) = overrides.peer_listen {
             self.peer_listen = address;
         }
@@ -135,8 +114,6 @@ impl NodeConfig {
 /// its own: the resolved configuration is written back to `node.json`.
 #[derive(Clone, Debug, Default)]
 pub struct ConfigOverrides {
-    pub app_listen: Option<SocketAddr>,
-    pub oauth_listen: Option<Option<SocketAddr>>,
     pub peer_listen: Option<SocketAddr>,
     pub sync_seconds: Option<u64>,
     pub use_iroh: Option<bool>,
@@ -165,13 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_reachable_app_api_and_wildcard_peer() {
-        let mut value = config();
-        value.app_listen = "0.0.0.0:8080".parse().unwrap();
-        assert!(matches!(
-            value.validate(),
-            Err(Error::InvalidListenerConfig)
-        ));
+    fn rejects_wildcard_peer() {
         let mut value = config();
         value.peer_listen = "0.0.0.0:0".parse().unwrap();
         assert!(matches!(
@@ -185,13 +156,11 @@ mod tests {
         let mut config = config();
         let overrides = ConfigOverrides {
             sync_seconds: Some(0),
-            oauth_listen: Some(None),
             ..ConfigOverrides::default()
         };
         config.apply(&overrides);
         assert_eq!(config.sync_seconds, 0);
-        assert_eq!(config.oauth_listen, None);
-        assert_eq!(config.app_listen, SocketAddr::from(([127, 0, 0, 1], 0)));
+        assert_eq!(config.peer_listen, SocketAddr::from(([127, 0, 0, 1], 0)));
     }
 
     #[test]

@@ -22,7 +22,7 @@ use harmion_client::protocol::{
     domain::ContentId, domain::Field, domain::Number, domain::Value, hex, query::Condition,
     search::SearchField, unhex,
 };
-use harmion_client::{Client, Error as ClientError, OAuthTokenClient, random_id};
+use harmion_client::{Client, Error as ClientError, random_id};
 use serde_json::Value as Json;
 use serde_json::json;
 
@@ -34,7 +34,6 @@ pub struct NodeAdapter {
     dir: PathBuf,
     info: ConnectionInfo,
     credentials: Credentials,
-    oauth_root: Option<Vec<u8>>,
     client: Client,
     runtime: std::sync::Arc<tokio::runtime::Runtime>,
 }
@@ -61,7 +60,6 @@ impl NodeAdapter {
             dir,
             info,
             credentials,
-            oauth_root: None,
             client,
             runtime: std::sync::Arc::new(runtime),
         };
@@ -417,38 +415,21 @@ impl NodeAdapter {
         }
     }
 
-    fn oauth_root(&mut self) -> RpcResult<Vec<u8>> {
-        if self.oauth_root.is_none() {
-            self.oauth_root = Some(
-                auth::load_oauth_root(&self.dir).map_err(|message| RpcError::new(503, message))?,
-            );
-        }
-        Ok(self.oauth_root.clone().unwrap_or_default())
-    }
-
     /// Refresh and persist the rotated token pair before rebuilding the client.
     /// The refresh token changes on every successful use, so a failure to write
     /// the new credentials is fatal for this process.
     fn refresh_credentials(&mut self) -> RpcResult<()> {
-        let origin = self.credentials.oauth_origin.clone().ok_or_else(|| {
-            RpcError::new(
-                401,
-                format!(
-                    "this node has no OAuth origin; enable `--oauth-listen` and run `wiki-server connect --node {}`",
-                    self.dir.display()
-                ),
-            )
-        })?;
-        let root = self.oauth_root()?;
-        let oauth = OAuthTokenClient::new(&origin, &root).map_err(|error| {
-            RpcError::new(
-                503,
-                format!("cannot configure the node OAuth client: {error}"),
-            )
+        let info =
+            auth::connection_info(&self.dir).map_err(|message| RpcError::new(503, message))?;
+        let token_client = Client::anonymous(info).map_err(|error| {
+            RpcError::new(503, format!("cannot open the node token endpoint: {error}"))
         })?;
         let tokens = self
             .runtime
-            .block_on(oauth.refresh(&self.credentials.client_id, &self.credentials.refresh_token))
+            .block_on(
+                token_client
+                    .token_refresh(&self.credentials.client_id, &self.credentials.refresh_token),
+            )
             .map_err(|error| {
                 let message = auth::refresh_failure_message(&self.dir, &error);
                 let code = if matches!(

@@ -1,15 +1,14 @@
 # native 複数ノード同期の実行
 
-状態: 手順 / 対象: native（harmiond・harmion・harmion-admin）
+状態: 手順（管理 Web・ブラウザ OAuth 部分は歴史的記録。現行は node-management.md）/ 対象: native（harmiond・harmion CLI/TUI）
 最終更新: 2026-12-19
-正となる実装: [apps/daemon](../../apps/daemon)、[apps/cli](../../apps/cli)、[apps/admin](../../apps/admin)
+正となる実装: [apps/daemon](../../apps/daemon)、[apps/cli](../../apps/cli)
 
 Unix用のnative管理CLIで、署名付き参加・退役・却下証明をノード間で伝播する。Query/Subscribeと、任意で有効化するブラウザOAuthを提供する。Interpreterはnativeで登録・承認・Provider WebSocket・呼び出し仲介を実装する。Worker/DOはローカルworkerdで実装・検証し、2026-11-26にhub.satler.devへ初回デプロイ済み。CLIは所有者限定ファイルから接続先と管理資格情報を読み、証明書を固定したloopback HTTPSで操作する。
 
 ## 起動と参加
 
 ```sh
-npm ci --prefix apps/admin/ui
 cargo build --workspace
 target/debug/harmiond init ./node-a
 ```
@@ -89,51 +88,22 @@ daemon停止中にreplay clockをリセットする。保存データとmembersh
 harmiond reset-peer-v2 ./node-a
 ```
 
-## OAuth
+## OAuth・アプリ接続（現行）
 
-新規ノードはOAuthが既定で有効になる。`init` が `oauth-identity.json` を生成し、
-`node.json` の `oauth_listen` を `127.0.0.1:0` にする。初回起動後の実ポートは
-`node.json` に保存され、再起動しても維持される。既存ノードでは次のどちらかで有効化する。
+ブラウザ OAuth、ローカル OAuth origin/CA、`oauth-provision`、`oauth-register`、`oauth-consent`、管理 Web アプリ（`harmion-admin run`）は [ノード管理の再設計](../core/node-management.md) により廃止した。現行のローカルアプリ接続は、アプリがネイティブの App API（HTTP over UDS）へ `connect-start` を送り、所有者が `harmion tui` または管理 CLI（`harmion connect-list` / `connect-approve`）で承認し、アプリが `connect-status` → `connect-complete` → `POST /app/v1/oauth-token` で token を得る流れである。詳細は [App API の契約](../core/app-api.md) と [node-management.md](../core/node-management.md) を参照する。
 
-```sh
-target/debug/harmiond oauth-provision ./node-a > node-a-oauth-root.pem
-target/debug/harmiond run ./node-a --oauth-listen 127.0.0.1:0
-```
+Android SDK アプリだけは別UID制約のため、Binder FD ブリッジ実装まで証明書固定の loopback HTTPS データプレーンを保持する。Android の管理操作は in-process JNI 経由で所有者管理プレーンを使う。
 
-`oauth-provision` は既にCAがあれば再生成せず、そのPEMを出力する。CAを更新する
-ときだけ `--replace` を付ける。標準出力の `oauth_origin` にHTTPS originが表示される。
-公開CAを再取得するには `harmiond oauth-root ./node-a` を使う。サーバーの秘密鍵を
-含む `oauth-identity.json` はノードディレクトリー内に保管する。OAuthを止めるには
-`run DIR --oauth-listen off` を使う。
-
-認可の前に、所有者が生成した `node-a-oauth-root.pem` を、使うブラウザのWebサイト用CAとしてインポートする。Firefoxでは設定の「プライバシーとセキュリティ」から「証明書を表示」 → 「認証局証明書」 → 「インポート」と進み、Webサイトの識別を信頼する。ブラウザがOSの証明書ストアを使う環境では、利用ユーザーの信頼ストアを使う。token endpointを呼ぶアプリにも同じPEMを設定する。App APIにはSDKの証明書固定接続を使う。
+管理 CLI/TUI の例:
 
 ```sh
-target/debug/harmion --node ./node-a oauth-register "My app" http://127.0.0.1/callback
-target/debug/harmion --node ./node-a oauth-consent REQUEST_ID
-```
-
-アプリは登録時に返された認可URLを [App APIのOAuth契約](../core/app-api.md#6-oauthとローカル構成) に沿って開く。2つ目のコマンドは、所有者がブラウザに表示された要求IDを確認して実行する。表示されたリンクは所有者が承認または拒否のためにそのブラウザで開く。Rust SDKでのApp API接続には、ノードディレクトリーとaccess tokenを `Client::from_directory_with_token` に渡す。
-
-### 統合接続（推奨）
-
-初回接続は個別のOAuth登録・同意とProvider承認を分けず、1回の所有者承認にまとめられる。アプリは`connect-start`（App APIは証明書固定、WebはOAuth originの`/connect/start`）へ、アプリ名・loopback callback・PKCE challenge・state・grant・任意のProvider manifestを送る。応答の`connection_id`と`request_secret`を保持し、`verification_url`があればWebアプリのポップアップで開く。
-
-所有者は管理UI（`harmion-admin run`）の「接続」画面に現れる要求を確認し、承認または拒否する。承認するとアプリのgrant、OAuthクライアント、Provider登録が同じtransactionで確定する。`provide_names`に含まれるProvider名は追加承認なしでapprovedになる。同名Providerの置換は画面で明示的に選ぶ。
-
-アプリは`connect-status`をポーリングし、`approved`後に`connect-complete`へsecretとPKCE verifierを送る。応答にはaccess token、refresh token、Providerの`ticket`と`websocket_url`が含まれる。ticketを失った場合はOAuth originの`/connect/ticket`へaccess tokenと`{"provider_id":"hex"}`を送ると再発行できる（30秒・単回・アプリごと8件）。Webアプリのヘルパーページは`window.opener.postMessage`で承認だけを通知し、secretやトークンは渡さない。完了は単回なので、応答を失ったら要求を作り直す。`connection.json`の`oauth_origin`はOAuth originが有効なときだけ入る。
-
-CLIでは保留要求の確認と承認ができる。
-
-```sh
+harmion --node ./node-a tui
 harmion --node ./node-a connect-list
 harmion --node ./node-a connect-approve CONNECTION_ID
 harmion --node ./node-a connect-approve CONNECTION_ID --deny
 ```
 
-`--replace`はCLIでは未提供。置換が必要な場合は管理UIで明示する。
-
-証明書の有効期間は発行から1年。期限前にノードを停止し、`harmiond oauth-provision ./node-a --replace > node-a-oauth-root.pem` で入れ替える。新しいPEMをブラウザとアプリに登録し、古いCAを信頼ストアから削除する。OAuthの待受けを停止するには `run DIR --oauth-listen off` を使う。発行済み資格情報はApp APIの `change-grants` で失効できる。
+初回の所有者登録は daemon 停止中のホストで `harmiond owner-enroll --ssh-key PATH` を実行する。以降の R2 操作は管理プレーン/TUI の確認と所有者 SSH 署名で行う。
 
 ## 作成・取得・再送
 
@@ -257,52 +227,13 @@ FIDO2の`sk-ssh-ed25519@openssh.com`、PIVカード、`ssh-add -c`を使うと�
 harmion node list                 # main などの初期化済みノード名
 harmion --node main identity      # 名前で指定
 harmion identity                  # --node 省略時は main
-harmion-admin run main            # 管理 UI も名前で指定
 ```
 
-`HARMION_NODE_ROOT` を設定すると名前の探索 root を変更できる。管理 UI の状態
-directory はノードとは別で、既定は `~/.local/share/harmion/admin-ui`。
+`HARMION_NODE_ROOT` を設定すると名前の探索 root を変更できる。
 
-## 管理 Web アプリ
+## 管理 Web アプリ（廃止済み）
 
-フロントエンドは Svelte・TypeScript・Vite で構成する。開発時は Node.js 22.12以降または24系と npm を使い、初回に `npm ci --prefix apps/admin/ui` を実行する。Cargo が UI をビルドして管理アプリの実行ファイルに同梱する。利用時には Node.js プロセスは不要。型チェックは `npm --prefix apps/admin/ui run check` で実行できる。
-
-UI を更新した後は `cargo build --workspace` を実行し、起動中のノードと管理アプリを停止して再起動する。既存のノード・管理アプリの状態ディレクトリを指定する。
-
-`harmiond` を起動した状態で、管理アプリ専用の CA を一度発行する。管理アプリの秘密鍵は新しい所有者専用ディレクトリに格納される。
-
-```sh
-target/debug/harmion-admin provision > harmion-admin-root.pem
-target/debug/harmion-admin run ./node-a
-```
-
-root は10年、leaf は1年有効。leaf の残りが30日を切ると `run` が root 鍵で leaf を再署名し、同じ root のまま更新する（ブラウザの信頼をやり直さない）。root 鍵を持たない古い状態ディレクトリは自動更新できないため、leaf の期限が切れる前に `provision` し直し、root を再信頼する。同じ仕組みは `harmiond` の OAuth 用 TLS 証明書にもある。
-
-ログは stderr に tracing 形式で出る。既定は `harmion_admin=info` で、詳細は
-`RUST_LOG=harmion_admin=debug harmion-admin run ...` で確認できる。stdout は
-起動URLのJSONだけなので、ログと混ざらない。
-
-ブラウザに `harmion-admin-root.pem` を Web サイト用 CA として登録し、端末に表示された単回リンクを開く。リンクは2分、セッションはアイドル10分・絶対30分有効。R2（権限・信頼・データ持ち出しの変更）は既定で起動端末の `y` 承認が必要で、`--approval=stdio`は監督下の自動化専用。ブラウザセッションの窃取だけではR2を完結できないようにするための確認なので、日常の接続承認でも端末へ切り替える必要がある。この確認を意図的に外す場合は `--approval=session` を使う。端末確認なしでブラウザの確認だけになるため、単独利用の端末でだけ選ぶ。再読込後は、新しいセッションを作るために管理アプリを再起動する。状態 directory は既定で `~/.local/share/harmion/admin-ui`。別の場所を使う場合は
-`--ui-dir DIR` を付ける。特定の Content を開く場合は `run` の node の後ろに
-Content ID を指定する。所有者鍵は `--owner-key`、`HARMION_OWNER_SSH_KEY`、
-ssh-agent（`SSH_AUTH_SOCK` または `~/.ssh/config` の `IdentityAgent`）の順に自動検出する。公開 CA は `harmion-admin root` で再取得できる。OAuth の認可画面を開く場合は、[ノードの OAuth 専用 CA](#oauthを有効にする) も登録する。
-
-画面はダークテーマを標準とし、概要・承認・ノード・アプリ・Content・Export に分ける。Content 画面で本文と属性を読み、競合を比較・編集・選択する。画面の切替中も編集内容と保存の再試行要求を保持する。ノードの管理資格情報は管理アプリのプロセスが使用する。 [管理 Web アプリの契約](../core/requirements.md#64-ローカル管理-web-アプリ)
-
-概要にはローカルの Content 数、受理更新数、レコードのバイト数、有効なアプリ登録数を表示する。「最新の状態に更新」で再取得する。参加状態の Active は到達可能性の表示とは分け、手動同期の結果に送受信件数と実行時刻を表示する。
-
-Peer 画面では自身の接続情報を QR と接続コードで共有できる。相手の管理画面でカメラ・QR画像・貼り付けのいずれかで読み込み、操作・Cluster ID・Node ID・署名公開鍵を確認して承認する。QR は拡大表示と画像保存ができ、読み取れない場合は接続コードをコピーして貼り付ける。読み取りでは参加状態は変化しない。確認は2分有効で1回限り。相手と同じ Cluster ID で初期化し、既存ノードで相手の参加を承認した後、新ノード側で「このノードを相手のクラスタに参加させる」を行う。登録情報が QR の容量を超える場合は接続コードをコピーする。
-
-アプリ画面は1行の要求コードを受け取る。OAuth の認可画面に表示された `harmion-auth:v1:REQUEST_ID` を貼り付けると、ノードに保存されたアプリ名・コールバック・要求権限を表示する。その後に準備した認可画面で許可または拒否する。初回のアプリ登録には `harmion-app:v1:BASE64URL` を使う。`BASE64URL` は `{"name":"My app","redirect_uri":"http://127.0.0.1/callback"}` の UTF-8 JSON をパディングなしで符号化した値。登録結果の client ID と endpoint を含む1行の JSON を要求元へコピーする。
-
-CLI で本文の共通祖先とマージ案を取得する場合は、`inspect` の管理トークンと、表示された本文候補の版 ID を2つ指定する。
-
-```sh
-target/debug/harmion --node ./node-a merge-base CONTENT_ID TOKEN LEFT_VERSION RIGHT_VERSION
-target/debug/harmion --node ./node-a merge-plan CONTENT_ID TOKEN LEFT_VERSION RIGHT_VERSION
-```
-
-共通の本文版が複数なら候補 ID が返る。利用する版 ID を最後の引数に指定できる。案を確認した後、既存の `resolve` で保存する。属性・kind を CLI から選択するには `select CONTENT_ID TOKEN SELECTIONS_JSON REQUEST_FILE` を使う。`SELECTIONS_JSON` は `field`・`version`・`replaces` のオブジェクトを並べた配列。例は [App API の競合解決](../core/app-api.md#競合候補の選択と本文の三者マージ) を参照。
+`harmion-admin` / `apps/admin` と管理 Web UI は削除した。管理は `harmion tui` と管理 CLI（同じ管理プレーン、ローカルは UDS、遠隔は SSH stdio ブリッジ）に一本化する。旧管理画面の仕様は [node-management.md](../core/node-management.md) と [ops/admin.md](admin.md) の歴史的記録に残す。
 
 ## 古いノードバックアップからの復元
 
@@ -329,7 +260,7 @@ Interpreterはノード内の登録・承認・呼び出し仲介だけを行い
 1. Providerアプリは`provide`（と任意の`provide_names`）、呼び出し元アプリは`call`（と必要な`read`）を持つよう、所有者が`issue-app`または`change-grants`で付与する。`provide_names`は許可するProvider名だけを列挙し、空なら全名前を許可する。
 2. Providerアプリは`POST /app/v1/interpreter-register`へmanifestを送る。grantが名前を事前許可していれば`approved`、そうでなければ`pending`。
 3. 所有者が`harmion --node NODE_DIR interpreter-list`で確認し、必要なら`harmion --node NODE_DIR interpreter-approve PROVIDER_ID`で承認する。同名の承認済みProviderを置き換えるときだけ`--replace`を付ける。統合接続では手順1〜3が管理UIの「接続」承認にまとまる。
-4. ProviderはRust SDKの`ProviderClient::connect`で`/provider/v1/connect`へ接続し、`next()`で`interpreter.invoke`を受けて`succeed`/`fail`を返す。`next()`が`Closed`を返した後は`reconnect`または`reconnect_with_retry`で再接続できる。ノードは20秒ごとにPingを送る。ブラウザProviderは`interpreter-ticket`または統合接続完了応答の`websocket_url`へticket付きで接続する。
+4. ProviderはRust SDKの`ProviderClient::connect`で`/provider/v1/connect`へ接続し、`next()`で`interpreter.invoke`を受けて`succeed`/`fail`を返す。`next()`が`Closed`を返した後は`reconnect`または`reconnect_with_retry`で再接続できる。ノードは20秒ごとにPingを送る。ブラウザProvider用の`interpreter-ticket`/OAuth originは廃止した。
 5. 呼び出し元は`interpreter-call`へ、Provider名・明示入力・`get`/`query`で得たContent IDと編集トークン・timeoutを渡す。CLIでは次の形。
 
 ```sh

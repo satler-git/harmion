@@ -1,5 +1,7 @@
 # Harmion for Android — 設計・実装状態
 
+実装状況（2026-12-23）: 管理プレーンは UDS/SSH と CLI/TUI、App API は HTTP over UDS に移行済み。管理 Web・ブラウザ OAuth・loopback TLS/CA は削除し、Android の管理は in-process JNI、Android SDK データプレーンのみ別UID制約のため pinned loopback HTTPS を暫定維持する。以下の旧管理画面・ブラウザ OAuth・`manage_apps` の記述は設計時の歴史的記録。[node-management.md](../../core/node-management.md) を正とする。
+
 状態: 実装済み / 対象: Harmion for Android（ノードアプリ・SDK・Android 統合）
 最終更新: 2026-12-19
 正となる実装: [android/app](../../../android/app)、[android/sdk](../../../android/sdk)、[crates/android](../../../crates/android)、[crates/runtime](../../../crates/runtime)、[crates/client-ffi](../../../crates/client-ffi)
@@ -248,6 +250,8 @@ AIDL `IHarmionNodeService`:
 
 ## 9. 所有者認証
 所有者承認は、Androidでも`ssh-keygen`なしで完結する。
+
+> 2026-12-23: Android の管理画面は App API と admin credential ではなく、in-process の所有者管理プレーンへ移す（[ノード管理の再設計](../../core/node-management.md)）。以下の所有者鍵の保持と SSHSIG 署名は維持する。
 - 検証: `crates/node/src/sshsig.rs` がOpenSSHのSSHSIGを内製検証する。
   - Ed25519とECDSA P-256（uncompressed SEC1点、r/s mpint）に対応。
   - namespaceは`harmion-owner`固定、hashはSHA-256/SHA-512、SSHSIG構造の
@@ -417,7 +421,7 @@ JNI実装上の注意（実測）: `JString` を `JavaVM` シングルトン経�
 両cdylibを同一JVMにロードしても動作する（`owner-smoke.sh`で確認）。
 
 エミュレータ検証（API 36 x86_64）:
-- 初回作成→ホーム、同期ポリシー（充電待ちで停止）、所有者enroll（指紋）→enforce有効。
+- 初回作成→ホーム、同期ポリシー（充電待ちで停止）、所有者enroll（指紋）→enforce有効。管理操作は in-process JNI の管理プレーン経由で呼ぶ（旧App APIのadmin credential管理経路は削除）。SDKアプリのデータプレーンは別UID制約のためpinned loopback HTTPSを暫定維持する。
 - 常時稼働ON→FGS通知「稼働中・ピア0台」、HOME後もプロセス継続。
 - アプリ一覧（`apps`）→ grant管理シート→90日延長（owner承認）→期限更新を確認。
 - 回復コード再登録→新コード発行・新fingerprint・enforce有効を確認。

@@ -88,8 +88,10 @@ impl From<GrantSpec> for Grants {
             call: spec.call,
             provide: spec.provide,
             provide_names: spec.provide_names.into_iter().collect(),
-            manage_apps: spec.manage_apps,
-            manage_nodes: spec.manage_nodes,
+            // Management operations are not app grants; only the owner
+            // management plane carries these internal flags.
+            manage_apps: false,
+            manage_nodes: false,
         }
     }
 }
@@ -108,8 +110,6 @@ impl From<Grants> for GrantSpec {
             call: grants.call,
             provide: grants.provide,
             provide_names: grants.provide_names.into_iter().collect(),
-            manage_apps: grants.manage_apps,
-            manage_nodes: grants.manage_nodes,
         }
     }
 }
@@ -118,6 +118,31 @@ impl From<Grants> for GrantSpec {
 /// Redacted Debug prevents accidental inclusion in diagnostic messages.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credential([u8; 32]);
+
+/// Who is making the request: an app credential authenticated by the App API,
+/// or the owner acting through the OS/SSH-authenticated management channel.
+/// The owner variant is never constructed from request data.
+#[derive(Clone)]
+pub enum Actor {
+    App(Credential),
+    Owner,
+}
+
+impl From<&Credential> for Actor {
+    fn from(credential: &Credential) -> Self {
+        Self::App(credential.clone())
+    }
+}
+
+impl From<Credential> for Actor {
+    fn from(credential: Credential) -> Self {
+        Self::App(credential)
+    }
+}
+
+/// The internal id recorded for management-plane requests. Owner receipts and
+/// tokens are keyed here; no app row uses this id.
+pub const OWNER_APP_ID: AppId = AppId([0; 32]);
 impl Credential {
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
@@ -151,13 +176,29 @@ pub struct App {
 /// Constructed only by authentication inside the same transaction as the use case.
 pub(crate) struct Principal {
     pub app: App,
+    /// True only for the owner management channel.
+    pub owner: bool,
 }
+
+fn owner_principal() -> Principal {
+    Principal {
+        app: App {
+            id: OWNER_APP_ID,
+            verifier: [0; 32],
+            expires_at: i64::MAX,
+            revoked: false,
+            grants: Grants::administrator(),
+        },
+        owner: true,
+    }
+}
+
 pub(crate) fn authenticate(
     tx: &mut dyn Transaction,
-    credential: &Credential,
+    actor: impl Into<Actor>,
     now: i64,
 ) -> Result<Principal, Error> {
-    authenticate_with_expiry(tx, credential, now).map(|(principal, _)| principal)
+    authenticate_with_expiry(tx, actor, now).map(|(principal, _)| principal)
 }
 
 /// Authenticate and report when the presented credential itself expires.
@@ -165,9 +206,27 @@ pub(crate) fn authenticate(
 /// end at their own (shorter) deadline.
 pub(crate) fn authenticate_with_expiry(
     tx: &mut dyn Transaction,
-    credential: &Credential,
+    actor: impl Into<Actor>,
     now: i64,
 ) -> Result<(Principal, i64), Error> {
+    let credential = match actor.into() {
+        Actor::Owner => {
+            // Owner-scoped receipts and sessions reference `apps(app_id)`;
+            // keep a revoked placeholder row for the reserved owner id. Its
+            // verifier is all zeroes and it can never authenticate as an app.
+            if tx.app_by_id(OWNER_APP_ID)?.is_none() {
+                tx.insert_app(&App {
+                    id: OWNER_APP_ID,
+                    verifier: [0; 32],
+                    expires_at: i64::MAX,
+                    revoked: true,
+                    grants: Grants::administrator(),
+                })?;
+            }
+            return Ok((owner_principal(), i64::MAX));
+        }
+        Actor::App(credential) => credential,
+    };
     let verifier = credential.verifier();
     let (app, expires_at) = match tx.app_by_verifier(verifier)? {
         Some(app) => {
@@ -190,12 +249,12 @@ pub(crate) fn authenticate_with_expiry(
     if app.revoked || now >= app.expires_at {
         return Err(Error::Unauthenticated);
     }
-    Ok((Principal { app }, expires_at))
+    Ok((Principal { app, owner: false }, expires_at))
 }
 
 pub fn permissions(
     store: &mut impl crate::storage::Store,
-    credential: &Credential,
+    credential: impl Into<Actor>,
     now: i64,
 ) -> Result<Grants, Error> {
     store.transaction(|tx| Ok(authenticate(tx, credential, now)?.app.grants))

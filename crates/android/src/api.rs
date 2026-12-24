@@ -54,7 +54,6 @@ fn error_code(error: &harmion_runtime::Error) -> &'static str {
     match error {
         E::UnsupportedConfig(_) => "unsupported_config",
         E::InvalidListenerConfig => "invalid_listener",
-        E::InvalidOAuthListener => "invalid_oauth_listener",
         E::MissingRelay => "missing_relay",
         E::InvalidKeyLength(_) => "invalid_key",
         E::SnapshotDirectory => "snapshot_directory",
@@ -92,12 +91,7 @@ struct HostOptions {
     #[serde(default)]
     relay_urls: Option<Vec<String>>,
     #[serde(default)]
-    app_listen: Option<String>,
-    #[serde(default)]
     peer_listen: Option<String>,
-    /// `"off"` disables the browser OAuth listener; absent keeps the saved value.
-    #[serde(default)]
-    oauth_listen: Option<String>,
     /// Additional DER trust anchors (hex) for signed-HTTPS peers.
     #[serde(default)]
     signed_https_roots: Option<Vec<String>>,
@@ -127,26 +121,12 @@ fn address(text: &str, field: &str) -> Result<Option<std::net::SocketAddr>, Stri
     }
 }
 
-/// `None` means "keep the saved value"; `Some(None)` means "disable".
-fn oauth_override(value: &Option<String>) -> Result<Option<Option<std::net::SocketAddr>>, String> {
-    match value.as_deref() {
-        None => Ok(None),
-        Some("off") => Ok(Some(None)),
-        Some(text) => Ok(Some(address(text, "oauth_listen")?)),
-    }
-}
-
 fn overrides(options: &HostOptions) -> Result<ConfigOverrides, String> {
     Ok(ConfigOverrides {
-        app_listen: match &options.app_listen {
-            Some(text) => address(text, "app_listen")?,
-            None => None,
-        },
         peer_listen: match &options.peer_listen {
             Some(text) => address(text, "peer_listen")?,
             None => None,
         },
-        oauth_listen: oauth_override(&options.oauth_listen)?,
         sync_seconds: options.sync_seconds,
         use_iroh: options.use_iroh,
         public_lookup: options.public_lookup,
@@ -184,25 +164,16 @@ pub fn initialize(root: &str, options: &str) -> String {
         Ok(overrides) => overrides,
         Err(message) => return error_reply("invalid_options", message),
     };
-    let app_listen = overrides
-        .app_listen
-        .unwrap_or_else(|| "127.0.0.1:0".parse().expect("literal address"));
     let peer_listen = overrides
         .peer_listen
         .unwrap_or_else(|| "127.0.0.1:0".parse().expect("literal address"));
-    let oauth_listen = match overrides.oauth_listen {
-        None => Some("127.0.0.1:0".parse().expect("literal address")),
-        Some(address) => address,
-    };
     let init = InitializeOptions {
         cluster_id: options.cluster_id.clone(),
         use_iroh: options.use_iroh.unwrap_or(true),
         sync_seconds: options.sync_seconds.unwrap_or(30),
         relay_urls: options.relay_urls.clone(),
         public_lookup: options.public_lookup.unwrap_or(true),
-        app_listen,
         peer_listen,
-        oauth_listen,
     };
     match node_initialize(root, &init) {
         Ok(initialized) => ok(json!({
@@ -277,6 +248,9 @@ pub fn start(root: &str, options: &str) -> String {
     let node = match tokio.block_on(NodeRuntime::start(
         root,
         RuntimeOptions {
+            management_socket: None,
+            app_socket: None,
+            app_tls_listen: Some("127.0.0.1:0".parse().expect("literal address")),
             overrides,
             signed_https_roots,
             sync_gate: None,
@@ -287,9 +261,8 @@ pub fn start(root: &str, options: &str) -> String {
         Err(failure) => return failure_reply(&failure),
     };
     let ready = json!({
-        "app_endpoint": node.ready().app_endpoint,
+        "app_socket": node.ready().app_socket,
         "peer": node.ready().peer,
-        "oauth_origin": node.ready().oauth_origin,
     });
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     RUNTIMES
@@ -459,19 +432,49 @@ pub fn gate_is_policy(handle: u64) -> Result<(), String> {
     with_runtime(handle, |_| Ok(()))
 }
 
-/// Browser OAuth trust root (hex DER). The bound service hands this to client
-/// apps so they can pin the OAuth origin for refresh-token exchange.
-pub fn oauth_root(root: &str) -> String {
-    if !is_initialized(root) {
-        return error_reply("not_initialized", "node directory is not initialized");
-    }
-    let directory = match storage::open_node(root) {
-        Ok(directory) => directory,
-        Err(failure) => return failure_reply(&failure),
+/// Runs one management-plane operation in-process. `signature` is an armored
+/// SSHSIG over the node's challenge statement when owner approval is enforced.
+pub fn manage(
+    handle: u64,
+    operation: &str,
+    body_hex: &str,
+    challenge_hex: &str,
+    signature: &str,
+) -> String {
+    let body = match unhex_bytes(body_hex, 16 * 1024 * 1024) {
+        Ok(body) => body,
+        Err(_) => return error_reply("invalid_body", "body must be hex"),
     };
-    match storage::oauth_tls(&directory) {
-        Ok((tls, _)) => ok(json!({"root": harmion_protocol::hex(&tls.root_der)})),
-        Err(failure) => failure_reply(&failure),
+    let challenge = if challenge_hex.trim().is_empty() {
+        None
+    } else {
+        match harmion_protocol::unhex::<32>(challenge_hex) {
+            Ok(challenge) => Some(challenge),
+            Err(_) => return error_reply("invalid_challenge", "challenge must be 32 hex bytes"),
+        }
+    };
+    let signature = if signature.is_empty() {
+        None
+    } else {
+        Some(signature.as_bytes().to_vec())
+    };
+    let runtime = RUNTIMES
+        .lock()
+        .expect("runtime registry")
+        .get(&handle)
+        .cloned();
+    let Some(runtime) = runtime else {
+        return error_reply("unknown_handle", format!("no runtime for handle {handle}"));
+    };
+    match runtime
+        .tokio
+        .block_on(runtime.node.manage(operation, body, challenge, signature))
+    {
+        Ok(value) => ok(json!({"response": value})),
+        Err(error) => {
+            let (code, _) = harmion_net_native::error_code(&error);
+            error_reply(&code, error.to_string())
+        }
     }
 }
 
@@ -511,7 +514,6 @@ mod tests {
             "use_iroh": false,
             "public_lookup": false,
             "sync_seconds": 0,
-            "oauth_listen": "off",
             "worker_threads": 1,
         })
         .to_string()
@@ -534,7 +536,7 @@ mod tests {
         assert_eq!(started["ok"], true, "{started}");
         let handle = started["handle"].as_u64().unwrap();
         assert!(
-            started["ready"]["app_endpoint"]
+            started["ready"]["app_socket"]
                 .as_str()
                 .unwrap()
                 .starts_with("127.0.0.1:")
@@ -619,7 +621,7 @@ mod tests {
         assert_eq!(
             parse(&start(
                 root,
-                r#"{"sync_seconds":0,"app_listen":"not-an-address"}"#
+                r#"{"sync_seconds":0,"peer_listen":"not-an-address"}"#
             ))["error"]["code"],
             "invalid_options"
         );
@@ -754,7 +756,6 @@ mod owner_tests {
             "use_iroh": false,
             "public_lookup": false,
             "sync_seconds": 0,
-            "oauth_listen": "off",
             "worker_threads": 1,
         })
         .to_string();

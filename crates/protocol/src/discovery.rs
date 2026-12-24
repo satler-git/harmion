@@ -33,17 +33,25 @@ pub enum PeerBinding {
     SignedHttps { origin: String },
 }
 
-/// Owner-protected discovery file. Credential is stored separately as raw bytes.
+/// Owner-protected discovery file for the local App API Unix socket.
+/// The app credential is stored separately as raw bytes or OAuth tokens.
+pub const CONNECTION_INFO_VERSION: u32 = 2;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionInfo {
     pub version: u32,
     pub cluster_id: String,
     pub node_id: String,
-    pub certificate: String,
-    pub endpoint: String,
+    /// Local Unix socket path reaching the node's App API (desktop/native).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth_origin: Option<String>,
+    pub socket: Option<String>,
+    /// Android SDK transport: loopback endpoint and pinned leaf certificate.
+    /// Cross-app file sockets are unavailable there, so the SDK keeps the
+    /// pinned loopback HTTPS data plane until a Binder FD bridge replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,10 +73,6 @@ pub struct GrantSpec {
     pub provide: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provide_names: Vec<String>,
-    #[serde(default)]
-    pub manage_apps: bool,
-    #[serde(default)]
-    pub manage_nodes: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,13 +89,6 @@ pub struct ChangeGrantsRequest {
     /// Optional new authorization deadline (unix micros). Omit to keep it.
     #[serde(default)]
     pub expires_at: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OAuthRegistration {
-    pub name: String,
-    pub redirect_uri: String,
 }
 
 pub fn hex(bytes: &[u8]) -> String {

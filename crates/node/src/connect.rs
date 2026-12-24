@@ -2,15 +2,14 @@
 //! optional Provider manifest together; the requesting app receives tokens and
 //! a Provider ticket after proving its one-time request secret and PKCE verifier.
 use crate::Error;
-use crate::access::{Credential, Grants, authenticate, validate_grants};
+use crate::access::{Grants, authenticate, validate_grants};
 use crate::application::Host;
 use crate::interpreter::registry;
 use crate::storage::{Store, Transaction};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use harmion_protocol::AppId;
 use harmion_protocol::connect::{
     CONNECTION_TTL_SECONDS, ConnectionId, ConnectionOffer, ConnectionStatus, ConnectionStatusView,
-    MAX_PENDING_CONNECTIONS, validate_offer,
+    MAX_PENDING_CONNECTIONS,
 };
 use harmion_protocol::interpreter::{ProviderId, ProviderRegistration, ProviderStatus};
 use sha2::{Digest, Sha256};
@@ -105,13 +104,14 @@ pub struct Approval {
 }
 pub struct Completion {
     pub app: AppId,
+    /// Single-use authorization code, exchanged at the local token endpoint.
+    pub code: [u8; 32],
     /// First Provider connection, retained for older clients.
     pub provider: Option<ProviderId>,
     pub provider_name: Option<String>,
     /// Every Provider registered by the approval, in offer order.
     pub providers: Vec<ProviderId>,
     pub provider_names: Vec<String>,
-    pub tokens: crate::oauth::Tokens,
 }
 
 pub fn start(
@@ -119,14 +119,9 @@ pub fn start(
     host: &mut impl Host,
     offer: ConnectionOffer,
 ) -> Result<Started, Error> {
-    validate_offer(&offer)?;
+    harmion_protocol::connect::validate_offer(&offer)?;
     let grants: Grants = offer.grants.clone().into();
     validate_grants(&grants)?;
-    let challenge: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(&offer.challenge)
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or(Error::InvalidRequest)?;
     let client = offer
         .client_id
         .as_deref()
@@ -145,10 +140,13 @@ pub fn start(
     let now = host.now_micros();
     store.transaction(|tx| {
         expire_requests(tx, now)?;
+        if let Some(client) = client {
+            let existing = tx.oauth_client(client)?.ok_or(Error::InvalidRequest)?;
+            if existing.name != offer.name {
+                return Err(Error::InvalidRequest);
+            }
+        }
         if tx.connection_request_count(now)? >= MAX_PENDING_CONNECTIONS {
-            // An unauthenticated caller must not be able to lock the owner out
-            // of the connect flow. Evict the oldest unapproved request; approved
-            // requests stay because the owner may be completing them.
             let oldest = tx
                 .connection_requests()?
                 .into_iter()
@@ -163,11 +161,11 @@ pub fn start(
             id,
             secret_verifier: secret_verifier(secret),
             name: offer.name,
-            redirect: offer.redirect_uri,
-            web_origin: offer.web_origin,
+            redirect: String::new(),
+            web_origin: None,
             client,
-            challenge,
-            state: offer.state,
+            challenge: [0; 32],
+            state: String::new(),
             grants,
             provider_manifest,
             provider_replace: offer.provider_replace,
@@ -206,7 +204,6 @@ pub fn status(
             connection_id: harmion_protocol::connect::hex_connection_id(request.id),
             status: request.status.as_str(),
             name: request.name.clone(),
-            web_origin: request.web_origin.clone(),
             provider_name: provider_names.first().cloned(),
             provider_names,
             expires_at: request.expires_at.to_string(),
@@ -216,12 +213,13 @@ pub fn status(
 
 pub fn list(
     store: &mut impl Store,
-    owner: &Credential,
+    owner: impl Into<crate::access::Actor>,
     now: i64,
 ) -> Result<Vec<ConnectionRequest>, Error> {
+    let owner = owner.into();
     store.transaction(|tx| {
         let principal = authenticate(tx, owner, now)?;
-        if !principal.app.grants.manage_apps {
+        if !principal.owner {
             return Err(Error::Forbidden);
         }
         expire_requests(tx, now)?;
@@ -240,7 +238,7 @@ pub fn list(
 pub fn approve(
     store: &mut impl Store,
     host: &mut impl Host,
-    owner: &Credential,
+    owner: impl Into<crate::access::Actor>,
     id: ConnectionId,
     allow: bool,
     replace: bool,
@@ -253,9 +251,10 @@ pub fn approve(
             return Err(Error::InvalidRequest);
         }
     }
+    let owner = owner.into();
     store.transaction(|tx| {
         let principal = authenticate(tx, owner, host.now_micros())?;
-        if !principal.app.grants.manage_apps {
+        if !principal.owner {
             return Err(Error::Forbidden);
         }
         let mut request = tx
@@ -292,17 +291,12 @@ pub fn approve(
         let client = match request.client {
             Some(client) => {
                 let existing = tx.oauth_client(client)?.ok_or(Error::InvalidRequest)?;
-                if existing.name != request.name || existing.redirect != request.redirect {
+                if existing.name != request.name {
                     return Err(Error::InvalidRequest);
                 }
                 existing
             }
-            None => crate::oauth::register_client_in_tx(
-                tx,
-                host,
-                request.name.clone(),
-                request.redirect.clone(),
-            )?,
+            None => crate::oauth::register_client_in_tx(tx, host, request.name.clone())?,
         };
         let mut app = tx.app_by_id(client.id)?.ok_or(Error::InvalidRequest)?;
         if app.revoked || now >= app.expires_at {
@@ -378,7 +372,6 @@ pub fn complete(
     host: &mut impl Host,
     id: ConnectionId,
     secret: [u8; 32],
-    verifier: &str,
 ) -> Result<Completion, Error> {
     store.transaction(|tx| {
         let mut request = load(tx, id, secret)?;
@@ -394,13 +387,8 @@ pub fn complete(
             ConnectionStatus::Completed => return Err(Error::ConnectionCompleted),
             ConnectionStatus::Expired => return Err(Error::ConnectionExpired),
         }
-        let expected = URL_SAFE_NO_PAD.encode(request.challenge);
-        let presented = crate::oauth::pkce_challenge(verifier)?;
-        if !bool::from(presented.as_bytes().ct_eq(expected.as_bytes())) {
-            return Err(Error::InvalidRequest);
-        }
         let app = request.app.ok_or(Error::CorruptLog)?;
-        let tokens = crate::oauth::issue_for_app_in_tx(tx, host, app)?;
+        let code = crate::oauth::issue_connection_code_in_tx(tx, host, app)?;
         request.status = ConnectionStatus::Completed;
         request.completed_at = Some(host.now_micros());
         tx.update_connection_request(&request)?;
@@ -408,11 +396,11 @@ pub fn complete(
         let provider_names = request.provider_names()?;
         Ok(Completion {
             app,
+            code,
             provider: provider_ids.first().copied(),
             provider_name: provider_names.first().cloned(),
             providers: provider_ids,
             provider_names,
-            tokens,
         })
     })
 }
@@ -483,8 +471,6 @@ mod tests {
                 call: true,
                 provide: true,
                 provide_names: vec!["wiki/backlinks".into(), "wiki/outline".into()],
-                manage_apps: false,
-                manage_nodes: false,
             }
             .into(),
             provider_manifest: manifest,

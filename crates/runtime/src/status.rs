@@ -39,10 +39,9 @@ pub struct RuntimeStatus {
     pub cluster_id: String,
     pub node_id: String,
     pub founder: bool,
-    /// Loopback address of the App HTTPS API.
-    pub app_endpoint: String,
+    /// Local App API Unix socket path.
+    pub app_socket: String,
     pub peer: harmion_protocol::PeerRegistration,
-    pub oauth_origin: Option<String>,
     /// Membership status of this node (`active`, `unconfirmed`, `retired`, `conflict`).
     pub membership: String,
     /// Number of peers with an approved membership record.

@@ -31,7 +31,13 @@ public class HarmionNative {
 
     public native String config(String root);
 
-    public native String oauthRoot(String root);
+    public native String manage(
+            long handle,
+            String operation,
+            String bodyHex,
+            String challengeHex,
+            String signature);
+
 
     public native String ownerPublicKey(String seedHex);
 

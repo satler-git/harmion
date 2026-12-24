@@ -390,7 +390,7 @@ fn card_view(card: &Card, on_click: &CardClick) -> Div {
         // `IMAGE_MIN_HEIGHT`) so the fade only covers text that is clipped.
         Some(_) => {
             let image_height = signal(IMAGE_HEIGHT);
-            let sizing = image_height.clone();
+            let sizing = image_height;
             let excerpt = excerpt_area(&card.excerpt, interaction, move |text_h, box_h| {
                 let current = sizing.get_untracked();
                 if current <= IMAGE_MIN_HEIGHT {
@@ -442,9 +442,6 @@ fn excerpt_area(
     let overflow = signal(false);
     let on_measure = Rc::new(on_measure);
     let refresh = {
-        let text_height = text_height.clone();
-        let box_height = box_height.clone();
-        let overflow = overflow.clone();
         Rc::new(move |text: Option<f32>, box_h: Option<f32>| {
             if let Some(h) = text {
                 text_height.set_if_changed(h);

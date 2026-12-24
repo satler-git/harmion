@@ -14,8 +14,6 @@ pub struct TlsIdentity {
     private_key: Vec<u8>,
 }
 
-pub use harmion_local_web::BrowserTls;
-
 impl TlsIdentity {
     pub fn generate() -> Result<Self, Error> {
         let key = rcgen::KeyPair::generate().map_err(transport)?;

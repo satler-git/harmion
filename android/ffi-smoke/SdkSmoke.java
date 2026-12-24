@@ -60,7 +60,7 @@ public final class SdkSmoke {
         File root = new File(args[0]);
         String connection = Files.readString(new File(root, "connection.json").toPath());
         String info =
-                "{\"version\":1,\"cluster_id\":\""
+                "{\"version\":2,\"cluster_id\":\""
                         + field(CLUSTER, connection, "cluster_id")
                         + "\",\"node_id\":\""
                         + field(NODE, connection, "node_id")

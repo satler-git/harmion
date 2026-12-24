@@ -122,8 +122,14 @@ fn self_describing_tokens_survive_reopen_without_rows() {
         Err(Error::InvalidToken)
     ));
 
-    let (_, reader) =
-        app::issue_app(&mut t.store, &mut t.host, &t.admin, read_write(), i64::MAX).unwrap();
+    let (_, reader) = app::issue_app(
+        &mut t.store,
+        &mut t.host,
+        Actor::Owner,
+        read_write(),
+        i64::MAX,
+    )
+    .unwrap();
     t.host.now += 31 * 24 * 60 * 60 * 1_000_000;
     let expired = app::save(
         &mut t.store,
@@ -398,7 +404,7 @@ fn batch_process_exit_at_commit_boundary() {
         app::save_batch(
             &mut store,
             &mut host,
-            &Credential::from_bytes(harmion_protocol::unhex(&secret).unwrap()),
+            Credential::from_bytes(harmion_protocol::unhex(&secret).unwrap()),
             &bytes,
             TokenFormat::V1,
         )

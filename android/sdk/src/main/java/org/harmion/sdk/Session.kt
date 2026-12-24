@@ -245,10 +245,6 @@ class HarmionSession internal constructor(
     suspend fun queryAll(condition: JSONObject, expected: AuthorizationIdentity): List<JSONObject> =
         queryAllContent(condition, expected)
 
-    /** Owner-only historical replication confirmation. */
-    suspend fun syncStatus(updateId: String? = null): JSONObject =
-        syncStatusContent(updateId)
-
     /**
      * Live subscription. A reset (process restart, expired cursor or changed
      * grants) is reported and then re-subscribed after fetching a new snapshot.

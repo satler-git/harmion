@@ -1,7 +1,7 @@
 //! Historical completed-round evidence, restricted to full administrators.
 use crate::{
     Error,
-    access::{Credential, authenticate},
+    access::authenticate,
     storage::{Store, Transaction},
 };
 use harmion_domain::{NodeId, UpdateId};
@@ -84,16 +84,13 @@ pub fn record_failure(
 /// requires full administrator grants, not merely manage-nodes or read-all.
 pub fn get(
     store: &mut impl Store,
-    credential: &Credential,
+    actor: impl Into<crate::access::Actor>,
     now: i64,
     update: Option<UpdateId>,
 ) -> Result<SyncStatus, Error> {
+    let actor = actor.into();
     store.transaction(|tx| {
-        if !authenticate(tx, credential, now)?
-            .app
-            .grants
-            .is_administrator()
-        {
+        if !authenticate(tx, actor, now)?.owner {
             return Err(Error::Forbidden);
         }
         let identity = tx.identity();

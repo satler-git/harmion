@@ -18,7 +18,7 @@ class RuntimeSnapshotTest {
                       "running": true,
                       "cluster_id": "cluster",
                       "node_id": "node",
-                      "app_endpoint": "127.0.0.1:4321",
+                      "app_socket": "127.0.0.1:4321",
                       "membership": "active",
                       "peers": 2,
                       "sync": {
@@ -40,7 +40,7 @@ class RuntimeSnapshotTest {
         assertTrue(snapshot.running)
         assertEquals("cluster", snapshot.clusterId)
         assertEquals("node", snapshot.nodeId)
-        assertEquals("127.0.0.1:4321", snapshot.appEndpoint)
+        assertEquals("127.0.0.1:4321", snapshot.appSocket)
         assertEquals("active", snapshot.membership)
         assertEquals(2, snapshot.peers)
         assertTrue(snapshot.syncEnabled)
@@ -73,7 +73,7 @@ class RuntimeSnapshotTest {
         assertEquals("stopped", snapshot.membership)
         assertEquals("", snapshot.clusterId)
         assertEquals("", snapshot.nodeId)
-        assertEquals("", snapshot.appEndpoint)
+        assertEquals("", snapshot.appSocket)
         assertEquals(0, snapshot.peers)
         assertFalse(snapshot.syncEnabled)
         // Absent `permitted` means the runtime did not report a block.

@@ -4,30 +4,23 @@
 //! node directory). Access tokens are short lived; the refresh token rotates on
 //! every use, so a refresh is persisted before the new access token is used.
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use harmion_client::{
-    Error as ClientError, OAuthTokenClient, ProtectedDir,
+    Client, Error as ClientError, ProtectedDir,
     protocol::{
         ConnectionInfo, FilterSpec, GrantSpec,
         connect::{
-            ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest, validate_offer,
+            CONNECTION_VERSION, ConnectionCompleteRequest, ConnectionOffer,
+            ConnectionStatusRequest, validate_offer,
         },
     },
-    random_id,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::{
-    fmt,
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fmt, path::Path};
 
 use crate::{Error, Result};
 
 pub const CREDENTIALS_FILE: &str = "mote-credentials.json";
 const CREDENTIALS_LOCK: &str = "mote-credentials.lock";
-const OAUTH_IDENTITY_FILE: &str = "oauth-identity.json";
 const CREDENTIALS_VERSION: u32 = 1;
 const MAX_CREDENTIALS_BYTES: usize = 64 * 1024;
 const REFRESH_SKEW_SECONDS: i64 = 60;
@@ -41,8 +34,6 @@ pub struct Credentials {
     /// Unix seconds, as reported by the node's `expires_in`.
     pub expires_at: i64,
     pub scope: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth_origin: Option<String>,
 }
 
 impl fmt::Debug for Credentials {
@@ -53,7 +44,6 @@ impl fmt::Debug for Credentials {
             .field("refresh_token", &"[redacted]")
             .field("expires_at", &self.expires_at)
             .field("scope", &self.scope)
-            .field("oauth_origin", &self.oauth_origin)
             .finish()
     }
 }
@@ -141,7 +131,7 @@ impl Credentials {
     }
 
     pub fn refresh_available(&self) -> bool {
-        self.oauth_origin.is_some()
+        true
     }
 
     pub async fn refresh(&mut self, directory: &Path) -> Result<()> {
@@ -160,22 +150,19 @@ impl Credentials {
                 return Ok(());
             }
         }
-        let origin = self.oauth_origin.as_deref().ok_or_else(|| {
-            Error::Message("node published no OAuth origin; run `mote connect` again".into())
-        })?;
-        let root = load_oauth_root(directory)?;
-        let client = OAuthTokenClient::new(origin, &root).map_err(|error| {
+        let info = connection_info(directory)?;
+        let client = Client::anonymous(info).map_err(|error| {
             Error::Message(format!(
-                "cannot configure OAuth refresh: {}",
+                "cannot open the local token endpoint: {}",
                 friendly_client(&error)
             ))
         })?;
         let tokens = client
-            .refresh(&self.client_id, &self.refresh_token)
+            .token_refresh(&self.client_id, &self.refresh_token)
             .await
             .map_err(|error| {
                 Error::Message(format!(
-                    "OAuth refresh failed: {}; run `mote connect` again",
+                    "token refresh failed: {}; run `mote connect` again",
                     friendly_client(&error)
                 ))
             })?;
@@ -237,7 +224,7 @@ fn lock_credentials(directory: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-pub fn is_hex_64(value: &str) -> bool {
+fn is_hex_64(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -245,33 +232,15 @@ fn friendly_client(error: &ClientError) -> String {
     match error {
         ClientError::OAuth(code) => format!("token endpoint rejected the request ({code})"),
         ClientError::Api(api) if api.status == 400 => "token endpoint rejected the request".into(),
-        ClientError::Transport => "cannot reach the node OAuth endpoint".into(),
-        ClientError::Timeout => "the node OAuth endpoint timed out".into(),
+        ClientError::Transport => "cannot reach the node token endpoint".into(),
+        ClientError::Timeout => "the node token endpoint timed out".into(),
         _ => "token endpoint returned an error".into(),
     }
 }
 
-pub struct Pkce {
-    pub verifier: String,
-    pub challenge: String,
-}
-
-pub fn generate_pkce() -> Result<Pkce> {
-    let verifier = URL_SAFE_NO_PAD.encode(random_id()?);
-    let digest = Sha256::digest(verifier.as_bytes());
-    Ok(Pkce {
-        verifier,
-        challenge: URL_SAFE_NO_PAD.encode(digest),
-    })
-}
-
-pub fn random_state() -> Result<String> {
-    Ok(harmion_client::protocol::hex(&random_id()?))
-}
-
 pub fn now_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
         .unwrap_or(0)
 }
@@ -297,62 +266,16 @@ pub fn connection_info(directory: &Path) -> Result<ConnectionInfo> {
             directory.join("connection.json").display()
         ))
     })?;
-    if info.endpoint.parse::<std::net::SocketAddr>().is_err() {
-        return Err(Error::Message(format!(
-            "{} contains an invalid endpoint",
+    harmion_client::validate_connection(&info).map_err(|_| {
+        Error::Message(format!(
+            "{} contains an invalid connection",
             directory.join("connection.json").display()
-        )));
-    }
+        ))
+    })?;
     Ok(info)
 }
 
-fn load_oauth_root(directory: &Path) -> Result<Vec<u8>> {
-    let protected = ProtectedDir::open(directory).map_err(|error| {
-        Error::Message(format!(
-            "cannot open node directory {}: {error}",
-            directory.display()
-        ))
-    })?;
-    let bytes = protected
-        .read(OAUTH_IDENTITY_FILE, 65_536)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Error::Message(format!(
-                    "node has no OAuth trust root ({}); run `harmiond oauth-provision {}`",
-                    directory.join(OAUTH_IDENTITY_FILE).display(),
-                    directory.display()
-                ))
-            } else {
-                Error::Message(format!(
-                    "cannot read {}: {error}",
-                    directory.join(OAUTH_IDENTITY_FILE).display()
-                ))
-            }
-        })?;
-    #[derive(Deserialize)]
-    struct Identity {
-        root_der: Vec<u8>,
-    }
-    let identity: Identity = serde_json::from_slice(&bytes).map_err(|_| {
-        Error::Message(format!(
-            "{} is not a valid OAuth identity file",
-            directory.join(OAUTH_IDENTITY_FILE).display()
-        ))
-    })?;
-    if identity.root_der.is_empty() {
-        return Err(Error::Message(
-            "OAuth trust root is empty; run `harmiond oauth-provision`".into(),
-        ));
-    }
-    Ok(identity.root_der)
-}
-
-pub fn offer(
-    name: &str,
-    redirect_uri: &str,
-    challenge: &str,
-    state: &str,
-) -> Result<ConnectionOffer> {
+pub fn offer(name: &str) -> Result<ConnectionOffer> {
     let grants = GrantSpec {
         read: Some(FilterSpec::Kinds {
             kinds: vec!["attachment".into(), "capture".into()],
@@ -363,17 +286,11 @@ pub fn offer(
         call: false,
         provide: false,
         provide_names: Vec::new(),
-        manage_apps: false,
-        manage_nodes: false,
     };
     let offer = ConnectionOffer {
-        version: 1,
+        version: CONNECTION_VERSION,
         name: name.to_owned(),
-        redirect_uri: redirect_uri.to_owned(),
-        web_origin: None,
         client_id: None,
-        challenge: challenge.to_owned(),
-        state: state.to_owned(),
         grants,
         provider: None,
         providers: Vec::new(),
@@ -391,22 +308,17 @@ pub fn status_request(connection_id: &str, request_secret: &str) -> ConnectionSt
     }
 }
 
-pub fn complete_request(
-    connection_id: &str,
-    request_secret: &str,
-    verifier: &str,
-) -> ConnectionCompleteRequest {
+pub fn complete_request(connection_id: &str, request_secret: &str) -> ConnectionCompleteRequest {
     ConnectionCompleteRequest {
         connection_id: connection_id.to_owned(),
         request_secret: request_secret.to_owned(),
-        code_verifier: verifier.to_owned(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harmion_client::protocol::FilterSpec;
+    use harmion_client::{protocol::FilterSpec, random_id};
     use std::path::PathBuf;
 
     fn temp_node() -> PathBuf {
@@ -425,18 +337,8 @@ mod tests {
     }
 
     #[test]
-    fn pkce_and_offer_allow_reading_photos() {
-        let pkce = generate_pkce().unwrap();
-        assert_eq!(pkce.verifier.len(), 43);
-        assert_eq!(pkce.challenge.len(), 43);
-        assert_ne!(pkce.verifier, pkce.challenge);
-        let offer = offer(
-            "Mote",
-            "http://127.0.0.1:12345/mote/callback",
-            &pkce.challenge,
-            &random_state().unwrap(),
-        )
-        .unwrap();
+    fn offer_allows_reading_photos() {
+        let offer = offer("Mote").unwrap();
         let capture = FilterSpec::Kinds {
             kinds: vec!["capture".into(), "capture-copy".into()],
         };
@@ -462,7 +364,6 @@ mod tests {
             refresh_token: "33".repeat(32),
             expires_at: now_seconds() + 600,
             scope: "read:kind:Y2FwdHVyZQ write:kind:Y2FwdHVyZQ".into(),
-            oauth_origin: Some("https://127.0.0.1:4444".into()),
         };
         credentials.save(&dir).unwrap();
         let debug = format!("{credentials:?}");

@@ -1,7 +1,7 @@
 use harmion_domain::*;
 use harmion_node::{
     Error,
-    access::{Credential, Grants},
+    access::{Actor, Credential, Grants},
     application::{self as app, Host, TokenPurpose},
     storage::{Identity, Store, read_graph},
 };
@@ -32,6 +32,7 @@ struct Test {
     path: PathBuf,
     store: SqliteStore,
     host: TestHost,
+    #[allow(dead_code)]
     admin: Credential,
 }
 impl Test {
@@ -144,7 +145,7 @@ fn oversized_reads_never_mint_tokens_and_saved_receipts_survive() {
             Err(Error::ResponseTooLarge)
         ));
         assert!(matches!(
-            app::inspect(&mut t.store, &mut t.host, &t.admin, content()),
+            app::inspect(&mut t.store, &mut t.host, Actor::Owner, content()),
             Err(Error::ResponseTooLarge)
         ));
     }
@@ -180,8 +181,14 @@ fn oversized_reads_never_mint_tokens_and_saved_receipts_survive() {
     assert!(receipt["created_at"].is_string());
     assert!(receipt["updated_at"].is_string());
     let current = saved.view.unwrap().edit_token;
-    let (_, denied) =
-        app::issue_app(&mut t.store, &mut t.host, &t.admin, Grants::default(), 1000).unwrap();
+    let (_, denied) = app::issue_app(
+        &mut t.store,
+        &mut t.host,
+        Actor::Owner,
+        Grants::default(),
+        1000,
+    )
+    .unwrap();
     let before = t.counts();
     let entropy = t.host.0;
     for _ in 0..3 {
@@ -194,7 +201,7 @@ fn oversized_reads_never_mint_tokens_and_saved_receipts_survive() {
             Err(Error::ResponseTooLarge)
         ));
         assert!(matches!(
-            app::inspect(&mut t.store, &mut t.host, &t.admin, content()),
+            app::inspect(&mut t.store, &mut t.host, Actor::Owner, content()),
             Err(Error::ResponseTooLarge)
         ));
         assert!(matches!(
@@ -241,7 +248,7 @@ fn oversized_reads_never_mint_tokens_and_saved_receipts_survive() {
         Err(Error::NotFound)
     ));
     assert!(matches!(
-        app::inspect(&mut t.store, &mut t.host, &t.admin, content()),
+        app::inspect(&mut t.store, &mut t.host, Actor::Owner, content()),
         Err(Error::ResponseTooLarge)
     ));
     assert_eq!(t.counts(), before);
@@ -263,7 +270,7 @@ fn fitting_reads_keep_purpose_and_reusable_fixed_basis() {
         .unwrap()
         .view
         .edit_token;
-    let manage = app::inspect(&mut t.store, &mut t.host, &t.admin, content())
+    let manage = app::inspect(&mut t.store, &mut t.host, Actor::Owner, content())
         .unwrap()
         .view
         .edit_token;

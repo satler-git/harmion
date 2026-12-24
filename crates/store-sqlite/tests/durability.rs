@@ -2,7 +2,7 @@ use harmion_domain::*;
 use harmion_node::search::SearchQuery;
 use harmion_node::{
     Error,
-    access::{App, Credential, Filter, Grants},
+    access::{Actor, App, Credential, Filter, Grants},
     replication,
     storage::{Identity, Store, accept_records, read_graph},
 };
@@ -699,7 +699,7 @@ fn restore_requires_owner_rebootstrap_and_r2_fails_closed() {
     assert!(matches!(
         restored.transaction(|tx| harmion_node::owner::authorize(
             tx,
-            &credential,
+            Actor::Owner,
             "change-grants",
             &[],
             None,
@@ -708,6 +708,19 @@ fn restore_requires_owner_rebootstrap_and_r2_fails_closed() {
             1,
         )),
         Err(Error::OwnerAssertionRequired)
+    ));
+    assert!(matches!(
+        restored.transaction(|tx| harmion_node::owner::authorize(
+            tx,
+            &credential,
+            "change-grants",
+            &[],
+            None,
+            None,
+            "test",
+            1,
+        )),
+        Err(Error::Forbidden)
     ));
 }
 

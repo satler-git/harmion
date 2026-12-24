@@ -1,7 +1,7 @@
 # Cloudflare Worker hub
 
 Deployable shape of the peer-only Harmion replica. It serves signed-HTTPS Peer
-v2, a read-only admin UI/API, host-only provisioning, and a durability target for
+v2, a read-only admin API, host-only provisioning, and a durability target for
 native-initiated sync. App data, Query, Subscribe and OAuth are intentionally
 unavailable.
 
@@ -11,23 +11,20 @@ real quota/cost measurements and DO time-travel restore remain operator tasks.
 
 ## Build
 
-From the repository root, build inside `nix develop`. The script builds the
-admin UI through `nix build .#admin-ui` and the wasm bridge with the dev shell's
-`wasm-bindgen-cli` and clang:
+From the repository root, build inside `nix develop`. The script builds the wasm
+bridge with the dev shell's `wasm-bindgen-cli` and clang:
 
 ```sh
 nix develop --command bash deploy/cloudflare/build.sh
 ```
 
 `wrangler deploy` intentionally does not run the build: the build needs the
-Nix dev shell and the wasm target. Re-run the command above after changing Rust
-or the admin UI, then deploy.
+Nix dev shell and the wasm target. Re-run the command above after changing Rust,
+then deploy.
 
-Outputs `src/pkg/` (wasm + bindings) and `public/` (the Svelte admin UI). The
-Worker serves `/` and `/index.html` itself and adds the CSP and other security
-headers; Workers Assets ignores `_headers` files, and `/` is behind Cloudflare
-Access, so the headers are attached in `src/worker.js` rather than by the
-Assets layer.
+Outputs `src/pkg/` (wasm + bindings). The management Web UI was removed with the
+node management rework (D-65); the Worker keeps its read-only admin JSON API
+behind `ADMIN_TOKEN`/Cloudflare Access and has no bundled browser UI/assets.
 
 ## Configure
 
@@ -85,7 +82,7 @@ Initial deployment uses the app-layer boundary explicitly:
   `/provision-status`, `/registration-code` and `/internal/*` require
   `Authorization: Bearer ADMIN_TOKEN`.
 - `/admin/host-status` returns configuration validity, provisioning fingerprint
-  match, alarm timing and the last inbound data exchange time to the admin UI. It
+  match, alarm timing and the last inbound data exchange time for admin clients. It
   never returns secret values.
 - `/admin/reset-transport` (bearer) resets the durable challenge generation when
   a platform clock jump left the high-water ahead of wall time. It fences every
@@ -98,7 +95,7 @@ Initial deployment uses the app-layer boundary explicitly:
 
 Cloudflare Access is enabled for `hub.satler.dev` as defense in depth:
 
-- `hub.satler.dev` (`/`, `/assets/*`, `/admin/*`, `/capabilities`) uses a
+- `hub.satler.dev` (`/admin/*`, `/capabilities`) uses a
   One-time PIN identity provider and allows `mitsclatw24@mbr.nifty.com`
   (session 8h).
 - Bypass applications cover `/peer`, `/state`, `/ready`, `/provision` and

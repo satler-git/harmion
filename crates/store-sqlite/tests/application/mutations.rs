@@ -26,7 +26,7 @@ fn bootstrap_is_one_time_and_only_verifiers_are_stored() {
         app::get(
             &mut t.store,
             &mut t.host,
-            &Credential::from_bytes([99; 32]),
+            Credential::from_bytes([99; 32]),
             content()
         ),
         Err(Error::Unauthenticated)
@@ -206,7 +206,7 @@ fn retry_redacts_revoked_read_and_current_out_of_scope_content() {
     app::change_grants(
         &mut t.store,
         t.host.now,
-        &admin,
+        Actor::Owner,
         user_id,
         Grants {
             write: Some(wiki()),
@@ -225,7 +225,7 @@ fn retry_redacts_revoked_read_and_current_out_of_scope_content() {
     app::change_grants(
         &mut t.store,
         t.host.now,
-        &admin,
+        Actor::Owner,
         user_id,
         Grants {
             read: Some(wiki()),
@@ -253,7 +253,7 @@ fn retry_redacts_revoked_read_and_current_out_of_scope_content() {
     app::change_grants(
         &mut t.store,
         t.host.now,
-        &admin,
+        Actor::Owner,
         user_id,
         read_write(),
         true,
@@ -434,7 +434,7 @@ fn selects_attribute_and_kind_from_fixed_candidates() {
             },
         )
         .unwrap();
-    let inspect = app::inspect(&mut t.store, &mut t.host, &admin, content()).unwrap();
+    let inspect = app::inspect(&mut t.store, &mut t.host, Actor::Owner, content()).unwrap();
     let late = t
         .save(
             &admin,
@@ -522,7 +522,7 @@ fn merge_base_is_scoped_to_the_fixed_owner_snapshot_and_reports_ambiguity() {
             },
         )
         .unwrap();
-    let first = app::inspect(&mut t.store, &mut t.host, &admin, content()).unwrap();
+    let first = app::inspect(&mut t.store, &mut t.host, Actor::Owner, content()).unwrap();
     let resolve = |value: &str| Command::Resolve {
         token: first.view.edit_token.clone(),
         changes: BTreeMap::from([(
@@ -535,7 +535,7 @@ fn merge_base_is_scoped_to_the_fixed_owner_snapshot_and_reports_ambiguity() {
     };
     let x = t.save(&admin, 4, resolve("X")).unwrap();
     let y = t.save(&admin, 5, resolve("Y")).unwrap();
-    let saved = app::inspect(&mut t.store, &mut t.host, &admin, content()).unwrap();
+    let saved = app::inspect(&mut t.store, &mut t.host, Actor::Owner, content()).unwrap();
     let request = MergeInputRequest {
         content: content(),
         token: saved.view.edit_token.clone(),
@@ -549,7 +549,7 @@ fn merge_base_is_scoped_to_the_fixed_owner_snapshot_and_reports_ambiguity() {
         Err(Error::Forbidden)
     ));
     assert!(
-        matches!(app::merge_input(&mut t.store, &admin, t.host.now, request.clone()).unwrap(),
+        matches!(app::merge_input(&mut t.store, Actor::Owner, t.host.now, request.clone()).unwrap(),
         MergeInput::ChooseBase { versions } if versions.iter().cloned().collect::<BTreeSet<_>>() ==
         [a.update_id, b.update_id].into_iter().map(|id| harmion_protocol::hex(&id.0)).collect())
     );
@@ -558,17 +558,22 @@ fn merge_base_is_scoped_to_the_fixed_owner_snapshot_and_reports_ambiguity() {
         ..request.clone()
     };
     assert!(
-        matches!(app::merge_input(&mut t.store, &admin, t.host.now, choose(a.update_id)).unwrap(),
+        matches!(app::merge_input(&mut t.store, Actor::Owner, t.host.now, choose(a.update_id)).unwrap(),
         MergeInput::Body { text, .. } if text == "A")
     );
     assert!(matches!(
-        app::merge_input(&mut t.store, &admin, t.host.now, choose(root.update_id)),
+        app::merge_input(
+            &mut t.store,
+            Actor::Owner,
+            t.host.now,
+            choose(root.update_id)
+        ),
         Err(Error::InvalidRequest)
     ));
     assert!(matches!(
         app::merge_input(
             &mut t.store,
-            &admin,
+            Actor::Owner,
             t.host.now,
             MergeInputRequest {
                 token: first.view.edit_token.clone(),
@@ -682,7 +687,7 @@ fn deletion_stale_edit_keep_and_restore_preserve_management_boundaries() {
         app::get(&mut t.store, &mut t.host, &admin, content()),
         Err(Error::NotFound)
     ));
-    let inspect = app::inspect(&mut t.store, &mut t.host, &admin, content()).unwrap();
+    let inspect = app::inspect(&mut t.store, &mut t.host, Actor::Owner, content()).unwrap();
     assert!(inspect.deleted);
     assert!(matches!(
         t.save(
@@ -725,7 +730,7 @@ fn deletion_stale_edit_keep_and_restore_preserve_management_boundaries() {
     )
     .unwrap();
     assert_eq!(t.snapshot().life, Life::Conflict);
-    let conflict = app::inspect(&mut t.store, &mut t.host, &admin, content()).unwrap();
+    let conflict = app::inspect(&mut t.store, &mut t.host, Actor::Owner, content()).unwrap();
     assert!(matches!(
         t.save(
             &user,

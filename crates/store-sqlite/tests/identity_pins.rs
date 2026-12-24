@@ -3,7 +3,7 @@
 use harmion_domain::{ClusterId, NodeId};
 use harmion_node::{
     Error,
-    access::Credential,
+    access::{Actor, Credential},
     application::{self, Host},
     identity::{KnownIdentity, Provenance},
     membership::{self, Peer, PeerKey},
@@ -67,6 +67,7 @@ struct Test {
     path: PathBuf,
     identity: Identity,
     db: SqliteStore,
+    #[allow(dead_code)]
     admin: Credential,
 }
 impl Test {
@@ -85,8 +86,16 @@ impl Test {
         let mut db = SqliteStore::open(path.join("db"), identity).unwrap();
         let (_, admin) = application::bootstrap_admin(&mut db, &mut Entropy(10), i64::MAX).unwrap();
         membership_state::initialize(&mut db, &signer(2), member(2), true).unwrap();
-        membership_state::approve(&mut db, 0, &admin, &signer(2), CLUSTER, member(3), [1; 32])
-            .unwrap();
+        membership_state::approve(
+            &mut db,
+            0,
+            Actor::Owner,
+            &signer(2),
+            CLUSTER,
+            member(3),
+            [1; 32],
+        )
+        .unwrap();
         Self {
             path,
             identity,
@@ -151,7 +160,7 @@ fn pins_are_immutable_and_never_reuse_a_key_for_another_node() {
         membership_state::approve(
             &mut t.db,
             0,
-            &t.admin,
+            Actor::Owner,
             &signer(2),
             CLUSTER,
             replacement,
@@ -165,7 +174,15 @@ fn pins_are_immutable_and_never_reuse_a_key_for_another_node() {
         ..member(3)
     };
     assert!(matches!(
-        membership_state::approve(&mut t.db, 0, &t.admin, &signer(2), CLUSTER, reused, [3; 32]),
+        membership_state::approve(
+            &mut t.db,
+            0,
+            Actor::Owner,
+            &signer(2),
+            CLUSTER,
+            reused,
+            [3; 32]
+        ),
         Err(Error::IdentityMismatch)
     ));
     assert_eq!(t.pin(3).unwrap().signing_key, signer(3).public_key());
@@ -200,7 +217,15 @@ fn signed_https_evidence_uses_pins_and_data_requires_active_members() {
     .unwrap();
 
     // Retire node 3: the pin stays, evidence still works, data stops.
-    membership_state::retire(&mut t.db, 0, &t.admin, &signer(2), member(3).node, [4; 32]).unwrap();
+    membership_state::retire(
+        &mut t.db,
+        0,
+        Actor::Owner,
+        &signer(2),
+        member(3).node,
+        [4; 32],
+    )
+    .unwrap();
     assert_eq!(t.pin(3).unwrap().signing_key, key);
     membership::handle(
         &mut t.db,
@@ -300,13 +325,13 @@ fn old_database_migration_seeds_only_validated_identities() {
         epoch: LogEpoch([2; 32]),
     };
     let mut db = SqliteStore::open(path.join("db"), identity).unwrap();
-    let (_, admin) = application::bootstrap_admin(&mut db, &mut Entropy(10), i64::MAX).unwrap();
+    let (_, _admin) = application::bootstrap_admin(&mut db, &mut Entropy(10), i64::MAX).unwrap();
     // A transport registration made before membership existed has no validated
     // signing key, so it must not be imported into the pin registry.
     membership::approve(
         &mut db,
         0,
-        &admin,
+        Actor::Owner,
         CLUSTER,
         Peer {
             node: NodeId([5; 32]),
@@ -317,7 +342,16 @@ fn old_database_migration_seeds_only_validated_identities() {
     )
     .unwrap();
     membership_state::initialize(&mut db, &signer(2), member(2), true).unwrap();
-    membership_state::approve(&mut db, 0, &admin, &signer(2), CLUSTER, member(3), [1; 32]).unwrap();
+    membership_state::approve(
+        &mut db,
+        0,
+        Actor::Owner,
+        &signer(2),
+        CLUSTER,
+        member(3),
+        [1; 32],
+    )
+    .unwrap();
     // Simulate the schema immediately before the pin registry.
     let sql = rusqlite::Connection::open(path.join("db")).unwrap();
     sql.execute_batch("DROP TABLE identity_pins; DROP TABLE https_state; DROP TABLE https_challenges; DROP TABLE https_rate; PRAGMA user_version=10;")

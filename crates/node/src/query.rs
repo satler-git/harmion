@@ -2,7 +2,7 @@
 
 use crate::{
     Error,
-    access::{Credential, Grants, authenticate},
+    access::{Grants, authenticate},
     application::TokenFormat,
     application::{Host, TokenPurpose, mint_token, view},
     storage::{Store, Transaction, read_content_graph},
@@ -43,13 +43,14 @@ pub struct QueryPage {
 pub fn start(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    credential: impl Into<crate::access::Actor>,
     condition: &Condition,
     limit: u32,
     edit_tokens: bool,
     format: TokenFormat,
 ) -> Result<QueryPage, Error> {
     validate_limit(limit)?;
+    let credential = credential.into();
     store.transaction(|tx| {
         let now = host.now_micros();
         let app = authenticate(tx, credential, now)?.app;
@@ -81,13 +82,14 @@ pub fn start(
 pub fn next(
     store: &mut impl Store,
     host: &mut impl Host,
-    credential: &Credential,
+    credential: impl Into<crate::access::Actor>,
     cursor: QueryCursor,
     limit: u32,
     edit_tokens: bool,
     format: TokenFormat,
 ) -> Result<QueryPage, Error> {
     validate_limit(limit)?;
+    let credential = credential.into();
     store.transaction(|tx| {
         let now = host.now_micros();
         let app = authenticate(tx, credential, now)?.app;

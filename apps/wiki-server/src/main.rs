@@ -80,10 +80,6 @@ enum Command {
         node: PathBuf,
         #[arg(long, default_value = "Harmion Wiki")]
         name: String,
-        /// Loopback callback registered with the node. It is not opened or
-        /// served by this command; owner approval happens in Harmion Admin.
-        #[arg(long, default_value = "http://127.0.0.1:53682/wiki/callback")]
-        redirect_uri: String,
         /// Read kind grants; defaults to `wiki`.
         #[arg(long = "read-kind", value_delimiter = ',')]
         read_kind: Vec<String>,
@@ -255,7 +251,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Connect {
             node,
             name,
-            redirect_uri,
             read_kind,
             write_kind,
             read_all,
@@ -270,7 +265,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => connect(ConnectOptions {
             node,
             name,
-            redirect_uri,
             read_kind,
             write_kind,
             read_all,
@@ -403,7 +397,6 @@ fn read_stdin_body() -> std::io::Result<String> {
 struct ConnectOptions {
     node: PathBuf,
     name: String,
-    redirect_uri: String,
     read_kind: Vec<String>,
     write_kind: Vec<String>,
     read_all: bool,

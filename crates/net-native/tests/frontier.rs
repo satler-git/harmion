@@ -10,6 +10,8 @@ use harmion_node::{
 };
 use harmion_protocol::*;
 use harmion_store_sqlite::SqliteStore;
+
+mod support;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
@@ -17,6 +19,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use support::OwnerApi;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -26,6 +29,7 @@ struct Node {
     identity: Identity,
     store: SharedStore<SqliteStore>,
     tls: Arc<TlsIdentity>,
+    #[allow(dead_code)]
     admin: Credential,
     endpoint: String,
     stop: watch::Sender<bool>,
@@ -70,7 +74,7 @@ impl Node {
     async fn approve(&self, other: &Node) {
         peer::approve(
             &self.store,
-            self.admin.clone(),
+            harmion_node::access::Actor::Owner,
             SystemHost.now_micros(),
             self.identity.cluster,
             other.binding(),
@@ -83,12 +87,12 @@ impl Node {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
         let info = ConnectionInfo {
-            version: 1,
+            version: 2,
             cluster_id: hex(&self.identity.cluster.0),
             node_id: hex(&self.identity.node.0),
-            certificate: hex(self.tls.certificate()),
-            endpoint,
-            oauth_origin: None,
+            certificate: Some(hex(self.tls.certificate())),
+            endpoint: Some(endpoint),
+            socket: None,
         };
         let registration = PeerRegistration {
             version: 2,
@@ -97,12 +101,19 @@ impl Node {
             cluster_id: info.cluster_id.clone(),
             node_id: info.node_id.clone(),
             binding: PeerBinding::Https {
-                certificate: info.certificate.clone(),
+                certificate: info.certificate.clone().unwrap(),
                 endpoint: self.endpoint.clone(),
             },
         };
+        let owner = OwnerApi::start(
+            self.store.clone(),
+            self.tls.clone(),
+            registration.clone(),
+            None,
+        )
+        .await;
         let (stop, receiver) = watch::channel(false);
-        let task = tokio::spawn(app::serve(
+        let task = tokio::spawn(app::serve_tls(
             listener,
             self.store.clone(),
             self.tls.clone(),
@@ -112,6 +123,7 @@ impl Node {
         AppServer {
             info,
             admin: self.admin.clone(),
+            owner,
             stop,
             task,
         }
@@ -125,7 +137,9 @@ impl Node {
 
 struct AppServer {
     info: ConnectionInfo,
+    #[allow(dead_code)]
     admin: Credential,
+    owner: OwnerApi,
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<Result<(), harmion_net_native::Error>>,
 }
@@ -146,11 +160,9 @@ impl AppServer {
             call: false,
             provide: false,
             provide_names: Vec::new(),
-            manage_apps: false,
-            manage_nodes: false,
         };
         let issued = self
-            .client()
+            .owner
             .call(
                 "issue-app",
                 &serde_json::to_vec(&IssueAppRequest {
@@ -212,7 +224,7 @@ async fn raw_call(
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(rustls::pki_types::CertificateDer::from(
-            unhex_bytes(&info.certificate, 65536).unwrap(),
+            unhex_bytes(info.certificate.as_deref().unwrap(), 65536).unwrap(),
         ))
         .unwrap();
     let config =
@@ -221,7 +233,7 @@ async fn raw_call(
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-    let tcp = tokio::net::TcpStream::connect(&info.endpoint)
+    let tcp = tokio::net::TcpStream::connect(info.endpoint.as_deref().unwrap())
         .await
         .unwrap();
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
@@ -380,14 +392,13 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
     // A known peer without a cursor waits; an advanced cursor accepts.
     let peer_node = NodeId([79; 32]);
     let peer_epoch = LogEpoch([79; 32]);
-    let credential = node.admin.clone();
     let cluster = node.identity.cluster;
     node.store
         .run(move |s| {
             membership::approve(
                 s,
                 0,
-                &credential,
+                harmion_node::access::Actor::Owner,
                 cluster,
                 Peer {
                     node: peer_node,
@@ -428,7 +439,7 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
             .await
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    client.call("retire", &peer_node.0).await.unwrap();
+    server.owner.call("retire", &peer_node.0).await.unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(2), wait_task)
         .await
         .unwrap()
@@ -462,7 +473,8 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
     let (reader_bytes, reader_id) = server.issue_app(true, false).await;
     let reader = server.client_with(&reader_bytes);
     let _ = current_frontier(&reader).await;
-    client
+    server
+        .owner
         .call(
             "change-grants",
             &serde_json::to_vec(&ChangeGrantsRequest {
@@ -473,8 +485,6 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
                     call: false,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 revoked: true,
                 expires_at: None,
@@ -501,7 +511,8 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
 
     // Credential expiry also ends a pending wait with 401.
     let expires_at = SystemHost.now_micros() + 700_000;
-    let issued = client
+    let issued = server
+        .owner
         .call(
             "issue-app",
             &serde_json::to_vec(&IssueAppRequest {
@@ -511,8 +522,6 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
                     call: false,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 expires_at: expires_at.to_string(),
             })
@@ -619,7 +628,8 @@ async fn frontier_wait_wakes_on_peer_page_commit_and_revocation() {
     let wait_task =
         tokio::spawn(async move { wait_client.call("frontier-wait", &request_body).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    b_client
+    b_server
+        .owner
         .call(
             "change-grants",
             &serde_json::to_vec(&ChangeGrantsRequest {
@@ -630,8 +640,6 @@ async fn frontier_wait_wakes_on_peer_page_commit_and_revocation() {
                     call: false,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 revoked: true,
                 expires_at: None,
@@ -652,7 +660,8 @@ async fn frontier_wait_wakes_on_peer_page_commit_and_revocation() {
     let body = wait_body(&future, Some(3000));
     let wait_task = tokio::spawn(async move { wait_client.call("frontier-wait", &body).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    b_client
+    b_server
+        .owner
         .call(
             "change-grants",
             &serde_json::to_vec(&ChangeGrantsRequest {
@@ -663,8 +672,6 @@ async fn frontier_wait_wakes_on_peer_page_commit_and_revocation() {
                     call: false,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 revoked: false,
                 expires_at: None,

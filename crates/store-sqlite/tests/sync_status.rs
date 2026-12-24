@@ -3,7 +3,7 @@ use harmion_domain::{
 };
 use harmion_node::{
     Error,
-    access::{App, Credential, Grants},
+    access::{Actor, App, Credential, Grants},
     membership::{Peer, PeerKey},
     storage::{Identity, Store, accept_records},
     sync_status::{self, Observation},
@@ -79,7 +79,7 @@ impl Test {
         Self { path, store, owner }
     }
     fn get(&mut self, update: Option<UpdateId>) -> harmion_protocol::sync_status::SyncStatus {
-        sync_status::get(&mut self.store, &self.owner, 10, update).unwrap()
+        sync_status::get(&mut self.store, Actor::Owner, 10, update).unwrap()
     }
     fn save(&mut self, n: u8) {
         self.store
@@ -147,7 +147,7 @@ fn persistence_new_records_unknown_update_and_redacted_json() {
     );
     assert_eq!(t.get(None).peers[0].unconfirmed_local, "1");
     assert!(matches!(
-        sync_status::get(&mut t.store, &t.owner, 10, Some(UpdateId([90; 32]))),
+        sync_status::get(&mut t.store, Actor::Owner, 10, Some(UpdateId([90; 32]))),
         Err(Error::NotFound)
     ));
     // Completion order, not wall clock ordering, determines whether failure clears.
@@ -156,55 +156,30 @@ fn persistence_new_records_unknown_update_and_redacted_json() {
 }
 
 #[test]
-fn owner_only_rechecks_revocation_expiration_and_grants() {
+fn owner_channel_is_independent_of_app_grants_and_apps_cannot_read() {
     let mut t = Test::new();
-    for grants in [
-        Grants::default(),
-        Grants {
-            manage_nodes: true,
-            ..Grants::default()
-        },
-        Grants {
-            read: Some(harmion_node::access::Filter::All),
-            ..Grants::default()
-        },
-    ] {
+    // The bootstrap app credential, even with administrator grants, is an app
+    // principal and cannot read management-only sync evidence.
+    let app = t.owner.clone();
+    assert!(matches!(
+        sync_status::get(&mut t.store, &app, 10, None),
+        Err(Error::Forbidden)
+    ));
+    // The owner management channel is an OS-authenticated principal, separate
+    // from the apps table; narrowing, revoking or expiring app rows does not
+    // affect it.
+    for grants in [Grants::default(), Grants::administrator()] {
         t.store
             .transaction(|tx| {
                 let mut app = tx.app_by_id(AppId([7; 32]))?.unwrap();
                 app.grants = grants;
+                app.revoked = true;
+                app.expires_at = 1;
                 tx.update_app(&app)
             })
             .unwrap();
-        assert!(matches!(
-            sync_status::get(&mut t.store, &t.owner, 10, None),
-            Err(Error::Forbidden)
-        ));
+        sync_status::get(&mut t.store, Actor::Owner, 10, None).unwrap();
     }
-    t.store
-        .transaction(|tx| {
-            let mut app = tx.app_by_id(AppId([7; 32]))?.unwrap();
-            app.grants = Grants::administrator();
-            app.revoked = true;
-            tx.update_app(&app)
-        })
-        .unwrap();
-    assert!(matches!(
-        sync_status::get(&mut t.store, &t.owner, 10, None),
-        Err(Error::Unauthenticated)
-    ));
-    t.store
-        .transaction(|tx| {
-            let mut app = tx.app_by_id(AppId([7; 32]))?.unwrap();
-            app.revoked = false;
-            app.expires_at = 10;
-            tx.update_app(&app)
-        })
-        .unwrap();
-    assert!(matches!(
-        sync_status::get(&mut t.store, &t.owner, 10, None),
-        Err(Error::Unauthenticated)
-    ));
 }
 
 #[test]

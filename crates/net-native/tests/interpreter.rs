@@ -24,6 +24,9 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 
+mod support;
+use support::OwnerApi;
+
 struct TestProvider {
     io: TokioIo<Upgraded>,
     buffer: Vec<u8>,
@@ -181,12 +184,12 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
     let info = ConnectionInfo {
-        version: 1,
+        version: 2,
         cluster_id: hex(&identity.cluster.0),
         node_id: hex(&identity.node.0),
-        certificate: hex(tls.certificate()),
-        endpoint: endpoint.clone(),
-        oauth_origin: None,
+        certificate: Some(hex(tls.certificate())),
+        endpoint: Some(endpoint.clone()),
+        socket: None,
     };
     let registration = PeerRegistration {
         signing_key: None,
@@ -195,12 +198,13 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
         cluster_id: info.cluster_id.clone(),
         node_id: info.node_id.clone(),
         binding: PeerBinding::Https {
-            certificate: info.certificate.clone(),
+            certificate: info.certificate.clone().unwrap(),
             endpoint: endpoint.clone(),
         },
     };
+    let owner = OwnerApi::start(store.clone(), tls.clone(), registration.clone(), None).await;
     let (stop, receiver) = watch::channel(false);
-    let server = tokio::spawn(app::serve(
+    let server = tokio::spawn(app::serve_tls(
         listener,
         store.clone(),
         tls.clone(),
@@ -214,10 +218,8 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
         call: false,
         provide: true,
         provide_names: Vec::new(),
-        manage_apps: false,
-        manage_nodes: false,
     };
-    let issued = admin_client
+    let issued = owner
         .call(
             "issue-app",
             &serde_json::to_vec(&IssueAppRequest {
@@ -232,7 +234,7 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
     let provider_credential: [u8; 32] =
         protocol::unhex(issued["credential"].as_str().unwrap()).unwrap();
     let provider_client = Client::new(info.clone(), provider_credential).unwrap();
-    let caller_issued = admin_client
+    let caller_issued = owner
         .call(
             "issue-app",
             &serde_json::to_vec(&IssueAppRequest {
@@ -242,8 +244,6 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
                     call: true,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 expires_at: i64::MAX.to_string(),
             })
@@ -283,7 +283,7 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
     assert_eq!(rejected["error"]["code"], RPC_NOT_APPROVED);
     drop(provider);
 
-    admin_client
+    owner
         .call(
             "interpreter-approve",
             &serde_json::to_vec(&json!({"provider_id": provider_id})).unwrap(),
@@ -318,7 +318,7 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
         .await;
     let duplicate = provider.read_json().await;
     assert_eq!(duplicate["error"]["code"], RPC_ALREADY_ATTACHED);
-    let other_issued = admin_client
+    let other_issued = owner
         .call(
             "issue-app",
             &serde_json::to_vec(&IssueAppRequest {
@@ -463,7 +463,7 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
         tokio::spawn(async move { client.call("interpreter-call", &body).await })
     };
     let _invoke = provider.read_json().await;
-    admin_client
+    owner
         .call(
             "change-grants",
             &serde_json::to_vec(&ChangeGrantsRequest {
@@ -474,8 +474,6 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
                     call: false,
                     provide: false,
                     provide_names: Vec::new(),
-                    manage_apps: false,
-                    manage_nodes: false,
                 },
                 revoked: false,
                 expires_at: None,

@@ -164,8 +164,6 @@ internal fun grantSummary(grants: JSONObject?): List<String> {
     grants.optJSONObject("write")?.let { summary += "データの書き込み (${filterLabel(it)})" }
     if (grants.optBoolean("call")) summary += "Interpreterの呼び出し"
     if (grants.optBoolean("provide")) summary += "Interpreterの提供"
-    if (grants.optBoolean("manage_apps")) summary += "アプリ認可の管理"
-    if (grants.optBoolean("manage_nodes")) summary += "ノード管理"
     return summary
 }
 

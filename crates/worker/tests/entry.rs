@@ -1,8 +1,8 @@
 //! Worker/DO entry over the memory host boundary, against the native node store.
 use harmion_domain::{ClusterId, NodeId};
+use harmion_node::access::Actor;
 use harmion_node::{
     Error,
-    access::Credential,
     application::{self, Host},
     https_peer::{ChallengeStore, Config},
     identity::Provenance,
@@ -72,7 +72,6 @@ struct Test {
     server: MembershipSigner,
     client: MembershipSigner,
     challenges: WorkerChallenges<MemoryKv>,
-    admin: Credential,
 }
 impl Test {
     fn new() -> Self {
@@ -84,7 +83,7 @@ impl Test {
         let mut db = SqliteStore::open(":memory:", identity).unwrap();
         let server = signer(2);
         let client = signer(3);
-        let (_, admin) = application::bootstrap_admin(&mut db, &mut Entropy(10), i64::MAX).unwrap();
+        application::bootstrap_admin(&mut db, &mut Entropy(10), i64::MAX).unwrap();
         membership_state::initialize(
             &mut db,
             &server,
@@ -100,7 +99,7 @@ impl Test {
         membership_state::approve(
             &mut db,
             0,
-            &admin,
+            Actor::Owner,
             &server,
             CLUSTER,
             Member {
@@ -118,7 +117,6 @@ impl Test {
             server,
             client,
             challenges: WorkerChallenges::new(MemoryKv::new()),
-            admin,
         }
     }
     fn call(
@@ -615,7 +613,7 @@ fn dispatch_rejects_a_forged_pin_or_a_tampered_frame() {
 #[test]
 fn retirement_keeps_pinned_evidence_and_denies_data() {
     let mut t = Test::new();
-    membership_state::retire(&mut t.db, 0, &t.admin, &t.server, node(3), [7; 32]).unwrap();
+    membership_state::retire(&mut t.db, 0, Actor::Owner, &t.server, node(3), [7; 32]).unwrap();
     // Both key and pin survive retirement; evidence is still transportable.
     let pin =
         t.db.transaction(|tx| tx.known_peer_identity(node(3)))
