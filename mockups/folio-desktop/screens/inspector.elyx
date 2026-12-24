@@ -2,14 +2,11 @@ import "../tokens/colors.elyx" as colorTokens
 import "../tokens/type.elyx" as typeScale
 import "./editor.elyx" as editorScreen
 import "../assets/icons/close.svg" as iconClose
-import "../assets/icons/plus.svg" as iconPlus
-import "../assets/icons/calendar.svg" as iconCalendar
-import "../assets/icons/clock.svg" as iconClock
 import "../assets/icons/trash.svg" as iconTrash
 
 // メタ情報とプロパティの確認だけを担う軽量なポップアップ。リンクとバックリンクは本文の下に置き、ここには出さない。
 inspector = frame {
-  doc: "Ctrl+I のポップアップ。タイトル、プロパティの追加・編集・削除、更新日・作成日、ページ削除の入口だけを置く。",
+  doc: "Ctrl+I のポップアップ。タイトル、読み取り専用のプロパティ、更新日・作成日、ページ削除の入口だけを置く。",
   left: 0px,
   top: 0px,
   width: 1440px,
@@ -49,7 +46,7 @@ inspector = frame {
       }
     },
     corner-radius: 12px,
-    padding: 22px,
+    padding: 20px,
     children: [header, propsSection, footer],
 
     // タイトルを最も明るく、SemiBold で置く。
@@ -85,10 +82,10 @@ inspector = frame {
     // user.* だけを出す。wiki.* と他アプリの属性はここに現れない。
     // キーは内部の名前空間を外し、名前だけを出す。
     propsSection = frame {
-      doc: "編集できるのは user.* のプロパティだけ。wiki.* と他アプリが書いた属性は一覧に出さない。内部の名前空間は user.* だが、画面にはキー名だけを出す。",
+      doc: "user.* のプロパティを読み取り専用の素の行で示す。wiki.* と他アプリが書いた属性は一覧に出さない。内部の名前空間は user.* だが、画面にはキー名だけを出す。箱・背景・hover は付けない。",
       width: 100%,
       layout: {stack: {direction: .column, item-gap: 10px}},
-      children: [propsLabel, propRow1, propRow2, propRow3, propAddRow],
+      children: [propsLabel, propRow1, propRow2, propRow3],
 
       propsLabel = text {
         fill: colorTokens.colors.text-muted,
@@ -100,7 +97,7 @@ inspector = frame {
         width: 100%,
         height: 32px,
         layout: {stack: {align-items: .center, item-gap: 12px}},
-        children: [key1, value1, del1],
+        children: [key1, value1],
 
         key1 = text {
           width: 120px,
@@ -110,34 +107,11 @@ inspector = frame {
           font-family: "Monaspace Argon"
         }
 
-        value1 = frame {
+        value1 = text {
           width: 100%,
-          height: 30px,
-          layout: {stack: {align-items: .center}},
-          fill: colorTokens.colors.surface-raised,
-          corner-radius: 6px,
-          padding: [0px, 10px],
-          children: value1Text,
-
-          value1Text = text {
-            fill: colorTokens.colors.text,
-            contents: "進行中",
-            font-size: typeScale.typeScale.small
-          }
-        }
-
-        del1 = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          children: del1Icon,
-
-          del1Icon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-faint,
-            contents: iconTrash
-          }
+          fill: colorTokens.colors.text,
+          contents: "進行中",
+          font-size: typeScale.typeScale.small
         }
       }
 
@@ -145,7 +119,7 @@ inspector = frame {
         width: 100%,
         height: 32px,
         layout: {stack: {align-items: .center, item-gap: 12px}},
-        children: [key2, value2, del2],
+        children: [key2, value2],
 
         key2 = text {
           width: 120px,
@@ -155,43 +129,19 @@ inspector = frame {
           font-family: "Monaspace Argon"
         }
 
-        value2 = frame {
+        value2 = text {
           width: 100%,
-          height: 30px,
-          layout: {stack: {align-items: .center}},
-          fill: colorTokens.colors.surface-raised,
-          corner-radius: 6px,
-          padding: [0px, 10px],
-          children: value2Text,
-
-          value2Text = text {
-            fill: colorTokens.colors.text,
-            contents: "2026-12-27",
-            font-size: typeScale.typeScale.small
-          }
-        }
-
-        del2 = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          children: del2Icon,
-
-          del2Icon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-faint,
-            contents: iconTrash
-          }
+          fill: colorTokens.colors.text,
+          contents: "2026-12-27",
+          font-size: typeScale.typeScale.small
         }
       }
 
-      // 値の編集中。空の値には入力待ちの枠とプレースホルダを出す。
       propRow3 = frame {
         width: 100%,
         height: 32px,
         layout: {stack: {align-items: .center, item-gap: 12px}},
-        children: [key3, value3, del3],
+        children: [key3, value3],
 
         key3 = text {
           width: 120px,
@@ -201,55 +151,11 @@ inspector = frame {
           font-family: "Monaspace Argon"
         }
 
-        value3 = frame {
+        value3 = text {
           width: 100%,
-          height: 30px,
-          layout: {stack: {align-items: .center}},
-          fill: colorTokens.colors.surface-raised,
-          border: {color: colorTokens.colors.accent, width: 1.5px},
-          corner-radius: 6px,
-          padding: [0px, 10px],
-          children: value3Text,
-
-          value3Text = text {
-            fill: colorTokens.colors.text-faint,
-            contents: "値を入力",
-            font-size: typeScale.typeScale.small
-          }
-        }
-
-        del3 = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          children: del3Icon,
-
-          del3Icon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-faint,
-            contents: iconTrash
-          }
-        }
-      }
-
-      propAddRow = frame {
-        width: 100%,
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 8px}},
-        children: [propAddIcon, propAddText],
-
-        propAddIcon = asset {
-          width: 14px,
-          height: 14px,
-          fill: colorTokens.colors.text-muted,
-          contents: iconPlus
-        }
-
-        propAddText = text {
-          fill: colorTokens.colors.text-muted,
-          contents: "プロパティを追加",
-          font-size: typeScale.typeScale.tab
+          fill: colorTokens.colors.text,
+          contents: "毎月末",
+          font-size: typeScale.typeScale.small
         }
       }
     }
@@ -266,42 +172,16 @@ inspector = frame {
         layout: {stack: {align-items: .center, item-gap: 16px}},
         children: [updated, created],
 
-        updated = frame {
-          height: 18px,
-          layout: {stack: {align-items: .center, item-gap: 6px}},
-          children: [updatedIcon, updatedText],
-
-          updatedIcon = asset {
-            width: 12px,
-            height: 12px,
-            fill: colorTokens.colors.text-faint,
-            contents: iconClock
-          }
-
-          updatedText = text {
-            fill: colorTokens.colors.text-faint,
-            contents: "更新 2026-12-21 14:31",
-            font-size: typeScale.typeScale.tab
-          }
+        updated = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "更新 2026-12-21 14:31",
+          font-size: typeScale.typeScale.tab
         }
 
-        created = frame {
-          height: 18px,
-          layout: {stack: {align-items: .center, item-gap: 6px}},
-          children: [createdIcon, createdText],
-
-          createdIcon = asset {
-            width: 12px,
-            height: 12px,
-            fill: colorTokens.colors.text-faint,
-            contents: iconCalendar
-          }
-
-          createdText = text {
-            fill: colorTokens.colors.text-faint,
-            contents: "作成 2026-10-02",
-            font-size: typeScale.typeScale.tab
-          }
+        created = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "作成 2026-10-02 09:15",
+          font-size: typeScale.typeScale.tab
         }
       }
 

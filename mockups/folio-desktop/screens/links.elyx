@@ -94,7 +94,7 @@ links = frame {
         layout: {stack: {align-items: .center, item-gap: 6px}},
         corner-radius: 7px,
         padding: [0px, 10px, 0px, 12px],
-        children: [tabOtherLabel],
+        children: tabOtherLabel,
 
         tabOtherLabel = text {
           fill: colorTokens.colors.text-muted,
@@ -102,7 +102,6 @@ links = frame {
           font-size: typeScale.typeScale.tab,
           font-style: "SemiBold"
         }
-
       }
 
       tabNew = frame {
@@ -204,12 +203,12 @@ links = frame {
       }
 
       // リンク・バックリンク・2-hop。本文直下のこの1か所だけに置く。
-      // 上段のグリッドと2-hop の行は同じ12pxのリズムで続け、あいだに見出しも余分な空きも入れない。
+      // 上段のグリッドと2-hop の行のあいだは由来の境界として32px空け、各グループ内は16pxで続ける。あいだに見出しも余分な空きも入れない。
       linkRegion = frame {
         width: 100%,
-        layout: {stack: {direction: .column, item-gap: 12px}},
+        layout: {stack: {direction: .column, item-gap: 32px}},
         padding: [0px, 20px],
-        children: [linkedRow, hopRow1, hopRow2],
+        children: [linkedRow, hopGroup],
 
         // ---- 上段: 直リンクとバックリンクをフラットに混ぜた6列のグリッド ----
         linkedRow = frame {
@@ -247,7 +246,7 @@ links = frame {
 
             cardHledgerBody = frame {
               width: 100%,
-              height: 84px,
+              height: 112px,
               overflow: .clip,
               children: [cardHledgerExcerpt, cardHledgerFade],
 
@@ -262,7 +261,7 @@ links = frame {
               // #18191F は colors.surface と同じ色。抜粋の下端を面へ戻す。
               cardHledgerFade = frame {
                 left: 0px,
-                top: 58px,
+                top: 86px,
                 width: 184px,
                 height: 26px,
                 ignore-stack: .true,
@@ -302,7 +301,7 @@ links = frame {
 
             cardTelecomBody = frame {
               width: 100%,
-              height: 84px,
+              height: 112px,
               overflow: .clip,
               children: cardTelecomExcerpt,
 
@@ -464,7 +463,7 @@ links = frame {
 
             cardReceiptsBody = frame {
               width: 100%,
-              height: 84px,
+              height: 112px,
               overflow: .clip,
               children: [cardReceiptsExcerpt, cardReceiptsFade],
 
@@ -478,7 +477,7 @@ links = frame {
 
               cardReceiptsFade = frame {
                 left: 0px,
-                top: 58px,
+                top: 86px,
                 width: 184px,
                 height: 26px,
                 ignore-stack: .true,
@@ -499,591 +498,598 @@ links = frame {
 
         // ---- 2-hop 1行目: 経由元「固定費の見直し」から先 ----
         // 経由元を1列目のアンカーカードにし、右へ子を連ねる。子は通常カードのまま。
-        hopRow1 = frame {
+        hopGroup = frame {
           width: 100%,
-          layout: {stack: {item-gap: 16px}},
-          children: [
-            viaFixedCosts,
-            cardRent,
-            cardElectricity,
-            cardWater,
-            cardFireInsurance,
-            cardLifeInsurance
-          ],
+          layout: {stack: {direction: .column, item-gap: 16px}},
+          children: [hopRow1, hopRow2],
 
-          // 経由元。本文もサムネイルも持たず、タイトルだけを見せる。
-          // 面を accent-quiet にし、左端へ accent の3pxのガイド線を引いて通常カードと区別する。枠線は使わない。
-          viaFixedCosts = frame {
-            doc: "2-hop の経由元「固定費の見直し」。本文と相互にリンクしているが1枚だけ出す。このカードをクリックすると固定費の見直しを開く。本文もサムネイルも持たず、薄い面と左端のアクセント線だけで通常カードと区別する。",
-            width: 220px,
-            height: 176px,
-            layout: {stack: {}},
-            fill: colorTokens.colors.accent-quiet,
-            corner-radius: 12px,
-            overflow: .clip,
-            children: [viaFixedCostsGuide, viaFixedCostsBody],
+          hopRow1 = frame {
+            width: 100%,
+            layout: {stack: {item-gap: 16px}},
+            children: [
+              viaFixedCosts,
+              cardRent,
+              cardElectricity,
+              cardWater,
+              cardFireInsurance,
+              cardLifeInsurance
+            ],
 
-            viaFixedCostsGuide = frame {
-              width: 3px,
+            // 経由元。本文もサムネイルも持たず、タイトルだけを見せる。
+            // 面を accent-quiet にし、カード自身の左に accent の3pxボーダーを引いて通常カードと区別する。
+            viaFixedCosts = frame {
+              doc: "2-hop の経由元「固定費の見直し」。本文と相互にリンクしているが1枚だけ出す。このカードをクリックすると固定費の見直しを開く。本文もサムネイルも持たず、薄い面と左端のアクセントボーダーだけで通常カードと区別する。",
+              width: 220px,
               height: 176px,
-              fill: colorTokens.colors.accent
-            }
-
-            // タイトルはカード内の水平・垂直とも中央に置き、タイトル専用のカードだと一目で分かるようにする。
-            // 左はガイド線の分だけ余白を詰め、右と同じ幅にして中央をカードの中央に合わせる。
-            viaFixedCostsBody = frame {
-              width: 217px,
-              height: 176px,
-              layout: {
-                stack: {
-                  direction: .column,
-                  justify-content: .center,
-                  align-items: .center
-                }
+              layout: {stack: {}},
+              fill: colorTokens.colors.accent-quiet,
+              border: {
+                color: colorTokens.colors.accent,
+                width: 3px,
+                sides: .left
               },
-              padding: [14px, 15px],
-              children: viaFixedCostsTitle,
-
-              viaFixedCostsTitle = text {
-                width: 100%,
-                fill: colorTokens.colors.text,
-                contents: "固定費の見直し",
-                font-size: 16,
-                font-style: "SemiBold",
-                line-height: 1.4,
-                align: .center
-              }
-            }
-          }
-
-          // 長文。
-          cardRent = frame {
-            width: 220px,
-            height: 176px,
-            layout: {stack: {direction: .column, item-gap: 6px}},
-            fill: colorTokens.colors.surface,
-            corner-radius: 12px,
-            overflow: .clip,
-            padding: 18px,
-            children: [cardRentTitle, cardRentBody],
-
-            cardRentTitle = text {
-              width: 100%,
-              fill: colorTokens.colors.text,
-              contents: "家賃の更新",
-              font-size: 16,
-              font-style: "SemiBold",
-              line-height: 1.4
-            }
-
-            cardRentBody = frame {
-              width: 100%,
-              height: 84px,
+              corner-radius: 12px,
               overflow: .clip,
-              children: [cardRentExcerpt, cardRentFade],
+              children: viaFixedCostsBody,
 
-              cardRentExcerpt = text {
+              // タイトルはカード内の水平・垂直とも中央に置き、タイトル専用のカードだと一目で分かるようにする。
+              viaFixedCostsBody = frame {
                 width: 100%,
-                fill: colorTokens.colors.text-muted,
-                contents: "更新の時期と手数料を先に書き出す。契約書は更新の二か月前までに読み返し、金額の変わるところだけを抜き出す。交渉は一度に一つ、代わりの候補を用意してから臨む。",
-                font-size: 11.5,
-                line-height: 1.45
-              }
-
-              cardRentFade = frame {
-                left: 0px,
-                top: 58px,
-                width: 184px,
-                height: 26px,
-                ignore-stack: .true,
-                fill: {
-                  linear-gradient: {
-                    angle: 180deg,
-                    stops: [
-                      stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
-                      stop(35%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
-                      stop(100%, colorTokens.colors.surface)
-                    ]
+                height: 176px,
+                layout: {
+                  stack: {
+                    direction: .column,
+                    justify-content: .center,
+                    align-items: .center
                   }
+                },
+                padding: [14px, 15px],
+                children: viaFixedCostsTitle,
+
+                viaFixedCostsTitle = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text,
+                  contents: "固定費の見直し",
+                  font-size: 16,
+                  font-style: "SemiBold",
+                  line-height: 1.4,
+                  align: .center
                 }
               }
             }
-          }
 
-          // 1行だけの短文。
-          cardElectricity = frame {
-            width: 220px,
-            height: 176px,
-            layout: {stack: {direction: .column, item-gap: 6px}},
-            fill: colorTokens.colors.surface,
-            corner-radius: 12px,
-            overflow: .clip,
-            padding: 18px,
-            children: [cardElectricityTitle, cardElectricityBody],
-
-            cardElectricityTitle = text {
-              width: 100%,
-              fill: colorTokens.colors.text,
-              contents: "電気代の見直し",
-              font-size: 16,
-              font-style: "SemiBold",
-              line-height: 1.4
-            }
-
-            cardElectricityBody = frame {
-              width: 100%,
-              height: 84px,
+            // 長文。
+            cardRent = frame {
+              width: 220px,
+              height: 176px,
+              layout: {stack: {direction: .column, item-gap: 6px}},
+              fill: colorTokens.colors.surface,
+              corner-radius: 12px,
               overflow: .clip,
-              children: cardElectricityExcerpt,
+              padding: 18px,
+              children: [cardRentTitle, cardRentBody],
 
-              cardElectricityExcerpt = text {
-                width: 100%,
-                fill: colorTokens.colors.text-muted,
-                contents: "契約アンペアと単価を確かめる。",
-                font-size: 11.5,
-                line-height: 1.45
-              }
-            }
-          }
-
-          // 画像サムネイル。
-          cardWater = frame {
-            width: 220px,
-            height: 176px,
-            layout: {stack: {direction: .column, item-gap: 8px}},
-            fill: colorTokens.colors.surface,
-            corner-radius: 12px,
-            overflow: .clip,
-            children: [cardWaterHead, cardWaterThumb, cardWaterBody],
-
-            cardWaterHead = frame {
-              width: 100%,
-              layout: {stack: {direction: .column}},
-              padding: [18px, 18px, 0px],
-              children: cardWaterTitle,
-
-              // タイトルはカード種別によらず最上部に置く。
-              cardWaterTitle = text {
+              cardRentTitle = text {
                 width: 100%,
                 fill: colorTokens.colors.text,
-                contents: "水道代の見直し",
+                contents: "家賃の更新",
                 font-size: 16,
                 font-style: "SemiBold",
                 line-height: 1.4
               }
-            }
 
-            cardWaterThumb = frame {
-              width: 100%,
-              height: 88px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              fill: colorTokens.colors.surface-raised,
-              children: cardWaterThumbIcon,
-
-              cardWaterThumbIcon = asset {
-                width: 24px,
-                height: 24px,
-                fill: colorTokens.colors.text-faint,
-                contents: iconImage
-              }
-            }
-
-            cardWaterBody = frame {
-              width: 100%,
-              layout: {stack: {direction: .column}},
-              padding: [0px, 18px],
-              children: cardWaterExcerpt,
-
-              cardWaterExcerpt = text {
+              cardRentBody = frame {
                 width: 100%,
-                fill: colorTokens.colors.text-muted,
-                contents: "使用量を前年と比べる。",
-                font-size: 11.5,
-                line-height: 1.45
-              }
-            }
-          }
+                height: 112px,
+                overflow: .clip,
+                children: [cardRentExcerpt, cardRentFade],
 
-          // 長文。
-          cardFireInsurance = frame {
-            width: 220px,
-            height: 176px,
-            layout: {stack: {direction: .column, item-gap: 6px}},
-            fill: colorTokens.colors.surface,
-            corner-radius: 12px,
-            overflow: .clip,
-            padding: 18px,
-            children: [cardFireInsuranceTitle, cardFireInsuranceBody],
+                cardRentExcerpt = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "更新の時期と手数料を先に書き出す。契約書は更新の二か月前までに読み返し、金額の変わるところだけを抜き出す。交渉は一度に一つ、代わりの候補を用意してから臨む。",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
 
-            cardFireInsuranceTitle = text {
-              width: 100%,
-              fill: colorTokens.colors.text,
-              contents: "火災保険の更新",
-              font-size: 16,
-              font-style: "SemiBold",
-              line-height: 1.4
-            }
-
-            cardFireInsuranceBody = frame {
-              width: 100%,
-              height: 84px,
-              overflow: .clip,
-              children: [cardFireInsuranceExcerpt, cardFireInsuranceFade],
-
-              cardFireInsuranceExcerpt = text {
-                width: 100%,
-                fill: colorTokens.colors.text-muted,
-                contents: "保険料は毎年同じとは限らない。更新の案内が来たら、補償の範囲と免責の額を前年と並べて見る。建物と家財を分けて考え、足りない分だけを足す。",
-                font-size: 11.5,
-                line-height: 1.45
-              }
-
-              cardFireInsuranceFade = frame {
-                left: 0px,
-                top: 58px,
-                width: 184px,
-                height: 26px,
-                ignore-stack: .true,
-                fill: {
-                  linear-gradient: {
-                    angle: 180deg,
-                    stops: [
-                      stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
-                      stop(35%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
-                      stop(100%, colorTokens.colors.surface)
-                    ]
+                cardRentFade = frame {
+                  left: 0px,
+                  top: 86px,
+                  width: 184px,
+                  height: 26px,
+                  ignore-stack: .true,
+                  fill: {
+                    linear-gradient: {
+                      angle: 180deg,
+                      stops: [
+                        stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                        stop(35%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                        stop(100%, colorTokens.colors.surface)
+                      ]
+                    }
                   }
                 }
               }
             }
-          }
 
-          // 1行だけの短文。
-          cardLifeInsurance = frame {
-            width: 220px,
-            height: 176px,
-            layout: {stack: {direction: .column, item-gap: 6px}},
-            fill: colorTokens.colors.surface,
-            corner-radius: 12px,
-            overflow: .clip,
-            padding: 18px,
-            children: [cardLifeInsuranceTitle, cardLifeInsuranceBody],
-
-            cardLifeInsuranceTitle = text {
-              width: 100%,
-              fill: colorTokens.colors.text,
-              contents: "生命保険の切り替え",
-              font-size: 16,
-              font-style: "SemiBold",
-              line-height: 1.4
-            }
-
-            cardLifeInsuranceBody = frame {
-              width: 100%,
-              height: 84px,
+            // 1行だけの短文。
+            cardElectricity = frame {
+              width: 220px,
+              height: 176px,
+              layout: {stack: {direction: .column, item-gap: 6px}},
+              fill: colorTokens.colors.surface,
+              corner-radius: 12px,
               overflow: .clip,
-              children: cardLifeInsuranceExcerpt,
+              padding: 18px,
+              children: [cardElectricityTitle, cardElectricityBody],
 
-              cardLifeInsuranceExcerpt = text {
-                width: 100%,
-                fill: colorTokens.colors.text-muted,
-                contents: "掛け金と期間を並べて比べる。",
-                font-size: 11.5,
-                line-height: 1.45
-              }
-            }
-          }
-        }
-
-        // ---- 2-hop 2行目: 経由元「2026年の目標」から先 ----
-        hopRow2 = frame {
-          width: 100%,
-          layout: {stack: {item-gap: 16px}},
-          children: [
-            viaGoals2026,
-            cardTaxReturn,
-            cardSavings,
-            cardFurusato,
-            cardJogging,
-            cardMorning
-          ],
-
-          // 経由元。1行目と同じタイトル専用のアンカーカード。
-          viaGoals2026 = frame {
-            doc: "2-hop の経由元「2026年の目標」。本文と相互にリンクしているが1枚だけ出す。このカードをクリックすると2026年の目標を開く。本文もサムネイルも持たず、薄い面と左端のアクセント線だけで通常カードと区別する。",
-            width: 220px,
-            height: 176px,
-            layout: {stack: {}},
-            fill: colorTokens.colors.accent-quiet,
-            corner-radius: 12px,
-            overflow: .clip,
-            children: [viaGoals2026Guide, viaGoals2026Body],
-
-            viaGoals2026Guide = frame {
-              width: 3px,
-              height: 176px,
-              fill: colorTokens.colors.accent
-            }
-
-            viaGoals2026Body = frame {
-              width: 217px,
-              height: 176px,
-              layout: {
-                stack: {
-                  direction: .column,
-                  justify-content: .center,
-                  align-items: .center
-                }
-              },
-              padding: [14px, 15px],
-              children: viaGoals2026Title,
-
-              viaGoals2026Title = text {
+              cardElectricityTitle = text {
                 width: 100%,
                 fill: colorTokens.colors.text,
-                contents: "2026年の目標",
-                font-size: 16,
-                font-style: "SemiBold",
-                line-height: 1.4,
-                align: .center
-              }
-            }
-          }
-
-          // 長文。
-          cardTaxReturn = frame {
-            width: 220px,
-            height: 176px,
-            layout: {stack: {direction: .column, item-gap: 6px}},
-            fill: colorTokens.colors.surface,
-            corner-radius: 12px,
-            overflow: .clip,
-            padding: 18px,
-            children: [cardTaxReturnTitle, cardTaxReturnBody],
-
-            cardTaxReturnTitle = text {
-              width: 100%,
-              fill: colorTokens.colors.text,
-              contents: "確定申告の準備",
-              font-size: 16,
-              font-style: "SemiBold",
-              line-height: 1.4
-            }
-
-            cardTaxReturnBody = frame {
-              width: 100%,
-              height: 84px,
-              overflow: .clip,
-              children: [cardTaxReturnExcerpt, cardTaxReturnFade],
-
-              cardTaxReturnExcerpt = text {
-                width: 100%,
-                fill: colorTokens.colors.text-muted,
-                contents: "医療費の領収書は月ごとに封筒へ入れておく。還付の計算は二月の最初に済ませ、足りない書類は先に取り寄せる。寄付の受領証も同じ場所にまとめておく。",
-                font-size: 11.5,
-                line-height: 1.45
-              }
-
-              cardTaxReturnFade = frame {
-                left: 0px,
-                top: 58px,
-                width: 184px,
-                height: 26px,
-                ignore-stack: .true,
-                fill: {
-                  linear-gradient: {
-                    angle: 180deg,
-                    stops: [
-                      stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
-                      stop(35%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
-                      stop(100%, colorTokens.colors.surface)
-                    ]
-                  }
-                }
-              }
-            }
-          }
-
-          // 1行だけの短文。
-          cardSavings = frame {
-            width: 220px,
-            height: 176px,
-            layout: {stack: {direction: .column, item-gap: 6px}},
-            fill: colorTokens.colors.surface,
-            corner-radius: 12px,
-            overflow: .clip,
-            padding: 18px,
-            children: [cardSavingsTitle, cardSavingsBody],
-
-            cardSavingsTitle = text {
-              width: 100%,
-              fill: colorTokens.colors.text,
-              contents: "積立の記録",
-              font-size: 16,
-              font-style: "SemiBold",
-              line-height: 1.4
-            }
-
-            cardSavingsBody = frame {
-              width: 100%,
-              height: 84px,
-              overflow: .clip,
-              children: cardSavingsExcerpt,
-
-              cardSavingsExcerpt = text {
-                width: 100%,
-                fill: colorTokens.colors.text-muted,
-                contents: "毎月の積立額と残高を残す。",
-                font-size: 11.5,
-                line-height: 1.45
-              }
-            }
-          }
-
-          // 画像サムネイル。
-          cardFurusato = frame {
-            width: 220px,
-            height: 176px,
-            layout: {stack: {direction: .column, item-gap: 8px}},
-            fill: colorTokens.colors.surface,
-            corner-radius: 12px,
-            overflow: .clip,
-            children: [cardFurusatoHead, cardFurusatoThumb, cardFurusatoBody],
-
-            cardFurusatoHead = frame {
-              width: 100%,
-              layout: {stack: {direction: .column}},
-              padding: [18px, 18px, 0px],
-              children: cardFurusatoTitle,
-
-              // タイトルはカード種別によらず最上部に置く。
-              cardFurusatoTitle = text {
-                width: 100%,
-                fill: colorTokens.colors.text,
-                contents: "ふるさと納税",
+                contents: "電気代の見直し",
                 font-size: 16,
                 font-style: "SemiBold",
                 line-height: 1.4
               }
-            }
 
-            cardFurusatoThumb = frame {
-              width: 100%,
-              height: 88px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              fill: colorTokens.colors.surface-raised,
-              children: cardFurusatoThumbIcon,
-
-              cardFurusatoThumbIcon = asset {
-                width: 24px,
-                height: 24px,
-                fill: colorTokens.colors.text-faint,
-                contents: iconImage
-              }
-            }
-
-            cardFurusatoBody = frame {
-              width: 100%,
-              layout: {stack: {direction: .column}},
-              padding: [0px, 18px],
-              children: cardFurusatoExcerpt,
-
-              cardFurusatoExcerpt = text {
+              cardElectricityBody = frame {
                 width: 100%,
-                fill: colorTokens.colors.text-muted,
-                contents: "上限額を年収から計算する。",
-                font-size: 11.5,
-                line-height: 1.45
+                height: 112px,
+                overflow: .clip,
+                children: cardElectricityExcerpt,
+
+                cardElectricityExcerpt = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "契約アンペアと単価を確かめる。",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
               }
             }
-          }
 
-          // 長文。
-          cardJogging = frame {
-            width: 220px,
-            height: 176px,
-            layout: {stack: {direction: .column, item-gap: 6px}},
-            fill: colorTokens.colors.surface,
-            corner-radius: 12px,
-            overflow: .clip,
-            padding: 18px,
-            children: [cardJoggingTitle, cardJoggingBody],
-
-            cardJoggingTitle = text {
-              width: 100%,
-              fill: colorTokens.colors.text,
-              contents: "ジョギングの記録",
-              font-size: 16,
-              font-style: "SemiBold",
-              line-height: 1.4
-            }
-
-            cardJoggingBody = frame {
-              width: 100%,
-              height: 84px,
+            // 画像サムネイル。
+            cardWater = frame {
+              width: 220px,
+              height: 176px,
+              layout: {stack: {direction: .column, item-gap: 8px}},
+              fill: colorTokens.colors.surface,
+              corner-radius: 12px,
               overflow: .clip,
-              children: [cardJoggingExcerpt, cardJoggingFade],
+              children: [cardWaterHead, cardWaterThumb, cardWaterBody],
 
-              cardJoggingExcerpt = text {
+              cardWaterHead = frame {
                 width: 100%,
-                fill: colorTokens.colors.text-muted,
-                contents: "週に三回、川沿いを四十分走る。距離より続けた日数を先に数え、調子の悪い日は歩きに切り替える。靴は五百キロごとに替え、走った日はその日のうちに書き足す。",
-                font-size: 11.5,
-                line-height: 1.45
+                layout: {stack: {direction: .column}},
+                padding: [18px, 18px, 0px],
+                children: cardWaterTitle,
+
+                // タイトルはカード種別によらず最上部に置く。
+                cardWaterTitle = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text,
+                  contents: "水道代の見直し",
+                  font-size: 16,
+                  font-style: "SemiBold",
+                  line-height: 1.4
+                }
               }
 
-              cardJoggingFade = frame {
-                left: 0px,
-                top: 58px,
-                width: 184px,
-                height: 26px,
-                ignore-stack: .true,
-                fill: {
-                  linear-gradient: {
-                    angle: 180deg,
-                    stops: [
-                      stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
-                      stop(35%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
-                      stop(100%, colorTokens.colors.surface)
-                    ]
+              cardWaterThumb = frame {
+                width: 100%,
+                height: 88px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                fill: colorTokens.colors.surface-raised,
+                children: cardWaterThumbIcon,
+
+                cardWaterThumbIcon = asset {
+                  width: 24px,
+                  height: 24px,
+                  fill: colorTokens.colors.text-faint,
+                  contents: iconImage
+                }
+              }
+
+              cardWaterBody = frame {
+                width: 100%,
+                layout: {stack: {direction: .column}},
+                padding: [0px, 18px],
+                children: cardWaterExcerpt,
+
+                cardWaterExcerpt = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "使用量を前年と比べる。",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+              }
+            }
+
+            // 長文。
+            cardFireInsurance = frame {
+              width: 220px,
+              height: 176px,
+              layout: {stack: {direction: .column, item-gap: 6px}},
+              fill: colorTokens.colors.surface,
+              corner-radius: 12px,
+              overflow: .clip,
+              padding: 18px,
+              children: [cardFireInsuranceTitle, cardFireInsuranceBody],
+
+              cardFireInsuranceTitle = text {
+                width: 100%,
+                fill: colorTokens.colors.text,
+                contents: "火災保険の更新",
+                font-size: 16,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+
+              cardFireInsuranceBody = frame {
+                width: 100%,
+                height: 112px,
+                overflow: .clip,
+                children: [cardFireInsuranceExcerpt, cardFireInsuranceFade],
+
+                cardFireInsuranceExcerpt = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "保険料は毎年同じとは限らない。更新の案内が来たら、補償の範囲と免責の額を前年と並べて見る。建物と家財を分けて考え、足りない分だけを足す。",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+
+                cardFireInsuranceFade = frame {
+                  left: 0px,
+                  top: 86px,
+                  width: 184px,
+                  height: 26px,
+                  ignore-stack: .true,
+                  fill: {
+                    linear-gradient: {
+                      angle: 180deg,
+                      stops: [
+                        stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                        stop(35%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                        stop(100%, colorTokens.colors.surface)
+                      ]
+                    }
                   }
+                }
+              }
+            }
+
+            // 1行だけの短文。
+            cardLifeInsurance = frame {
+              width: 220px,
+              height: 176px,
+              layout: {stack: {direction: .column, item-gap: 6px}},
+              fill: colorTokens.colors.surface,
+              corner-radius: 12px,
+              overflow: .clip,
+              padding: 18px,
+              children: [cardLifeInsuranceTitle, cardLifeInsuranceBody],
+
+              cardLifeInsuranceTitle = text {
+                width: 100%,
+                fill: colorTokens.colors.text,
+                contents: "生命保険の切り替え",
+                font-size: 16,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+
+              cardLifeInsuranceBody = frame {
+                width: 100%,
+                height: 112px,
+                overflow: .clip,
+                children: cardLifeInsuranceExcerpt,
+
+                cardLifeInsuranceExcerpt = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "掛け金と期間を並べて比べる。",
+                  font-size: 11.5,
+                  line-height: 1.45
                 }
               }
             }
           }
 
-          // 1行だけの短文。
-          cardMorning = frame {
-            width: 220px,
-            height: 176px,
-            layout: {stack: {direction: .column, item-gap: 6px}},
-            fill: colorTokens.colors.surface,
-            corner-radius: 12px,
-            overflow: .clip,
-            padding: 18px,
-            children: [cardMorningTitle, cardMorningBody],
+          // ---- 2-hop 2行目: 経由元「2026年の目標」から先 ----
+          hopRow2 = frame {
+            width: 100%,
+            layout: {stack: {item-gap: 16px}},
+            children: [
+              viaGoals2026,
+              cardTaxReturn,
+              cardSavings,
+              cardFurusato,
+              cardJogging,
+              cardMorning
+            ],
 
-            cardMorningTitle = text {
-              width: 100%,
-              fill: colorTokens.colors.text,
-              contents: "朝の支度",
-              font-size: 16,
-              font-style: "SemiBold",
-              line-height: 1.4
+            // 経由元。1行目と同じタイトル専用のアンカーカード。
+            viaGoals2026 = frame {
+              doc: "2-hop の経由元「2026年の目標」。本文と相互にリンクしているが1枚だけ出す。このカードをクリックすると2026年の目標を開く。本文もサムネイルも持たず、薄い面と左端のアクセントボーダーだけで通常カードと区別する。",
+              width: 220px,
+              height: 176px,
+              layout: {stack: {}},
+              fill: colorTokens.colors.accent-quiet,
+              border: {
+                color: colorTokens.colors.accent,
+                width: 3px,
+                sides: .left
+              },
+              corner-radius: 12px,
+              overflow: .clip,
+              children: viaGoals2026Body,
+
+              viaGoals2026Body = frame {
+                width: 100%,
+                height: 176px,
+                layout: {
+                  stack: {
+                    direction: .column,
+                    justify-content: .center,
+                    align-items: .center
+                  }
+                },
+                padding: [14px, 15px],
+                children: viaGoals2026Title,
+
+                viaGoals2026Title = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text,
+                  contents: "2026年の目標",
+                  font-size: 16,
+                  font-style: "SemiBold",
+                  line-height: 1.4,
+                  align: .center
+                }
+              }
             }
 
-            cardMorningBody = frame {
-              width: 100%,
-              height: 84px,
+            // 長文。
+            cardTaxReturn = frame {
+              width: 220px,
+              height: 176px,
+              layout: {stack: {direction: .column, item-gap: 6px}},
+              fill: colorTokens.colors.surface,
+              corner-radius: 12px,
               overflow: .clip,
-              children: cardMorningExcerpt,
+              padding: 18px,
+              children: [cardTaxReturnTitle, cardTaxReturnBody],
 
-              cardMorningExcerpt = text {
+              cardTaxReturnTitle = text {
                 width: 100%,
-                fill: colorTokens.colors.text-muted,
-                contents: "前の晩に服を決めておく。",
-                font-size: 11.5,
-                line-height: 1.45
+                fill: colorTokens.colors.text,
+                contents: "確定申告の準備",
+                font-size: 16,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+
+              cardTaxReturnBody = frame {
+                width: 100%,
+                height: 112px,
+                overflow: .clip,
+                children: [cardTaxReturnExcerpt, cardTaxReturnFade],
+
+                cardTaxReturnExcerpt = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "医療費の領収書は月ごとに封筒へ入れておく。還付の計算は二月の最初に済ませ、足りない書類は先に取り寄せる。寄付の受領証も同じ場所にまとめておく。",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+
+                cardTaxReturnFade = frame {
+                  left: 0px,
+                  top: 86px,
+                  width: 184px,
+                  height: 26px,
+                  ignore-stack: .true,
+                  fill: {
+                    linear-gradient: {
+                      angle: 180deg,
+                      stops: [
+                        stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                        stop(35%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                        stop(100%, colorTokens.colors.surface)
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+
+            // 1行だけの短文。
+            cardSavings = frame {
+              width: 220px,
+              height: 176px,
+              layout: {stack: {direction: .column, item-gap: 6px}},
+              fill: colorTokens.colors.surface,
+              corner-radius: 12px,
+              overflow: .clip,
+              padding: 18px,
+              children: [cardSavingsTitle, cardSavingsBody],
+
+              cardSavingsTitle = text {
+                width: 100%,
+                fill: colorTokens.colors.text,
+                contents: "積立の記録",
+                font-size: 16,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+
+              cardSavingsBody = frame {
+                width: 100%,
+                height: 112px,
+                overflow: .clip,
+                children: cardSavingsExcerpt,
+
+                cardSavingsExcerpt = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "毎月の積立額と残高を残す。",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+              }
+            }
+
+            // 画像サムネイル。
+            cardFurusato = frame {
+              width: 220px,
+              height: 176px,
+              layout: {stack: {direction: .column, item-gap: 8px}},
+              fill: colorTokens.colors.surface,
+              corner-radius: 12px,
+              overflow: .clip,
+              children: [cardFurusatoHead, cardFurusatoThumb, cardFurusatoBody],
+
+              cardFurusatoHead = frame {
+                width: 100%,
+                layout: {stack: {direction: .column}},
+                padding: [18px, 18px, 0px],
+                children: cardFurusatoTitle,
+
+                // タイトルはカード種別によらず最上部に置く。
+                cardFurusatoTitle = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text,
+                  contents: "ふるさと納税",
+                  font-size: 16,
+                  font-style: "SemiBold",
+                  line-height: 1.4
+                }
+              }
+
+              cardFurusatoThumb = frame {
+                width: 100%,
+                height: 88px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                fill: colorTokens.colors.surface-raised,
+                children: cardFurusatoThumbIcon,
+
+                cardFurusatoThumbIcon = asset {
+                  width: 24px,
+                  height: 24px,
+                  fill: colorTokens.colors.text-faint,
+                  contents: iconImage
+                }
+              }
+
+              cardFurusatoBody = frame {
+                width: 100%,
+                layout: {stack: {direction: .column}},
+                padding: [0px, 18px],
+                children: cardFurusatoExcerpt,
+
+                cardFurusatoExcerpt = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "上限額を年収から計算する。",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+              }
+            }
+
+            // 長文。
+            cardJogging = frame {
+              width: 220px,
+              height: 176px,
+              layout: {stack: {direction: .column, item-gap: 6px}},
+              fill: colorTokens.colors.surface,
+              corner-radius: 12px,
+              overflow: .clip,
+              padding: 18px,
+              children: [cardJoggingTitle, cardJoggingBody],
+
+              cardJoggingTitle = text {
+                width: 100%,
+                fill: colorTokens.colors.text,
+                contents: "ジョギングの記録",
+                font-size: 16,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+
+              cardJoggingBody = frame {
+                width: 100%,
+                height: 112px,
+                overflow: .clip,
+                children: [cardJoggingExcerpt, cardJoggingFade],
+
+                cardJoggingExcerpt = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "週に三回、川沿いを四十分走る。距離より続けた日数を先に数え、調子の悪い日は歩きに切り替える。靴は五百キロごとに替え、走った日はその日のうちに書き足す。",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+
+                cardJoggingFade = frame {
+                  left: 0px,
+                  top: 86px,
+                  width: 184px,
+                  height: 26px,
+                  ignore-stack: .true,
+                  fill: {
+                    linear-gradient: {
+                      angle: 180deg,
+                      stops: [
+                        stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                        stop(35%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                        stop(100%, colorTokens.colors.surface)
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+
+            // 1行だけの短文。
+            cardMorning = frame {
+              width: 220px,
+              height: 176px,
+              layout: {stack: {direction: .column, item-gap: 6px}},
+              fill: colorTokens.colors.surface,
+              corner-radius: 12px,
+              overflow: .clip,
+              padding: 18px,
+              children: [cardMorningTitle, cardMorningBody],
+
+              cardMorningTitle = text {
+                width: 100%,
+                fill: colorTokens.colors.text,
+                contents: "朝の支度",
+                font-size: 16,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+
+              cardMorningBody = frame {
+                width: 100%,
+                height: 112px,
+                overflow: .clip,
+                children: cardMorningExcerpt,
+
+                cardMorningExcerpt = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "前の晩に服を決めておく。",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
               }
             }
           }
@@ -1181,7 +1187,7 @@ linksOverflow = frame {
         layout: {stack: {align-items: .center, item-gap: 6px}},
         corner-radius: 7px,
         padding: [0px, 10px, 0px, 12px],
-        children: [tabOtherLabel],
+        children: tabOtherLabel,
 
         tabOtherLabel = text {
           fill: colorTokens.colors.text-muted,
@@ -1189,7 +1195,6 @@ linksOverflow = frame {
           font-size: typeScale.typeScale.tab,
           font-style: "SemiBold"
         }
-
       }
 
       tabNew = frame {
@@ -1268,7 +1273,7 @@ linksOverflow = frame {
       // 子が6枚以上ある経由元「毎月の固定費をまとめて見直す」から先。2行に折り返す。
       linkRegion = frame {
         width: 100%,
-        layout: {stack: {direction: .column, item-gap: 12px}},
+        layout: {stack: {direction: .column, item-gap: 16px}},
         padding: [0px, 20px],
         children: [hopRow1, hopRow2],
 
@@ -1285,25 +1290,20 @@ linksOverflow = frame {
             cardLifeInsurance
           ],
 
-          // 経由元。タイトルだけをカードの中央に置く。面は accent-quiet、左端は accent の3pxのガイド線。
+          // 経由元。タイトルだけをカードの中央に置く。面は accent-quiet、カード自身の左が accent の3pxボーダー。
           viaFixedCosts = frame {
             doc: "2-hop の経由元。子が6枚以上あるのでこの行はアンカー1枚と子5枚で埋まり、残りは次の行へ回る。",
             width: 220px,
             height: 176px,
             layout: {stack: {}},
             fill: colorTokens.colors.accent-quiet,
+            border: {color: colorTokens.colors.accent, width: 3px, sides: .left},
             corner-radius: 12px,
             overflow: .clip,
-            children: [viaFixedCostsGuide, viaFixedCostsBody],
-
-            viaFixedCostsGuide = frame {
-              width: 3px,
-              height: 176px,
-              fill: colorTokens.colors.accent
-            }
+            children: viaFixedCostsBody,
 
             viaFixedCostsBody = frame {
-              width: 217px,
+              width: 100%,
               height: 176px,
               layout: {
                 stack: {
@@ -1348,7 +1348,7 @@ linksOverflow = frame {
 
             cardRentBody = frame {
               width: 100%,
-              height: 84px,
+              height: 112px,
               overflow: .clip,
               children: cardRentExcerpt,
 
@@ -1383,7 +1383,7 @@ linksOverflow = frame {
 
             cardElectricityBody = frame {
               width: 100%,
-              height: 84px,
+              height: 112px,
               overflow: .clip,
               children: cardElectricityExcerpt,
 
@@ -1475,7 +1475,7 @@ linksOverflow = frame {
 
             cardFireInsuranceBody = frame {
               width: 100%,
-              height: 84px,
+              height: 112px,
               overflow: .clip,
               children: cardFireInsuranceExcerpt,
 
@@ -1510,7 +1510,7 @@ linksOverflow = frame {
 
             cardLifeInsuranceBody = frame {
               width: 100%,
-              height: 84px,
+              height: 112px,
               overflow: .clip,
               children: cardLifeInsuranceExcerpt,
 
@@ -1555,7 +1555,7 @@ linksOverflow = frame {
 
             cardTaxReturnBody = frame {
               width: 100%,
-              height: 84px,
+              height: 112px,
               overflow: .clip,
               children: cardTaxReturnExcerpt,
 
@@ -1590,7 +1590,7 @@ linksOverflow = frame {
 
             cardSavingsBody = frame {
               width: 100%,
-              height: 84px,
+              height: 112px,
               overflow: .clip,
               children: cardSavingsExcerpt,
 

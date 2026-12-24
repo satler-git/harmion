@@ -1,1031 +1,3100 @@
 import "../tokens/colors.elyx" as colorTokens
 import "../tokens/type.elyx" as typeScale
 import "../assets/icons/chevron-down.svg" as iconChevronDown
-import "../assets/icons/copy.svg" as iconCopy
-import "../assets/icons/fold.svg" as iconFold
+import "../assets/icons/chevron-right.svg" as iconChevronRight
 import "../assets/icons/external.svg" as iconExternal
 import "../assets/icons/dots.svg" as iconDots
-import "../assets/icons/pencil.svg" as iconPencil
-import "../assets/icons/unlink.svg" as iconUnlink
+import "../assets/icons/copy.svg" as iconCopy
 import "../assets/icons/link.svg" as iconLink
-import "../assets/icons/check.svg" as iconCheck
+import "../assets/icons/unlink.svg" as iconUnlink
 
-// 埋め込み（![[...]] と ! フェンス）の各状態。各面は 1440px 幅のウィンドウ断片で、本文カラムは editor.elyx と同じ中央 800px に置く。
-// 種類の見分け: 埋め込みは上キャップ（surface-raised の面）と下端の閉じ線で挟む。コード（! フェンス）はキャップも閉じ線も持たず、code-bg の面に言語ラベルと行番号だけを置く。
-// 下端はキャップにしない。囲みの終端は 1px の閉じ線（hairline-strong）だけで示し、ボタンの行を置かない。折りたたみは上キャップ左端のトグルに一本化する。
-// ラベルはスニペットの形式・言語（ledger / rust）だけ。通常のページ埋め込みにはラベルを出さない。
+// 埋め込み（ページ埋め込み・snippet・未解決）の各状態。
+// 解決済みページ埋め込みは Variant 1 改: 面・深さごとの字下げを持たない。全階層のタイトル行と本文を同じ左端に揃え、展開中のレベルだけを左の [ ブラケットで示す。
+// 通常幅は 800px カラムの左外側（-24/-16/-8px）にブラケットを置き、狭い窓はカラム左端に24px帯を取って 0/8/16px に置く。終端の独立した閉じ線は持たない。
+// snippet 埋め込みは現行どおり箱型（30px キャップ、言語ラベル、code-bg、コピー＋メニュー、下端線なし）。未解決の非 Interpreter は Option C の36px一行。
 stateNormal = frame {
-  doc: "通常: 上キャップ（開閉・タイトル・種類・開く・メニュー）＋本体＋下端の閉じ線。折りたたみは上キャップ左端のトグルだけ。操作はアイコンで、ヒットエリアは 28px。",
-  left: 280px,
+  doc: "通常幅（1440×900）: 深さ1〜3を展開し、深さ3の1枚を折りたたみ、深さ4を通常リンクへフォールバックした例。面・字下げなし、展開中のブラケットだけを示す。",
+  left: 0px,
   top: 0px,
   width: 1440px,
-  height: 240px,
+  height: 900px,
   fill: colorTokens.colors.bg,
   overflow: .clip,
-  children: normalEmbed,
+  children: column,
 
-  normalEmbed = frame {
+  column = frame {
     left: 320px,
-    top: 40px,
+    top: 48px,
     width: 800px,
-    layout: {stack: {direction: .column}},
-    corner-radius: 10px,
-    overflow: .clip,
-    children: [normalTop, normalBody, normalBottomLine],
+    layout: {stack: {direction: .column, item-gap: 14px}},
+    children: [heading, stateNormalEmbed, tail],
 
-    normalTop = frame {
+    heading = text {
       width: 100%,
-      height: 40px,
-      layout: {stack: {justify-content: .space-between, align-items: .center}},
-      fill: colorTokens.colors.surface-raised,
-      padding: [0px, 8px],
-      children: [normalTopLeft, normalTopRight],
-
-      normalTopLeft = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 6px}},
-        children: [normalFoldButton, normalTitle, normalKind],
-
-        normalFoldButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: normalFoldIcon,
-
-          normalFoldIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconChevronDown
-          }
-        }
-
-        normalTitle = text {
-          fill: colorTokens.colors.text,
-          contents: "買い物ジャーナル",
-          font-size: typeScale.typeScale.small,
-          font-style: "SemiBold",
-          line-height: 1.4
-        }
-
-        normalKind = text {
-          fill: colorTokens.colors.text-faint,
-          contents: "ledger",
-          font-size: typeScale.typeScale.label,
-          font-family: "Monaspace Argon"
-        }
-      }
-
-      normalTopRight = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 2px}},
-        children: [normalOpenButton, normalMoreButton],
-
-        normalOpenButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: normalOpenIcon,
-
-          normalOpenIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconExternal
-          }
-        }
-
-        normalMoreButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: normalMoreIcon,
-
-          normalMoreIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconDots
-          }
-        }
-      }
+      fill: colorTokens.colors.text,
+      subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+      contents: "## 固定費",
+      font-size: typeScale.typeScale.h2,
+      font-style: "SemiBold",
+      line-height: 1.4
     }
 
-    normalBody = frame {
+    stateNormalEmbed = frame {
       width: 100%,
-      layout: {stack: {direction: .column, item-gap: 6px}},
-      fill: colorTokens.colors.surface,
-      padding: [12px, 14px],
-      children: [normalLine1, normalLine2, normalLine3],
+      layout: {stack: {direction: .column}},
+      children: [
+        stateNormalEmbedBracket,
+        stateNormalEmbedBracketTop,
+        stateNormalEmbedBracketBottom,
+        stateNormalEmbedCap,
+        stateNormalEmbedBody
+      ],
 
-      normalLine1 = text {
-        fill: colorTokens.colors.text-muted,
-        contents: "2026-11-16 * 買い物    支出:食費    1,200 JPY",
-        font-size: 12,
-        font-family: "Monaspace Argon"
+      stateNormalEmbedBracket = frame {
+        left: -24px,
+        top: 0px,
+        bottom: 0px,
+        width: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
       }
 
-      normalLine2 = text {
-        fill: colorTokens.colors.text-muted,
-        contents: "2026-11-17 * 電車      支出:交通      420 JPY",
-        font-size: 12,
-        font-family: "Monaspace Argon"
+      stateNormalEmbedBracketTop = frame {
+        left: -24px,
+        top: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
       }
 
-      normalLine3 = text {
-        fill: colorTokens.colors.text-muted,
-        contents: "2026-11-20 * 家賃      支出:住居   98,000 JPY",
-        font-size: 12,
-        font-family: "Monaspace Argon"
+      stateNormalEmbedBracketBottom = frame {
+        left: -24px,
+        bottom: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
       }
-    }
 
-    // 下端は囲みの終端を示す閉じ線だけ。ボタンの行は置かない。
-    normalBottomLine = frame {
-      width: 100%,
-      height: 1px,
-      fill: colorTokens.colors.hairline-strong
-    }
-  }
-}
+      stateNormalEmbedCap = frame {
+        width: 100%,
+        height: 40px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [stateNormalEmbedCapLeft, stateNormalEmbedCapRight],
 
-stateMenu = frame {
-  doc: "上キャップの「…」を開いた状態。項目は編集・ページで開く・リンク解除。折りたたみは上キャップ左端のトグルに一本化する。",
-  left: 2020px,
-  top: 0px,
-  width: 1440px,
-  height: 250px,
-  fill: colorTokens.colors.bg,
-  overflow: .clip,
-  children: [menuEmbed, capMenu],
-
-  menuEmbed = frame {
-    left: 320px,
-    top: 40px,
-    width: 800px,
-    layout: {stack: {direction: .column}},
-    corner-radius: 10px,
-    overflow: .clip,
-    children: [menuTop, menuBody, menuBottomLine],
-
-    menuTop = frame {
-      width: 100%,
-      height: 40px,
-      layout: {stack: {justify-content: .space-between, align-items: .center}},
-      fill: colorTokens.colors.surface-raised,
-      padding: [0px, 8px],
-      children: [menuTopLeft, menuTopRight],
-
-      menuTopLeft = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 6px}},
-        children: [menuFoldButton, menuTitle, menuKind],
-
-        menuFoldButton = frame {
-          width: 28px,
+        stateNormalEmbedCapLeft = frame {
           height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: menuFoldIcon,
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          children: [stateNormalEmbedCapFold, stateNormalEmbedCapTitle],
 
-          menuFoldIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconChevronDown
+          stateNormalEmbedCapFold = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateNormalEmbedCapFoldIcon,
+
+            stateNormalEmbedCapFoldIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconChevronDown
+            }
           }
-        }
 
-        menuTitle = text {
-          fill: colorTokens.colors.text,
-          contents: "買い物ジャーナル",
-          font-size: typeScale.typeScale.small,
-          font-style: "SemiBold",
-          line-height: 1.4
-        }
-
-        menuKind = text {
-          fill: colorTokens.colors.text-faint,
-          contents: "ledger",
-          font-size: typeScale.typeScale.label,
-          font-family: "Monaspace Argon"
-        }
-      }
-
-      menuTopRight = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 2px}},
-        children: [menuOpenButton, menuMoreButton],
-
-        menuOpenButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: menuOpenIcon,
-
-          menuOpenIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconExternal
-          }
-        }
-
-        // メニューを開いているボタン。押下中の面を出す。
-        menuMoreButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          fill: colorTokens.colors.surface-hover,
-          corner-radius: 6px,
-          children: menuMoreIcon,
-
-          menuMoreIcon = asset {
-            width: 15px,
-            height: 15px,
+          stateNormalEmbedCapTitle = text {
             fill: colorTokens.colors.text,
-            contents: iconDots
+            contents: "固定費の見直し",
+            font-size: typeScale.typeScale.embed-title,
+            font-style: "SemiBold",
+            line-height: 1.4
           }
         }
-      }
-    }
 
-    menuBody = frame {
-      width: 100%,
-      layout: {stack: {direction: .column, item-gap: 6px}},
-      fill: colorTokens.colors.surface,
-      padding: [12px, 14px],
-      children: [menuLine1, menuLine2, menuLine3],
-
-      menuLine1 = text {
-        fill: colorTokens.colors.text-muted,
-        contents: "2026-11-16 * 買い物    支出:食費    1,200 JPY",
-        font-size: 12,
-        font-family: "Monaspace Argon"
-      }
-
-      menuLine2 = text {
-        fill: colorTokens.colors.text-muted,
-        contents: "2026-11-17 * 電車      支出:交通      420 JPY",
-        font-size: 12,
-        font-family: "Monaspace Argon"
-      }
-
-      menuLine3 = text {
-        fill: colorTokens.colors.text-muted,
-        contents: "2026-11-20 * 家賃      支出:住居   98,000 JPY",
-        font-size: 12,
-        font-family: "Monaspace Argon"
-      }
-    }
-
-    menuBottomLine = frame {
-      width: 100%,
-      height: 1px,
-      fill: colorTokens.colors.hairline-strong
-    }
-  }
-
-  // 上キャップの「…」から開く操作。ソースを開くは無い。
-  capMenu = frame {
-    left: 930px,
-    top: 74px,
-    width: 184px,
-    layout: {stack: {direction: .column}},
-    fill: colorTokens.colors.surface-raised,
-    border: colorTokens.colors.hairline,
-    shadow: {
-      drop-shadow: {
-        color: rgb(0%, 0%, 0%, 50.1961%),
-        offset: point(0px, 8px),
-        blur-radius: 16px
-      }
-    },
-    corner-radius: 8px,
-    padding: 4px,
-    children: [menuEdit, menuOpenItem, menuUnlinkItem],
-
-    menuEdit = frame {
-      width: 100%,
-      height: 32px,
-      layout: {stack: {align-items: .center, item-gap: 8px}},
-      fill: colorTokens.colors.surface-hover,
-      corner-radius: 6px,
-      padding: [0px, 8px],
-      children: [menuEditIcon, menuEditLabel],
-
-      menuEditIcon = asset {
-        width: 14px,
-        height: 14px,
-        fill: colorTokens.colors.text-muted,
-        contents: iconPencil
-      }
-
-      menuEditLabel = text {
-        fill: colorTokens.colors.text,
-        contents: "編集",
-        font-size: typeScale.typeScale.small
-      }
-    }
-
-    menuOpenItem = frame {
-      width: 100%,
-      height: 32px,
-      layout: {stack: {align-items: .center, item-gap: 8px}},
-      corner-radius: 6px,
-      padding: [0px, 8px],
-      children: [menuOpenItemIcon, menuOpenItemLabel],
-
-      menuOpenItemIcon = asset {
-        width: 14px,
-        height: 14px,
-        fill: colorTokens.colors.text-muted,
-        contents: iconExternal
-      }
-
-      menuOpenItemLabel = text {
-        fill: colorTokens.colors.text,
-        contents: "ページで開く",
-        font-size: typeScale.typeScale.small
-      }
-    }
-
-    menuUnlinkItem = frame {
-      width: 100%,
-      height: 32px,
-      layout: {stack: {align-items: .center, item-gap: 8px}},
-      corner-radius: 6px,
-      padding: [0px, 8px],
-      children: [menuUnlinkIcon, menuUnlinkLabel],
-
-      menuUnlinkIcon = asset {
-        width: 14px,
-        height: 14px,
-        fill: colorTokens.colors.text-muted,
-        contents: iconUnlink
-      }
-
-      menuUnlinkLabel = text {
-        fill: colorTokens.colors.text,
-        contents: "リンク解除",
-        font-size: typeScale.typeScale.small
-      }
-    }
-  }
-}
-
-stateCollapsed = frame {
-  doc: "折りたたみ: タイトル行の1行だけ。左端のトグルで開き、右端に開くアイコンとメニューの両方を残す。プレビューの行は置かない。",
-  left: 280px,
-  top: 320px,
-  width: 1440px,
-  height: 120px,
-  fill: colorTokens.colors.bg,
-  overflow: .clip,
-  children: collapsedEmbed,
-
-  collapsedEmbed = frame {
-    left: 320px,
-    top: 40px,
-    width: 800px,
-    layout: {stack: {direction: .column}},
-    corner-radius: 10px,
-    overflow: .clip,
-    children: collapsedTop,
-
-    collapsedTop = frame {
-      width: 100%,
-      height: 40px,
-      layout: {stack: {justify-content: .space-between, align-items: .center}},
-      fill: colorTokens.colors.surface-raised,
-      padding: [0px, 8px],
-      children: [collapsedTopLeft, collapsedTopRight],
-
-      collapsedTopLeft = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 6px}},
-        children: [collapsedFoldButton, collapsedTitle, collapsedKind],
-
-        collapsedFoldButton = frame {
-          width: 28px,
+        stateNormalEmbedCapRight = frame {
           height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: collapsedFoldIcon,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          children: [stateNormalEmbedCapOpen, stateNormalEmbedCapMore],
 
-          collapsedFoldIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconFold
+          stateNormalEmbedCapOpen = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateNormalEmbedCapOpenIcon,
+
+            stateNormalEmbedCapOpenIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconExternal
+            }
           }
-        }
 
-        collapsedTitle = text {
-          fill: colorTokens.colors.text,
-          contents: "買い物ジャーナル",
-          font-size: typeScale.typeScale.small,
-          font-style: "SemiBold",
-          line-height: 1.4
-        }
+          stateNormalEmbedCapMore = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateNormalEmbedCapMoreIcon,
 
-        collapsedKind = text {
-          fill: colorTokens.colors.text-faint,
-          contents: "ledger",
-          font-size: typeScale.typeScale.label,
-          font-family: "Monaspace Argon"
-        }
-      }
-
-      collapsedTopRight = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 2px}},
-        children: [collapsedOpenButton, collapsedMoreButton],
-
-        collapsedOpenButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: collapsedOpenIcon,
-
-          collapsedOpenIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconExternal
-          }
-        }
-
-        collapsedMoreButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: collapsedMoreIcon,
-
-          collapsedMoreIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconDots
+            stateNormalEmbedCapMoreIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconDots
+            }
           }
         }
       }
+
+      stateNormalEmbedBody = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 10px}},
+        padding: [8px, 0px, 12px],
+        children: [stateNormalEmbedPara0, stateNormalEmbedC0],
+
+        stateNormalEmbedPara0 = text {
+          width: 100%,
+          fill: colorTokens.colors.text-muted,
+          contents: "毎月の固定費を洗い出し、見直しの候補を書き留める。",
+          font-size: typeScale.typeScale.embed-body,
+          line-height: 1.65
+        }
+
+        stateNormalEmbedC0 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          children: [
+            stateNormalEmbedC0Bracket,
+            stateNormalEmbedC0BracketTop,
+            stateNormalEmbedC0BracketBottom,
+            stateNormalEmbedC0Cap,
+            stateNormalEmbedC0Body
+          ],
+
+          stateNormalEmbedC0Bracket = frame {
+            left: -16px,
+            top: 0px,
+            bottom: 0px,
+            width: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateNormalEmbedC0BracketTop = frame {
+            left: -16px,
+            top: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateNormalEmbedC0BracketBottom = frame {
+            left: -16px,
+            bottom: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateNormalEmbedC0Cap = frame {
+            width: 100%,
+            height: 40px,
+            layout: {
+              stack: {justify-content: .space-between, align-items: .center}
+            },
+            children: [stateNormalEmbedC0CapLeft, stateNormalEmbedC0CapRight],
+
+            stateNormalEmbedC0CapLeft = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 6px}},
+              children: [stateNormalEmbedC0CapFold, stateNormalEmbedC0CapTitle],
+
+              stateNormalEmbedC0CapFold = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateNormalEmbedC0CapFoldIcon,
+
+                stateNormalEmbedC0CapFoldIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconChevronDown
+                }
+              }
+
+              stateNormalEmbedC0CapTitle = text {
+                fill: colorTokens.colors.text,
+                contents: "家計簿の付け方",
+                font-size: typeScale.typeScale.embed-title,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+            }
+
+            stateNormalEmbedC0CapRight = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 2px}},
+              children: [stateNormalEmbedC0CapOpen, stateNormalEmbedC0CapMore],
+
+              stateNormalEmbedC0CapOpen = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateNormalEmbedC0CapOpenIcon,
+
+                stateNormalEmbedC0CapOpenIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconExternal
+                }
+              }
+
+              stateNormalEmbedC0CapMore = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateNormalEmbedC0CapMoreIcon,
+
+                stateNormalEmbedC0CapMoreIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconDots
+                }
+              }
+            }
+          }
+
+          stateNormalEmbedC0Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column, item-gap: 10px}},
+            padding: [8px, 0px, 12px],
+            children: [
+              stateNormalEmbedC0Para0,
+              stateNormalEmbedC0C0,
+              stateNormalEmbedC0C1
+            ],
+
+            stateNormalEmbedC0Para0 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "日々の支出を記録する。",
+              font-size: typeScale.typeScale.embed-body,
+              line-height: 1.65
+            }
+
+            stateNormalEmbedC0C0 = frame {
+              width: 100%,
+              layout: {stack: {direction: .column}},
+              children: [
+                stateNormalEmbedC0C0Bracket,
+                stateNormalEmbedC0C0BracketTop,
+                stateNormalEmbedC0C0BracketBottom,
+                stateNormalEmbedC0C0Cap,
+                stateNormalEmbedC0C0Body
+              ],
+
+              stateNormalEmbedC0C0Bracket = frame {
+                left: -8px,
+                top: 0px,
+                bottom: 0px,
+                width: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateNormalEmbedC0C0BracketTop = frame {
+                left: -8px,
+                top: 0px,
+                width: 8px,
+                height: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateNormalEmbedC0C0BracketBottom = frame {
+                left: -8px,
+                bottom: 0px,
+                width: 8px,
+                height: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateNormalEmbedC0C0Cap = frame {
+                width: 100%,
+                height: 36px,
+                layout: {
+                  stack: {justify-content: .space-between, align-items: .center}
+                },
+                children: [
+                  stateNormalEmbedC0C0CapLeft,
+                  stateNormalEmbedC0C0CapRight
+                ],
+
+                stateNormalEmbedC0C0CapLeft = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 6px}},
+                  children: [
+                    stateNormalEmbedC0C0CapFold,
+                    stateNormalEmbedC0C0CapTitle
+                  ],
+
+                  stateNormalEmbedC0C0CapFold = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateNormalEmbedC0C0CapFoldIcon,
+
+                    stateNormalEmbedC0C0CapFoldIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-faint,
+                      contents: iconChevronDown
+                    }
+                  }
+
+                  stateNormalEmbedC0C0CapTitle = text {
+                    fill: colorTokens.colors.text-muted,
+                    contents: "毎月のレビュー",
+                    font-size: typeScale.typeScale.embed-title,
+                    font-style: "SemiBold",
+                    line-height: 1.4
+                  }
+                }
+
+                stateNormalEmbedC0C0CapRight = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 2px}},
+                  children: stateNormalEmbedC0C0CapOpen,
+
+                  stateNormalEmbedC0C0CapOpen = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateNormalEmbedC0C0CapOpenIcon,
+
+                    stateNormalEmbedC0C0CapOpenIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-muted,
+                      contents: iconExternal
+                    }
+                  }
+                }
+              }
+
+              stateNormalEmbedC0C0Body = frame {
+                width: 100%,
+                layout: {stack: {direction: .column, item-gap: 10px}},
+                padding: [8px, 0px, 12px],
+                children: [stateNormalEmbedC0C0Para0, normalReviewLink],
+
+                stateNormalEmbedC0C0Para0 = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "月末に振り返りを行う。",
+                  font-size: typeScale.typeScale.embed-body,
+                  line-height: 1.65
+                }
+
+                normalReviewLink = frame {
+                  width: 100%,
+                  layout: {stack: {align-items: .center, item-gap: 6px}},
+                  padding: [2px, 0px],
+                  children: [normalReviewLinkIcon, normalReviewLinkText],
+
+                  normalReviewLinkIcon = asset {
+                    width: 12px,
+                    height: 12px,
+                    fill: colorTokens.colors.text-faint,
+                    contents: iconLink
+                  }
+
+                  normalReviewLinkText = text {
+                    fill: colorTokens.colors.accent,
+                    contents: "保存のルール",
+                    font-size: typeScale.typeScale.small,
+                    underline: .single
+                  }
+                }
+              }
+            }
+
+            stateNormalEmbedC0C1 = frame {
+              width: 100%,
+              layout: {stack: {direction: .column}},
+              children: stateNormalEmbedC0C1Cap,
+
+              stateNormalEmbedC0C1Cap = frame {
+                width: 100%,
+                height: 36px,
+                layout: {
+                  stack: {justify-content: .space-between, align-items: .center}
+                },
+                children: [
+                  stateNormalEmbedC0C1CapLeft,
+                  stateNormalEmbedC0C1CapRight
+                ],
+
+                stateNormalEmbedC0C1CapLeft = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 6px}},
+                  children: [
+                    stateNormalEmbedC0C1CapFold,
+                    stateNormalEmbedC0C1CapTitle
+                  ],
+
+                  stateNormalEmbedC0C1CapFold = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateNormalEmbedC0C1CapFoldIcon,
+
+                    stateNormalEmbedC0C1CapFoldIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-faint,
+                      contents: iconChevronRight
+                    }
+                  }
+
+                  stateNormalEmbedC0C1CapTitle = text {
+                    fill: colorTokens.colors.text-muted,
+                    contents: "レシートの保管",
+                    font-size: typeScale.typeScale.embed-title,
+                    font-style: "SemiBold",
+                    line-height: 1.4
+                  }
+                }
+
+                stateNormalEmbedC0C1CapRight = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 2px}},
+                  children: stateNormalEmbedC0C1CapOpen,
+
+                  stateNormalEmbedC0C1CapOpen = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateNormalEmbedC0C1CapOpenIcon,
+
+                    stateNormalEmbedC0C1CapOpenIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-muted,
+                      contents: iconExternal
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    tail = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      contents: "見直しの結果は来月の家計簿に反映する。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
     }
   }
 }
 
 stateFocus = frame {
-  doc: "フォーカス中: 取り込み先をその場のページエディタで編集する。上キャップにフォーカス枠が出て、開くボタンにショートカットのヒントを添える。",
-  left: 2020px,
-  top: 330px,
+  doc: "フォーカス（1440×900）: 深さ2「家計簿の付け方」を編集中。深さ2のブラケットだけが accent、深さ1と3は text-faint。折りたたみはブラケットなし。",
+  left: 1800px,
+  top: 0px,
   width: 1440px,
-  height: 340px,
+  height: 900px,
   fill: colorTokens.colors.bg,
   overflow: .clip,
-  children: focusEmbed,
+  children: column,
 
-  focusEmbed = frame {
+  column = frame {
     left: 320px,
-    top: 40px,
+    top: 48px,
     width: 800px,
-    layout: {stack: {direction: .column}},
-    corner-radius: 10px,
-    overflow: .clip,
-    children: [focusTop, focusBody, focusBottomLine],
+    layout: {stack: {direction: .column, item-gap: 14px}},
+    children: [heading, stateFocusEmbed, tail],
 
-    // フォーカスは上キャップの枠で示す。埋め込み全体は囲わない。
-    focusTop = frame {
+    heading = text {
       width: 100%,
-      height: 40px,
-      layout: {stack: {justify-content: .space-between, align-items: .center}},
-      fill: colorTokens.colors.surface-raised,
-      border: {color: colorTokens.colors.accent, width: 1.5px},
-      padding: [0px, 8px],
-      children: [focusTopLeft, focusTopRight],
+      fill: colorTokens.colors.text,
+      subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+      contents: "## 固定費",
+      font-size: typeScale.typeScale.h2,
+      font-style: "SemiBold",
+      line-height: 1.4
+    }
 
-      focusTopLeft = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 6px}},
-        children: [focusFoldButton, focusTitle, focusKind],
+    stateFocusEmbed = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      children: [
+        stateFocusEmbedBracket,
+        stateFocusEmbedBracketTop,
+        stateFocusEmbedBracketBottom,
+        stateFocusEmbedCap,
+        stateFocusEmbedBody
+      ],
 
-        focusFoldButton = frame {
-          width: 28px,
+      stateFocusEmbedBracket = frame {
+        left: -24px,
+        top: 0px,
+        bottom: 0px,
+        width: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateFocusEmbedBracketTop = frame {
+        left: -24px,
+        top: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateFocusEmbedBracketBottom = frame {
+        left: -24px,
+        bottom: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateFocusEmbedCap = frame {
+        width: 100%,
+        height: 40px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [stateFocusEmbedCapLeft, stateFocusEmbedCapRight],
+
+        stateFocusEmbedCapLeft = frame {
           height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: focusFoldIcon,
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          children: [stateFocusEmbedCapFold, stateFocusEmbedCapTitle],
 
-          focusFoldIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconChevronDown
+          stateFocusEmbedCapFold = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateFocusEmbedCapFoldIcon,
+
+            stateFocusEmbedCapFoldIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconChevronDown
+            }
+          }
+
+          stateFocusEmbedCapTitle = text {
+            fill: colorTokens.colors.text,
+            contents: "固定費の見直し",
+            font-size: typeScale.typeScale.embed-title,
+            font-style: "SemiBold",
+            line-height: 1.4
           }
         }
 
-        focusTitle = text {
-          fill: colorTokens.colors.text,
-          contents: "買い物ジャーナル",
-          font-size: typeScale.typeScale.small,
-          font-style: "SemiBold",
-          line-height: 1.4
-        }
+        stateFocusEmbedCapRight = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          children: [stateFocusEmbedCapOpen, stateFocusEmbedCapMore],
 
-        focusKind = text {
-          fill: colorTokens.colors.text-faint,
-          contents: "ledger",
-          font-size: typeScale.typeScale.label,
-          font-family: "Monaspace Argon"
+          stateFocusEmbedCapOpen = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateFocusEmbedCapOpenIcon,
+
+            stateFocusEmbedCapOpenIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconExternal
+            }
+          }
+
+          stateFocusEmbedCapMore = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateFocusEmbedCapMoreIcon,
+
+            stateFocusEmbedCapMoreIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconDots
+            }
+          }
         }
       }
 
-      focusTopRight = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 6px}},
-        children: [
-          focusOpenKey,
-          focusOpenButton,
-          focusDoneKey,
-          focusDoneButton,
-          focusMoreButton
-        ],
+      stateFocusEmbedBody = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 10px}},
+        padding: [8px, 0px, 12px],
+        children: [stateFocusEmbedPara0, stateFocusEmbedC0],
 
-        // 開くボタンの隣に、効くキーを添える。
-        focusOpenKey = frame {
-          height: 20px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          fill: colorTokens.colors.surface-hover,
-          border: colorTokens.colors.hairline-strong,
-          corner-radius: 4px,
-          padding: [0px, 6px],
-          children: focusOpenKeyText,
-
-          focusOpenKeyText = text {
-            fill: colorTokens.colors.text-muted,
-            contents: "Ctrl+E",
-            font-size: 11,
-            font-family: "Monaspace Argon"
-          }
+        stateFocusEmbedPara0 = text {
+          width: 100%,
+          fill: colorTokens.colors.text-muted,
+          contents: "毎月の固定費を洗い出し、見直しの候補を書き留める。",
+          font-size: typeScale.typeScale.embed-body,
+          line-height: 1.65
         }
 
-        focusOpenButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: focusOpenIcon,
+        stateFocusEmbedC0 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          children: [
+            stateFocusEmbedC0Bracket,
+            stateFocusEmbedC0BracketTop,
+            stateFocusEmbedC0BracketBottom,
+            stateFocusEmbedC0Cap,
+            stateFocusEmbedC0Body
+          ],
 
-          focusOpenIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconExternal
+          stateFocusEmbedC0Bracket = frame {
+            left: -16px,
+            top: 0px,
+            bottom: 0px,
+            width: 2px,
+            opacity: 0.9,
+            ignore-stack: .true,
+            fill: colorTokens.colors.accent
           }
-        }
 
-        // 編集を終える。下端にボタンの行を置かないため、上キャップに集める。
-        focusDoneKey = frame {
-          height: 20px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          fill: colorTokens.colors.surface-hover,
-          border: colorTokens.colors.hairline-strong,
-          corner-radius: 4px,
-          padding: [0px, 6px],
-          children: focusDoneKeyText,
-
-          focusDoneKeyText = text {
-            fill: colorTokens.colors.text-muted,
-            contents: "Esc",
-            font-size: 11,
-            font-family: "Monaspace Argon"
+          stateFocusEmbedC0BracketTop = frame {
+            left: -16px,
+            top: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.9,
+            ignore-stack: .true,
+            fill: colorTokens.colors.accent
           }
-        }
 
-        focusDoneButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          fill: colorTokens.colors.accent-quiet,
-          corner-radius: 6px,
-          children: focusDoneIcon,
-
-          focusDoneIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.accent,
-            contents: iconCheck
+          stateFocusEmbedC0BracketBottom = frame {
+            left: -16px,
+            bottom: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.9,
+            ignore-stack: .true,
+            fill: colorTokens.colors.accent
           }
-        }
 
-        focusMoreButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: focusMoreIcon,
+          stateFocusEmbedC0Cap = frame {
+            width: 100%,
+            height: 40px,
+            layout: {
+              stack: {justify-content: .space-between, align-items: .center}
+            },
+            children: [stateFocusEmbedC0CapLeft, stateFocusEmbedC0CapRight],
 
-          focusMoreIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconDots
+            stateFocusEmbedC0CapLeft = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 6px}},
+              children: [stateFocusEmbedC0CapFold, stateFocusEmbedC0CapTitle],
+
+              stateFocusEmbedC0CapFold = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateFocusEmbedC0CapFoldIcon,
+
+                stateFocusEmbedC0CapFoldIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconChevronDown
+                }
+              }
+
+              stateFocusEmbedC0CapTitle = text {
+                fill: colorTokens.colors.text,
+                contents: "家計簿の付け方",
+                font-size: typeScale.typeScale.embed-title,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+            }
+
+            stateFocusEmbedC0CapRight = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 2px}},
+              children: [stateFocusEmbedC0CapOpen, stateFocusEmbedC0CapMore],
+
+              stateFocusEmbedC0CapOpen = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateFocusEmbedC0CapOpenIcon,
+
+                stateFocusEmbedC0CapOpenIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconExternal
+                }
+              }
+
+              stateFocusEmbedC0CapMore = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateFocusEmbedC0CapMoreIcon,
+
+                stateFocusEmbedC0CapMoreIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconDots
+                }
+              }
+            }
+          }
+
+          stateFocusEmbedC0Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column, item-gap: 10px}},
+            padding: [8px, 0px, 12px],
+            children: [
+              stateFocusEmbedC0Para0,
+              stateFocusEmbedC0C0,
+              stateFocusEmbedC0C1
+            ],
+
+            stateFocusEmbedC0Para0 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "日々の支出を記録する。",
+              font-size: typeScale.typeScale.embed-body,
+              line-height: 1.65
+            }
+
+            stateFocusEmbedC0C0 = frame {
+              width: 100%,
+              layout: {stack: {direction: .column}},
+              children: [
+                stateFocusEmbedC0C0Bracket,
+                stateFocusEmbedC0C0BracketTop,
+                stateFocusEmbedC0C0BracketBottom,
+                stateFocusEmbedC0C0Cap,
+                stateFocusEmbedC0C0Body
+              ],
+
+              stateFocusEmbedC0C0Bracket = frame {
+                left: -8px,
+                top: 0px,
+                bottom: 0px,
+                width: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateFocusEmbedC0C0BracketTop = frame {
+                left: -8px,
+                top: 0px,
+                width: 8px,
+                height: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateFocusEmbedC0C0BracketBottom = frame {
+                left: -8px,
+                bottom: 0px,
+                width: 8px,
+                height: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateFocusEmbedC0C0Cap = frame {
+                width: 100%,
+                height: 36px,
+                layout: {
+                  stack: {justify-content: .space-between, align-items: .center}
+                },
+                children: [
+                  stateFocusEmbedC0C0CapLeft,
+                  stateFocusEmbedC0C0CapRight
+                ],
+
+                stateFocusEmbedC0C0CapLeft = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 6px}},
+                  children: [
+                    stateFocusEmbedC0C0CapFold,
+                    stateFocusEmbedC0C0CapTitle
+                  ],
+
+                  stateFocusEmbedC0C0CapFold = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateFocusEmbedC0C0CapFoldIcon,
+
+                    stateFocusEmbedC0C0CapFoldIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-faint,
+                      contents: iconChevronDown
+                    }
+                  }
+
+                  stateFocusEmbedC0C0CapTitle = text {
+                    fill: colorTokens.colors.text-muted,
+                    contents: "毎月のレビュー",
+                    font-size: typeScale.typeScale.embed-title,
+                    font-style: "SemiBold",
+                    line-height: 1.4
+                  }
+                }
+
+                stateFocusEmbedC0C0CapRight = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 2px}},
+                  children: stateFocusEmbedC0C0CapOpen,
+
+                  stateFocusEmbedC0C0CapOpen = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateFocusEmbedC0C0CapOpenIcon,
+
+                    stateFocusEmbedC0C0CapOpenIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-muted,
+                      contents: iconExternal
+                    }
+                  }
+                }
+              }
+
+              stateFocusEmbedC0C0Body = frame {
+                width: 100%,
+                layout: {stack: {direction: .column, item-gap: 10px}},
+                padding: [8px, 0px, 12px],
+                children: stateFocusEmbedC0C0Para0,
+
+                stateFocusEmbedC0C0Para0 = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "月末に振り返りを行う。",
+                  font-size: typeScale.typeScale.embed-body,
+                  line-height: 1.65
+                }
+              }
+            }
+
+            stateFocusEmbedC0C1 = frame {
+              width: 100%,
+              layout: {stack: {direction: .column}},
+              children: stateFocusEmbedC0C1Cap,
+
+              stateFocusEmbedC0C1Cap = frame {
+                width: 100%,
+                height: 36px,
+                layout: {
+                  stack: {justify-content: .space-between, align-items: .center}
+                },
+                children: [
+                  stateFocusEmbedC0C1CapLeft,
+                  stateFocusEmbedC0C1CapRight
+                ],
+
+                stateFocusEmbedC0C1CapLeft = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 6px}},
+                  children: [
+                    stateFocusEmbedC0C1CapFold,
+                    stateFocusEmbedC0C1CapTitle
+                  ],
+
+                  stateFocusEmbedC0C1CapFold = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateFocusEmbedC0C1CapFoldIcon,
+
+                    stateFocusEmbedC0C1CapFoldIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-faint,
+                      contents: iconChevronRight
+                    }
+                  }
+
+                  stateFocusEmbedC0C1CapTitle = text {
+                    fill: colorTokens.colors.text-muted,
+                    contents: "レシートの保管",
+                    font-size: typeScale.typeScale.embed-title,
+                    font-style: "SemiBold",
+                    line-height: 1.4
+                  }
+                }
+
+                stateFocusEmbedC0C1CapRight = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 2px}},
+                  children: stateFocusEmbedC0C1CapOpen,
+
+                  stateFocusEmbedC0C1CapOpen = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateFocusEmbedC0C1CapOpenIcon,
+
+                    stateFocusEmbedC0C1CapOpenIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-muted,
+                      contents: iconExternal
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
     }
 
-    // 取り込み先を通常のエディタで編集している面。カーソルは見出し行にある。
-    focusBody = frame {
+    tail = text {
       width: 100%,
-      layout: {stack: {direction: .column, item-gap: 10px}},
-      fill: colorTokens.colors.surface,
-      padding: 14px,
-      children: [focusHeadingLine, focusParagraph, focusNested],
+      fill: colorTokens.colors.text,
+      contents: "見直しの結果は来月の家計簿に反映する。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
+    }
+  }
+}
 
-      focusHeadingLine = frame {
+stateNarrow = frame {
+  doc: "狭い窓（720×900）: カラム左端にブラケット用の24px帯を確保し、ブラケットを0/8/16pxに置く。全階層のタイトル・本文は帯の右の同じ左端に揃う。",
+  left: 3600px,
+  top: 0px,
+  width: 720px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: column,
+
+  column = frame {
+    left: 80px,
+    top: 48px,
+    width: 560px,
+    layout: {stack: {direction: .column, item-gap: 14px}},
+    children: [heading, stateNarrowEmbed, tail],
+
+    heading = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+      contents: "## 固定費",
+      font-size: typeScale.typeScale.h2,
+      font-style: "SemiBold",
+      line-height: 1.4
+    }
+
+    stateNarrowEmbed = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      padding-left: 24px,
+      children: [
+        stateNarrowEmbedBracket,
+        stateNarrowEmbedBracketTop,
+        stateNarrowEmbedBracketBottom,
+        stateNarrowEmbedCap,
+        stateNarrowEmbedBody
+      ],
+
+      stateNarrowEmbedBracket = frame {
+        left: 0px,
+        top: 0px,
+        bottom: 0px,
+        width: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateNarrowEmbedBracketTop = frame {
+        left: 0px,
+        top: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateNarrowEmbedBracketBottom = frame {
+        left: 0px,
+        bottom: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateNarrowEmbedCap = frame {
         width: 100%,
-        height: 30px,
-        layout: {stack: {align-items: .center}},
-        children: [focusCaret, focusHeadingText],
+        height: 40px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [stateNarrowEmbedCapLeft, stateNarrowEmbedCapRight],
 
-        focusCaret = frame {
-          width: 2px,
-          height: 24px,
-          fill: colorTokens.colors.accent
+        stateNarrowEmbedCapLeft = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          children: [stateNarrowEmbedCapFold, stateNarrowEmbedCapTitle],
+
+          stateNarrowEmbedCapFold = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateNarrowEmbedCapFoldIcon,
+
+            stateNarrowEmbedCapFoldIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconChevronDown
+            }
+          }
+
+          stateNarrowEmbedCapTitle = text {
+            fill: colorTokens.colors.text,
+            contents: "固定費の見直し",
+            font-size: typeScale.typeScale.embed-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
         }
 
-        focusHeadingText = text {
-          fill: colorTokens.colors.text,
-          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
-          contents: "## 今月の買い物",
-          font-size: typeScale.typeScale.h2
+        stateNarrowEmbedCapRight = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          children: [stateNarrowEmbedCapOpen, stateNarrowEmbedCapMore],
+
+          stateNarrowEmbedCapOpen = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateNarrowEmbedCapOpenIcon,
+
+            stateNarrowEmbedCapOpenIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconExternal
+            }
+          }
+
+          stateNarrowEmbedCapMore = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateNarrowEmbedCapMoreIcon,
+
+            stateNarrowEmbedCapMoreIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconDots
+            }
+          }
         }
       }
 
-      focusParagraph = text {
+      stateNarrowEmbedBody = frame {
         width: 100%,
-        fill: colorTokens.colors.text,
-        contents: "レシートはその日のうちに記録する。",
-        font-size: typeScale.typeScale.body
+        layout: {stack: {direction: .column, item-gap: 10px}},
+        padding: [8px, 0px, 12px],
+        children: [stateNarrowEmbedPara0, stateNarrowEmbedC0],
+
+        stateNarrowEmbedPara0 = text {
+          width: 100%,
+          fill: colorTokens.colors.text-muted,
+          contents: "毎月の固定費を洗い出し、見直しの候補を書き留める。",
+          font-size: typeScale.typeScale.embed-body,
+          line-height: 1.65
+        }
+
+        stateNarrowEmbedC0 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          children: [
+            stateNarrowEmbedC0Bracket,
+            stateNarrowEmbedC0BracketTop,
+            stateNarrowEmbedC0BracketBottom,
+            stateNarrowEmbedC0Cap,
+            stateNarrowEmbedC0Body
+          ],
+
+          stateNarrowEmbedC0Bracket = frame {
+            left: -16px,
+            top: 0px,
+            bottom: 0px,
+            width: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateNarrowEmbedC0BracketTop = frame {
+            left: -16px,
+            top: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateNarrowEmbedC0BracketBottom = frame {
+            left: -16px,
+            bottom: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateNarrowEmbedC0Cap = frame {
+            width: 100%,
+            height: 40px,
+            layout: {
+              stack: {justify-content: .space-between, align-items: .center}
+            },
+            children: [stateNarrowEmbedC0CapLeft, stateNarrowEmbedC0CapRight],
+
+            stateNarrowEmbedC0CapLeft = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 6px}},
+              children: [stateNarrowEmbedC0CapFold, stateNarrowEmbedC0CapTitle],
+
+              stateNarrowEmbedC0CapFold = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateNarrowEmbedC0CapFoldIcon,
+
+                stateNarrowEmbedC0CapFoldIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconChevronDown
+                }
+              }
+
+              stateNarrowEmbedC0CapTitle = text {
+                fill: colorTokens.colors.text,
+                contents: "家計簿の付け方",
+                font-size: typeScale.typeScale.embed-title,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+            }
+
+            stateNarrowEmbedC0CapRight = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 2px}},
+              children: [stateNarrowEmbedC0CapOpen, stateNarrowEmbedC0CapMore],
+
+              stateNarrowEmbedC0CapOpen = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateNarrowEmbedC0CapOpenIcon,
+
+                stateNarrowEmbedC0CapOpenIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconExternal
+                }
+              }
+
+              stateNarrowEmbedC0CapMore = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateNarrowEmbedC0CapMoreIcon,
+
+                stateNarrowEmbedC0CapMoreIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconDots
+                }
+              }
+            }
+          }
+
+          stateNarrowEmbedC0Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column, item-gap: 10px}},
+            padding: [8px, 0px, 12px],
+            children: [
+              stateNarrowEmbedC0Para0,
+              stateNarrowEmbedC0C0,
+              stateNarrowEmbedC0C1
+            ],
+
+            stateNarrowEmbedC0Para0 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "日々の支出を記録する。",
+              font-size: typeScale.typeScale.embed-body,
+              line-height: 1.65
+            }
+
+            stateNarrowEmbedC0C0 = frame {
+              width: 100%,
+              layout: {stack: {direction: .column}},
+              children: [
+                stateNarrowEmbedC0C0Bracket,
+                stateNarrowEmbedC0C0BracketTop,
+                stateNarrowEmbedC0C0BracketBottom,
+                stateNarrowEmbedC0C0Cap,
+                stateNarrowEmbedC0C0Body
+              ],
+
+              stateNarrowEmbedC0C0Bracket = frame {
+                left: -8px,
+                top: 0px,
+                bottom: 0px,
+                width: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateNarrowEmbedC0C0BracketTop = frame {
+                left: -8px,
+                top: 0px,
+                width: 8px,
+                height: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateNarrowEmbedC0C0BracketBottom = frame {
+                left: -8px,
+                bottom: 0px,
+                width: 8px,
+                height: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateNarrowEmbedC0C0Cap = frame {
+                width: 100%,
+                height: 36px,
+                layout: {
+                  stack: {justify-content: .space-between, align-items: .center}
+                },
+                children: [
+                  stateNarrowEmbedC0C0CapLeft,
+                  stateNarrowEmbedC0C0CapRight
+                ],
+
+                stateNarrowEmbedC0C0CapLeft = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 6px}},
+                  children: [
+                    stateNarrowEmbedC0C0CapFold,
+                    stateNarrowEmbedC0C0CapTitle
+                  ],
+
+                  stateNarrowEmbedC0C0CapFold = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateNarrowEmbedC0C0CapFoldIcon,
+
+                    stateNarrowEmbedC0C0CapFoldIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-faint,
+                      contents: iconChevronDown
+                    }
+                  }
+
+                  stateNarrowEmbedC0C0CapTitle = text {
+                    fill: colorTokens.colors.text-muted,
+                    contents: "毎月のレビュー",
+                    font-size: typeScale.typeScale.embed-title,
+                    font-style: "SemiBold",
+                    line-height: 1.4
+                  }
+                }
+
+                stateNarrowEmbedC0C0CapRight = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 2px}},
+                  children: stateNarrowEmbedC0C0CapOpen,
+
+                  stateNarrowEmbedC0C0CapOpen = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateNarrowEmbedC0C0CapOpenIcon,
+
+                    stateNarrowEmbedC0C0CapOpenIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-muted,
+                      contents: iconExternal
+                    }
+                  }
+                }
+              }
+
+              stateNarrowEmbedC0C0Body = frame {
+                width: 100%,
+                layout: {stack: {direction: .column, item-gap: 10px}},
+                padding: [8px, 0px, 12px],
+                children: [stateNarrowEmbedC0C0Para0, normalReviewLink],
+
+                stateNarrowEmbedC0C0Para0 = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "月末に振り返りを行う。",
+                  font-size: typeScale.typeScale.embed-body,
+                  line-height: 1.65
+                }
+
+                normalReviewLink = frame {
+                  width: 100%,
+                  layout: {stack: {align-items: .center, item-gap: 6px}},
+                  padding: [2px, 0px],
+                  children: [normalReviewLinkIcon, normalReviewLinkText],
+
+                  normalReviewLinkIcon = asset {
+                    width: 12px,
+                    height: 12px,
+                    fill: colorTokens.colors.text-faint,
+                    contents: iconLink
+                  }
+
+                  normalReviewLinkText = text {
+                    fill: colorTokens.colors.accent,
+                    contents: "保存のルール",
+                    font-size: typeScale.typeScale.small,
+                    underline: .single
+                  }
+                }
+              }
+            }
+
+            stateNarrowEmbedC0C1 = frame {
+              width: 100%,
+              layout: {stack: {direction: .column}},
+              children: stateNarrowEmbedC0C1Cap,
+
+              stateNarrowEmbedC0C1Cap = frame {
+                width: 100%,
+                height: 36px,
+                layout: {
+                  stack: {justify-content: .space-between, align-items: .center}
+                },
+                children: [
+                  stateNarrowEmbedC0C1CapLeft,
+                  stateNarrowEmbedC0C1CapRight
+                ],
+
+                stateNarrowEmbedC0C1CapLeft = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 6px}},
+                  children: [
+                    stateNarrowEmbedC0C1CapFold,
+                    stateNarrowEmbedC0C1CapTitle
+                  ],
+
+                  stateNarrowEmbedC0C1CapFold = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateNarrowEmbedC0C1CapFoldIcon,
+
+                    stateNarrowEmbedC0C1CapFoldIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-faint,
+                      contents: iconChevronRight
+                    }
+                  }
+
+                  stateNarrowEmbedC0C1CapTitle = text {
+                    fill: colorTokens.colors.text-muted,
+                    contents: "レシートの保管",
+                    font-size: typeScale.typeScale.embed-title,
+                    font-style: "SemiBold",
+                    line-height: 1.4
+                  }
+                }
+
+                stateNarrowEmbedC0C1CapRight = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 2px}},
+                  children: stateNarrowEmbedC0C1CapOpen,
+
+                  stateNarrowEmbedC0C1CapOpen = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateNarrowEmbedC0C1CapOpenIcon,
+
+                    stateNarrowEmbedC0C1CapOpenIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-muted,
+                      contents: iconExternal
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    tail = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      contents: "見直しの結果は来月の家計簿に反映する。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
+    }
+  }
+}
+
+stateMenu = frame {
+  doc: "メニュー: 上キャップの「…」を開いた状態。項目は「ページで開く」「リンク解除」の2つ。elevated 面に1px hairline 枠を付ける。",
+  left: 4680px,
+  top: 0px,
+  width: 1440px,
+  height: 500px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: column,
+
+  column = frame {
+    left: 320px,
+    top: 48px,
+    width: 800px,
+    layout: {stack: {direction: .column, item-gap: 14px}},
+    children: [heading, stateMenuEmbed, tail],
+
+    heading = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+      contents: "## 固定費",
+      font-size: typeScale.typeScale.h2,
+      font-style: "SemiBold",
+      line-height: 1.4
+    }
+
+    stateMenuEmbed = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      children: [
+        stateMenuEmbedBracket,
+        stateMenuEmbedBracketTop,
+        stateMenuEmbedBracketBottom,
+        stateMenuEmbedCap,
+        stateMenuEmbedBody,
+        stateMenuEmbedMenu
+      ],
+
+      stateMenuEmbedBracket = frame {
+        left: -24px,
+        top: 0px,
+        bottom: 0px,
+        width: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
       }
 
-      focusNested = frame {
+      stateMenuEmbedBracketTop = frame {
+        left: -24px,
+        top: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateMenuEmbedBracketBottom = frame {
+        left: -24px,
+        bottom: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateMenuEmbedCap = frame {
         width: 100%,
-        layout: {stack: {direction: .column}},
+        height: 40px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [stateMenuEmbedCapLeft, stateMenuEmbedCapRight],
+
+        stateMenuEmbedCapLeft = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          children: [stateMenuEmbedCapFold, stateMenuEmbedCapTitle],
+
+          stateMenuEmbedCapFold = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateMenuEmbedCapFoldIcon,
+
+            stateMenuEmbedCapFoldIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconChevronDown
+            }
+          }
+
+          stateMenuEmbedCapTitle = text {
+            fill: colorTokens.colors.text,
+            contents: "買い物ジャーナル",
+            font-size: typeScale.typeScale.embed-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+        }
+
+        stateMenuEmbedCapRight = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          children: [stateMenuEmbedCapOpen, stateMenuEmbedCapMore],
+
+          stateMenuEmbedCapOpen = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateMenuEmbedCapOpenIcon,
+
+            stateMenuEmbedCapOpenIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconExternal
+            }
+          }
+
+          stateMenuEmbedCapMore = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateMenuEmbedCapMoreIcon,
+
+            stateMenuEmbedCapMoreIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconDots
+            }
+          }
+        }
+      }
+
+      stateMenuEmbedBody = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 10px}},
+        padding: [8px, 0px, 12px],
+        children: stateMenuEmbedPara0,
+
+        stateMenuEmbedPara0 = text {
+          width: 100%,
+          fill: colorTokens.colors.text-muted,
+          contents: "毎月の固定費を洗い出し、見直しの候補を書き留める。",
+          font-size: typeScale.typeScale.embed-body,
+          line-height: 1.65
+        }
+      }
+
+      stateMenuEmbedMenu = frame {
+        left: 654px,
+        top: 38px,
+        width: 140px,
+        ignore-stack: .true,
+        layout: {stack: {direction: .column, item-gap: 2px}},
+        fill: colorTokens.colors.elevated,
+        border: colorTokens.colors.hairline,
         corner-radius: 8px,
-        overflow: .clip,
-        children: [focusNestedTop, focusNestedBody, focusNestedBottomLine],
+        padding: 4px,
+        children: [stateMenuEmbedMenuOpen, stateMenuEmbedMenuUnlink],
 
-        focusNestedTop = frame {
+        stateMenuEmbedMenuOpen = frame {
           width: 100%,
           height: 28px,
-          layout: {
-            stack: {justify-content: .space-between, align-items: .center}
-          },
-          fill: colorTokens.colors.surface-raised,
-          padding: [0px, 8px],
-          children: [focusNestedTopLeft, focusNestedTopRight],
+          layout: {stack: {align-items: .center}},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: stateMenuEmbedMenuOpenLabel,
 
-          focusNestedTopLeft = frame {
-            height: 28px,
-            layout: {stack: {align-items: .center, item-gap: 6px}},
-            children: [focusNestedFoldButton, focusNestedTitle],
-
-            focusNestedFoldButton = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: focusNestedFoldIcon,
-
-              focusNestedFoldIcon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconChevronDown
-              }
-            }
-
-            focusNestedTitle = text {
-              fill: colorTokens.colors.text,
-              contents: "持ち物リスト",
-              font-size: typeScale.typeScale.small,
-              font-style: "SemiBold",
-              line-height: 1.4
-            }
-          }
-
-          focusNestedTopRight = frame {
-            height: 28px,
-            layout: {stack: {align-items: .center, item-gap: 2px}},
-            children: [focusNestedOpenButton, focusNestedMoreButton],
-
-            focusNestedOpenButton = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: focusNestedOpenIcon,
-
-              focusNestedOpenIcon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconExternal
-              }
-            }
-
-            focusNestedMoreButton = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: focusNestedMoreIcon,
-
-              focusNestedMoreIcon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconDots
-              }
-            }
+          stateMenuEmbedMenuOpenLabel = text {
+            fill: colorTokens.colors.text,
+            contents: "ページで開く",
+            font-size: typeScale.typeScale.detail
           }
         }
 
-        focusNestedBody = frame {
+        stateMenuEmbedMenuUnlink = frame {
           width: 100%,
-          layout: {stack: {direction: .column, item-gap: 4px}},
-          fill: colorTokens.colors.surface,
-          padding: [10px, 12px],
-          children: [focusNestedLine1, focusNestedLine2],
+          height: 28px,
+          layout: {stack: {align-items: .center}},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: stateMenuEmbedMenuUnlinkLabel,
 
-          focusNestedLine1 = text {
-            fill: colorTokens.colors.text-muted,
-            contents: "歯ブラシ / 洗顔 / タオル",
-            font-size: typeScale.typeScale.small
+          stateMenuEmbedMenuUnlinkLabel = text {
+            fill: colorTokens.colors.text,
+            contents: "リンク解除",
+            font-size: typeScale.typeScale.detail
           }
-
-          focusNestedLine2 = text {
-            fill: colorTokens.colors.text-muted,
-            contents: "充電器と予備の電池",
-            font-size: typeScale.typeScale.small
-          }
-        }
-
-        focusNestedBottomLine = frame {
-          width: 100%,
-          height: 1px,
-          fill: colorTokens.colors.hairline-strong
         }
       }
     }
 
-    focusBottomLine = frame {
+    tail = text {
       width: 100%,
-      height: 1px,
-      fill: colorTokens.colors.hairline-strong
+      fill: colorTokens.colors.text,
+      contents: "見直しの結果は来月の家計簿に反映する。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
+    }
+  }
+}
+
+stateCollapsed = frame {
+  doc: "折りたたみ: 展開中のブラケットを出さず、タイトル行だけを残す。右に開くとメニューを置く。",
+  left: 0px,
+  top: 1100px,
+  width: 1440px,
+  height: 400px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: column,
+
+  column = frame {
+    left: 320px,
+    top: 48px,
+    width: 800px,
+    layout: {stack: {direction: .column, item-gap: 14px}},
+    children: [heading, stateCollapsedEmbed, tail],
+
+    heading = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+      contents: "## 固定費",
+      font-size: typeScale.typeScale.h2,
+      font-style: "SemiBold",
+      line-height: 1.4
+    }
+
+    stateCollapsedEmbed = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      children: stateCollapsedEmbedCap,
+
+      stateCollapsedEmbedCap = frame {
+        width: 100%,
+        height: 40px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [stateCollapsedEmbedCapLeft, stateCollapsedEmbedCapRight],
+
+        stateCollapsedEmbedCapLeft = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          children: [stateCollapsedEmbedCapFold, stateCollapsedEmbedCapTitle],
+
+          stateCollapsedEmbedCapFold = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateCollapsedEmbedCapFoldIcon,
+
+            stateCollapsedEmbedCapFoldIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconChevronRight
+            }
+          }
+
+          stateCollapsedEmbedCapTitle = text {
+            fill: colorTokens.colors.text,
+            contents: "固定費の見直し",
+            font-size: typeScale.typeScale.embed-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+        }
+
+        stateCollapsedEmbedCapRight = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          children: [stateCollapsedEmbedCapOpen, stateCollapsedEmbedCapMore],
+
+          stateCollapsedEmbedCapOpen = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateCollapsedEmbedCapOpenIcon,
+
+            stateCollapsedEmbedCapOpenIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconExternal
+            }
+          }
+
+          stateCollapsedEmbedCapMore = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateCollapsedEmbedCapMoreIcon,
+
+            stateCollapsedEmbedCapMoreIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconDots
+            }
+          }
+        }
+      }
+    }
+
+    tail = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      contents: "見直しの結果は来月の家計簿に反映する。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
     }
   }
 }
 
 stateDepth2 = frame {
-  doc: "深さ2の入れ子: 本体の中にもう1段キャップが出る。",
-  left: 280px,
-  top: 550px,
+  doc: "深さ2: 深さ1の中に深さ2のページ埋め込み。全階層のタイトル・本文は同じ左端に揃う。",
+  left: 1800px,
+  top: 1100px,
   width: 1440px,
-  height: 300px,
+  height: 700px,
   fill: colorTokens.colors.bg,
   overflow: .clip,
-  children: nestedEmbed,
+  children: column,
 
-  nestedEmbed = frame {
+  column = frame {
     left: 320px,
-    top: 40px,
+    top: 48px,
     width: 800px,
-    layout: {stack: {direction: .column}},
-    corner-radius: 10px,
-    overflow: .clip,
-    children: [nestedTop, nestedBody, nestedBottomLine],
+    layout: {stack: {direction: .column, item-gap: 14px}},
+    children: [heading, stateDepth2Embed, tail],
 
-    nestedTop = frame {
+    heading = text {
       width: 100%,
-      height: 40px,
-      layout: {stack: {justify-content: .space-between, align-items: .center}},
-      fill: colorTokens.colors.surface-raised,
-      padding: [0px, 8px],
-      children: [nestedTopLeft, nestedTopRight],
+      fill: colorTokens.colors.text,
+      subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+      contents: "## 固定費",
+      font-size: typeScale.typeScale.h2,
+      font-style: "SemiBold",
+      line-height: 1.4
+    }
 
-      nestedTopLeft = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 6px}},
-        children: [nestedFoldButton, nestedTitle],
+    stateDepth2Embed = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      children: [
+        stateDepth2EmbedBracket,
+        stateDepth2EmbedBracketTop,
+        stateDepth2EmbedBracketBottom,
+        stateDepth2EmbedCap,
+        stateDepth2EmbedBody
+      ],
 
-        nestedFoldButton = frame {
-          width: 28px,
+      stateDepth2EmbedBracket = frame {
+        left: -24px,
+        top: 0px,
+        bottom: 0px,
+        width: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateDepth2EmbedBracketTop = frame {
+        left: -24px,
+        top: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateDepth2EmbedBracketBottom = frame {
+        left: -24px,
+        bottom: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateDepth2EmbedCap = frame {
+        width: 100%,
+        height: 40px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [stateDepth2EmbedCapLeft, stateDepth2EmbedCapRight],
+
+        stateDepth2EmbedCapLeft = frame {
           height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: nestedFoldIcon,
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          children: [stateDepth2EmbedCapFold, stateDepth2EmbedCapTitle],
 
-          nestedFoldIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconChevronDown
+          stateDepth2EmbedCapFold = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateDepth2EmbedCapFoldIcon,
+
+            stateDepth2EmbedCapFoldIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconChevronDown
+            }
+          }
+
+          stateDepth2EmbedCapTitle = text {
+            fill: colorTokens.colors.text,
+            contents: "固定費の見直し",
+            font-size: typeScale.typeScale.embed-title,
+            font-style: "SemiBold",
+            line-height: 1.4
           }
         }
 
-        nestedTitle = text {
-          fill: colorTokens.colors.text,
-          contents: "旅行の記録",
-          font-size: typeScale.typeScale.small,
-          font-style: "SemiBold",
-          line-height: 1.4
+        stateDepth2EmbedCapRight = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          children: [stateDepth2EmbedCapOpen, stateDepth2EmbedCapMore],
+
+          stateDepth2EmbedCapOpen = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateDepth2EmbedCapOpenIcon,
+
+            stateDepth2EmbedCapOpenIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconExternal
+            }
+          }
+
+          stateDepth2EmbedCapMore = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateDepth2EmbedCapMoreIcon,
+
+            stateDepth2EmbedCapMoreIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconDots
+            }
+          }
         }
       }
 
-      nestedTopRight = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 2px}},
-        children: [nestedOpenButton, nestedMoreButton],
+      stateDepth2EmbedBody = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 10px}},
+        padding: [8px, 0px, 12px],
+        children: [stateDepth2EmbedPara0, stateDepth2EmbedC0],
 
-        nestedOpenButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: nestedOpenIcon,
-
-          nestedOpenIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconExternal
-          }
+        stateDepth2EmbedPara0 = text {
+          width: 100%,
+          fill: colorTokens.colors.text-muted,
+          contents: "毎月の固定費を洗い出し、見直しの候補を書き留める。",
+          font-size: typeScale.typeScale.embed-body,
+          line-height: 1.65
         }
 
-        nestedMoreButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: nestedMoreIcon,
+        stateDepth2EmbedC0 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          children: [
+            stateDepth2EmbedC0Bracket,
+            stateDepth2EmbedC0BracketTop,
+            stateDepth2EmbedC0BracketBottom,
+            stateDepth2EmbedC0Cap,
+            stateDepth2EmbedC0Body
+          ],
 
-          nestedMoreIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconDots
+          stateDepth2EmbedC0Bracket = frame {
+            left: -16px,
+            top: 0px,
+            bottom: 0px,
+            width: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateDepth2EmbedC0BracketTop = frame {
+            left: -16px,
+            top: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateDepth2EmbedC0BracketBottom = frame {
+            left: -16px,
+            bottom: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateDepth2EmbedC0Cap = frame {
+            width: 100%,
+            height: 40px,
+            layout: {
+              stack: {justify-content: .space-between, align-items: .center}
+            },
+            children: [stateDepth2EmbedC0CapLeft, stateDepth2EmbedC0CapRight],
+
+            stateDepth2EmbedC0CapLeft = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 6px}},
+              children: [stateDepth2EmbedC0CapFold, stateDepth2EmbedC0CapTitle],
+
+              stateDepth2EmbedC0CapFold = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateDepth2EmbedC0CapFoldIcon,
+
+                stateDepth2EmbedC0CapFoldIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconChevronDown
+                }
+              }
+
+              stateDepth2EmbedC0CapTitle = text {
+                fill: colorTokens.colors.text,
+                contents: "家計簿の付け方",
+                font-size: typeScale.typeScale.embed-title,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+            }
+
+            stateDepth2EmbedC0CapRight = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 2px}},
+              children: [stateDepth2EmbedC0CapOpen, stateDepth2EmbedC0CapMore],
+
+              stateDepth2EmbedC0CapOpen = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateDepth2EmbedC0CapOpenIcon,
+
+                stateDepth2EmbedC0CapOpenIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconExternal
+                }
+              }
+
+              stateDepth2EmbedC0CapMore = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateDepth2EmbedC0CapMoreIcon,
+
+                stateDepth2EmbedC0CapMoreIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconDots
+                }
+              }
+            }
+          }
+
+          stateDepth2EmbedC0Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column, item-gap: 10px}},
+            padding: [8px, 0px, 12px],
+            children: stateDepth2EmbedC0Para0,
+
+            stateDepth2EmbedC0Para0 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "日々の支出を記録する。",
+              font-size: typeScale.typeScale.embed-body,
+              line-height: 1.65
+            }
           }
         }
       }
     }
 
-    nestedBody = frame {
+    tail = text {
       width: 100%,
-      layout: {stack: {direction: .column, item-gap: 10px}},
-      fill: colorTokens.colors.surface,
-      padding: 12px,
-      children: [nestedIntro, innerEmbed],
+      fill: colorTokens.colors.text,
+      contents: "見直しの結果は来月の家計簿に反映する。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
+    }
+  }
+}
 
-      nestedIntro = text {
-        width: 100%,
-        fill: colorTokens.colors.text-muted,
-        contents: "持ち物は別のページにまとめてある。",
-        font-size: typeScale.typeScale.small
+stateDepth3 = frame {
+  doc: "深さ3: 読み取り専用。キャップは36pxで開くだけ、メニューなし。折りたたみシェブロンは持つ。",
+  left: 3600px,
+  top: 1100px,
+  width: 1440px,
+  height: 800px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: column,
+
+  column = frame {
+    left: 320px,
+    top: 48px,
+    width: 800px,
+    layout: {stack: {direction: .column, item-gap: 14px}},
+    children: [heading, stateDepth3Embed, tail],
+
+    heading = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+      contents: "## 固定費",
+      font-size: typeScale.typeScale.h2,
+      font-style: "SemiBold",
+      line-height: 1.4
+    }
+
+    stateDepth3Embed = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      children: [
+        stateDepth3EmbedBracket,
+        stateDepth3EmbedBracketTop,
+        stateDepth3EmbedBracketBottom,
+        stateDepth3EmbedCap,
+        stateDepth3EmbedBody
+      ],
+
+      stateDepth3EmbedBracket = frame {
+        left: -24px,
+        top: 0px,
+        bottom: 0px,
+        width: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
       }
 
-      innerEmbed = frame {
+      stateDepth3EmbedBracketTop = frame {
+        left: -24px,
+        top: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateDepth3EmbedBracketBottom = frame {
+        left: -24px,
+        bottom: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateDepth3EmbedCap = frame {
         width: 100%,
-        layout: {stack: {direction: .column}},
-        corner-radius: 8px,
-        overflow: .clip,
-        children: [innerTop, innerBody, innerBottomLine],
+        height: 40px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [stateDepth3EmbedCapLeft, stateDepth3EmbedCapRight],
 
-        innerTop = frame {
-          width: 100%,
+        stateDepth3EmbedCapLeft = frame {
           height: 28px,
-          layout: {
-            stack: {justify-content: .space-between, align-items: .center}
-          },
-          fill: colorTokens.colors.surface-raised,
-          padding: [0px, 8px],
-          children: [innerTopLeft, innerTopRight],
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          children: [stateDepth3EmbedCapFold, stateDepth3EmbedCapTitle],
 
-          innerTopLeft = frame {
+          stateDepth3EmbedCapFold = frame {
+            width: 28px,
             height: 28px,
-            layout: {stack: {align-items: .center, item-gap: 6px}},
-            children: [innerFoldButton, innerTitle],
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateDepth3EmbedCapFoldIcon,
 
-            innerFoldButton = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: innerFoldIcon,
-
-              innerFoldIcon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconChevronDown
-              }
-            }
-
-            innerTitle = text {
-              fill: colorTokens.colors.text,
-              contents: "持ち物リスト",
-              font-size: typeScale.typeScale.small,
-              font-style: "SemiBold",
-              line-height: 1.4
+            stateDepth3EmbedCapFoldIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconChevronDown
             }
           }
 
-          innerTopRight = frame {
-            height: 28px,
-            layout: {stack: {align-items: .center, item-gap: 2px}},
-            children: [innerOpenButton, innerMoreButton],
-
-            innerOpenButton = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: innerOpenIcon,
-
-              innerOpenIcon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconExternal
-              }
-            }
-
-            innerMoreButton = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: innerMoreIcon,
-
-              innerMoreIcon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconDots
-              }
-            }
+          stateDepth3EmbedCapTitle = text {
+            fill: colorTokens.colors.text,
+            contents: "固定費の見直し",
+            font-size: typeScale.typeScale.embed-title,
+            font-style: "SemiBold",
+            line-height: 1.4
           }
         }
 
-        innerBody = frame {
-          width: 100%,
-          layout: {stack: {direction: .column, item-gap: 4px}},
-          fill: colorTokens.colors.surface,
-          padding: [10px, 12px],
-          children: [innerLine1, innerLine2],
+        stateDepth3EmbedCapRight = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          children: [stateDepth3EmbedCapOpen, stateDepth3EmbedCapMore],
 
-          innerLine1 = text {
-            fill: colorTokens.colors.text-muted,
-            contents: "歯ブラシ / 洗顔 / タオル",
-            font-size: typeScale.typeScale.small
+          stateDepth3EmbedCapOpen = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateDepth3EmbedCapOpenIcon,
+
+            stateDepth3EmbedCapOpenIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconExternal
+            }
           }
 
-          innerLine2 = text {
-            fill: colorTokens.colors.text-muted,
-            contents: "充電器と予備の電池",
-            font-size: typeScale.typeScale.small
+          stateDepth3EmbedCapMore = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateDepth3EmbedCapMoreIcon,
+
+            stateDepth3EmbedCapMoreIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconDots
+            }
           }
         }
+      }
 
-        innerBottomLine = frame {
+      stateDepth3EmbedBody = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 10px}},
+        padding: [8px, 0px, 12px],
+        children: [stateDepth3EmbedPara0, stateDepth3EmbedC0],
+
+        stateDepth3EmbedPara0 = text {
           width: 100%,
-          height: 1px,
-          fill: colorTokens.colors.hairline-strong
+          fill: colorTokens.colors.text-muted,
+          contents: "毎月の固定費を洗い出し、見直しの候補を書き留める。",
+          font-size: typeScale.typeScale.embed-body,
+          line-height: 1.65
+        }
+
+        stateDepth3EmbedC0 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          children: [
+            stateDepth3EmbedC0Bracket,
+            stateDepth3EmbedC0BracketTop,
+            stateDepth3EmbedC0BracketBottom,
+            stateDepth3EmbedC0Cap,
+            stateDepth3EmbedC0Body
+          ],
+
+          stateDepth3EmbedC0Bracket = frame {
+            left: -16px,
+            top: 0px,
+            bottom: 0px,
+            width: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateDepth3EmbedC0BracketTop = frame {
+            left: -16px,
+            top: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateDepth3EmbedC0BracketBottom = frame {
+            left: -16px,
+            bottom: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateDepth3EmbedC0Cap = frame {
+            width: 100%,
+            height: 40px,
+            layout: {
+              stack: {justify-content: .space-between, align-items: .center}
+            },
+            children: [stateDepth3EmbedC0CapLeft, stateDepth3EmbedC0CapRight],
+
+            stateDepth3EmbedC0CapLeft = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 6px}},
+              children: [stateDepth3EmbedC0CapFold, stateDepth3EmbedC0CapTitle],
+
+              stateDepth3EmbedC0CapFold = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateDepth3EmbedC0CapFoldIcon,
+
+                stateDepth3EmbedC0CapFoldIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconChevronDown
+                }
+              }
+
+              stateDepth3EmbedC0CapTitle = text {
+                fill: colorTokens.colors.text,
+                contents: "家計簿の付け方",
+                font-size: typeScale.typeScale.embed-title,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+            }
+
+            stateDepth3EmbedC0CapRight = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 2px}},
+              children: [stateDepth3EmbedC0CapOpen, stateDepth3EmbedC0CapMore],
+
+              stateDepth3EmbedC0CapOpen = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateDepth3EmbedC0CapOpenIcon,
+
+                stateDepth3EmbedC0CapOpenIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconExternal
+                }
+              }
+
+              stateDepth3EmbedC0CapMore = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateDepth3EmbedC0CapMoreIcon,
+
+                stateDepth3EmbedC0CapMoreIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconDots
+                }
+              }
+            }
+          }
+
+          stateDepth3EmbedC0Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column, item-gap: 10px}},
+            padding: [8px, 0px, 12px],
+            children: [stateDepth3EmbedC0Para0, stateDepth3EmbedC0C0],
+
+            stateDepth3EmbedC0Para0 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "日々の支出を記録する。",
+              font-size: typeScale.typeScale.embed-body,
+              line-height: 1.65
+            }
+
+            stateDepth3EmbedC0C0 = frame {
+              width: 100%,
+              layout: {stack: {direction: .column}},
+              children: [
+                stateDepth3EmbedC0C0Bracket,
+                stateDepth3EmbedC0C0BracketTop,
+                stateDepth3EmbedC0C0BracketBottom,
+                stateDepth3EmbedC0C0Cap,
+                stateDepth3EmbedC0C0Body
+              ],
+
+              stateDepth3EmbedC0C0Bracket = frame {
+                left: -8px,
+                top: 0px,
+                bottom: 0px,
+                width: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateDepth3EmbedC0C0BracketTop = frame {
+                left: -8px,
+                top: 0px,
+                width: 8px,
+                height: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateDepth3EmbedC0C0BracketBottom = frame {
+                left: -8px,
+                bottom: 0px,
+                width: 8px,
+                height: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateDepth3EmbedC0C0Cap = frame {
+                width: 100%,
+                height: 36px,
+                layout: {
+                  stack: {justify-content: .space-between, align-items: .center}
+                },
+                children: [
+                  stateDepth3EmbedC0C0CapLeft,
+                  stateDepth3EmbedC0C0CapRight
+                ],
+
+                stateDepth3EmbedC0C0CapLeft = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 6px}},
+                  children: [
+                    stateDepth3EmbedC0C0CapFold,
+                    stateDepth3EmbedC0C0CapTitle
+                  ],
+
+                  stateDepth3EmbedC0C0CapFold = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateDepth3EmbedC0C0CapFoldIcon,
+
+                    stateDepth3EmbedC0C0CapFoldIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-faint,
+                      contents: iconChevronDown
+                    }
+                  }
+
+                  stateDepth3EmbedC0C0CapTitle = text {
+                    fill: colorTokens.colors.text-muted,
+                    contents: "毎月のレビュー",
+                    font-size: typeScale.typeScale.embed-title,
+                    font-style: "SemiBold",
+                    line-height: 1.4
+                  }
+                }
+
+                stateDepth3EmbedC0C0CapRight = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 2px}},
+                  children: stateDepth3EmbedC0C0CapOpen,
+
+                  stateDepth3EmbedC0C0CapOpen = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateDepth3EmbedC0C0CapOpenIcon,
+
+                    stateDepth3EmbedC0C0CapOpenIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-muted,
+                      contents: iconExternal
+                    }
+                  }
+                }
+              }
+
+              stateDepth3EmbedC0C0Body = frame {
+                width: 100%,
+                layout: {stack: {direction: .column, item-gap: 10px}},
+                padding: [8px, 0px, 12px],
+                children: stateDepth3EmbedC0C0Para0,
+
+                stateDepth3EmbedC0C0Para0 = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "月末に振り返りを行う。",
+                  font-size: typeScale.typeScale.embed-body,
+                  line-height: 1.65
+                }
+              }
+            }
+          }
         }
       }
     }
 
-    nestedBottomLine = frame {
+    tail = text {
       width: 100%,
-      height: 1px,
-      fill: colorTokens.colors.hairline-strong
+      fill: colorTokens.colors.text,
+      contents: "見直しの結果は来月の家計簿に反映する。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
+    }
+  }
+}
+
+stateDepth4 = frame {
+  doc: "深さ4: 通常のリンクへフォールバック。埋め込み由来の控えめなアイコンとアクセント下線だけを添える。",
+  left: 5400px,
+  top: 1100px,
+  width: 1440px,
+  height: 800px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: column,
+
+  column = frame {
+    left: 320px,
+    top: 48px,
+    width: 800px,
+    layout: {stack: {direction: .column, item-gap: 14px}},
+    children: [heading, stateDepth4Embed, tail],
+
+    heading = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+      contents: "## 固定費",
+      font-size: typeScale.typeScale.h2,
+      font-style: "SemiBold",
+      line-height: 1.4
+    }
+
+    stateDepth4Embed = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      children: [
+        stateDepth4EmbedBracket,
+        stateDepth4EmbedBracketTop,
+        stateDepth4EmbedBracketBottom,
+        stateDepth4EmbedCap,
+        stateDepth4EmbedBody
+      ],
+
+      stateDepth4EmbedBracket = frame {
+        left: -24px,
+        top: 0px,
+        bottom: 0px,
+        width: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateDepth4EmbedBracketTop = frame {
+        left: -24px,
+        top: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateDepth4EmbedBracketBottom = frame {
+        left: -24px,
+        bottom: 0px,
+        width: 8px,
+        height: 2px,
+        opacity: 0.7,
+        ignore-stack: .true,
+        fill: colorTokens.colors.text-faint
+      }
+
+      stateDepth4EmbedCap = frame {
+        width: 100%,
+        height: 40px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [stateDepth4EmbedCapLeft, stateDepth4EmbedCapRight],
+
+        stateDepth4EmbedCapLeft = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          children: [stateDepth4EmbedCapFold, stateDepth4EmbedCapTitle],
+
+          stateDepth4EmbedCapFold = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateDepth4EmbedCapFoldIcon,
+
+            stateDepth4EmbedCapFoldIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconChevronDown
+            }
+          }
+
+          stateDepth4EmbedCapTitle = text {
+            fill: colorTokens.colors.text,
+            contents: "固定費の見直し",
+            font-size: typeScale.typeScale.embed-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+        }
+
+        stateDepth4EmbedCapRight = frame {
+          height: 28px,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          children: [stateDepth4EmbedCapOpen, stateDepth4EmbedCapMore],
+
+          stateDepth4EmbedCapOpen = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateDepth4EmbedCapOpenIcon,
+
+            stateDepth4EmbedCapOpenIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconExternal
+            }
+          }
+
+          stateDepth4EmbedCapMore = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: stateDepth4EmbedCapMoreIcon,
+
+            stateDepth4EmbedCapMoreIcon = asset {
+              width: 15px,
+              height: 15px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconDots
+            }
+          }
+        }
+      }
+
+      stateDepth4EmbedBody = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 10px}},
+        padding: [8px, 0px, 12px],
+        children: [stateDepth4EmbedPara0, stateDepth4EmbedC0],
+
+        stateDepth4EmbedPara0 = text {
+          width: 100%,
+          fill: colorTokens.colors.text-muted,
+          contents: "毎月の固定費を洗い出し、見直しの候補を書き留める。",
+          font-size: typeScale.typeScale.embed-body,
+          line-height: 1.65
+        }
+
+        stateDepth4EmbedC0 = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          children: [
+            stateDepth4EmbedC0Bracket,
+            stateDepth4EmbedC0BracketTop,
+            stateDepth4EmbedC0BracketBottom,
+            stateDepth4EmbedC0Cap,
+            stateDepth4EmbedC0Body
+          ],
+
+          stateDepth4EmbedC0Bracket = frame {
+            left: -16px,
+            top: 0px,
+            bottom: 0px,
+            width: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateDepth4EmbedC0BracketTop = frame {
+            left: -16px,
+            top: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateDepth4EmbedC0BracketBottom = frame {
+            left: -16px,
+            bottom: 0px,
+            width: 8px,
+            height: 2px,
+            opacity: 0.7,
+            ignore-stack: .true,
+            fill: colorTokens.colors.text-faint
+          }
+
+          stateDepth4EmbedC0Cap = frame {
+            width: 100%,
+            height: 40px,
+            layout: {
+              stack: {justify-content: .space-between, align-items: .center}
+            },
+            children: [stateDepth4EmbedC0CapLeft, stateDepth4EmbedC0CapRight],
+
+            stateDepth4EmbedC0CapLeft = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 6px}},
+              children: [stateDepth4EmbedC0CapFold, stateDepth4EmbedC0CapTitle],
+
+              stateDepth4EmbedC0CapFold = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateDepth4EmbedC0CapFoldIcon,
+
+                stateDepth4EmbedC0CapFoldIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconChevronDown
+                }
+              }
+
+              stateDepth4EmbedC0CapTitle = text {
+                fill: colorTokens.colors.text,
+                contents: "家計簿の付け方",
+                font-size: typeScale.typeScale.embed-title,
+                font-style: "SemiBold",
+                line-height: 1.4
+              }
+            }
+
+            stateDepth4EmbedC0CapRight = frame {
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 2px}},
+              children: [stateDepth4EmbedC0CapOpen, stateDepth4EmbedC0CapMore],
+
+              stateDepth4EmbedC0CapOpen = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateDepth4EmbedC0CapOpenIcon,
+
+                stateDepth4EmbedC0CapOpenIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconExternal
+                }
+              }
+
+              stateDepth4EmbedC0CapMore = frame {
+                width: 28px,
+                height: 28px,
+                layout: {
+                  stack: {justify-content: .center, align-items: .center}
+                },
+                corner-radius: 6px,
+                children: stateDepth4EmbedC0CapMoreIcon,
+
+                stateDepth4EmbedC0CapMoreIcon = asset {
+                  width: 15px,
+                  height: 15px,
+                  fill: colorTokens.colors.text-muted,
+                  contents: iconDots
+                }
+              }
+            }
+          }
+
+          stateDepth4EmbedC0Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column, item-gap: 10px}},
+            padding: [8px, 0px, 12px],
+            children: [stateDepth4EmbedC0Para0, stateDepth4EmbedC0C0],
+
+            stateDepth4EmbedC0Para0 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "日々の支出を記録する。",
+              font-size: typeScale.typeScale.embed-body,
+              line-height: 1.65
+            }
+
+            stateDepth4EmbedC0C0 = frame {
+              width: 100%,
+              layout: {stack: {direction: .column}},
+              children: [
+                stateDepth4EmbedC0C0Bracket,
+                stateDepth4EmbedC0C0BracketTop,
+                stateDepth4EmbedC0C0BracketBottom,
+                stateDepth4EmbedC0C0Cap,
+                stateDepth4EmbedC0C0Body
+              ],
+
+              stateDepth4EmbedC0C0Bracket = frame {
+                left: -8px,
+                top: 0px,
+                bottom: 0px,
+                width: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateDepth4EmbedC0C0BracketTop = frame {
+                left: -8px,
+                top: 0px,
+                width: 8px,
+                height: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateDepth4EmbedC0C0BracketBottom = frame {
+                left: -8px,
+                bottom: 0px,
+                width: 8px,
+                height: 2px,
+                opacity: 0.7,
+                ignore-stack: .true,
+                fill: colorTokens.colors.text-faint
+              }
+
+              stateDepth4EmbedC0C0Cap = frame {
+                width: 100%,
+                height: 36px,
+                layout: {
+                  stack: {justify-content: .space-between, align-items: .center}
+                },
+                children: [
+                  stateDepth4EmbedC0C0CapLeft,
+                  stateDepth4EmbedC0C0CapRight
+                ],
+
+                stateDepth4EmbedC0C0CapLeft = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 6px}},
+                  children: [
+                    stateDepth4EmbedC0C0CapFold,
+                    stateDepth4EmbedC0C0CapTitle
+                  ],
+
+                  stateDepth4EmbedC0C0CapFold = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateDepth4EmbedC0C0CapFoldIcon,
+
+                    stateDepth4EmbedC0C0CapFoldIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-faint,
+                      contents: iconChevronDown
+                    }
+                  }
+
+                  stateDepth4EmbedC0C0CapTitle = text {
+                    fill: colorTokens.colors.text-muted,
+                    contents: "毎月のレビュー",
+                    font-size: typeScale.typeScale.embed-title,
+                    font-style: "SemiBold",
+                    line-height: 1.4
+                  }
+                }
+
+                stateDepth4EmbedC0C0CapRight = frame {
+                  height: 28px,
+                  layout: {stack: {align-items: .center, item-gap: 2px}},
+                  children: stateDepth4EmbedC0C0CapOpen,
+
+                  stateDepth4EmbedC0C0CapOpen = frame {
+                    width: 28px,
+                    height: 28px,
+                    layout: {
+                      stack: {justify-content: .center, align-items: .center}
+                    },
+                    corner-radius: 6px,
+                    children: stateDepth4EmbedC0C0CapOpenIcon,
+
+                    stateDepth4EmbedC0C0CapOpenIcon = asset {
+                      width: 15px,
+                      height: 15px,
+                      fill: colorTokens.colors.text-muted,
+                      contents: iconExternal
+                    }
+                  }
+                }
+              }
+
+              stateDepth4EmbedC0C0Body = frame {
+                width: 100%,
+                layout: {stack: {direction: .column, item-gap: 10px}},
+                padding: [8px, 0px, 12px],
+                children: [stateDepth4EmbedC0C0Para0, stateDepth4EmbedC0C0C0],
+
+                stateDepth4EmbedC0C0Para0 = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "月末に振り返りを行う。",
+                  font-size: typeScale.typeScale.embed-body,
+                  line-height: 1.65
+                }
+
+                stateDepth4EmbedC0C0C0 = frame {
+                  width: 100%,
+                  layout: {stack: {align-items: .center, item-gap: 6px}},
+                  padding: [2px, 0px],
+                  children: [
+                    stateDepth4EmbedC0C0C0Icon,
+                    stateDepth4EmbedC0C0C0Text
+                  ],
+
+                  stateDepth4EmbedC0C0C0Icon = asset {
+                    width: 12px,
+                    height: 12px,
+                    fill: colorTokens.colors.text-faint,
+                    contents: iconLink
+                  }
+
+                  stateDepth4EmbedC0C0C0Text = text {
+                    fill: colorTokens.colors.accent,
+                    contents: "保存のルール",
+                    font-size: typeScale.typeScale.small,
+                    underline: .single
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    tail = text {
+      width: 100%,
+      fill: colorTokens.colors.text,
+      contents: "見直しの結果は来月の家計簿に反映する。",
+      font-size: typeScale.typeScale.body,
+      line-height: 1.75
     }
   }
 }
 
 stateSnippet = frame {
-  doc: "! フェンス: キャップを持たないコード面。言語ラベル・行番号・コピーだけを置き、埋め込みとは見た目を分ける。",
-  left: 2020px,
-  top: 750px,
+  doc: "snippet 埋め込み（現行維持）: 30px の上キャップと言語ラベル、code-bg の行番号付きコード面。箱型で、下端の閉じ線は持たない。",
+  left: 0px,
+  top: 2100px,
   width: 1440px,
-  height: 210px,
+  height: 260px,
   fill: colorTokens.colors.bg,
   overflow: .clip,
   children: snippetEmbed,
@@ -1188,598 +3257,10 @@ stateSnippet = frame {
   }
 }
 
-stateDepth3 = frame {
-  doc: "深さ3: 読み取り専用。キャップに開くだけを出し、折りたたみは置かない。",
-  left: 280px,
-  top: 930px,
-  width: 1440px,
-  height: 360px,
-  fill: colorTokens.colors.bg,
-  overflow: .clip,
-  children: embedDepth1,
-
-  embedDepth1 = frame {
-    left: 320px,
-    top: 40px,
-    width: 800px,
-    layout: {stack: {direction: .column}},
-    corner-radius: 10px,
-    overflow: .clip,
-    children: [capDepth1Top, bodyDepth1, capDepth1BottomLine],
-
-    capDepth1Top = frame {
-      width: 100%,
-      height: 40px,
-      layout: {stack: {justify-content: .space-between, align-items: .center}},
-      fill: colorTokens.colors.surface-raised,
-      padding: [0px, 8px],
-      children: [capDepth1TopLeft, capDepth1TopRight],
-
-      capDepth1TopLeft = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 6px}},
-        children: [foldDepth1Button, titleDepth1],
-
-        foldDepth1Button = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: foldDepth1Icon,
-
-          foldDepth1Icon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconChevronDown
-          }
-        }
-
-        titleDepth1 = text {
-          fill: colorTokens.colors.text,
-          contents: "旅行の記録",
-          font-size: typeScale.typeScale.small,
-          font-style: "SemiBold",
-          line-height: 1.4
-        }
-      }
-
-      capDepth1TopRight = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 2px}},
-        children: [openDepth1Button, moreDepth1Button],
-
-        openDepth1Button = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: openDepth1Icon,
-
-          openDepth1Icon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconExternal
-          }
-        }
-
-        moreDepth1Button = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: moreDepth1Icon,
-
-          moreDepth1Icon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconDots
-          }
-        }
-      }
-    }
-
-    bodyDepth1 = frame {
-      width: 100%,
-      layout: {stack: {direction: .column}},
-      fill: colorTokens.colors.surface,
-      padding: 12px,
-      children: shellDepth2,
-
-      shellDepth2 = frame {
-        width: 100%,
-        layout: {stack: {direction: .column}},
-        corner-radius: 8px,
-        overflow: .clip,
-        children: [capDepth2Top, bodyDepth2, capDepth2BottomLine],
-
-        capDepth2Top = frame {
-          width: 100%,
-          height: 28px,
-          layout: {
-            stack: {justify-content: .space-between, align-items: .center}
-          },
-          fill: colorTokens.colors.surface-raised,
-          padding: [0px, 8px],
-          children: [capDepth2TopLeft, capDepth2TopRight],
-
-          capDepth2TopLeft = frame {
-            height: 28px,
-            layout: {stack: {align-items: .center, item-gap: 6px}},
-            children: [foldDepth2Button, titleDepth2],
-
-            foldDepth2Button = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: foldDepth2Icon,
-
-              foldDepth2Icon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconChevronDown
-              }
-            }
-
-            titleDepth2 = text {
-              fill: colorTokens.colors.text,
-              contents: "持ち物リスト",
-              font-size: typeScale.typeScale.small,
-              font-style: "SemiBold",
-              line-height: 1.4
-            }
-          }
-
-          capDepth2TopRight = frame {
-            height: 28px,
-            layout: {stack: {align-items: .center, item-gap: 2px}},
-            children: [openDepth2Button, moreDepth2Button],
-
-            openDepth2Button = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: openDepth2Icon,
-
-              openDepth2Icon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconExternal
-              }
-            }
-
-            moreDepth2Button = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: moreDepth2Icon,
-
-              moreDepth2Icon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconDots
-              }
-            }
-          }
-        }
-
-        bodyDepth2 = frame {
-          width: 100%,
-          layout: {stack: {direction: .column}},
-          fill: colorTokens.colors.surface,
-          padding: 12px,
-          children: shellDepth3,
-
-          // 深さ3。操作の無いキャップだけが出る。
-          shellDepth3 = frame {
-            width: 100%,
-            layout: {stack: {direction: .column}},
-            corner-radius: 8px,
-            overflow: .clip,
-            children: [capDepth3Top, bodyDepth3, capDepth3BottomLine],
-
-            capDepth3Top = frame {
-              width: 100%,
-              height: 28px,
-              layout: {
-                stack: {justify-content: .space-between, align-items: .center}
-              },
-              fill: colorTokens.colors.surface-raised,
-              padding: [0px, 8px],
-              children: [capDepth3TopLeft, openDepth3Button],
-
-              capDepth3TopLeft = frame {
-                height: 28px,
-                layout: {stack: {align-items: .center, item-gap: 6px}},
-                children: [foldDepth3Space, titleDepth3],
-
-                // 折りたたむ中身が無いので、シェブロンのぶんだけ空けてタイトルの位置を揃える。
-                foldDepth3Space = frame {
-                  width: 28px,
-                  height: 28px
-                }
-
-                titleDepth3 = text {
-                  fill: colorTokens.colors.text-muted,
-                  contents: "洗面用具",
-                  font-size: typeScale.typeScale.small,
-                  font-style: "SemiBold",
-                  line-height: 1.4
-                }
-              }
-
-              openDepth3Button = frame {
-                width: 28px,
-                height: 28px,
-                layout: {
-                  stack: {justify-content: .center, align-items: .center}
-                },
-                corner-radius: 6px,
-                children: openDepth3Icon,
-
-                openDepth3Icon = asset {
-                  width: 14px,
-                  height: 14px,
-                  fill: colorTokens.colors.text-muted,
-                  contents: iconExternal
-                }
-              }
-            }
-
-            bodyDepth3 = frame {
-              width: 100%,
-              layout: {stack: {direction: .column, item-gap: 4px}},
-              fill: colorTokens.colors.surface,
-              padding: [10px, 12px],
-              children: [lineDepth3a, lineDepth3b],
-
-              lineDepth3a = text {
-                fill: colorTokens.colors.text-muted,
-                contents: "歯ブラシ / 洗顔 / タオル",
-                font-size: typeScale.typeScale.small
-              }
-
-              lineDepth3b = text {
-                fill: colorTokens.colors.text-muted,
-                contents: "コンタクトの洗浄液",
-                font-size: typeScale.typeScale.small
-              }
-            }
-
-            capDepth3BottomLine = frame {
-              width: 100%,
-              height: 1px,
-              fill: colorTokens.colors.hairline-strong
-            }
-          }
-        }
-
-        capDepth2BottomLine = frame {
-          width: 100%,
-          height: 1px,
-          fill: colorTokens.colors.hairline-strong
-        }
-      }
-    }
-
-    capDepth1BottomLine = frame {
-      width: 100%,
-      height: 1px,
-      fill: colorTokens.colors.hairline-strong
-    }
-  }
-}
-
-stateDepth4 = frame {
-  doc: "深さ4以上: 構文上は ![[...]] でも、表示は通常のリンク [[...]] と同じ扱いにフォールバックする。埋め込み由来の控えめな印だけを添え、警告の色もアイコンも枠も使わない。",
-  left: 2020px,
-  top: 1040px,
-  width: 1440px,
-  height: 360px,
-  fill: colorTokens.colors.bg,
-  overflow: .clip,
-  children: embedTooDeep,
-
-  embedTooDeep = frame {
-    left: 320px,
-    top: 40px,
-    width: 800px,
-    layout: {stack: {direction: .column}},
-    corner-radius: 10px,
-    overflow: .clip,
-    children: [deep1Top, deep1Body, deep1BottomLine],
-
-    deep1Top = frame {
-      width: 100%,
-      height: 40px,
-      layout: {stack: {justify-content: .space-between, align-items: .center}},
-      fill: colorTokens.colors.surface-raised,
-      padding: [0px, 8px],
-      children: [deep1TopLeft, deep1TopRight],
-
-      deep1TopLeft = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 6px}},
-        children: [deep1FoldButton, deep1Title],
-
-        deep1FoldButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: deep1FoldIcon,
-
-          deep1FoldIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconChevronDown
-          }
-        }
-
-        deep1Title = text {
-          fill: colorTokens.colors.text,
-          contents: "旅行の記録",
-          font-size: typeScale.typeScale.small,
-          font-style: "SemiBold",
-          line-height: 1.4
-        }
-      }
-
-      deep1TopRight = frame {
-        height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 2px}},
-        children: [deep1OpenButton, deep1MoreButton],
-
-        deep1OpenButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: deep1OpenIcon,
-
-          deep1OpenIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconExternal
-          }
-        }
-
-        deep1MoreButton = frame {
-          width: 28px,
-          height: 28px,
-          layout: {stack: {justify-content: .center, align-items: .center}},
-          corner-radius: 6px,
-          children: deep1MoreIcon,
-
-          deep1MoreIcon = asset {
-            width: 15px,
-            height: 15px,
-            fill: colorTokens.colors.text-muted,
-            contents: iconDots
-          }
-        }
-      }
-    }
-
-    deep1Body = frame {
-      width: 100%,
-      layout: {stack: {direction: .column}},
-      fill: colorTokens.colors.surface,
-      padding: 12px,
-      children: deep2Shell,
-
-      deep2Shell = frame {
-        width: 100%,
-        layout: {stack: {direction: .column}},
-        corner-radius: 8px,
-        overflow: .clip,
-        children: [deep2Top, deep2Body, deep2BottomLine],
-
-        deep2Top = frame {
-          width: 100%,
-          height: 28px,
-          layout: {
-            stack: {justify-content: .space-between, align-items: .center}
-          },
-          fill: colorTokens.colors.surface-raised,
-          padding: [0px, 8px],
-          children: [deep2TopLeft, deep2TopRight],
-
-          deep2TopLeft = frame {
-            height: 28px,
-            layout: {stack: {align-items: .center, item-gap: 6px}},
-            children: [deep2FoldButton, deep2Title],
-
-            deep2FoldButton = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: deep2FoldIcon,
-
-              deep2FoldIcon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconChevronDown
-              }
-            }
-
-            deep2Title = text {
-              fill: colorTokens.colors.text,
-              contents: "持ち物リスト",
-              font-size: typeScale.typeScale.small,
-              font-style: "SemiBold",
-              line-height: 1.4
-            }
-          }
-
-          deep2TopRight = frame {
-            height: 28px,
-            layout: {stack: {align-items: .center, item-gap: 2px}},
-            children: [deep2OpenButton, deep2MoreButton],
-
-            deep2OpenButton = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: deep2OpenIcon,
-
-              deep2OpenIcon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconExternal
-              }
-            }
-
-            deep2MoreButton = frame {
-              width: 28px,
-              height: 28px,
-              layout: {stack: {justify-content: .center, align-items: .center}},
-              corner-radius: 6px,
-              children: deep2MoreIcon,
-
-              deep2MoreIcon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-muted,
-                contents: iconDots
-              }
-            }
-          }
-        }
-
-        deep2Body = frame {
-          width: 100%,
-          layout: {stack: {direction: .column}},
-          fill: colorTokens.colors.surface,
-          padding: 12px,
-          children: deep3Shell,
-
-          deep3Shell = frame {
-            width: 100%,
-            layout: {stack: {direction: .column}},
-            corner-radius: 8px,
-            overflow: .clip,
-            children: [deep3Top, deep3Body, deep3BottomLine],
-
-            deep3Top = frame {
-              width: 100%,
-              height: 28px,
-              layout: {
-                stack: {justify-content: .space-between, align-items: .center}
-              },
-              fill: colorTokens.colors.surface-raised,
-              padding: [0px, 8px],
-              children: [deep3TopLeft, deep3OpenButton],
-
-              deep3TopLeft = frame {
-                height: 28px,
-                layout: {stack: {align-items: .center, item-gap: 6px}},
-                children: [deep3FoldSpace, deep3Title],
-
-                deep3FoldSpace = frame {
-                  width: 28px,
-                  height: 28px
-                }
-
-                deep3Title = text {
-                  fill: colorTokens.colors.text-muted,
-                  contents: "洗面用具",
-                  font-size: typeScale.typeScale.small,
-                  font-style: "SemiBold",
-                  line-height: 1.4
-                }
-              }
-
-              deep3OpenButton = frame {
-                width: 28px,
-                height: 28px,
-                layout: {
-                  stack: {justify-content: .center, align-items: .center}
-                },
-                corner-radius: 6px,
-                children: deep3OpenIcon,
-
-                deep3OpenIcon = asset {
-                  width: 14px,
-                  height: 14px,
-                  fill: colorTokens.colors.text-muted,
-                  contents: iconExternal
-                }
-              }
-            }
-
-            // 深さ4以上。構文上は ![[...]] でも、通常のリンク行として描く。
-            deep3Body = frame {
-              width: 100%,
-              layout: {stack: {direction: .column}},
-              fill: colorTokens.colors.surface,
-              padding: 12px,
-              children: tooDeepLink,
-
-              tooDeepLink = frame {
-                width: 100%,
-                height: 24px,
-                layout: {stack: {align-items: .center, item-gap: 6px}},
-                children: [tooDeepLinkIcon, tooDeepLinkText],
-
-                // 埋め込み由来だと分かる控えめな印。警告ではない。
-                tooDeepLinkIcon = asset {
-                  width: 14px,
-                  height: 14px,
-                  fill: colorTokens.colors.text-faint,
-                  contents: iconLink
-                }
-
-                tooDeepLinkText = text {
-                  fill: colorTokens.colors.text,
-                  contents: "[[洗面用具の補充]]",
-                  font-size: typeScale.typeScale.small
-                }
-              }
-            }
-
-            deep3BottomLine = frame {
-              width: 100%,
-              height: 1px,
-              fill: colorTokens.colors.hairline-strong
-            }
-          }
-        }
-
-        deep2BottomLine = frame {
-          width: 100%,
-          height: 1px,
-          fill: colorTokens.colors.hairline-strong
-        }
-      }
-    }
-
-    deep1BottomLine = frame {
-      width: 100%,
-      height: 1px,
-      fill: colorTokens.colors.hairline-strong
-    }
-  }
-}
-
 stateUnavailable = frame {
   doc: "参照不可: キャップを持たない36pxの一行。淡い unlink アイコンと対象名、右にメニューだけを置き、警告色・警告アイコン・開くアイコン・枠線は使わない。",
-  left: 280px,
-  top: 1380px,
+  left: 1800px,
+  top: 2100px,
   width: 1440px,
   height: 200px,
   fill: colorTokens.colors.bg,

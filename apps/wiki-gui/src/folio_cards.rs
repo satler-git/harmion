@@ -25,8 +25,8 @@
 use super::*;
 use crate::editor_proof::{LinkGesture, link_gesture};
 use crate::folio_theme::{
-    ACCENT, ACCENT_QUIET, HAIRLINE, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT,
-    TEXT_MUTED,
+    ACCENT, ACCENT_QUIET, HAIRLINE, LINE_EXCERPT, LINE_TITLE, RADIUS_PANEL, SURFACE, SURFACE_HOVER,
+    SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_CARD_EXCERPT, TYPE_CARD_TITLE,
 };
 
 /// Card width from design §6 (`220×176`, 16px gaps, 20px sides).
@@ -46,10 +46,13 @@ pub(crate) const H_PADDING: f32 = 20.0;
 pub(crate) const MAX_COLUMNS: usize = 6;
 
 const CARD_PADDING: f32 = 18.0;
-const CARD_RADIUS: f32 = 12.0;
-const TITLE_SIZE: f32 = 16.0;
-const TITLE_LINE: f32 = TITLE_SIZE * 1.4;
-const EXCERPT_SIZE: f32 = 11.5;
+const CARD_RADIUS: f32 = RADIUS_PANEL;
+const TITLE_SIZE: f32 = TYPE_CARD_TITLE;
+const TITLE_LINE: f32 = TITLE_SIZE * LINE_TITLE;
+const EXCERPT_SIZE: f32 = TYPE_CARD_EXCERPT;
+const CARD_GAP: f32 = 6.0;
+const ANCHOR_PADDING_X: f32 = 15.0;
+const ANCHOR_PADDING_Y: f32 = 14.0;
 /// The fade at the bottom of the excerpt area: transparent at the top and the
 /// card surface at the bottom. The ramp holds transparent for its first 35%.
 const FADE_HEIGHT: f32 = 26.0;
@@ -381,7 +384,7 @@ fn card_view(card: &Card, on_click: &CardClick) -> Div {
     let mut root = card_root(card, on_click)
         .interaction(interaction)
         .p(CARD_PADDING)
-        .gap(6.0_f32);
+        .gap(CARD_GAP);
     root = root.child(card_title(card));
     match &card.image {
         // Title → full-bleed image band → excerpt. The excerpt keeps the same
@@ -535,8 +538,8 @@ fn anchor_card(card: &Card, on_click: &CardClick) -> Div {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .px(15.0_f32)
-                .py(14.0_f32)
+                .px(ANCHOR_PADDING_X)
+                .py(ANCHOR_PADDING_Y)
                 .child(
                     card_title(card)
                         .text_align(TextAlign::Center)
@@ -555,7 +558,7 @@ fn card_title(card: &Card) -> Text {
     ui_text(card.title.clone(), TITLE_SIZE, TEXT)
         .w_full()
         .font_weight(FontWeight::SEMIBOLD)
-        .line_height(LineHeight::Relative(1.4))
+        .line_height(LineHeight::Relative(LINE_TITLE))
         .max_h(TITLE_LINE * 2.0)
         .overflow_clip()
 }
@@ -575,7 +578,7 @@ fn image_slot() -> Div {
 fn excerpt_text(excerpt: &str) -> Text {
     ui_text(excerpt, EXCERPT_SIZE, TEXT_MUTED)
         .w_full()
-        .line_height(LineHeight::Relative(1.45))
+        .line_height(LineHeight::Relative(LINE_EXCERPT))
 }
 
 /// A transparent-to-surface ramp over the fifth line of the excerpt.

@@ -52,7 +52,7 @@ use source::*;
 use text::*;
 use toolbar::toolbar;
 use ui::{
-    chip, divider, dot, icon, icon_button, icon_text_button, kbd, mono_text, nav_row,
+    chip, divider, dot, icon, icon_text_button, kbd, legacy_icon_button, mono_text, nav_row,
     section_label, ui_text, vdiv,
 };
 use workspace_view::*;

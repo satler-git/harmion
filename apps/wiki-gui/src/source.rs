@@ -193,7 +193,7 @@ impl From<&Content> for Summary {
             rev: content.rev,
             created: content.created.clone(),
             updated_label: content.updated_label.clone(),
-            excerpt: crate::fixtures::excerpt(&content.body),
+            excerpt: crate::text::excerpt_of(&content.body),
             outgoing_count: None,
             backlinks_count: None,
             thumbnail: None,

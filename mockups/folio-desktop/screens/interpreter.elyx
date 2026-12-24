@@ -137,13 +137,13 @@ interpreterResult = frame {
         resultRow1Label = text {
           fill: colorTokens.colors.text-muted,
           contents: "住居",
-          font-size: typeScale.typeScale.small
+          font-size: 14
         }
 
         resultRow1Amount = text {
           fill: colorTokens.colors.text-muted,
           contents: "98,000",
-          font-size: typeScale.typeScale.tab,
+          font-size: 14,
           font-family: "Monaspace Argon"
         }
       }
@@ -158,13 +158,13 @@ interpreterResult = frame {
         resultRow2Label = text {
           fill: colorTokens.colors.text-muted,
           contents: "食費",
-          font-size: typeScale.typeScale.small
+          font-size: 14
         }
 
         resultRow2Amount = text {
           fill: colorTokens.colors.text-muted,
           contents: "42,300",
-          font-size: typeScale.typeScale.tab,
+          font-size: 14,
           font-family: "Monaspace Argon"
         }
       }
@@ -179,13 +179,13 @@ interpreterResult = frame {
         resultRow3Label = text {
           fill: colorTokens.colors.text-muted,
           contents: "交通",
-          font-size: typeScale.typeScale.small
+          font-size: 14
         }
 
         resultRow3Amount = text {
           fill: colorTokens.colors.text-muted,
           contents: "8,400",
-          font-size: typeScale.typeScale.tab,
+          font-size: 14,
           font-family: "Monaspace Argon"
         }
       }
@@ -198,18 +198,16 @@ interpreterResult = frame {
         children: [resultTotalLabel, resultTotalAmount],
 
         resultTotalLabel = text {
-          fill: colorTokens.colors.text,
+          fill: colorTokens.colors.text-muted,
           contents: "合計",
-          font-size: typeScale.typeScale.small,
-          font-style: "SemiBold"
+          font-size: 14
         }
 
         resultTotalAmount = text {
-          fill: colorTokens.colors.text,
+          fill: colorTokens.colors.text-muted,
           contents: "148,700",
-          font-size: typeScale.typeScale.tab,
-          font-family: "Monaspace Argon",
-          font-style: "SemiBold"
+          font-size: 14,
+          font-family: "Monaspace Argon"
         }
       }
     }
@@ -513,6 +511,263 @@ interpreterRunning = frame {
       width: 100%,
       height: 1px,
       fill: colorTokens.colors.hairline-strong
+    }
+  }
+}
+
+interpreterMenu = frame {
+  doc: "上の「…」を開いた状態。メニューは「参照をコピー」と「リンク解除」。elevated 面に 1px hairline 枠を付ける。",
+  left: 320px,
+  top: 3600px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [lead, resultBlock],
+
+  lead = text {
+    left: 320px,
+    top: 100px,
+    width: 800px,
+    fill: colorTokens.colors.text,
+    contents: "今月の支出を hledger から引いている。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  resultBlock = frame {
+    left: 320px,
+    top: 176px,
+    width: 800px,
+    layout: {stack: {direction: .column}},
+    corner-radius: 10px,
+    overflow: .clip,
+    children: [resultTop, resultBody, resultBottom, resultMenu],
+
+    // トグルの場所が無いので、左の余白は本文と同じ 16px にしてプロバイダ名を本文に揃える。
+    resultTop = frame {
+      width: 100%,
+      height: 36px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-raised,
+      padding: [0px, 6px, 0px, 16px],
+      children: [resultTopLeft, resultTopRight],
+
+      resultTopLeft = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 8px}},
+        children: [resultProvider, resultKind],
+
+        resultProvider = text {
+          fill: colorTokens.colors.text,
+          contents: "hledger",
+          font-size: typeScale.typeScale.small,
+          font-style: "SemiBold"
+        }
+
+        resultKind = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "ledger",
+          font-size: typeScale.typeScale.label,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      resultTopRight = frame {
+        height: 28px,
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [resultRefresh, resultMore],
+
+        resultRefresh = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          children: resultRefreshIcon,
+
+          resultRefreshIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconRefresh
+          }
+        }
+
+        resultMore = frame {
+          width: 28px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          children: resultMoreIcon,
+
+          resultMoreIcon = asset {
+            width: 15px,
+            height: 15px,
+            fill: colorTokens.colors.text-muted,
+            contents: iconDots
+          }
+        }
+      }
+    }
+
+    resultBody = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      fill: colorTokens.colors.surface,
+      padding: [10px, 16px, 12px],
+      children: [resultHead, resultRow1, resultRow2, resultRow3, resultTotal],
+
+      resultHead = frame {
+        width: 100%,
+        height: 26px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [resultHeadLabel, resultHeadAmount],
+
+        resultHeadLabel = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "費目",
+          font-size: typeScale.typeScale.small
+        }
+
+        resultHeadAmount = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "今月",
+          font-size: typeScale.typeScale.small
+        }
+      }
+
+      resultRow1 = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        border: {color: colorTokens.colors.hairline, sides: .top},
+        children: [resultRow1Label, resultRow1Amount],
+
+        resultRow1Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "住居",
+          font-size: 14
+        }
+
+        resultRow1Amount = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "98,000",
+          font-size: 14,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      resultRow2 = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        border: {color: colorTokens.colors.hairline, sides: .top},
+        children: [resultRow2Label, resultRow2Amount],
+
+        resultRow2Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "食費",
+          font-size: 14
+        }
+
+        resultRow2Amount = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "42,300",
+          font-size: 14,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      resultRow3 = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        border: {color: colorTokens.colors.hairline, sides: .top},
+        children: [resultRow3Label, resultRow3Amount],
+
+        resultRow3Label = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "交通",
+          font-size: 14
+        }
+
+        resultRow3Amount = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "8,400",
+          font-size: 14,
+          font-family: "Monaspace Argon"
+        }
+      }
+
+      resultTotal = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        border: {color: colorTokens.colors.hairline-strong, sides: .top},
+        children: [resultTotalLabel, resultTotalAmount],
+
+        resultTotalLabel = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "合計",
+          font-size: 14
+        }
+
+        resultTotalAmount = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "148,700",
+          font-size: 14,
+          font-family: "Monaspace Argon"
+        }
+      }
+    }
+
+    // 下端は閉じ線だけ。ボタン用の行は足さない。
+    resultBottom = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline-strong
+    }
+
+    // 上キャップの「…」から開く操作。elevated 面に 1px hairline 枠を付ける。
+    resultMenu = frame {
+      left: 654px,
+      top: 38px,
+      width: 140px,
+      ignore-stack: .true,
+      layout: {stack: {direction: .column, item-gap: 2px}},
+      fill: colorTokens.colors.elevated,
+      border: colorTokens.colors.hairline,
+      corner-radius: 8px,
+      padding: 4px,
+      children: [resultMenuCopy, resultMenuUnlink],
+
+      resultMenuCopy = frame {
+        width: 100%,
+        height: 28px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 6px,
+        padding: [0px, 10px],
+        children: resultMenuCopyLabel,
+
+        resultMenuCopyLabel = text {
+          fill: colorTokens.colors.text,
+          contents: "参照をコピー",
+          font-size: typeScale.typeScale.detail
+        }
+      }
+
+      resultMenuUnlink = frame {
+        width: 100%,
+        height: 28px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 6px,
+        padding: [0px, 10px],
+        children: resultMenuUnlinkLabel,
+
+        resultMenuUnlinkLabel = text {
+          fill: colorTokens.colors.text,
+          contents: "リンク解除",
+          font-size: typeScale.typeScale.detail
+        }
+      }
     }
   }
 }

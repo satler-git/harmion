@@ -620,11 +620,6 @@ impl FolioCore {
         self.next_view_id.set(id + 1);
         format!("v{id}")
     }
-
-    /// Whether any window still exists.
-    fn has_windows(&self) -> bool {
-        !self.windows.borrow().is_empty()
-    }
 }
 
 #[derive(Clone)]
@@ -4320,7 +4315,7 @@ fn top_bar(state: &FolioState) -> Div {
             row = row.child(
                 text(message)
                     .font_family(sans())
-                    .text_size(12.0_f32)
+                    .text_size(TYPE_CAPTION)
                     .text_color(DANGER),
             );
         }
@@ -4328,7 +4323,7 @@ fn top_bar(state: &FolioState) -> Div {
             row = row.child(
                 text(message)
                     .font_family(sans())
-                    .text_size(12.0_f32)
+                    .text_size(TYPE_CAPTION)
                     .text_color(DANGER),
             );
         }
@@ -4336,7 +4331,7 @@ fn top_bar(state: &FolioState) -> Div {
             row = row.child(
                 text(message)
                     .font_family(sans())
-                    .text_size(12.0_f32)
+                    .text_size(TYPE_CAPTION)
                     .text_color(DANGER),
             );
         }
@@ -4373,7 +4368,7 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
         truncate_chars(&title, 22)
     })
     .font_family(sans())
-    .text_size(13.0_f32)
+    .text_size(TYPE_SMALL)
     .font_weight(FontWeight::SEMIBOLD)
     .dyn_style({
         let state = state.clone();
@@ -4396,9 +4391,9 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
             let close_state = close_state.clone();
             let close_id = close_id.clone();
             div()
-                .size(28.0_f32)
+                .size(HIT_TARGET)
                 .flex_none()
-                .rounded(6.0_f32)
+                .rounded(RADIUS_ICON)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4420,7 +4415,7 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
         .max_w(180.0_f32)
         .pl(12.0_f32)
         .pr(10.0_f32)
-        .rounded(7.0_f32)
+        .rounded(RADIUS_TILE)
         .flex()
         .flex_row()
         .items_center()
@@ -4448,8 +4443,8 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
 
 fn icon_button(symbol: &'static icons::Symbol, enabled: bool, click: impl Fn() + 'static) -> Div {
     div()
-        .size(36.0_f32)
-        .rounded(8.0_f32)
+        .size(ICON_BUTTON)
+        .rounded(RADIUS_CONTROL)
         .flex()
         .items_center()
         .justify_center()
@@ -4492,7 +4487,7 @@ fn connection_dot(state: &FolioState) -> Div {
         .right(26.0_f32)
         .top(19.0_f32)
         .size(6.0_f32)
-        .rounded(3.0_f32)
+        .rounded(RADIUS_ROUND)
         .bg(if connected { HAIRLINE_STRONG } else { DANGER })
 }
 
@@ -4810,7 +4805,7 @@ fn home_header_inner(state: &FolioState) -> Div {
         .h(36.0_f32)
         .p(2.0_f32)
         .bg(SURFACE)
-        .rounded(8.0_f32)
+        .rounded(RADIUS_CONTROL)
         .flex()
         .flex_row()
         .items_center()
@@ -4844,8 +4839,8 @@ fn home_header_inner(state: &FolioState) -> Div {
         .gap(8.0_f32)
         .child(
             div()
-                .size(36.0_f32)
-                .rounded(8.0_f32)
+                .size(ICON_BUTTON)
+                .rounded(RADIUS_CONTROL)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4861,8 +4856,8 @@ fn home_header_inner(state: &FolioState) -> Div {
         )
         .child(
             div()
-                .size(36.0_f32)
-                .rounded(8.0_f32)
+                .size(ICON_BUTTON)
+                .rounded(RADIUS_CONTROL)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4874,8 +4869,8 @@ fn home_header_inner(state: &FolioState) -> Div {
         )
         .child(
             div()
-                .size(36.0_f32)
-                .rounded(8.0_f32)
+                .size(ICON_BUTTON)
+                .rounded(RADIUS_CONTROL)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4909,7 +4904,7 @@ fn home_sort_button(
     div()
         .w(38.0_f32)
         .h(32.0_f32)
-        .rounded(7.0_f32)
+        .rounded(RADIUS_TILE)
         .flex()
         .items_center()
         .justify_center()
@@ -5004,6 +4999,10 @@ fn editor_area(
             caret_source_needs_focus: false,
             breakout: Some(breakout),
             focus: None,
+            direct_focus: None,
+            bracket_margin: Some(breakout),
+            body_size: None,
+            body_line_height: None,
             folded: Some(folded),
             on_focus: Some(on_focus),
             scroll: Some(view.scroll),
@@ -5836,7 +5835,7 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
         if let Some(message) = error {
             text(message)
                 .font_family(sans())
-                .text_size(12.0_f32)
+                .text_size(TYPE_CAPTION)
                 .text_color(DANGER)
                 .mb(12.0_f32)
                 .into_view()
@@ -5868,7 +5867,7 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
             .bg(BG)
             .font_family(sans())
             // The mockup's `display` step (design.md §12, typeScale.display).
-            .text_size(30.0_f32)
+            .text_size(TYPE_DISPLAY)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(TEXT)
             .on_input(move |_| {
@@ -5896,7 +5895,7 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
             };
             text(message)
                 .font_family(sans())
-                .text_size(12.0_f32)
+                .text_size(TYPE_CAPTION)
                 .text_color(DANGER)
                 .mt(6.0_f32)
                 .into_view()
@@ -5954,20 +5953,20 @@ fn conflict_notice(state: &FolioState, id: &str, conflict: &Conflict) -> Div {
         .px(12.0_f32)
         .py(7.0_f32)
         .mb(12.0_f32)
-        .rounded(6.0_f32)
+        .rounded(RADIUS_ICON)
         .bg(SURFACE)
         .child(
             text("別の端末で更新されました（解決はノードアプリ）")
                 .font_family(sans())
-                .text_size(12.0_f32)
+                .text_size(TYPE_CAPTION)
                 .text_color(TEXT_MUTED),
         );
     if !fields.is_empty() {
         row = row.child(
             text(format!("競合: {fields}"))
                 .font_family(sans())
-                .text_size(12.0_f32)
-                .text_color(TEXT_FAINT),
+                .text_size(TYPE_CAPTION)
+                .text_color(TEXT_MUTED),
         );
     }
     // The safe action (take the server's copy) comes first; the destructive
@@ -5988,7 +5987,7 @@ fn conflict_action(label: &str, click: impl Fn() + 'static) -> Div {
     div()
         .h(28.0_f32)
         .px(8.0_f32)
-        .rounded(5.0_f32)
+        .rounded(RADIUS_ACTION)
         .flex()
         .items_center()
         .cursor(CursorIcon::Pointer)
@@ -5997,7 +5996,7 @@ fn conflict_action(label: &str, click: impl Fn() + 'static) -> Div {
         .child(
             text(label.to_owned())
                 .font_family(sans())
-                .text_size(12.0_f32)
+                .text_size(TYPE_CAPTION)
                 .text_color(TEXT_MUTED),
         )
 }
@@ -6010,14 +6009,14 @@ fn error_view(title: &str, error: &str) -> Div {
         .child(
             text(title.to_owned())
                 .font_family(sans())
-                .text_size(24.0_f32)
+                .text_size(TYPE_H1)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(TEXT),
         )
         .child(
             text(error.to_owned())
                 .font_family(sans())
-                .text_size(13.0_f32)
+                .text_size(TYPE_SMALL)
                 .text_color(TEXT_MUTED),
         )
 }
@@ -6026,8 +6025,8 @@ fn empty_view() -> Div {
     div().pt(64.0_f32).child(
         text("ページがありません")
             .font_family(sans())
-            .text_size(15.0_f32)
-            .text_color(TEXT_FAINT),
+            .text_size(TYPE_BODY)
+            .text_color(TEXT_MUTED),
     )
 }
 
@@ -6070,16 +6069,16 @@ fn chooser_view(state: &FolioState) -> View {
                 .as_deref()
                 .is_some_and(|language| !language.trim().is_empty());
         let (family, line_height) = if is_code {
-            (mono_family.as_str(), LineHeight::Px(17.0_f32))
+            (mono_family.as_str(), LineHeight::Px(CHOOSER_LINE_CODE))
         } else {
-            (sans_family.as_str(), LineHeight::Px(24.0_f32))
+            (sans_family.as_str(), LineHeight::Px(CHOOSER_LINE_PROSE))
         };
         let mut preview = div().flex().flex_col().w_full().gap(3.0_f32);
         for (line_index, line) in excerpt.lines().take(3).enumerate() {
             preview = preview.child(
                 text(line.to_owned())
                     .font_family(family)
-                    .text_size(12.0_f32)
+                    .text_size(TYPE_CAPTION)
                     .line_height(line_height)
                     .text_color(if line_index == 0 { TEXT } else { TEXT_MUTED }),
             );
@@ -6089,7 +6088,7 @@ fn chooser_view(state: &FolioState) -> View {
                 .w_full()
                 .px(12.0_f32)
                 .py(12.0_f32)
-                .rounded(8.0_f32)
+                .rounded(RADIUS_CONTROL)
                 .bg(if is_selected { SURFACE_HOVER } else { SURFACE })
                 .cursor(CursorIcon::Pointer)
                 .hover(move |style| {
@@ -6108,9 +6107,9 @@ fn chooser_view(state: &FolioState) -> View {
     }
     let dismiss_close = state.clone();
     let close = div()
-        .size(28.0_f32)
+        .size(HIT_TARGET)
         .flex_none()
-        .rounded(6.0_f32)
+        .rounded(RADIUS_ICON)
         .flex()
         .items_center()
         .justify_center()
@@ -6140,7 +6139,7 @@ fn chooser_view(state: &FolioState) -> View {
                 .child(
                     text("同名のページがあります")
                         .font_family(sans_family.as_str())
-                        .text_size(12.0_f32)
+                        .text_size(TYPE_CAPTION)
                         .text_color(TEXT_MUTED),
                 )
                 .child(close),
@@ -6148,7 +6147,7 @@ fn chooser_view(state: &FolioState) -> View {
         .child(
             text(chooser.title.clone())
                 .font_family(sans_family.as_str())
-                .text_size(19.0_f32)
+                .text_size(TYPE_H2)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(TEXT),
         );
@@ -6160,7 +6159,7 @@ fn chooser_view(state: &FolioState) -> View {
         .gap(8.0_f32)
         .h(28.0_f32)
         .px(6.0_f32)
-        .rounded(6.0_f32)
+        .rounded(RADIUS_ICON)
         .cursor(CursorIcon::Pointer)
         .hover(|style| style.bg(SURFACE_HOVER))
         .access(move |access| {
@@ -6188,7 +6187,7 @@ fn chooser_view(state: &FolioState) -> View {
         .child(
             text("今後もこのページを開く")
                 .font_family(sans_family.as_str())
-                .text_size(12.0_f32)
+                .text_size(TYPE_CAPTION)
                 .text_color(TEXT_MUTED),
         );
     let footer = div().w_full().flex().flex_row().child(checkbox);
@@ -6250,10 +6249,10 @@ fn chooser_view(state: &FolioState) -> View {
         })
         .child(
             div()
-                .w(560.0_f32)
+                .w(PANEL_WIDTH_CHOOSER)
                 .bg(ELEVATED)
-                .rounded(12.0_f32)
-                .p(20.0_f32)
+                .rounded(RADIUS_PANEL)
+                .p(PANEL_PADDING)
                 .flex()
                 .flex_col()
                 .gap(16.0_f32)
@@ -6285,8 +6284,8 @@ fn lightbox_view(state: &FolioState) -> View {
         .absolute()
         .right(24.0_f32)
         .top(40.0_f32)
-        .size(32.0_f32)
-        .rounded(8.0_f32)
+        .size(LIGHTBOX_CLOSE)
+        .rounded(RADIUS_CONTROL)
         .flex()
         .items_center()
         .justify_center()
@@ -6303,7 +6302,7 @@ fn lightbox_view(state: &FolioState) -> View {
         .w_full()
         .max_w(1000.0_f32)
         .max_h(580.0_f32)
-        .rounded(8.0_f32)
+        .rounded(RADIUS_CONTROL)
         .on_click(|event| event.stop_propagation());
     if let (Some(width), Some(height)) = (image.width, image.height)
         && width > 0
@@ -6344,13 +6343,13 @@ fn lightbox_view(state: &FolioState) -> View {
                 .items_center()
                 .justify_center()
                 .px(12.0_f32)
-                .rounded(8.0_f32)
+                .rounded(RADIUS_CONTROL)
                 .bg(SURFACE)
                 .on_click(|event| event.stop_propagation())
                 .child(
                     text(image.name)
                         .font_family(mono.as_str())
-                        .text_size(11.0_f32)
+                        .text_size(TYPE_LABEL)
                         .text_color(TEXT_FAINT),
                 ),
         )
@@ -6395,7 +6394,7 @@ fn info_view(state: &FolioState) -> View {
                     .child(
                         text("プロパティ")
                             .font_family(sans())
-                            .text_size(12.0_f32)
+                            .text_size(TYPE_CAPTION)
                             .text_color(TEXT_MUTED),
                     )
                     .child(div().w_full().flex().flex_col().gap(8.0_f32).children(
@@ -6411,8 +6410,8 @@ fn info_view(state: &FolioState) -> View {
         rows.into_view()
     });
     let close_button = div()
-        .size(28.0_f32)
-        .rounded(6.0_f32)
+        .size(HIT_TARGET)
+        .rounded(RADIUS_ICON)
         .flex()
         .items_center()
         .justify_center()
@@ -6439,7 +6438,7 @@ fn info_view(state: &FolioState) -> View {
             .unwrap_or_default();
         text(title)
             .font_family(sans())
-            .text_size(24.0_f32)
+            .text_size(TYPE_H1)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(TEXT)
             .into_view()
@@ -6457,7 +6456,7 @@ fn info_view(state: &FolioState) -> View {
     let delete_action = div()
         .h(28.0_f32)
         .px(8.0_f32)
-        .rounded(5.0_f32)
+        .rounded(RADIUS_ACTION)
         .flex()
         .flex_row()
         .items_center()
@@ -6473,7 +6472,7 @@ fn info_view(state: &FolioState) -> View {
         .child(
             text("ページを削除")
                 .font_family(sans())
-                .text_size(12.0_f32)
+                .text_size(TYPE_CAPTION)
                 .text_color(DANGER),
         );
     let meta_state = state.clone();
@@ -6518,11 +6517,11 @@ fn info_view(state: &FolioState) -> View {
         .child(meta)
         .child(delete_action);
     let panel = div()
-        .w(520.0_f32)
+        .w(PANEL_WIDTH_INFO)
         .bg(ELEVATED)
-        .rounded(12.0_f32)
+        .rounded(RADIUS_PANEL)
         .shadow_lg()
-        .p(22.0_f32)
+        .p(PANEL_PADDING)
         .flex()
         .flex_col()
         .gap(16.0_f32)
@@ -6569,31 +6568,9 @@ fn info_meta_item(label: &str, value: &str) -> Div {
     div().flex().flex_row().items_center().child(
         text(format!("{label} {value}"))
             .font_family(sans())
-            .text_size(12.0_f32)
+            .text_size(TYPE_CAPTION)
             .text_color(TEXT_MUTED),
     )
-}
-
-fn info_field(label: &str, value: &str) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .items_start()
-        .justify_between()
-        .gap(16.0_f32)
-        .child(
-            text(label.to_owned())
-                .font_family(sans())
-                .text_size(12.5_f32)
-                .text_color(TEXT_MUTED),
-        )
-        .child(
-            text(value.to_owned())
-                .font_family(sans())
-                .text_size(13.0_f32)
-                .text_color(TEXT),
-        )
 }
 
 /// One read-only `user.*` property row: monospace key and plain value, no
@@ -6609,14 +6586,14 @@ fn info_property_field(key: &str, value: &str) -> Div {
         .child(
             text(key.to_owned())
                 .font_family(mono())
-                .text_size(12.5_f32)
+                .text_size(TYPE_DETAIL)
                 .text_color(TEXT_MUTED)
                 .w(120.0_f32),
         )
         .child(
             text(value.to_owned())
                 .font_family(sans())
-                .text_size(12.5_f32)
+                .text_size(TYPE_DETAIL)
                 .text_color(TEXT)
                 .flex_1()
                 .min_w(0.0_f32),
@@ -6648,8 +6625,8 @@ fn delete_view(state: &FolioState) -> View {
     let confirm_state = state.clone();
     let overlay = state.delete_overlay;
     let close_button = div()
-        .size(28.0_f32)
-        .rounded(6.0_f32)
+        .size(HIT_TARGET)
+        .rounded(RADIUS_ICON)
         .flex()
         .items_center()
         .justify_center()
@@ -6677,7 +6654,7 @@ fn delete_view(state: &FolioState) -> View {
                 .child(
                     text("ページを削除")
                         .font_family(sans())
-                        .text_size(16.0_f32)
+                        .text_size(TYPE_H3)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(TEXT),
                 ),
@@ -6692,27 +6669,27 @@ fn delete_view(state: &FolioState) -> View {
         .child(
             text(target.title)
                 .font_family(sans())
-                .text_size(15.0_f32)
+                .text_size(TYPE_BODY)
                 .text_color(TEXT),
         )
         .child(
             text("アプリ内では復元できません")
                 .font_family(sans())
-                .text_size(13.0_f32)
+                .text_size(TYPE_SMALL)
                 .text_color(DANGER),
         );
     if let Some(error) = state.delete_error.get() {
         content = content.child(
             text(error)
                 .font_family(sans())
-                .text_size(12.5_f32)
+                .text_size(TYPE_DETAIL)
                 .text_color(DANGER),
         );
     }
     let cancel = div()
         .h(30.0_f32)
         .px(14.0_f32)
-        .rounded(6.0_f32)
+        .rounded(RADIUS_ICON)
         .bg(SURFACE)
         .flex()
         .items_center()
@@ -6727,13 +6704,13 @@ fn delete_view(state: &FolioState) -> View {
         .child(
             text("キャンセル")
                 .font_family(sans())
-                .text_size(13.0_f32)
+                .text_size(TYPE_SMALL)
                 .text_color(TEXT_MUTED),
         );
     let confirm = div()
         .h(30.0_f32)
         .px(14.0_f32)
-        .rounded(6.0_f32)
+        .rounded(RADIUS_ICON)
         .bg(DANGER)
         .flex()
         .items_center()
@@ -6747,7 +6724,7 @@ fn delete_view(state: &FolioState) -> View {
         .child(
             text("削除")
                 .font_family(sans())
-                .text_size(13.0_f32)
+                .text_size(TYPE_SMALL)
                 .text_color(BG),
         );
     let buttons = div()
@@ -6760,11 +6737,11 @@ fn delete_view(state: &FolioState) -> View {
         .child(cancel)
         .child(confirm);
     let panel = div()
-        .w(420.0_f32)
+        .w(PANEL_WIDTH_DELETE)
         .bg(ELEVATED)
-        .rounded(12.0_f32)
+        .rounded(RADIUS_PANEL)
         .shadow_lg()
-        .p(20.0_f32)
+        .p(PANEL_PADDING)
         .flex()
         .flex_col()
         .gap(16.0_f32)
@@ -6815,7 +6792,7 @@ fn palette_view(state: &FolioState) -> View {
         if headings {
             text("#")
                 .font_family(super::mono())
-                .text_size(15.0_f32)
+                .text_size(TYPE_BODY)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ACCENT)
                 .w(16.0_f32)
@@ -6837,7 +6814,7 @@ fn palette_view(state: &FolioState) -> View {
         .px(0.0_f32)
         .bg(ELEVATED)
         .font_family(sans())
-        .text_size(15.0_f32)
+        .text_size(TYPE_BODY)
         .text_color(TEXT)
         .on_input(move |text| input_state.set_palette_query(text))
         .on_key_down(move |event| palette_handle_key(&input_key_state, event));
@@ -6867,7 +6844,7 @@ fn palette_view(state: &FolioState) -> View {
             list = list.child(
                 text(message)
                     .font_family(sans())
-                    .text_size(13.0_f32)
+                    .text_size(TYPE_SMALL)
                     .text_color(TEXT_MUTED)
                     .px(10.0_f32)
                     .py(8.0_f32),
@@ -6892,9 +6869,9 @@ fn palette_view(state: &FolioState) -> View {
         list.into_view()
     });
     let panel = div()
-        .w(680.0_f32)
+        .w(PANEL_WIDTH_PALETTE)
         .bg(ELEVATED)
-        .rounded(12.0_f32)
+        .rounded(RADIUS_PANEL)
         .shadow_lg()
         .overflow_hidden()
         .flex()
@@ -6980,7 +6957,7 @@ fn palette_row(
                 .flex_col()
                 .items_start()
                 .gap(3.0_f32)
-                .rounded(8.0_f32)
+                .rounded(RADIUS_CONTROL)
                 .px(10.0_f32)
                 .py(8.0_f32)
                 .bg(background)
@@ -6990,7 +6967,7 @@ fn palette_row(
                 .child(palette_highlight(
                     &item.title,
                     highlight,
-                    15.0_f32,
+                    TYPE_BODY,
                     TEXT,
                     FontWeight::SEMIBOLD,
                 ));
@@ -6999,7 +6976,7 @@ fn palette_row(
                 row = row.child(palette_highlight(
                     &excerpt,
                     highlight,
-                    12.0_f32,
+                    TYPE_CAPTION,
                     TEXT_MUTED,
                     FontWeight::NORMAL,
                 ));
@@ -7008,7 +6985,11 @@ fn palette_row(
         }
         PaletteAction::Heading { level, .. } => {
             let color = if item.nested { TEXT_MUTED } else { TEXT };
-            let size = if item.nested { 14.0_f32 } else { 15.0_f32 };
+            let size = if item.nested {
+                TYPE_EMBED_BODY
+            } else {
+                TYPE_BODY
+            };
             let weight = if item.nested {
                 FontWeight::NORMAL
             } else {
@@ -7021,7 +7002,7 @@ fn palette_row(
                 .flex_row()
                 .items_center()
                 .gap(8.0_f32)
-                .rounded(8.0_f32)
+                .rounded(RADIUS_CONTROL)
                 .pl(if item.nested { 28.0_f32 } else { 10.0_f32 })
                 .pr(10.0_f32)
                 .bg(background)
@@ -7031,7 +7012,7 @@ fn palette_row(
                 .child(
                     text(format!("H{level}"))
                         .font_family(super::mono())
-                        .text_size(10.0_f32)
+                        .text_size(TYPE_MICRO)
                         .text_color(TEXT_FAINT)
                         .w(18.0_f32),
                 )
@@ -7062,7 +7043,7 @@ fn palette_row(
                 .child(
                     text(item.title.clone())
                         .font_family(label_font)
-                        .text_size(13.0_f32)
+                        .text_size(TYPE_SMALL)
                         .text_color(label_color),
                 );
             let mut row = div()
@@ -7072,7 +7053,7 @@ fn palette_row(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .rounded(8.0_f32)
+                .rounded(RADIUS_CONTROL)
                 .px(10.0_f32)
                 .bg(background)
                 .hover(|style| style.bg(SURFACE_HOVER))
@@ -7080,7 +7061,7 @@ fn palette_row(
                 .on_click(click)
                 .child(left);
             if let Some(shortcut) = item.shortcut {
-                row = row.child(mono_text(shortcut, 11.0_f32, TEXT_FAINT));
+                row = row.child(mono_text(shortcut, TYPE_LABEL, TEXT_FAINT));
             }
             row
         }
@@ -7116,7 +7097,7 @@ fn date_overlay_view(state: &FolioState) -> Div {
         .bottom(18.0_f32)
         .h(30.0_f32)
         .px(10.0_f32)
-        .rounded(8.0_f32)
+        .rounded(RADIUS_CONTROL)
         .dyn_style(move |style| {
             style.bg(if bg_state.calendar_open.get() {
                 SURFACE_RAISED
@@ -7145,7 +7126,7 @@ fn date_overlay_view(state: &FolioState) -> Div {
         .child(
             text(move || jp_date(label_state.today.get()))
                 .font_family(sans())
-                .text_size(13.0_f32)
+                .text_size(TYPE_SMALL)
                 .dyn_style(move |style| {
                     style.text_color(if text_state.calendar_open.get() {
                         TEXT
@@ -7166,13 +7147,13 @@ fn calendar_view(state: &FolioState) -> View {
     let label_state = state.clone();
     let month_label = text(move || jp_month(label_state.calendar_month.get()))
         .font_family(sans())
-        .text_size(16.0_f32)
+        .text_size(TYPE_H3)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(TEXT);
     let prev_state = state.clone();
     let prev = div()
-        .size(28.0_f32)
-        .rounded(6.0_f32)
+        .size(HIT_TARGET)
+        .rounded(RADIUS_ICON)
         .flex()
         .items_center()
         .justify_center()
@@ -7185,8 +7166,8 @@ fn calendar_view(state: &FolioState) -> View {
         .child(icon(icons::CHEVRON_LEFT, 14.0_f32).text_color(TEXT_MUTED));
     let next_state = state.clone();
     let next = div()
-        .size(28.0_f32)
-        .rounded(6.0_f32)
+        .size(HIT_TARGET)
+        .rounded(RADIUS_ICON)
         .flex()
         .items_center()
         .justify_center()
@@ -7199,8 +7180,8 @@ fn calendar_view(state: &FolioState) -> View {
         .child(icon(icons::CHEVRON_RIGHT, 14.0_f32).text_color(TEXT_MUTED));
     let today_state = state.clone();
     let today_button = div()
-        .size(28.0_f32)
-        .rounded(6.0_f32)
+        .size(HIT_TARGET)
+        .rounded(RADIUS_ICON)
         .bg(SURFACE_RAISED)
         .flex()
         .items_center()
@@ -7220,7 +7201,7 @@ fn calendar_view(state: &FolioState) -> View {
     let showing_current_month = month_now == first_of_month(state.today.get());
     let mut header = div()
         .w_full()
-        .h(32.0_f32)
+        .h(CALENDAR_HEADER_HEIGHT)
         .flex()
         .flex_row()
         .items_center()
@@ -7230,9 +7211,13 @@ fn calendar_view(state: &FolioState) -> View {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(2.0_f32)
+                .gap(CALENDAR_HEADER_GAP)
                 .child(prev)
-                .child(month_label.min_w(112.0_f32).text_align(TextAlign::Center))
+                .child(
+                    month_label
+                        .min_w(CALENDAR_MONTH_MIN_WIDTH)
+                        .text_align(TextAlign::Center),
+                )
                 .child(next),
         );
     if !showing_current_month {
@@ -7247,15 +7232,15 @@ fn calendar_view(state: &FolioState) -> View {
     for label in ["日", "月", "火", "水", "木", "金", "土"] {
         weekdays = weekdays.child(
             div()
-                .w(44.0_f32)
-                .h(18.0_f32)
+                .w(CALENDAR_WEEKDAY_WIDTH)
+                .h(CALENDAR_WEEKDAY_HEIGHT)
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     text(label)
                         .font_family(sans())
-                        .text_size(11.0_f32)
+                        .text_size(TYPE_LABEL)
                         .text_color(TEXT_MUTED),
                 ),
         );
@@ -7275,7 +7260,7 @@ fn calendar_view(state: &FolioState) -> View {
         let days = (shift_month(month, 1) - month).whole_days() as i32;
         let weeks = ((offset + days).max(1) as usize).div_ceil(7).clamp(5, 6);
         let start = add_days(month, -offset).unwrap_or(month);
-        let mut grid = div().w_full().flex().flex_col().gap(8.0_f32);
+        let mut grid = div().w_full().flex().flex_col().gap(CALENDAR_WEEK_GAP);
         for week in 0..weeks {
             let mut row = div()
                 .w_full()
@@ -7294,42 +7279,54 @@ fn calendar_view(state: &FolioState) -> View {
                 let has_daily = summaries
                     .iter()
                     .any(|summary| summary.is_page() && summary.title == iso);
-                // Selected day follows calendar.elyx d23: quiet accent fill,
-                // accent number and dot, SemiBold. Today without selection is
-                // accent text and dot only, with no background.
-                let num_color = if is_selected || is_today {
+                // Option D (design.md §4): today is accent text + SemiBold +
+                // a 1px accent outline; selected is a neutral surface-hover
+                // fill + text. When today is also selected both axes remain
+                // (surface-hover + accent text + SemiBold + outline). The dot
+                // is strictly the daily-note indicator, never the today or
+                // selected marker.
+                let num_color = if is_today {
                     ACCENT
+                } else if is_selected {
+                    TEXT
                 } else if !in_month {
                     TEXT_FAINT
                 } else {
                     TEXT_MUTED
                 };
-                let mark_color = if is_selected || is_today {
-                    ACCENT
-                } else if has_daily {
+                let mark_color = if has_daily {
                     TEXT_FAINT
                 } else {
                     Color::TRANSPARENT
                 };
                 let bg = if is_selected {
-                    ACCENT_QUIET
+                    SURFACE_HOVER
                 } else {
                     Color::TRANSPARENT
                 };
                 let click_state = grid_state.clone();
                 let click_date = iso;
-                let cell = div()
-                    .w(44.0_f32)
-                    .h(38.0_f32)
-                    .rounded(7.0_f32)
+                let mut cell = div()
+                    .w(CALENDAR_CELL_WIDTH)
+                    .h(CALENDAR_CELL_HEIGHT)
+                    .rounded(RADIUS_TILE)
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(3.0_f32)
+                    .gap(CALENDAR_CELL_GAP)
                     .bg(bg)
-                    .cursor(CursorIcon::Pointer)
-                    .hover(|style| style.bg(SURFACE_HOVER))
+                    .cursor(CursorIcon::Pointer);
+                if is_today {
+                    cell = cell.border(1.0_f32).border_color(ACCENT);
+                }
+                // Hover only on non-selected days so hovering a selected day
+                // does not replace its surface-hover selection with a
+                // different background.
+                if !is_selected {
+                    cell = cell.hover(|style| style.bg(SURFACE_HOVER));
+                }
+                let cell = cell
                     .on_click(move |event| {
                         event.stop_propagation();
                         click_state.close_calendar();
@@ -7338,33 +7335,44 @@ fn calendar_view(state: &FolioState) -> View {
                     .child({
                         let mut number = text(date.day().to_string())
                             .font_family(sans())
-                            .text_size(12.0_f32)
-                            .line_height(LineHeight::Relative(1.0_f32))
+                            .text_size(TYPE_SMALL)
+                            .line_height(LineHeight::Relative(LINE_CALENDAR))
                             .text_color(num_color);
-                        if is_selected {
+                        if is_today {
                             number = number.font_weight(FontWeight::SEMIBOLD);
                         }
                         number
                     })
-                    .child(div().size(4.0_f32).rounded(2.0_f32).bg(mark_color));
+                    .child(
+                        div()
+                            .size(CALENDAR_DOT_SIZE)
+                            .rounded(RADIUS_DOT)
+                            .bg(mark_color),
+                    );
                 row = row.child(cell);
             }
             grid = grid.child(row);
         }
         grid.into_view()
     });
+    let panel_height = CALENDAR_PADDING * 2.0
+        + CALENDAR_HEADER_HEIGHT
+        + CALENDAR_WEEKDAY_HEIGHT
+        + CALENDAR_PANEL_GAP * 2.0
+        + weeks as f32 * CALENDAR_CELL_HEIGHT
+        + weeks.saturating_sub(1) as f32 * CALENDAR_WEEK_GAP;
     let panel = div()
         .absolute()
         .left(20.0_f32)
         .bottom(62.0_f32)
-        .w(340.0_f32)
-        .h(94.0_f32 + weeks as f32 * 38.0 + (weeks.saturating_sub(1)) as f32 * 8.0)
+        .w(CALENDAR_WIDTH)
+        .h(panel_height)
         .flex()
         .flex_col()
-        .gap(8.0_f32)
-        .p(14.0_f32)
-        .bg(SURFACE)
-        .rounded(12.0_f32)
+        .gap(CALENDAR_PANEL_GAP)
+        .p(CALENDAR_PADDING)
+        .bg(ELEVATED)
+        .rounded(RADIUS_PANEL)
         .shadow_lg()
         .on_click(|event| event.stop_propagation())
         .child(header)
@@ -8503,6 +8511,46 @@ mod tests {
         })
     }
 
+    /// The border colour of the page-embed bracket (`[`) in the current tree.
+    fn embed_bracket_color() -> Option<Color> {
+        with_doc(|document| {
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                let computed = &document.nodes[id].computed;
+                if computed.border_left_width == EMBED_BRACKET_WIDTH
+                    && computed.border_top_width == EMBED_BRACKET_WIDTH
+                    && computed.border_bottom_width == EMBED_BRACKET_WIDTH
+                {
+                    return Some(computed.border_color);
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            None
+        })
+    }
+
+    /// Visible page-embed brackets, sorted left to right, with their colours.
+    fn embed_brackets() -> Vec<(i32, Color)> {
+        with_doc(|document| {
+            let mut brackets = Vec::new();
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                let computed = &document.nodes[id].computed;
+                if computed.border_left_width == EMBED_BRACKET_WIDTH
+                    && computed.border_top_width == EMBED_BRACKET_WIDTH
+                    && computed.border_bottom_width == EMBED_BRACKET_WIDTH
+                    && computed.display != Display::None
+                    && let Some(rect) = document.window_rect(id)
+                {
+                    brackets.push((rect.x, computed.border_color));
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            brackets.sort_by_key(|(x, _)| *x);
+            brackets
+        })
+    }
+
     fn find_image_node() -> Option<NodeId> {
         with_doc(|document| {
             let mut stack: Vec<NodeId> = document.root.into_iter().collect();
@@ -9180,6 +9228,35 @@ mod tests {
         assert!(menu.contains("ページで開く"), "{menu}");
         assert!(menu.contains("リンク解除"), "{menu}");
         assert!(!menu.contains("編集"), "the menu has two items: {menu}");
+        let menu_item = find_text_node("ページで開く").expect("the menu item is drawn");
+        let (popup_border, item_height) = with_doc(|document| {
+            let mut id = menu_item;
+            let mut item_height = None;
+            let mut popup_border = None;
+            while let Some(parent) = document.nodes[id].parent {
+                if document.nodes[id].listeners.click.is_some() && item_height.is_none() {
+                    item_height = document.window_rect(id).map(|rect| rect.height);
+                }
+                if document.nodes[parent].computed.background == ELEVATED {
+                    popup_border = Some((
+                        document.nodes[parent].computed.border_top_width,
+                        document.nodes[parent].computed.border_color,
+                    ));
+                    break;
+                }
+                id = parent;
+            }
+            (popup_border, item_height)
+        });
+        assert_eq!(
+            popup_border,
+            Some((1.0, HAIRLINE)),
+            "the popup menu has a 1px hairline border"
+        );
+        assert!(
+            item_height.is_some_and(|height| height >= 28),
+            "the menu item keeps a 28px hit target: {item_height:?}"
+        );
         click_icon_button(&mut ui, &icons::MORE_HORIZ.ch.to_string());
         ui.update();
 
@@ -9208,24 +9285,20 @@ mod tests {
             !text.contains(icons::CHECK.ch),
             "the focused cap has no done button"
         );
-        let title = find_text_node("Two").expect("the embed title is drawn");
-        let cap_background = with_doc(|document| {
-            let mut id = title;
-            loop {
-                if document.nodes[id].computed.background == ACCENT_QUIET {
-                    return true;
-                }
-                match document.nodes[id].parent {
-                    Some(parent) => id = parent,
-                    None => return false,
-                }
-            }
-        });
-        assert!(cap_background, "the focused cap changes background quietly");
+        assert_eq!(
+            embed_bracket_color(),
+            Some(EMBED_BRACKET_FOCUS),
+            "the focused page embed colours its bracket instead of filling the cap"
+        );
 
         press_named(&mut ui, NamedKey::Escape, Modifiers::default());
         ui.update();
         assert_eq!(focused_node(), p1.host.get());
+        assert_eq!(
+            embed_bracket_color(),
+            Some(EMBED_BRACKET),
+            "leaving the embed returns the bracket to the quiet colour"
+        );
     }
 
     #[test]
@@ -9333,41 +9406,18 @@ mod tests {
             !text.contains(icons::CHECK.ch),
             "the focused cap has no done check: {text}"
         );
-        let title = find_text_node("Two").expect("the embed title is drawn");
-        let cap_background = with_doc(|document| {
-            let mut id = title;
-            loop {
-                if document.nodes[id].computed.background == ACCENT_QUIET {
-                    return true;
-                }
-                match document.nodes[id].parent {
-                    Some(parent) => id = parent,
-                    None => return false,
-                }
-            }
-        });
-        assert!(
-            cap_background,
-            "the focused embed cap changes background quietly"
+        assert_eq!(
+            embed_bracket_color(),
+            Some(EMBED_BRACKET_FOCUS),
+            "a table cell inside the embed keeps the embed's bracket focused"
         );
 
         p1.host.focus();
         ui.update();
-        let cap_background = with_doc(|document| {
-            let mut id = title;
-            loop {
-                if document.nodes[id].computed.background == ACCENT_QUIET {
-                    return true;
-                }
-                match document.nodes[id].parent {
-                    Some(parent) => id = parent,
-                    None => return false,
-                }
-            }
-        });
-        assert!(
-            !cap_background,
-            "leaving the embed restores the cap background"
+        assert_eq!(
+            embed_bracket_color(),
+            Some(EMBED_BRACKET),
+            "leaving the embed returns the bracket to the quiet colour"
         );
     }
 
@@ -13709,13 +13759,18 @@ mod tests {
 
     #[test]
     fn calendar_selected_day_today_and_month_label_follow_the_mockup() {
-        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "a"),
+            ("d20", "2026-12-20", "# 2026-12-20\n\n"),
+            ("d18", "2026-12-18", "# 2026-12-18\n\n"),
+        ]);
         let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
         let (state, _) = state_with_today(source, true, today);
         let mut ui = mount(state.clone());
         click_text_action(&mut ui, &jp_date(today));
         ui.update();
 
+        // (background, number color, weight, dot color, top border width)
         let cell_style = |day: &str| {
             let number = find_text_node(day).expect("the day number is drawn");
             with_doc(|document| {
@@ -13726,14 +13781,33 @@ mod tests {
                     document.nodes[number].computed.color,
                     document.nodes[number].computed.font_weight,
                     document.nodes[dot].computed.background,
+                    document.nodes[cell].computed.border_top_width,
                 )
             })
+        };
+        let border_color = |day: &str| {
+            let number = find_text_node(day).expect("the day number is drawn");
+            with_doc(|document| {
+                let cell = document.nodes[number].parent.expect("the day cell");
+                document.nodes[cell].computed.border_color
+            })
+        };
+        let cell_node = |day: &str| {
+            find_text_node(day)
+                .and_then(|number| with_doc(|document| document.nodes[number].parent))
+                .expect("the day cell")
         };
 
         assert_eq!(
             cell_style("21"),
-            (ACCENT_QUIET, ACCENT, FontWeight::SEMIBOLD, ACCENT),
-            "the selected day gets the quiet accent fill and SemiBold accent text"
+            (
+                SURFACE_HOVER,
+                ACCENT,
+                FontWeight::SEMIBOLD,
+                Color::TRANSPARENT,
+                1.0,
+            ),
+            "opening the calendar selects today; both the surface-hover fill and today's accent text, SemiBold and outline are present; no daily note means no dot"
         );
 
         press_named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
@@ -13744,13 +13818,85 @@ mod tests {
         );
         assert_eq!(
             cell_style("20"),
-            (ACCENT_QUIET, ACCENT, FontWeight::SEMIBOLD, ACCENT),
-            "the newly selected day takes the selected style"
+            (SURFACE_HOVER, TEXT, FontWeight::NORMAL, TEXT_FAINT, 0.0,),
+            "a selected day has the neutral surface-hover fill and text, and keeps the daily-note dot"
         );
         assert_eq!(
             cell_style("21"),
-            (Color::TRANSPARENT, ACCENT, FontWeight::NORMAL, ACCENT),
-            "today without selection has accent text and dot but no fill"
+            (
+                Color::TRANSPARENT,
+                ACCENT,
+                FontWeight::SEMIBOLD,
+                Color::TRANSPARENT,
+                1.0,
+            ),
+            "today without selection keeps accent text, SemiBold and the outline"
+        );
+        assert_eq!(
+            cell_style("18"),
+            (
+                Color::TRANSPARENT,
+                TEXT_MUTED,
+                FontWeight::NORMAL,
+                TEXT_FAINT,
+                0.0,
+            ),
+            "a normal day with a daily note only gains the text-faint dot"
+        );
+        assert_eq!(
+            cell_style("19"),
+            (
+                Color::TRANSPARENT,
+                TEXT_MUTED,
+                FontWeight::NORMAL,
+                Color::TRANSPARENT,
+                0.0,
+            ),
+            "a normal day without a daily note has no dot"
+        );
+
+        // Hovering the selected cell must not replace its selection surface.
+        let selected = cell_node("20");
+        let point = with_doc(|document| {
+            let rect = document
+                .window_rect(selected)
+                .expect("selected cell laid out");
+            PointF::new(
+                rect.x as f32 + rect.width as f32 / 2.0,
+                rect.y as f32 + rect.height as f32 / 2.0,
+            )
+        });
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: point,
+            modifiers: Modifiers::default(),
+        });
+        ui.update();
+        assert_eq!(
+            cell_style("20").0,
+            SURFACE_HOVER,
+            "hovering a selected day keeps the surface-hover selection"
+        );
+
+        // Moving the selection onto today keeps both axes: the selected
+        // surface and today's accent text/SemiBold/outline.
+        press_named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        ui.update();
+        assert_eq!(state.calendar_selected.get_untracked(), today);
+        assert_eq!(
+            cell_style("21"),
+            (
+                SURFACE_HOVER,
+                ACCENT,
+                FontWeight::SEMIBOLD,
+                Color::TRANSPARENT,
+                1.0,
+            ),
+            "today plus selected keeps the surface-hover fill, accent SemiBold text, outline and no daily dot"
+        );
+        assert_eq!(
+            border_color("21"),
+            ACCENT,
+            "the today outline is drawn in accent"
         );
 
         let label = find_text_node("2026年12月").expect("the month label is drawn");
@@ -13759,6 +13905,21 @@ mod tests {
             weight,
             FontWeight::SEMIBOLD,
             "the month label stays SemiBold"
+        );
+        let mut panel = with_doc(|document| document.nodes[label].parent);
+        let panel_bg = with_doc(|document| {
+            while let Some(node) = panel {
+                if document.nodes[node].computed.background == ELEVATED {
+                    return Some(ELEVATED);
+                }
+                panel = document.nodes[node].parent;
+            }
+            None
+        });
+        assert_eq!(
+            panel_bg,
+            Some(ELEVATED),
+            "the calendar panel uses the elevated surface"
         );
         assert!(
             !visible_text().contains(icons::LOCATE_FIXED.ch),
@@ -15229,7 +15390,19 @@ mod tests {
                     .expect("the table grid is an ancestor");
             }
         });
-        let embed_cap = ancestor_with_bg("Two", SURFACE_RAISED);
+        let embed_title = find("Two").expect("the embed title is drawn");
+        let embed_cap = with_doc(|document| {
+            let mut id = embed_title;
+            loop {
+                let rect = document.window_rect(id).expect("laid out");
+                if rect.height == 40 && rect.width == 800 {
+                    return rect;
+                }
+                id = document.nodes[id]
+                    .parent
+                    .expect("the page embed cap is an ancestor");
+            }
+        });
         for (name, rect) in [("code", code), ("table", table), ("embed", embed_cap)] {
             assert_eq!(
                 rect.x, column_left,
@@ -15254,8 +15427,8 @@ mod tests {
         );
         assert_eq!(
             text_rect("Two").x,
-            column_left + 40,
-            "the embed title keeps its column offset"
+            column_left + 34,
+            "the flat page-embed title sits after the 28px fold button and 6px gap"
         );
 
         ui.handle_event(WindowEvent::Resized {
@@ -15732,9 +15905,29 @@ mod tests {
         });
         assert_eq!(table.x, column_left);
         assert_eq!(table.width, column_width);
-        let embed_cap = ancestor_with_bg("Two", SURFACE_RAISED);
-        assert_eq!(embed_cap.x, column_left);
-        assert_eq!(embed_cap.width, column_width);
+        let embed_title = find("Two").expect("the embed title is drawn");
+        let embed_cap = with_doc(|document| {
+            let mut id = embed_title;
+            loop {
+                let rect = document.window_rect(id).expect("laid out");
+                if rect.height == 40 && rect.width == column_width - 24 {
+                    return rect;
+                }
+                id = document.nodes[id]
+                    .parent
+                    .expect("the page embed cap is an ancestor");
+            }
+        });
+        assert_eq!(
+            embed_cap.x,
+            column_left + 24,
+            "a narrow window reserves the 24px bracket band at the column's left edge"
+        );
+        assert_eq!(
+            embed_cap.width,
+            column_width - 24,
+            "the embed uses the rest of the column width"
+        );
 
         let rect = with_doc(|document| document.window_rect(cell).expect("cell laid out"));
         click_point(
@@ -17642,5 +17835,102 @@ mod tests {
             "a new window waits for its editor before jumping to the heading"
         );
         window.unregister_window(window.window_id);
+    }
+
+    #[test]
+    fn nested_page_embeds_are_flat_and_only_the_editing_level_bracket_is_accent() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "level two\n\n![[id:p3]]\n"),
+            ("p3", "Three", "level three\n\n![[id:p4]]\n"),
+            ("p4", "Four", "level four\n\n![[id:p5]]\n"),
+            ("p5", "Five", "deep"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        ui.update();
+
+        let find_trimmed = |wanted: &str| -> NodeId {
+            with_doc(|document| {
+                let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(text) = &document.nodes[id].kind
+                        && text.text.trim_end() == wanted
+                    {
+                        return id;
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                panic!("{wanted:?} drawn in {:?}", visible_text());
+            })
+        };
+        let text_x = |wanted: &str| {
+            let node = find_trimmed(wanted);
+            with_doc(|document| document.window_rect(node).expect("laid out").x)
+        };
+        assert_eq!(text_x("Two"), text_x("Three"));
+        assert_eq!(text_x("Three"), text_x("Four"));
+        assert_eq!(text_x("level two"), text_x("level three"));
+        assert_eq!(text_x("level three"), text_x("level four"));
+
+        let brackets = embed_brackets();
+        assert_eq!(
+            brackets.len(),
+            3,
+            "three expanded page embeds: {brackets:?}"
+        );
+        assert!(brackets[0].0 < brackets[1].0 && brackets[1].0 < brackets[2].0);
+        assert!(brackets.iter().all(|(_, color)| *color == EMBED_BRACKET));
+        let cap_background = |title: &str| {
+            let node = find_trimmed(title);
+            with_doc(|document| {
+                let mut id = node;
+                loop {
+                    let computed = &document.nodes[id].computed;
+                    if computed.height == Length::Px(40.0) || computed.height == Length::Px(36.0) {
+                        return computed.background;
+                    }
+                    id = document.nodes[id]
+                        .parent
+                        .expect("the page embed cap is an ancestor");
+                }
+            })
+        };
+        assert_eq!(
+            cap_background("Two"),
+            Color::TRANSPARENT,
+            "the page embed cap has no background"
+        );
+        assert_eq!(cap_background("Four"), Color::TRANSPARENT);
+
+        // Editing the depth-2 embed lights only its own bracket.
+        let level_three = find_trimmed("level three");
+        click_node(&mut ui, level_three);
+        ui.update();
+        let brackets = embed_brackets();
+        assert_eq!(brackets.len(), 3);
+        assert_eq!(brackets[0].1, EMBED_BRACKET);
+        assert_eq!(
+            brackets[1].1, EMBED_BRACKET_FOCUS,
+            "the depth-2 bracket alone turns accent while depth 2 is edited"
+        );
+        assert_eq!(brackets[2].1, EMBED_BRACKET);
+
+        // A narrow window reserves a 24px band at the column's left edge and
+        // keeps the three brackets on an 8px pitch inside it.
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(720, 900),
+            scale: Scale(120),
+        });
+        ui.update();
+        let column_left = text_x("intro");
+        let brackets = embed_brackets();
+        assert_eq!(brackets.len(), 3);
+        assert_eq!(brackets[0].0, column_left);
+        assert_eq!(brackets[1].0, column_left + 8);
+        assert_eq!(brackets[2].0, column_left + 16);
+        assert_eq!(text_x("Two"), column_left + 24 + 34);
+        assert_eq!(text_x("Three"), column_left + 24 + 34);
+        assert_eq!(text_x("Four"), column_left + 24 + 34);
     }
 }

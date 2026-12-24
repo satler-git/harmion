@@ -23,10 +23,6 @@ pub(super) fn extract_fences(body: &str) -> Vec<(String, String)> {
     }
     blocks
 }
-pub(super) fn excerpt(body: &str) -> String {
-    excerpt_of(body)
-}
-
 pub(super) fn fixture_summaries() -> Vec<Summary> {
     let mut items = Vec::new();
     let mut page = |id: &str, title: &str, kind: &str, updated: &str, excerpt: &str| {

@@ -197,7 +197,17 @@ editor = frame {
         childRow = frame {
           width: 100%,
           layout: {stack: {}},
-          children: [childSpacer, childGroup],
+          children: [childSpacer, childGroup, guide],
+
+          // 実線のインデントガイド。親マーカーの5pxドット中心（x=37）に2pxで置く。
+          guide = frame {
+            left: 37px,
+            top: 0px,
+            bottom: 0px,
+            width: 2px,
+            ignore-stack: .true,
+            fill: colorTokens.colors.hairline-strong
+          }
 
           childSpacer = frame {
             width: 48px,
@@ -206,7 +216,6 @@ editor = frame {
 
           childGroup = frame {
             layout: {stack: {direction: .column, item-gap: 8px}},
-            border: {color: colorTokens.colors.hairline-strong, sides: .left},
             children: [childItem1, childItem2],
 
             childItem1 = frame {
@@ -350,28 +359,60 @@ editor = frame {
         }
       }
 
-      // 取り込み。上下キャップの面で囲み、本体は読み取り面。枠線は使わない。
+      // ページ埋め込み（深さ1・展開）。面は使わず、左の [ ブラケットで入れ子を示す。
       embedBlock = frame {
         width: 100%,
         layout: {stack: {direction: .column}},
-        corner-radius: 10px,
-        overflow: .clip,
-        children: [embedTop, embedBody, embedBottom],
+        children: [
+          embedBracket,
+          embedBracketTop,
+          embedBracketBottom,
+          embedTop,
+          embedBody
+        ],
+
+        embedBracket = frame {
+          left: -24px,
+          top: 0px,
+          bottom: 0px,
+          width: 2px,
+          opacity: 0.7,
+          ignore-stack: .true,
+          fill: colorTokens.colors.text-faint
+        }
+
+        embedBracketTop = frame {
+          left: -24px,
+          top: 0px,
+          width: 8px,
+          height: 2px,
+          opacity: 0.7,
+          ignore-stack: .true,
+          fill: colorTokens.colors.text-faint
+        }
+
+        embedBracketBottom = frame {
+          left: -24px,
+          bottom: 0px,
+          width: 8px,
+          height: 2px,
+          opacity: 0.7,
+          ignore-stack: .true,
+          fill: colorTokens.colors.text-faint
+        }
 
         embedTop = frame {
           width: 100%,
-          height: 42px,
+          height: 40px,
           layout: {
             stack: {justify-content: .space-between, align-items: .center}
           },
-          fill: colorTokens.colors.surface-raised,
-          padding: [0px, 6px, 0px, 2px],
           children: [embedTopLeft, embedTopRight],
 
           embedTopLeft = frame {
             height: 28px,
             layout: {stack: {align-items: .center, item-gap: 6px}},
-            children: [embedFold, embedTitle, embedKind],
+            children: [embedFold, embedTitle],
 
             embedFold = frame {
               width: 28px,
@@ -380,9 +421,9 @@ editor = frame {
               children: embedFoldIcon,
 
               embedFoldIcon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-faint,
+                width: 15px,
+                height: 15px,
+                fill: colorTokens.colors.text-muted,
                 contents: iconChevronDown
               }
             }
@@ -390,15 +431,9 @@ editor = frame {
             embedTitle = text {
               fill: colorTokens.colors.text,
               contents: "買い物ジャーナル",
-              font-size: typeScale.typeScale.small,
-              font-style: "SemiBold"
-            }
-
-            embedKind = text {
-              fill: colorTokens.colors.text-faint,
-              contents: "ledger",
-              font-size: typeScale.typeScale.label,
-              font-family: "Monaspace Argon"
+              font-size: typeScale.typeScale.embed-title,
+              font-style: "SemiBold",
+              line-height: 1.4
             }
           }
 
@@ -414,9 +449,9 @@ editor = frame {
               children: embedOpenIcon,
 
               embedOpenIcon = asset {
-                width: 14px,
-                height: 14px,
-                fill: colorTokens.colors.text-faint,
+                width: 15px,
+                height: 15px,
+                fill: colorTokens.colors.text-muted,
                 contents: iconExternal
               }
             }
@@ -439,40 +474,25 @@ editor = frame {
 
         embedBody = frame {
           width: 100%,
-          layout: {stack: {direction: .column, item-gap: 4px}},
-          fill: colorTokens.colors.code-bg,
-          padding: [12px, 16px],
-          children: [ledger1, ledger2, ledger3],
+          layout: {stack: {direction: .column, item-gap: 10px}},
+          padding: [8px, 0px, 12px],
+          children: [embedPara1, embedPara2],
 
-          ledger1 = text {
+          embedPara1 = text {
+            width: 100%,
             fill: colorTokens.colors.text-muted,
-            contents: "2026-11-16 * 買い物    支出:食費    1,200 JPY",
-            font-size: 12,
-            font-family: "Monaspace Argon"
+            contents: "毎月の固定費を洗い出し、見直しの候補を書き留める。",
+            font-size: typeScale.typeScale.embed-body,
+            line-height: 1.65
           }
 
-          ledger2 = text {
+          embedPara2 = text {
+            width: 100%,
             fill: colorTokens.colors.text-muted,
-            contents: "2026-11-17 * 電車      支出:交通      420 JPY",
-            font-size: 12,
-            font-family: "Monaspace Argon"
+            contents: "電気代とガス代をまとめて振り返る。",
+            font-size: typeScale.typeScale.embed-body,
+            line-height: 1.65
           }
-
-          ledger3 = text {
-            fill: colorTokens.colors.text-muted,
-            contents: "2026-11-20 * 家賃      支出:住居   98,000 JPY",
-            font-size: 12,
-            font-family: "Monaspace Argon"
-          }
-        }
-
-        // 下キャップは区切りの面だけ。操作は上キャップに集める。
-        // 下端は閉じ線だけ。折りたたみは上キャップ左端のトグルに一本化し、
-        // ボタン用の行を足さない（ネストしても空帯が積み上がらない）。
-        embedBottom = frame {
-          width: 100%,
-          height: 1px,
-          fill: colorTokens.colors.hairline-strong
         }
       }
 
@@ -480,6 +500,9 @@ editor = frame {
       tableBlock = frame {
         width: 100%,
         layout: {stack: {direction: .column}},
+        border: colorTokens.colors.hairline,
+        corner-radius: 10px,
+        overflow: .clip,
         children: [tableHead, tableRow1, tableRow2],
 
         tableHead = frame {
@@ -487,13 +510,13 @@ editor = frame {
           height: 36px,
           layout: {stack: {align-items: .center}},
           fill: colorTokens.colors.surface-raised,
-          corner-radius: 6px,
           children: [headCell1, headCell2],
 
           headCell1 = frame {
             width: 45%,
             height: 36px,
             layout: {stack: {align-items: .center}},
+            border: {color: colorTokens.colors.hairline, sides: .right},
             padding: [0px, 12px],
             children: headCell1Text,
 
@@ -532,6 +555,7 @@ editor = frame {
             width: 45%,
             height: 34px,
             layout: {stack: {align-items: .center}},
+            border: {color: colorTokens.colors.hairline, sides: .right},
             padding: [0px, 12px],
             children: row1Cell1Text,
 
@@ -839,7 +863,7 @@ editorTopStates = frame {
           layout: {stack: {align-items: .center, item-gap: 6px}},
           corner-radius: 7px,
           padding: [0px, 10px, 0px, 12px],
-          children: [tabOtherLabel],
+          children: tabOtherLabel,
 
           tabOtherLabel = text {
             fill: colorTokens.colors.text-muted,
@@ -847,7 +871,6 @@ editorTopStates = frame {
             font-size: typeScale.typeScale.tab,
             font-style: "SemiBold"
           }
-
         }
 
         tabNew = frame {

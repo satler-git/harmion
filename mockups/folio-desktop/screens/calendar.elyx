@@ -3,7 +3,6 @@ import "../tokens/type.elyx" as typeScale
 import "../assets/icons/chevron-left.svg" as iconChevronLeft
 import "../assets/icons/chevron-right.svg" as iconChevronRight
 import "../assets/icons/calendar.svg" as iconCalendar
-import "../assets/icons/clock.svg" as iconClock
 
 calendar = frame {
   doc: "左下の日付から開いたカレンダー。本文の上に浮かぶオーバーレイで、月の切り替えと今日への戻りを持ち、印のある日からその日のデイリーノートへ移れる。",
@@ -207,9 +206,9 @@ calendar = frame {
     left: 20px,
     bottom: 62px,
     width: 340px,
-    height: 362px,
+    height: 316px,
     layout: {stack: {direction: .column, item-gap: 8px}},
-    fill: colorTokens.colors.surface,
+    fill: colorTokens.colors.elevated,
     shadow: {
       drop-shadow: {
         color: rgb(0%, 0%, 0%, 62.7451%),
@@ -227,23 +226,21 @@ calendar = frame {
       weekRow2,
       weekRow3,
       weekRow4,
-      weekRow5,
-      weekRow6
+      weekRow5
     ],
 
     monthHeader = frame {
       width: 100%,
       height: 32px,
-      layout: {stack: {justify-content: .space-between, align-items: .center}},
-      children: [monthNav, todayButton],
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      children: monthNav,
 
       monthNav = frame {
         height: 28px,
-        layout: {stack: {align-items: .center, item-gap: 6px}},
-        children: [prevButton, monthLabel, nextButton],
+        layout: {stack: {align-items: .center, item-gap: 2px}},
+        children: [prevMonth, monthLabel, nextMonth],
 
-        // 見た目は 14px、ヒットエリアは 28px。
-        prevButton = frame {
+        prevMonth = frame {
           width: 28px,
           height: 28px,
           layout: {stack: {justify-content: .center, align-items: .center}},
@@ -258,15 +255,15 @@ calendar = frame {
           }
         }
 
-        // 月はこの面の主役。太く明るく、他より一段大きく。
         monthLabel = text {
           fill: colorTokens.colors.text,
           contents: "2026年12月",
           font-size: typeScale.typeScale.h3,
-          font-style: "SemiBold"
+          font-style: "SemiBold",
+          line-height: 1.4
         }
 
-        nextButton = frame {
+        nextMonth = frame {
           width: 28px,
           height: 28px,
           layout: {stack: {justify-content: .center, align-items: .center}},
@@ -281,115 +278,98 @@ calendar = frame {
           }
         }
       }
-
-      todayButton = frame {
-        doc: "今日へ戻る。",
-        width: 28px,
-        height: 28px,
-        layout: {stack: {justify-content: .center, align-items: .center}},
-        fill: colorTokens.colors.surface-raised,
-        corner-radius: 7px,
-        children: todayIcon,
-
-        todayIcon = asset {
-          width: 15px,
-          height: 15px,
-          fill: colorTokens.colors.text-muted,
-          contents: iconClock
-        }
-      }
     }
 
     weekdayRow = frame {
       width: 100%,
       layout: {stack: {justify-content: .space-between, align-items: .center}},
-      children: [wd1, wd2, wd3, wd4, wd5, wd6, wd7],
+      children: [w1, w2, w3, w4, w5, w6, w7],
 
-      wd1 = frame {
+      w1 = frame {
         width: 44px,
         height: 18px,
         layout: {stack: {justify-content: .center, align-items: .center}},
-        children: wd1Label,
+        children: w1Label,
 
-        wd1Label = text {
+        w1Label = text {
           fill: colorTokens.colors.text-muted,
           contents: "日",
           font-size: typeScale.typeScale.label
         }
       }
 
-      wd2 = frame {
+      w2 = frame {
         width: 44px,
         height: 18px,
         layout: {stack: {justify-content: .center, align-items: .center}},
-        children: wd2Label,
+        children: w2Label,
 
-        wd2Label = text {
+        w2Label = text {
           fill: colorTokens.colors.text-muted,
           contents: "月",
           font-size: typeScale.typeScale.label
         }
       }
 
-      wd3 = frame {
+      w3 = frame {
         width: 44px,
         height: 18px,
         layout: {stack: {justify-content: .center, align-items: .center}},
-        children: wd3Label,
+        children: w3Label,
 
-        wd3Label = text {
+        w3Label = text {
           fill: colorTokens.colors.text-muted,
           contents: "火",
           font-size: typeScale.typeScale.label
         }
       }
 
-      wd4 = frame {
+      w4 = frame {
         width: 44px,
         height: 18px,
         layout: {stack: {justify-content: .center, align-items: .center}},
-        children: wd4Label,
+        children: w4Label,
 
-        wd4Label = text {
+        w4Label = text {
           fill: colorTokens.colors.text-muted,
           contents: "水",
           font-size: typeScale.typeScale.label
         }
       }
 
-      wd5 = frame {
+      w5 = frame {
         width: 44px,
         height: 18px,
         layout: {stack: {justify-content: .center, align-items: .center}},
-        children: wd5Label,
+        children: w5Label,
 
-        wd5Label = text {
+        w5Label = text {
           fill: colorTokens.colors.text-muted,
           contents: "木",
           font-size: typeScale.typeScale.label
         }
       }
 
-      wd6 = frame {
+      w6 = frame {
         width: 44px,
         height: 18px,
         layout: {stack: {justify-content: .center, align-items: .center}},
-        children: wd6Label,
+        children: w6Label,
 
-        wd6Label = text {
+        w6Label = text {
           fill: colorTokens.colors.text-muted,
           contents: "金",
           font-size: typeScale.typeScale.label
         }
       }
 
-      wd7 = frame {
+      w7 = frame {
         width: 44px,
         height: 18px,
         layout: {stack: {justify-content: .center, align-items: .center}},
-        children: wd7Label,
+        children: w7Label,
 
-        wd7Label = text {
+        w7Label = text {
           fill: colorTokens.colors.text-muted,
           contents: "土",
           font-size: typeScale.typeScale.label
@@ -400,9 +380,17 @@ calendar = frame {
     weekRow1 = frame {
       width: 100%,
       layout: {stack: {justify-content: .space-between, align-items: .center}},
-      children: [d1, d2, d3, d4, d5, d6, d7],
+      children: [
+        weekRow1D1,
+        weekRow1D2,
+        weekRow1D3,
+        weekRow1D4,
+        weekRow1D5,
+        weekRow1D6,
+        weekRow1D7
+      ],
 
-      d1 = frame {
+      weekRow1D1 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -410,26 +398,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d1Num, d1Mark],
+        children: [weekRow1D1Num, weekRow1D1Mark],
 
-        d1Num = text {
+        weekRow1D1Num = text {
           fill: colorTokens.colors.text-faint,
           contents: "29",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d1Mark = frame {
+        weekRow1D1Mark = frame {
           width: 4px,
           height: 4px,
           corner-radius: 2px
         }
       }
 
-      d2 = frame {
+      weekRow1D2 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -437,26 +426,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d2Num, d2Mark],
+        children: [weekRow1D2Num, weekRow1D2Mark],
 
-        d2Num = text {
+        weekRow1D2Num = text {
           fill: colorTokens.colors.text-faint,
           contents: "30",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d2Mark = frame {
+        weekRow1D2Mark = frame {
           width: 4px,
           height: 4px,
           corner-radius: 2px
         }
       }
 
-      d3 = frame {
+      weekRow1D3 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -464,27 +454,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d3Num, d3Mark],
+        children: [weekRow1D3Num, weekRow1D3Mark],
 
-        d3Num = text {
+        weekRow1D3Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "1",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d3Mark = frame {
+        weekRow1D3Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d4 = frame {
+      weekRow1D4 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -492,19 +482,20 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d4Num, d4Mark],
+        children: [weekRow1D4Num, weekRow1D4Mark],
 
-        d4Num = text {
+        weekRow1D4Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "2",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d4Mark = frame {
+        weekRow1D4Mark = frame {
           width: 4px,
           height: 4px,
           fill: colorTokens.colors.text-faint,
@@ -512,7 +503,7 @@ calendar = frame {
         }
       }
 
-      d5 = frame {
+      weekRow1D5 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -520,27 +511,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d5Num, d5Mark],
+        children: [weekRow1D5Num, weekRow1D5Mark],
 
-        d5Num = text {
+        weekRow1D5Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "3",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d5Mark = frame {
+        weekRow1D5Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d6 = frame {
+      weekRow1D6 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -548,27 +539,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d6Num, d6Mark],
+        children: [weekRow1D6Num, weekRow1D6Mark],
 
-        d6Num = text {
+        weekRow1D6Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "4",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d6Mark = frame {
+        weekRow1D6Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d7 = frame {
+      weekRow1D7 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -576,19 +567,20 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d7Num, d7Mark],
+        children: [weekRow1D7Num, weekRow1D7Mark],
 
-        d7Num = text {
+        weekRow1D7Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "5",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d7Mark = frame {
+        weekRow1D7Mark = frame {
           width: 4px,
           height: 4px,
           fill: colorTokens.colors.text-faint,
@@ -600,9 +592,17 @@ calendar = frame {
     weekRow2 = frame {
       width: 100%,
       layout: {stack: {justify-content: .space-between, align-items: .center}},
-      children: [d8, d9, d10, d11, d12, d13, d14],
+      children: [
+        weekRow2D1,
+        weekRow2D2,
+        weekRow2D3,
+        weekRow2D4,
+        weekRow2D5,
+        weekRow2D6,
+        weekRow2D7
+      ],
 
-      d8 = frame {
+      weekRow2D1 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -610,27 +610,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d8Num, d8Mark],
+        children: [weekRow2D1Num, weekRow2D1Mark],
 
-        d8Num = text {
+        weekRow2D1Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "6",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d8Mark = frame {
+        weekRow2D1Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d9 = frame {
+      weekRow2D2 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -638,27 +638,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d9Num, d9Mark],
+        children: [weekRow2D2Num, weekRow2D2Mark],
 
-        d9Num = text {
+        weekRow2D2Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "7",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d9Mark = frame {
+        weekRow2D2Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d10 = frame {
+      weekRow2D3 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -666,19 +666,20 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d10Num, d10Mark],
+        children: [weekRow2D3Num, weekRow2D3Mark],
 
-        d10Num = text {
+        weekRow2D3Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "8",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d10Mark = frame {
+        weekRow2D3Mark = frame {
           width: 4px,
           height: 4px,
           fill: colorTokens.colors.text-faint,
@@ -686,7 +687,7 @@ calendar = frame {
         }
       }
 
-      d11 = frame {
+      weekRow2D4 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -694,27 +695,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d11Num, d11Mark],
+        children: [weekRow2D4Num, weekRow2D4Mark],
 
-        d11Num = text {
+        weekRow2D4Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "9",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d11Mark = frame {
+        weekRow2D4Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d12 = frame {
+      weekRow2D5 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -722,27 +723,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d12Num, d12Mark],
+        children: [weekRow2D5Num, weekRow2D5Mark],
 
-        d12Num = text {
+        weekRow2D5Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "10",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d12Mark = frame {
+        weekRow2D5Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d13 = frame {
+      weekRow2D6 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -750,19 +751,20 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d13Num, d13Mark],
+        children: [weekRow2D6Num, weekRow2D6Mark],
 
-        d13Num = text {
+        weekRow2D6Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "11",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d13Mark = frame {
+        weekRow2D6Mark = frame {
           width: 4px,
           height: 4px,
           fill: colorTokens.colors.text-faint,
@@ -770,7 +772,7 @@ calendar = frame {
         }
       }
 
-      d14 = frame {
+      weekRow2D7 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -778,22 +780,22 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d14Num, d14Mark],
+        children: [weekRow2D7Num, weekRow2D7Mark],
 
-        d14Num = text {
+        weekRow2D7Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "12",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d14Mark = frame {
+        weekRow2D7Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
@@ -802,9 +804,17 @@ calendar = frame {
     weekRow3 = frame {
       width: 100%,
       layout: {stack: {justify-content: .space-between, align-items: .center}},
-      children: [d15, d16, d17, d18, d19, d20, d21],
+      children: [
+        weekRow3D1,
+        weekRow3D2,
+        weekRow3D3,
+        weekRow3D4,
+        weekRow3D5,
+        weekRow3D6,
+        weekRow3D7
+      ],
 
-      d15 = frame {
+      weekRow3D1 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -812,27 +822,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d15Num, d15Mark],
+        children: [weekRow3D1Num, weekRow3D1Mark],
 
-        d15Num = text {
+        weekRow3D1Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "13",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d15Mark = frame {
+        weekRow3D1Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d16 = frame {
+      weekRow3D2 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -840,19 +850,20 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d16Num, d16Mark],
+        children: [weekRow3D2Num, weekRow3D2Mark],
 
-        d16Num = text {
+        weekRow3D2Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "14",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d16Mark = frame {
+        weekRow3D2Mark = frame {
           width: 4px,
           height: 4px,
           fill: colorTokens.colors.text-faint,
@@ -860,7 +871,7 @@ calendar = frame {
         }
       }
 
-      d17 = frame {
+      weekRow3D3 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -868,27 +879,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d17Num, d17Mark],
+        children: [weekRow3D3Num, weekRow3D3Mark],
 
-        d17Num = text {
+        weekRow3D3Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "15",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d17Mark = frame {
+        weekRow3D3Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d18 = frame {
+      weekRow3D4 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -896,27 +907,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d18Num, d18Mark],
+        children: [weekRow3D4Num, weekRow3D4Mark],
 
-        d18Num = text {
+        weekRow3D4Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "16",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d18Mark = frame {
+        weekRow3D4Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d19 = frame {
+      weekRow3D5 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -924,27 +935,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d19Num, d19Mark],
+        children: [weekRow3D5Num, weekRow3D5Mark],
 
-        d19Num = text {
+        weekRow3D5Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "17",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d19Mark = frame {
+        weekRow3D5Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d20 = frame {
+      weekRow3D6 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -952,19 +963,21 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
+        fill: colorTokens.colors.surface-hover,
         corner-radius: 7px,
-        children: [d20Num, d20Mark],
+        children: [weekRow3D6Num, weekRow3D6Mark],
 
-        d20Num = text {
-          fill: colorTokens.colors.text-muted,
+        weekRow3D6Num = text {
+          fill: colorTokens.colors.text,
           contents: "18",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d20Mark = frame {
+        weekRow3D6Mark = frame {
           width: 4px,
           height: 4px,
           fill: colorTokens.colors.text-faint,
@@ -972,7 +985,7 @@ calendar = frame {
         }
       }
 
-      d21 = frame {
+      weekRow3D7 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -980,22 +993,22 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d21Num, d21Mark],
+        children: [weekRow3D7Num, weekRow3D7Mark],
 
-        d21Num = text {
+        weekRow3D7Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "19",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d21Mark = frame {
+        weekRow3D7Mark = frame {
           width: 4px,
           height: 4px,
-          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
@@ -1004,9 +1017,17 @@ calendar = frame {
     weekRow4 = frame {
       width: 100%,
       layout: {stack: {justify-content: .space-between, align-items: .center}},
-      children: [d22, d23, d24, d25, d26, d27, d28],
+      children: [
+        weekRow4D1,
+        weekRow4D2,
+        weekRow4D3,
+        weekRow4D4,
+        weekRow4D5,
+        weekRow4D6,
+        weekRow4D7
+      ],
 
-      d22 = frame {
+      weekRow4D1 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1014,19 +1035,48 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d22Num, d22Mark],
+        children: [weekRow4D1Num, weekRow4D1Mark],
 
-        d22Num = text {
+        weekRow4D1Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "20",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d22Mark = frame {
+        weekRow4D1Mark = frame {
+          width: 4px,
+          height: 4px,
+          corner-radius: 2px
+        }
+      }
+
+      weekRow4D2 = frame {
+        width: 44px,
+        height: 38px,
+        layout: {
+          stack: {
+            direction: .column,
+            justify-content: .center,
+            align-items: .center,
+            item-gap: 3px
+          }
+        },
+        corner-radius: 7px,
+        children: [weekRow4D2Num, weekRow4D2Mark],
+
+        weekRow4D2Num = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "21",
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
+        }
+
+        weekRow4D2Mark = frame {
           width: 4px,
           height: 4px,
           fill: colorTokens.colors.text-faint,
@@ -1034,7 +1084,7 @@ calendar = frame {
         }
       }
 
-      d23 = frame {
+      weekRow4D3 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1042,56 +1092,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
-          }
-        },
-        fill: colorTokens.colors.accent-quiet,
-        corner-radius: 7px,
-        children: [d23Num, d23Mark],
-
-        d23Num = text {
-          fill: colorTokens.colors.accent,
-          contents: "21",
-          font-size: typeScale.typeScale.tab,
-          font-style: "SemiBold"
-        }
-
-        d23Mark = frame {
-          width: 4px,
-          height: 4px,
-          fill: colorTokens.colors.accent,
-          corner-radius: 2px
-        }
-      }
-
-      d24 = frame {
-        width: 44px,
-        height: 38px,
-        layout: {
-          stack: {
-            direction: .column,
-            justify-content: .center,
-            align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d24Num, d24Mark],
+        children: [weekRow4D3Num, weekRow4D3Mark],
 
-        d24Num = text {
+        weekRow4D3Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "22",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d24Mark = frame {
+        weekRow4D3Mark = frame {
           width: 4px,
           height: 4px,
           corner-radius: 2px
         }
       }
 
-      d25 = frame {
+      weekRow4D4 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1099,26 +1120,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d25Num, d25Mark],
+        children: [weekRow4D4Num, weekRow4D4Mark],
 
-        d25Num = text {
+        weekRow4D4Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "23",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d25Mark = frame {
+        weekRow4D4Mark = frame {
           width: 4px,
           height: 4px,
           corner-radius: 2px
         }
       }
 
-      d26 = frame {
+      weekRow4D5 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1126,26 +1148,29 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
+        border: colorTokens.colors.accent,
         corner-radius: 7px,
-        children: [d26Num, d26Mark],
+        children: [weekRow4D5Num, weekRow4D5Mark],
 
-        d26Num = text {
-          fill: colorTokens.colors.text-muted,
+        weekRow4D5Num = text {
+          fill: colorTokens.colors.accent,
           contents: "24",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          font-style: "SemiBold",
+          line-height: 1
         }
 
-        d26Mark = frame {
+        weekRow4D5Mark = frame {
           width: 4px,
           height: 4px,
           corner-radius: 2px
         }
       }
 
-      d27 = frame {
+      weekRow4D6 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1153,26 +1178,28 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d27Num, d27Mark],
+        children: [weekRow4D6Num, weekRow4D6Mark],
 
-        d27Num = text {
+        weekRow4D6Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "25",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d27Mark = frame {
+        weekRow4D6Mark = frame {
           width: 4px,
           height: 4px,
+          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d28 = frame {
+      weekRow4D7 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1180,19 +1207,20 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d28Num, d28Mark],
+        children: [weekRow4D7Num, weekRow4D7Mark],
 
-        d28Num = text {
+        weekRow4D7Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "26",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d28Mark = frame {
+        weekRow4D7Mark = frame {
           width: 4px,
           height: 4px,
           corner-radius: 2px
@@ -1203,9 +1231,17 @@ calendar = frame {
     weekRow5 = frame {
       width: 100%,
       layout: {stack: {justify-content: .space-between, align-items: .center}},
-      children: [d29, d30, d31, d32, d33, d34, d35],
+      children: [
+        weekRow5D1,
+        weekRow5D2,
+        weekRow5D3,
+        weekRow5D4,
+        weekRow5D5,
+        weekRow5D6,
+        weekRow5D7
+      ],
 
-      d29 = frame {
+      weekRow5D1 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1213,26 +1249,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d29Num, d29Mark],
+        children: [weekRow5D1Num, weekRow5D1Mark],
 
-        d29Num = text {
+        weekRow5D1Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "27",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d29Mark = frame {
+        weekRow5D1Mark = frame {
           width: 4px,
           height: 4px,
           corner-radius: 2px
         }
       }
 
-      d30 = frame {
+      weekRow5D2 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1240,26 +1277,28 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d30Num, d30Mark],
+        children: [weekRow5D2Num, weekRow5D2Mark],
 
-        d30Num = text {
+        weekRow5D2Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "28",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d30Mark = frame {
+        weekRow5D2Mark = frame {
           width: 4px,
           height: 4px,
+          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d31 = frame {
+      weekRow5D3 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1267,26 +1306,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d31Num, d31Mark],
+        children: [weekRow5D3Num, weekRow5D3Mark],
 
-        d31Num = text {
+        weekRow5D3Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "29",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d31Mark = frame {
+        weekRow5D3Mark = frame {
           width: 4px,
           height: 4px,
           corner-radius: 2px
         }
       }
 
-      d32 = frame {
+      weekRow5D4 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1294,26 +1334,28 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d32Num, d32Mark],
+        children: [weekRow5D4Num, weekRow5D4Mark],
 
-        d32Num = text {
+        weekRow5D4Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "30",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d32Mark = frame {
+        weekRow5D4Mark = frame {
           width: 4px,
           height: 4px,
+          fill: colorTokens.colors.text-faint,
           corner-radius: 2px
         }
       }
 
-      d33 = frame {
+      weekRow5D5 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1321,26 +1363,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d33Num, d33Mark],
+        children: [weekRow5D5Num, weekRow5D5Mark],
 
-        d33Num = text {
+        weekRow5D5Num = text {
           fill: colorTokens.colors.text-muted,
           contents: "31",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d33Mark = frame {
+        weekRow5D5Mark = frame {
           width: 4px,
           height: 4px,
           corner-radius: 2px
         }
       }
 
-      d34 = frame {
+      weekRow5D6 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1348,26 +1391,27 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d34Num, d34Mark],
+        children: [weekRow5D6Num, weekRow5D6Mark],
 
-        d34Num = text {
+        weekRow5D6Num = text {
           fill: colorTokens.colors.text-faint,
           contents: "1",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d34Mark = frame {
+        weekRow5D6Mark = frame {
           width: 4px,
           height: 4px,
           corner-radius: 2px
         }
       }
 
-      d35 = frame {
+      weekRow5D7 = frame {
         width: 44px,
         height: 38px,
         layout: {
@@ -1375,214 +1419,20 @@ calendar = frame {
             direction: .column,
             justify-content: .center,
             align-items: .center,
-            item-gap: 2px
+            item-gap: 3px
           }
         },
         corner-radius: 7px,
-        children: [d35Num, d35Mark],
+        children: [weekRow5D7Num, weekRow5D7Mark],
 
-        d35Num = text {
+        weekRow5D7Num = text {
           fill: colorTokens.colors.text-faint,
           contents: "2",
-          font-size: typeScale.typeScale.tab
+          font-size: typeScale.typeScale.tab,
+          line-height: 1
         }
 
-        d35Mark = frame {
-          width: 4px,
-          height: 4px,
-          corner-radius: 2px
-        }
-      }
-    }
-
-    weekRow6 = frame {
-      width: 100%,
-      layout: {stack: {justify-content: .space-between, align-items: .center}},
-      children: [d36, d37, d38, d39, d40, d41, d42],
-
-      d36 = frame {
-        width: 44px,
-        height: 38px,
-        layout: {
-          stack: {
-            direction: .column,
-            justify-content: .center,
-            align-items: .center,
-            item-gap: 2px
-          }
-        },
-        corner-radius: 7px,
-        children: [d36Num, d36Mark],
-
-        d36Num = text {
-          fill: colorTokens.colors.text-faint,
-          contents: "3",
-          font-size: typeScale.typeScale.tab
-        }
-
-        d36Mark = frame {
-          width: 4px,
-          height: 4px,
-          corner-radius: 2px
-        }
-      }
-
-      d37 = frame {
-        width: 44px,
-        height: 38px,
-        layout: {
-          stack: {
-            direction: .column,
-            justify-content: .center,
-            align-items: .center,
-            item-gap: 2px
-          }
-        },
-        corner-radius: 7px,
-        children: [d37Num, d37Mark],
-
-        d37Num = text {
-          fill: colorTokens.colors.text-faint,
-          contents: "4",
-          font-size: typeScale.typeScale.tab
-        }
-
-        d37Mark = frame {
-          width: 4px,
-          height: 4px,
-          corner-radius: 2px
-        }
-      }
-
-      d38 = frame {
-        width: 44px,
-        height: 38px,
-        layout: {
-          stack: {
-            direction: .column,
-            justify-content: .center,
-            align-items: .center,
-            item-gap: 2px
-          }
-        },
-        corner-radius: 7px,
-        children: [d38Num, d38Mark],
-
-        d38Num = text {
-          fill: colorTokens.colors.text-faint,
-          contents: "5",
-          font-size: typeScale.typeScale.tab
-        }
-
-        d38Mark = frame {
-          width: 4px,
-          height: 4px,
-          corner-radius: 2px
-        }
-      }
-
-      d39 = frame {
-        width: 44px,
-        height: 38px,
-        layout: {
-          stack: {
-            direction: .column,
-            justify-content: .center,
-            align-items: .center,
-            item-gap: 2px
-          }
-        },
-        corner-radius: 7px,
-        children: [d39Num, d39Mark],
-
-        d39Num = text {
-          fill: colorTokens.colors.text-faint,
-          contents: "6",
-          font-size: typeScale.typeScale.tab
-        }
-
-        d39Mark = frame {
-          width: 4px,
-          height: 4px,
-          corner-radius: 2px
-        }
-      }
-
-      d40 = frame {
-        width: 44px,
-        height: 38px,
-        layout: {
-          stack: {
-            direction: .column,
-            justify-content: .center,
-            align-items: .center,
-            item-gap: 2px
-          }
-        },
-        corner-radius: 7px,
-        children: [d40Num, d40Mark],
-
-        d40Num = text {
-          fill: colorTokens.colors.text-faint,
-          contents: "7",
-          font-size: typeScale.typeScale.tab
-        }
-
-        d40Mark = frame {
-          width: 4px,
-          height: 4px,
-          corner-radius: 2px
-        }
-      }
-
-      d41 = frame {
-        width: 44px,
-        height: 38px,
-        layout: {
-          stack: {
-            direction: .column,
-            justify-content: .center,
-            align-items: .center,
-            item-gap: 2px
-          }
-        },
-        corner-radius: 7px,
-        children: [d41Num, d41Mark],
-
-        d41Num = text {
-          fill: colorTokens.colors.text-faint,
-          contents: "8",
-          font-size: typeScale.typeScale.tab
-        }
-
-        d41Mark = frame {
-          width: 4px,
-          height: 4px,
-          corner-radius: 2px
-        }
-      }
-
-      d42 = frame {
-        width: 44px,
-        height: 38px,
-        layout: {
-          stack: {
-            direction: .column,
-            justify-content: .center,
-            align-items: .center,
-            item-gap: 2px
-          }
-        },
-        corner-radius: 7px,
-        children: [d42Num, d42Mark],
-
-        d42Num = text {
-          fill: colorTokens.colors.text-faint,
-          contents: "9",
-          font-size: typeScale.typeScale.tab
-        }
-
-        d42Mark = frame {
+        weekRow5D7Mark = frame {
           width: 4px,
           height: 4px,
           corner-radius: 2px
@@ -1611,7 +1461,7 @@ calendar = frame {
 
     dateText = text {
       fill: colorTokens.colors.text,
-      contents: "12月21日 (日)",
+      contents: "12月24日 (木)",
       font-size: typeScale.typeScale.small
     }
   }

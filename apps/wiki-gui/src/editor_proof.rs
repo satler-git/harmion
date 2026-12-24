@@ -15,9 +15,16 @@
 //! its current behaviour until the rework replaces it.
 
 use crate::folio_theme::{
-    ACCENT, ACCENT_QUIET, BG, CODE_BG, DANGER, ELEVATED, HAIRLINE, HAIRLINE_STRONG, MISSING,
-    SCRIM_POPOVER, SURFACE, SURFACE_HOVER, SURFACE_RAISED, SYNTAX_COMMENT, SYNTAX_KEY,
-    SYNTAX_NUMBER, SYNTAX_STRING, TEXT, TEXT_FAINT, TEXT_MUTED,
+    ACCENT, ACCENT_QUIET, BG, BLOCK_RADIUS, CODE_BG, DANGER, ELEVATED, EMBED_BODY_LINE_GAP,
+    EMBED_BODY_PAD_BOTTOM, EMBED_BODY_PAD_TOP, EMBED_BRACKET, EMBED_BRACKET_FOCUS,
+    EMBED_BRACKET_GUTTER, EMBED_BRACKET_PITCH, EMBED_BRACKET_RETURN, EMBED_BRACKET_WIDTH,
+    EMBED_CAP_HEIGHT, EMBED_CAP_HEIGHT_READ_ONLY, EMBED_TITLE_GAP, HAIRLINE, HAIRLINE_STRONG,
+    HIT_TARGET, LINE_BODY, LINE_CODE, LINE_CODE_EDITOR, LINE_EMBED, LINE_EMBED_BODY, LINE_TITLE,
+    MISSING, RADIUS_ACTION, RADIUS_CONTROL, RADIUS_ICON, RADIUS_ROUND, RADIUS_TINY, SCRIM_POPOVER,
+    SURFACE, SURFACE_HOVER, SURFACE_RAISED, SYNTAX_COMMENT, SYNTAX_KEY, SYNTAX_NUMBER,
+    SYNTAX_STRING, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_BODY, TYPE_CAPTION, TYPE_CODE_EDITOR,
+    TYPE_DETAIL, TYPE_EMBED_BODY, TYPE_EMBED_TITLE, TYPE_H1, TYPE_H2, TYPE_H3, TYPE_INLINE_CODE,
+    TYPE_LABEL, TYPE_SMALL,
 };
 use crate::highlight;
 use crate::icons;
@@ -226,6 +233,10 @@ struct CellFocus {
     /// separate input below the host, so focus moving to it still counts as
     /// focus in the embedded target.
     subtree_focus: Option<(Signal<bool>, NodeRef)>,
+    /// True only while this editor's own host or one of its table cells is
+    /// focused, not a nested embed editor below it. Nested page embeds use it
+    /// to colour only the level being edited.
+    direct_focus: Option<Signal<bool>>,
 }
 
 impl CellFocus {
@@ -234,35 +245,62 @@ impl CellFocus {
             refs: Rc::new(RefCell::new(HashMap::new())),
             restore: Rc::new(Cell::new(None)),
             subtree_focus: None,
+            direct_focus: None,
         }
     }
 
-    fn with_subtree_focus(mut self, focus: Signal<bool>, host: NodeRef) -> Self {
+    fn with_subtree_focus(
+        mut self,
+        focus: Signal<bool>,
+        host: NodeRef,
+        direct_focus: Option<Signal<bool>>,
+    ) -> Self {
         self.subtree_focus = Some((focus, host));
+        self.direct_focus = direct_focus;
         self
     }
 
     /// Updates the embedded target's focus signal from the actual focused
     /// node, counting any descendant of the editor host (a table cell, for
-    /// example) as focused.
+    /// example) as focused. The direct signal is true only for the host itself
+    /// or one of its registered table cells, so a nested editor does not light
+    /// up its ancestors' brackets.
     fn sync_subtree_focus(&self) {
         let Some((focus, host)) = self.subtree_focus else {
             return;
         };
         let Some(host) = host.get() else {
             focus.set(false);
+            if let Some(direct) = self.direct_focus {
+                direct.set(false);
+            }
             return;
         };
-        focus.set(anti_webui::core::tree::with_doc(|document| {
-            let mut current = document.state.focused;
+        let (subtree, direct_now) = anti_webui::core::tree::with_doc(|document| {
+            let focused = document.state.focused;
+            let direct_now = focused.is_some_and(|id| {
+                id == host
+                    || self
+                        .refs
+                        .borrow()
+                        .values()
+                        .any(|reference| reference.get() == Some(id))
+            });
+            let mut current = focused;
+            let mut subtree = false;
             while let Some(id) = current {
                 if id == host {
-                    return true;
+                    subtree = true;
+                    break;
                 }
                 current = document.nodes.get(id).and_then(|node| node.parent);
             }
-            false
-        }));
+            (subtree, direct_now)
+        });
+        focus.set(subtree);
+        if let Some(direct) = self.direct_focus {
+            direct.set(direct_now);
+        }
     }
 
     fn register(&self, key: CellKey, reference: NodeRef) {
@@ -417,11 +455,11 @@ pub(crate) fn proof_layout(proof: Proof) -> impl IntoView {
                 .overflow_y_scroll()
                 .p(14.0_f32)
                 .bg(CODE_BG)
-                .rounded(8.0_f32)
+                .rounded(RADIUS_CONTROL)
                 .child(
                     text(move || source.get())
                         .font_family(mono.as_str())
-                        .text_size(12.5_f32)
+                        .text_size(TYPE_DETAIL)
                         .text_color(TEXT_MUTED),
                 ),
         )
@@ -451,6 +489,16 @@ pub(crate) struct EditorOptions {
     /// Set while this editor (an in-place embedded target) has focus, so its
     /// cap can show the focus border and the key that ends editing.
     pub(crate) focus: Option<Signal<bool>>,
+    /// Set while this editor node itself (not a descendant editor) is focused;
+    /// nested page embeds use it to colour only their own typing level.
+    pub(crate) direct_focus: Option<Signal<bool>>,
+    /// Free margin left of the 800px column. Page embeds use it to decide
+    /// whether brackets sit outside the column or reserve a 24px band inside.
+    pub(crate) bracket_margin: Option<Signal<f32>>,
+    /// Body text size/line height; `None` uses the main body scale. In-place
+    /// page embeds use the 14px embed body scale.
+    pub(crate) body_size: Option<f32>,
+    pub(crate) body_line_height: Option<f32>,
     /// Folded list-item line starts, kept by the tab's view state rather than
     /// the document buffer. Folding is local and is not part of undo.
     pub(crate) folded: Option<Signal<Vec<usize>>>,
@@ -472,6 +520,10 @@ impl Default for EditorOptions {
             caret_source_needs_focus: false,
             breakout: None,
             focus: None,
+            direct_focus: None,
+            bracket_margin: None,
+            body_size: None,
+            body_line_height: None,
             folded: None,
             on_focus: None,
             scroll: None,
@@ -499,21 +551,29 @@ pub(crate) fn editor_view(
     let return_focus = options.return_focus;
     let caret_source_needs_focus = options.caret_source_needs_focus;
     let breakout = options.breakout;
+    let bracket_margin = options.bracket_margin;
     let focus_signal = options.focus;
+    let direct_focus = options.direct_focus;
+    let body_size_option = options.body_size;
+    let body_height_option = options.body_line_height;
     let folded = options.folded;
     let on_focus = options.on_focus;
     let scroll = options.scroll;
     let last_rows: Rc<RefCell<Option<Vec<Row>>>> = Rc::new(RefCell::new(None));
     let focus = match focus_signal {
-        Some(signal) => CellFocus::new().with_subtree_focus(signal, host),
+        Some(signal) => CellFocus::new().with_subtree_focus(signal, host, direct_focus),
         None => CellFocus::new(),
     };
     let click_links = links.clone();
     let source_id = source_id.to_owned();
     let (body_font, body_size, body_height) = if code {
-        (super::fonts().1.clone(), 13.5_f32, 1.55_f32)
+        (super::fonts().1.clone(), TYPE_CODE_EDITOR, LINE_CODE_EDITOR)
     } else {
-        (sans.to_owned(), 15.0_f32, 1.75_f32)
+        (
+            sans.to_owned(),
+            body_size_option.unwrap_or(TYPE_BODY),
+            body_height_option.unwrap_or(LINE_BODY),
+        )
     };
     let mut editor_widget = text_editor()
         .value(source)
@@ -568,7 +628,7 @@ pub(crate) fn editor_view(
     if !code {
         let decorate_path = path.clone();
         let decorate_rows_cache = last_rows.clone();
-        let list_metrics = ListMetrics::body(&body_font);
+        let list_metrics = ListMetrics::body(&body_font, body_size, body_height);
         editor_widget = editor_widget
             .decorate(move |cx| {
                 let preedit = editor.with(|data| data.preedit.is_some()).unwrap_or(false);
@@ -589,6 +649,7 @@ pub(crate) fn editor_view(
                     preedit,
                     decorate_rows_cache.clone(),
                     breakout,
+                    bracket_margin,
                     &folds,
                     folded,
                     list_metrics,
@@ -827,18 +888,14 @@ fn auto_surround(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) {
     editor.replace_and_select(range, &replacement, caret, caret);
 }
 
-/// Body text size and relative line height. The inline controls derive their
-/// line box from these and the font's own baseline so they cover the same line
-/// height as the body text (15px x 1.75 = 26.25px).
-const BODY_TEXT_SIZE: f32 = 15.0;
-const BODY_LINE_HEIGHT: f32 = 1.75;
+/// The inline controls derive their line box from the body text size and
+/// relative line height (15px x 1.75 in the main body, 14px x 1.65 inside a
+/// nested page embed) and the font's own baseline.
 const LIST_GUTTER: f32 = 18.0;
 const LIST_INDENT_STEP: f32 = 33.0;
 /// The dot box is the 18px marker slot; its 5px dot is centred.
 const LIST_MARKER_CENTER: f32 = LIST_GUTTER / 2.0;
 const GUIDE_WIDTH: f32 = 2.0;
-/// Corner radius shared by block elements (code, embeds, Interpreter, table).
-const BLOCK_RADIUS: f32 = 10.0;
 
 /// Metrics of the body line box, measured from the body font.
 #[derive(Clone, Copy)]
@@ -849,12 +906,12 @@ struct ListMetrics {
 }
 
 impl ListMetrics {
-    fn body(font: &str) -> Self {
-        let line_height = BODY_TEXT_SIZE * BODY_LINE_HEIGHT;
+    fn body(font: &str, text_size: f32, line_height_ratio: f32) -> Self {
+        let line_height = text_size * line_height_ratio;
         let style = Style::default()
             .font_family(font)
-            .text_size(BODY_TEXT_SIZE)
-            .line_height(LineHeight::Relative(BODY_LINE_HEIGHT));
+            .text_size(text_size)
+            .line_height(LineHeight::Relative(line_height_ratio));
         let mut computed = ComputedStyle::default();
         style.apply_to(&mut computed);
         let shape = anti_webui::core::text::ShapeStyle::from_computed(&computed, Scale::ONE);
@@ -902,7 +959,7 @@ fn list_dot_view(metrics: ListMetrics) -> View {
         .items_center()
         .justify_center()
         .mb(metrics.centered_margin(18.0))
-        .child(div().size(5.0_f32).rounded(3.0_f32).bg(TEXT_MUTED))
+        .child(div().size(5.0_f32).rounded(RADIUS_ROUND).bg(TEXT_MUTED))
         .into_view()
 }
 
@@ -926,20 +983,24 @@ fn task_checkbox_view(
     checked: bool,
     metrics: ListMetrics,
 ) -> View {
+    // The visible box stays 16px, but the clickable root covers the 28px hit
+    // target. The negative right margin keeps the old 26px layout width and
+    // the bottom margin keeps the line box height unchanged.
     let mut root = div()
-        .w(26.0_f32)
-        .h(16.0_f32)
+        .w(HIT_TARGET)
+        .h(HIT_TARGET)
+        .mr(-(HIT_TARGET - 26.0_f32))
         .flex()
         .items_center()
         .justify_start()
-        .mb(metrics.centered_margin(16.0))
+        .mb(metrics.centered_margin(16.0) - (HIT_TARGET - 16.0_f32) / 2.0)
         .cursor(CursorIcon::Pointer);
     let mut box_view = div()
         .size(16.0_f32)
         .flex()
         .items_center()
         .justify_center()
-        .rounded(4.0_f32);
+        .rounded(RADIUS_TINY);
     if checked {
         box_view = box_view
             .bg(ACCENT)
@@ -976,17 +1037,20 @@ fn fold_chevron_view(
     is_folded: bool,
     metrics: ListMetrics,
 ) -> View {
-    // A negative left margin of the gutter width makes the inline box take no
-    // room in the line while its own 18px rect (which hit-testing needs) sits
-    // in the left gutter.
+    // A negative left margin of the hit width makes the inline box take no
+    // room in the line while its 28px-wide rect (which hit-testing needs)
+    // sits in the left gutter. The height stays the row's line height so the
+    // chevron remains centred on its line. The 12px left padding keeps the
+    // 14px icon on the old 18px gutter column instead of shifting it left.
     div()
-        .w(LIST_GUTTER)
+        .w(HIT_TARGET)
         .h(metrics.line_height)
-        .ml(-LIST_GUTTER)
+        .ml(-HIT_TARGET)
+        .pl(12.0_f32)
         .mb(-metrics.descent())
         .flex()
         .items_center()
-        .justify_center()
+        .justify_start()
         .cursor(CursorIcon::Pointer)
         .on_click(move |_| {
             let Some((text, anchor, focus)) =
@@ -1181,6 +1245,7 @@ fn decorate_rows(
     preedit: bool,
     last_rows: Rc<RefCell<Option<Vec<Row>>>>,
     breakout: Option<Signal<f32>>,
+    bracket_margin: Option<Signal<f32>>,
     folds: &[usize],
     folded: Option<Signal<Vec<usize>>>,
     metrics: ListMetrics,
@@ -1268,7 +1333,7 @@ fn decorate_rows(
                             Style::default()
                                 .bg(CODE_BG)
                                 .text_color(TEXT)
-                                .text_size(14.0_f32),
+                                .text_size(TYPE_INLINE_CODE),
                         ),
                     ));
                 }
@@ -1325,9 +1390,9 @@ fn decorate_rows(
                     let look = &mut looks[first];
                     // typeScale: h1 24 / h2 19 / h3 16; level 4 shares h3.
                     let size = match level {
-                        1 => 24.0_f32,
-                        2 => 19.0_f32,
-                        _ => 16.0_f32,
+                        1 => TYPE_H1,
+                        2 => TYPE_H2,
+                        _ => TYPE_H3,
                     };
                     look.style = Some(Rc::new(
                         Style::default().bold().text_size(size).text_color(TEXT),
@@ -1520,7 +1585,7 @@ fn decorate_rows(
                             Style::default()
                                 .bg(CODE_BG)
                                 .text_color(TEXT)
-                                .text_size(13.5_f32)
+                                .text_size(TYPE_CODE_EDITOR)
                                 .font_family(mono)
                                 .px(10.0_f32),
                         ));
@@ -1690,6 +1755,7 @@ fn decorate_rows(
                 occurrence,
                 parent_host,
                 breakout,
+                bracket_margin,
                 Some(editor),
                 scroll,
             );
@@ -1752,8 +1818,8 @@ fn code_line_view(line: &str, language: &str, mono: &str) -> RichText {
     if tokens.len() == 1 && tokens[0].class == highlight::Class::Plain {
         return rich_text(vec![span(tokens[0].text.clone()).text_color(TEXT_MUTED)])
             .font_family(mono)
-            .text_size(12.5_f32)
-            .line_height(LineHeight::Relative(1.45_f32));
+            .text_size(TYPE_DETAIL)
+            .line_height(LineHeight::Relative(LINE_CODE));
     }
     let runs = tokens
         .into_iter()
@@ -1773,8 +1839,8 @@ fn code_line_view(line: &str, language: &str, mono: &str) -> RichText {
         .collect::<Vec<_>>();
     rich_text(runs)
         .font_family(mono)
-        .text_size(12.5_f32)
-        .line_height(LineHeight::Relative(1.45_f32))
+        .text_size(TYPE_DETAIL)
+        .line_height(LineHeight::Relative(LINE_CODE))
 }
 
 fn code_block_widget(
@@ -1813,8 +1879,8 @@ fn code_block_widget(
                     .child(
                         text((index + 1).to_string())
                             .font_family(mono.as_str())
-                            .text_size(12.0_f32)
-                            .line_height(LineHeight::Relative(1.45_f32))
+                            .text_size(TYPE_CAPTION)
+                            .line_height(LineHeight::Relative(LINE_CODE))
                             .text_color(TEXT_FAINT)
                             .text_align(TextAlign::Right)
                             .w(number_width),
@@ -1825,11 +1891,11 @@ fn code_block_widget(
         let copy_button = move || {
             let body = body.clone();
             div()
-                .size(28.0_f32)
+                .size(HIT_TARGET)
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(6.0_f32)
+                .rounded(RADIUS_ICON)
                 .cursor(CursorIcon::Pointer)
                 .hover(|style| style.bg(SURFACE_RAISED))
                 .access(|access| access.label("コードをコピー"))
@@ -1864,7 +1930,7 @@ fn code_block_widget(
             .child(
                 text(language)
                     .font_family(mono.as_str())
-                    .text_size(11.0_f32)
+                    .text_size(TYPE_LABEL)
                     .text_color(TEXT_FAINT),
             )
             .child(copy_button()),
@@ -2199,6 +2265,7 @@ fn embed_block_widget(
     path: String,
     parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
+    bracket_margin: Option<Signal<f32>>,
     editor: Option<EditorRef>,
     scroll: Option<NodeRef>,
 ) -> Widget {
@@ -2250,6 +2317,7 @@ fn embed_block_widget(
             path.clone(),
             parent_host,
             breakout,
+            bracket_margin,
             unlink.clone(),
             scroll,
         )
@@ -2321,6 +2389,7 @@ fn embed_block_view(
     path: String,
     parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
+    bracket_margin: Option<Signal<f32>>,
     unlink: Option<EmbedUnlink>,
     scroll: Option<NodeRef>,
 ) -> View {
@@ -2334,9 +2403,6 @@ fn embed_block_view(
     if content.kind == "attachment" {
         return attachment_block_view(embed, &content, resolver, breakout, &path, scroll);
     }
-    // Only wide attachments break out of the 800px column; tables, code,
-    // embeds and Interpreter stay inside it like Elyx's editor column.
-    let breakout = None;
     // A fragment embed is read-only like depth 3: the preview shows the page
     // but offers no in-place editor, and its nested embeds fall back to links.
     let depth = if embed_has_fragment(embed) {
@@ -2344,6 +2410,25 @@ fn embed_block_view(
     } else {
         depth
     };
+    // Resolved page embeds (including their nested occurrences) use the flat
+    // Variant 1 layout: no background, no per-depth indent, left brackets.
+    // Snippets, query embeds and Interpreter keep their boxed presentation.
+    if matches!(embed, EmbedRef::Page(_)) && content.kind != "snippet" {
+        return page_embed_block_view(
+            embed,
+            &content,
+            depth,
+            resolver,
+            path,
+            parent_host,
+            bracket_margin,
+            unlink,
+            scroll,
+        );
+    }
+    // Only wide attachments break out of the 800px column; tables, code,
+    // embeds and Interpreter stay inside it like Elyx's editor column.
+    let breakout = None;
     let collapsed = signal(false);
     let menu = signal(false);
     let focused = signal(false);
@@ -2376,6 +2461,7 @@ fn embed_block_view(
                 body_path.clone(),
                 parent_host,
                 breakout,
+                bracket_margin,
                 focused,
                 scroll,
             )
@@ -2417,9 +2503,9 @@ fn embed_cap(
     let read_only = depth >= 3;
     let title_color = if read_only { TEXT_MUTED } else { TEXT };
     let toggle = div()
-        .size(28.0_f32)
+        .size(HIT_TARGET)
         .flex_none()
-        .rounded(6.0_f32)
+        .rounded(RADIUS_ICON)
         .flex()
         .items_center()
         .justify_center()
@@ -2448,7 +2534,7 @@ fn embed_cap(
         left = left.child(
             text(title.clone())
                 .font_family(sans.as_str())
-                .text_size(13.5_f32)
+                .text_size(TYPE_EMBED_TITLE)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(title_color)
                 .max_w(480.0_f32),
@@ -2458,7 +2544,7 @@ fn embed_cap(
         left = left.child(
             text(label)
                 .font_family(mono.as_str())
-                .text_size(11.0_f32)
+                .text_size(TYPE_LABEL)
                 .text_color(if is_snippet { TEXT_MUTED } else { TEXT_FAINT }),
         );
     }
@@ -2476,9 +2562,9 @@ fn embed_cap(
         let open_kind = content.kind.clone();
         actions = actions.child(
             div()
-                .size(28.0_f32)
+                .size(HIT_TARGET)
                 .flex_none()
-                .rounded(6.0_f32)
+                .rounded(RADIUS_ICON)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2496,9 +2582,9 @@ fn embed_cap(
         let copy_body = content.body.clone();
         actions = actions.child(
             div()
-                .size(28.0_f32)
+                .size(HIT_TARGET)
                 .flex_none()
-                .rounded(6.0_f32)
+                .rounded(RADIUS_ICON)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2516,9 +2602,9 @@ fn embed_cap(
     if !read_only {
         actions = actions.child(
             div()
-                .size(28.0_f32)
+                .size(HIT_TARGET)
                 .flex_none()
-                .rounded(6.0_f32)
+                .rounded(RADIUS_ICON)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2553,7 +2639,9 @@ fn embed_cap(
                     .p(4.0_f32)
                     .gap(2.0_f32)
                     .bg(ELEVATED)
-                    .rounded(8.0_f32),
+                    .border(1.0_f32)
+                    .border_color(HAIRLINE)
+                    .rounded(RADIUS_CONTROL),
                 breakout,
             );
             if !menu_id.is_empty() {
@@ -2609,9 +2697,10 @@ fn embed_cap(
 
 fn embed_menu_item(label: &str, sans: &str, action: impl Fn() + 'static) -> Div {
     div()
+        .min_h(HIT_TARGET)
         .px(10.0_f32)
         .py(6.0_f32)
-        .rounded(6.0_f32)
+        .rounded(RADIUS_ICON)
         .cursor(CursorIcon::Pointer)
         .hover(|style| style.bg(SURFACE_HOVER))
         .on_click(move |event| {
@@ -2621,7 +2710,7 @@ fn embed_menu_item(label: &str, sans: &str, action: impl Fn() + 'static) -> Div 
         .child(
             text(label.to_owned())
                 .font_family(sans)
-                .text_size(12.5_f32)
+                .text_size(TYPE_DETAIL)
                 .text_color(TEXT),
         )
 }
@@ -2658,12 +2747,12 @@ fn attachment_block_view(
             .items_center()
             .justify_center()
             .bg(SURFACE)
-            .rounded(8.0_f32)
+            .rounded(RADIUS_CONTROL)
             .child(
                 text(name)
                     .font_family(mono.as_str())
-                    .text_size(12.0_f32)
-                    .text_color(TEXT_FAINT),
+                    .text_size(TYPE_CAPTION)
+                    .text_color(TEXT_MUTED),
             )
             .into_view();
     }
@@ -2675,7 +2764,7 @@ fn attachment_block_view(
     let open_height = attachment.height;
     let mut picture = img(ImageSource::Bytes(bytes))
         .w_full()
-        .rounded(8.0_f32)
+        .rounded(RADIUS_CONTROL)
         .cursor(CursorIcon::Pointer)
         .on_click(move |event| {
             event.stop_propagation();
@@ -2701,12 +2790,12 @@ fn attachment_block_view(
             .items_center()
             .justify_center()
             .px(8.0_f32)
-            .rounded(6.0_f32)
+            .rounded(RADIUS_ICON)
             .bg(SCRIM_POPOVER)
             .child(
                 text(chip_name.clone())
                     .font_family(mono.as_str())
-                    .text_size(11.0_f32)
+                    .text_size(TYPE_LABEL)
                     .text_color(TEXT_MUTED),
             )
             .into_view()
@@ -2757,11 +2846,11 @@ fn pending_attachment_view(
 ) -> View {
     let retry_embed = embed.clone();
     let retry = div()
-        .size(28.0_f32)
+        .size(HIT_TARGET)
         .flex()
         .items_center()
         .justify_center()
-        .rounded(6.0_f32)
+        .rounded(RADIUS_ICON)
         .cursor(CursorIcon::Pointer)
         .hover(|style| style.bg(SURFACE_HOVER))
         .access(|access| access.role(Role::Button).label("再読み込み"))
@@ -2779,7 +2868,7 @@ fn pending_attachment_view(
         .justify_between()
         .px(12.0_f32)
         .bg(SURFACE_RAISED)
-        .rounded(10.0_f32)
+        .rounded(BLOCK_RADIUS)
         .child(
             div()
                 .flex()
@@ -2791,7 +2880,7 @@ fn pending_attachment_view(
                 .child(
                     text(name.to_owned())
                         .font_family(mono)
-                        .text_size(13.0_f32)
+                        .text_size(TYPE_SMALL)
                         .text_color(TEXT_MUTED)
                         .max_w(560.0_f32),
                 ),
@@ -2806,18 +2895,444 @@ fn pending_attachment_view(
                 .child(
                     text("同期待ち")
                         .font_family(super::fonts().0.as_str())
-                        .text_size(12.0_f32)
-                        .text_color(TEXT_FAINT),
+                        .text_size(TYPE_CAPTION)
+                        .text_color(TEXT_MUTED),
                 )
                 .child(retry),
         )
         .into_view()
 }
 
-/// The referenced body. At depth 1–2 a resolved target is an editor bound to
-/// its own buffer; otherwise it is a read-only preview. Nested embeds are drawn
-/// with a left guide line; depth 4 and beyond fall back to a link instead of a
-/// block.
+/// A resolved page embed in Variant 1 revised form: no background, no
+/// per-depth indent, and a left `[` bracket for every expanded level. Snippets,
+/// query embeds, Interpreter, unresolved embeds and depth 4+ links keep their
+/// existing presentation.
+#[allow(clippy::too_many_arguments)]
+fn page_embed_block_view(
+    embed: &EmbedRef,
+    content: &EmbedContent,
+    depth: usize,
+    resolver: Rc<dyn EmbedResolver>,
+    path: String,
+    parent_host: NodeRef,
+    bracket_margin: Option<Signal<f32>>,
+    unlink: Option<EmbedUnlink>,
+    scroll: Option<NodeRef>,
+) -> View {
+    let collapsed = signal(false);
+    let menu = signal(false);
+    let focused = signal(false);
+    let direct_focus = signal(false);
+    let read_only = depth >= 3 || embed_has_fragment(embed);
+    let cap = page_embed_cap(
+        content,
+        collapsed,
+        menu,
+        resolver.clone(),
+        unlink,
+        read_only,
+    );
+    let body_embed = embed.clone();
+    let body_content = content.clone();
+    let body_resolver = resolver.clone();
+    let body_path = path;
+    let body = dyn_view(move || {
+        if collapsed.get() {
+            div().into_view()
+        } else {
+            page_embed_body_view(
+                &body_embed,
+                body_content.clone(),
+                depth,
+                body_resolver.clone(),
+                body_path.clone(),
+                parent_host,
+                bracket_margin,
+                focused,
+                direct_focus,
+                scroll,
+            )
+        }
+    });
+    let bracket = div()
+        .absolute()
+        .top(0.0_f32)
+        .bottom(0.0_f32)
+        .w(EMBED_BRACKET_RETURN)
+        .border_l(EMBED_BRACKET_WIDTH)
+        .border_t(EMBED_BRACKET_WIDTH)
+        .border_b(EMBED_BRACKET_WIDTH)
+        .border_color(EMBED_BRACKET)
+        .pointer_events_none()
+        .dyn_style(move |mut style| {
+            let narrow = bracket_margin
+                .map(|signal| signal.get() < EMBED_BRACKET_GUTTER)
+                .unwrap_or(true);
+            let offset = if narrow && depth == 1 {
+                0.0
+            } else {
+                -(EMBED_BRACKET_GUTTER - EMBED_BRACKET_PITCH * depth.saturating_sub(1) as f32)
+            };
+            style.inset_left = Some(Length::Px(offset));
+            style.display = Some(if collapsed.get() {
+                Display::None
+            } else {
+                Display::Flex
+            });
+            style.border_color = Some(if direct_focus.get() {
+                EMBED_BRACKET_FOCUS
+            } else {
+                EMBED_BRACKET
+            });
+            style
+        });
+    let wrapper = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .relative()
+        .dyn_style(move |mut style| {
+            let narrow = bracket_margin
+                .map(|signal| signal.get() < EMBED_BRACKET_GUTTER)
+                .unwrap_or(true);
+            if narrow && depth == 1 {
+                style.padding_left = Some(EMBED_BRACKET_GUTTER);
+            }
+            style
+        });
+    wrapper.child(bracket).child(cap).child(body).into_view()
+}
+
+fn page_embed_cap(
+    content: &EmbedContent,
+    collapsed: Signal<bool>,
+    menu: Signal<bool>,
+    resolver: Rc<dyn EmbedResolver>,
+    unlink: Option<EmbedUnlink>,
+    read_only: bool,
+) -> Div {
+    let sans = super::fonts().0.clone();
+    let title = content.title.clone();
+    let id = content.id.clone();
+    let kind = content.kind.clone();
+    let toggle = div()
+        .size(HIT_TARGET)
+        .flex_none()
+        .rounded(RADIUS_ICON)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.label("折りたたみ"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            collapsed.update(|value| *value = !*value);
+        })
+        .child(dyn_view(move || {
+            let symbol = if collapsed.get() {
+                icons::CHEVRON_RIGHT
+            } else {
+                icons::EXPAND_MORE
+            };
+            let color = if read_only || collapsed.get() {
+                TEXT_FAINT
+            } else {
+                TEXT_MUTED
+            };
+            icon(symbol, 15.0_f32).text_color(color)
+        }));
+    let mut left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(EMBED_TITLE_GAP)
+        .min_w(0.0_f32)
+        .child(toggle);
+    if !title.is_empty() {
+        left = left.child(
+            text(title.clone())
+                .font_family(sans.as_str())
+                .text_size(TYPE_EMBED_TITLE)
+                .line_height(LineHeight::Relative(LINE_TITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if read_only { TEXT_MUTED } else { TEXT })
+                .max_w(480.0_f32),
+        );
+    }
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(2.0_f32)
+        .flex_none();
+    if !id.is_empty() {
+        let open_resolver = resolver.clone();
+        let open_id = id.clone();
+        let open_title = title.clone();
+        let open_kind = kind.clone();
+        actions = actions.child(
+            div()
+                .size(HIT_TARGET)
+                .flex_none()
+                .rounded(RADIUS_ICON)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.label("ページで開く"))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    open_resolver.open(&open_id, &open_title, &open_kind);
+                })
+                .child(icon(icons::OPEN_IN_NEW, 15.0_f32).text_color(TEXT_MUTED)),
+        );
+    }
+    if !read_only {
+        actions = actions.child(
+            div()
+                .size(HIT_TARGET)
+                .flex_none()
+                .rounded(RADIUS_ICON)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.label("メニュー"))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    menu.update(|value| *value = !*value);
+                })
+                .child(icon(icons::MORE_HORIZ, 16.0_f32).text_color(TEXT_MUTED)),
+        );
+    }
+    let popup = {
+        let menu_resolver = resolver.clone();
+        let menu_id = id.clone();
+        let menu_title = title.clone();
+        let menu_kind = kind.clone();
+        let menu_sans = sans.clone();
+        let menu_unlink = unlink.clone();
+        dyn_view(move || {
+            if read_only || !menu.get() {
+                return div().into_view();
+            }
+            let mut items = div()
+                .absolute()
+                .top(38.0_f32)
+                .right(6.0_f32)
+                .z_index(30)
+                .flex()
+                .flex_col()
+                .p(4.0_f32)
+                .gap(2.0_f32)
+                .bg(ELEVATED)
+                .border(1.0_f32)
+                .border_color(HAIRLINE)
+                .rounded(RADIUS_CONTROL);
+            if !menu_id.is_empty() {
+                let open_resolver = menu_resolver.clone();
+                let open_id = menu_id.clone();
+                let open_title = menu_title.clone();
+                let open_kind = menu_kind.clone();
+                items = items.child(embed_menu_item(
+                    "ページで開く",
+                    &menu_sans,
+                    move || {
+                        open_resolver.open(&open_id, &open_title, &open_kind);
+                    },
+                ));
+            }
+            if let Some(unlink) = menu_unlink.clone() {
+                items = items.child(embed_menu_item("リンク解除", &menu_sans, move || {
+                    menu.set(false);
+                    unlink.run();
+                }));
+            }
+            items.into_view()
+        })
+    };
+    let height = if read_only {
+        EMBED_CAP_HEIGHT_READ_ONLY
+    } else {
+        EMBED_CAP_HEIGHT
+    };
+    div()
+        .w_full()
+        .h(height)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(6.0_f32)
+        .relative()
+        .child(left)
+        .child(div().flex_1())
+        .child(actions)
+        .child(popup)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn page_embed_body_view(
+    embed: &EmbedRef,
+    content: EmbedContent,
+    depth: usize,
+    resolver: Rc<dyn EmbedResolver>,
+    path: String,
+    parent_host: NodeRef,
+    bracket_margin: Option<Signal<f32>>,
+    focused: Signal<bool>,
+    direct_focus: Signal<bool>,
+    scroll: Option<NodeRef>,
+) -> View {
+    let sans = super::fonts().0.clone();
+    if depth <= 2
+        && !content.id.is_empty()
+        && !embed_has_fragment(embed)
+        && let Some(edit) = resolver.edit(embed, &content.id, depth, &path)
+    {
+        let EmbedEdit {
+            source,
+            editor,
+            host,
+            cells,
+            titles,
+            embeds,
+            links,
+            on_change,
+            save_error,
+            conflict,
+            reload,
+            resume,
+            on_focus,
+        } = edit;
+        let error_sans = sans.clone();
+        let editor_widget = editor_view(
+            source,
+            editor,
+            host,
+            cells,
+            titles,
+            embeds,
+            links,
+            content.id.as_str(),
+            sans.as_str(),
+            EditorOptions {
+                base_depth: depth + 1,
+                path,
+                code: false,
+                return_focus: Some(parent_host),
+                caret_source_needs_focus: true,
+                breakout: None,
+                focus: Some(focused),
+                direct_focus: Some(direct_focus),
+                bracket_margin,
+                body_size: Some(TYPE_EMBED_BODY),
+                body_line_height: Some(LINE_EMBED_BODY),
+                folded: None,
+                on_focus,
+                scroll,
+            },
+        )
+        .read_only(false)
+        .on_change(move |text| on_change(text));
+        let error_view = dyn_view(move || match save_error.get() {
+            Some(message) => text(message)
+                .font_family(error_sans.as_str())
+                .text_size(TYPE_CAPTION)
+                .text_color(DANGER)
+                .mt(6.0_f32)
+                .into_view(),
+            None => div().into_view(),
+        });
+        let conflict_view = dyn_view(move || match conflict.get() {
+            Some(conflict) => embed_conflict_notice(&conflict, reload.clone(), resume.clone()),
+            None => div().into_view(),
+        });
+        return div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .pt(EMBED_BODY_PAD_TOP)
+            .pb(EMBED_BODY_PAD_BOTTOM)
+            .child(editor_widget)
+            .child(conflict_view)
+            .child(error_view)
+            .into_view();
+    }
+    if content.body.trim().is_empty() {
+        return div().into_view();
+    }
+    let body = content.body.clone();
+    let document = parse_document(&body).ok();
+    let lines: Vec<String> = body.lines().map(str::to_owned).collect();
+    let mut block_at: Vec<Option<usize>> = vec![None; lines.len()];
+    if let Some(document) = &document {
+        for (index, block) in document.blocks.iter().enumerate() {
+            let first = block.start_line.saturating_sub(1);
+            if first < lines.len() {
+                block_at[first] = Some(index);
+            }
+        }
+    }
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .pt(EMBED_BODY_PAD_TOP)
+        .pb(EMBED_BODY_PAD_BOTTOM)
+        .gap(EMBED_BODY_LINE_GAP);
+    let mut line = 0usize;
+    let mut embed_ordinal = 0usize;
+    while line < lines.len() {
+        if let Some(index) = block_at[line] {
+            let block = &document.as_ref().expect("embed requires a document").blocks[index];
+            if let BlockKind::Embed(embed) = &block.kind {
+                let covered = (block.end_line - block.start_line + 1).min(lines.len() - line);
+                let request = embed_ref(embed);
+                let source_text = body[block.start..block.end]
+                    .trim_end_matches('\n')
+                    .to_owned();
+                let nested_depth = depth + 1;
+                let state = resolver.resolve(&request, nested_depth);
+                let occurrence = embed_occurrence(&path, embed_ordinal, &embed_cache_key(&request));
+                embed_ordinal += 1;
+                let nested = if nested_depth >= 4 {
+                    embed_link_view(&request, &state, resolver.clone())
+                } else {
+                    embed_block_view(
+                        &request,
+                        &state,
+                        nested_depth,
+                        &source_text,
+                        resolver.clone(),
+                        occurrence,
+                        parent_host,
+                        None,
+                        bracket_margin,
+                        None,
+                        scroll,
+                    )
+                };
+                column = column.child(nested);
+                line += covered;
+                continue;
+            }
+        }
+        column = column.child(
+            text(lines[line].clone())
+                .font_family(sans.as_str())
+                .text_size(TYPE_EMBED_BODY)
+                .line_height(LineHeight::Relative(LINE_EMBED_BODY))
+                .text_color(TEXT_MUTED),
+        );
+        line += 1;
+    }
+    column.into_view()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn embed_body_view(
     embed: &EmbedRef,
@@ -2827,6 +3342,7 @@ fn embed_body_view(
     path: String,
     parent_host: NodeRef,
     breakout: Option<Signal<f32>>,
+    bracket_margin: Option<Signal<f32>>,
     focused: Signal<bool>,
     scroll: Option<NodeRef>,
 ) -> View {
@@ -2871,7 +3387,11 @@ fn embed_body_view(
                 return_focus: Some(parent_host),
                 caret_source_needs_focus: true,
                 breakout: None,
+                bracket_margin,
                 focus: Some(focused),
+                direct_focus: None,
+                body_size: None,
+                body_line_height: None,
                 folded: None,
                 on_focus,
                 scroll,
@@ -2884,8 +3404,8 @@ fn embed_body_view(
                 style: Rc::new(
                     Style::default()
                         .font_family(mono.as_str())
-                        .text_size(12.0_f32)
-                        .line_height(LineHeight::Relative(1.45_f32))
+                        .text_size(TYPE_CAPTION)
+                        .line_height(LineHeight::Relative(LINE_CODE))
                         .text_color(TEXT_FAINT),
                 ),
                 current: None,
@@ -2896,7 +3416,7 @@ fn embed_body_view(
         let error_view = dyn_view(move || match save_error.get() {
             Some(message) => text(message)
                 .font_family(error_sans.as_str())
-                .text_size(12.0_f32)
+                .text_size(TYPE_CAPTION)
                 .text_color(DANGER)
                 .mt(6.0_f32)
                 .into_view(),
@@ -2983,6 +3503,7 @@ fn embed_body_view(
                             occurrence,
                             parent_host,
                             None,
+                            bracket_margin,
                             None,
                             scroll,
                         ))
@@ -3004,8 +3525,8 @@ fn embed_body_view(
                     .child(
                         text((line + 1).to_string())
                             .font_family(mono.as_str())
-                            .text_size(12.0_f32)
-                            .line_height(LineHeight::Relative(1.45_f32))
+                            .text_size(TYPE_CAPTION)
+                            .line_height(LineHeight::Relative(LINE_CODE))
                             .text_color(TEXT_FAINT)
                             .text_align(TextAlign::Right)
                             .w(number_width),
@@ -3013,8 +3534,8 @@ fn embed_body_view(
                     .child(
                         text(lines[line].clone())
                             .font_family(mono.as_str())
-                            .text_size(12.5_f32)
-                            .line_height(LineHeight::Relative(1.45_f32))
+                            .text_size(TYPE_DETAIL)
+                            .line_height(LineHeight::Relative(LINE_CODE))
                             .text_color(TEXT_MUTED),
                     ),
             );
@@ -3022,8 +3543,8 @@ fn embed_body_view(
             column = column.child(
                 text(lines[line].clone())
                     .font_family(sans.as_str())
-                    .text_size(14.0_f32)
-                    .line_height(LineHeight::Relative(1.6_f32))
+                    .text_size(TYPE_EMBED_BODY)
+                    .line_height(LineHeight::Relative(LINE_EMBED))
                     .text_color(TEXT_MUTED),
             );
         }
@@ -3052,20 +3573,20 @@ fn embed_conflict_notice(conflict: &Conflict, reload: Rc<dyn Fn()>, resume: Rc<d
         .mt(6.0_f32)
         .px(8.0_f32)
         .py(4.0_f32)
-        .rounded(6.0_f32)
+        .rounded(RADIUS_ICON)
         .bg(SURFACE)
         .child(
             text("別の端末で更新されました（解決はノードアプリ）")
                 .font_family(sans.as_str())
-                .text_size(12.0_f32)
+                .text_size(TYPE_CAPTION)
                 .text_color(TEXT_MUTED),
         );
     if !fields.is_empty() {
         row = row.child(
             text(format!("競合: {fields}"))
                 .font_family(sans.as_str())
-                .text_size(12.0_f32)
-                .text_color(TEXT_FAINT),
+                .text_size(TYPE_CAPTION)
+                .text_color(TEXT_MUTED),
         );
     }
     row.child(embed_conflict_action("読み直す", move || reload()))
@@ -3081,7 +3602,7 @@ fn embed_conflict_action(label: &str, click: impl Fn() + 'static) -> Div {
     div()
         .h(28.0_f32)
         .px(8.0_f32)
-        .rounded(5.0_f32)
+        .rounded(RADIUS_ACTION)
         .flex()
         .items_center()
         .cursor(CursorIcon::Pointer)
@@ -3090,7 +3611,7 @@ fn embed_conflict_action(label: &str, click: impl Fn() + 'static) -> Div {
         .child(
             text(label.to_owned())
                 .font_family(sans.as_str())
-                .text_size(12.0_f32)
+                .text_size(TYPE_CAPTION)
                 .text_color(TEXT_MUTED),
         )
 }
@@ -3117,7 +3638,7 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
             .child(
                 text(label)
                     .font_family(sans)
-                    .text_size(13.0_f32)
+                    .text_size(TYPE_SMALL)
                     .text_color(TEXT_MUTED),
             )
             .into_view();
@@ -3157,7 +3678,7 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
         .child(
             text(title)
                 .font_family(sans)
-                .text_size(13.0_f32)
+                .text_size(TYPE_SMALL)
                 .text_color(ACCENT)
                 .underline(),
         )
@@ -3188,7 +3709,9 @@ fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<Emb
                 .p(4.0_f32)
                 .gap(2.0_f32)
                 .bg(ELEVATED)
-                .rounded(8.0_f32)
+                .border(1.0_f32)
+                .border_color(HAIRLINE)
+                .rounded(RADIUS_CONTROL)
                 .child(embed_menu_item("参照をコピー", sans, move || {
                     set_clipboard(ClipboardKind::Clipboard, copy.clone());
                 }));
@@ -3211,7 +3734,7 @@ fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<Emb
         left = left.child(
             text(title)
                 .font_family(sans)
-                .text_size(13.0_f32)
+                .text_size(TYPE_SMALL)
                 .text_color(TEXT_MUTED)
                 .max_w(560.0_f32),
         );
@@ -3226,14 +3749,14 @@ fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<Emb
         .pl(12.0_f32)
         .pr(8.0_f32)
         .bg(SURFACE)
-        .rounded(8.0_f32)
+        .rounded(RADIUS_CONTROL)
         .relative()
         .child(left)
         .child(
             div()
-                .size(28.0_f32)
+                .size(HIT_TARGET)
                 .flex_none()
-                .rounded(6.0_f32)
+                .rounded(RADIUS_ICON)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3346,9 +3869,9 @@ fn interpreter_icon_action(
     click: impl Fn() + 'static,
 ) -> Div {
     div()
-        .size(28.0_f32)
+        .size(HIT_TARGET)
         .flex_none()
-        .rounded(6.0_f32)
+        .rounded(RADIUS_ICON)
         .flex()
         .items_center()
         .justify_center()
@@ -3383,7 +3906,7 @@ fn interpreter_cap(
         .child(
             text(title)
                 .font_family(sans.as_str())
-                .text_size(13.0_f32)
+                .text_size(TYPE_SMALL)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(TEXT)
                 .max_w(480.0_f32),
@@ -3392,7 +3915,7 @@ fn interpreter_cap(
         left = left.child(
             text(kind)
                 .font_family(mono.as_str())
-                .text_size(11.0_f32)
+                .text_size(TYPE_LABEL)
                 .text_color(TEXT_FAINT),
         );
     }
@@ -3400,8 +3923,8 @@ fn interpreter_cap(
         left = left.child(
             text("一部")
                 .font_family(sans.as_str())
-                .text_size(11.0_f32)
-                .text_color(TEXT_FAINT),
+                .text_size(TYPE_LABEL)
+                .text_color(TEXT_MUTED),
         );
     }
     let rerun_embed = embed.clone();
@@ -3429,7 +3952,9 @@ fn interpreter_cap(
                 .p(4.0_f32)
                 .gap(2.0_f32)
                 .bg(ELEVATED)
-                .rounded(8.0_f32),
+                .border(1.0_f32)
+                .border_color(HAIRLINE)
+                .rounded(RADIUS_CONTROL),
             breakout,
         )
         .child(embed_menu_item(
@@ -3508,7 +4033,7 @@ fn interpreter_line_view(
         .child(
             text(title)
                 .font_family(sans.as_str())
-                .text_size(13.0_f32)
+                .text_size(TYPE_SMALL)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(TEXT_MUTED)
                 .flex_none(),
@@ -3517,7 +4042,7 @@ fn interpreter_line_view(
         left = left.child(
             text(kind)
                 .font_family(mono.as_str())
-                .text_size(11.0_f32)
+                .text_size(TYPE_LABEL)
                 .text_color(TEXT_FAINT)
                 .flex_none(),
         );
@@ -3525,16 +4050,16 @@ fn interpreter_line_view(
     left = left.child(
         text(heading.to_owned())
             .font_family(sans.as_str())
-            .text_size(13.0_f32)
-            .text_color(TEXT_FAINT)
+            .text_size(TYPE_SMALL)
+            .text_color(TEXT_MUTED)
             .flex_none(),
     );
     if let Some(detail) = detail {
         left = left.child(
             text(detail)
                 .font_family(sans.as_str())
-                .text_size(12.0_f32)
-                .text_color(TEXT_FAINT)
+                .text_size(TYPE_CAPTION)
+                .text_color(TEXT_MUTED)
                 .max_w(420.0_f32),
         );
     }
@@ -3571,7 +4096,7 @@ fn interpreter_unresolved_view(provider: &str) -> View {
         .child(
             text(title)
                 .font_family(sans.as_str())
-                .text_size(13.0_f32)
+                .text_size(TYPE_SMALL)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(TEXT_MUTED)
                 .flex_none(),
@@ -3580,7 +4105,7 @@ fn interpreter_unresolved_view(provider: &str) -> View {
         left = left.child(
             text(kind)
                 .font_family(mono.as_str())
-                .text_size(11.0_f32)
+                .text_size(TYPE_LABEL)
                 .text_color(TEXT_FAINT)
                 .flex_none(),
         );
@@ -3588,8 +4113,8 @@ fn interpreter_unresolved_view(provider: &str) -> View {
     left = left.child(
         text("参照不可")
             .font_family(sans.as_str())
-            .text_size(13.0_f32)
-            .text_color(TEXT_FAINT)
+            .text_size(TYPE_SMALL)
+            .text_color(TEXT_MUTED)
             .flex_none(),
     );
     div()
@@ -3644,7 +4169,7 @@ fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) 
         column = column.child(
             text(media_type.to_owned())
                 .font_family(mono.as_str())
-                .text_size(11.0_f32)
+                .text_size(TYPE_LABEL)
                 .text_color(TEXT_FAINT),
         );
     }
@@ -3655,7 +4180,7 @@ fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) 
             text(shown.to_owned())
                 .font_family(font)
                 .text_size(if is_json { 12.5_f32 } else { 14.0_f32 })
-                .line_height(LineHeight::Relative(1.6_f32))
+                .line_height(LineHeight::Relative(LINE_EMBED))
                 .text_color(TEXT_MUTED),
         );
     }
@@ -3773,7 +4298,7 @@ fn cell_field(
             Color::TRANSPARENT
         })
         .text_color(TEXT_MUTED)
-        .text_size(13.0_f32)
+        .text_size(TYPE_SMALL)
         .focused(|style| style.text_color(TEXT))
         .on_submit(move |text| submit(text, true))
         .on_focus_change(move |focused| {
@@ -5253,7 +5778,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsing_an_embed_drops_the_bottom_closing_line() {
+    fn collapsing_a_page_embed_hides_its_bracket() {
         let proof = Proof::new();
         proof.source.set("intro\n\n![[id:p2]]\n".to_owned());
         proof
@@ -5263,33 +5788,30 @@ mod tests {
         proof.host.focus();
         proof.editor.select(0, 0);
         ui.update();
-        assert_eq!(hairline_bottom_lines(&proof), 1, "expanded shows the line");
+        let bracket_visible = || {
+            with_doc(|document| {
+                let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+                while let Some(id) = stack.pop() {
+                    let computed = &document.nodes[id].computed;
+                    if computed.border_left_width == EMBED_BRACKET_WIDTH
+                        && computed.border_top_width == EMBED_BRACKET_WIDTH
+                        && computed.border_bottom_width == EMBED_BRACKET_WIDTH
+                    {
+                        return Some(computed.display != Display::None);
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                None
+            })
+        };
+        assert_eq!(bracket_visible(), Some(true), "expanded shows the bracket");
 
         click_text_node(&mut ui, &proof, &icons::EXPAND_MORE.ch.to_string());
 
         assert_eq!(
-            hairline_bottom_lines(&proof),
-            0,
-            "a collapsed embed keeps only the title row"
-        );
-        let title = find_text_node(&proof, "Two").expect("the embed title");
-        let radii = with_doc(|d| {
-            let mut id = title;
-            loop {
-                let style = &d.nodes[id].computed;
-                if style.background == SURFACE_RAISED {
-                    return (style.radius_bottom_left, style.radius_bottom_right);
-                }
-                match d.nodes[id].parent {
-                    Some(parent) => id = parent,
-                    None => return (-1.0, -1.0),
-                }
-            }
-        });
-        assert_eq!(
-            radii,
-            (BLOCK_RADIUS, BLOCK_RADIUS),
-            "a collapsed embed rounds all four corners"
+            bracket_visible(),
+            Some(false),
+            "a collapsed page embed keeps only its title row and hides the bracket"
         );
     }
 
@@ -5953,6 +6475,7 @@ mod tests {
                 resolver,
                 "doc".to_owned(),
                 node_ref(),
+                None,
                 None,
                 None,
                 None,

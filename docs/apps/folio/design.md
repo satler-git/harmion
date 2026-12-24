@@ -1,6 +1,6 @@
 # Folio Desktop の設計
 
-状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-23
+状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-24
 正となる実装: [mockups/folio-desktop](../../../mockups/folio-desktop)（Elyx の設計。実装後は [apps/wiki-gui](../../../apps/wiki-gui)）
 
 この文書は、現行の `apps/wiki-gui`（閲覧と外部 Neovim での編集）を**作り直す**設計である。画面の正本は Elyx のモック（[mockups/folio-desktop](../../../mockups/folio-desktop)）とし、この文書は判断と規則を持つ。2026-12-23 以降は実UIスクリーンショット評価のフィードバックをモックより優先し、モック未追随の差分は §12 に記録する。本文テキストの正本をどこに置くかは [text-buffer.md](text-buffer.md) を正とする。
@@ -116,23 +116,38 @@
 
 ### 5.3 埋め込み（`![[...]]` と `!` フェンス）
 
-- 区切りは**上下のキャップ**（面の明度差で示し、枠線を使わない）。**下端は本文コンテナ自身の下端 1px の `hairline-strong` ボーダーに統合**し（角丸 10px に沿って閉じる）、ボタン用の行を足さない。ネストしても空帯が積み上がらない。
-- 操作は**上キャップに集める**（折りたたみトグル・ページで開く・`⋯` メニュー）。折りたたむと**タイトル行の1行だけ**になり、右端に「開く」と `⋯` の両方を残す。
-- ラベルは**snippet の形式・言語のみ**（`ledger` など）。ページの埋め込みにはラベルを出さない。
+- 解決済みのページ埋め込み（`![[...]]`、深さ1〜3）は **Variant 1 改**で描く。
+  - キャップ・本文とも背景を持たず、面の明度差で囲わない。通常幅は 800px カラムの本文幅をフルに使う。
+  - 深さごとの字下げを置かず、全階層のタイトルと本文を同じ左端に揃える。
+  - 展開中の埋め込みだけ、左に `[` ブラケットを出す（2px 線＋8px の返し、深さ1/2/3 で 8px ピッチ）。折りたたみ時はブラケットを出さない。
+  - 通常幅はカラム左外側にブラケットを置く（カラム左から -24/-16/-8px）。窓が狭く左マージンが足りないときはカラム左端に 24px の帯を確保し、ブラケットを 0/8/16px、タイトル・本文を 24px 右の同じ左端に揃える。
+  - その場編集のフォーカス中（深さ1または2）は、その階層のブラケットだけを `accent` にする（他の階層は `text-faint`）。キャップ背景はフォーカス色に変えない。
+  - キャップ高は 40px（深さ3は読み取り専用の36px）。タイトルは 14px SemiBold（深さ3は `text-muted`）、本文は 14px `text-muted`・行高1.65。左に折りたたみボタン（28px）、右に開くボタン（＋深さ1/2は `⋯`）を置く。深さ3は開くだけでメニューを持たない。
+  - 折りたたみシェブロンの背景は開閉状態で変えず、通常は透明・ホバー時のみ `surface-hover`（角丸6px）。
+  - `⋯` メニューは「ページで開く」「リンク解除」の2項目（「編集」は置かない）。`elevated` 面に1px `hairline` 枠を付ける。
+- **深さ**: 2まで編集可、3は読み取り専用（折りたたみ可能）、**4以上は通常のリンクへフォールバック**する（控えめな `LINK` アイコンとアクセント下線）。フラグメント付き埋め込み・自己/循環埋め込みは読み取り専用。
+- **snippet 埋め込み**（`!` フェンス、または snippet への `![[id]]`）は Variant 1 改の対象外で、現行どおり箱型（上キャップ30px・言語ラベル・コピー＋`⋯`・`code-bg` の本文・下端線なし）を維持する。タイトルは出さない。
+- **Interpreter** は静かな箱型のキャップと本体を維持する（§5.5）。**未解決の非 Interpreter 埋め込み**は Option C（キャップなし36pxの1行、`surface`・角丸8px、`LINK_OFF`＋対象名＋`⋯`、警告色/警告アイコン/開くアイコン/枠線なし）、**添付画像**はインライン画像（§5.4）を維持する。
+- ラベルは snippet の形式・言語のみ（`ledger` など）。ページ埋め込みにはラベルを出さない。
 - 中身は参照先の `ContentId` に直接バインドし、ホストの本文を変えない（D-19）。
-- **深さ**: 2まで編集可、3は読み取り専用（本文は展開するが、ほかの解決済み埋め込みと同じ折りたたみシェブロンを持つ）、**4以上は警告を出さず通常のリンクへフォールバック**する（埋め込み由来が分かる控えめなアイコンだけを添える）。
 - 参照が解決できない場合は削除と断定せず、キャップなしの淡い1行に `unlink` アイコンと対象名だけを静かに示す（メニューは右端）。
 
-実装メモ（2026-12-22）:
+実装メモ（2026-12-24、Variant 1 改）:
 
-- 解決済み埋め込みの `⋯` は「ページで開く」「リンク解除」の2項目（「編集」は置かない）。その場編集は本文のクリック／フォーカスで始め、`Esc` でホストへ戻る。Interpreter のメニューは「参照をコピー」を維持したまま「リンク解除」を追加する。未解決の非 Interpreter 埋め込みの既存メニューにも「リンク解除」を追加する。
-- 「リンク解除」は上キャップの `⋯` から行い、Android（[android-design.md](android-design.md) §10）と同じ単純解除にする（[記録](../../records/2026-12-22-folio-desktop-unlink.md)）。ページ埋め込みは行頭の空白を保ち最初の `!` だけを外して `[[...]]` に戻し（target/label/fragment 保持）、`!` フェンス・`!{{ }}` クエリ・Interpreter はその行（複数行フェンスはブロック全体）を改行ごと削除する。解除は編集欄の1回の undo 可能な編集で、ホスト本文は dirty になり自動保存に乗る。ネスト埋め込みは編集対象バッファを編集しホストは変えない。範囲が変わっていた／見つからない場合は何もしない。要件 §5.3 は単純解除に合わせて更新済みで、2択確認ダイアログ（本文を残して独立した Content にする／参照だけを外す）は将来の検討とする（独立 Content 作成・本文参照置換の意味論が未決のため）。
-- コードブロック・表・埋め込み（キャップ/本文）・Interpreter・未解決埋め込みの角丸は 10px に統一する。埋め込み・Interpreter の下端の独立した 1px 閉じ線は廃止し、本文コンテナ自身の下端 1px `hairline-strong` ボーダーに統合した（角丸 10px に沿って閉じる。snippet は下端線なしを維持）。表は外枠 1px `hairline`、列間縦罫線 1px `hairline`、ヘッダ行のみ `surface-raised`、本文行は背景なし。
-- snippet の埋め込みはキャップ高さ 30・`code-bg` の本文・タイトルなし・言語ラベル（`text-muted`、等幅 11px）・右にコピーと `⋯`（開くボタンなし）で、下端の閉じ線を出さない。本文は行番号付きで、プレビューは複数桁対応の右揃え、編集時は gutter を出す。
-- 編集可能な埋め込み（表セルを含む子孫）にフォーカスすると、上キャップの背景を `accent-quiet` に変えるだけにする（全周の枠線・`Esc` キーチップ・完了チェックは出さない）。キャップの `⋯` メニューは「ページで開く」「リンク解除」の2項目。解決済み埋め込みは深さ3でも折りたたみシェブロンを出して畳め、折りたたみ時は上キャップの下角も `rounded(10px)` にして4隅を同じ角丸にする（展開時は上2隅のみで本文の下端ボーダーが角丸10pxに沿う）。折りたたみ切替は即時（アニメーションなし）。キャップ左の折りたたみシェブロンの背景は開閉状態で変えず、通常は透明・ホバー時のみ `surface-hover` の角丸6px（クリック直後のホバーも同じ規則）。
+- 解決済みページ埋め込みは `editor_proof.rs` の `page_embed_block_view` / `page_embed_cap` / `page_embed_body_view` で描く。snippet・query・未解決・Interpreter・添付は従来の経路をそのまま通す。
+- ブラケットは深さ1/2/3の展開中だけ、`EMBED_BRACKET`（0.7）で描く。深さは `folio.rs` の `breakout` と同じシグナルを `EditorOptions.bracket_margin` として渡し、`< EMBED_BRACKET_GUTTER`（24px）なら狭い窓と判定する。狭い窓では深さ1の埋め込みフレームに `padding-left: 24px` を取り、ブラケットを 0/8/16px に置く。通常幅は `-24/-16/-8px` に置く。埋め込み先エディタにも同じ `bracket_margin` を渡すので、入れ子のブラケットは親の本文コンテンツ座標から同じ規則で決まる。
+- フォーカスは `CellFocus` が各埋め込みの `direct_focus` を更新する。`direct_focus` はその埋め込みのエディタホスト自身または登録済みの表セルにフォーカスがあるときだけ真で、入れ子のエディタにフォーカスが移ったときは偽になる。これにより深さ2を編集しても深さ1のブラケットは `text-faint` のままになる。キャップの背景はフォーカスで変えない。ブラケットを `accent` にするのは `EMBED_BRACKET_FOCUS`（0.9）だけ。
+- キャップは高さ40px（`EMBED_CAP_HEIGHT`）／深さ3は36px（`EMBED_CAP_HEIGHT_READ_ONLY`）、タイトルは `TYPE_EMBED_TITLE`（14px SemiBold）、本文は `TYPE_EMBED_BODY`（14px）・`LINE_EMBED_BODY`（1.65）。本文フレームは上8px・下12px、中央カラムの左右フル幅。編集可能な埋め込みの本文エディタも `body_size=14` / `body_line_height=1.65` で描き、行内コントロールのメトリクスも同じ値から導く。
+- メニューは解決済みページ埋め込みの深さ1/2だけ。深さ3とフラグメントは開くボタンのみ。メニュー項目は「ページで開く」「リンク解除」の2項目で、`ELEVATED` 面＋1px `HAIRLINE` 枠＋角丸8px。項目は高さ28px・左右10px。snippet のメニューは「ページで開く」を出さずコピー＋`⋯`（リンク解除は `![[id]]` のときのみ）。
+- 折りたたみは即時（アニメーションなし）。折りたたみ時はブラケットを隠し、本文を出さず、キャップだけを残す。シェブロンのホバー背景は開閉状態で変わらない。
+- 「リンク解除」は上キャップの `⋯` から行い、Android（[android-design.md](android-design.md) §10）と同じ単純解除にする（[記録](../../records/2026-12-22-folio-desktop-unlink.md)）。ページ埋め込み（`![[id]]`）は行頭の空白を保ち最初の `!` だけを外して `[[...]]` に戻す（target/label/fragment を保持）。`!` フェンス、snippet の `![[id]]`、`!{{ }}` クエリ、Interpreter はその行（複数行フェンスはブロック全体）を改行ごと削除し、前後に余分な空行を残さない。範囲は `wiki-core::embed_removal_range`（ページ埋め込みは GUI 側で `!` を1文字外す）で求め、その編集欄の `EditorRef::replace` で1回の undo 可能な編集にする。ホスト本文は dirty になり通常の自動保存に乗る。ネスト埋め込みは編集対象バッファを編集しホストは不変。解除後は既存 prefetch が `direct_embeds` を更新し未使用バッファを解放する。範囲が変わっていた／見つからない場合は何もしない。解決済み Interpreter は「参照をコピー」を残したまま「リンク解除」を追加、未解決 Interpreter・未接続／エラー行はメニューなしのまま。要件 §5.3 は単純解除の現決定に合わせて更新済みで、2択確認ダイアログ（本文を残して独立した Content にするか、参照だけを外すか）は将来の検討とする。Android 実装が `!` 外し／行削除のみであり、独立 Content の作成・本文参照置換の意味論が未決のため。
+- snippet の埋め込みは上キャップ高さ30・`code-bg` の本文・タイトルなし・言語ラベル（`text-muted`、等幅 11px）・右にコピーと `⋯`（開くボタンなし）で、下端の閉じ線を出さない。本文は行番号付きで、プレビューは複数桁対応の右揃え、編集時は gutter を出す。
 - 未解決の非 Interpreter 埋め込みは **Option C**（キャップなしの高さ36px・1行、`surface` 面・角丸8px、左12px/右8px）。左に `LINK_OFF` 14px `text-faint` と対象名（13px `text-muted`、空なら出さない）、右に28pxの `⋯` ボタン（14px `text-faint`）を置く。警告色・警告アイコン・開くアイコン・枠線・下端の閉じ線は出さない。メニューは「参照をコピー」と、解除可能なら「リンク解除」。
-- 残制限: リンク解除は単純解除のみで、2択確認ダイアログ（本文を残して独立 Content にする／参照だけを外す）は無い。フラグメント付き埋め込み・深さ3はメニューを出さないため解除不可。深さ4以上のリンクフォールバックにもメニューなし。読み取り専用プレビュー内のネスト埋め込みは解除メニューなし。未解決 Interpreter・未接続／エラーは解除不可（再実行のみ）。フォーカス時の `Ctrl+E` キーヒントは、キー処理を配線しないヒントは誤誘導になるため表示しない。snippet プレビューのシンタックスハイライトは無い。入れ子のキャップ高さは 40px のまま。箇条書きガター/折りたたみ・タスクリスト・インデントガイドは実装済み（残制限は §5.1 の実装メモ）。
-- モック間の不整合: `embed.elyx` の本文色は `surface`、`editor.elyx` と design は `code-bg` で、design の `code-bg` を正とした。
+- 深さ1–2のページ埋め込みと snippet 埋め込みは、本文を参照先 `ContentId` の `DocumentBuffer` に直接バインドしてその場で編集する。ホストの本文は dirty にならず、タブと埋め込みは同じ `DocumentBuffer` を共有する。上キャップの折りたたみ・ページで開く・メニューは維持し、`Esc` で親エディタへ戻る。保存に失敗した埋め込み先は埋め込み内に「保存できません」、競合は埋め込み内に既存の通知文言と「読み直す」「この端末の下書きで上書き」を出す。終了時と `Ctrl+S` はタブから到達可能な編集可能な埋め込み先も flush する。
+- フラグメント付き埋め込みは編集不可の読み取り専用、自己・循環埋め込みも編集不可。バッファはタブからの到達可能性で解放し、循環していても参照が0になれば解放する。前読み（prefetch）は深さと予算をツリー全体で共有する。
+- 埋め込み先は `WikiSource` から深さ3まで前読みした `ContentId` ごとのキャッシュを resolver が読む。ホストの本文は書き換えず、decorate は RPC を呼ばない。参照先の版が変わると（外部更新・アプリ内保存）再解決し、削除された参照先を除く。一覧の refresh でタイトルだけの参照先も再解決する。深さ3・フラグメント・循環のプレビューは同じバッファの編集を即時反映する。1回の前読みで読む件数は `MAX_PREFETCH_FETCHES` で抑える。埋め込み出現のキャッシュキーは `block.start` ではなく `ordinal:embed_cache_key` を使い、無効な `EmbedView` を剪定する。埋め込み先の一時読込失敗は rev=None でキャッシュし、status 復帰／refresh で再試行する。`prefetch_one` の clone は借用にした（summaries Vec の clone は残る）。
+- 残制限: リンク解除は単純解除のみで、2択確認ダイアログ（本文を残して独立 Content にする／参照だけを外す）は無い。フラグメント付き埋め込み・深さ3はメニューを出さないため解除不可。深さ4以上のリンクフォールバックにもメニューなし。読み取り専用プレビュー内のネスト埋め込みは解除メニューなし。未解決 Interpreter・未接続／エラーは解除不可（再実行のみ）。フォーカス時の `Ctrl+E` キーヒントは、キー処理を配線しないヒントは誤誘導になるため表示しない。snippet プレビューのシンタックスハイライトは無い。入れ子のキャップ高さは 40px（深さ3は36px）。また、入れ子のキャップ内のメニューボタンをクリックするとフォーカスがその祖先エディタへ移り、その階層のブラケットが `accent` になることがある（メニュー表示中の一時状態）。
+- モック: 正本 `mockups/folio-desktop/screens/embed.elyx` は通常幅・狭い窓・フォーカス・折りたたみ・深さ2/3/4・メニュー・snippet・未解決を含む。旧ネスト下書き `drafts/nested-embed-variant1-revised.elyx` は実装後に削除した。
 
 ### 5.4 添付
 
@@ -144,21 +159,23 @@
 
 実装メモ（2026-12-22）:
 
-- 解決先が `kind=attachment` の `![[id:<hex>]]` を、キャップ・閉じ線なしのインライン画像として描く（`ImageSource::Bytes`、基本はカラム幅、幅広のみブレイクアウト、`aspect_ratio` は属性 `width` / `height` から）。クリックで全画面ライトボックス（スクリム `SCRIM_LIGHTBOX`（alpha ≈0.99、背面の画像が透けない濃さ）・画像・ファイル名・閉じる。閉じるボタンは右上から `right:24 / top:40` に置き接続ステータスドットと離す。Esc／スクリム／閉じるボタンのみで閉じ、画像・ファイル名クリックでは閉じない。閉じるとフォーカス復帰）。平常時はファイル名を出さず、ホバー時のみ画像内側左下に出す。原本未到着は Option B の48px一行（`surface-raised`、画像アイコン15px `text-muted`・等幅ファイル名13px `text-muted`、右に「同期待ち」12px `text-faint`・再読み込み28px/15px `text-muted`）を出し、再試行できる。
+- 解決先が `kind=attachment` の `![[id:<hex>]]` を、キャップ・閉じ線なしのインライン画像として描く（`ImageSource::Bytes`、基本はカラム幅、幅広のみブレイクアウト、`aspect_ratio` は属性 `width` / `height` から）。クリックで全画面ライトボックス（スクリム `SCRIM_LIGHTBOX`（alpha ≈0.99、背面の画像が透けない濃さ）・画像・ファイル名・閉じる。閉じるボタンは右上から `right:24 / top:40` に置き接続ステータスドットと離す。Esc／スクリム／閉じるボタンのみで閉じ、画像・ファイル名クリックでは閉じない。閉じるとフォーカス復帰）。平常時はファイル名を出さず、ホバー時のみ画像内側左下に出す。原本未到着は Option B の48px一行（`surface-raised`、画像アイコン15px `text-muted`・等幅ファイル名13px `text-muted`、右に「同期待ち」12px `text-muted`・再読み込み28px/15px `text-muted`）を出し、再試行できる。
 - 原本が到着して pending 行が画像へ差し替わるときのレイアウトシフト対策として、`BufferView` の文書スクロール `NodeRef` を `EditorOptions.scroll` で埋め込みまで渡す。pending 行を表示していた occurrence path を `FolioState.pending_attachments` に記録し、その path の解決画像が初めてレイアウトされたとき、画像コンテナの `on_resized` で高さ増分 `new_height - 48px` を求める。画像上端がビューポート上端より上（`offset_in(scroll).y < scroll_offset().y`）なら `scroll_to(y + delta)` を一度だけ行い、画像より下の内容の見た目位置を保つ。画像上端が画面内にある・スクロールしないページでは何もしない。
 - ファイルのドラッグ＆ドロップで `attachment_put` し、ドロップ位置に `![[id:<hex>]]` を1回の undo 可能な編集で挿入する（行中なら前後に改行を補ってブロック化）。10 MiB 超は metadata で先に判定し、失敗はトップバーに短いエラーを出す。添付は編集バッファ化しない。
 - 幅広画像は intrinsic width が 800px を超えるとき最大 80px/側までブレイクアウトし、狭い窓では縮小する。
 - 添付キャッシュは `(ContentId, hash)` キーで LRU 上限8件にし、`resolve_embed` で bytes の SHA-256 と `attachment.binding` を検証する。
-- 残制限: `Ctrl+V` の画像貼り付けは AntiWebUI に画像 clipboard API が無く不可。生 `image/*` MIME のドロップは未配線（`text/uri-list` のファイルパスのみ）。SVG の `width` / `height` なし。node backend の添付未対応。GUI の添付キャッシュはメモリのみ。カードのサムネイルは、サーバの `Summary.thumbnail`（ページが最初に埋め込む attachment の Content ID）があるとき**画像プレースホルダのスロット**を出すだけで、実画像は表示しない（画像パイプライン未実装）。ドロップ中オーバーレイ「離すと挿入」は AntiWebUI に外部ドラッグ中の状態通知が無いため未実装。ライトボックスの Esc キーチップなし。スクリム濃度はモックと差がある（ライトボックスは `SCRIM_LIGHTBOX` でほぼ不透明）。カードのフェードは `home.elyx` と `links.elyx` で値が異なるため `links` 側に統一し、2026-12-23 の実UIフィードバックで高さ26px・オーバーフロー時のみ・コンテンツ領域の下端基準に統一した（モック未追随）。
+- 残制限: `Ctrl+V` の画像貼り付けは AntiWebUI に画像 clipboard API が無く不可。生 `image/*` MIME のドロップは未配線（`text/uri-list` のファイルパスのみ）。SVG の `width` / `height` なし。node backend の添付未対応。GUI の添付キャッシュはメモリのみ。カードのサムネイルは、サーバの `Summary.thumbnail`（ページが最初に埋め込む attachment の Content ID）があるとき**画像プレースホルダのスロット**を出すだけで、実画像は表示しない（画像パイプライン未実装）。ドロップ中オーバーレイ「離すと挿入」は AntiWebUI に外部ドラッグ中の状態通知が無いため未実装。ライトボックスの Esc キーチップなし。スクリム濃度はモックと差がある（ライトボックスは `SCRIM_LIGHTBOX` でほぼ不透明）。カードのフェードは `home.elyx` と `links.elyx` で値が異なるため `links` 側に統一し、2026-12-23 の実UIフィードバックで高さ26px・オーバーフロー時のみ・コンテンツ領域の下端基準に統一した（2026-12-24 に両モックも同じ方式へ同期済み）。
 
 ### 5.5 Interpreter（`![provider(...)]`）
 
 - 埋め込みと同系統の**静かな枠**にする。上にプロバイダ名と種別、本体に結果、操作は**再実行とメニューのアイコンのみ**。下端は本文コンテナの下端 1px の `hairline-strong` ボーダー（角丸 10px に沿う）。
+- 本体の本文は `surface` 面に **14px `text-muted`・行高1.6**（JSON は等幅 12.5px・行高1.6）。上10px・下12px・左右16px、下端は 1px `hairline-strong`。
 - エラーと未接続も**強調色を使わず静かに1行**で示し、再実行のアイコンだけを置く。
+- `⋯` メニューは「参照をコピー」と解除可能なら「リンク解除」の2項目。`elevated` 面に1px `hairline` 枠を付ける。
 
-実装メモ（2026-12-22）:
+実装メモ（2026-12-22、2026-12-24 本文・メニュー同期）:
 
-- 上キャップは登録名を最後の `/` で provider 名と種別に分け（スラッシュなしは名前のみ）、`partial` なら小さく「一部」を添える。折りたたみは持たない。本体は `display` を角丸 10px の面に出し、下端は本文コンテナ下端の 1px `hairline-strong` ボーダー、`text/markdown` もリッチ描画せずプレーンテキストにする。
+- 上キャップは登録名を最後の `/` で provider 名と種別に分け（スラッシュなしは名前のみ）、`partial` なら小さく「一部」を添える。折りたたみは持たない。本体は `display` を角丸 10px の面に出し、下端は本文コンテナ下端の 1px `hairline-strong` ボーダー、本文は `interpreter_body_view` が 14px（JSON は等幅12.5px）・行高 `LINE_EMBED`（1.6）・`text-muted` で描く。`text/markdown` もリッチ描画せずプレーンテキストにする。メニューポップアップは `ELEVATED` 面＋1px `HAIRLINE` 枠＋角丸8px、項目は高さ28px・左右10px・12.5px `text`。
 - エラーは日本語見出し「実行できませんでした」に code と message を控えめに添え、未接続は「未接続」。どちらも再実行だけを置き、詳細は stderr に出す。
 - 深さ4以上はクリック不可のプレーンテキスト（`LINK_OFF` アイコンと `provider(args)`）。未解決の間は provider 分割表示と「参照不可」の専用プレースホルダを出す。
 - 埋め込み出現のキャッシュキーは `block.start` ではなく `ordinal:embed_cache_key` を使い、無効な `EmbedView` を剪定する。埋め込み先の一時読込失敗は rev=None でキャッシュし、status 復帰／refresh で再試行する。`refresh_buffer_meta` の失敗時は status を同期する。`prefetch_one` の clone は借用にした（summaries Vec の clone は残る）。
@@ -238,7 +255,7 @@
 | `code-bg` | `oklch(19.5% 0.009 282)` | `#141419` | コード・埋め込みの本体 |
 | `surface` | `oklch(21.5% 0.011 282)` | `#18191F` | カード・表 |
 | `surface-raised` | `oklch(24.5% 0.014 282)` | `#1F2027` | チップ・アイコンボタン・ヘッダー |
-| `elevated` | `oklch(24.5% 0.014 282)` | `#1F2027` | パレット・ダイアログ・ポップオーバー |
+| `elevated` | `oklch(26% 0.016 282)` | `#23232C` | パレット・ダイアログ・ポップオーバー（`surface-raised` より一段明るく、重なる面の境界を保つ） |
 | `surface-hover` | `oklch(28.5% 0.020 282)` | `#282934` | ホバー・選択行 |
 | `selection` | `oklch(34% 0.040 282)` | `#34354C` | テキスト選択の面 |
 | `hairline` | `oklch(27% 0.010 282)` | `#25262B` | 区切り線 |
@@ -265,7 +282,7 @@
 ### 10.3 階層の作り方
 
 - 主役（タイトル・見出し）は `colors.text` ＋ SemiBold。補足（抜粋）は `colors.text-muted` で一段小さく。三次情報は `colors.text-faint`。
-- **枠線で囲わない**。面の明度差（`bg` → `surface` → `surface-raised`）と余白で分ける。境界が要る場所だけ `hairline` を 1px。
+- **枠線で囲わない**。面の明度差（`bg` → `surface` → `surface-raised` → `elevated` → `surface-hover`）と余白で分ける。境界が要る場所だけ `hairline` を 1px（ポップアップメニューは `elevated` 面に 1px `hairline` 枠を付けて背後の面と分ける）。
 - 余白のリズム: セクション間は広く（24〜32px）、要素内は狭く（6〜10px）。
 - 件数・バッジ・内部用語を画面に出さない。操作はアイコンにし、**ヒットエリアは 28px 以上**（見た目は 14〜17px）。
 
@@ -273,13 +290,13 @@
 
 - 同梱フォントの実ロード確認（2026-12-24）: `WIKI_SANS_FONT` は IBM Plex Sans JP Regular（4,234,536B, weight 400）、`WIKI_SANS_SEMIBOLD_FONT` は SemiBold（4,378,004B, weight 600）で、どちらも family "IBM Plex Sans JP" に2フェイスとして登録される。`shape_glyphs` で NORMAL は Regular、SEMIBOLD は SemiBold の blob に解決し、日本語・英数字とも同一 blob でフォールバックなし、合成 bold もない。`WIKI_MONO_FONT` は Monaspace Argon Regular（354,716B, 1フェイス）で `mono()` は "Monaspace Argon" を返し、コード・等幅の shape は同 blob。Bold(700) は同梱しない（現状 BOLD 指定なし）。`display()` の Noto Serif CJK JP は旧シェル専用で Folio では未使用（システム依存）。`build.rs` の同梱は `WIKI_*` が設定されたビルドのみで、未設定では空になる。
 - 新シェルのコードブロックは `highlight::line` と `SYNTAX_*` トークン（`syntax-key` / `syntax-string` / `syntax-number` / `syntax-comment`）で着色する。対応言語（ledger/rust/json）のみで、それ以外はプレーン表示。
-- スクリムは `folio_theme` の定数 `SCRIM` / `SCRIM_SOFT` / `SCRIM_FAINT` / `SCRIM_POPOVER` / `SCRIM_LIGHTBOX` に統一した。モーダルごとに使い分ける。パレット/カレンダーのスクリムは全画面のまま（モックは top 42px から）で、背面の top bar を操作させないための例外。
+- スクリムは `folio_theme` の定数 `SCRIM` / `SCRIM_SOFT` / `SCRIM_FAINT` / `SCRIM_POPOVER` / `SCRIM_LIGHTBOX` に統一し、`theme()` の `scrim` / `focus_ring` / `field_focus_ring` / `text_selection` / `scrollbar` も同ファイルの `SCRIM_THEME` / `FOCUS_RING` / `FIELD_FOCUS_RING` / `TEXT_SELECTION_SOFT` / `SCROLLBAR` へ切り出した。モーダルごとに使い分ける。パレット/カレンダーのスクリムは全画面のまま（モックは top 42px から）で、背面の top bar を操作させないための例外。
 - 半透明・選択面の色は定数を使い、モックとの差は記録に残す。SemiBold は上記の同梱フォントで描画する。
 
 モック間の不整合の正本判断（2026-12-22）:
 
-- 埋め込み本文色: `embed.elyx` は `surface`、`editor.elyx` と design は `code-bg`。design の `code-bg` を正とした。
-- カードのフェード: `home.elyx` と `links.elyx` で値が異なるため `links` 側に統一した。2026-12-23 の実UIフィードバックで、全カード共通に高さ 26px・実際のオーバーフロー時のみ・コンテンツ領域の下端（カード下端-18px）に接する方式へ統一し、モックは未追随。
+- 埋め込み本文色: ページ埋め込みは Variant 1 改で背景なし、snippet は `code-bg`。旧 `embed.elyx` の `surface` と design の `code-bg` の不一致は、2026-12-24 のモック同期で解消した。
+- カードのフェード: 2026-12-23 の実UIフィードバックで、全カード共通に高さ 26px・実際のオーバーフロー時のみ・コンテンツ領域の下端（カード下端-18px）に接する方式へ統一した。2026-12-24 に `home.elyx` / `links.elyx` を同じ 26px・下端基準・同じグラデーションへ同期した。
 - 日付オーバーレイ色: `editor.elyx` は `surface` 系、`calendar.elyx` は `surface-raised` 系。閉じている間 `surface` / `text-faint` / `text-muted`、カレンダーを開いている間 `surface-raised` / `accent` / `text` と開閉で切り替える。
 - 同名リンクのチェック文言: モックは「常に」、design は「今後もこのページを開く」。design を正とした。
 - パレット/カレンダーのスクリムは、モーダル中に背面の top bar を操作させない安全上の理由で全画面のまま（モックは top 42px から）。スクリム濃度もモックと差がある。
@@ -316,36 +333,36 @@ elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tm
 | `screens/palette.elyx` | `Ctrl+K`（検索・空入力・完全一致あり／なし・設定・見出しジャンプ） |
 | `screens/calendar.elyx` | 日付オーバーレイのカレンダー |
 | `screens/links.elyx` | 本文下のリンク・2-hop 領域 |
-| `screens/embed.elyx` | 埋め込みの各状態（通常・メニュー・折りたたみ・フォーカス・深さ2〜4・snippet・参照不可） |
+| `screens/embed.elyx` | 埋め込みの各状態（Variant 1 改: 通常幅・狭い窓・フォーカス・メニュー・折りたたみ・深さ2/3/4・snippet・参照不可） |
 | `screens/attachments.elyx` | 添付（インライン・ブレイクアウト・拡大・ドロップ・未到着） |
-| `screens/interpreter.elyx` | Interpreter の結果・エラー・未接続 |
+| `screens/interpreter.elyx` | Interpreter の結果・メニュー・エラー・未接続 |
 | `screens/inspector.elyx` | `Ctrl+I` のポップアップ |
 | `screens/dialogs.elyx` | 同名リンクの選択・削除の確認 |
 | `screens/selection.elyx` | auto-surround の before/after |
 | `assets/icons/*.svg` | アイコン（`asset` の `fill` で着色する） |
 
-### 2026-12-23 実UIフィードバックによるモック未追随差分
+### 2026-12-23 実UIフィードバックによるモック同期（2026-12-24 完了）
 
-2026-12-23 の実UIスクリーンショット評価で、モック（`mockups/folio-desktop`）より今回のフィードバックを優先した仕様変更を入れた（コミット eceacb3）。モックは未更新で、次回モック更新時に追随が必要。
+2026-12-23 の実UIスクリーンショット評価で入れた仕様変更を、2026-12-24 に正本モックへ反映した。
 
-- 表: 角丸 10px・外枠 1px `hairline`・列間縦罫線 1px `hairline`、ヘッダ行のみ `surface-raised`、本文行は背景なし（旧: ヘッダのみ面で本文に縦罫なし、角丸 6px）。
-- カード: 全カードを4辺 18px padding のコンテンツ領域に統一し、抜粋を flex で満たしてオーバーフロー時のみ下端 26px フェード。80文字ハードカット＋「…」を廃止（パレット検索行のみ表示側で72文字 truncate）。画像帯は基本 88px（全幅）、不足時のみ最小 48px まで縮む。
-- カード間: 同一グループ内は縦横 16px（旧行間 12px）、由来の境界は 32px。ホーム/リンクの下に 120px のボトムスペース（日付オーバーレイ回避）。
-- ブロック: コード・表・埋め込み・Interpreter・未解決埋め込みの角丸を 10px に統一し、埋め込み/Interpreter の下端の独立した閉じ線を本文コンテナ下端の 1px `hairline-strong` ボーダーに統合（snippet は下端線なし）。
-- インデントガイド: x を親マーカーの5pxドット中心に合わせる（2バイト=1レベル、`x = depth * 33 + 9`）。実線・破線とも同じ列。
-- 2-hop アンカー: 左アクセントを子 div からカード自身の左 3px ボーダーに変え、角丸 12px でクリップ。
+- 表（`editor.elyx`）: 角丸 10px・外枠 1px `hairline`・列間縦罫線 1px `hairline`、ヘッダ行 `surface-raised`、本文行は背景なし。フォーカス中のセルは既存のアクセント枠を残す。
+- カード（`home.elyx` / `links.elyx`）: 4辺 18px padding、テキストカードの本文を下端まで満たし、はみ出すカードだけ下端 26px をフェード（0%/35%/100% のグラデーション）。画像帯は全幅 88px（不足時に縮小）。
+- カード間: `home.elyx` の行間を 16px、`links.elyx` はグループ内 16px・由来境界 32px。モックは固定高フレームのため、ボトム 120px はスクロール外として描画されない（実装側で確保）。
+- ブロック（`editor.elyx` / `embed.elyx` / `interpreter.elyx`）: コード・表・埋め込み・Interpreter の角丸 10px、未解決の非 Interpreter のみ 8px。ページ埋め込みと Interpreter は独立した下端線をやめ、本文コンテナ下端の 1px `hairline-strong` ボーダーへ統合（snippet は下端線なし）。
+- インデントガイド（`editor.elyx`）: 親マーカーの 5px ドット中心（x=37、2px 実線）に合わせた。
+- 2-hop アンカー（`links.elyx`）: 子ガイドをやめ、カード自身の左 3px `accent` ボーダー＋角丸 12px クリップにした。
 
 ### 2026-12-24 実UIフィードバック第2弾による変更・確認
 
-2026-12-24 の実UIフィードバックを受けた変更と実装確認。モックは未追随で、次回モック更新時に反映が必要。
+2026-12-24 の実UIフィードバックを受けた変更と、正本モックへの反映状況。多くは上記の同期と下記の Variant 1 改で反映済みで、一部は未追随として残る。
 
-- 埋め込み: 折りたたみ時は上キャップの下2隅も角丸10pxにして4隅を揃える。フォーカス時はキャップ背景を `accent-quiet` にするだけ（全周枠・`Esc` チップ・完了チェックを廃止）。深さ3も折りたたみシェブロンを出し、折りたためる。`⋯` メニューは解決済み埋め込みで「ページで開く」「リンク解除」の2項目に統一（「編集」項目を廃止）。折りたたみは即時切替（アニメーションなし）。
-- タブバー: 左上の戻る/進むアイコンのコントラストを上げる（有効=`text`、無効=`text-muted`）。
-- パレット: 入力欄と候補の間に1px `hairline-strong` の区切り。選択行は枠線なしで `surface-hover` の面のみ。見出しジャンプの入力左アイコンを `#` にし、候補行に `H1`/`H2`… のレベル表示と 28px の入れ子インデントを添える。
-- カレンダー: ヘッダを `‹` / 月ラベル（最小112px・中央寄せ）/ `›` のバランスにし、右上の復帰ボタンは時計アイコンではなくテキスト「今日」。今日のセルは数字の行高を 1.0・ドットとの間隔 3px にして下端の詰まりを解消。週数はその月に必要な 5/6 行だけを描き、パネル高も 316px/362px に伸縮する。5週の月に6行目を出さない。
-- ダイアログ/ライトボックス: 同名リンク選択は選択行の `accent` 枠を外して面の明度差（`surface-hover`、非選択は `surface`、hover は `surface-raised`）に。削除確認のキャンセルは枠線をやめ `surface` 面に。ライトボックスの閉じるボタンを `right:24 / top:40` へ移し、スクリムを `SCRIM_LIGHTBOX`（alpha ≈0.99）にして背面画像の透けを抑える。
-- インスペクタ: 更新/作成はアイコンをやめテキストのみ。`user.*` は read-only の素の行（箱なし）。日時は `PageInfo.created_at`/`updated_at`（UTCマイクロ秒）をローカル `YYYY-MM-DD HH:MM` に統一し、旧データは日付/ラベル文字列へフォールバック。wiki-server `Content.created_at` を追加し、`PageInfo` に両 timestamp を追加。
-- 確認: フォントは IBM Plex Sans JP Regular/SemiBold と Monaspace Argon Regular が同梱実ファイルから解決し、フォールバック・合成 bold なし。raw ソースペインは `--line-look-proof` の撮影用ハーネスのみで本番シェルには出ない。埋め込みの折りたたみにアニメーションは無い。長文カードのフェードは既存のオーバーフロー時のみ・下端26pxで自然に収まることを確認。C の叩き台は `drafts/` に置いた（未解決の non-Interpreter は Option C、pending 添付は Option B を採用。ネスト埋め込みは字下げなし・背景なしで左 `[` ブラケットだけを示す Variant 1 改を `drafts/nested-embed-variant1-revised.elyx`、カレンダーの今日/選択/ドット分離3案を `drafts/calendar-today-indicators.elyx` に置き、未実装の叩き台として残す）。
+- 埋め込み: 正本 `embed.elyx` を Variant 1 改へ更新した（§5.3。通常幅・狭い窓・フォーカス・折りたたみ・深さ2/3/4・メニュー・snippet・未解決）。フォーカスはキャップ背景ではなくその階層のブラケット色で示し、深さ3は折りたたみ可・開くのみ・メニューなし。`⋯` メニューは「ページで開く」「リンク解除」の2項目。旧「キャップ背景 `accent-quiet`」は廃止。
+- タブバー: 戻る/進むのコントラスト（有効=`text`、無効=`text-muted`）はモック未反映のまま残す。
+- パレット: 反映済み（入力欄と候補の間の 1px `hairline-strong`、選択行は枠線なしで `surface-hover`、見出しジャンプの左 `#` アイコン・`H1`/`H2`/`H3` ラベル・28px の入れ子インデント、検索時のみの「ホーム」コマンド状態 `paletteHome`）。
+- カレンダー: 案Dとして実装し `calendar.elyx` を更新済み（下記）。
+- ダイアログ/ライトボックス: 同名リンク選択はアクセント枠を外し、選択=`surface-hover`・hover=`surface-raised`・非選択=`surface` の3例にした。削除確認キャンセルは `surface` 面にした。ライトボックスの閉じるボタン位置とスクリム濃度は `attachments.elyx` では未反映のまま残す。
+- インスペクタ: `user.*` は read-only の素の行（箱なし）、フッターはテキストのみの `更新 YYYY-MM-DD HH:MM` / `作成 YYYY-MM-DD HH:MM`。パネル padding は 20px。
+- 確認: フォントは IBM Plex Sans JP Regular/SemiBold と Monaspace Argon Regular が同梱実ファイルから解決し、フォールバック・合成 bold なし。埋め込みの折りたたみにアニメーションは無い。長文カードのフェードはオーバーフロー時のみ・下端 26px。C の叩き台のうち未解決の non-Interpreter は Option C、pending 添付は Option B を採用し反映済み。ネスト埋め込みは Variant 1 改を実装し正本 `embed.elyx` へ反映、旧下書き `drafts/nested-embed-variant1-revised.elyx` は削除した。
 
 ### 2026-12-24 実UIフィードバック第3弾（Lucide移行・カレンダー復帰・pending/未解決の確定）
 
@@ -353,12 +370,27 @@ elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tm
 
 - アイコン: Material Symbols Outlined から **Lucide** へ全面移行。`lucide.ttf` を同梱し、`icon()` の描画方式（`text(symbol.ch)`、専用フォント family、SVG なし）は維持。現在45グリフを `apps/wiki-gui/src/icons.rs` に集約。ライセンスは ISC（`assets/lucide-LICENSE.txt`）。wiki-gui の `anti-webui-symbols-outlined` 依存を削除。将来アイコン追加時も同じ TTF のコードポイントを `icons.rs` に足す。
 - カレンダーの「今日に戻る」: テキスト「今日」を廃止し、`LocateFixed` アイコンの28pxボタンに戻す。**今月表示中は非表示**にし、前月/翌月へ移動したときだけ右上に出す。押すと今月へ戻り再び非表示になる。ヘッダの `‹ 月 ›` バランスと週数可変（5/6行、316/362px）は維持。
-- カレンダーの日付ドット: 非選択・非今日の日では「タイトルが ISO 日付（`YYYY-MM-DD`）と一致するページが存在する日」だけ `text-faint` の淡いドットを出す。今日または選択日は、デイリーページの有無にかかわらず `accent` のドットを出し（選択日は `accent-quiet` 背景・`accent` 数字・SemiBold も付く）、今日/選択の目印を兼ねる。月移動（前月/翌月）は対象月1日を選択にし、開き直しは今日へ戻す。
+- カレンダーの日付ドット: ドットは厳密に「タイトルが ISO 日付（`YYYY-MM-DD`）と一致するページが存在する日」専用とし、今日・選択中でもノートの有無だけで判定する（`text-faint` 4px）。今日/選択の目印は別の軸で表す（今日=`accent` 文字＋SemiBold＋1px `accent` アウトライン、選択=`surface-hover` 面＋`text`（Regular）、今日かつ選択中は両方）。月移動（前月/翌月）は対象月1日を選択にし、開き直しは今日へ戻す。
 - pending 添付: **Option B**（高さ48pxの一行、上記§5.4）。旧120pxの空箱は廃止。正本モック `attachments.elyx` も更新。
 - 未解決/参照不可の非 Interpreter 埋め込み: **Option C**（キャップなし36pxの1行、`LINK_OFF`＋対象名＋`⋯`、警告色/開くアイコンなし、上記§5.3）。`embed.elyx` も更新。Interpreter の未解決プレースホルダ（「参照不可」）は対象外で従来どおり。
 - pending→画像差し替え時のスクロールアンカー補正（上記§5.4）を実装し、画像上端がビューポート上端より上なら高さ増分をスクロールに加える。画像が画面内なら何もしない。
 - 折りたたみシェブロンの背景は開閉状態で変えず、通常透明・ホバー時のみ `surface-hover`。旧撮影で折りたたみ直後にホバー背景が見えたのは、クリック直後のポインタがボタン上にあったため（撮影ではポインタを外して再確認した）。
-- ネスト埋め込みは当初 C/D を叩き台にしたが、その後 Variant 1 改（字下げなし・背景なし・左 `[` ブラケット）へ更新した（`mockups/folio-desktop/drafts/nested-embed-variant1-revised.elyx`、未実装）。
+- ネスト埋め込みは当初 C/D を叩き台にしたが、Variant 1 改（字下げなし・背景なし・左 `[` ブラケット）を 2026-12-24 に実装・正本化した。旧下書きは削除済み。
+
+### 2026-12-24 ネスト埋め込み Variant 1 改とモック同期
+
+- 解決済みページ埋め込み（深さ1〜3）を Variant 1 改で実装した（§5.3）。`editor_proof.rs` の `page_embed_block_view` / `page_embed_cap` / `page_embed_body_view`、`EditorOptions` の `bracket_margin` / `direct_focus` / `body_size` / `body_line_height`、`CellFocus` の直接フォーカス、`folio_theme.rs` の `TYPE_EMBED_TITLE=14`・`TYPE_EMBED_BODY=14`・`LINE_EMBED_BODY=1.65`・`EMBED_*` 定数・`EMBED_BRACKET` / `EMBED_BRACKET_FOCUS` を追加した。snippet・Interpreter・未解決・添付は現行の表示を維持する。
+- 正本モックを同期した: `tokens/type.elyx` に不足していた文字サイズ（caption/detail/micro/card-title/card-excerpt/embed-title/embed-body/inline-code/code-editor）を追加、`screens/embed.elyx` を Variant 1 改の全状態へ更新（通常幅・狭い窓・フォーカス・折りたたみ・深さ2/3/4・メニュー・snippet・未解決）、`screens/editor.elyx` の表・埋め込み・インデントガイド、`screens/home.elyx` / `links.elyx` のカード間・フェード・アンカー、`screens/palette.elyx` の区切り・見出しジャンプ・ホームコマンド、`screens/inspector.elyx` の read-only 行と日時、`screens/dialogs.elyx` の面選択とキャンセル、`screens/interpreter.elyx` の本文14px化とメニューを更新した。旧下書き `drafts/nested-embed-variant1-revised.elyx` は削除した。
+- 検証: GUI 346 passed / 1 skipped、server 91 passed（合計 437 passed / 1 skipped）。clippy、fmt、ドキュメントリンク検査、`elyx diagnostics` はエラー0・警告0。
+- 残り（モック未追随）: タブバーの戻る/進むコントラスト、ライトボックスの閉じるボタン位置とスクリム濃度、固定高フレームでは見えないボトム 120px。スクリム濃度は実装とモックの差として残る。
+
+### 2026-12-24 カレンダー案Dの実装と監査修正
+
+- カレンダー: 案Dを採用し、実装・正本モック・design/status を更新した。パネルは `elevated`（新トークン `#23232C`）。今日は未選択時に `accent` 文字＋SemiBold＋1px `accent` アウトライン、選択は `surface-hover` 面＋`text`（Regular）、今日かつ選択中は両方を維持する。ドットはデイリーノートがある日だけの `text-faint` 4px、数字は13px。選択セルの hover は選択面を保ち、非選択セルだけに hover を当てる。5/6週の可変高（316/362px）と `LocateFixed` の条件表示を維持する。
+- トークン: `elevated` を `surface-raised` から分離（`#23232C`、slate は `#1F242C`）し、ポップアップメニュー（埋め込み・Interpreter・未解決埋め込み）に1px `hairline` 枠を付けた。同名リンク選択の非選択 hover は `surface-raised` のまま、パネル `elevated` と明確に分かれる。`theme()` の不透明度付き色は named constant にした。
+- 定数化: 角丸（`RADIUS_PANEL` / `BLOCK_RADIUS` / `RADIUS_CONTROL` / `RADIUS_TILE` / `RADIUS_ICON` / `RADIUS_ACTION` / `RADIUS_ROUND` / `RADIUS_TINY` / `RADIUS_DOT`）、パネル幅・padding、カレンダー寸法、アイコンボタン（`HIT_TARGET` / `ICON_BUTTON` / `BUTTON_HEIGHT` / `LIGHTBOX_CLOSE`）、文字サイズ（`TYPE_*`）と行高（`LINE_*`）を `folio_theme.rs` に集約した。info の padding は 22px から 20px に揃え、pending 添付の角丸は `BLOCK_RADIUS` に統一した。埋め込みメニュー項目・タスクチェックボックス・折りたたみシェブロンは 28px 以上のヒット領域を持つ（見た目と行高は維持）。
+- 掃除: 旧シェル用 `ui::icon_button` を `legacy_icon_button` に改名。未使用の `has_windows` / `info_field` / `CANVAS` を削除し、`fixtures::excerpt` は `text::excerpt_of` を本番側から直接使うようにした。旧シェル本体・旧18アイコン・`anti-webui-code` は維持する。
+- 状態を伝えるテキスト（同期待ち・未接続・参照不可・エラー詳細・競合の項目・空状態）は `text-muted` に上げ、`text-faint` は構文記号・ドット・H1 などの構造プレフィックス・コード行番号に限定した。
 
 ## 13. 参照
 

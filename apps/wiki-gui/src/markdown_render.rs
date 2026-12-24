@@ -442,10 +442,12 @@ pub(super) fn embed(state: &AppState, snippet: &Content) -> Div {
                 ))
                 .child(div().flex_1())
                 .child(
-                    icon_button(icons::CONTENT_COPY, "コードをコピー").on_click(move |event| {
-                        event.stop_propagation();
-                        set_clipboard(ClipboardKind::Clipboard, body.clone());
-                    }),
+                    legacy_icon_button(icons::CONTENT_COPY, "コードをコピー").on_click(
+                        move |event| {
+                            event.stop_propagation();
+                            set_clipboard(ClipboardKind::Clipboard, body.clone());
+                        },
+                    ),
                 ),
         )
         .child(

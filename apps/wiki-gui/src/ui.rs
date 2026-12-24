@@ -75,7 +75,7 @@ pub(super) fn vdiv() -> Div {
     div().w(1.0_f32).h(18.0_f32).mx(4.0_f32).bg(theme().border)
 }
 
-pub(super) fn icon_button(symbol: &'static Symbol, label: &str) -> Div {
+pub(super) fn legacy_icon_button(symbol: &'static Symbol, label: &str) -> Div {
     let target = div()
         .h(30.0_f32)
         .min_w(30.0_f32)

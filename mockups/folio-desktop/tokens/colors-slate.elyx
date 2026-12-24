@@ -11,7 +11,7 @@ export slate-colors = tokens : base.colors {
   code-bg: oklch(19.5%, 0.009, 258deg), // #121519
   surface: oklch(21.5%, 0.011, 258deg), // #161A1F
   surface-raised: oklch(24.5%, 0.014, 258deg), // #1C2127
-  elevated: oklch(24.5%, 0.014, 258deg), // #1C2127
+  elevated: oklch(26%, 0.016, 258deg), // #1F242C
   surface-hover: oklch(28.5%, 0.020, 258deg), // #242B34
   selection: oklch(34%, 0.040, 258deg), // #2B394D テキスト選択の面
   hairline: oklch(27%, 0.010, 258deg), // #23272B

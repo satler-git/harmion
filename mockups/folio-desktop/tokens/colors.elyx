@@ -3,7 +3,7 @@
 // 方針:
 // - 純黒・純白は使わない。
 // - 無彩色にも極わずかな色味を載せ、色相 H を統一して調和させる（既定 H=282 の紫寄り）。
-// - 階層は枠線ではなく L（明度）の段差で作る。canvas < bg < code-bg < surface < surface-raised = elevated < hover。
+// - 階層は枠線ではなく L（明度）の段差で作る。canvas < bg < code-bg < surface < surface-raised < elevated < hover。
 // - 有彩色はリンク・チェック・一致・ガイド・フォーカス・異常時だけに絞る。
 // - 本文・主要 UI は AA 4.5:1 以上（実測: text 14.5 / text-muted 7.3 on bg）。
 //
@@ -19,7 +19,7 @@ export colors = tokens {
   code-bg: oklch(19.5%, 0.009, 282deg), // #141419 コード・埋め込みの本体
   surface: oklch(21.5%, 0.011, 282deg), // #18191F カード・埋め込み・表
   surface-raised: oklch(24.5%, 0.014, 282deg), // #1F2027 チップ・アイコンボタン・ヘッダー
-  elevated: oklch(24.5%, 0.014, 282deg), // #1F2027 パレット・ダイアログ・ポップオーバー
+  elevated: oklch(26%, 0.016, 282deg), // #23232C パレット・ダイアログ・ポップオーバー（surface-raised より一段明るい）
   surface-hover: oklch(28.5%, 0.020, 282deg), // #282934 ホバー・選択行
   selection: oklch(34%, 0.040, 282deg), // #34354C テキスト選択の面（行のホバーより明るくする）
 

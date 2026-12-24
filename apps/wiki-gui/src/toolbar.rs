@@ -49,19 +49,23 @@ pub(super) fn toolbar(state: &AppState) -> Div {
         .items_center()
         .gap(4.0_f32)
         .child(
-            icon_button(icons::VIEW_SIDEBAR, "サイドバー Ctrl+\\").on_click({
+            legacy_icon_button(icons::VIEW_SIDEBAR, "サイドバー Ctrl+\\").on_click({
                 let state = state.clone();
                 move |_| state.sidebar_open.update(|open| *open = !*open)
             }),
         )
-        .child(icon_button(icons::ARROW_BACK, "戻る Ctrl+[").on_click({
-            let state = state.clone();
-            move |_| state.back()
-        }))
-        .child(icon_button(icons::ARROW_FORWARD, "進む Ctrl+]").on_click({
-            let state = state.clone();
-            move |_| state.forward()
-        }))
+        .child(
+            legacy_icon_button(icons::ARROW_BACK, "戻る Ctrl+[").on_click({
+                let state = state.clone();
+                move |_| state.back()
+            }),
+        )
+        .child(
+            legacy_icon_button(icons::ARROW_FORWARD, "進む Ctrl+]").on_click({
+                let state = state.clone();
+                move |_| state.forward()
+            }),
+        )
         .child(vdiv())
         .child(crumbs);
 
@@ -159,15 +163,17 @@ pub(super) fn toolbar(state: &AppState) -> Div {
                         )
                         .child(kbd("Ctrl+E")),
                 )
-                .child(icon_button(icons::INFO, "ページ情報 Ctrl+I").on_click({
-                    let state = state.clone();
-                    move |_| {
-                        state.outline_open.set(false);
-                        state
-                            .inspector_visible
-                            .update(|visible| *visible = !*visible)
-                    }
-                }))
+                .child(
+                    legacy_icon_button(icons::INFO, "ページ情報 Ctrl+I").on_click({
+                        let state = state.clone();
+                        move |_| {
+                            state.outline_open.set(false);
+                            state
+                                .inspector_visible
+                                .update(|visible| *visible = !*visible)
+                        }
+                    }),
+                )
                 .child(show(
                     {
                         let state = state.clone();
@@ -176,7 +182,7 @@ pub(super) fn toolbar(state: &AppState) -> Div {
                     {
                         let state = state.clone();
                         move || {
-                            icon_button(icons::TOC, "目次 Ctrl+3").on_click({
+                            legacy_icon_button(icons::TOC, "目次 Ctrl+3").on_click({
                                 let state = state.clone();
                                 move |_| {
                                     state.inspector_visible.set(false);
@@ -187,10 +193,11 @@ pub(super) fn toolbar(state: &AppState) -> Div {
                     },
                 ))
                 .child(
-                    icon_button(icons::QUESTION_MARK, "キーボードショートカット ?").on_click({
-                        let state = state.clone();
-                        move |_| state.shortcuts.set(true)
-                    }),
+                    legacy_icon_button(icons::QUESTION_MARK, "キーボードショートカット ?")
+                        .on_click({
+                            let state = state.clone();
+                            move |_| state.shortcuts.set(true)
+                        }),
                 ),
         )
 }

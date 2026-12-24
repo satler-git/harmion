@@ -92,17 +92,16 @@ dialogAmbiguous = frame {
 
     // 候補。同じ名前なので、名前ではなく中身で見分ける。
     ambiguousCandidates = frame {
-      doc: "候補のページ名はどれも同じなので行に出さない。本文の先頭だけで見分ける。行をクリックするか Enter で即座に開き、選択中の行は面とアクセントの枠で、ホバー中の行は面の明度差で示す。",
+      doc: "候補のページ名はどれも同じなので行に出さない。本文の先頭だけで見分ける。行をクリックするか Enter で即座に開き、選択中の行は surface-hover、ホバー中の行は surface-raised、非選択は surface の面で示す。枠線は使わない。",
       width: 100%,
       layout: {stack: {direction: .column, item-gap: 8px}},
-      children: [candidateA, candidateB],
+      children: [candidateA, candidateB, candidateC],
 
-      // 選択中。面が明るく、アクセントの枠が付く。
+      // 選択中。アクセントの枠は付けず、面の明度差だけで示す。
       candidateA = frame {
         width: 100%,
         layout: {stack: {direction: .column, item-gap: 8px}},
         fill: colorTokens.colors.surface-hover,
-        border: {color: colorTokens.colors.accent, width: 1.5px},
         corner-radius: 8px,
         padding: 12px,
         children: candidateAPreview,
@@ -171,6 +170,46 @@ dialogAmbiguous = frame {
             fill: colorTokens.colors.text-muted,
             contents: "月の締めは28日。",
             font-size: typeScale.typeScale.tab
+          }
+        }
+      }
+
+      // 非選択。面は surface のまま。
+      candidateC = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        fill: colorTokens.colors.surface,
+        corner-radius: 8px,
+        padding: 12px,
+        children: candidateCPreview,
+
+        candidateCPreview = frame {
+          width: 100%,
+          layout: {stack: {direction: .column, item-gap: 3px}},
+          children: [candidateCLine1, candidateCLine2, candidateCLine3],
+
+          candidateCLine1 = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "2026-12-01 * 文房具    支出:消耗品      680 JPY",
+            font-size: 12,
+            font-family: "Monaspace Argon"
+          }
+
+          candidateCLine2 = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "2026-12-02 * 昼食      支出:食費      900 JPY",
+            font-size: 12,
+            font-family: "Monaspace Argon"
+          }
+
+          candidateCLine3 = text {
+            width: 100%,
+            fill: colorTokens.colors.text-muted,
+            contents: "2026-12-04 * 書籍      支出:教養    2,400 JPY",
+            font-size: 12,
+            font-family: "Monaspace Argon"
           }
         }
       }
@@ -319,7 +358,7 @@ dialogDelete = frame {
       cancelButton = frame {
         height: 30px,
         layout: {stack: {justify-content: .center, align-items: .center}},
-        border: colorTokens.colors.hairline-strong,
+        fill: colorTokens.colors.surface,
         corner-radius: 6px,
         padding: [0px, 14px],
         children: cancelText,
