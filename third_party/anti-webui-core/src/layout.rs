@@ -1549,7 +1549,9 @@ impl Engine<'_> {
                 // What is laid over the picture has no say in the size of the box. It is laid out
                 // as the box's `display` says, as in CSS.
                 match self.doc.nodes[id].computed.display {
-                    Display::Flex => self.flex(id, Some(inner.0), Some(inner.1), Some(inner.0), true),
+                    Display::Flex => {
+                        self.flex(id, Some(inner.0), Some(inner.1), Some(inner.0), true)
+                    }
                     _ => self.block(id, Some(inner.0), Some(inner.1), Some(inner.0), true),
                 };
                 let size = SizeI::new(w, h);
@@ -1883,6 +1885,10 @@ impl Engine<'_> {
             data.rich.as_deref(),
             scale,
         );
+        if let Some(row) = &data.row {
+            data.layout
+                .set_hanging_indent(scale.pxf(row.hanging_indent));
+        }
         let width = match w {
             Some(w) => w,
             None => {

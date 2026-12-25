@@ -22,6 +22,9 @@ pub(crate) const TEXT_FAINT: Color = Color::from_rgb(0x707177);
 pub(crate) const ACCENT: Color = Color::from_rgb(0xa3a6da);
 pub(crate) const ACCENT_QUIET: Color = Color::from_rgb(0x1e1f2f);
 pub(crate) const MISSING: Color = Color::from_rgb(0x878892);
+/// Unresolved body links sit closer to the body color than the link-panel
+/// grey so they read as quiet text rather than an error.
+pub(crate) const MISSING_BODY: Color = Color::from_rgb(0x9d9ba4);
 pub(crate) const DANGER: Color = Color::from_rgb(0xd88383);
 /// Success and warning accents used by the shared widget theme. They are UI
 /// status colors, not the code syntax palette (which lives in `syntax.rs`).

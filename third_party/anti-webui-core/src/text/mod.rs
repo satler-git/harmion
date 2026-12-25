@@ -20,7 +20,7 @@ use icu_properties::{CodePointMapData, PropertyNamesShort};
 use parley::fontique::{Blob, Collection, FallbackKey, FontInfoOverride, Script};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamilyName, FontVariation, FontVariations,
-    Layout, LayoutContext, PositionedLayoutItem, StyleProperty, TextWrapMode,
+    IndentOptions, Layout, LayoutContext, PositionedLayoutItem, StyleProperty, TextWrapMode,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -657,8 +657,11 @@ fn parley_style(style: FontStyle) -> parley::FontStyle {
 pub struct TextLayout {
     pub layout: Layout<Brush>,
     key: Option<ShapeKey>,
-    broken_at: Option<Option<i32>>,
+    /// The width and hanging indent the lines were last broken at.
+    broken_at: Option<(Option<i32>, u32)>,
     aligned: Option<(i32, TextAlign)>,
+    /// How far wrapped lines after the first are indented, in physical pixels.
+    hanging_indent: f32,
     /// The width and alignment chosen by the last layout pass (what gets painted).
     final_break: Option<(i32, TextAlign)>,
 }
@@ -872,13 +875,26 @@ impl TextLayout {
 
     /// Breaks lines at `max_width` physical pixels (`None` = max-content).
     pub fn break_lines(&mut self, max_width: Option<i32>) {
-        if self.broken_at == Some(max_width) {
+        let indent = self.hanging_indent.to_bits();
+        if self.broken_at == Some((max_width, indent)) {
             return;
         }
+        self.layout.set_text_indent(
+            self.hanging_indent,
+            IndentOptions {
+                hanging: true,
+                each_line: false,
+            },
+        );
         self.layout
             .break_all_lines(max_width.map(|w| w.max(0) as f32));
-        self.broken_at = Some(max_width);
+        self.broken_at = Some((max_width, indent));
         self.aligned = None;
+    }
+
+    /// Sets how far wrapped lines after the first are indented, in physical pixels.
+    pub fn set_hanging_indent(&mut self, amount: f32) {
+        self.hanging_indent = amount;
     }
 
     pub fn align(&mut self, width: i32, align: TextAlign) {
@@ -894,7 +910,9 @@ impl TextLayout {
         };
         // Alignment uses the width given to `break_all_lines`; re-break at the final width so
         // centered text centers in the box rather than in its own content width.
-        if self.broken_at != Some(Some(width)) && alignment != Alignment::Start {
+        if self.broken_at != Some((Some(width), self.hanging_indent.to_bits()))
+            && alignment != Alignment::Start
+        {
             self.break_lines(Some(width));
         }
         self.layout.align(alignment, AlignmentOptions::default());
@@ -1063,6 +1081,62 @@ mod tests {
         };
         TextLayout::default().shape(&mut ts, "ไทย", 1, &style);
         assert!(ts.prepared.contains(&IcuScript::Thai));
+    }
+
+    #[test]
+    fn a_hanging_indent_moves_wrapped_lines_in() {
+        let mut ts = japanese();
+        let style = ShapeStyle {
+            family: FontFamily::default(),
+            size: 16.0,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+            axes: FontAxes::default(),
+            optical_size: 16.0,
+            line_height: None,
+            letter_spacing: 0.0,
+            wrap: true,
+        };
+        let mut layout = TextLayout::default();
+        layout.shape(
+            &mut ts,
+            "the quick brown fox jumps over the lazy dog",
+            1,
+            &style,
+        );
+        layout.set_hanging_indent(24.0);
+        layout.set_final(120, TextAlign::Start);
+        let lines: Vec<_> = layout.layout.lines().collect();
+        assert!(lines.len() > 1, "the text should wrap");
+        assert_eq!(lines[0].metrics().indent, 0.0);
+        assert_eq!(lines[0].metrics().offset, 0.0);
+        for line in &lines[1..] {
+            assert_eq!(line.metrics().indent, 24.0);
+            assert_eq!(line.metrics().offset, 24.0);
+        }
+        let first_offset = lines[0]
+            .items()
+            .find_map(|item| match item {
+                PositionedLayoutItem::GlyphRun(run) => Some(run.offset()),
+                _ => None,
+            })
+            .expect("a glyph run on the first line");
+        for line in &lines[1..] {
+            let offset = line
+                .items()
+                .find_map(|item| match item {
+                    PositionedLayoutItem::GlyphRun(run) => Some(run.offset()),
+                    _ => None,
+                })
+                .expect("a glyph run on a wrapped line");
+            assert!(offset > first_offset, "{offset} not after {first_offset}");
+        }
+        // Changing the indent breaks the lines again even at the same width.
+        layout.set_hanging_indent(0.0);
+        layout.set_final(120, TextAlign::Start);
+        let lines: Vec<_> = layout.layout.lines().collect();
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|line| line.metrics().indent == 0.0));
     }
 
     /// What preparing relies on: otherwise every text goes all the way to fontconfig again.

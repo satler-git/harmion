@@ -7,35 +7,65 @@ pub fn normalize_search(text: &str) -> String {
     text.nfkc().collect::<String>().to_lowercase()
 }
 
-fn strip_wiki_links(text: &str) -> String {
+fn wiki_target_text(target: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
+    let target = target.split('#').next().unwrap_or(target);
+    if let Some(id) = target.strip_prefix("id:") {
+        resolve(id).unwrap_or_default()
+    } else {
+        target.to_owned()
+    }
+}
+
+/// The label and byte length of a Markdown link starting with `[`.
+fn markdown_link(text: &str) -> Option<(&str, usize)> {
+    let close = text.find("](")?;
+    let label = &text[1..close];
+    let after = &text[close + 2..];
+    let end = after.find(')')?;
+    Some((label, close + 2 + end + 1))
+}
+
+fn strip_links(text: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < text.len() {
-        let (open, embed) = if text[i..].starts_with("![[") {
-            (i + 1, true)
-        } else if text[i..].starts_with("[[") {
-            (i, false)
-        } else {
-            out.push_str(&text[i..i + text[i..].chars().next().unwrap().len_utf8()]);
-            i += text[i..].chars().next().unwrap().len_utf8();
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        if rest.starts_with("![[") || rest.starts_with("[[") {
+            let open = if rest.starts_with("![[") { i + 1 } else { i };
+            let content_start = open + 2;
+            let Some(close_rel) = text[content_start..].find("]]") else {
+                out.push_str(rest);
+                break;
+            };
+            let close = content_start + close_rel;
+            let content = &text[content_start..close];
+            let (target, label) = content
+                .split_once('|')
+                .map_or((content, None), |(target, label)| (target, Some(label)));
+            match label {
+                Some(label) => out.push_str(label),
+                None => out.push_str(&wiki_target_text(target, resolve)),
+            }
+            i = close + 2;
             continue;
-        };
-        let content_start = open + 2;
-        let Some(close_rel) = text[content_start..].find("]]") else {
-            out.push_str(&text[i..]);
-            break;
-        };
-        let close = content_start + close_rel;
-        let content = &text[content_start..close];
-        let (target, label) = content
-            .split_once('|')
-            .map_or((content, None), |(target, label)| (target, Some(label)));
-        if embed {
-            out.push_str(label.unwrap_or(target));
-        } else {
-            out.push_str(label.unwrap_or_else(|| target.split('#').next().unwrap_or(target)));
         }
-        i = close + 2;
+        if rest.starts_with("![")
+            && let Some((alt, len)) = markdown_link(&rest[1..])
+        {
+            out.push_str(alt);
+            i += 1 + len;
+            continue;
+        }
+        if rest.starts_with('[')
+            && let Some((label, len)) = markdown_link(rest)
+        {
+            out.push_str(label);
+            i += len;
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -107,13 +137,18 @@ fn strip_block_markers(line: &str) -> &str {
 
 /// Plain text for an excerpt: code fences, markers and link brackets removed.
 pub fn plain_excerpt(body: &str) -> String {
+    plain_excerpt_with(body, &|_| None)
+}
+
+/// Plain text for an excerpt, resolving `id:` wiki link targets to page titles.
+pub fn plain_excerpt_with(body: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
     let text = body
         .lines()
         .filter(|line| !line.trim_start().starts_with("```"))
         .map(strip_block_markers)
         .collect::<Vec<_>>()
         .join("\n");
-    let text = strip_wiki_links(&text);
+    let text = strip_links(&text, resolve);
     let text = strip_inline_code(&text);
     let text = strip_emphasis(&text);
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -297,6 +332,34 @@ mod tests {
         assert_eq!(
             plain_excerpt("# Title\n\n> a [[B|bee]] and `code` **bold**"),
             "Title a bee and code bold"
+        );
+    }
+
+    #[test]
+    fn plain_excerpt_with_resolves_id_targets() {
+        let body = "[[id:abc123|Label]] [[id:abc123]] ![[id:abc123]] ![[id:missing]]";
+        let resolve = |id: &str| (id == "abc123").then(|| "Apple".to_owned());
+        assert_eq!(plain_excerpt_with(body, &resolve), "Label Apple Apple");
+        assert!(!plain_excerpt_with(body, &resolve).contains("id:"));
+    }
+
+    #[test]
+    fn plain_excerpt_with_handles_embeds_links_and_images() {
+        let body = "[[Page|Shown]] [[Page#Heading]] ![[media.png#Fragment]] \
+                    ![alt text](img.png) [link text](https://example.com) \
+                    ![](empty.png) [](https://example.com)";
+        assert_eq!(
+            plain_excerpt_with(body, &|_| None),
+            "Shown Page media.png alt text link text"
+        );
+    }
+
+    #[test]
+    fn plain_excerpt_with_strips_bullets_headings_and_quotes() {
+        let body = "- one\n```\n* two\n```\n+ three\n# Title\n> quote";
+        assert_eq!(
+            plain_excerpt_with(body, &|_| None),
+            "one two three Title quote"
         );
     }
 

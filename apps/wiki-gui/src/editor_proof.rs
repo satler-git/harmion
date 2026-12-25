@@ -20,10 +20,10 @@ use crate::folio_theme::{
     EMBED_BRACKET_GUTTER, EMBED_BRACKET_PITCH, EMBED_BRACKET_RETURN, EMBED_BRACKET_WIDTH,
     EMBED_CAP_HEIGHT, EMBED_CAP_HEIGHT_READ_ONLY, EMBED_TITLE_GAP, HAIRLINE, HAIRLINE_STRONG,
     HIT_TARGET, LINE_BODY, LINE_CODE, LINE_CODE_EDITOR, LINE_EMBED, LINE_EMBED_BODY, LINE_TITLE,
-    MISSING, RADIUS_ACTION, RADIUS_CONTROL, RADIUS_ICON, RADIUS_ROUND, RADIUS_TINY, SCRIM_POPOVER,
-    SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_BODY, TYPE_CAPTION,
-    TYPE_CODE_EDITOR, TYPE_DETAIL, TYPE_EMBED_BODY, TYPE_EMBED_TITLE, TYPE_H1, TYPE_H2, TYPE_H3,
-    TYPE_INLINE_CODE, TYPE_LABEL, TYPE_SMALL,
+    MISSING_BODY, RADIUS_ACTION, RADIUS_CONTROL, RADIUS_ICON, RADIUS_ROUND, RADIUS_TINY,
+    SCRIM_POPOVER, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_BODY,
+    TYPE_CAPTION, TYPE_CODE_EDITOR, TYPE_DETAIL, TYPE_EMBED_BODY, TYPE_EMBED_TITLE, TYPE_H1,
+    TYPE_H2, TYPE_H3, TYPE_INLINE_CODE, TYPE_LABEL, TYPE_SMALL,
 };
 use crate::icons;
 use crate::source::Conflict;
@@ -642,7 +642,7 @@ pub(crate) fn editor_view(
     if !code {
         let decorate_path = path.clone();
         let decorate_rows_cache = last_rows.clone();
-        let list_metrics = ListMetrics::body(&body_font, body_size, body_height);
+        let list_metrics = ListMetrics::body(super::fonts().0.as_str(), body_size, body_height);
         editor_widget = editor_widget
             .decorate(move |cx| {
                 let preedit = editor.with(|data| data.preedit.is_some()).unwrap_or(false);
@@ -912,6 +912,8 @@ fn auto_surround(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) {
 /// relative line height (15px x 1.75 in the main body, 14px x 1.65 inside a
 /// nested page embed) and the font's own baseline.
 const LIST_GUTTER: f32 = 18.0;
+/// The task checkbox's layout width (28px hit target with a -2px right margin).
+const TASK_MARKER_SLOT: f32 = 26.0;
 const LIST_INDENT_STEP: f32 = 33.0;
 /// The dot box is the 18px marker slot; its 5px dot is centred.
 const LIST_MARKER_CENTER: f32 = LIST_GUTTER / 2.0;
@@ -923,10 +925,13 @@ struct ListMetrics {
     line_height: f32,
     /// Distance from the top of the line box to the baseline.
     baseline: f32,
+    /// The body font, for measuring marker text widths.
+    font: &'static str,
+    text_size: f32,
 }
 
 impl ListMetrics {
-    fn body(font: &str, text_size: f32, line_height_ratio: f32) -> Self {
+    fn body(font: &'static str, text_size: f32, line_height_ratio: f32) -> Self {
         let line_height = text_size * line_height_ratio;
         let style = Style::default()
             .font_family(font)
@@ -944,7 +949,17 @@ impl ListMetrics {
         Self {
             line_height,
             baseline,
+            font,
+            text_size,
         }
+    }
+
+    /// Width of `text` in the body font, in logical pixels.
+    fn measure(&self, text: &str) -> f32 {
+        let style = Style::default()
+            .font_family(self.font)
+            .text_size(self.text_size);
+        anti_webui::core::text::shape_glyphs(text, &style).width
     }
 
     /// How far below the baseline the line box reaches. An inline widget's
@@ -992,6 +1007,13 @@ fn indent_view(width: f32, metrics: ListMetrics) -> View {
         .flex_none()
         .mb(-metrics.descent())
         .into_view()
+}
+
+/// A tab shown as four spaces instead of a missing-glyph box. The spaces
+/// inherit the surrounding font and line height, so the caret and the text
+/// after the tab line up with the rendered width.
+fn tab_view() -> View {
+    text("    ").into_view()
 }
 
 /// A GFM task checkbox on an inactive line. Clicking toggles the source as one
@@ -1132,6 +1154,7 @@ fn guide_view(metrics: ListMetrics, dashed: bool, line: usize, x: f32) -> View {
         .w(0.0_f32)
         .h(metrics.line_height)
         .mb(-metrics.descent());
+    let color = if dashed { HAIRLINE } else { HAIRLINE_STRONG };
     let line_style = |y: f32, height: f32| {
         div()
             .absolute()
@@ -1139,7 +1162,7 @@ fn guide_view(metrics: ListMetrics, dashed: bool, line: usize, x: f32) -> View {
             .top(y)
             .w(GUIDE_WIDTH)
             .h(height)
-            .bg(HAIRLINE_STRONG)
+            .bg(color)
     };
     if !dashed {
         return root.child(line_style(0.0, metrics.line_height)).into_view();
@@ -1374,6 +1397,67 @@ fn decorate_rows(
         HashMap::new()
     };
     let document = parse_document(cx.text).ok();
+    // Leading whitespace is drawn at the same fixed 33px step the indent
+    // guides use, on the caret/selection line too. The raw source never decides
+    // the visual indent, so entering a list line no longer shifts it left or
+    // lets a guide run through the text. Tabs become four-space boxes so they
+    // never render as missing-glyph squares.
+    let protected_lines: BTreeSet<usize> = document
+        .as_ref()
+        .map(|document| {
+            let mut lines = BTreeSet::new();
+            for block in &document.blocks {
+                if matches!(
+                    block.kind,
+                    BlockKind::Code(_) | BlockKind::Table(_) | BlockKind::Embed(_)
+                ) {
+                    let first = block.start_line.saturating_sub(1);
+                    let last = block
+                        .end_line
+                        .saturating_sub(1)
+                        .min(line_count.saturating_sub(1));
+                    lines.extend(first..=last);
+                }
+            }
+            lines
+        })
+        .unwrap_or_default();
+    let mut leading_ws = vec![0usize; line_count];
+    let mut indent_widths = vec![0.0f32; line_count];
+    for (line, look) in looks.iter_mut().enumerate() {
+        let range = cx.line(line);
+        let line_text = &cx.text[range.clone()];
+        let ws = line_text
+            .bytes()
+            .take_while(|byte| *byte == b' ' || *byte == b'\t')
+            .count();
+        leading_ws[line] = ws;
+        let protected = protected_lines.contains(&line);
+        if ws > 0 && !protected {
+            let cols: usize = line_text[..ws]
+                .bytes()
+                .map(|byte| if byte == b'\t' { 2 } else { 1 })
+                .sum();
+            let levels = cols.div_ceil(2);
+            let width = levels as f32 * LIST_INDENT_STEP;
+            indent_widths[line] = width;
+            if width > 0.0 {
+                let key = hash_of(&format!("lead {line} {ws} {levels}"));
+                look.replace.push((
+                    0..ws,
+                    Some(Widget::new(key, move || indent_view(width, metrics))),
+                ));
+            }
+        }
+        let tab_from = if protected { 0 } else { ws };
+        for (at, byte) in line_text.bytes().enumerate().skip(tab_from) {
+            if byte == b'\t' {
+                let key = hash_of(&format!("tab {line} {at}"));
+                look.replace
+                    .push((at..at + 1, Some(Widget::new(key, tab_view))));
+            }
+        }
+    }
     let spans = inline_spans(cx.text);
     let mut spans_on_line: Vec<Vec<usize>> = vec![Vec::new(); line_count];
     if line_count > 0 {
@@ -1431,17 +1515,24 @@ fn decorate_rows(
                             .as_deref()
                             .is_some_and(|target| link_is_missing(target, &titles.borrow()));
                     // Resolved links are accent without an underline; an
-                    // unresolved title keeps the missing color. LineLook only
-                    // supports a solid underline, so the mockup's dashed
-                    // underline falls back to a solid one.
+                    // unresolved title is a quiet body color with a dashed
+                    // underline. Both show the pointer cursor on hover.
                     let style = if missing {
-                        Style::default().text_color(MISSING).underline()
+                        Style::default()
+                            .text_color(MISSING_BODY)
+                            .underline()
+                            .cursor(CursorIcon::Pointer)
                     } else {
-                        Style::default().text_color(ACCENT)
+                        Style::default()
+                            .text_color(ACCENT)
+                            .cursor(CursorIcon::Pointer)
                     };
                     let style = if span.bold { style.bold() } else { style };
                     let style = if span.italic { style.italic() } else { style };
                     look.marks.push((start..end, Rc::new(style)));
+                    if missing {
+                        look.dashed.push(start..end);
+                    }
                 }
                 InlineKind::Text => {
                     if span.bold || span.italic {
@@ -1509,13 +1600,15 @@ fn decorate_rows(
                     let look = &mut looks[first];
                     let line_range = cx.line(first);
                     let line = &cx.text[line_range.clone()];
+                    let indent_width = indent_widths[first];
                     if let Some(task) = task_item_at(cx.text, line_range.start)
                         .filter(|task| task.start == line_range.start)
                     {
                         // A task line's marker includes the checkbox and its
                         // trailing space. On inactive lines the marker becomes
                         // the checkbox widget and a checked item's body is
-                        // struck through; the caret's line keeps raw source.
+                        // struck through; the caret's line keeps raw source,
+                        // padded to the same 26px slot so the body never moves.
                         let start = task.marker_start - line_range.start;
                         let end = task.marker_end - line_range.start;
                         let touched = first == caret_line
@@ -1526,21 +1619,24 @@ fn decorate_rows(
                                 start..end,
                                 Rc::new(Style::default().text_color(TEXT_FAINT)),
                             ));
-                        } else {
-                            if start > 0 {
-                                let indent = line[..start]
-                                    .bytes()
-                                    .take_while(|byte| *byte == b' ' || *byte == b'\t')
-                                    .count();
-                                let levels = (indent / 2).max(1) as f32;
-                                let key = hash_of(&format!("indent {first}"));
-                                look.replace.push((
-                                    0..start,
-                                    Some(Widget::new(key, move || {
-                                        indent_view(levels * LIST_INDENT_STEP, metrics)
-                                    })),
-                                ));
+                            let mut kept_end = end;
+                            while kept_end > start
+                                && line.as_bytes()[kept_end - 1].is_ascii_whitespace()
+                            {
+                                kept_end -= 1;
                             }
+                            if kept_end < end {
+                                let raw = metrics.measure(&line[start..kept_end]);
+                                let pad = (TASK_MARKER_SLOT - raw).max(0.0);
+                                if pad > 0.0 {
+                                    let key = hash_of(&format!("task-pad {first} {kept_end}"));
+                                    look.replace.push((
+                                        kept_end..end,
+                                        Some(Widget::new(key, move || indent_view(pad, metrics))),
+                                    ));
+                                }
+                            }
+                        } else {
                             let key = hash_of(&format!(
                                 "task {first} {} {}",
                                 task.checked, task.marker_start
@@ -1563,6 +1659,7 @@ fn decorate_rows(
                         if task.checked {
                             add_strikethrough(look, end, line.len());
                         }
+                        look.hanging_indent = indent_width + TASK_MARKER_SLOT;
                     } else {
                         let prefix = match marker {
                             ListMarker::Bullet(ch) => line.find(*ch).map(|at| {
@@ -1587,41 +1684,58 @@ fn decorate_rows(
                             let touched = first == caret_line
                                 || (selection.start < line_range.start + end
                                     && line_range.start < selection.end);
-                            if touched {
-                                look.marks.push((
-                                    start..end,
-                                    Rc::new(Style::default().text_color(TEXT_FAINT)),
-                                ));
-                            } else {
-                                if start > 0 {
-                                    let indent = line[..start]
-                                        .bytes()
-                                        .take_while(|byte| *byte == b' ' || *byte == b'\t')
-                                        .count();
-                                    let levels = (indent / 2).max(1) as f32;
-                                    let key = hash_of(&format!("indent {first}"));
-                                    look.replace.push((
-                                        0..start,
-                                        Some(Widget::new(key, move || {
-                                            indent_view(levels * LIST_INDENT_STEP, metrics)
-                                        })),
-                                    ));
-                                }
-                                match marker {
-                                    ListMarker::Bullet(_) => {
+                            match marker {
+                                ListMarker::Bullet(_) => {
+                                    look.hanging_indent = indent_width + LIST_GUTTER;
+                                    if touched {
+                                        look.marks.push((
+                                            start..end,
+                                            Rc::new(Style::default().text_color(TEXT_FAINT)),
+                                        ));
+                                        // Keep the source marker visible but pad
+                                        // its slot to the dot widget's 18px.
+                                        if end > start && line.as_bytes()[end - 1] == b' ' {
+                                            let symbol_end = end - 1;
+                                            let raw = metrics.measure(&line[start..symbol_end]);
+                                            let pad = (LIST_GUTTER - raw).max(0.0);
+                                            if pad > 0.0 {
+                                                let key = hash_of(&format!(
+                                                    "bullet-pad {first} {symbol_end}"
+                                                ));
+                                                look.replace.push((
+                                                    symbol_end..end,
+                                                    Some(Widget::new(key, move || {
+                                                        indent_view(pad, metrics)
+                                                    })),
+                                                ));
+                                            }
+                                        }
+                                    } else {
                                         let key = hash_of(&format!("list {first} dot"));
                                         look.replace.push((
                                             start..end,
                                             Some(Widget::new(key, move || list_dot_view(metrics))),
                                         ));
                                     }
-                                    ListMarker::Ordered { number, delimiter } => {
-                                        let label = format!("{number}{delimiter}");
-                                        let key = hash_of(&format!("list {first} {label}"));
+                                }
+                                ListMarker::Ordered { number, delimiter } => {
+                                    let shown = if line.as_bytes().get(end - 1) == Some(&b' ') {
+                                        format!("{number}{delimiter} ")
+                                    } else {
+                                        format!("{number}{delimiter}")
+                                    };
+                                    look.hanging_indent = indent_width + metrics.measure(&shown);
+                                    if touched {
+                                        look.marks.push((
+                                            start..end,
+                                            Rc::new(Style::default().text_color(TEXT_FAINT)),
+                                        ));
+                                    } else {
+                                        let key = hash_of(&format!("list {first} {shown}"));
                                         look.replace.push((
                                             start..end,
                                             Some(Widget::new(key, move || {
-                                                text(label.clone())
+                                                text(shown.clone())
                                                     .text_color(TEXT_FAINT)
                                                     .into_view()
                                             })),
@@ -1680,7 +1794,8 @@ fn decorate_rows(
                         let body_start = first + 1;
                         let body_count = last.saturating_sub(body_start);
                         let number_width = code_number_width(body_count);
-                        let line_metrics = ListMetrics::body(mono, TYPE_DETAIL, LINE_CODE);
+                        let line_metrics =
+                            ListMetrics::body(super::fonts().1.as_str(), TYPE_DETAIL, LINE_CODE);
                         let mono_owned = mono.to_owned();
                         for (offset, line) in (body_start..last).enumerate() {
                             if line >= line_count {
@@ -5163,6 +5278,28 @@ mod tests {
         })
     }
 
+    /// Where the body text starts after the row's inline indentation/marker
+    /// boxes: the right edge of its last positive-width inline box.
+    fn body_start_x(proof: &Proof, row: usize) -> i32 {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let row_id = d.nodes[host].children[row];
+            let text = d.nodes[row_id]
+                .children
+                .first()
+                .copied()
+                .expect("the row's text node");
+            d.nodes[text]
+                .children
+                .iter()
+                .filter_map(|id| d.window_rect(*id))
+                .filter(|rect| rect.width > 0)
+                .map(|rect| rect.right())
+                .max()
+                .unwrap_or(d.window_rect(text).expect("text laid out").x)
+        })
+    }
+
     /// A point whose `offset_at` lands inside `range`, found by scanning the line.
     fn point_in_line_range(proof: &Proof, index: usize, range: std::ops::Range<usize>) -> PointF {
         let rect = line_text_rect(proof, index);
@@ -7302,6 +7439,52 @@ mod tests {
     }
 
     #[test]
+    fn missing_links_use_a_quiet_dashed_underline_and_both_link_kinds_point() {
+        let proof = Proof::new();
+        proof.source.set("[[Missing]] and [[Folio]]\n".to_owned());
+        let _ui = mount(proof.clone());
+        let node = find_text_containing(&proof, "Missing").expect("the link text");
+        let spans = with_doc(|d| {
+            let NodeKind::Text(t) = &d.nodes[node].kind else {
+                panic!("a text node");
+            };
+            let rich = t.rich.as_deref().expect("the styled link spans");
+            let missing = t.text.find("Missing").expect("missing label");
+            let resolved = t.text.find("Folio").expect("resolved label");
+            let style_of = |at: usize| {
+                rich.spans
+                    .iter()
+                    .find(|span| span.range.contains(&at))
+                    .map(|span| {
+                        (
+                            span.style.color,
+                            span.style.underline,
+                            span.style.cursor,
+                            span.dashed_underline,
+                        )
+                    })
+                    .expect("a span at the glyph")
+            };
+            (style_of(missing), style_of(resolved))
+        });
+        assert_eq!(spans.0.0, Some(MISSING_BODY), "missing links are quieter");
+        assert_eq!(spans.0.1, Some(true), "missing links are underlined");
+        assert!(spans.0.3, "the missing underline is dashed");
+        assert_eq!(
+            spans.0.2,
+            Some(Some(CursorIcon::Pointer)),
+            "missing links point"
+        );
+        assert_eq!(spans.1.0, Some(ACCENT), "resolved links stay accent");
+        assert_eq!(
+            spans.1.2,
+            Some(Some(CursorIcon::Pointer)),
+            "resolved links point"
+        );
+        assert!(!spans.1.3, "resolved links have no dash mark");
+    }
+
+    #[test]
     fn clicking_a_link_opens_it_with_the_click_gesture_and_a_plain_byte_does_not() {
         let proof = Proof::new();
         proof.source.set("[[Folio]]\nplain".to_owned());
@@ -7840,7 +8023,8 @@ mod tests {
             while let Some(id) = stack.pop() {
                 let node = &d.nodes[id];
                 if node.children.is_empty()
-                    && node.computed.background == HAIRLINE_STRONG
+                    && (node.computed.background == HAIRLINE_STRONG
+                        || node.computed.background == HAIRLINE)
                     && let Some(rect) = d.window_rect(id)
                     && rect.width <= 2
                 {
@@ -8006,10 +8190,10 @@ mod tests {
         let at = proof.source.get_untracked().find("todo").unwrap();
         proof.editor.select(at, at);
         ui.update();
-        assert_eq!(
-            displayed_rows(&proof)[1],
-            "- [ ] todo",
-            "the caret's line shows the raw task marker"
+        let row = displayed_rows(&proof)[1].clone();
+        assert!(
+            row.starts_with("- [ ]") && row.ends_with("todo"),
+            "the caret's line shows the raw task marker: {row:?}"
         );
         assert!(!row_has_border(&proof, 1, HAIRLINE_STRONG));
     }
@@ -8063,7 +8247,7 @@ mod tests {
             proof.folded.get_untracked().is_empty(),
             "a hidden line reveals itself when the caret enters"
         );
-        assert_eq!(displayed_rows(&proof)[3], "  - child2");
+        assert_eq!(displayed_rows(&proof)[3], "-child2");
 
         // Clicking the chevron again folds and unfolds.
         let chevron = row_clickable_rect(&proof, 1).expect("fold chevron is clickable");
@@ -8215,6 +8399,121 @@ mod tests {
         assert!(
             blank.iter().any(|r| r.height <= 4 && r.x == solid_b.x),
             "a blank line keeps the parent guide x: {blank:?}"
+        );
+    }
+
+    #[test]
+    fn active_list_lines_keep_the_body_indent_and_stay_clear_of_guides() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n- a\n  - b\n  - c\n- d\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        let b = proof.source.get_untracked().find("- b").unwrap() + 2;
+        proof.editor.select(b, b);
+        ui.update();
+
+        let active_b = body_start_x(&proof, 2);
+        let sibling_c = body_start_x(&proof, 3);
+        assert_eq!(
+            active_b, sibling_c,
+            "the caret line's body stays at the preview indent"
+        );
+        for guide in row_guide_rects(&proof, 2) {
+            assert!(
+                guide.right() <= active_b,
+                "a guide never crosses the caret line's text: {guide:?} vs {active_b}"
+            );
+        }
+
+        let a = proof.source.get_untracked().find("- a").unwrap() + 2;
+        proof.editor.select(a, a);
+        ui.update();
+        let active_a = body_start_x(&proof, 1);
+        let sibling_d = body_start_x(&proof, 4);
+        assert_eq!(
+            active_a, sibling_d,
+            "a top-level caret line keeps the same body start"
+        );
+    }
+
+    #[test]
+    fn tab_characters_render_as_space_boxes_without_tofu() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n\t- item\nplain\ttext\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let rows = displayed_rows(&proof);
+        assert!(!rows.iter().any(|row| row.contains('\t')), "{rows:?}");
+        assert_eq!(
+            rows[1], "item",
+            "the leading tab is indentation, not a glyph"
+        );
+        assert!(
+            rows[2].contains("plain") && rows[2].contains("text"),
+            "{rows:?}"
+        );
+        let host = proof.host.get().expect("editor node");
+        let row2 = with_doc(|d| d.nodes[host].children[2]);
+        let has_space_box = with_doc(|d| {
+            let mut stack = vec![row2];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(t) = &d.nodes[id].kind
+                    && t.text == "    "
+                {
+                    return true;
+                }
+                stack.extend(d.nodes[id].children.iter().copied());
+            }
+            false
+        });
+        assert!(has_space_box, "the tab is drawn as four spaces");
+    }
+
+    #[test]
+    fn long_list_lines_wrap_with_a_hanging_indent() {
+        let proof = Proof::new();
+        let text = format!(
+            "- {}\n",
+            "長い箇条書きの行を折り返しても本文の開始位置に揃える。".repeat(12)
+        );
+        proof.source.set(text);
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(1, 1);
+        ui.update();
+
+        let host = proof.host.get().expect("editor node");
+        let offsets = with_doc(|d| {
+            let row = d.nodes[host].children[0];
+            let mut stack = vec![row];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(t) = &d.nodes[id].kind
+                    && t.text.contains("長い")
+                {
+                    let lines: Vec<f32> = t
+                        .layout
+                        .layout
+                        .lines()
+                        .map(|line| line.metrics().offset)
+                        .collect();
+                    return Some(lines);
+                }
+                stack.extend(d.nodes[id].children.iter().copied());
+            }
+            None
+        })
+        .expect("the wrapped bullet text");
+        assert!(offsets.len() >= 2, "the line wraps: {offsets:?}");
+        assert!(
+            offsets[1] > offsets[0] + 1.0,
+            "continuation lines use the hanging indent: {offsets:?}"
         );
     }
 

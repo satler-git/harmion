@@ -255,6 +255,7 @@ impl IntoView for RichText {
                         hover: s.hover,
                         align: s.align,
                         on_click: s.on_click,
+                        dashed_underline: false,
                     });
                 }
                 Run::Inline(i) => {
@@ -316,6 +317,8 @@ pub struct SpanData {
     pub hover: Option<Rc<Style>>,
     pub align: VerticalAlign,
     pub on_click: Option<Rc<dyn Fn()>>,
+    /// Whether its underline is dashed.
+    pub dashed_underline: bool,
 }
 
 /// A node among the words of a text.
@@ -351,6 +354,7 @@ pub(crate) struct SpanPaint {
     pub background: Color,
     pub radii: [f32; 4],
     pub underline: bool,
+    pub dashed_underline: bool,
     pub strikethrough: bool,
 }
 
@@ -377,6 +381,7 @@ fn paint_of(style: &Style, parent: &ComputedStyle, scale: Scale) -> SpanPaint {
             r(style.radius_bottom_left),
         ],
         underline: style.underline.unwrap_or(parent.underline),
+        dashed_underline: false,
         strikethrough: style.strikethrough.unwrap_or(parent.strikethrough),
     }
 }
@@ -411,7 +416,8 @@ impl SpanData {
         if let Some(l) = s.letter_spacing {
             shape.letter_spacing = scale.pxf(l);
         }
-        let paint = paint_of(s, parent, scale);
+        let mut paint = paint_of(s, parent, scale);
+        paint.dashed_underline = self.dashed_underline;
         let hover = self.hover.as_ref().map(|h| {
             let mut over = paint_of(h, parent, scale);
             // What the hover style doesn't say stays as it is.
@@ -430,6 +436,7 @@ impl SpanData {
             if h.strikethrough.is_none() {
                 over.strikethrough = paint.strikethrough;
             }
+            over.dashed_underline = paint.dashed_underline;
             over
         });
         ResolvedSpan {

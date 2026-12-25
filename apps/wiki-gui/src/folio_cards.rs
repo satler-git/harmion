@@ -25,7 +25,7 @@
 use super::*;
 use crate::editor_proof::{LinkGesture, link_gesture};
 use crate::folio_theme::{
-    ACCENT, ACCENT_QUIET, HAIRLINE, LINE_EXCERPT, LINE_TITLE, RADIUS_PANEL, SURFACE, SURFACE_HOVER,
+    HAIRLINE, LINE_EXCERPT, LINE_TITLE, MISSING, RADIUS_PANEL, SURFACE, SURFACE_HOVER,
     SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_CARD_EXCERPT, TYPE_CARD_TITLE,
 };
 
@@ -63,7 +63,6 @@ const IMAGE_HEIGHT: f32 = 88.0;
 /// never shrinks below this.
 const IMAGE_MIN_HEIGHT: f32 = 48.0;
 const IMAGE_ICON: f32 = 24.0;
-const ANCHOR_GUIDE: f32 = 3.0;
 
 type CardClick = Rc<dyn Fn(LinkGesture)>;
 type IndexOpener = Rc<dyn Fn(usize, LinkGesture)>;
@@ -87,6 +86,8 @@ pub(crate) struct Card {
     pub(crate) excerpt: String,
     pub(crate) image: Option<CardImage>,
     pub(crate) anchor: bool,
+    /// A link target that does not exist yet, shown as a quiet card.
+    pub(crate) missing: bool,
 }
 
 /// A page as the link region sees it: identity plus what a card shows.
@@ -99,6 +100,7 @@ pub(crate) struct PageCard {
     pub(crate) title: String,
     pub(crate) excerpt: String,
     pub(crate) image: Option<CardImage>,
+    pub(crate) missing: bool,
 }
 
 impl PageCard {
@@ -109,6 +111,7 @@ impl PageCard {
             excerpt: self.excerpt.clone(),
             image: self.image.clone(),
             anchor: false,
+            missing: self.missing,
         }
     }
 
@@ -119,6 +122,7 @@ impl PageCard {
             excerpt: String::new(),
             image: None,
             anchor: true,
+            missing: false,
         }
     }
 }
@@ -142,7 +146,8 @@ pub(crate) struct LinkRows {
 ///
 /// - direct links and backlinks merge into one flat top row, so a mutual link
 ///   appears once;
-/// - a page used as a 2-hop anchor is not repeated in the top row;
+/// - a page used as a 2-hop anchor stays in the top row when it is a direct
+///   link or backlink; the anchor is repeated as the 2-hop heading;
 /// - a page shown in the top row is not shown as a child;
 /// - no page is shown as a child while it is an anchor of any row, so the
 ///   same page never appears twice across rows;
@@ -187,9 +192,6 @@ pub(crate) fn dedupe_links(
             })
         })
         .collect();
-
-    let shown_anchors: BTreeSet<&str> = rows.iter().map(|row| row.anchor.id.as_str()).collect();
-    top.retain(|page| !shown_anchors.contains(page.id.as_str()));
 
     LinkRows { top, rows }
 }
@@ -387,6 +389,14 @@ fn card_view(card: &Card, on_click: &CardClick) -> Div {
         .p(CARD_PADDING)
         .gap(CARD_GAP);
     root = root.child(card_title(card));
+    if card.missing {
+        root = root.child(div().flex_none().child(ui_text(
+            "未作成".to_owned(),
+            TYPE_CARD_EXCERPT,
+            TEXT_FAINT,
+        )));
+        return root;
+    }
     match &card.image {
         // Title → full-bleed image band → excerpt. The excerpt keeps the same
         // four-side padding as a text card; when it needs more lines than the
@@ -507,8 +517,9 @@ fn card_root(card: &Card, on_click: &CardClick) -> Div {
         })
 }
 
-/// The 2-hop anchor from design §8: no excerpt, no image, the title centered,
-/// `ACCENT_QUIET` with a thin `ACCENT` guide on the left edge.
+/// The 2-hop anchor from design §8: no excerpt, no image, the title centered
+/// on the card surface. A 2-hop heading is a page in its own right, not a
+/// decorated path marker.
 fn anchor_card(card: &Card, on_click: &CardClick) -> Div {
     div()
         .w(CARD_WIDTH)
@@ -518,9 +529,7 @@ fn anchor_card(card: &Card, on_click: &CardClick) -> Div {
         .flex_row()
         .rounded(CARD_RADIUS)
         .overflow_clip()
-        .border_l(ANCHOR_GUIDE)
-        .border_color(ACCENT)
-        .bg(ACCENT_QUIET)
+        .bg(SURFACE)
         .hover(|style| style.bg(SURFACE_HOVER))
         .cursor(CursorIcon::Pointer)
         .access({
@@ -556,7 +565,8 @@ fn anchor_card(card: &Card, on_click: &CardClick) -> Div {
 /// height; a longer title is clipped at the second line instead of pushing the
 /// excerpt out of the fixed card.
 fn card_title(card: &Card) -> Text {
-    ui_text(card.title.clone(), TITLE_SIZE, TEXT)
+    let color = if card.missing { MISSING } else { TEXT };
+    ui_text(fit_title(&card.title), TITLE_SIZE, color)
         .w_full()
         .font_weight(FontWeight::SEMIBOLD)
         .line_height(LineHeight::Relative(LINE_TITLE))
@@ -564,6 +574,64 @@ fn card_title(card: &Card) -> Text {
         .overflow_clip()
 }
 
+/// Fits a title to the card's two-line box with an ellipsis. The body font is
+/// proportional, so this measures wide (CJK) glyphs at a full em and narrow
+/// ones at a conservative fraction of it: a title never grows past two lines
+/// and pushes the image band or excerpt.
+/// Conservative wide-glyph test for fitting UI text (CJK, kana, hangul,
+/// full-width forms and emoji take a full em).
+fn is_wide_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x115f
+            | 0x2e80..=0xa4cf
+            | 0xac00..=0xd7a3
+            | 0xf900..=0xfaff
+            | 0xfe30..=0xfe6f
+            | 0xff00..=0xff60
+            | 0xffe0..=0xffe6
+            | 0x1f300..=0x1faff
+            | 0x20000..=0x3fffd
+    )
+}
+
+fn fit_title(title: &str) -> String {
+    const MAX_WIDTH: f32 = CARD_WIDTH - 2.0 * CARD_PADDING;
+    // Conservative advances: wide glyphs take a full em (with a little room),
+    // narrow ones most of their em, and the greedy wrap keeps the ellipsis on
+    // the second line.
+    let width_of = |ch: char| {
+        if is_wide_char(ch) {
+            TITLE_SIZE * 1.08
+        } else {
+            TITLE_SIZE * 0.72
+        }
+    };
+    let ellipsis_width = width_of('…');
+    let mut out: Vec<char> = Vec::new();
+    let mut lines = 1usize;
+    let mut line_width = 0.0f32;
+    for ch in title.chars() {
+        let width = width_of(ch);
+        if line_width + width > MAX_WIDTH {
+            if lines == 2 {
+                while !out.is_empty() && line_width + ellipsis_width > MAX_WIDTH {
+                    if let Some(removed) = out.pop() {
+                        line_width -= width_of(removed);
+                    }
+                }
+                out.push('…');
+                return out.into_iter().collect();
+            }
+            lines += 1;
+            line_width = 0.0;
+        }
+        line_width += width;
+        out.push(ch);
+    }
+    out.into_iter().collect()
+}
 /// The placeholder band for a card that has an image. See the module docs.
 fn image_slot() -> Div {
     div()
@@ -646,6 +714,7 @@ mod tests {
             title: title.to_owned(),
             excerpt: format!("{title} の抜粋"),
             image: None,
+            missing: false,
         }
     }
 
@@ -655,6 +724,7 @@ mod tests {
             excerpt: excerpt.to_owned(),
             image: None,
             anchor: false,
+            missing: false,
         }
     }
 
@@ -809,6 +879,7 @@ mod tests {
                 id: Some("a-1".to_owned()),
             }),
             anchor: false,
+            missing: false,
         }]);
         let root = card_root("写真");
         let kids = children(root);
@@ -864,20 +935,57 @@ mod tests {
     }
 
     #[test]
-    fn an_anchor_card_has_no_excerpt_and_keeps_its_guide() {
+    fn a_long_title_is_clamped_above_the_excerpt_without_overlap() {
+        let long = "とても長いタイトルのカードでサムネイルと抜粋を押し下げないラベル".repeat(4);
+        let _ui = mount(vec![card(&long, "抜粋テキスト")]);
+        let shown = fit_title(&long);
+        assert!(
+            shown.ends_with('…'),
+            "the long title is ellipsized: {shown:?}"
+        );
+        let title = find_text(&shown);
+        let excerpt = find_text("抜粋テキスト");
+        let card = card_root(&shown);
+        let (title_rect, excerpt_rect, card_rect) = with_doc(|d| {
+            (
+                d.window_rect(title).expect("title laid out"),
+                d.window_rect(excerpt).expect("excerpt laid out"),
+                d.window_rect(card).expect("card laid out"),
+            )
+        });
+        assert!(
+            title_rect.height <= (TITLE_LINE * 2.0).ceil() as i32 + 2,
+            "the title takes at most two lines: {title_rect:?}"
+        );
+        assert!(
+            title_rect.bottom() <= excerpt_rect.y,
+            "the excerpt starts below the title: {title_rect:?} vs {excerpt_rect:?}"
+        );
+        assert!(
+            title_rect.bottom() <= card_rect.bottom(),
+            "the title stays inside the card"
+        );
+    }
+
+    #[test]
+    fn an_anchor_card_has_no_excerpt_and_no_colored_guide() {
         let _ui = mount(vec![Card {
             title: "固定費の見直し".to_owned(),
             excerpt: "これは出てはいけない".to_owned(),
             image: Some(CardImage { id: None }),
             anchor: true,
+            missing: false,
         }]);
-        let root = card_root("固定費の見直し");
+        let title = find_text("固定費の見直し");
+        let root = with_doc(|d| {
+            let inner = d.nodes[title].parent.expect("the centered title box");
+            d.nodes[inner].parent.expect("the anchor card")
+        });
         let kids = children(root);
         assert_eq!(kids.len(), 1, "centered title only");
         with_doc(|d| {
             let node = &d.nodes[root];
-            assert_eq!(node.computed.border_left_width, ANCHOR_GUIDE);
-            assert_eq!(node.computed.border_color, ACCENT);
+            assert_eq!(node.computed.border_left_width, 0.0);
             assert_eq!(node.computed.radius_top_left, CARD_RADIUS);
         });
         assert!(
@@ -973,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn dedup_keeps_anchors_out_of_the_top_row() {
+    fn dedup_keeps_an_anchor_that_is_also_a_direct_link_in_the_top_row() {
         let direct = vec![page("a", "A"), page("via", "Via")];
         let two_hop = vec![TwoHopRow {
             anchor: page("via", "Via"),
@@ -981,7 +1089,7 @@ mod tests {
         }];
         let rows = dedupe_links(&direct, &[], &two_hop);
         let ids: Vec<&str> = rows.top.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, vec!["a"]);
+        assert_eq!(ids, vec!["a", "via"]);
         assert_eq!(rows.rows[0].anchor.id, "via");
     }
 

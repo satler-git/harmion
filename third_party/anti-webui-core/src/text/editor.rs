@@ -78,6 +78,10 @@ pub struct LineLook {
     /// Parts raised or lowered in their line, as CSS `vertical-align` does: a mark that is in one
     /// of these is.
     pub raised: Vec<(Range<usize>, VerticalAlign)>,
+    /// Parts whose underline is dashed, in line bytes. Only what is underlined shows it.
+    pub dashed: Vec<Range<usize>>,
+    /// How far wrapped lines after the first are indented, in logical pixels.
+    pub hanging_indent: f32,
 }
 
 impl LineLook {
@@ -298,6 +302,8 @@ pub struct RowLink {
     pub caret: Option<usize>,
     /// Where what is dragged over the editor would go, when it is in this line.
     pub drop_caret: Option<usize>,
+    /// How far wrapped lines after the first are indented, in logical pixels.
+    pub(crate) hanging_indent: f32,
 }
 
 impl RowLink {
@@ -412,6 +418,7 @@ fn display(line: &str, look: &LineLook, preedit: Option<(usize, &str)>) -> Displ
     let shown = text.len();
     text.push(' ');
 
+    let overlaps = |a: usize, b: usize| look.dashed.iter().any(|r| r.start < b && a < r.end);
     let mut spans: Vec<SpanData> = Vec::new();
     for (m, style) in tidy(&look.marks, line) {
         let align = look
@@ -419,18 +426,19 @@ fn display(line: &str, look: &LineLook, preedit: Option<(usize, &str)>) -> Displ
             .iter()
             .find(|(r, _)| r.start <= m.start && m.end <= r.end)
             .map_or(VerticalAlign::Baseline, |(_, a)| *a);
-        let span = |range: Range<usize>, style: &Rc<Style>| SpanData {
+        let span = |range: Range<usize>, style: &Rc<Style>, dashed: bool| SpanData {
             range,
             style: style.clone(),
             hover: None,
             align,
             on_click: None,
+            dashed_underline: dashed,
         };
         for &(disp, src, len) in &pieces {
             let a = m.start.max(src);
             let b = m.end.min(src + len);
             if a < b {
-                spans.push(span(disp + a - src..disp + b - src, &style));
+                spans.push(span(disp + a - src..disp + b - src, &style, overlaps(a, b)));
             }
         }
         // What is being written takes the style of what it is written in.
@@ -438,7 +446,7 @@ fn display(line: &str, look: &LineLook, preedit: Option<(usize, &str)>) -> Displ
             && m.start < p
             && p <= m.end
         {
-            spans.push(span(r.clone(), &style));
+            spans.push(span(r.clone(), &style, overlaps(m.start, m.end)));
         }
     }
     spans.sort_by_key(|s| s.range.start);
@@ -1400,7 +1408,13 @@ fn gutter_style(g: &Gutter, x: i32, w: i32) -> Style {
         .select_none()
 }
 
-fn link_of(host: NodeId, line: &str, d: &Display, preedit: Option<&Preedit>) -> RowLink {
+fn link_of(
+    host: NodeId,
+    line: &str,
+    d: &Display,
+    preedit: Option<&Preedit>,
+    hanging_indent: f32,
+) -> RowLink {
     RowLink {
         host,
         pieces: d.pieces.clone(),
@@ -1413,6 +1427,7 @@ fn link_of(host: NodeId, line: &str, d: &Display, preedit: Option<&Preedit>) -> 
             .map(|r| (r, preedit.and_then(|p| p.cursor))),
         caret: None,
         drop_caret: None,
+        hanging_indent,
     }
 }
 
@@ -1465,7 +1480,7 @@ fn build_row(
                     baseline: None,
                 })
                 .collect();
-            let link = link_of(host, line, &d, preedit.map(|p| p.1));
+            let link = link_of(host, line, &d, preedit.map(|p| p.1), look.hanging_indent);
             let mut node = text_node(d.text);
             if let NodeKind::Text(t) = &mut node.kind {
                 t.rich = Some(Box::new(RichData {
@@ -1544,7 +1559,9 @@ fn refill(
         && preedit.is_none()
         && old.marks == look.marks
         && old.replace == look.replace
-        && old.raised == look.raised;
+        && old.raised == look.raised
+        && old.dashed == look.dashed
+        && old.hanging_indent == look.hanging_indent;
     let Some(text) = slot.text else {
         return;
     };
@@ -1552,7 +1569,7 @@ fn refill(
         return;
     }
     let d = display(line, look, preedit.map(|(p, pe)| (p, pe.text.as_str())));
-    let link = link_of(host, line, &d, preedit.map(|p| p.1));
+    let link = link_of(host, line, &d, preedit.map(|p| p.1), look.hanging_indent);
     if let Some(n) = doc.nodes.get_mut(text)
         && let NodeKind::Text(t) = &mut n.kind
     {
@@ -3024,13 +3041,14 @@ mod tests {
             marks: vec![(2..6, style.clone()), (14..18, style)],
             replace: vec![(0..2, None), (6..8, None), (13..14, None), (18..24, None)],
             raised: vec![],
+            ..Default::default()
         };
         let d = display(line, &look, None);
         assert_eq!(d.text, "bold and link ");
         assert_eq!(d.shown, 13);
         let spans: Vec<_> = d.spans.iter().map(|s| s.range.clone()).collect();
         assert_eq!(spans, [0..4, 9..13]);
-        let link = link_of(NodeId::default(), line, &d, None);
+        let link = link_of(NodeId::default(), line, &d, None, 0.0);
         assert_eq!(link.to_display(2), 0);
         assert_eq!(link.to_display(0), 0);
         assert_eq!(link.to_display(7), 4);
@@ -3049,6 +3067,7 @@ mod tests {
             marks: vec![(2..6, style)],
             replace: vec![(0..2, None), (6..8, None)],
             raised: vec![],
+            ..Default::default()
         };
         let d = display("**bold**", &look, Some((4, "XY")));
         assert_eq!(d.text, "boXYld ");
@@ -3064,13 +3083,62 @@ mod tests {
             marks: vec![],
             replace: vec![(2..9, Some(Widget::new(1, crate::view::div)))],
             raised: vec![],
+            ..Default::default()
         };
         let d = display("a ![x](y) b", &look, None);
         assert_eq!(d.text, "a  b ");
         assert_eq!(d.boxes.len(), 1);
         assert_eq!(d.boxes[0].0, 2);
-        let link = link_of(NodeId::default(), "a ![x](y) b", &d, None);
+        let link = link_of(NodeId::default(), "a ![x](y) b", &d, None, 0.0);
         assert_eq!(link.to_source(2), 2);
         assert_eq!(link.to_source(3), 10);
+    }
+
+    #[test]
+    fn a_dashed_range_marks_the_spans_it_covers() {
+        let style = Rc::new(Style::default().underline());
+        let look = LineLook {
+            marks: vec![(0..4, style.clone()), (5..9, style)],
+            dashed: vec![3..4],
+            ..Default::default()
+        };
+        let d = display("abcd efgh", &look, None);
+        assert_eq!(d.spans.len(), 2);
+        assert_eq!(d.spans[0].range, 0..4);
+        assert!(d.spans[0].dashed_underline);
+        assert_eq!(d.spans[1].range, 5..9);
+        assert!(!d.spans[1].dashed_underline);
+        let parent = anti_webui_style::ComputedStyle::default();
+        let scale = crate::geometry::Scale::ONE;
+        let first = d.spans[0].resolve(&parent, scale);
+        assert!(first.paint.underline);
+        assert!(first.paint.dashed_underline);
+        assert!(!d.spans[1].resolve(&parent, scale).paint.dashed_underline);
+    }
+
+    #[test]
+    fn a_dashed_range_is_where_it_is_shown_when_markup_is_hidden() {
+        let style = Rc::new(Style::default().underline());
+        let look = LineLook {
+            marks: vec![(2..6, style)],
+            replace: vec![(0..2, None), (6..8, None)],
+            dashed: vec![4..6],
+            ..Default::default()
+        };
+        let d = display("**bold**", &look, None);
+        assert_eq!(d.spans.len(), 1);
+        assert_eq!(d.spans[0].range, 0..4);
+        assert!(d.spans[0].dashed_underline);
+    }
+
+    #[test]
+    fn a_link_keeps_the_lines_hanging_indent() {
+        let look = LineLook {
+            hanging_indent: 18.0,
+            ..Default::default()
+        };
+        let d = display("text", &look, None);
+        let link = link_of(NodeId::default(), "text", &d, None, look.hanging_indent);
+        assert_eq!(link.hanging_indent, 18.0);
     }
 }

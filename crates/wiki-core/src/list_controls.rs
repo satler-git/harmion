@@ -241,16 +241,15 @@ pub struct ListGuideItem {
     pub end: usize,
     /// Indent width in columns.
     pub depth: usize,
-    /// Leading indent bytes before the guide's column: the innermost indent
-    /// character's offset from the line start, or 0 for a top-level item.
+    /// Leading indent columns before the guide's column: the last column of
+    /// the item's indent, or 0 for a top-level item.
     /// Guides at the same depth share it, so solid and dashed guides land on
     /// one x; blank and non-list lines use it too.
     pub anchor: usize,
 }
 
 fn guide_anchor(item: &OutlineEditItem) -> usize {
-    let indent_bytes = item.marker_start.saturating_sub(item.start);
-    indent_bytes.saturating_sub(1)
+    item.indent.saturating_sub(1)
 }
 
 fn list_guide_items_with(
@@ -300,9 +299,9 @@ pub fn list_guide_items(text: &str, folded_starts: &[usize]) -> Vec<ListGuideIte
 pub struct IndentGuide {
     /// Zero-based line index the guide is drawn on.
     pub line: usize,
-    /// Leading indent bytes before the guide's column on that line. It is the
-    /// same for every line at the same depth, including non-list and blank
-    /// lines that carry no indent of their own.
+    /// Indent column before the guide's column on that line. It is the same
+    /// for every line at the same depth, including non-list and blank lines
+    /// that carry no indent of their own.
     pub anchor: usize,
     pub dashed: bool,
 }
@@ -509,6 +508,39 @@ mod tests {
             .expect("b has a solid guide");
         assert_eq!(solid_b.anchor, 1);
         assert_eq!(nested[0].1, solid_b.anchor);
+    }
+
+    #[test]
+    fn tab_indented_children_use_column_anchors() {
+        // One tab counts as two columns, so depth 2 children anchor at column 1.
+        let text = "- a\n\t- b\n\t- c\n- d";
+        let guides = indent_guides(text, &[]);
+        let solid: Vec<_> = guides
+            .iter()
+            .filter(|g| !g.dashed && (g.line == 1 || g.line == 2))
+            .collect();
+        assert_eq!(solid.len(), 2);
+        assert!(solid.iter().all(|g| g.anchor == 1));
+
+        // Mixed spaces and tabs at the same depth: the children's solid guides
+        // and the dashed connection across their grandchild share the anchor.
+        let mixed = "- a\n    - b\n\t\t\t- x\n\t\t- c";
+        let guides = indent_guides(mixed, &[]);
+        let solid_b = guides
+            .iter()
+            .find(|g| !g.dashed && g.line == 1)
+            .expect("b has a solid guide");
+        let solid_c = guides
+            .iter()
+            .find(|g| !g.dashed && g.line == 3)
+            .expect("c has a solid guide");
+        let dashed = guides
+            .iter()
+            .find(|g| g.dashed && g.line == 2)
+            .expect("x carries the dashed guide");
+        assert_eq!(solid_b.anchor, 3);
+        assert_eq!(solid_c.anchor, 3);
+        assert_eq!(dashed.anchor, 3);
     }
 
     #[test]

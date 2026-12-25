@@ -171,8 +171,16 @@ fn lifted_from(doc: &Document, id: NodeId) -> (Vec<NodeId>, Vec<NodeId>) {
     };
     let inside = |n: &NodeId| *n != id && doc.is_ancestor(id, *n);
     (
-        list.nodes[..list.negative].iter().copied().filter(inside).collect(),
-        list.nodes[list.negative..].iter().copied().filter(inside).collect(),
+        list.nodes[..list.negative]
+            .iter()
+            .copied()
+            .filter(inside)
+            .collect(),
+        list.nodes[list.negative..]
+            .iter()
+            .copied()
+            .filter(inside)
+            .collect(),
     )
 }
 
@@ -1280,7 +1288,7 @@ impl Painter<'_> {
                 }
                 self.chunk(id, part::CONTENT);
                 let color = if t.in_svg { text_fill(c) } else { c.color };
-                let base = (fade(color, opacity), c.underline, c.strikethrough);
+                let base = (fade(color, opacity), c.underline, c.strikethrough, false);
                 let ink = Ink {
                     shadows: &c.text_shadows,
                     strokes: &c.text_strokes,
@@ -1295,7 +1303,12 @@ impl Painter<'_> {
                         node.clip_shape(),
                         ink,
                         |brush| match brush.checked_sub(1).and_then(|i| rich.paint(i as usize)) {
-                            Some(p) => (fade(p.color, opacity), p.underline, p.strikethrough),
+                            Some(p) => (
+                                fade(p.color, opacity),
+                                p.underline,
+                                p.strikethrough,
+                                p.dashed_underline,
+                            ),
                             None => base,
                         },
                     ),
@@ -1949,7 +1962,7 @@ impl Painter<'_> {
     ) {
         let ink = Ink::PLAIN;
         self.text_layout_with(layout, origin, clip, ink, |_| {
-            (color, underline, strikethrough)
+            (color, underline, strikethrough, false)
         });
     }
 
@@ -1961,7 +1974,7 @@ impl Painter<'_> {
         origin: PointI,
         clip: Clip,
         ink: Ink<'_>,
-        style: impl Fn(Brush) -> (Color, bool, bool),
+        style: impl Fn(Brush) -> (Color, bool, bool, bool),
     ) {
         let scale = self.doc.scale.as_f32();
         let text = Lettering {
@@ -2146,7 +2159,7 @@ struct Lettering<'a, F> {
     style: &'a F,
 }
 
-impl<F: Fn(Brush) -> (Color, bool, bool)> Lettering<'_, F> {
+impl<F: Fn(Brush) -> (Color, bool, bool, bool)> Lettering<'_, F> {
     /// The letters, their strokes and their lines, moved by `shift`, into `out`: in their colors,
     /// or all in `tint` (for a shadow).
     fn letters(
@@ -2166,7 +2179,7 @@ impl<F: Fn(Brush) -> (Color, bool, bool)> Lettering<'_, F> {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                     continue;
                 };
-                let (color, underline, strikethrough) = style(glyph_run.style().brush);
+                let (color, underline, strikethrough, dashed) = style(glyph_run.style().brush);
                 let color = tint.unwrap_or(color);
                 let run = glyph_run.run();
                 let synthesis = run.synthesis();
@@ -2231,7 +2244,13 @@ impl<F: Fn(Brush) -> (Color, bool, bool)> Lettering<'_, F> {
                 if underline {
                     let t = m.underline_size.round().max(1.0) as i32;
                     let y = baseline - m.underline_offset.round() as i32;
-                    fill(RectI::new(x0, y, x1 - x0, t));
+                    if dashed {
+                        for (a, b) in dashed_runs(x0, x1, scale) {
+                            fill(RectI::new(a, y, b - a, t));
+                        }
+                    } else {
+                        fill(RectI::new(x0, y, x1 - x0, t));
+                    }
                 }
                 if strikethrough {
                     let t = m.strikethrough_size.round().max(1.0) as i32;
@@ -2240,5 +2259,32 @@ impl<F: Fn(Brush) -> (Color, bool, bool)> Lettering<'_, F> {
                 }
             }
         }
+    }
+}
+
+/// The runs of a `3px on / 6px off` dashed line across `x0..x1`, in physical pixels.
+fn dashed_runs(x0: i32, x1: i32, scale: f32) -> Vec<(i32, i32)> {
+    let on = (3.0 * scale).round().max(1.0) as i32;
+    let off = (6.0 * scale).round().max(1.0) as i32;
+    let mut runs = Vec::new();
+    let mut x = x0;
+    while x < x1 {
+        let end = x.saturating_add(on).min(x1);
+        runs.push((x, end));
+        x = x.saturating_add(on).saturating_add(off);
+    }
+    runs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dashed_underline_has_three_on_and_six_off_logical_pixels() {
+        assert_eq!(dashed_runs(0, 20, 1.0), vec![(0, 3), (9, 12), (18, 20)]);
+        assert_eq!(dashed_runs(0, 20, 2.0), vec![(0, 6), (18, 20)]);
+        // A small scale still leaves at least a pixel on and off.
+        assert_eq!(dashed_runs(0, 4, 0.1), vec![(0, 1), (2, 3)]);
     }
 }
