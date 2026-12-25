@@ -1,0 +1,432 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/close.svg" as iconClose
+import "../assets/icons/chevron-down.svg" as iconChevronDown
+import "../assets/icons/chevron-up.svg" as iconChevronUp
+
+// ---- トリガー --------------------------------------------------------------
+// 28px のヒット領域に 6px の点を置く。平常は点だけ。
+@variants(triggerSaving, triggerWarning, triggerError, triggerOffline)
+export trigger = frame {
+  doc: "右上ステータスドットのトリガー。通常は 6px の静かな点だけで、クリック領域は 28px を確保する。",
+  left: 0px,
+  top: 0px,
+  width: 28px,
+  height: 28px,
+  children: [halo, dot],
+
+  halo = frame {
+    left: 7px,
+    top: 7px,
+    width: 14px,
+    height: 14px,
+    corner-radius: 7px
+  }
+
+  dot = frame {
+    left: 11px,
+    top: 11px,
+    width: 6px,
+    height: 6px,
+    fill: colorTokens.colors.hairline-strong,
+    corner-radius: 3px
+  }
+}
+
+// 保存中・同期中。accent の点のまわりに細いリングを出す。
+export triggerSaving = frame : trigger {
+  doc: "保存中・同期中。accent の点のまわりに細いリングを出す。",
+  left: 0px,
+  top: 72px,
+
+  dot {
+    fill[0].color: colorTokens.colors.accent
+  }
+
+  halo {
+    border[0].color: colorTokens.colors.accent,
+    border[0].width: 1.5px,
+    left: 8px,
+    top: 8px,
+    width: 12px,
+    height: 12px,
+    corner-radius: 6px
+  }
+}
+
+// 再試行待ち（PlanRetry）。オレンジの点と淡いハロー。
+export triggerWarning = frame : trigger {
+  doc: "再試行待ち（PlanRetry）。オレンジの点と淡いハローで、通常の点より先に目に入るようにする。",
+  left: 0px,
+  top: 144px,
+
+  dot {
+    fill[0].color: colorTokens.colors.warning
+  }
+
+  halo {
+    fill[0].color: colorTokens.colors.warning,
+    fill[0].opacity: 0.18
+  }
+}
+
+// エラー・要介入。赤い点と淡いハロー。
+export triggerError = frame : trigger {
+  doc: "500 の連続失敗など要介入の状態。赤い点と淡いハロー。",
+  left: 0px,
+  top: 216px,
+
+  dot {
+    fill[0].color: colorTokens.colors.danger
+  }
+
+  halo {
+    fill[0].color: colorTokens.colors.danger,
+    fill[0].opacity: 0.22
+  }
+}
+
+// オフライン。色味のないグレーの点だけ。
+export triggerOffline = frame : trigger {
+  doc: "オフライン。色味のないグレーの点だけを出す。",
+  left: 0px,
+  top: 288px,
+
+  dot {
+    fill[0].color: colorTokens.colors.missing
+  }
+
+  halo {
+    display: .none
+  }
+}
+
+// ---- 状態バッジ ------------------------------------------------------------
+// 状態を短い文字で示すラベル。色だけに頼らない。
+@variants(badgeSaving, badgeWarning, badgeError, badgeOffline)
+export statusBadge = frame {
+  doc: "状態を短い文字で示すバッジ。色だけに頼らないため、必ずラベルを持つ。",
+  left: 96px,
+  top: 0px,
+  height: 18px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: colorTokens.colors.surface-raised,
+  corner-radius: 4px,
+  padding: [0px, 6px],
+  children: badgeLabel,
+
+  badgeLabel = text {
+    fill: colorTokens.colors.text-muted,
+    contents: "接続済み",
+    font-size: typeScale.typeScale.label,
+    font-style: "SemiBold"
+  }
+}
+
+export badgeSaving = frame : statusBadge {
+  doc: "保存中・同期中。",
+  left: 96px,
+  top: 56px,
+
+  badgeLabel {
+    fill[0].color: colorTokens.colors.accent,
+    contents: "保存中"
+  }
+}
+
+export badgeWarning = frame : statusBadge {
+  doc: "再試行待ち・保留中。",
+  left: 96px,
+  top: 112px,
+
+  badgeLabel {
+    fill[0].color: colorTokens.colors.warning,
+    contents: "再試行中"
+  }
+}
+
+export badgeError = frame : statusBadge {
+  doc: "エラー・要介入。",
+  left: 96px,
+  top: 168px,
+
+  badgeLabel {
+    fill[0].color: colorTokens.colors.danger,
+    contents: "要介入"
+  }
+}
+
+export badgeOffline = frame : statusBadge {
+  doc: "オフライン。",
+  left: 96px,
+  top: 224px,
+
+  badgeLabel {
+    fill[0].color: colorTokens.colors.missing,
+    contents: "オフライン"
+  }
+}
+
+// ---- ヘッダ ----------------------------------------------------------------
+// 状態の点・見出し・閉じるボタンを並べる共通ヘッダ。
+export statusHeader = frame {
+  doc: "共通ヘッダ。状態の点、見出し、閉じるボタン。左端の記号は状態の点かアプリのアイコンに差し替える。",
+  left: 0px,
+  top: 380px,
+  width: 340px,
+  height: 28px,
+  layout: {stack: {justify-content: .space-between, align-items: .center}},
+  children: [identity, close],
+
+  identity = frame {
+    layout: {stack: {align-items: .center, item-gap: 8px}},
+    children: [mark, title],
+
+    mark = frame {
+      width: 8px,
+      height: 8px,
+      fill: colorTokens.colors.danger,
+      corner-radius: 4px
+    }
+
+    title = text {
+      fill: colorTokens.colors.text,
+      contents: "保存できません",
+      font-size: typeScale.typeScale.small,
+      font-style: "SemiBold"
+    }
+  }
+
+  close = frame {
+    width: 28px,
+    height: 28px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    corner-radius: 6px,
+    children: closeIcon,
+
+    closeIcon = asset {
+      width: 14px,
+      height: 14px,
+      fill: colorTokens.colors.text-faint,
+      contents: iconClose
+    }
+  }
+}
+
+// ---- エラー本文 ------------------------------------------------------------
+// 人間が読める短文と、必要なら開く詳細。
+@variants(statusErrorExpanded)
+export statusError = frame {
+  doc: "直近のエラー理由。本文は人間が読める短文にし、HTTP ステータスや試行回数は詳細へ畳む。",
+  left: 0px,
+  top: 448px,
+  width: 340px,
+  layout: {stack: {direction: .column, item-gap: 6px}},
+  children: [summary, detailToggle, detailBody],
+
+  summary = text {
+    width: 100%,
+    fill: colorTokens.colors.text,
+    contents: "サーバーが応答しません",
+    font-size: typeScale.typeScale.small,
+    line-height: 1.5
+  }
+
+  detailToggle = frame {
+    layout: {stack: {align-items: .center, item-gap: 4px}},
+    children: [detailChevron, detailLabel],
+
+    detailChevron = asset {
+      width: 12px,
+      height: 12px,
+      fill: colorTokens.colors.text-faint,
+      contents: iconChevronDown
+    }
+
+    detailLabel = text {
+      fill: colorTokens.colors.text-faint,
+      contents: "詳細",
+      font-size: typeScale.typeScale.caption
+    }
+  }
+
+  detailBody = frame {
+    width: 100%,
+    display: .none,
+    layout: {stack: {direction: .column, item-gap: 2px}},
+    children: [detailAttempt, detailTime],
+
+    detailAttempt = text {
+      width: 100%,
+      fill: colorTokens.colors.text-muted,
+      contents: "HTTP 500 · 5回試行",
+      font-size: typeScale.typeScale.caption,
+      font-family: "Monaspace Argon"
+    }
+
+    detailTime = text {
+      width: 100%,
+      fill: colorTokens.colors.text-muted,
+      contents: "最終試行 13:41:08",
+      font-size: typeScale.typeScale.caption
+    }
+  }
+}
+
+export statusErrorExpanded = frame : statusError {
+  doc: "詳細を開いた状態。HTTP ステータスと試行の事実を出す。",
+  left: 0px,
+  top: 580px,
+
+  detailToggle {
+    detailChevron {
+      contents: iconChevronUp
+    }
+  }
+
+  detailBody {
+    display: .visible
+  }
+}
+
+// ---- 操作ボタン ------------------------------------------------------------
+@variants(actionPrimary, actionLink)
+export actionButton = frame {
+  doc: "ポップオーバーの操作ボタン。主操作は accent、副操作は surface、ミニマル案では文字だけのリンクにする。",
+  left: 0px,
+  top: 760px,
+  height: 30px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: colorTokens.colors.surface,
+  corner-radius: 6px,
+  padding: [0px, 12px],
+  children: label,
+
+  label = text {
+    fill: colorTokens.colors.text-muted,
+    contents: "再試行を中止",
+    font-size: typeScale.typeScale.small
+  }
+}
+
+export actionPrimary = frame : actionButton {
+  doc: "主操作。今すぐ再試行する。",
+  left: 140px,
+  top: 760px,
+  fill[0].color: colorTokens.colors.accent,
+
+  label {
+    fill[0].color: colorTokens.colors.bg,
+    contents: "今すぐ再試行",
+    font-style: "SemiBold"
+  }
+}
+
+export actionLink = frame : actionButton {
+  doc: "文字だけの操作。ミニマル案で使う。",
+  left: 300px,
+  top: 760px,
+  height: 28px,
+  padding-left: 8px,
+  padding-right: 8px,
+  fill[0].color: colorTokens.colors.accent,
+  fill[0].opacity: 0,
+
+  label {
+    fill[0].color: colorTokens.colors.accent,
+    contents: "今すぐ再試行"
+  }
+}
+
+// ---- 共通ポップオーバー -----------------------------------------------------
+// ヘッダ・接続先・保留件数・エラー本文・操作を1つにまとめた基本形。
+// 各画面はこれをインスタンス化し、使わない行を display: .none にして使う。
+export statusPopover = frame {
+  doc: "同期・接続ステータスの共通ポップオーバー。ヘッダ、接続先と状態バッジ、保留件数、エラー本文、操作を縦に並べる。使わない行はインスタンス側で display: .none にする。",
+  left: 0px,
+  top: 840px,
+  width: 340px,
+  layout: {stack: {direction: .column, item-gap: 12px}},
+  fill: colorTokens.colors.elevated,
+  border: colorTokens.colors.hairline,
+  shadow: {
+    drop-shadow: {
+      color: rgb(0%, 0%, 0%, 66.6667%),
+      offset: point(0px, 18px),
+      blur-radius: 44px
+    }
+  },
+  corner-radius: 12px,
+  padding: 16px,
+  children: [
+    popoverHeader,
+    popoverTarget,
+    popoverPending,
+    popoverError,
+    popoverActions
+  ],
+
+  popoverHeader = frame : statusHeader {
+    width: 100%
+  }
+
+  popoverTarget = frame {
+    width: 100%,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    children: [targetText, targetBadge],
+
+    targetText = text {
+      fill: colorTokens.colors.text-muted,
+      contents: "接続先 ノード: 自宅",
+      font-size: typeScale.typeScale.caption
+    }
+
+    targetBadge = frame : statusBadge {
+      badgeLabel {
+        contents: "接続済み"
+      }
+    }
+  }
+
+  popoverPending = frame {
+    width: 100%,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    children: [pendingText, pendingBadge],
+
+    pendingText = text {
+      fill: colorTokens.colors.text-muted,
+      contents: "未回収の保存",
+      font-size: typeScale.typeScale.caption
+    }
+
+    pendingBadge = frame : badgeWarning {
+      badgeLabel {
+        contents: "2件"
+      }
+    }
+  }
+
+  popoverError = frame : statusError {
+    width: 100%
+  }
+
+  popoverActions = frame {
+    width: 100%,
+    layout: {
+      stack: {justify-content: .end, align-items: .center, item-gap: 8px}
+    },
+    children: [stopButton, retryButton],
+
+    stopButton = frame : actionButton {
+      label {
+        contents: "再試行を中止"
+      }
+    }
+
+    retryButton = frame : actionPrimary {
+      label {
+        contents: "今すぐ再試行"
+      }
+    }
+  }
+}

@@ -1,0 +1,726 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../components/status.elyx" as statusUi
+import "../assets/icons/chevron-up.svg" as iconChevronUp
+
+// ---- トリガー状態 ------------------------------------------------------------
+triggerNormal = frame {
+  doc: "通常オンライン。右上の 6px の静かな点だけを出し、普段は主張しない。クリックするとこの状態のポップオーバーを開く。",
+  left: 0px,
+  top: 0px,
+  width: 300px,
+  height: 180px,
+  fill: colorTokens.colors.bg,
+  corner-radius: 12px,
+  overflow: .clip,
+  children: [normalTitle, normalLine, normalTrigger],
+
+  normalTitle = text {
+    left: 24px,
+    top: 68px,
+    fill: colorTokens.colors.text,
+    contents: "家計の記録",
+    font-size: typeScale.typeScale.h1,
+    font-style: "SemiBold"
+  }
+
+  normalLine = text {
+    left: 24px,
+    top: 114px,
+    fill: colorTokens.colors.text-muted,
+    contents: "毎月の支出を記録する。",
+    font-size: typeScale.typeScale.body
+  }
+
+  normalTrigger = frame : statusUi.trigger {
+    left: 257px,
+    top: 8px
+  }
+}
+
+triggerSaving = frame {
+  doc: "保存中・同期中。accent の点に細いリング。保存が終われば通常の点に戻る。",
+  left: 620px,
+  top: 0px,
+  width: 300px,
+  height: 180px,
+  fill: colorTokens.colors.bg,
+  corner-radius: 12px,
+  overflow: .clip,
+  children: [savingTitle, savingLine, savingTrigger],
+
+  savingTitle = text {
+    left: 24px,
+    top: 68px,
+    fill: colorTokens.colors.text,
+    contents: "家計の記録",
+    font-size: typeScale.typeScale.h1,
+    font-style: "SemiBold"
+  }
+
+  savingLine = text {
+    left: 24px,
+    top: 114px,
+    fill: colorTokens.colors.text-muted,
+    contents: "毎月の支出を記録する。",
+    font-size: typeScale.typeScale.body
+  }
+
+  savingTrigger = frame : statusUi.triggerSaving {
+    left: 257px,
+    top: 8px
+  }
+}
+
+triggerWarning = frame {
+  doc: "再試行待ち（PlanRetry）。保存の成否が不明で同じ内容を再送している間のオレンジの点。",
+  left: 1240px,
+  top: 0px,
+  width: 300px,
+  height: 180px,
+  fill: colorTokens.colors.bg,
+  corner-radius: 12px,
+  overflow: .clip,
+  children: [warningTitle, warningLine, warningTrigger],
+
+  warningTitle = text {
+    left: 24px,
+    top: 68px,
+    fill: colorTokens.colors.text,
+    contents: "家計の記録",
+    font-size: typeScale.typeScale.h1,
+    font-style: "SemiBold"
+  }
+
+  warningLine = text {
+    left: 24px,
+    top: 114px,
+    fill: colorTokens.colors.text-muted,
+    contents: "毎月の支出を記録する。",
+    font-size: typeScale.typeScale.body
+  }
+
+  warningTrigger = frame : statusUi.triggerWarning {
+    left: 257px,
+    top: 8px
+  }
+}
+
+triggerError = frame {
+  doc: "エラー・要介入。500 の連続失敗や未回収の保存が残っている時の赤い点。ポップオーバーで脱出操作を出す。",
+  left: 1860px,
+  top: 0px,
+  width: 300px,
+  height: 180px,
+  fill: colorTokens.colors.bg,
+  corner-radius: 12px,
+  overflow: .clip,
+  children: [errorTitle, errorLine, errorTrigger],
+
+  errorTitle = text {
+    left: 24px,
+    top: 68px,
+    fill: colorTokens.colors.text,
+    contents: "家計の記録",
+    font-size: typeScale.typeScale.h1,
+    font-style: "SemiBold"
+  }
+
+  errorLine = text {
+    left: 24px,
+    top: 114px,
+    fill: colorTokens.colors.text-muted,
+    contents: "毎月の支出を記録する。",
+    font-size: typeScale.typeScale.body
+  }
+
+  errorTrigger = frame : statusUi.triggerError {
+    left: 257px,
+    top: 8px
+  }
+}
+
+triggerOffline = frame {
+  doc: "オフライン。色味のないグレーの点。編集はこの端末に残り、保存は接続が戻ってから再開する。",
+  left: 2480px,
+  top: 0px,
+  width: 300px,
+  height: 180px,
+  fill: colorTokens.colors.bg,
+  corner-radius: 12px,
+  overflow: .clip,
+  children: [offlineTitle, offlineLine, offlineTrigger],
+
+  offlineTitle = text {
+    left: 24px,
+    top: 68px,
+    fill: colorTokens.colors.text,
+    contents: "家計の記録",
+    font-size: typeScale.typeScale.h1,
+    font-style: "SemiBold"
+  }
+
+  offlineLine = text {
+    left: 24px,
+    top: 114px,
+    fill: colorTokens.colors.text-muted,
+    contents: "毎月の支出を記録する。",
+    font-size: typeScale.typeScale.body
+  }
+
+  offlineTrigger = frame : statusUi.triggerOffline {
+    left: 257px,
+    top: 8px
+  }
+}
+
+// ---- 案A: ミニマル -----------------------------------------------------------
+variantANormal = frame {
+  doc: "案A（ミニマル・300px）の平常時。見出しと接続先の1行だけを出し、件数・エラー・操作は正常時に隠す。普段の編集を最も邪魔しないが、障害時の操作は目立たない。",
+  left: 0px,
+  top: 400px,
+  width: 480px,
+  height: 300px,
+  fill: colorTokens.colors.bg,
+  corner-radius: 12px,
+  overflow: .clip,
+  children: [aNormalTitle, aNormalLine, aNormalTrigger, aNormalPopover],
+
+  aNormalTitle = text {
+    left: 48px,
+    top: 68px,
+    fill: colorTokens.colors.text,
+    contents: "家計の記録",
+    font-size: typeScale.typeScale.h1,
+    font-style: "SemiBold"
+  }
+
+  aNormalLine = text {
+    left: 48px,
+    top: 118px,
+    width: 300px,
+    fill: colorTokens.colors.text,
+    contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  aNormalTrigger = frame : statusUi.trigger {
+    left: 437px,
+    top: 8px
+  }
+
+  aNormalPopover = frame {
+    left: 168px,
+    top: 44px,
+    width: 300px,
+    layout: {stack: {direction: .column, item-gap: 8px}},
+    fill: colorTokens.colors.elevated,
+    border: colorTokens.colors.hairline,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 66.6667%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    padding: 14px,
+    children: [aNormalHead, aNormalTarget],
+
+    aNormalHead = frame : statusUi.statusHeader {
+      width: 100%,
+
+      identity {
+        mark {
+          fill[0].color: colorTokens.colors.hairline-strong
+        }
+
+        title {
+          contents: "同期済み"
+        }
+      }
+    }
+
+    aNormalTarget = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [aNormalTargetText, aNormalTargetState],
+
+      aNormalTargetText = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "接続先 ローカル",
+        font-size: typeScale.typeScale.caption
+      }
+
+      aNormalTargetState = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "接続済み",
+        font-size: typeScale.typeScale.caption
+      }
+    }
+  }
+}
+
+variantAError = frame {
+  doc: "案A（ミニマル・300px）の要介入時。本文は1行＋詳細、操作は文字だけのリンク。幅と高さは最小だが、「再試行を中止」の位置が控えめで、500 からの脱出では見落としやすい。",
+  left: 0px,
+  top: 820px,
+  width: 480px,
+  height: 430px,
+  fill: colorTokens.colors.bg,
+  corner-radius: 12px,
+  overflow: .clip,
+  children: [aErrorTitle, aErrorLine, aErrorTrigger, aErrorPopover],
+
+  aErrorTitle = text {
+    left: 48px,
+    top: 68px,
+    fill: colorTokens.colors.text,
+    contents: "家計の記録",
+    font-size: typeScale.typeScale.h1,
+    font-style: "SemiBold"
+  }
+
+  aErrorLine = text {
+    left: 48px,
+    top: 118px,
+    width: 300px,
+    fill: colorTokens.colors.text,
+    contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  aErrorTrigger = frame : statusUi.triggerError {
+    left: 437px,
+    top: 8px
+  }
+
+  aErrorPopover = frame {
+    left: 168px,
+    top: 44px,
+    width: 300px,
+    layout: {stack: {direction: .column, item-gap: 8px}},
+    fill: colorTokens.colors.elevated,
+    border: colorTokens.colors.hairline,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 66.6667%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    padding: 14px,
+    children: [
+      aErrorHead,
+      aErrorTarget,
+      aErrorPending,
+      aErrorBody,
+      aErrorActions
+    ],
+
+    aErrorHead = frame : statusUi.statusHeader {
+      width: 100%
+    }
+
+    aErrorTarget = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [aErrorTargetText, aErrorTargetState],
+
+      aErrorTargetText = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "接続先 ノード: 自宅",
+        font-size: typeScale.typeScale.caption
+      }
+
+      aErrorTargetState = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "接続済み",
+        font-size: typeScale.typeScale.caption
+      }
+    }
+
+    aErrorPending = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [aErrorPendingText, aErrorPendingCount],
+
+      aErrorPendingText = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "未回収の保存",
+        font-size: typeScale.typeScale.caption
+      }
+
+      aErrorPendingCount = text {
+        fill: colorTokens.colors.warning,
+        contents: "2件",
+        font-size: typeScale.typeScale.caption,
+        font-style: "SemiBold"
+      }
+    }
+
+    aErrorBody = frame : statusUi.statusError {
+      width: 100%
+    }
+
+    aErrorActions = frame {
+      width: 100%,
+      layout: {
+        stack: {justify-content: .end, align-items: .center, item-gap: 4px}
+      },
+      children: [aErrorStop, aErrorRetry],
+
+      aErrorStop = frame : statusUi.actionLink {
+        label {
+          fill[0].color: colorTokens.colors.text-muted,
+          contents: "再試行を中止"
+        }
+      }
+
+      aErrorRetry = frame : statusUi.actionLink {
+        label {
+          contents: "今すぐ再試行"
+        }
+      }
+    }
+  }
+}
+
+// ---- 案B: 状態カード ---------------------------------------------------------
+variantBNormal = frame {
+  doc: "案B（状態カード・340px）の平常時。共通ポップオーバーの行を使い、平常時は保留件数・エラー・操作の行を隠す。見出しと接続先だけの落ち着いたカード。",
+  left: 800px,
+  top: 400px,
+  width: 480px,
+  height: 300px,
+  fill: colorTokens.colors.bg,
+  corner-radius: 12px,
+  overflow: .clip,
+  children: [bNormalTitle, bNormalLine, bNormalTrigger, bNormalPopover],
+
+  bNormalTitle = text {
+    left: 48px,
+    top: 68px,
+    fill: colorTokens.colors.text,
+    contents: "家計の記録",
+    font-size: typeScale.typeScale.h1,
+    font-style: "SemiBold"
+  }
+
+  bNormalLine = text {
+    left: 48px,
+    top: 118px,
+    width: 250px,
+    fill: colorTokens.colors.text,
+    contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  bNormalTrigger = frame : statusUi.trigger {
+    left: 437px,
+    top: 8px
+  }
+
+  bNormalPopover = frame : statusUi.statusPopover {
+    left: 128px,
+    top: 44px,
+
+    popoverHeader {
+      identity {
+        mark {
+          fill[0].color: colorTokens.colors.hairline-strong
+        }
+
+        title {
+          contents: "同期済み"
+        }
+      }
+    }
+
+    popoverActions {
+      display: .none
+    }
+
+    popoverError {
+      display: .none
+    }
+
+    popoverPending {
+      display: .none
+    }
+
+    popoverTarget {
+      targetText {
+        contents: "接続先 ローカル"
+      }
+    }
+  }
+}
+
+variantBError = frame {
+  doc: "案B（状態カード・340px）の要介入時。接続先・未回収件数・エラー・詳細・操作を1枚にまとめ、今すぐ再試行を主操作、再試行を中止を副操作に置く。平常との差は行の出現だけ。",
+  left: 800px,
+  top: 820px,
+  width: 480px,
+  height: 430px,
+  fill: colorTokens.colors.bg,
+  corner-radius: 12px,
+  overflow: .clip,
+  children: [bErrorTitle, bErrorLine, bErrorTrigger, bErrorPopover],
+
+  bErrorTitle = text {
+    left: 48px,
+    top: 68px,
+    fill: colorTokens.colors.text,
+    contents: "家計の記録",
+    font-size: typeScale.typeScale.h1,
+    font-style: "SemiBold"
+  }
+
+  bErrorLine = text {
+    left: 48px,
+    top: 118px,
+    width: 250px,
+    fill: colorTokens.colors.text,
+    contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  bErrorTrigger = frame : statusUi.triggerError {
+    left: 437px,
+    top: 8px
+  }
+
+  bErrorPopover = frame : statusUi.statusPopover {
+    left: 128px,
+    top: 44px,
+
+    popoverError {
+      detailToggle {
+        detailChevron {
+          contents: iconChevronUp
+        }
+      }
+
+      detailBody {
+        display: .visible
+      }
+    }
+
+    popoverTarget {
+      targetText {
+        contents: "接続先 ノード: 自宅"
+      }
+    }
+  }
+}
+
+// ---- 案C: 障害優先 -----------------------------------------------------------
+variantCNormal = frame {
+  doc: "案C（障害優先）の平常時。240pxの1行ポップオーバーに点と「ローカル・接続済み」だけ。平常時の存在感は最小で、異常時だけ大きなパネルに展開する。",
+  left: 1600px,
+  top: 400px,
+  width: 480px,
+  height: 300px,
+  fill: colorTokens.colors.bg,
+  corner-radius: 12px,
+  overflow: .clip,
+  children: [cNormalTitle, cNormalLine, cNormalTrigger, cNormalPopover],
+
+  cNormalTitle = text {
+    left: 48px,
+    top: 68px,
+    fill: colorTokens.colors.text,
+    contents: "家計の記録",
+    font-size: typeScale.typeScale.h1,
+    font-style: "SemiBold"
+  }
+
+  cNormalLine = text {
+    left: 48px,
+    top: 118px,
+    width: 220px,
+    fill: colorTokens.colors.text,
+    contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  cNormalTrigger = frame : statusUi.trigger {
+    left: 437px,
+    top: 8px
+  }
+
+  cNormalPopover = frame {
+    left: 228px,
+    top: 44px,
+    width: 240px,
+    height: 44px,
+    layout: {stack: {align-items: .center, item-gap: 8px}},
+    fill: colorTokens.colors.elevated,
+    border: colorTokens.colors.hairline,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 66.6667%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    padding: [0px, 14px],
+    children: [cNormalMark, cNormalText],
+
+    cNormalMark = frame {
+      width: 8px,
+      height: 8px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 4px
+    }
+
+    cNormalText = text {
+      fill: colorTokens.colors.text-muted,
+      contents: "ローカル · 接続済み",
+      font-size: typeScale.typeScale.small
+    }
+  }
+}
+
+variantCError = frame {
+  doc: "案C（障害優先）の要介入時。360pxに広げ、今すぐ再試行を全幅の主操作にし、再試行を中止とローカル下書きを保持を並べる。500 からの脱出は最も分かりやすい代わりに、平常との差が大きい。",
+  left: 1600px,
+  top: 820px,
+  width: 480px,
+  height: 430px,
+  fill: colorTokens.colors.bg,
+  corner-radius: 12px,
+  overflow: .clip,
+  children: [cErrorTitle, cErrorLine, cErrorTrigger, cErrorPopover],
+
+  cErrorTitle = text {
+    left: 48px,
+    top: 68px,
+    fill: colorTokens.colors.text,
+    contents: "家計の記録",
+    font-size: typeScale.typeScale.h1,
+    font-style: "SemiBold"
+  }
+
+  cErrorLine = text {
+    left: 48px,
+    top: 118px,
+    width: 220px,
+    fill: colorTokens.colors.text,
+    contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握する。",
+    font-size: typeScale.typeScale.body,
+    line-height: 1.75
+  }
+
+  cErrorTrigger = frame : statusUi.triggerError {
+    left: 437px,
+    top: 8px
+  }
+
+  cErrorPopover = frame {
+    left: 108px,
+    top: 44px,
+    width: 360px,
+    layout: {stack: {direction: .column, item-gap: 12px}},
+    fill: colorTokens.colors.elevated,
+    border: colorTokens.colors.hairline,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 66.6667%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    padding: 16px,
+    children: [
+      cErrorHead,
+      cErrorTarget,
+      cErrorPending,
+      cErrorBody,
+      cErrorActions
+    ],
+
+    cErrorHead = frame : statusUi.statusHeader {
+      width: 100%
+    }
+
+    cErrorTarget = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [cErrorTargetText, cErrorTargetBadge],
+
+      cErrorTargetText = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "接続先 ノード: 自宅",
+        font-size: typeScale.typeScale.caption
+      }
+
+      cErrorTargetBadge = frame : statusUi.statusBadge {
+        badgeLabel {
+          contents: "接続済み"
+        }
+      }
+    }
+
+    cErrorPending = frame {
+      width: 100%,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [cErrorPendingText, cErrorPendingBadge],
+
+      cErrorPendingText = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "未回収の保存",
+        font-size: typeScale.typeScale.caption
+      }
+
+      cErrorPendingBadge = frame : statusUi.badgeWarning {
+        badgeLabel {
+          contents: "2件"
+        }
+      }
+    }
+
+    cErrorBody = frame : statusUi.statusErrorExpanded {
+      width: 100%
+    }
+
+    cErrorActions = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 8px}},
+      children: [cErrorRetry, cErrorSecondary],
+
+      cErrorRetry = frame : statusUi.actionPrimary {
+        width: 100%
+      }
+
+      cErrorSecondary = frame {
+        width: 100%,
+        layout: {
+          stack: {justify-content: .end, align-items: .center, item-gap: 8px}
+        },
+        children: [cErrorStop, cErrorKeep],
+
+        cErrorStop = frame : statusUi.actionButton {
+          label {
+            contents: "再試行を中止"
+          }
+        }
+
+        cErrorKeep = frame : statusUi.actionButton {
+          label {
+            contents: "ローカル下書きを保持"
+          }
+        }
+      }
+    }
+  }
+}

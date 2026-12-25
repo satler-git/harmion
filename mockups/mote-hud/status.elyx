@@ -1,0 +1,373 @@
+import "../folio-desktop/tokens/type.elyx" as typeScale
+import "../folio-desktop/components/status.elyx" as statusUi
+import "../folio-desktop/assets/icons/chevron-up.svg" as iconChevronUp
+
+// 通常時。左上の 3 点ロゴは accent のまま。ポップオーバーは開かない。
+moteHudNormal = frame {
+  doc: "Mote HUD の通常時。左上の 3 点ロゴは accent のまま。異常が無い間はポップオーバーも点も出さない。",
+  left: 0px,
+  top: 0px,
+  width: 640px,
+  height: 180px,
+  fill: rgb(9.0196%, 7.8431%, 12.1569%),
+  corner-radius: 18px,
+  overflow: .clip,
+  children: [normalDate, normalRowOne, normalRowTwo, normalMark],
+
+  normalDate = text {
+    left: 64px,
+    top: 22px,
+    fill: rgb(56.0784%, 51.7647%, 63.1373%),
+    contents: "11月27日（金）",
+    font-size: typeScale.typeScale.caption
+  }
+
+  normalRowOne = text {
+    left: 20px,
+    top: 88px,
+    fill: rgb(98.0392%, 96.4706%, 100%),
+    contents: "レシートの写真を撮っておいた",
+    font-size: 13.5
+  }
+
+  normalRowTwo = text {
+    left: 20px,
+    top: 126px,
+    fill: rgb(98.0392%, 96.4706%, 100%),
+    contents: "来月の固定費を見直す",
+    font-size: 13.5
+  }
+
+  normalMark = frame {
+    left: 16px,
+    top: 23px,
+    width: 18px,
+    height: 18px,
+    children: [normalDotSmall, normalDotMid, normalDotRight],
+
+    normalDotSmall = frame {
+      left: 2px,
+      top: 9px,
+      width: 4px,
+      height: 4px,
+      fill: rgb(85.098%, 75.2941%, 100%),
+      corner-radius: 2px
+    }
+
+    normalDotMid = frame {
+      left: 7px,
+      top: 3px,
+      width: 6px,
+      height: 6px,
+      fill: {color: rgb(85.098%, 75.2941%, 100%), opacity: 0.9},
+      corner-radius: 3px
+    }
+
+    normalDotRight = frame {
+      left: 13px,
+      top: 12px,
+      width: 3px,
+      height: 3px,
+      fill: {color: rgb(85.098%, 75.2941%, 100%), opacity: 0.65},
+      corner-radius: 2px
+    }
+  }
+}
+
+// 再試行待ち。ロゴを warning にし、共通ポップオーバーで未送信件数と理由を出す。
+moteHudRetrying = frame {
+  doc: "Mote HUD の再試行待ち。左上の 3 点ロゴを warning にし、共通ポップオーバーを HUD の寸法（272px 幅・padding 12px・行間 6px）で開く。未送信件数、短い理由、再送・中止を出す。",
+  left: 0px,
+  top: 300px,
+  width: 640px,
+  height: 380px,
+  fill: rgb(9.0196%, 7.8431%, 12.1569%),
+  corner-radius: 18px,
+  overflow: .clip,
+  children: [retryDate, retryRowOne, retryRowTwo, retryMark, retryPopover],
+
+  retryDate = text {
+    left: 64px,
+    top: 22px,
+    fill: rgb(56.0784%, 51.7647%, 63.1373%),
+    contents: "11月27日（金）",
+    font-size: typeScale.typeScale.caption
+  }
+
+  retryRowOne = text {
+    left: 20px,
+    top: 88px,
+    fill: rgb(98.0392%, 96.4706%, 100%),
+    contents: "レシートの写真を撮っておいた",
+    font-size: 13.5
+  }
+
+  retryRowTwo = text {
+    left: 20px,
+    top: 126px,
+    fill: rgb(98.0392%, 96.4706%, 100%),
+    contents: "来月の固定費を見直す",
+    font-size: 13.5
+  }
+
+  retryMark = frame {
+    left: 16px,
+    top: 23px,
+    width: 18px,
+    height: 18px,
+    children: [retryDotSmall, retryDotMid, retryDotRight],
+
+    retryDotSmall = frame {
+      left: 2px,
+      top: 9px,
+      width: 4px,
+      height: 4px,
+      fill: rgb(100%, 81.1765%, 43.9216%),
+      corner-radius: 2px
+    }
+
+    retryDotMid = frame {
+      left: 7px,
+      top: 3px,
+      width: 6px,
+      height: 6px,
+      fill: {color: rgb(100%, 81.1765%, 43.9216%), opacity: 0.9},
+      corner-radius: 3px
+    }
+
+    retryDotRight = frame {
+      left: 13px,
+      top: 12px,
+      width: 3px,
+      height: 3px,
+      fill: {color: rgb(100%, 81.1765%, 43.9216%), opacity: 0.65},
+      corner-radius: 2px
+    }
+  }
+
+  retryPopover = frame : statusUi.statusPopover {
+    left: 16px,
+    top: 51px,
+    width: 272px,
+    corner-radius: 10px,
+    padding-top: 12px,
+    padding-left: 12px,
+    padding-bottom: 12px,
+    padding-right: 12px,
+    border[0].color: rgb(16.4706%, 14.1176%, 21.1765%),
+    fill[0].color: rgb(11.3725%, 9.8039%, 15.2941%),
+    layout.stack.item-gap: 6px,
+    shadow[0].drop-shadow.blur-radius: 24px,
+    shadow[0].drop-shadow.color: rgb(1.9608%, 1.1765%, 3.1373%, 60%),
+    shadow[0].drop-shadow.offset: [0px, 10px],
+
+    popoverActions {
+      retryButton {
+        fill[0].color: rgb(85.098%, 75.2941%, 100%),
+        height: 26px,
+        padding-left: 10px,
+        padding-right: 10px,
+
+        label {
+          fill[0].color: rgb(14.1176%, 10.1961%, 20%),
+          contents: "今すぐ再送"
+        }
+      }
+
+      stopButton {
+        fill[0].color: rgb(9.8039%, 8.2353%, 12.549%),
+        height: 26px,
+        padding-left: 10px,
+        padding-right: 10px,
+
+        label {
+          fill[0].color: rgb(78.8235%, 74.5098%, 85.8824%),
+          contents: "再送を中止"
+        }
+      }
+    }
+
+    popoverPending {
+      pendingBadge {
+        badgeLabel {
+          fill[0].color: rgb(100%, 81.1765%, 43.9216%)
+        }
+      }
+
+      pendingText {
+        contents: "未送信"
+      }
+    }
+
+    popoverError {
+      summary {
+        contents: "ノードが応答しません"
+      }
+    }
+
+    popoverHeader {
+      identity {
+        title {
+          fill[0].color: rgb(98.0392%, 96.4706%, 100%),
+          contents: "再試行中"
+        }
+
+        mark {
+          fill[0].color: rgb(100%, 81.1765%, 43.9216%)
+        }
+      }
+    }
+  }
+}
+
+// エラー。詳細を開いた状態で、同じ構造のまま操作だけを変える。
+moteHudError = frame {
+  doc: "Mote HUD のエラー。3 点ロゴを warning にし、共通ポップオーバーの詳細を開く。HUD は Folio と違い異常を警告色に集約するため、danger は使わない。",
+  left: 0px,
+  top: 780px,
+  width: 640px,
+  height: 440px,
+  fill: rgb(9.0196%, 7.8431%, 12.1569%),
+  corner-radius: 18px,
+  overflow: .clip,
+  children: [errorDate, errorRowOne, errorRowTwo, errorMark, errorPopover],
+
+  errorDate = text {
+    left: 64px,
+    top: 22px,
+    fill: rgb(56.0784%, 51.7647%, 63.1373%),
+    contents: "11月27日（金）",
+    font-size: typeScale.typeScale.caption
+  }
+
+  errorRowOne = text {
+    left: 20px,
+    top: 88px,
+    fill: rgb(98.0392%, 96.4706%, 100%),
+    contents: "レシートの写真を撮っておいた",
+    font-size: 13.5
+  }
+
+  errorRowTwo = text {
+    left: 20px,
+    top: 126px,
+    fill: rgb(98.0392%, 96.4706%, 100%),
+    contents: "来月の固定費を見直す",
+    font-size: 13.5
+  }
+
+  errorMark = frame {
+    left: 16px,
+    top: 23px,
+    width: 18px,
+    height: 18px,
+    children: [errorDotSmall, errorDotMid, errorDotRight],
+
+    errorDotSmall = frame {
+      left: 2px,
+      top: 9px,
+      width: 4px,
+      height: 4px,
+      fill: rgb(100%, 81.1765%, 43.9216%),
+      corner-radius: 2px
+    }
+
+    errorDotMid = frame {
+      left: 7px,
+      top: 3px,
+      width: 6px,
+      height: 6px,
+      fill: {color: rgb(100%, 81.1765%, 43.9216%), opacity: 0.9},
+      corner-radius: 3px
+    }
+
+    errorDotRight = frame {
+      left: 13px,
+      top: 12px,
+      width: 3px,
+      height: 3px,
+      fill: {color: rgb(100%, 81.1765%, 43.9216%), opacity: 0.65},
+      corner-radius: 2px
+    }
+  }
+
+  errorPopover = frame : statusUi.statusPopover {
+    left: 16px,
+    top: 51px,
+    width: 272px,
+    corner-radius: 10px,
+    padding-top: 12px,
+    padding-left: 12px,
+    padding-bottom: 12px,
+    padding-right: 12px,
+    border[0].color: rgb(16.4706%, 14.1176%, 21.1765%),
+    fill[0].color: rgb(11.3725%, 9.8039%, 15.2941%),
+    layout.stack.item-gap: 6px,
+    shadow[0].drop-shadow.blur-radius: 24px,
+    shadow[0].drop-shadow.color: rgb(1.9608%, 1.1765%, 3.1373%, 60%),
+    shadow[0].drop-shadow.offset: [0px, 10px],
+
+    popoverActions {
+      retryButton {
+        fill[0].color: rgb(85.098%, 75.2941%, 100%),
+        height: 26px,
+        padding-left: 10px,
+        padding-right: 10px,
+
+        label {
+          fill[0].color: rgb(14.1176%, 10.1961%, 20%),
+          contents: "今すぐ再送"
+        }
+      }
+
+      stopButton {
+        fill[0].color: rgb(9.8039%, 8.2353%, 12.549%),
+        height: 26px,
+        padding-left: 10px,
+        padding-right: 10px,
+
+        label {
+          fill[0].color: rgb(78.8235%, 74.5098%, 85.8824%),
+          contents: "再送を中止"
+        }
+      }
+    }
+
+    popoverPending {
+      pendingBadge {
+        badgeLabel {
+          fill[0].color: rgb(100%, 81.1765%, 43.9216%)
+        }
+      }
+
+      pendingText {
+        contents: "未送信"
+      }
+    }
+
+    popoverError {
+      detailToggle {
+        detailChevron {
+          contents: iconChevronUp
+        }
+      }
+
+      detailBody {
+        display: .visible
+      }
+    }
+
+    popoverHeader {
+      identity {
+        title {
+          fill[0].color: rgb(98.0392%, 96.4706%, 100%),
+          contents: "送信できません"
+        }
+
+        mark {
+          fill[0].color: rgb(100%, 81.1765%, 43.9216%)
+        }
+      }
+    }
+  }
+}

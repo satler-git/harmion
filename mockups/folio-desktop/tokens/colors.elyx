@@ -37,6 +37,7 @@ export colors = tokens {
   accent-quiet: oklch(24.5%, 0.030, 282deg), // #1E1F2F アクセントの薄い面
   missing: oklch(63%, 0.015, 282deg), // #878892 未作成リンク（通常リンクより控えめ）
   danger: oklch(70%, 0.105, 20deg), // #D88383 削除・異常時のみ
+  warning: oklch(82%, 0.091, 75deg), // #E7BC81 再試行待ち・保留中の保存（folio_theme.rs の WARNING と同値）
 
   // --- コード（SyntaxPalette、UI トークンから独立） ---
   code-foreground: oklch(86.5%, 0.014, 277deg), // #D0D2DC
