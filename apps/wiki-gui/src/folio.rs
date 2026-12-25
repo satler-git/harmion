@@ -6346,6 +6346,10 @@ fn top_bar(state: &FolioState) -> Div {
         .px(16.0_f32)
         .pt(2.0_f32)
         .gap(8.0_f32)
+        // The tab bar is chrome: its titles, notices and button glyphs must
+        // never start a document text selection while dragging or clicking.
+        // `user_select` inherits, so the whole bar is covered.
+        .select_none()
         .on_hover(move |inside| hover_changed(&hover_state, inside))
         .child(nav)
         .child(tabs)
@@ -13022,6 +13026,94 @@ mod tests {
             close_height, 28,
             "the tab close target is 28px inside the 36px tab"
         );
+    }
+
+    #[test]
+    fn tab_bar_chrome_text_is_not_selectable_and_keeps_its_actions() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first"), ("p2", "Beta", "second")]);
+        let state = FolioState::new(source, true);
+        state.open("p2", "Beta", "page", true);
+        state.refresh_error.set(Some("更新できません".to_owned()));
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+
+        let alpha = find_text_node("Alpha").expect("the tab title is drawn");
+        let (texts, selectable) = with_doc(|document| {
+            let mut top = document.nodes[alpha].parent.expect("tab entry");
+            while document.nodes[top].rect.height != TOP_BAR_HEIGHT as i32 {
+                top = document.nodes[top].parent.expect("top bar ancestor");
+            }
+            let mut texts = Vec::new();
+            let mut selectable = Vec::new();
+            let mut stack = vec![top];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind {
+                    texts.push(text.text.clone());
+                    if document.nodes[id].computed.user_select != UserSelect::None {
+                        selectable.push(text.text.clone());
+                    }
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            (texts, selectable)
+        });
+        assert!(texts.iter().any(|text| text == "Alpha"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Beta"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "更新できません"),
+            "the notices live in the top bar: {texts:?}"
+        );
+        assert!(
+            selectable.is_empty(),
+            "top bar chrome must not be selectable: {selectable:?}"
+        );
+
+        // Dragging across the title must not start a document selection.
+        let rect = with_doc(|document| {
+            document
+                .window_rect(alpha)
+                .expect("the tab title is laid out")
+        });
+        let start = PointF::new(
+            rect.x as f32 + 2.0,
+            rect.y as f32 + rect.height as f32 / 2.0,
+        );
+        let end = PointF::new(rect.x as f32 + rect.width as f32 - 2.0, start.y);
+        ui.handle_event(WindowEvent::PointerButton {
+            position: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: end,
+            modifiers: Modifiers::default(),
+        });
+        ui.handle_event(WindowEvent::PointerButton {
+            position: end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::default(),
+            time: 100,
+        });
+        ui.update();
+        assert!(
+            with_doc(|document| document.state.selection.is_none()),
+            "dragging across a tab title must not select its text"
+        );
+
+        // Clicking the other tab still switches to it, and its close button
+        // still closes it.
+        click_text_with(&mut ui, "Beta", Modifiers::default());
+        assert_eq!(state.active_index(), 1);
+        click_icon_button(&mut ui, &icons::CLOSE.ch.to_string());
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
     }
 
     #[test]
