@@ -354,6 +354,13 @@ pub(super) struct UiState {
     pub(super) snooze_input_ref: NodeRef,
     pub(super) snooze_focused: Signal<bool>,
     pub(super) snooze_error: Signal<Option<String>>,
+    /// The status mark is hovered while the indicator is abnormal.
+    pub(super) status_hovered: Signal<bool>,
+    /// The status popover was clicked open, so it stays while the pointer leaves.
+    pub(super) status_open: Signal<bool>,
+    /// The transient message shown after an error or Wiki result. It is
+    /// cleared by a timer and never takes layout space.
+    pub(super) toast: Signal<Option<ToastMessage>>,
     pub(super) capture_open: Signal<bool>,
     pub(super) help: Signal<bool>,
     pub(super) filter: Signal<ListFilter>,
@@ -409,6 +416,9 @@ impl UiState {
             snooze_input_ref: node_ref(),
             snooze_focused: signal(false),
             snooze_error: signal(None),
+            status_hovered: signal(false),
+            status_open: signal(false),
+            toast: signal(None),
             capture_open: signal(false),
             help: signal(false),
             filter: signal(ListFilter::inbox()),

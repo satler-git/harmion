@@ -156,8 +156,8 @@ pub(super) fn hud_overlays(
     )
 }
 
-/// Everything between the status bar and the action bar. Data changes rebuild
-/// only the list and the status line, so the search field keeps its text.
+/// Everything between the header and the action bar. Data changes rebuild
+/// only the list, so the search field keeps its text.
 pub(super) fn live_panel(
     session: &Session,
     ui: UiState,
@@ -174,10 +174,7 @@ pub(super) fn live_panel(
             }),
         ),
         action_bar_live(session, ui, layer.clone()),
-        dyn_view({
-            let model = model.clone();
-            move || status_bar(&model.get(), ui.action_bar_mode())
-        }),
+        toast_overlay(ui, ACTION_BAR_H + 12.0_f32),
         hud_overlays(session, ui, layer),
     )
 }
@@ -186,7 +183,7 @@ pub(super) fn panel_frame(
     header: Div,
     list: impl IntoView,
     actions: Div,
-    status: impl IntoView,
+    toast: impl IntoView,
     overlay: impl IntoView,
 ) -> Div {
     div()
@@ -209,7 +206,7 @@ pub(super) fn panel_frame(
         .child(header)
         .child(list)
         .child(actions)
-        .child(status)
+        .child(toast)
         .child(overlay)
 }
 
@@ -218,14 +215,14 @@ pub(super) fn static_panel(model: &Model, ui: UiState) -> Div {
         header(ui, None),
         scroll_list(ui, list(model, ui)),
         action_bar(),
-        status_bar(model, ActionBarMode::Capture),
+        toast_overlay(ui, ACTION_BAR_H + 12.0_f32),
         div(),
     )
 }
 
 pub(super) fn header(ui: UiState, session: Option<Session>) -> Div {
     div()
-        .h(64.0_f32)
+        .h(HEADER_H)
         .w_full()
         .flex_none()
         .px(16.0_f32)
@@ -233,7 +230,7 @@ pub(super) fn header(ui: UiState, session: Option<Session>) -> Div {
         .flex_row()
         .items_center()
         .gap(10.0_f32)
-        .child(mark())
+        .child(status_mark(ui, session.clone()))
         .child(
             div()
                 .flex_1()
@@ -386,6 +383,10 @@ pub(super) fn keycap(label: &str) -> Div {
 }
 
 pub(super) fn mark() -> Div {
+    mark_in(ACCENT)
+}
+
+pub(super) fn mark_in(color: u32) -> Div {
     div()
         .w(18.0_f32)
         .h(18.0_f32)
@@ -399,7 +400,7 @@ pub(super) fn mark() -> Div {
                 .w(4.0_f32)
                 .h(4.0_f32)
                 .rounded(2.0_f32)
-                .bg(rgb(ACCENT)),
+                .bg(rgb(color)),
         )
         .child(
             div()
@@ -409,7 +410,7 @@ pub(super) fn mark() -> Div {
                 .w(6.0_f32)
                 .h(6.0_f32)
                 .rounded(3.0_f32)
-                .bg(Color::from_rgba(0xd9c0ffe6)),
+                .bg(Color::from_rgba((color << 8) | 0xe6)),
         )
         .child(
             div()
@@ -419,6 +420,6 @@ pub(super) fn mark() -> Div {
                 .w(3.0_f32)
                 .h(3.0_f32)
                 .rounded(2.0_f32)
-                .bg(Color::from_rgba(0xd9c0ffa6)),
+                .bg(Color::from_rgba((color << 8) | 0xa6)),
         )
 }

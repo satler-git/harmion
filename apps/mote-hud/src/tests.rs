@@ -116,16 +116,158 @@ fn scrolling_only_follows_a_row_that_is_out_of_view() {
 }
 
 #[test]
+fn the_list_fills_the_space_of_the_removed_status_footer() {
+    assert_eq!(HEADER_H + LIST_H + ACTION_BAR_H, PANEL_H);
+    assert_eq!(LIST_H, 568.0);
+    assert_eq!(ACTION_BAR_H, 48.0);
+}
+
+#[test]
 fn error_labels_name_the_next_step() {
     assert_eq!(
         error_label("OAuth refresh failed: invalid_grant"),
         "mote connect で再接続"
     );
     assert_eq!(
+        error_label("Mote の承認が必要です"),
+        "mote connect で再接続"
+    );
+    assert_eq!(
         error_label("Io(Os { code: 111, kind: ConnectionRefused })"),
         "ノードに接続できません"
     );
+    assert_eq!(
+        error_label("ノードが保存を確認しませんでした"),
+        "操作を保存できませんでした"
+    );
     assert_eq!(error_label("unexpected"), "操作できませんでした");
+}
+
+#[test]
+fn the_top_left_mark_warns_only_for_abnormal_states() {
+    let healthy = fixture_model();
+    assert!(!indicator_warning(&healthy));
+
+    let mut connecting = fixture_model();
+    connecting.status = Status::Connecting;
+    assert!(!indicator_warning(&connecting));
+
+    let mut offline = fixture_model();
+    offline.status = Status::Offline;
+    assert!(indicator_warning(&offline));
+
+    let mut no_credentials = fixture_model();
+    no_credentials.status = Status::NoCredentials;
+    assert!(indicator_warning(&no_credentials));
+
+    let mut cached = fixture_model();
+    cached.from_cache = true;
+    assert!(indicator_warning(&cached));
+
+    let mut failed = fixture_model();
+    failed.error = Some("操作できませんでした".into());
+    assert!(indicator_warning(&failed));
+
+    let mut unsent = fixture_model();
+    unsent.pending.push(PendingCapture {
+        version: 1,
+        content_id: "ab".repeat(32),
+        request_id: "cd".repeat(32),
+        created_at_micros: now(),
+        body: "未送信".into(),
+        reply_to: None,
+    });
+    assert!(indicator_warning(&unsent));
+}
+
+#[test]
+fn the_status_popover_names_connection_error_and_unsent_count() {
+    let mut model = fixture_model();
+    let info = status_info(&model);
+    assert_eq!(info.connection, "接続済み");
+    assert_eq!(info.error, None);
+    assert_eq!(info.pending, 0);
+    assert!(!info.can_retry);
+
+    model.status = Status::Offline;
+    model.from_cache = true;
+    model.error = Some("Io(Os { code: 111, kind: ConnectionRefused })".into());
+    model.pending.push(PendingCapture {
+        version: 1,
+        content_id: "ab".repeat(32),
+        request_id: "cd".repeat(32),
+        created_at_micros: now(),
+        body: "未送信".into(),
+        reply_to: None,
+    });
+    let info = status_info(&model);
+    assert_eq!(info.connection, "前回の一覧");
+    assert_eq!(info.error, Some("ノードに接続できません"));
+    assert_eq!(info.pending, 1);
+    assert!(info.can_retry);
+
+    model.status = Status::NoCredentials;
+    model.from_cache = false;
+    model.error = None;
+    let info = status_info(&model);
+    assert_eq!(info.connection, "未接続");
+    assert_eq!(info.error, Some("mote connect で再接続"));
+    assert!(info.can_retry);
+}
+
+#[test]
+fn a_new_error_or_wiki_result_shows_once_and_repeats_only_when_new() {
+    let mut model = fixture_model();
+    let mut seen = SeenNotices::current(&model);
+    assert_eq!(take_notice(&mut seen, &model), None);
+
+    model.error = Some("操作できませんでした".into());
+    model.error_seq += 1;
+    assert_eq!(
+        take_notice(&mut seen, &model),
+        Some(ToastMessage {
+            text: "操作できませんでした".into(),
+            warning: true,
+        })
+    );
+    assert_eq!(take_notice(&mut seen, &model), None);
+
+    // The same message from a new failure still gets its own toast.
+    model.error_seq += 1;
+    assert_eq!(
+        take_notice(&mut seen, &model),
+        Some(ToastMessage {
+            text: "操作できませんでした".into(),
+            warning: true,
+        })
+    );
+    assert_eq!(take_notice(&mut seen, &model), None);
+
+    model.wiki_message = Some("Wiki に送りました".into());
+    model.wiki_message_seq += 1;
+    assert_eq!(
+        take_notice(&mut seen, &model),
+        Some(ToastMessage {
+            text: "Wiki に送りました".into(),
+            warning: false,
+        })
+    );
+    assert_eq!(take_notice(&mut seen, &model), None);
+}
+
+#[test]
+fn a_toast_waits_then_clears_when_its_deadline_passes() {
+    let now = Instant::now();
+    assert_eq!(toast_step(None, now), ToastStep::Idle);
+    let deadline = now + TOAST_DURATION;
+    assert_eq!(
+        toast_step(Some(deadline), now),
+        ToastStep::Wait(TOAST_DURATION)
+    );
+    assert_eq!(
+        toast_step(Some(deadline), deadline + Duration::from_millis(1)),
+        ToastStep::Clear
+    );
 }
 
 #[test]

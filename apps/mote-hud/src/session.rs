@@ -54,10 +54,14 @@ pub struct Model {
     pub status: Status,
     pub last_sync: Option<i64>,
     pub error: Option<String>,
+    /// Bumped whenever a new error is published, even if the message repeats.
+    pub error_seq: u64,
     pub from_cache: bool,
     pub wiki_pending: bool,
     pub wiki_granted: bool,
     pub wiki_message: Option<String>,
+    /// Bumped whenever a new Wiki message is recorded, even if the text repeats.
+    pub wiki_message_seq: u64,
     pub search: SearchState,
 }
 
@@ -71,10 +75,12 @@ impl Model {
             status: Status::Connecting,
             last_sync: None,
             error: None,
+            error_seq: 0,
             from_cache: false,
             wiki_pending: false,
             wiki_granted: false,
             wiki_message: None,
+            wiki_message_seq: 0,
             search: SearchState::default(),
         }
     }
@@ -371,6 +377,9 @@ async fn send_wiki(
         Ok(None) => None,
         Err(error) => Some(error),
     };
+    if next.wiki_message.is_some() {
+        next.wiki_message_seq = next.wiki_message_seq.wrapping_add(1);
+    }
     model.set(Arc::new(next));
 }
 
@@ -754,10 +763,12 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
         status: Status::Connected,
         last_sync: Some(mote::now_micros().unwrap_or(0)),
         error: None,
+        error_seq: previous.error_seq,
         from_cache: false,
         wiki_pending: wiki_copy::pending(&directory),
         wiki_granted,
         wiki_message: previous.wiki_message.clone(),
+        wiki_message_seq: previous.wiki_message_seq,
         search: previous.search.clone(),
     };
     model.set(Arc::new(next));
@@ -798,6 +809,7 @@ fn publish_error(model: &SharedSignal<Arc<Model>>, status: Status, error: String
     next.gallery = None;
     next.status = status;
     next.error = Some(error);
+    next.error_seq = next.error_seq.wrapping_add(1);
     next.pending = pending_now();
     model.set(Arc::new(next));
 }

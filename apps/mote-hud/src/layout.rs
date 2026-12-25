@@ -213,6 +213,11 @@ pub(super) fn layer_view(
             }
             return;
         }
+        if ui.status_open.get() && event.key == Key::Named(NamedKey::Escape) {
+            ui.status_open.set(false);
+            ui.status_hovered.set(false);
+            return;
+        }
         match &event.key {
             Key::Named(NamedKey::Escape) => {
                 if ui.detail.get().is_some() {
@@ -510,6 +515,7 @@ pub(super) fn live_surface(
     ui: UiState,
     layer: Rc<RefCell<Option<LayerHandle>>>,
 ) -> Div {
+    install_status_notices(session, ui);
     let list_session = session.clone();
     let detail_session = session.clone();
     let list_layer = layer.clone();

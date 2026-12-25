@@ -7,7 +7,7 @@ pub(super) fn action_bar_live(
 ) -> Div {
     let session = session.clone();
     div()
-        .h(56.0_f32)
+        .h(ACTION_BAR_H)
         .w_full()
         .flex_none()
         .bg(rgb(ACTION_BAR))
@@ -165,7 +165,7 @@ pub(super) fn session_archive_or_unarchive(session: &Session, id: &str) {
 
 pub(super) fn action_bar() -> Div {
     div()
-        .h(56.0_f32)
+        .h(ACTION_BAR_H)
         .w_full()
         .flex_none()
         .bg(rgb(ACTION_BAR))
@@ -225,75 +225,4 @@ pub(super) fn action_bar() -> Div {
                         .child(mono_text("l", 8.5, ON_ACCENT)),
                 ),
         )
-}
-
-pub(super) fn error_label(error: &str) -> &'static str {
-    if error.contains("OAuth") || error.contains("authentication") || error.contains("認証") {
-        "mote connect で再接続"
-    } else if error.contains("Connection refused") || error.contains("Io(") {
-        "ノードに接続できません"
-    } else if error.contains("保存") || error.contains("削除") || error.contains("変更") {
-        "操作を保存できませんでした"
-    } else {
-        "操作できませんでした"
-    }
-}
-
-pub(super) fn status_bar(model: &Model, mode: ActionBarMode) -> Div {
-    let healthy =
-        model.status == Status::Connected && model.pending.is_empty() && model.error.is_none();
-    let (color, label) = match model.status {
-        Status::Connected => (SUCCESS, "接続済み"),
-        Status::Connecting => (TEXT_MUTED, "接続中"),
-        Status::Offline if model.from_cache => (WARNING, "前回の一覧"),
-        Status::Offline => (WARNING, "オフライン"),
-        Status::NoCredentials => (WARNING, "未接続"),
-    };
-    let color = if !model.pending.is_empty() || model.error.is_some() {
-        WARNING
-    } else {
-        color
-    };
-    let mut bar = div()
-        .h(40.0_f32)
-        .w_full()
-        .flex_none()
-        .bg(rgb(STATUS_BAR))
-        .px(16.0_f32)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(7.0_f32)
-        .child(div().w(6.0_f32).h(6.0_f32).rounded(3.0_f32).bg(rgb(color)));
-    if !healthy {
-        if let Some(error) = model.error.as_deref() {
-            bar = bar.child(ui_text(error_label(error), 10.5, TEXT_MUTED));
-        } else {
-            bar = bar.child(ui_text(label, 10.5, TEXT_MUTED));
-        }
-    }
-    if !model.pending.is_empty() {
-        bar = bar.child(ui_text(
-            format!("未送信 {}", model.pending.len()),
-            10.5,
-            WARNING,
-        ));
-    }
-    if model.status == Status::NoCredentials {
-        bar = bar.child(ui_text("mote connect", 10.5, WARNING));
-    }
-    if mode == ActionBarMode::Capture
-        && let Some(message) = model.wiki_message.as_deref()
-    {
-        return bar.child(ui_text(message, 10.5, TEXT_SECONDARY));
-    }
-    let shortcuts = match mode {
-        ActionBarMode::Capture => {
-            "j/k 移動   J/K 5件   H/L フィルタ   r 返信   i Capture   Ctrl+K   ?"
-        }
-        ActionBarMode::Selection => "j/k 移動   x 選択切替   Esc 解除",
-        ActionBarMode::Overlay => return bar,
-    };
-    bar.child(div().flex_1())
-        .child(mono_text(shortcuts, 10.5, TEXT_MUTED))
 }

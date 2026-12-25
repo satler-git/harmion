@@ -205,7 +205,7 @@ pub(super) fn list(model: &Model, ui: UiState) -> Div {
     let total_height = offset;
 
     let view_start = (scroll - 200.0).max(0.0);
-    let view_end = scroll + 520.0 + 200.0;
+    let view_end = scroll + LIST_H + 200.0;
     let mut children: Vec<Div> = Vec::new();
     let mut at = 0.0_f32;
     let mut last_end = 0.0_f32;
@@ -278,7 +278,7 @@ pub(super) fn list(model: &Model, ui: UiState) -> Div {
     let selected_height = rows.get(selected).map(|row| row.height).unwrap_or(44.0);
     request_frame(move |_| {
         let at = list_ref.scroll_offset().y;
-        let shown = 520.0;
+        let shown = LIST_H;
         if let Some(target) = scroll_target(selected_offset, selected_height, at, shown) {
             // The layout of this render is still ahead of the callback. Scrolling
             // after it keeps the restored row from being clamped by the old
@@ -309,7 +309,7 @@ pub(super) fn scroll_target(
 
 pub(super) fn scroll_list(ui: UiState, content: impl IntoView) -> Div {
     div()
-        .h(520.0_f32)
+        .h(LIST_H)
         .w_full()
         .flex_none()
         .px(16.0_f32)
@@ -364,7 +364,7 @@ pub(super) fn empty_state(model: &Model, filter: ListFilter, query: &str) -> Div
         .to_owned()
     };
     let mut state = div()
-        .h(520.0_f32)
+        .h(LIST_H)
         .w_full()
         .flex()
         .flex_col()

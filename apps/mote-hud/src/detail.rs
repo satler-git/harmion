@@ -211,6 +211,7 @@ pub(super) fn detail_panel(
             let id = capture.id.clone();
             move || detail_footer(&session, ui, &id)
         }))
+        .child(toast_overlay(ui, 76.0_f32))
         .child(hud_overlays(session, ui, layer.clone()))
 }
 

@@ -119,10 +119,12 @@ pub(super) fn fixture_model() -> Model {
         status: Status::Connected,
         last_sync: Some(now_micros().unwrap_or(0)),
         error: None,
+        error_seq: 0,
         from_cache: false,
         wiki_pending: false,
         wiki_granted: true,
         wiki_message: None,
+        wiki_message_seq: 0,
         search: Default::default(),
     }
 }
