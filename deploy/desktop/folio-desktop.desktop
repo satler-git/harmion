@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Folio
+Exec=folio-desktop
+Icon=folio-desktop
+Terminal=false
+Categories=Utility;TextEditor;
+StartupNotify=true
+StartupWMClass=dev.satler.folio

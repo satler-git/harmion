@@ -6,13 +6,13 @@
 
 ## 動的インストール
 
-他の Harmion アプリと同じく、`harmion-update` がタグからビルドし、`~/.local/bin` に symlink します。
+他の Harmion アプリと同じく、`harmion-update` がタグからビルドし、`~/.local/bin` に symlink します。`mote-hud.desktop` とアイコンも `~/.local/share/applications` と `~/.local/share/icons/hicolor/scalable/apps` に自動配置されます。
 
 ```sh
 harmion-update
 ```
 
-作業ツリーの HUD だけを差し替えるときは `scripts/install-mote-hud` を使います。
+作業ツリーの HUD だけを差し替えるときは `scripts/install-mote-hud` を使います。desktop ファイルとアイコンも同じ場所へ配置されます。
 
 ```sh
 # 新規ファイルが未追跡だと nix build に含まれない。

@@ -156,6 +156,7 @@ fn main() {
         return;
     }
     App::new()
+        .app_id("dev.satler.folio")
         .title("Folio")
         .size(width as i32, height as i32)
         .run(move || folio::layout(&state))

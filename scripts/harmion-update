@@ -220,7 +220,7 @@ if ((dry_run == 0)); then
     pointer "$profile" "$state/current"
     # harmion-admin was removed from the native profile; keep it in this list
     # solely so updating removes an old dangling ~/.local/bin/harmion-admin symlink.
-    for name in harmiond harmion mote mote-hud harmion-update notes-import harmion-admin; do
+    for name in harmiond harmion mote mote-hud folio-desktop wiki-gui harmion-update notes-import harmion-admin; do
         target="$state/current/bin/$name"
         if [[ ! -e "$target" ]]; then
             if [[ -L "$bin/$name" ]]; then
@@ -235,6 +235,33 @@ if ((dry_run == 0)); then
             mv "$bin/$name" "$state/pre-install/$name"
         fi
         pointer "$target" "$bin/$name"
+    done
+
+    data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+    desktop_dir="$data_dir/applications"
+    icon_dir="$data_dir/icons/hicolor/scalable/apps"
+    mkdir -p "$desktop_dir" "$icon_dir"
+    for name in mote-hud.desktop folio-desktop.desktop; do
+        target="$state/current/share/applications/$name"
+        if [[ ! -e "$target" ]]; then
+            if [[ -L "$desktop_dir/$name" ]]; then
+                rm -f "$desktop_dir/$name"
+                log "removed stale symlink $desktop_dir/$name"
+            fi
+            continue
+        fi
+        pointer "$target" "$desktop_dir/$name"
+    done
+    for name in mote-hud.svg folio-desktop.svg; do
+        target="$state/current/share/icons/hicolor/scalable/apps/$name"
+        if [[ ! -e "$target" ]]; then
+            if [[ -L "$icon_dir/$name" ]]; then
+                rm -f "$icon_dir/$name"
+                log "removed stale symlink $icon_dir/$name"
+            fi
+            continue
+        fi
+        pointer "$target" "$icon_dir/$name"
     done
 fi
 

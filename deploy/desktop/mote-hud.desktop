@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mote HUD
+Exec=mote-hud toggle
+Icon=mote-hud
+Terminal=false
+Categories=Utility;
+StartupNotify=false

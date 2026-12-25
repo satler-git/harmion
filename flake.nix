@@ -360,7 +360,65 @@
                   ]
                 } \
                 --suffix XDG_DATA_DIRS : ${hudFonts}/share
+              install -Dm644 ${./deploy/desktop}/mote-hud.desktop $out/share/applications/mote-hud.desktop
+              substituteInPlace $out/share/applications/mote-hud.desktop \
+                --replace-fail 'Exec=mote-hud toggle' "Exec=$out/bin/mote-hud toggle"
+              install -Dm644 ${./apps/mote-hud/assets}/mote-hud.svg \
+                $out/share/icons/hicolor/scalable/apps/mote-hud.svg
               install -Dm644 ${./licenses/mote-hud/THIRD-PARTY-NOTICES.txt} $out/share/licenses/mote-hud/THIRD-PARTY-NOTICES.txt
+            '';
+          };
+
+          folio-desktop = mkHarmion {
+            pname = "folio-desktop";
+            package = "harmion-wiki-gui";
+            bins = [ "wiki-gui" ];
+            extraAttrs = {
+              WIKI_SANS_FONT = "${pkgs.ibm-plex.sans-jp}/share/fonts/opentype/IBMPlexSansJP-Regular.otf";
+              WIKI_SANS_SEMIBOLD_FONT = "${pkgs.ibm-plex.sans-jp}/share/fonts/opentype/IBMPlexSansJP-SemiBold.otf";
+              WIKI_MONO_FONT = "${pkgs.monaspace}/share/fonts/opentype/MonaspaceArgon-Regular.otf";
+              nativeBuildInputs = [
+                pkgs.pkg-config
+                pkgs.makeWrapper
+              ];
+              buildInputs = [
+                pkgs.sqlite
+                pkgs.fontconfig
+                pkgs.freetype
+                pkgs.wayland
+                pkgs.libxkbcommon
+                pkgs.vulkan-loader
+                pkgs.mesa
+                pkgs.libglvnd
+                pkgs.libxcb
+                pkgs.xcbutil
+                pkgs.xcbutilcursor
+                pkgs.xcbutilimage
+                pkgs.xcbutilkeysyms
+                pkgs.xcbutilrenderutil
+                pkgs.xcbutilwm
+                pkgs.xcbutilxrm
+                pkgs.libx11
+                pkgs.xkeyboardconfig
+              ];
+            };
+            extraInstall = ''
+              wrapProgram $out/bin/wiki-gui \
+                --prefix LD_LIBRARY_PATH : ${
+                  pkgs.lib.makeLibraryPath [
+                    pkgs.wayland
+                    pkgs.vulkan-loader
+                    pkgs.libglvnd
+                    pkgs.mesa
+                  ]
+                }
+              ln -s wiki-gui $out/bin/folio-desktop
+              install -Dm644 ${./deploy/desktop}/folio-desktop.desktop $out/share/applications/folio-desktop.desktop
+              substituteInPlace $out/share/applications/folio-desktop.desktop \
+                --replace-fail 'Exec=folio-desktop' "Exec=$out/bin/folio-desktop"
+              install -Dm644 ${./apps/wiki-gui/assets}/folio-desktop.svg \
+                $out/share/icons/hicolor/scalable/apps/folio-desktop.svg
+              install -Dm644 ${./licenses/wiki-gui/THIRD-PARTY-NOTICES.txt} $out/share/licenses/folio-desktop/THIRD-PARTY-NOTICES.txt
             '';
           };
 
@@ -376,6 +434,7 @@
             mote
             mote-hud
             notes-import
+            folio-desktop
             ;
 
           default = pkgs.buildEnv {
@@ -387,8 +446,11 @@
               mote-hud
               harmion-update
               notes-import
+              folio-desktop
             ];
           };
+
+          wiki-gui = folio-desktop;
         }
       );
 

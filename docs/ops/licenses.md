@@ -15,7 +15,7 @@
 | `mote` CLI | `apps/mote/Cargo.toml` | Nix の `share/licenses/mote/` |
 | `mote-hud` | `apps/mote-hud/Cargo.toml` | Nix の `share/licenses/mote-hud/` |
 | `notes-import` | `apps/notes-import/Cargo.toml` | Nix の `share/licenses/notes-import/` |
-| `wiki-gui`（デスクトップ） | `apps/wiki-gui/Cargo.toml` | バイナリに埋め込み、`wiki-gui --licenses` で表示 |
+| `folio-desktop`（`wiki-gui`。デスクトップ） | `apps/wiki-gui/Cargo.toml` | バイナリに埋め込み、`folio-desktop --licenses` / `wiki-gui --licenses` で表示。Nix では `share/licenses/folio-desktop/` にも配置 |
 | Harmion node APK | Gradle 依存 + Android ネイティブ Rust | このアプリについて → ライセンス |
 | Mote APK | Gradle 依存 + Android ネイティブ Rust | 設定 → Mote について → ライセンス |
 

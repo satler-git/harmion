@@ -7,4 +7,9 @@ cd "$root"
 nix build .#mote-hud --out-link result
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$root/result/bin/mote-hud" "$HOME/.local/bin/mote-hud"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+mkdir -p "$data_dir/applications" "$data_dir/icons/hicolor/scalable/apps"
+ln -sfn "$root/result/share/applications/mote-hud.desktop" "$data_dir/applications/mote-hud.desktop"
+ln -sfn "$root/result/share/icons/hicolor/scalable/apps/mote-hud.svg" \
+  "$data_dir/icons/hicolor/scalable/apps/mote-hud.svg"
 printf 'installed %s -> %s\n' "$HOME/.local/bin/mote-hud" "$(readlink -f "$root/result/bin/mote-hud")"

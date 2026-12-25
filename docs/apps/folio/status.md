@@ -81,6 +81,8 @@ Folio は、読む・書く・参照するが一通り動く段階にある。De
 
 この節は Folio シェル（2026-12-24 から既定）と、`--line-look-proof` の編集面実証、外部 Neovim 連携を記す。旧シェルは 2026-12-24 に削除した。Folio は W-11・W-12 を実装済み（W-12 の共有 Undo を除く）。設計は [design.md](design.md)（骨格・体験・視覚言語）、Elyx モックとの比較結果は [記録](../../records/2026-12-22-folio-desktop-elyx-comparison.md)。旧 v5 モックアップは置き換え済み。
 
+Linux の配布物は `folio-desktop` パッケージ（バイナリは `folio-desktop`、互換のため `wiki-gui` も同梱）で、desktop ファイル `folio-desktop.desktop` とアイコンを `share/applications` / `share/icons/hicolor/scalable/apps` に同梱する。`harmion-update` がこれらを `~/.local/share` へ自動配置する。
+
 `flake.nix` の devShell は `LD_LIBRARY_PATH` に wayland を含み（7d0ab36）、ネイティブ Wayland での起動を確認した。
 
 ### Folio シェル（既定）
@@ -312,6 +314,9 @@ nix develop --command cargo run -p harmion-wiki-gui --locked
 nix develop --command cargo run -p harmion-wiki-gui --locked -- --line-look-proof
 nix develop --command cargo run -p harmion-wiki-gui --locked -- --snapshot /tmp/folio.png --page Folio
 nix develop --command cargo run -p harmion-wiki-gui --locked -- --line-look-proof --snapshot /tmp/proof.png
+
+# Nix パッケージ
+nix build .#folio-desktop
 
 nix develop .#android --command bash -lc \
   'cd android && gradle :folio:testDebugUnitTest :folio:assembleDebug'
