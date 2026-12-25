@@ -153,13 +153,6 @@ function micros(value) {
 
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-    if (request.method === "GET" && DOCUMENT_PATHS.has(url.pathname)) {
-      // An unconfigured replica answers 503 on every route, including assets.
-      const problem = configurationProblem(env);
-      if (problem) return unconfigured(problem);
-      return documentResponse(request, env);
-    }
     // A changed NODE_ID intentionally gets a fresh Durable Object instead of
     // failing forever with IdentityMismatch on the previous node's storage.
     return env.NODE.get(env.NODE.idFromName(`node:${env.NODE_ID ?? "unconfigured"}`)).fetch(

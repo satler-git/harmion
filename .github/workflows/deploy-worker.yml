@@ -52,5 +52,8 @@ jobs:
       - name: Smoke test
         run: |
           set -euo pipefail
+          # The custom domain can serve the previous version briefly after
+          # wrangler returns, so give the new deployment time to take over.
+          sleep 10
           curl -fsS --retry 5 --retry-delay 3 https://hub.satler.dev/state
           curl -fsS --retry 5 --retry-delay 3 https://hub.satler.dev/ready
