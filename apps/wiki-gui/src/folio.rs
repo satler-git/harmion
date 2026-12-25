@@ -6464,7 +6464,7 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
     let close_id = id.to_owned();
     let close_visible_state = state.clone();
     let close_visible_id = id.to_owned();
-    let close = show(
+    let close_inner = show(
         move || {
             close_visible_state.active_id().as_deref() == Some(close_visible_id.as_str())
                 || hovered.get()
@@ -6489,6 +6489,15 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
                 .into_view()
         },
     );
+    // Reserve the close button's 28px on every tab. Only the button inside is
+    // shown on hover/active, so tab width and neighbour positions never move.
+    let close = div()
+        .size(HIT_TARGET)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(close_inner);
     let click_state = state.clone();
     let click_id = id.to_owned();
     div()
@@ -23533,6 +23542,57 @@ mod tests {
             with_doc(|document| document.nodes[palette_input].computed.user_select),
             UserSelect::Text,
             "the command palette input opts back into selection"
+        );
+    }
+
+    #[test]
+    fn hovering_and_activating_tabs_keeps_every_tab_width_and_position() {
+        let long_title = "とても長いタイトルのページでタブの幅を確かめる";
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "first"),
+            ("p2", "Beta", "second"),
+            ("p3", long_title, "third"),
+        ]);
+        let state = FolioState::new(source, true);
+        state.open("p2", "Beta", "page", true);
+        state.open("p3", long_title, "page", true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        let short_long = truncate_chars(long_title, 22);
+        let geometry = || {
+            ["Alpha", "Beta", short_long.as_str()]
+                .into_iter()
+                .map(|label| {
+                    let text = find_text_node(label).expect("tab title");
+                    with_doc(|document| {
+                        let tab = document.nodes[text].parent.expect("tab entry");
+                        (
+                            document.window_rect(tab).expect("tab laid out"),
+                            document.window_rect(text).expect("title laid out"),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = geometry();
+
+        let beta = find_text_node("Beta").expect("Beta tab");
+        hover_node(&mut ui, beta);
+        assert_eq!(geometry(), before, "hovering an inactive tab moves nothing");
+        let long = find_text_node(&short_long).expect("long tab");
+        hover_node(&mut ui, long);
+        assert_eq!(geometry(), before, "hovering the long tab moves nothing");
+
+        click_text_with(&mut ui, "Beta", Modifiers::default());
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+        assert_eq!(
+            geometry(),
+            before,
+            "activating a tab changes only its surface, never its geometry"
         );
     }
 
