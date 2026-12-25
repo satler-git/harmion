@@ -560,12 +560,21 @@ fn purge_history(tab: &mut FolioTab, id: &str) -> bool {
     true
 }
 
-fn home_tab(view_id: String) -> FolioTab {
+/// Whether a tab id belongs to a home tab. The first home tab keeps the
+/// historical `folio:home` id; additional home tabs use `folio:home:<view>`.
+fn is_home_id(id: &str) -> bool {
+    id == HOME_TAB_ID
+        || id
+            .strip_prefix(HOME_TAB_ID)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
+fn home_tab(id: String, view_id: String) -> FolioTab {
     FolioTab {
-        id: HOME_TAB_ID.to_owned(),
+        id: id.clone(),
         title: HOME_TAB_TITLE.to_owned(),
         kind: "home".to_owned(),
-        history: vec![HOME_TAB_ID.to_owned()],
+        history: vec![id],
         history_index: 0,
         view_id,
         folded: signal(Vec::new()),
@@ -1261,8 +1270,8 @@ impl FolioState {
             if !seen.insert(saved.id.clone()) {
                 continue;
             }
-            if saved.id == HOME_TAB_ID {
-                tabs.push(home_tab(self.next_view_id()));
+            if is_home_id(&saved.id) {
+                tabs.push(home_tab(saved.id, self.next_view_id()));
                 continue;
             }
             let summary = self
@@ -3437,7 +3446,7 @@ impl FolioState {
             .tabs
             .get_untracked()
             .into_iter()
-            .filter(|tab| tab.id != HOME_TAB_ID)
+            .filter(|tab| !is_home_id(&tab.id))
             .map(|tab| tab.id);
         let ids = self.reachable_buffers(roots);
         let mut all_ok = true;
@@ -3593,7 +3602,7 @@ impl FolioState {
             let _ = self.flush_buffer(&current.id);
         }
         let target_id = tabs[index].id.clone();
-        if target_id != HOME_TAB_ID {
+        if !is_home_id(&target_id) {
             let _ = self.ensure_buffer_loaded(&target_id);
             // Another tab's save/rename may have changed this page's links.
             // Refresh its metadata only when that tab is actually shown.
@@ -3610,6 +3619,22 @@ impl FolioState {
 
     fn switch_to_id(&self, id: &str) {
         if let Some(index) = self.find_tab(id) {
+            self.switch_tab(index);
+        }
+    }
+
+    /// `Ctrl+1`..`Ctrl+8` select that tab, and `Ctrl+9` selects the last one.
+    fn switch_to_numbered_tab(&self, number: usize) {
+        let tabs = self.tabs.get_untracked();
+        if tabs.is_empty() || number == 0 {
+            return;
+        }
+        let index = if number >= 9 {
+            tabs.len() - 1
+        } else {
+            number - 1
+        };
+        if index < tabs.len() {
             self.switch_tab(index);
         }
     }
@@ -3631,7 +3656,7 @@ impl FolioState {
         } else {
             active.min(tabs.len() - 1)
         };
-        if closed.id != HOME_TAB_ID {
+        if !is_home_id(&closed.id) {
             self.push_closed_tab(ClosedTab {
                 id: closed.id.clone(),
                 title: closed.title.clone(),
@@ -3792,7 +3817,7 @@ impl FolioState {
                 .tabs
                 .get_untracked()
                 .into_iter()
-                .filter(|tab| tab.id != HOME_TAB_ID)
+                .filter(|tab| !is_home_id(&tab.id))
                 .map(|tab| tab.id);
             self.reachable_buffers(roots)
         };
@@ -3848,7 +3873,7 @@ impl FolioState {
             self.active_index(),
         );
         for tab in &tabs {
-            if tab.id != HOME_TAB_ID {
+            if !is_home_id(&tab.id) {
                 self.push_closed_tab(ClosedTab {
                     id: tab.id.clone(),
                     title: tab.title.clone(),
@@ -3909,19 +3934,25 @@ impl FolioState {
         self.open(id, title, kind, false);
     }
 
-    /// `Ctrl+T`: open the temporary home tab, or focus the existing one
-    /// (design §6). No fixed home tab is kept.
+    /// `Ctrl+T` and the tab bar's `+`: open a new temporary home tab. Existing
+    /// home tabs stay open, so several can be used at once (design §6).
     fn open_home(&self) {
-        if let Some(index) = self.find_tab(HOME_TAB_ID) {
-            self.switch_tab(index);
-            return;
-        }
         if let Some(active) = self.active_id_untracked() {
             let _ = self.flush_buffer(&active);
         }
         let index = self.tabs.get_untracked().len();
         let view_id = self.next_view_id();
-        self.tabs.update(|tabs| tabs.push(home_tab(view_id)));
+        let has_home = self
+            .tabs
+            .get_untracked()
+            .iter()
+            .any(|tab| is_home_id(&tab.id));
+        let id = if has_home {
+            format!("{HOME_TAB_ID}:{view_id}")
+        } else {
+            HOME_TAB_ID.to_owned()
+        };
+        self.tabs.update(|tabs| tabs.push(home_tab(id, view_id)));
         self.active.set(index);
         self.persist_session();
     }
@@ -3996,7 +4027,7 @@ impl FolioState {
         let (title, kind) = self
             .ensure_buffer_loaded(id)
             .unwrap_or((fallback_title, fallback_kind));
-        let from_home = current_id.as_deref() == Some(HOME_TAB_ID);
+        let from_home = current_id.as_deref().is_some_and(is_home_id);
         self.tabs.update(|tabs| {
             if let Some(tab) = tabs.get_mut(index) {
                 tab.id = id.to_owned();
@@ -4164,7 +4195,7 @@ impl FolioState {
                     .tabs
                     .get_untracked()
                     .get(active_index)
-                    .is_some_and(|current| current.id == HOME_TAB_ID);
+                    .is_some_and(|current| is_home_id(&current.id));
                 if from_home {
                     // Opening a new page from the temporary home overwrites it.
                     self.tabs.update(|tabs| {
@@ -4674,7 +4705,7 @@ impl FolioState {
     fn active_page_content(&self) -> Option<(String, String)> {
         let tabs = self.tabs.get_untracked();
         let tab = tabs.get(self.active_index())?;
-        if tab.id == HOME_TAB_ID {
+        if is_home_id(&tab.id) {
             return None;
         }
         Some((tab.id.clone(), tab.title.clone()))
@@ -5248,7 +5279,7 @@ impl FolioState {
         let Some(id) = self.active_id_untracked() else {
             return;
         };
-        if id == HOME_TAB_ID {
+        if is_home_id(&id) {
             return;
         }
         self.info_open.set(true);
@@ -5264,7 +5295,7 @@ impl FolioState {
         let Some(id) = self.active_id_untracked() else {
             return;
         };
-        if id == HOME_TAB_ID {
+        if is_home_id(&id) {
             return;
         }
         let title = self
@@ -5378,7 +5409,7 @@ impl FolioState {
                 };
                 window.active.set(new_active);
                 if let Some(next) = tabs.get(new_active)
-                    && next.id != HOME_TAB_ID
+                    && !is_home_id(&next.id)
                 {
                     ensure_ids.push(next.id.clone());
                 }
@@ -5754,7 +5785,7 @@ impl FolioState {
                     .get_untracked()
                     .into_iter()
                     .map(|tab| tab.id)
-                    .filter(|id| *id != HOME_TAB_ID)
+                    .filter(|id| !is_home_id(id))
                     .collect();
                 for id in open_ids {
                     let Some(buffer) = self.buffer(&id) else {
@@ -6094,6 +6125,9 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .flex()
         .flex_col()
         .node_ref(state.root)
+        // A focusable root receives shell shortcuts when the active tab has no
+        // editor of its own (a home tab, for example).
+        .focusable()
         .bg(BG)
         .text_color(TEXT)
         .font_family(sans.as_str())
@@ -6146,7 +6180,11 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         }
         let Some((buffer, view)) = focus_state.view_for_id(&id) else {
             if focus_state.root.get().is_some() {
-                focus_state.root.blur();
+                if is_home_id(&id) {
+                    focus_state.root.focus();
+                } else {
+                    focus_state.root.blur();
+                }
             }
             *focus_state.focused_document.borrow_mut() = None;
             return;
@@ -6266,7 +6304,7 @@ fn top_bar(state: &FolioState) -> Div {
         if add_state.tabs.get().len() > 1 {
             icon_button(icons::ADD, true, {
                 let state = add_state.clone();
-                move || state.new_page()
+                move || state.open_home()
             })
             .node_ref(add_state.add_button)
             .into_view()
@@ -6529,8 +6567,8 @@ fn body_area(state: &FolioState) -> Div {
 }
 
 fn document_row(state: &FolioState, id: &str) -> Div {
-    if id == HOME_TAB_ID {
-        return home_row(state);
+    if is_home_id(id) {
+        return home_row(state, id);
     }
     let Some(buffer) = state.buffer(id) else {
         return div().hidden();
@@ -6732,9 +6770,9 @@ fn link_rows(links: &Links) -> LinkRows {
     dedupe_links(&direct, &backlinks, &rows)
 }
 
-fn home_row(state: &FolioState) -> Div {
+fn home_row(state: &FolioState, id: &str) -> Div {
     let active_state = state.clone();
-    let active_id = HOME_TAB_ID.to_owned();
+    let active_id = id.to_owned();
     let row = div()
         .w_full()
         .flex_1()
@@ -9762,18 +9800,29 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     } else if ctrl && event.key.is_char('w') {
         event.prevent_default();
         state.close_tab(state.active_index());
-    } else if ctrl && event.key == Key::Named(NamedKey::Tab) {
+    } else if ctrl
+        && (event.key == Key::Named(NamedKey::Tab)
+            || event.key == Key::Named(NamedKey::PageDown)
+            || event.key == Key::Named(NamedKey::PageUp))
+    {
         event.prevent_default();
         let length = state.tabs.get_untracked().len();
         if length > 1 {
             let current = state.active_index();
-            let next = if event.modifiers.shift {
+            let reverse = event.modifiers.shift || event.key == Key::Named(NamedKey::PageUp);
+            let next = if reverse {
                 (current + length - 1) % length
             } else {
                 (current + 1) % length
             };
             state.switch_tab(next);
         }
+    } else if ctrl
+        && !alt
+        && let Some(number) = shortcut_digit(&event.key)
+    {
+        event.prevent_default();
+        state.switch_to_numbered_tab(number);
     } else if alt && event.key == Key::Named(NamedKey::ArrowLeft) {
         event.prevent_default();
         state.back();
@@ -9796,6 +9845,15 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         event.prevent_default();
         state.refresh_summaries();
     }
+}
+
+/// The 1-9 digit of a keyboard shortcut, if the key is one.
+fn shortcut_digit(key: &Key) -> Option<usize> {
+    let Key::Character(text) = key else {
+        return None;
+    };
+    let digit = text.as_bytes().first().copied()?.checked_sub(b'0')? as usize;
+    ((1..=9).contains(&digit) && text.len() == 1).then_some(digit)
 }
 
 /// Whether the focused node is an edit/editor with an active IME composition.
@@ -13660,7 +13718,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_add_focuses_the_new_page_after_its_row_mounts() {
+    fn clicking_add_opens_a_new_home_tab_and_keeps_the_page_edit() {
         let source = FakeSource::new(&[("p1", "Alpha", "first"), ("p2", "Beta", "second")]);
         let state = FolioState::new(source, true);
         state.open("p2", "Beta", "page", true);
@@ -13688,13 +13746,15 @@ mod tests {
         ui.update();
         assert_eq!(state.tabs.get_untracked().len(), 3);
         assert_eq!(state.active_index(), 2);
-        let new_id = state.tabs.get_untracked()[2].id.clone();
-        let new_page = buffer_of(&state, &new_id);
-        assert_eq!(focused_node(), new_page.host.get());
-
-        type_text(&mut ui, "X");
-        assert!(new_page.text.get_untracked().starts_with('X'));
+        assert!(is_home_id(
+            &state.active_id_untracked().expect("active tab")
+        ));
         assert_eq!(p1.text.get_untracked(), "Afirst");
+        assert_eq!(
+            state.tabs.get_untracked()[0].id,
+            "p1",
+            "the page tab stays open"
+        );
     }
 
     #[test]
@@ -15763,24 +15823,32 @@ mod tests {
         assert_eq!(state.active_id().as_deref(), Some(HOME_TAB_ID));
         assert!(visible_text().contains("Two"));
 
+        let first_home = state.active_id_untracked().expect("first home");
         shortcut(&mut ui, "t");
+        let second_home = state.active_id_untracked().expect("second home");
         assert_eq!(
             state.tabs.get_untracked().len(),
-            2,
-            "Ctrl+T focuses the existing home tab"
+            3,
+            "Ctrl+T opens another independent home tab"
         );
-        assert_eq!(state.active_id().as_deref(), Some(HOME_TAB_ID));
+        assert!(is_home_id(&first_home));
+        assert!(is_home_id(&second_home));
+        assert_ne!(first_home, second_home);
+        assert_eq!(state.tabs.get_untracked()[1].id, first_home);
+        assert_eq!(state.tabs.get_untracked()[2].id, second_home);
 
         click_text_with(&mut ui, "Two", Modifiers::default());
         assert_eq!(state.active_id().as_deref(), Some("p2"));
-        assert_eq!(state.tabs.get_untracked().len(), 2);
+        assert_eq!(state.tabs.get_untracked().len(), 3);
         assert!(
             state
                 .tabs
                 .get_untracked()
                 .iter()
-                .all(|tab| tab.id != HOME_TAB_ID),
-            "opening a page overwrites the temporary home tab"
+                .filter(|tab| is_home_id(&tab.id))
+                .count()
+                == 1,
+            "opening a page overwrites only the active home tab"
         );
         assert_eq!(state.tabs.get_untracked()[0].id, "p1");
     }
@@ -23019,5 +23087,84 @@ mod tests {
         state.save_active();
         assert!(source.save_attempts.get() > 0);
         assert_eq!(buffer.saved_body.borrow().as_str(), "still editable");
+    }
+
+    #[test]
+    fn browser_tab_shortcuts_switch_tabs_and_close_them_safely() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "one"),
+            ("p2", "Two", "two"),
+            ("p3", "Three", "three"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        state.open("p2", "Two", "page", true);
+        state.open("p3", "Three", "page", true);
+        let mut ui = mount(state.clone());
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+
+        shortcut_with(&mut ui, "2", ctrl);
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+        shortcut_with(&mut ui, "9", ctrl);
+        assert_eq!(state.active_id().as_deref(), Some("p3"));
+        shortcut_with(&mut ui, "1", ctrl);
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+        shortcut_with(&mut ui, "4", ctrl);
+        assert_eq!(
+            state.active_id().as_deref(),
+            Some("p1"),
+            "a missing numbered tab is ignored"
+        );
+
+        press_named(&mut ui, NamedKey::Tab, ctrl);
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+        press_named(
+            &mut ui,
+            NamedKey::Tab,
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+        press_named(&mut ui, NamedKey::PageDown, ctrl);
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+        press_named(&mut ui, NamedKey::PageUp, ctrl);
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+
+        let p1 = buffer_of(&state, "p1");
+        p1.text.set("edited one".to_owned());
+        state.on_buffer_change("p1", "edited one");
+        assert!(p1.dirty.get());
+        shortcut_with(&mut ui, "w", ctrl);
+        ui.update();
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 1, "edited one".to_owned())],
+            "Ctrl+W flushes the dirty tab before closing it"
+        );
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+
+        shortcut_with(&mut ui, "w", ctrl);
+        ui.update();
+        assert_eq!(state.active_id().as_deref(), Some("p3"));
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        let p3 = buffer_of(&state, "p3");
+        p3.text.set("dirty last".to_owned());
+        state.on_buffer_change("p3", "dirty last");
+        source.fail_save.set(true);
+        shortcut_with(&mut ui, "w", ctrl);
+        ui.update();
+        assert_eq!(
+            state.tabs.get_untracked().len(),
+            1,
+            "Ctrl+W keeps the last tab open"
+        );
+        assert!(p3.dirty.get(), "a failed flush keeps the edit and the tab");
+        source.fail_save.set(false);
     }
 }
