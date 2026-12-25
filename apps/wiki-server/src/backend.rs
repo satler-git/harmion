@@ -1334,6 +1334,7 @@ mod tests {
             body_update_id: None,
         };
         let fields = create_fields(&content).unwrap();
+        assert_eq!(fields[&Field::Kind("wiki".into())], Value::Kind(true));
         assert_eq!(fields[&Field::Kind("template".into())], Value::Kind(true));
         let attribute = |namespace: &str, key: &str| {
             fields[&Field::Attribute {

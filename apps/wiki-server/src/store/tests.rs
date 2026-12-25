@@ -334,6 +334,175 @@ fn create_page_with_rejects_invalid_kinds_and_empty_attribute_keys() {
     );
 }
 
+struct CreateNode {
+    created: Arc<Mutex<Vec<Content>>>,
+    next: u8,
+}
+
+impl CreateNode {
+    fn new(created: Arc<Mutex<Vec<Content>>>) -> Self {
+        Self { created, next: 0 }
+    }
+}
+
+impl crate::backend::NodeBackend for CreateNode {
+    fn dir(&self) -> &Path {
+        Path::new("/tmp/create-node")
+    }
+
+    fn save_body(
+        &mut self,
+        _id: &str,
+        _body: &str,
+        _expected_body: &str,
+    ) -> RpcResult<NodeSavedOperation> {
+        Err(RpcError::unsupported("create-node"))
+    }
+
+    fn save_edits(
+        &mut self,
+        _request_id: &str,
+        _operations: &[crate::write::SaveOperation],
+    ) -> RpcResult<Vec<NodeSavedOperation>> {
+        Err(RpcError::unsupported("create-node"))
+    }
+
+    fn create_content(&mut self, content: &Content) -> RpcResult<Content> {
+        self.created
+            .lock()
+            .expect("created lock")
+            .push(content.clone());
+        // Model the node's reply: the created view keeps its kinds and
+        // attributes and adds the node's token identities.
+        self.next += 1;
+        let mut installed = content.clone();
+        installed.update_id = request_hex(self.next);
+        installed.edit_token = request_hex(0x80 + self.next);
+        installed.body_update_id = Some(installed.update_id.clone());
+        Ok(installed)
+    }
+
+    fn delete_content(&mut self, _id: &str, _expected_body: &str) -> RpcResult<()> {
+        Err(RpcError::unsupported("create-node"))
+    }
+
+    fn update_meta(
+        &mut self,
+        _id: &str,
+        _expected_body: &str,
+        _title: Option<&str>,
+        _tags: Option<&[String]>,
+        _aliases: Option<&[String]>,
+    ) -> RpcResult<NodeSavedOperation> {
+        Err(RpcError::unsupported("create-node"))
+    }
+
+    fn search(&mut self, _query: &str) -> RpcResult<Vec<String>> {
+        Err(RpcError::unsupported("create-node"))
+    }
+
+    fn fetch_content(&mut self, _id: &str) -> RpcResult<Content> {
+        Err(RpcError::unsupported("create-node"))
+    }
+
+    fn write_unsupported(&self, method: &str) -> RpcError {
+        RpcError::unsupported(method)
+    }
+}
+
+#[test]
+fn node_create_page_forwards_attributes_and_kinds_and_keeps_them() {
+    use crate::model::Attribute;
+    use serde_json::json;
+
+    let created = Arc::new(Mutex::new(Vec::new()));
+    let mut state =
+        State::with_node_for_test(BTreeMap::new(), Box::new(CreateNode::new(created.clone())));
+    assert_eq!(state.backend_name(), "node");
+
+    // `create_page` still reaches the node with the default wiki kind.
+    let plain = state
+        .create_page("Plain", "plain\n".to_owned(), vec![], vec![])
+        .unwrap();
+    assert_eq!(plain.kinds, ["wiki"]);
+    assert!(plain.attributes.is_empty());
+    assert_eq!(plain.edit_token, request_hex(0x81));
+
+    let requested = vec![
+        Attribute::new("wiki", "period", json!("daily")),
+        Attribute::new("wiki", "date", json!("2026-12-25")),
+        Attribute::new("wiki", "template", json!("daily-template")),
+        Attribute::new("user", "status", json!("active")),
+    ];
+    let page = state
+        .create_page_with(
+            "2026-12-25",
+            "# 2026-12-25\n".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            vec!["template".to_owned()],
+            requested.clone(),
+        )
+        .unwrap();
+
+    let attribute = |attributes: &[Attribute], namespace: &str, key: &str| {
+        attributes
+            .iter()
+            .find(|attribute| attribute.namespace == namespace && attribute.key == key)
+            .map(|attribute| attribute.value.clone())
+    };
+    let check_daily = |attributes: &[Attribute]| {
+        assert_eq!(
+            attribute(attributes, "wiki", "period"),
+            Some(json!("daily"))
+        );
+        assert_eq!(
+            attribute(attributes, "wiki", "date"),
+            Some(json!("2026-12-25"))
+        );
+        assert_eq!(
+            attribute(attributes, "wiki", "template"),
+            Some(json!("daily-template"))
+        );
+        assert_eq!(
+            attribute(attributes, "user", "status"),
+            Some(json!("active"))
+        );
+    };
+
+    {
+        let created = created.lock().expect("created lock");
+        assert_eq!(created.len(), 2);
+        assert_eq!(created[0].kinds, ["wiki"]);
+        assert!(created[0].attributes.is_empty());
+        assert_eq!(created[1].kinds, ["wiki", "template"]);
+        check_daily(&created[1].attributes);
+    }
+
+    // The Content returned through the node backend keeps the attributes and
+    // kinds the node echoed, and adds the node's token identities.
+    assert_eq!(page.kinds, ["wiki", "template"]);
+    check_daily(&page.attributes);
+    assert_eq!(page.edit_token, request_hex(0x82));
+    assert_eq!(page.update_id, request_hex(2));
+
+    // The list Summary built from that stored Content keeps them too.
+    let summary = state
+        .list()
+        .into_iter()
+        .find(|summary| summary.id == page.id)
+        .expect("the created page is listed");
+    assert_eq!(summary.kinds, ["wiki", "template"]);
+    check_daily(&summary.attributes);
+    let plain_summary = state
+        .list()
+        .into_iter()
+        .find(|summary| summary.id == plain.id)
+        .expect("the plain page is listed");
+    assert_eq!(plain_summary.kinds, ["wiki"]);
+    assert!(plain_summary.attributes.is_empty());
+}
+
 #[test]
 fn list_reports_outgoing_and_backlink_counts() {
     let a = Content::fixture("a", "page", "A", "[[b]] [[b]] [[missing]]\n".to_owned());
