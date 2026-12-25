@@ -1,10 +1,10 @@
 # App APIの契約
 
 状態: 実装済み（契約）/ 対象: App API（native: HTTP over UDS、Android SDKデータプレーンは暫定pinned loopback HTTPS）
-最終更新: 2026-12-24
+最終更新: 2026-12-25
 正となる実装: [crates/net-native/src/app.rs](../../crates/net-native/src/app.rs)、[crates/protocol](../../crates/protocol)
 
-現在のnative実装では、ローカル App API は Unix Domain Socket 上の HTTP `POST /app/v1/{operation}` を使う（証明書固定の loopback HTTPS・Host/Origin 検査・ブラウザ OAuth は廃止）。保存要求はHRQ-v1（32バイトトークン）またはHRQ-v2（可変長トークン）で、返却値は明示的なJSON view。接続要求は `connect-start`（version 2 offer）→所有者承認→`connect-status`→`connect-complete`（単回 code）→ローカル token endpoint `oauth-token` で access/refresh に交換する。Android SDK アプリは別UIDでノードアプリのUDSに届かないため、当面は証明書固定のloopback HTTPSを暫定維持する。
+現在のnative実装では、ローカル App API は Unix Domain Socket 上の HTTP `POST /app/v1/{operation}` を使う（証明書固定の loopback HTTPS・Host/Origin 検査・ブラウザ OAuth は廃止）。保存要求はHRQ-v1（32バイトトークン）またはHRQ-v2（可変長トークン）で、返却値は明示的なJSON view。接続要求は `connect-start`（version 2 offer）→所有者承認→`connect-status`→`connect-complete`（単回 code）→ローカル token endpoint `oauth-token` で access/refresh に交換する。アプリは `connect-cancel` で自分の保留要求を取り下げられる。Android SDK アプリは別UIDでノードアプリのUDSに届かないため、当面は証明書固定のloopback HTTPSを暫定維持する。
 
 取得・編集・購読・検索・接続認可の契約。公開済みの Query・Search・Subscribe の転送形式はそれぞれの節に記録する。管理操作（承認、アプリ・grant、所有者、export、sync-status、members 等）は App API ではなく所有者専用の管理プレーン（UDS / SSH stdio、[node-management.md](node-management.md)）が提供する。
 
@@ -15,7 +15,7 @@
 | Content | get、create、edit、get_conflicts、resolve、delete、keep、restore、save-batch |
 | 読み出し・購読 | query、search、subscribe、resume、unsubscribe |
 | Interpreter | list、describe、call、cancel、提供元の登録・接続 |
-| 接続・同期状態 | capabilities、permissions、frontier、frontier-wait、connect-start/status/complete、oauth-token |
+| 接続・同期状態 | capabilities、permissions、frontier、frontier-wait、connect-start/status/cancel/complete、oauth-token |
 | 管理（所有者専用・管理プレーン） | アプリ認可・失効・grant変更、承認受信箱、ノード追加・退役、Provider承認、sync-status、metrics、export、所有者鍵・enforce |
 
 App API はアプリ資格情報と grant だけを検査する。管理操作や管理権限をアプリ grant に付与しない（`manage_apps`/`manage_nodes` は廃止）。利用アプリの入口とノード間 Peer API は区別する。
@@ -199,7 +199,7 @@ statement は `HOA1\0` に続けて `cluster`、`node`、`operation`、`target`�
 
 1. アプリは App API の `connect-start` に version 2 offer（アプリ名、grant、任意の Provider manifest）を送る。App API は `connection_id` と `request_secret` を返す（redirect_uri/web_origin/PKCE/state はない）。
 2. 所有者は管理 TUI (`harmion tui`) または管理 CLI の `connect-list` / `connect-approve` で要求を確認・承認/拒否する。承認は所有者プリンシパルで実行される。
-3. アプリは `request_secret` を付けて `connect-status` を確認し、承認後に `connect-complete` を呼ぶ。応答は `code`、`client_id`、`provider`/`providers` であり、access/refresh token は直接返さない。
+3. アプリは `request_secret` を付けて `connect-status` を確認し、承認後に `connect-complete` を呼ぶ。応答は `code`、`client_id`、`provider`/`providers` であり、access/refresh token は直接返さない。アプリは同じ `request_secret` で `connect-cancel` を呼び、pending の要求だけを取り下げられる。
 4. アプリは App API のローカル token endpoint `POST /app/v1/oauth-token` に JSON で `grant_type`、`client_id`、`code`（または `refresh_token`）を送り、access/refresh token と期限・scope を得る。code は60秒・単回。refresh は回転し、120秒以内の再送は失われた応答の再試行として同じ系列を維持し、それを過ぎた再利用は系列を失効させる。
 5. access token は App API の `Authorization: Bearer` に使う。grant 変更・アプリ失効・Provider 承認は管理プレーンの所有者操作で行う。アプリ自身は `revoke-self` で自分の grant/OAuth 系列を失効できる。
 
@@ -271,11 +271,11 @@ Rust SDKは`Client::interpreter_list`・`interpreter_describe`・`interpreter_re
 
 ### 統合接続
 
-アプリの初回接続とProvider登録を、所有者の1回の承認にまとめる。詳細なJSONとエラーは[Interpreter v1 §6](../../contracts/interpreter-v1.md#6-統合接続)に定める。nativeのApp APIでは`connect-start`・`connect-status`・`connect-complete`をアプリ資格情報なしで呼べる。要求secretが状態と完了を認可する。`connect-list`・`connect-approve`は所有者管理プレーンの操作。
+アプリの初回接続とProvider登録を、所有者の1回の承認にまとめる。詳細なJSONとエラーは[Interpreter v1 §6](../../contracts/interpreter-v1.md#6-統合接続)に定める。nativeのApp APIでは`connect-start`・`connect-status`・`connect-cancel`・`connect-complete`をアプリ資格情報なしで呼べる。要求secretが状態・完了・取り下げを認可する。`connect-list`・`connect-approve`は所有者管理プレーンの操作。
 
 1. アプリが`connect-start`へ version 2 offer（アプリ名、grant、任意のProvider manifest、`providers`最大8件）を送る。loopback callback、`web_origin`、PKCE challenge、state はない。応答の`connection_id`と`request_secret`を保持する。
 2. 所有者は管理 TUI の承認受信箱または管理 CLI で内容を確認し、承認・拒否する。承認は OAuthクライアント/アプリの grant 確定、Provider登録・承認を1つのDB transactionで行う。各Provider名の置換は所有者が明示的に選ぶ。
-3. アプリは`request_secret`を付けて`connect-status`をポーリングする。承認後、`connect-complete`へ`request_secret`を付けて呼び、単回の`code`、`client_id`、`provider`/`providers`を受け取る。同じ要求の再送は60秒間同じ応答を返す（プロセス内キャッシュ）。60秒経過後やノード再起動後は要求を作り直す。
+3. アプリは`request_secret`を付けて`connect-status`をポーリングする。承認後、`connect-complete`へ`request_secret`を付けて呼び、単回の`code`、`client_id`、`provider`/`providers`を受け取る。同じ要求の再送は60秒間同じ応答を返す（プロセス内キャッシュ）。60秒経過後やノード再起動後は要求を作り直す。アプリは `request_secret` を付けた `connect-cancel` で pending の要求を取り下げられる。
 4. アプリは同じApp APIの`POST /app/v1/oauth-token`で`code`をaccess/refresh tokenへ交換する。以後の保存・取得・Interpreter呼び出しはaccess tokenを使う。
 
 ## 6. 接続認可とトークン

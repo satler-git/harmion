@@ -211,6 +211,20 @@ pub fn status(
     })
 }
 
+/// Withdraw a pending connection request using the same one-time request
+/// secret that authorizes polling and completion. An approved request is left
+/// untouched so a late cancellation cannot undo the owner's decision.
+pub fn cancel(store: &mut impl Store, id: ConnectionId, secret: [u8; 32]) -> Result<bool, Error> {
+    store.transaction(|tx| {
+        let request = load(tx, id, secret)?;
+        if request.status != ConnectionStatus::Pending {
+            return Ok(false);
+        }
+        tx.delete_connection_request(id)?;
+        Ok(true)
+    })
+}
+
 pub fn list(
     store: &mut impl Store,
     owner: impl Into<crate::access::Actor>,

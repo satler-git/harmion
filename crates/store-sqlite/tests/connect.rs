@@ -239,6 +239,57 @@ fn connection_denial_and_expiry_are_terminal() {
 }
 
 #[test]
+fn only_the_request_secret_can_withdraw_a_pending_connection() {
+    let mut t = Test::new();
+    let pending = connect::start(&mut t.store, &mut t.host, offer("Pending", false)).unwrap();
+    assert!(matches!(
+        connect::cancel(&mut t.store, pending.id, [0; 32]),
+        Err(Error::ConnectionNotFound)
+    ));
+    assert!(
+        t.store
+            .transaction(|tx| tx.connection_request(pending.id))
+            .unwrap()
+            .is_some(),
+        "a caller without the request secret must not remove the request"
+    );
+    assert!(connect::cancel(&mut t.store, pending.id, pending.secret).unwrap());
+    assert!(
+        t.store
+            .transaction(|tx| tx.connection_request(pending.id))
+            .unwrap()
+            .is_none()
+    );
+    let count = t
+        .store
+        .transaction(|tx| tx.connection_request_count(t.host.now))
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(matches!(
+        connect::cancel(&mut t.store, pending.id, pending.secret),
+        Err(Error::ConnectionNotFound)
+    ));
+
+    let approved = connect::start(&mut t.store, &mut t.host, offer("Approved", false)).unwrap();
+    connect::approve(
+        &mut t.store,
+        &mut t.host,
+        harmion_node::access::Actor::Owner,
+        approved.id,
+        true,
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(!connect::cancel(&mut t.store, approved.id, approved.secret).unwrap());
+    let listed =
+        connect::list(&mut t.store, harmion_node::access::Actor::Owner, t.host.now).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, approved.id);
+    assert_eq!(listed[0].status, ConnectionStatus::Approved);
+}
+
+#[test]
 fn provider_replacement_requires_explicit_owner_approval() {
     let mut t = Test::new();
     let first = connect::start(&mut t.store, &mut t.host, offer("First", true)).unwrap();

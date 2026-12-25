@@ -2,11 +2,11 @@
 //! can distinguish codes that share a status and inspect batch indices.
 
 use crate::protocol;
+use std::fmt;
 
-#[derive(Debug, thiserror::Error)]
-#[error("{self:?}")]
+#[derive(Debug)]
 pub enum Error {
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     InvalidDiscovery,
     InvalidRequest,
     InvalidResponse,
@@ -21,6 +21,33 @@ pub enum Error {
         code: i64,
     },
     Signer(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // The App API error is the one diagnostic the CLI/TUI shows to the
+            // owner. Keep the structured Debug form for variant-level errors,
+            // but render API bodies as text instead of a byte array.
+            Self::Api(error) => error.fmt(formatter),
+            other => write!(formatter, "{other:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
 }
 
 impl Error {
@@ -68,6 +95,58 @@ impl ApiError {
     pub fn json(&self) -> Option<serde_json::Value> {
         protocol::decode_app_json(&self.body).ok()
     }
+
+    fn body_message(&self) -> Option<String> {
+        if let Some(json) = self.json() {
+            for key in ["message", "detail", "error"] {
+                if let Some(text) = json.get(key).and_then(serde_json::Value::as_str) {
+                    let text = readable_line(text);
+                    if !text.is_empty() {
+                        return Some(text);
+                    }
+                }
+            }
+            return None;
+        }
+        let text = readable_line(&String::from_utf8_lossy(&self.body));
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "HTTP {}", self.status)?;
+        if let Some(code) = &self.code {
+            write!(formatter, " {code}")?;
+        }
+        if let Some(message) = self.body_message() {
+            let duplicate_code = self
+                .code
+                .as_ref()
+                .is_some_and(|code| code.as_str() == message);
+            if !duplicate_code {
+                write!(formatter, ": {message}")?;
+            }
+        }
+        if let Some(index) = self.index {
+            write!(formatter, " (batch index {index})")?;
+        }
+        Ok(())
+    }
+}
+
+fn readable_line(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,5 +394,26 @@ mod tests {
         assert_eq!(api.code, None);
         assert_eq!(api.body, b"bad gateway");
         assert!(api.json().is_none());
+        assert_eq!(api.to_string(), "HTTP 502: bad gateway");
+        assert_eq!(error.to_string(), "HTTP 502: bad gateway");
+    }
+
+    #[test]
+    fn api_error_display_uses_utf8_json_message_not_byte_debug() {
+        let error = parse_api_error(
+            403,
+            br#"{"error":"owner_assertion_invalid","message":"owner key not registered"}"#.to_vec(),
+        );
+        assert_eq!(
+            error.to_string(),
+            "HTTP 403 owner_assertion_invalid: owner key not registered"
+        );
+        let code_only = parse_api_error(403, br#"{"error":"owner_assertion_invalid"}"#.to_vec());
+        assert_eq!(code_only.to_string(), "HTTP 403 owner_assertion_invalid");
+        let invalid_utf8 = parse_api_error(502, vec![0xff, b'b', b'a', b'd', b'\n', b'x']);
+        let text = invalid_utf8.to_string();
+        assert!(text.starts_with("HTTP 502: "), "{text}");
+        assert!(text.contains("bad x"), "{text}");
+        assert!(!text.contains("[255"), "{text}");
     }
 }

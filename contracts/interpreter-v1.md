@@ -237,7 +237,7 @@ Providerは処理を中止するよう努める。応答はない。キャンセ
 
 ## 6. 統合接続
 
-アプリの初回接続とProvider登録を、所有者の1回の承認にまとめる。アプリはApp APIの`connect-start`で要求を作り、所有者は管理プレーン（TUIの承認受信箱または管理CLI）で承認・拒否し、アプリは`connect-status`・`connect-complete`で単回codeを受け取ってApp APIのローカルtoken endpointでトークンに交換する。旧OAuth origin、ブラウザヘルパーページ、CORS、PKCE、loopback callbackは削除した。
+アプリの初回接続とProvider登録を、所有者の1回の承認にまとめる。アプリはApp APIの`connect-start`で要求を作り、所有者は管理プレーン（TUIの承認受信箱または管理CLI）で承認・拒否し、アプリは`connect-status`・`connect-complete`で単回codeを受け取ってApp APIのローカルtoken endpointでトークンに交換する。アプリは`connect-cancel`で自分の保留要求を取り下げられる。旧OAuth origin、ブラウザヘルパーページ、CORS、PKCE、loopback callbackは削除した。
 
 ### 6.1 開始
 
@@ -275,6 +275,7 @@ Providerは処理を中止するよう努める。応答はない。キャンセ
 ### 6.3 状態と完了
 
 - `POST /app/v1/connect-status`（App APIでは資格情報不要）。本文は`{"connection_id":"hex","request_secret":"hex"}`。応答は`connection_id`、`status`（`pending`/`approved`/`denied`/`completed`/`expired`）、`name`、`provider_name`（先頭）、`provider_names`（全件）、`expires_at`。secret不一致は404。
+- `POST /app/v1/connect-cancel`（App APIでは資格情報不要）。本文は`connect-status`と同じ。pendingの要求だけを削除して`{"cancelled":true}`を返す。approved/denied/completed/expiredは削除せず`{"cancelled":false}`を返す。secret不一致と削除済みは404 `connection_not_found`。要求を所有するアプリのsecretだけが認可根拠になる。
 - `POST /app/v1/connect-complete`。本文は`{"connection_id":"hex","request_secret":"hex"}`（PKCE verifierはない）。
   - 承認済みでsecretが一致した場合だけ、単回の`code`（60秒）、`client_id`、`provider`/`providers`（各`provider_id`・`name`）を返す。access/refresh tokenは直接返さない。完了は単回で、応答を失った場合は要求を作り直す。
   - 未承認は409 `connection_pending`、拒否は403 `connection_denied`、期限切れは410 `connection_expired`、完了済みは409 `connection_completed`。secret不一致は404。

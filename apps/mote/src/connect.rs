@@ -1,10 +1,28 @@
 use super::*;
 
+const CANCEL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub(super) async fn connect_cmd(
     args: ConnectArgs,
     node: Option<String>,
     output: Output,
 ) -> Result<()> {
+    connect_cmd_with_interrupt(args, node, output, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+async fn connect_cmd_with_interrupt<F>(
+    args: ConnectArgs,
+    node: Option<String>,
+    output: Output,
+    interrupt: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::pin!(interrupt);
     let directory = resolve_mote_node(&node_spec(node)?)?;
     let info = auth::connection_info(&directory)?;
     // Keep the credential being replaced so the old grant can be revoked once
@@ -14,7 +32,13 @@ pub(super) async fn connect_cmd(
     let previous = Credentials::load(&directory)?;
     let offer = auth::offer(&args.name)?;
     let client = Client::anonymous(info.clone())?;
-    let started = client.connect_start(&offer).await?;
+    let started = tokio::select! {
+        biased;
+        _ = &mut interrupt => {
+            return Err(Error::Interrupted);
+        }
+        started = client.connect_start(&offer) => started?,
+    };
     let connection_id = json_string(&started, "connection_id")?;
     let request_secret = json_string(&started, "request_secret")?;
     let mut output_handle: Box<dyn Write> = if output.json {
@@ -38,7 +62,13 @@ pub(super) async fn connect_cmd(
     let mut last_status = String::new();
     loop {
         let request = auth::status_request(&connection_id, &request_secret);
-        let view = client.connect_status(&request).await?;
+        let view = tokio::select! {
+            biased;
+            _ = &mut interrupt => {
+                return interrupt_pending(&client, &connection_id, &request_secret).await;
+            }
+            view = client.connect_status(&request) => view?,
+        };
         let status = json_string(&view, "status")?;
         if status != last_status {
             writeln!(io::stderr(), "mote: connection status: {status}")?;
@@ -76,15 +106,28 @@ pub(super) async fn connect_cmd(
                 args.timeout
             )));
         }
-        tokio::time::sleep(std::time::Duration::from_secs(args.poll)).await;
+        tokio::select! {
+            biased;
+            _ = &mut interrupt => {
+                return interrupt_pending(&client, &connection_id, &request_secret).await;
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(args.poll)) => {}
+        }
     }
 
-    let completion = client
-        .connect_complete(&auth::complete_request(&connection_id, &request_secret))
-        .await?;
+    let complete_request = auth::complete_request(&connection_id, &request_secret);
+    let completion = tokio::select! {
+        biased;
+        _ = &mut interrupt => return Err(Error::Interrupted),
+        completion = client.connect_complete(&complete_request) => completion?,
+    };
     let client_id = json_string(&completion, "client_id")?;
     let code = json_string(&completion, "code")?;
-    let tokens = client.token_exchange(&client_id, &code).await?;
+    let tokens = tokio::select! {
+        biased;
+        _ = &mut interrupt => return Err(Error::Interrupted),
+        tokens = client.token_exchange(&client_id, &code) => tokens?,
+    };
     if tokens.expires_in <= 0 {
         return Err(Error::Message(
             "the local token endpoint returned no valid lifetime".into(),
@@ -146,6 +189,27 @@ pub(super) async fn connect_cmd(
         )?;
     }
     Ok(())
+}
+
+async fn interrupt_pending(
+    client: &Client,
+    connection_id: &str,
+    request_secret: &str,
+) -> Result<()> {
+    let request = auth::status_request(connection_id, request_secret);
+    let cancelled =
+        match tokio::time::timeout(CANCEL_DEADLINE, client.connect_cancel(&request)).await {
+            Ok(Ok(response)) => response["cancelled"] == true,
+            _ => false,
+        };
+    if cancelled {
+        eprintln!("mote: approval request cancelled");
+    } else {
+        eprintln!(
+            "mote: warning: could not cancel the approval request; it will expire automatically"
+        );
+    }
+    Err(Error::Interrupted)
 }
 
 pub(super) async fn auth_cmd(
@@ -393,7 +457,14 @@ const O_NOFOLLOW: i32 = 0x0100;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::{Arc, Mutex},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::oneshot,
+    };
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let path =
@@ -414,5 +485,283 @@ mod tests {
         assert!(read_token_file(&link).is_err(), "a symlink must be refused");
         assert!(read_token_file(&real).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn node_directory() -> (std::path::PathBuf, std::path::PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "harmion-mote-connect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = directory.join("app.sock");
+        let connection = json!({
+            "version": 2,
+            "cluster_id": "aa".repeat(32),
+            "node_id": "bb".repeat(32),
+            "socket": socket.to_string_lossy(),
+        });
+        let path = directory.join("connection.json");
+        std::fs::write(&path, serde_json::to_vec(&connection).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (directory, socket)
+    }
+
+    async fn fake_node<F>(socket: std::path::PathBuf, handler: F) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn(&str, &[u8]) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let request = loop {
+                        let mut chunk = [0u8; 1024];
+                        let read = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => read,
+                        };
+                        buffer.extend_from_slice(&chunk[..read]);
+                        let Some(head_end) =
+                            buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                        else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&buffer[..head_end]);
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                let line = line.to_ascii_lowercase();
+                                line.strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buffer.len() < head_end + 4 + length {
+                            continue;
+                        }
+                        let path = head
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_owned();
+                        break (path, buffer[head_end + 4..head_end + 4 + length].to_vec());
+                    };
+                    let (status, body) = handler(&request.0, &request.1);
+                    if status == 0 {
+                        // Simulate a node that accepts the request but never
+                        // sends a response.
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                        return;
+                    }
+                    let reason = match status {
+                        200 => "OK",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        })
+    }
+
+    fn started() -> String {
+        json!({
+            "connection_id": "11".repeat(32),
+            "request_secret": "22".repeat(32),
+            "expires_at": "0",
+        })
+        .to_string()
+    }
+
+    fn pending() -> String {
+        json!({
+            "connection_id": "11".repeat(32),
+            "status": "pending",
+            "name": "Mote",
+            "provider_name": null,
+            "provider_names": [],
+            "expires_at": "0",
+        })
+        .to_string()
+    }
+
+    fn connect_args() -> ConnectArgs {
+        ConnectArgs {
+            name: "Mote".into(),
+            timeout: 30,
+            poll: 1,
+        }
+    }
+
+    async fn run_connect(
+        directory: &std::path::Path,
+        interrupt: impl std::future::Future<Output = ()>,
+    ) -> Result<()> {
+        connect_cmd_with_interrupt(
+            connect_args(),
+            Some(directory.to_string_lossy().into_owned()),
+            Output {
+                json: false,
+                tsv: false,
+                color: false,
+            },
+            interrupt,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_withdraws_a_pending_request_with_its_secret() {
+        let (directory, socket) = node_directory();
+        let (interrupt_tx, interrupt_rx) = oneshot::channel();
+        let interrupt_tx = Arc::new(Mutex::new(Some(interrupt_tx)));
+        let seen = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let server = fake_node(socket, {
+            let interrupt_tx = interrupt_tx.clone();
+            let seen = seen.clone();
+            move |path, body| {
+                seen.lock().unwrap().push((path.to_owned(), body.to_vec()));
+                if path.ends_with("/connect-start") {
+                    (200, started())
+                } else if path.ends_with("/connect-status") {
+                    if let Some(tx) = interrupt_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    (200, pending())
+                } else if path.ends_with("/connect-cancel") {
+                    (200, r#"{"cancelled":true}"#.to_owned())
+                } else {
+                    (404, r#"{"error":"not_found"}"#.to_owned())
+                }
+            }
+        })
+        .await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            run_connect(&directory, async move {
+                let _ = interrupt_rx.await;
+            }),
+        )
+        .await
+        .expect("Ctrl-C must not hang");
+        assert!(matches!(result, Err(Error::Interrupted)));
+        server.abort();
+        let requests = seen.lock().unwrap().clone();
+        let cancel = requests
+            .iter()
+            .find(|(path, _)| path.ends_with("/connect-cancel"))
+            .expect("the pending request must be cancelled");
+        let body: Value = serde_json::from_slice(&cancel.1).unwrap();
+        assert_eq!(body["connection_id"], "11".repeat(32));
+        assert_eq!(body["request_secret"], "22".repeat(32));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn a_node_without_cancel_does_not_block_ctrl_c_exit() {
+        let (directory, socket) = node_directory();
+        let (interrupt_tx, interrupt_rx) = oneshot::channel();
+        let interrupt_tx = Arc::new(Mutex::new(Some(interrupt_tx)));
+        let seen = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let server = fake_node(socket, {
+            let interrupt_tx = interrupt_tx.clone();
+            let seen = seen.clone();
+            move |path, body| {
+                seen.lock().unwrap().push((path.to_owned(), body.to_vec()));
+                if path.ends_with("/connect-start") {
+                    (200, started())
+                } else if path.ends_with("/connect-status") {
+                    if let Some(tx) = interrupt_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    (200, pending())
+                } else if path.ends_with("/connect-cancel") {
+                    // An older node has no cancel route and returns an error.
+                    (404, r#"{"error":"connection_not_found"}"#.to_owned())
+                } else {
+                    (404, r#"{"error":"not_found"}"#.to_owned())
+                }
+            }
+        })
+        .await;
+        let started_at = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            run_connect(&directory, async move {
+                let _ = interrupt_rx.await;
+            }),
+        )
+        .await
+        .expect("an unsupported cancel response must not hang Ctrl-C exit");
+        assert!(matches!(result, Err(Error::Interrupted)));
+        assert!(
+            started_at.elapsed() < std::time::Duration::from_secs(2),
+            "Ctrl-C exit must stay short"
+        );
+        server.abort();
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(path, _)| path.ends_with("/connect-cancel"))
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn an_unresponsive_cancel_is_bounded_by_the_short_timeout() {
+        let (directory, socket) = node_directory();
+        let (interrupt_tx, interrupt_rx) = oneshot::channel();
+        let interrupt_tx = Arc::new(Mutex::new(Some(interrupt_tx)));
+        let server = fake_node(socket, {
+            let interrupt_tx = interrupt_tx.clone();
+            move |path, _body| {
+                if path.ends_with("/connect-start") {
+                    (200, started())
+                } else if path.ends_with("/connect-status") {
+                    if let Some(tx) = interrupt_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    (200, pending())
+                } else if path.ends_with("/connect-cancel") {
+                    (0, String::new())
+                } else {
+                    (404, r#"{"error":"not_found"}"#.to_owned())
+                }
+            }
+        })
+        .await;
+        let started_at = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            run_connect(&directory, async move {
+                let _ = interrupt_rx.await;
+            }),
+        )
+        .await
+        .expect("Ctrl-C must not wait for an unresponsive cancel response");
+        assert!(matches!(result, Err(Error::Interrupted)));
+        assert!(
+            started_at.elapsed() < CANCEL_DEADLINE + std::time::Duration::from_secs(1),
+            "cancellation must be bounded by its short timeout"
+        );
+        server.abort();
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

@@ -84,6 +84,7 @@ fn render_error(error: &Error) -> String {
             format!("provider rejected the attach ({code})")
         }
         Error::Client(harmion_client::Error::Signer(error)) => error.clone(),
+        Error::Interrupted => "interrupted".into(),
         _ => error.to_string(),
     }
 }
@@ -94,6 +95,7 @@ fn exit_code(error: &Error) -> i32 {
         Error::Client(harmion_client::Error::Api(api)) if api.status == 404 => 3,
         Error::Client(harmion_client::Error::Api(api)) if api.status == 409 => 7,
         Error::Client(harmion_client::Error::Transport | harmion_client::Error::Timeout) => 6,
+        Error::Interrupted => 130,
         _ => 1,
     }
 }

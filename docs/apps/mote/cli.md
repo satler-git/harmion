@@ -3,7 +3,7 @@
 Mote の `capture` Content を Linux の端末から読む・書く・処理する CLI。Android 版と同じ Harmion の Content を扱う。
 
 状態: 実装済み（V1）/ 対象: Mote CLI（Linux）
-最終更新: 2026-12-24
+最終更新: 2026-12-25
 正となる実装: [apps/mote](../../../apps/mote)、[crates/mote-core](../../../crates/mote-core)
 
 短文 Capture、outbox、接続・credential更新、一覧、詳細、検索、アーカイブ、ピン留めまで。長文、削除、音声は未実装。HUD は別アプリ（[hud.md](hud.md)）で、CLI の `hud` サブコマンドは無い。
@@ -52,6 +52,8 @@ mote auth logout
 - access tokenの期限が近づくと、`harmion-client` のOAuth refreshで自動更新する。refresh tokenはrotateされるため、新しいaccess tokenを使う前に保存する。
 - `--token-file` / `MOTE_TOKEN` は保存済み credential より優先される。所有者フォールバックはない。
 - `mote connect` はnodeに接続要求を作るだけで、承認は所有者が行う。再接続では、新しいcredentialを保存する前に、前のclientのgrantとOAuth系列をbest-effortで `revoke-self` する。失敗しても新接続は成立し、古い系列は期限（最長30日）で消える。
+- `mote connect` 実行中に `Ctrl-C`（SIGINT）を受けると、保持している `request_secret` で保留中の接続要求を `connect-cancel` により取り下げる。取り下げ要求は2秒で打ち切り、旧ノードが404等を返してもそのまま短時間で終了する。
+- 接続要求は15分で失効する。TUIの承認受信箱はpendingの接続だけを表示し、期限切れ・拒否・完了済みの行は表示しない。ノードDB上のそれらの行は、次回の一覧・開始処理で7日経過後に掃除される。
 - `mote auth logout` はnodeの `revoke-self` でgrantとOAuth系列を失効させ、成功後にローカルcredentialを消す。ノードに到達できない場合はローカルcredentialを残して再試行できる。
 
 ## コマンド

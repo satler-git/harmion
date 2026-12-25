@@ -392,7 +392,7 @@ async fn respond<S: Store + Send + 'static>(
     // separate management operation.
     if matches!(
         operation.as_str(),
-        "connect-start" | "connect-status" | "connect-complete"
+        "connect-start" | "connect-status" | "connect-cancel" | "connect-complete"
     ) {
         return Ok(
             match crate::connect::handle_public(&context.store, &operation, body.to_vec()).await {

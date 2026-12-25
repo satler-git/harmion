@@ -125,6 +125,15 @@ pub(crate) async fn handle_public<S: Store + Send + 'static>(
                 .await?;
             Ok(serde_json::to_value(view).map_err(|_| harmion_node::Error::InvalidRequest)?)
         }
+        "connect-cancel" => {
+            let request: ConnectionStatusRequest = decode(&body)?;
+            let id = harmion_protocol::connect::connection_id(&request.connection_id)?;
+            let secret = unhex(&request.request_secret)?;
+            let cancelled = store
+                .run(move |s| node_connect::cancel(s, id, secret))
+                .await?;
+            Ok(json!({"cancelled": cancelled}))
+        }
         "connect-complete" => {
             let request: ConnectionCompleteRequest = decode(&body)?;
             let id = harmion_protocol::connect::connection_id(&request.connection_id)?;

@@ -283,6 +283,57 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
         ProviderEvent::Closed
     ));
     tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let withdrawing = ConnectionOffer {
+        version: 2,
+        name: "Withdraw".into(),
+        client_id: None,
+        grants: GrantSpec {
+            read: Some(FilterSpec::All),
+            write: None,
+            call: false,
+            provide: false,
+            provide_names: Vec::new(),
+        },
+        provider: None,
+        providers: Vec::new(),
+        provider_replace: false,
+    };
+    let started = anonymous.connect_start(&withdrawing).await.unwrap();
+    let withdraw_id = started["connection_id"].as_str().unwrap().to_owned();
+    let withdraw_secret = started["request_secret"].as_str().unwrap().to_owned();
+    let wrong_secret = anonymous
+        .connect_cancel(&protocol::connect::ConnectionStatusRequest {
+            connection_id: withdraw_id.clone(),
+            request_secret: "00".repeat(32),
+        })
+        .await
+        .unwrap_err();
+    assert!(wrong_secret.is_status(404));
+    let listed = admin_client.call("connect-list", &[]).await.unwrap();
+    assert!(
+        listed["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|connection| connection["connection_id"] == withdraw_id)
+    );
+    let cancelled = anonymous
+        .connect_cancel(&protocol::connect::ConnectionStatusRequest {
+            connection_id: withdraw_id.clone(),
+            request_secret: withdraw_secret,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cancelled["cancelled"], true);
+    let listed = admin_client.call("connect-list", &[]).await.unwrap();
+    assert!(
+        listed["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|connection| connection["connection_id"] != withdraw_id)
+    );
     let _ = admin;
     stop.send(true).unwrap();
     server.await.unwrap().unwrap();

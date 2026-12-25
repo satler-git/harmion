@@ -24,7 +24,10 @@ pub use subscription_cache::{
 };
 pub use view::ViewPage;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, body::Incoming};
@@ -38,6 +41,7 @@ use protocol::{
     TLS_NAME,
 };
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     net::SocketAddr,
@@ -233,23 +237,83 @@ fn agent_keys(socket: Option<&Path>) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Build a signer from the first (preferably `harmion-owner`) public key
-/// exposed by `ssh-add -L`. `ssh-keygen -Y sign -f <public key>` asks the
-/// agent for the signature, so no private key is read here.
-pub fn ssh_agent_signer() -> Option<SshSigner> {
-    let socket = agent_socket();
-    let keys = agent_keys(socket.as_deref())?;
+fn is_key_line(line: &str) -> bool {
+    line.starts_with("ssh-")
+        || line.starts_with("ecdsa-")
+        || line.starts_with("sk-ssh-")
+        || line.starts_with("sk-ecdsa-")
+}
 
-    let mut lines = keys.lines().filter(|line| {
-        line.starts_with("ssh-")
-            || line.starts_with("ecdsa-")
-            || line.starts_with("sk-ssh-")
-            || line.starts_with("sk-ecdsa-")
-    });
-    let line = lines
-        .clone()
-        .find(|line| line.contains("harmion-owner"))
-        .or_else(|| lines.next())?;
+/// OpenSSH's `SHA256:` fingerprint for an OpenSSH public key line.
+pub fn ssh_key_fingerprint(public_key: &str) -> Option<String> {
+    let line = public_key
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let mut parts = line.split_whitespace();
+    let algorithm = parts.next()?;
+    if !(algorithm.starts_with("ssh-")
+        || algorithm.starts_with("ecdsa-")
+        || algorithm.starts_with("sk-"))
+    {
+        return None;
+    }
+    let blob = STANDARD.decode(parts.next()?).ok()?;
+    Some(format!(
+        "SHA256:{}",
+        STANDARD_NO_PAD.encode(Sha256::digest(blob))
+    ))
+}
+
+/// Fingerprint of an OpenSSH public key file or private key file. Public key
+/// files are parsed directly; private key files go through `ssh-keygen -l`.
+pub fn ssh_key_file_fingerprint(path: &Path) -> Option<String> {
+    if let Ok(text) = fs::read_to_string(path)
+        && let Some(fingerprint) = ssh_key_fingerprint(&text)
+    {
+        return Some(fingerprint);
+    }
+    let output = Command::new("ssh-keygen")
+        .args(["-l", "-f"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let fingerprint = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .nth(1)?
+        .to_owned();
+    fingerprint.starts_with("SHA256:").then_some(fingerprint)
+}
+
+fn select_agent_line<'a>(
+    mut lines: impl Iterator<Item = &'a str>,
+    expected_fingerprints: &[String],
+) -> Option<&'a str> {
+    if expected_fingerprints.is_empty() {
+        return None;
+    }
+    lines.find(|line| {
+        ssh_key_fingerprint(line)
+            .is_some_and(|fingerprint| expected_fingerprints.contains(&fingerprint))
+    })
+}
+
+fn write_agent_key_file(path: &Path, line: &str) -> Option<()> {
+    // `ssh-keygen -Y sign -f` reads this file to choose the agent key, so a
+    // previous selection must never survive a successful new selection.
+    fs::write(path, format!("{line}\n")).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Some(())
+}
+
+fn write_agent_signer(line: &str, socket: Option<PathBuf>) -> Option<SshSigner> {
     let home = std::env::var_os("HOME")?;
     let directory = PathBuf::from(home).join(".local/share/harmion");
     fs::create_dir_all(&directory).ok()?;
@@ -261,16 +325,60 @@ pub fn ssh_agent_signer() -> Option<SshSigner> {
         let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700));
     }
     let path = directory.join("owner-agent.pub");
-    fs::write(&path, format!("{line}\n")).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    write_agent_key_file(&path, line)?;
     Some(match socket {
         Some(socket) => SshSigner::with_agent_socket(path, socket),
         None => SshSigner::new(path),
     })
+}
+
+fn agent_key_lines(socket: Option<&Path>) -> Option<Vec<String>> {
+    let keys = agent_keys(socket)?;
+    Some(
+        keys.lines()
+            .filter(|line| is_key_line(line))
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Build a signer from the first (preferably `harmion-owner`) public key
+/// exposed by `ssh-add -L`. `ssh-keygen -Y sign -f <public key>` asks the
+/// agent for the signature, so no private key is read here.
+///
+/// This is a best-effort fallback for callers that do not know the node's
+/// registered owner credentials. Prefer [`ssh_agent_signer_for`], which never
+/// guesses an unrelated agent key.
+pub fn ssh_agent_signer() -> Option<SshSigner> {
+    let socket = agent_socket();
+    let keys = agent_keys(socket.as_deref())?;
+    let lines = keys.lines().filter(|line| is_key_line(line));
+    let line = lines
+        .clone()
+        .find(|line| line.contains("harmion-owner") || line.contains("harmion_owner"))
+        .or_else(|| lines.into_iter().next())?;
+    write_agent_signer(line, socket)
+}
+
+/// Build a signer from the first ssh-agent key whose OpenSSH fingerprint is
+/// one of the node's active owner credentials. Returns `None` rather than
+/// picking an unrelated key when none matches.
+pub fn ssh_agent_signer_for(expected_fingerprints: &[String]) -> Option<SshSigner> {
+    let socket = agent_socket();
+    let keys = agent_key_lines(socket.as_deref())?;
+    let line = select_agent_line(keys.iter().map(String::as_str), expected_fingerprints)?;
+    write_agent_signer(line, socket)
+}
+
+/// Fingerprints currently exposed by ssh-agent, for diagnostics.
+pub fn ssh_agent_key_fingerprints() -> Option<Vec<String>> {
+    let socket = agent_socket();
+    let keys = agent_key_lines(socket.as_deref())?;
+    Some(
+        keys.iter()
+            .filter_map(|line| ssh_key_fingerprint(line))
+            .collect(),
+    )
 }
 
 impl OwnerSigner for SshSigner {
@@ -578,6 +686,15 @@ impl Client {
         self.call("connect-complete", &bytes).await
     }
 
+    /// Withdraw a pending connection request using its one-time request secret.
+    pub async fn connect_cancel(
+        &self,
+        request: &ConnectionStatusRequest,
+    ) -> Result<serde_json::Value, Error> {
+        let bytes = serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)?;
+        self.call("connect-cancel", &bytes).await
+    }
+
     /// Revoke the calling app's grant and OAuth family. This is the only
     /// management-like operation available to a non-administrator app.
     pub async fn revoke_self(&self) -> Result<serde_json::Value, Error> {
@@ -792,3 +909,68 @@ pub(crate) async fn open_connection_stream(info: &ConnectionInfo) -> Result<Box<
 // Keep TcpListener referenced so the import stays valid when feature sets vary.
 #[allow(dead_code)]
 fn _listener(_: TcpListener) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WRONG_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPLEIcTW9/WPL4KQi3mmyEwt/sqAFWtAGWnGPMOZZcrO moshi-phone";
+    const WRONG_FINGERPRINT: &str = "SHA256:all0rSpyPxhb2G4CdqNOztPXsKCjPlYsfz16ZcUCveM";
+    const OWNER_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEE8ohCDkSWONc9L68gObQmsPlxSdjRVKSbCjbhC2w0L harmion_owner";
+    const OWNER_FINGERPRINT: &str = "SHA256:qLzIj0MBHoAuXBVkiLPxe2s5nIHD3dH/bg7ChLYA5BY";
+
+    #[test]
+    fn fingerprints_match_openssh_and_reject_non_keys() {
+        assert_eq!(
+            ssh_key_fingerprint(WRONG_KEY).as_deref(),
+            Some(WRONG_FINGERPRINT)
+        );
+        assert_eq!(
+            ssh_key_fingerprint(OWNER_KEY).as_deref(),
+            Some(OWNER_FINGERPRINT)
+        );
+        assert_eq!(ssh_key_fingerprint("not a key"), None);
+    }
+
+    #[test]
+    fn agent_selection_uses_the_registered_fingerprint_not_the_first_key() {
+        let registered = vec![OWNER_FINGERPRINT.to_owned()];
+        let selected = select_agent_line([WRONG_KEY, OWNER_KEY].into_iter(), &registered);
+        assert_eq!(selected, Some(OWNER_KEY));
+        assert_eq!(
+            select_agent_line([WRONG_KEY, OWNER_KEY].into_iter(), &[]),
+            None
+        );
+        assert_eq!(
+            select_agent_line(
+                [WRONG_KEY, OWNER_KEY].into_iter(),
+                &[WRONG_FINGERPRINT.to_owned()]
+            ),
+            Some(WRONG_KEY)
+        );
+    }
+
+    #[test]
+    fn selected_agent_key_overwrites_a_stale_cached_public_key() {
+        let directory = std::env::temp_dir().join(format!(
+            "harmion-client-agent-key-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("owner-agent.pub");
+        // This is the exact stale state left by the old "first agent key"
+        // selection: the wrong key was cached on disk.
+        fs::write(&path, format!("{WRONG_KEY}\n")).unwrap();
+        write_agent_key_file(&path, OWNER_KEY).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{OWNER_KEY}\n"));
+        assert_eq!(
+            ssh_key_file_fingerprint(&path).as_deref(),
+            Some(OWNER_FINGERPRINT)
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+}

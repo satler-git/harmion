@@ -828,14 +828,7 @@ impl App {
         self.error = Some(error.to_string());
     }
     fn signer(&self) -> Result<SshSigner> {
-        self.owner
-            .signer
-            .clone()
-            .or_else(harmion_client::ssh_agent_signer)
-            .ok_or_else(|| {
-                "所有者署名鍵が見つかりません（--owner-key / HARMION_OWNER_SSH_KEY / ssh-agent）"
-                    .into()
-            })
+        self.owner.signer()
     }
     async fn owner_call(
         &self,
@@ -882,6 +875,9 @@ impl App {
                 if let Some(list) = connections["connections"].as_array() {
                     for connection in list {
                         let status = connection["status"].as_str().unwrap_or("").to_owned();
+                        if status != "pending" {
+                            continue;
+                        }
                         let id = connection["connection_id"]
                             .as_str()
                             .unwrap_or("")
@@ -1039,7 +1035,7 @@ impl App {
             Screen::Owner => {
                 let status = self.management.owner_status().await?;
                 self.owner_status = status.clone();
-                self.owner.enforce = status["enforce"] == true;
+                self.owner.set_status(&status);
                 let mut rows = Vec::new();
                 if let Some(list) = status["credentials"].as_array() {
                     for credential in list {
@@ -2338,11 +2334,32 @@ impl App {
         }
         lines.push(tabs);
 
-        let footer_lines = match &self.mode {
-            Mode::Normal => 2,
-            Mode::Text { .. } => 3,
-            Mode::Confirm { summary, .. } => 3 + wrap(summary, cols.saturating_sub(4)).len(),
+        let error_lines = self
+            .error
+            .as_deref()
+            .map(|error| wrap(&format!("ERR: {error}"), cols.saturating_sub(2)))
+            .unwrap_or_default();
+        let message_lines = if error_lines.is_empty() && !self.message.is_empty() {
+            wrap(&format!("OK: {}", self.message), cols.saturating_sub(2))
+        } else {
+            Vec::new()
         };
+        let mut status_lines = if !error_lines.is_empty() {
+            error_lines
+        } else if !message_lines.is_empty() {
+            message_lines
+        } else {
+            vec![String::new()]
+        };
+        // Do not let a long server message push the list and help line off
+        // the terminal; keep the first lines visible and wrap the rest.
+        status_lines.truncate(rows.saturating_sub(6).max(1));
+        let footer_lines = status_lines.len()
+            + match &self.mode {
+                Mode::Normal => 1,
+                Mode::Text { .. } => 2,
+                Mode::Confirm { summary, .. } => 2 + wrap(summary, cols.saturating_sub(4)).len(),
+            };
         let body_lines = rows.saturating_sub(footer_lines + 2);
         let list_cap = if self.screen == Screen::Export {
             0
@@ -2386,12 +2403,8 @@ impl App {
         while lines.len() + footer_lines < rows {
             lines.push(String::new());
         }
-        if let Some(error) = &self.error {
-            lines.push(format!("ERR: {error}"));
-        } else if !self.message.is_empty() {
-            lines.push(format!("OK: {}", self.message));
-        } else {
-            lines.push(String::new());
+        for line in status_lines {
+            lines.push(line);
         }
         match &self.mode {
             Mode::Normal => {

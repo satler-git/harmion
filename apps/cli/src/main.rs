@@ -255,31 +255,102 @@ async fn save(
     )
 }
 struct OwnerCli {
-    signer: Option<SshSigner>,
+    configured_key: Option<PathBuf>,
+    default_key: Option<PathBuf>,
+    fingerprints: Vec<String>,
     enforce: bool,
 }
 
 impl OwnerCli {
     async fn new(client: &ManagementClient, key: Option<&str>) -> Result<Self> {
-        let signer = key
+        let configured_key = key
             .map(PathBuf::from)
-            .map(SshSigner::new)
-            .or_else(|| {
-                std::env::var_os("HARMION_OWNER_SSH_KEY")
-                    .map(PathBuf::from)
-                    .map(SshSigner::new)
-            })
-            .or_else(|| {
-                let home = std::env::var_os("HOME")?;
-                let path = PathBuf::from(home).join(".ssh").join("id_ed25519.pub");
-                path.is_file().then(|| SshSigner::new(path))
-            });
-        let enforce = client
-            .owner_status()
-            .await
-            .map(|status| status["enforce"] == true)
-            .unwrap_or(false);
-        Ok(Self { signer, enforce })
+            .or_else(|| std::env::var_os("HARMION_OWNER_SSH_KEY").map(PathBuf::from));
+        let default_key = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".ssh").join("id_ed25519.pub"))
+            .filter(|path| path.is_file());
+        let mut owner = Self {
+            configured_key,
+            default_key,
+            fingerprints: Vec::new(),
+            enforce: false,
+        };
+        if let Ok(status) = client.owner_status().await {
+            owner.set_status(&status);
+        }
+        Ok(owner)
+    }
+
+    fn set_status(&mut self, status: &serde_json::Value) {
+        self.enforce = status["enforce"] == true;
+        self.fingerprints = status["credentials"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|credential| credential["revoked"] != true)
+            .filter_map(|credential| credential["fingerprint"].as_str().map(str::to_owned))
+            .collect();
+    }
+
+    fn active_fingerprints(&self) -> String {
+        if self.fingerprints.is_empty() {
+            "none".to_owned()
+        } else {
+            self.fingerprints.join(", ")
+        }
+    }
+
+    fn configured_signer(&self, path: &Path) -> Result<SshSigner> {
+        if self.fingerprints.is_empty() {
+            return Err("no active owner credentials are known; run `harmion owner-status`".into());
+        }
+        let fingerprint = harmion_client::ssh_key_file_fingerprint(path).ok_or_else(|| {
+            format!(
+                "cannot read an OpenSSH key from {}; check --owner-key/HARMION_OWNER_SSH_KEY",
+                path.display()
+            )
+        })?;
+        if !self.fingerprints.contains(&fingerprint) {
+            return Err(format!(
+                "owner key {} ({fingerprint}) does not match the node's active owner credentials [{}]; use the registered key or enroll this key",
+                path.display(),
+                self.active_fingerprints()
+            )
+            .into());
+        }
+        Ok(SshSigner::new(path))
+    }
+
+    fn signer(&self) -> Result<SshSigner> {
+        if self.fingerprints.is_empty() {
+            return Err("no active owner credentials are known; run `harmion owner-status`".into());
+        }
+        if let Some(path) = &self.configured_key {
+            return self.configured_signer(path);
+        }
+        if let Some(signer) = harmion_client::ssh_agent_signer_for(&self.fingerprints) {
+            return Ok(signer);
+        }
+        if let Some(path) = &self.default_key
+            && let Some(fingerprint) = harmion_client::ssh_key_file_fingerprint(path)
+            && self.fingerprints.contains(&fingerprint)
+        {
+            return Ok(SshSigner::new(path));
+        }
+        let mut message = format!(
+            "no SSH key matches the node's active owner credentials [{}]; pass --owner-key, set HARMION_OWNER_SSH_KEY, or load a registered key into ssh-agent",
+            self.active_fingerprints()
+        );
+        if let Some(keys) = harmion_client::ssh_agent_key_fingerprints() {
+            if keys.is_empty() {
+                message.push_str(" (ssh-agent exposes no keys)");
+            } else {
+                message.push_str(&format!("; ssh-agent keys: [{}]", keys.join(", ")));
+            }
+        } else {
+            message.push_str(" (ssh-agent is unavailable)");
+        }
+        Err(message.into())
     }
 
     async fn call(
@@ -291,11 +362,7 @@ impl OwnerCli {
         summary: &str,
     ) -> Result<serde_json::Value> {
         if self.enforce && harmion_client::protocol::owner::requires_assertion(operation) {
-            let signer = self
-                .signer
-                .clone()
-                .or_else(harmion_client::ssh_agent_signer)
-                .ok_or("owner enforcement is on; pass --owner-key, set HARMION_OWNER_SSH_KEY, or load a key into ssh-agent")?;
+            let signer = self.signer()?;
             confirm(summary)?;
             Ok(client
                 .call_owner(operation, body, target, None, &signer)
@@ -309,11 +376,7 @@ impl OwnerCli {
         if !self.enforce {
             return Ok(client.export_directory(path).await?);
         }
-        let signer = self
-            .signer
-            .clone()
-            .or_else(harmion_client::ssh_agent_signer)
-            .ok_or("owner enforcement is on; pass --owner-key, set HARMION_OWNER_SSH_KEY, or load a key into ssh-agent")?;
+        let signer = self.signer()?;
         confirm(&format!("全データを {path} へExport"))?;
         let challenge = client.owner_challenge("export", None, &[], None).await?;
         let statement = unhex_bytes(&challenge.statement, MAX_RECORD_BYTES)?;
@@ -859,6 +922,39 @@ mod tests {
         );
         assert!(!summary.contains('\n'));
         assert!(summary.contains("label=bad label"));
+    }
+
+    #[test]
+    fn owner_cli_rejects_a_configured_key_that_is_not_a_node_credential() {
+        let directory = std::env::temp_dir().join(format!(
+            "harmion-owner-key-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("owner.pub");
+        std::fs::write(&path, format!("{TEST_PUBLIC_KEY}\n")).unwrap();
+        let registered = harmion_client::ssh_key_fingerprint(TEST_PUBLIC_KEY).unwrap();
+        let matching = OwnerCli {
+            configured_key: Some(path.clone()),
+            default_key: None,
+            fingerprints: vec![registered.clone()],
+            enforce: true,
+        };
+        assert!(matching.signer().is_ok());
+        let mismatched = OwnerCli {
+            configured_key: Some(path),
+            default_key: None,
+            fingerprints: vec!["SHA256:not-the-node-key".to_owned()],
+            enforce: true,
+        };
+        let error = mismatched.signer().err().unwrap().to_string();
+        assert!(error.contains("does not match"), "{error}");
+        assert!(error.contains(&registered), "{error}");
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
