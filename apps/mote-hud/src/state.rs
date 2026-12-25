@@ -358,6 +358,10 @@ pub(super) struct UiState {
     pub(super) status_hovered: Signal<bool>,
     /// The status popover was clicked open, so it stays while the pointer leaves.
     pub(super) status_open: Signal<bool>,
+    /// The status popover's error detail section is expanded.
+    pub(super) status_detail_open: Signal<bool>,
+    /// The error log was just copied (the copy button shows a check briefly).
+    pub(super) status_copied: Signal<bool>,
     /// The transient message shown after an error or Wiki result. It is
     /// cleared by a timer and never takes layout space.
     pub(super) toast: Signal<Option<ToastMessage>>,
@@ -418,6 +422,8 @@ impl UiState {
             snooze_error: signal(None),
             status_hovered: signal(false),
             status_open: signal(false),
+            status_detail_open: signal(false),
+            status_copied: signal(false),
             toast: signal(None),
             capture_open: signal(false),
             help: signal(false),

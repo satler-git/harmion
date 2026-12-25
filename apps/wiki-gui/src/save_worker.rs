@@ -6,12 +6,13 @@
 //! and builds the next plan.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::source::{SourceError, WikiSource};
 use crate::write::{WritePlan, WriteReceipt};
@@ -26,8 +27,14 @@ pub(crate) trait SaveTransport: Send + Sync {
 }
 
 pub(crate) enum SaveRequest {
-    Plan(WritePlan),
-    Basis { id: String, check_id: u64 },
+    Plan {
+        plan: WritePlan,
+        cancel: Arc<AtomicBool>,
+    },
+    Basis {
+        id: String,
+        check_id: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +60,9 @@ pub(crate) enum SaveEvent {
 pub(crate) trait SaveRunner {
     fn submit_plan(&self, plan: WritePlan);
     fn submit_basis(&self, id: String, check_id: u64);
+    /// Stops the worker's own retry loop for `request_id`. The UI has already
+    /// dropped the pending plan, so a result produced after this is ignored.
+    fn cancel_plan(&self, _request_id: &str) {}
     fn try_take(&self) -> Option<SaveEvent>;
     /// Whether saves continue after this call without another UI request. The
     /// immediate test runner answers false so existing synchronous tests keep
@@ -68,6 +78,7 @@ pub(crate) trait SaveRunner {
 pub(crate) struct ThreadedSaveRunner {
     requests: Sender<SaveRequest>,
     results: Rc<RefCell<Receiver<SaveEvent>>>,
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl ThreadedSaveRunner {
@@ -78,17 +89,27 @@ impl ThreadedSaveRunner {
     ) -> Self {
         let (request_tx, request_rx) = channel::<SaveRequest>();
         let (result_tx, result_rx) = channel::<SaveEvent>();
+        let cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let worker_cancels = cancels.clone();
         thread::spawn(move || {
             while let Ok(request) = request_rx.recv() {
                 let transport = transport.clone();
                 let result_tx = result_tx.clone();
+                let worker_cancels = worker_cancels.clone();
                 thread::spawn(move || match request {
-                    SaveRequest::Plan(plan) => {
+                    SaveRequest::Plan { plan, cancel } => {
                         let request_id = plan.request_id.clone();
                         let mut attempt = 0u32;
                         loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
                             match transport.save_plan(&plan) {
                                 Err(error) if error.is_unknown() => {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break;
+                                    }
                                     let retry = SaveEvent::PlanRetry {
                                         request_id: request_id.clone(),
                                         error,
@@ -97,17 +118,26 @@ impl ThreadedSaveRunner {
                                         break;
                                     }
                                     let delay = backoff(retry_initial, retry_max, attempt);
-                                    if !delay.is_zero() {
-                                        thread::sleep(delay);
+                                    if sleep_cancellable(delay, &cancel) {
+                                        break;
                                     }
                                     attempt = attempt.saturating_add(1);
                                 }
                                 result => {
-                                    let _ = result_tx.send(SaveEvent::Plan { request_id, result });
+                                    if !cancel.load(Ordering::Relaxed) {
+                                        let _ = result_tx.send(SaveEvent::Plan {
+                                            request_id: request_id.clone(),
+                                            result,
+                                        });
+                                    }
                                     break;
                                 }
                             }
                         }
+                        worker_cancels
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(&request_id);
                     }
                     SaveRequest::Basis { id, check_id } => {
                         let result = transport.fresh_workspace(&id);
@@ -123,7 +153,24 @@ impl ThreadedSaveRunner {
         Self {
             requests: request_tx,
             results: Rc::new(RefCell::new(result_rx)),
+            cancels,
         }
+    }
+}
+
+/// Sleeps in short steps so a cancelled retry loop stops promptly even
+/// during the longest backoff. Returns whether it was cancelled.
+fn sleep_cancellable(delay: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return cancel.load(Ordering::Relaxed);
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(25)));
     }
 }
 
@@ -134,11 +181,27 @@ fn backoff(initial: Duration, maximum: Duration, attempt: u32) -> Duration {
 
 impl SaveRunner for ThreadedSaveRunner {
     fn submit_plan(&self, plan: WritePlan) {
-        let _ = self.requests.send(SaveRequest::Plan(plan));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(plan.request_id.clone(), cancel.clone());
+        let _ = self.requests.send(SaveRequest::Plan { plan, cancel });
     }
 
     fn submit_basis(&self, id: String, check_id: u64) {
         let _ = self.requests.send(SaveRequest::Basis { id, check_id });
+    }
+
+    fn cancel_plan(&self, request_id: &str) {
+        if let Some(cancel) = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(request_id)
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     fn try_take(&self) -> Option<SaveEvent> {
@@ -377,6 +440,38 @@ mod tests {
             }
         }
         assert!(saw_retry && saw_done);
+    }
+
+    #[test]
+    fn cancelling_a_plan_stops_the_worker_retry_loop() {
+        let (transport, requests) = controlled();
+        let runner = ThreadedSaveRunner::new(
+            transport,
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+        );
+        let original = plan("p1", "body", 5);
+        runner.submit_plan(original.clone());
+
+        let (first, reply_first) = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.request_id, original.request_id);
+        reply_first
+            .send(Err(SourceError::plain("response lost")))
+            .unwrap();
+        match runner
+            .wait_take(Duration::from_secs(2))
+            .expect("retry event")
+        {
+            SaveEvent::PlanRetry { request_id, .. } => {
+                assert_eq!(request_id, original.request_id);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        runner.cancel_plan(&original.request_id);
+        assert!(
+            requests.recv_timeout(Duration::from_millis(250)).is_err(),
+            "the worker must not send another retry after cancellation"
+        );
     }
 
     #[test]

@@ -56,6 +56,10 @@ pub struct Model {
     pub error: Option<String>,
     /// Bumped whenever a new error is published, even if the message repeats.
     pub error_seq: u64,
+    /// Local UTC microseconds of the last published error, for the detail view.
+    pub error_at: Option<i64>,
+    /// Consecutive publications of the same error since the last success.
+    pub error_attempts: u32,
     pub from_cache: bool,
     pub wiki_pending: bool,
     pub wiki_granted: bool,
@@ -76,6 +80,8 @@ impl Model {
             last_sync: None,
             error: None,
             error_seq: 0,
+            error_at: None,
+            error_attempts: 0,
             from_cache: false,
             wiki_pending: false,
             wiki_granted: false,
@@ -108,6 +114,15 @@ pub struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(super) fn test_session(model: Model) -> Self {
+        let (commands, _receiver) = mpsc::channel();
+        Self {
+            model: shared_signal(Arc::new(model)),
+            commands: Arc::new(commands),
+        }
+    }
+
     pub fn start(node: Option<String>) -> Self {
         let (commands, receiver) = mpsc::channel();
         let commands = Arc::new(commands);
@@ -764,6 +779,8 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
         last_sync: Some(mote::now_micros().unwrap_or(0)),
         error: None,
         error_seq: previous.error_seq,
+        error_at: None,
+        error_attempts: 0,
         from_cache: false,
         wiki_pending: wiki_copy::pending(&directory),
         wiki_granted,
@@ -808,8 +825,14 @@ fn publish_error(model: &SharedSignal<Arc<Model>>, status: Status, error: String
     let mut next = (*model.get()).clone();
     next.gallery = None;
     next.status = status;
+    if next.error.as_deref() == Some(error.as_str()) {
+        next.error_attempts = next.error_attempts.saturating_add(1);
+    } else {
+        next.error_attempts = 1;
+    }
     next.error = Some(error);
     next.error_seq = next.error_seq.wrapping_add(1);
+    next.error_at = mote::now_micros().ok().or(next.error_at);
     next.pending = pending_now();
     model.set(Arc::new(next));
 }

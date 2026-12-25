@@ -3,6 +3,7 @@ import "../tokens/type.elyx" as typeScale
 import "../assets/icons/close.svg" as iconClose
 import "../assets/icons/chevron-down.svg" as iconChevronDown
 import "../assets/icons/chevron-up.svg" as iconChevronUp
+import "../assets/icons/copy.svg" as iconCopy
 
 // ---- トリガー --------------------------------------------------------------
 // 28px のヒット領域に 6px の点を置く。平常は点だけ。
@@ -167,6 +168,17 @@ export badgeOffline = frame : statusBadge {
   }
 }
 
+export badgeUnreachable = frame : statusBadge {
+  doc: "サーバーが応答しません（到達不能・応答なし）。エラー時は接続済みと表示しない。",
+  left: 96px,
+  top: 280px,
+
+  badgeLabel {
+    fill[0].color: colorTokens.colors.danger,
+    contents: "応答なし"
+  }
+}
+
 // ---- ヘッダ ----------------------------------------------------------------
 // 状態の点・見出し・閉じるボタンを並べる共通ヘッダ。
 export statusHeader = frame {
@@ -233,20 +245,42 @@ export statusError = frame {
   }
 
   detailToggle = frame {
-    layout: {stack: {align-items: .center, item-gap: 4px}},
-    children: [detailChevron, detailLabel],
+    width: 100%,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    children: [detailToggleLabel, detailToggleCopy],
 
-    detailChevron = asset {
-      width: 12px,
-      height: 12px,
-      fill: colorTokens.colors.text-faint,
-      contents: iconChevronDown
+    detailToggleLabel = frame {
+      layout: {stack: {align-items: .center, item-gap: 4px}},
+      children: [detailChevron, detailLabel],
+
+      detailChevron = asset {
+        width: 12px,
+        height: 12px,
+        fill: colorTokens.colors.text-faint,
+        contents: iconChevronDown
+      }
+
+      detailLabel = text {
+        fill: colorTokens.colors.text-faint,
+        contents: "詳細",
+        font-size: typeScale.typeScale.caption
+      }
     }
 
-    detailLabel = text {
-      fill: colorTokens.colors.text-faint,
-      contents: "詳細",
-      font-size: typeScale.typeScale.caption
+    detailToggleCopy = frame {
+      width: 24px,
+      height: 24px,
+      display: .none,
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      corner-radius: 6px,
+      children: detailCopyIcon,
+
+      detailCopyIcon = asset {
+        width: 13px,
+        height: 13px,
+        fill: colorTokens.colors.text-muted,
+        contents: iconCopy
+      }
     }
   }
 
@@ -254,7 +288,7 @@ export statusError = frame {
     width: 100%,
     display: .none,
     layout: {stack: {direction: .column, item-gap: 2px}},
-    children: [detailAttempt, detailTime],
+    children: [detailAttempt, detailTime, detailRaw],
 
     detailAttempt = text {
       width: 100%,
@@ -270,17 +304,31 @@ export statusError = frame {
       contents: "最終試行 13:41:08",
       font-size: typeScale.typeScale.caption
     }
+
+    detailRaw = text {
+      width: 100%,
+      fill: colorTokens.colors.text-muted,
+      contents: "internal server error",
+      font-size: typeScale.typeScale.caption,
+      font-family: "Monaspace Argon"
+    }
   }
 }
 
 export statusErrorExpanded = frame : statusError {
-  doc: "詳細を開いた状態。HTTP ステータスと試行の事実を出す。",
+  doc: "詳細を開いた状態。HTTP ステータス・試行の事実・生エラー本文を出し、詳細行の右端にコピーボタンを置く。",
   left: 0px,
   top: 580px,
 
   detailToggle {
-    detailChevron {
-      contents: iconChevronUp
+    detailToggleLabel {
+      detailChevron {
+        contents: iconChevronUp
+      }
+    }
+
+    detailToggleCopy {
+      display: .visible
     }
   }
 

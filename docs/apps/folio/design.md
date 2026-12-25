@@ -1,6 +1,6 @@
 # Folio Desktop の設計
 
-状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-25
+状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-26
 正となる実装: [mockups/folio-desktop](../../../mockups/folio-desktop)（Elyx の設計。実装後は [apps/wiki-gui](../../../apps/wiki-gui)）
 
 この文書は Folio Desktop GUI（`apps/wiki-gui`）の設計である。2026-12-24 に旧シェルを削除し、Folio シェルを既定起動にした。画面の正本は Elyx のモック（[mockups/folio-desktop](../../../mockups/folio-desktop)）とし、この文書は判断と規則を持つ。2026-12-23 以降は実UIスクリーンショット評価のフィードバックをモックより優先し、モック未追随の差分は §12 に記録する。本文テキストの正本をどこに置くかは [text-buffer.md](text-buffer.md) を正とする。
@@ -79,7 +79,7 @@
 
 - 本文は**中央カラム（800px）**。表・コード・埋め込み・Interpreter・`!{{ }}` の合成ブロックは 800px カラム内に収める。左右へ広げるのは**幅広の画像だけ**とする。
 - **常設の目次を置かない**。長いページの移動は `Ctrl+K` の見出しジャンプ（D-54）で行う。
-- **下部ステータスバーを置かない**。接続状態は右上の小さな点（異常時のみ赤）で示す。保存は自動（停止後 800ms のデバウンス）で、失敗だけ知らせる。点をクリックした時の同期・接続ポップオーバーは §4.1 のモックを検討中（未実装）。
+- **下部ステータスバーを置かない**。接続状態は右上の小さな点で示す。平常は静かな点だけで主張せず、保存中・再試行待ち・エラー・オフラインは色とリング／ハローで分ける。保存は自動（停止後 800ms のデバウンス）で、失敗だけ知らせる。クリックで §4.1 の同期・接続ポップオーバーを開く（非モーダル）。
 - タイトル下の更新日・作成日を常時表示しない。メタ情報とプロパティは `Ctrl+I` のポップアップで見る。
 - 左下に**日付のオーバーレイ**を置く（全幅のバーにしない）。クリックでカレンダーを開き、デイリーノートへ移動する。
 
@@ -99,15 +99,17 @@
 - 埋め込みフォーカス時の `Ctrl+E` キーヒントは、キー処理を配線しないヒントは誤誘導になるため表示しない。
 - 2-hop の子の行間で同じページが重複し得る（P2、未修正）。
 
-### 4.1 同期・接続ステータスポップオーバー（2026-12-25 モック、実装前）
+### 4.1 同期・接続ステータスポップオーバー（2026-12-26 実装）
 
-実装はまだ変えない。正本のモックは [screens/status.elyx](../../../mockups/folio-desktop/screens/status.elyx) と共通部品の [components/status.elyx](../../../mockups/folio-desktop/components/status.elyx)。Mote HUD 側の整合ドラフトは [mockups/mote-hud/status.elyx](../../../mockups/mote-hud/status.elyx)。
+正本のモックは [screens/status.elyx](../../../mockups/folio-desktop/screens/status.elyx) と共通部品の [components/status.elyx](../../../mockups/folio-desktop/components/status.elyx)。Mote HUD 側の整合ドラフトは [mockups/mote-hud/status.elyx](../../../mockups/mote-hud/status.elyx)。2026-12-26 に Folio Desktop と Mote HUD へ実装し、モックも同期した。
 
 - トリガーは右上の 28px ヒット領域に 6px の点。平常は `hairline-strong` の点だけで主張しない。保存中・同期中は `accent` の点＋細いリング、再試行待ち（`PlanRetry`）は `warning` の点＋淡いハロー、エラー・要介入（500 の連続失敗や未回収の保存）は `danger` の点＋淡いハロー、オフラインは `missing` の点。色だけでなくリング／ハローの有無でも状態を分け、文字ラベルはポップオーバーが持つ。
 - ポップオーバーは点のクリックで開く任意表示。自動では開かず、モーダルにもしない（背面の編集を止めない）。Esc・外側クリック・×で閉じる。
 - 状態バッジは 18px 高、`surface-raised` 面、角丸 4px、11px SemiBold。平常は `text-muted`、保存中は `accent`、再試行中は `warning`、要介入は `danger`、オフラインは `missing`。
 - 面は `elevated`、1px `hairline` 枠、角丸 12px、影は既存のポップアップと同じ `0 18 44` の 66.67% 黒。平常時の幅は 300px（案A）／340px（案B）／240px の1行（案C）。要介入時は 300／340／360px。
-- 表示要素は、①接続先（`ローカル` または `ノード: <名前>`）と接続状態のバッジ、②未回収／保留中の保存件数、③直近エラー理由（人間が読める短文＋「詳細」展開で HTTP 500 や試行回数・最終試行時刻）、④操作。平常時は①の直後で止め、②〜④は異常時だけ出す。
+- 表示要素は、①接続先（`ローカル` または `ノード: <名前>`）と接続状態のバッジ、②未回収／保留中の保存件数、③直近エラー理由（人間が読める短文＋「詳細」展開で HTTP ステータス・試行回数・最終試行時刻・生エラー本文）、④操作。平常時は①の直後で止め、②〜④は異常時だけ出す。
+- 詳細を展開した状態では「詳細」行の右端にエラーログのコピーボタンを置き、押すと診断用のプレーンテキスト（接続先・状態・エラー・HTTP ステータス・試行回数・最終試行時刻・生エラー）をクリップボードへ入れ、短時間チェックを表示する。詳細本文は `.select_text()` で選択できる。
+- 到達不能時（「サーバーが応答しません」「ノードが応答しません」等）は接続先のバッジを `応答なし` または `オフライン` にし、`接続済み` を出さない。平常時は `接続済み`、保存中は `保存中`、再試行待ちは `再試行中`、要介入は `応答なし`、オフラインは `オフライン`。
 - 件数と状態バッジは §10.3 の「常設クロームに件数・バッジを出さない」の例外とし、このユーザー操作で開くポップオーバーの中だけに出す。
 
 比較した3案:
@@ -118,13 +120,21 @@
 | B 状態カード（340px） | 共通ポップオーバーの行を使い、保留・エラー・操作の行を隠す | 保留件数、エラー本文＋詳細、主操作の「今すぐ再試行」、副操作の「再試行を中止」 | 平常と異常の差が行の出現だけ。バランスが良く、基本形にしやすい |
 | C 障害優先 | 240px の1行（点＋「ローカル · 接続済み」） | 360px に広げ、詳細を開き、全幅の「今すぐ再試行」と「再試行を中止」「ローカル下書きを保持」 | 500 からの脱出は最も分かりやすい。平常と異常の差が大きい |
 
-推奨は B を基本形にし、恒久エラー時の脱出操作として C の「ローカル下書きを保持」を足す組み合わせ。採用案は実装前に決める。「再試行を中止」「ローカル下書きを保持」は新しい操作なので、実装時に、自動再試行を止める範囲（Content ごと）と下書きの保持先を定義する。
+採用は B を基本形にし、恒久エラー時の脱出操作として C の「ローカル下書きを保持」を足す組み合わせ（2026-12-26）。「再試行を中止（ローカル下書きを保持）」は Content ごとに自動再試行と worker の再送ループを止め、dirty な下書きをそのまま DocumentBuffer に保持する。明示の「今すぐ再試行」または `Ctrl+S` で再開する。
 
 共通構造（Mote HUD と共有）:
 
-- `components/status.elyx` の `statusPopover` は、ヘッダ（状態の点・見出し・×）→ 接続先と状態バッジ → 保留件数 → エラー本文（短文＋詳細）→ 操作（副→主）の縦積み。使わない行はインスタンス側で `display: .none` にする。
-- 部品は `trigger`（5状態の variant）、`statusBadge`（5状態）、`statusHeader`、`statusError` / `statusErrorExpanded`、`actionButton` / `actionPrimary` / `actionLink`、`statusPopover`。
-- Mote HUD 側は左上の 3 点ロゴを平常は `accent`、異常は `warning` にし、同じ `statusPopover` をインスタンス化する。ドラフトでは面 `#1D1927`・枠 `#2A2436`・警告 `#FFCF70`・主操作 `#D9C0FF` / `#241A33` を HUD のトークンへ差し替えた。HUD は異常を警告色に集約しているため、エラーも `warning` にし、Folio の `danger` は HUD では使わない。
+- `components/status.elyx` の `statusPopover` は、ヘッダ（状態の点・見出し・×）→ 接続先と状態バッジ → 保留件数 → エラー本文（短文＋詳細、詳細展開時は右端にコピーボタン）→ 操作（副→主）の縦積み。使わない行はインスタンス側で `display: .none` にする。
+- 部品は `trigger`（5状態の variant）、`statusBadge`（5状態＋`badgeUnreachable`）、`statusHeader`、`statusError` / `statusErrorExpanded`、`actionButton` / `actionPrimary` / `actionLink`、`statusPopover`。
+- Mote HUD 側は左上の 3 点ロゴを平常は `accent`、異常は `warning` にし、同じ `statusPopover` をインスタンス化する。ドラフトでは面 `#1D1927`・枠 `#2A2436`・警告 `#FFCF70`・主操作 `#D9C0FF` / `#241A33` を HUD のトークンへ差し替えた。HUD は異常を警告色に集約しているため、エラーも `warning` にし、Folio の `danger` は HUD では使わない。Mote HUD の実装も Folio と同じ詳細折りたたみ・エラーログコピーを持ち、到達不能時はバッジを `オフライン` / `応答なし` にする。
+
+実装メモ（2026-12-26）:
+
+- Folio Desktop は `apps/wiki-gui/src/folio.rs` の `status_trigger` / `status_popover_view` / `status_snapshot` で右上ドットの5状態（通常=`hairline-strong`、保存中=`accent`＋リング、再試行待ち=`warning`＋ハロー、エラー=`danger`＋ハロー、オフライン=`missing`）と案Bのポップオーバーを描く。外側クリック・`Esc`・×で閉じ、背面の編集は止めない。
+- エラー詳細は HTTP ステータス・試行回数・最終試行時刻・生エラー本文を表示し、詳細本文は `.select_text()` で選択できる。詳細行右端のコピーボタンは `diagnostic_text()` のプレーンテキストをクリップボードへ入れ、1.2秒チェックを表示する。
+- 「再試行を中止（ローカル下書きを保持）」は Content ごとに pending plan を外して `SaveRunner::cancel_plan` で worker の再送ループを止め、dirty な下書きと `save_error` を保持する。再試行タイマーと worker 再送は止まり、「今すぐ再試行」または `Ctrl+S` で再開する。保存失敗は transport/unreachable・unknown outcome（再試行待ち）・server 5xx（要介入）に分類し、それぞれオフライン・再試行中・エラー状態へ反映する。
+- Mote HUD は `apps/mote-hud/src/status.rs` の `status_info` / `status_popover` / `diagnostic_text` に詳細折りたたみとコピーを追加し、`Model` に `error_at` / `error_attempts` を足した。到達不能エラーやキャッシュ表示時はバッジを `オフライン` / `応答なし` にし、`接続済み` と矛盾させない。詳細本文は `.select_text()` で選択できる。
+- モック同期: `screens/status.elyx`・`components/status.elyx`・`mockups/mote-hud/status.elyx` に詳細展開時のコピーボタン、生エラー本文、`badgeUnreachable` と到達不能時のバッジ整合を反映した。
 - HUD の現行ポップオーバーは 272px 幅・padding 12px・行間 6px・角丸 10px・再試行ボタン 26px のコンパクト形。ドラフトはこの寸法を `statusPopover` のインスタンス上書き（幅・padding・`item-gap`・角丸・ボタンの高さ）で再現し、HUD に無い状態バッジと詳細展開を共通案として足している。
 
 ## 5. 読み書きの体験
@@ -465,9 +475,17 @@ Mote HUD の左上アイコンと共通ポップオーバーの整合ドラフ�
 ### 2026-12-25 同期・接続ステータスのモック
 
 - `screens/status.elyx` にトリガー5状態とポップオーバー3案（平常時・要介入時）を追加し、`components/status.elyx` に共通部品を切り出した。`tokens/colors.elyx` に状態用の `warning`（`#E7BC81`、実装の `WARNING` と同値）を追加した。詳細と比較は §4.1。
-- 案はまだ実装していない。現行の右上ドットは正常=`hairline-strong`／失敗=`danger` の2状態のままで、ポップオーバーも無い。採用案を決めてから実装する。
+- 2026-12-25 時点では未実装だった（右上ドットは正常=`hairline-strong`／失敗=`danger` の2状態、ポップオーバーなし）。2026-12-26 に実装し、モックも詳細コピーと到達不能時のバッジ整合へ同期した（§4.1 実装メモ）。
 - Mote HUD 左上アイコンのドラフトは `mockups/mote-hud/status.elyx`。Folio の `components/status.elyx` をそのままインスタンス化し、正常は 3 点ロゴを `accent`、異常は `warning` にした。HUD 側は面・枠・警告・主操作の色と、272px 幅・padding 12px・行間 6px の寸法を HUD に合わせ、エラーも `warning` に集約した。
 - 検証: `elyx diagnostics` は全ファイルでエラー0・警告0、`perl scripts/check-doc-links.pl` は壊れたリンク0。Rust コードは変更していない。
+
+### 2026-12-26 同期・接続ステータスの実装とモック同期
+
+- Folio Desktop の右上ドットを5状態（通常・保存中・再試行待ち・エラー・オフライン）にし、案Bベースのポップオーバーを実装した。接続先・状態バッジ・未回収の保存件数・直近エラーの短文・詳細折りたたみ（HTTP ステータス・試行回数・最終試行時刻・生エラー本文）・詳細行右端のエラーログコピー・「今すぐ再試行」・「再試行を中止（ローカル下書きを保持）」を持つ。
+- 詳細本文は `.select_text()` で選択できる。コピーは診断用プレーンテキストをクリップボードへ入れ、短時間チェックを表示する。到達不能時はバッジを `応答なし` / `オフライン` にし、`接続済み` を出さない。
+- Mote HUD の左上アイコンのポップオーバーにも同じ詳細折りたたみ・エラーログコピー・選択可能な詳細を追加し、到達不能時のバッジを Folio と揃えた。
+- モック: `components/status.elyx` と `screens/status.elyx`、`mockups/mote-hud/status.elyx` を同期した。`components/status.elyx` に `badgeUnreachable` を追加し、詳細展開時のコピーボタンと生エラー本文を描く。
+- 検証: `cargo nextest run -p harmion-wiki-gui -p mote-hud --locked`、`cargo clippy -p harmion-wiki-gui -p mote-hud --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`elyx diagnostics`（0 errors / 0 warnings）、`perl scripts/check-doc-links.pl` が通ることを確認した。
 
 ## 13. 参照
 

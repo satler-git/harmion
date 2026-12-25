@@ -120,6 +120,8 @@ pub(super) fn fixture_model() -> Model {
         last_sync: Some(now_micros().unwrap_or(0)),
         error: None,
         error_seq: 0,
+        error_at: None,
+        error_attempts: 0,
         from_cache: false,
         wiki_pending: false,
         wiki_granted: true,

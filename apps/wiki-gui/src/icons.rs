@@ -82,6 +82,12 @@ pub(crate) const CHEVRON_RIGHT: &Symbol = &Symbol {
     family: FAMILY,
     ch: '\u{e06f}',
 };
+/// Lucide `chevron-up`.
+pub(crate) const CHEVRON_UP: &Symbol = &Symbol {
+    font: LUCIDE_FONT,
+    family: FAMILY,
+    ch: '\u{e070}',
+};
 /// Lucide `x`.
 pub(crate) const CLOSE: &Symbol = &Symbol {
     font: LUCIDE_FONT,

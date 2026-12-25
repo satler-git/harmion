@@ -96,6 +96,63 @@ pub(super) fn connection_label(model: &Model) -> &'static str {
     }
 }
 
+pub(super) fn badge_label(model: &Model) -> &'static str {
+    match model.status {
+        Status::Connected => "接続済み",
+        Status::Connecting => "接続中",
+        Status::Offline => "オフライン",
+        Status::NoCredentials => "未接続",
+    }
+}
+
+fn error_unreachable(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("io(")
+        || lower.contains("connect")
+        || lower.contains("timed out")
+        || lower.contains("network")
+        || lower.contains("unreachable")
+        || raw.contains("応答しません")
+        || raw.contains("接続できません")
+}
+
+/// Pulls an HTTP status out of the raw error text when the client included
+/// one. The node client reports its code in the error variant, which the HUD
+/// model keeps only as text.
+pub(super) fn parse_http_status(raw: &str) -> Option<u16> {
+    let lower = raw.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(index) = rest.find("http") {
+        let after = &rest[index + 4..];
+        let after = after.trim_start_matches(['/', ' ', ':', '-', '_']);
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if digits.len() == 3
+            && let Ok(code) = digits.parse::<u16>()
+            && (400..600).contains(&code)
+        {
+            return Some(code);
+        }
+        rest = &rest[index + 4..];
+    }
+    for code in 400u16..600 {
+        let text = code.to_string();
+        if lower.contains(&format!("status {text}"))
+            || lower.contains(&format!("code {text}"))
+            || lower.contains(&format!("code: {text}"))
+            || lower.contains(&format!("code:{text}"))
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn clock_label(micros: i64) -> String {
+    let at = local_at(micros);
+    format!("{:02}:{:02}:{:02}", at.hour(), at.minute(), at.second())
+}
+
 /// Connection trouble, an operation failure, or an unsent Capture is enough
 /// to turn the top-left mark into the warning colour.
 pub(super) fn indicator_warning(model: &Model) -> bool {
@@ -106,9 +163,21 @@ pub(super) fn indicator_warning(model: &Model) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ErrorDetail {
+    pub(super) raw: String,
+    pub(super) http_status: Option<u16>,
+    pub(super) last_attempt: Option<i64>,
+    pub(super) attempts: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StatusInfo {
     pub(super) connection: &'static str,
+    /// The connection state badge. It never claims 接続済み while the error
+    /// says the node cannot be reached.
+    pub(super) badge: &'static str,
     pub(super) error: Option<&'static str>,
+    pub(super) detail: Option<ErrorDetail>,
     pub(super) pending: usize,
     pub(super) can_retry: bool,
 }
@@ -120,12 +189,62 @@ pub(super) fn status_info(model: &Model) -> StatusInfo {
         .as_deref()
         .map(error_label)
         .or_else(|| (model.status == Status::NoCredentials).then_some("mote connect で再接続"));
+    let unreachable_error = model.error.as_deref().is_some_and(error_unreachable);
+    let badge = if model.status == Status::Connected && unreachable_error {
+        "応答なし"
+    } else {
+        badge_label(model)
+    };
+    let detail = error.map(|summary| ErrorDetail {
+        raw: model.error.clone().unwrap_or_else(|| summary.to_owned()),
+        http_status: model.error.as_deref().and_then(parse_http_status),
+        last_attempt: model.error_at,
+        attempts: model.error_attempts,
+    });
     StatusInfo {
         connection,
+        badge,
         error,
+        detail,
         pending: model.pending.len(),
         can_retry: indicator_warning(model),
     }
+}
+
+/// Plain-text diagnostic copied by the detail row's copy button.
+pub(super) fn diagnostic_text(info: &StatusInfo) -> String {
+    let mut out = String::new();
+    out.push_str("接続先 ノード\n");
+    if info.connection != info.badge {
+        out.push_str(&format!("接続 {}\n", info.connection));
+    }
+    out.push_str("状態 ");
+    out.push_str(info.badge);
+    out.push('\n');
+    if let Some(error) = info.error {
+        out.push_str("エラー ");
+        out.push_str(error);
+        out.push('\n');
+    }
+    if let Some(detail) = &info.detail {
+        if let Some(status) = detail.http_status {
+            out.push_str(&format!("HTTP {status}"));
+            if detail.attempts > 0 {
+                out.push_str(&format!(" · {}回試行", detail.attempts));
+            }
+            out.push('\n');
+        } else if detail.attempts > 0 {
+            out.push_str(&format!("{}回試行\n", detail.attempts));
+        }
+        if let Some(at) = detail.last_attempt {
+            out.push_str(&format!("最終試行 {}\n", clock_label(at)));
+        }
+        out.push_str(&detail.raw);
+        if !detail.raw.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Watches the model for new errors and Wiki results, shows a transient toast
@@ -142,6 +261,8 @@ pub(super) fn install_status_notices(session: &Session, ui: UiState) {
         if !indicator_warning(&model) {
             ui.status_hovered.set(false);
             ui.status_open.set(false);
+            ui.status_detail_open.set(false);
+            ui.status_copied.set(false);
         }
         let notice = {
             let mut seen = seen.borrow_mut();
@@ -197,6 +318,8 @@ pub(super) fn status_mark(ui: UiState, session: Option<Session>) -> Div {
             if indicator_warning(&click_session.model().get_untracked()) {
                 let open = !ui.status_open.get_untracked();
                 ui.status_open.set(open);
+                ui.status_detail_open.set(false);
+                ui.status_copied.set(false);
                 if !open {
                     ui.status_hovered.set(false);
                 }
@@ -223,12 +346,16 @@ pub(super) fn status_mark(ui: UiState, session: Option<Session>) -> Div {
                 if !open {
                     return div();
                 }
-                status_popover(&session, status_info(&model))
+                // The detail/copy controls live inside the popover; subscribe
+                // the popover itself so toggling or copying updates it.
+                let _ = ui.status_detail_open.get();
+                let _ = ui.status_copied.get();
+                status_popover(&session, ui, status_info(&model))
             }
         }))
 }
 
-pub(super) fn status_popover(session: &Session, info: StatusInfo) -> Div {
+pub(super) fn status_popover(session: &Session, ui: UiState, info: StatusInfo) -> Div {
     let mut card = div()
         .absolute()
         .left(0.0_f32)
@@ -252,28 +379,138 @@ pub(super) fn status_popover(session: &Session, info: StatusInfo) -> Div {
         .on_click(|event| event.stop_propagation())
         .child(
             div()
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(6.0_f32)
+                .justify_between()
+                .child(ui_text("接続先 ノード", 10.5, TEXT_MUTED))
                 .child(
                     div()
-                        .w(6.0_f32)
-                        .h(6.0_f32)
-                        .rounded(3.0_f32)
-                        .bg(rgb(WARNING)),
-                )
-                .child(ui_text(info.connection, 11.0, TEXT_SECONDARY)),
+                        .h(18.0_f32)
+                        .px(6.0_f32)
+                        .rounded(4.0_f32)
+                        .bg(rgb(RAISED))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(ui_text(info.badge, 9.5, WARNING)),
+                ),
         );
     if let Some(error) = info.error {
-        card = card.child(
+        let expanded = ui.status_detail_open.get();
+        let copied = ui.status_copied.get();
+        let mut block = div().w_full().flex().flex_col().gap(4.0_f32).child(
             ui_text(error, 11.0, WARNING)
                 .line_height(LineHeight::Px(16.0))
                 .w_full(),
         );
+        let toggle = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(4.0_f32)
+            .cursor(CursorIcon::Pointer)
+            .on_click(move |event| {
+                event.stop_propagation();
+                ui.status_detail_open.update(|open| *open = !*open);
+            })
+            .child(
+                icon(
+                    if expanded {
+                        icons::EXPAND_LESS
+                    } else {
+                        icons::EXPAND_MORE
+                    },
+                    11.0_f32,
+                )
+                .text_color(rgb(TEXT_MUTED)),
+            )
+            .child(ui_text("詳細", 10.5, TEXT_MUTED));
+        let copy = if expanded && info.detail.is_some() {
+            let text = diagnostic_text(&info);
+            div()
+                .size(20.0_f32)
+                .rounded(4.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(rgb(SELECTED)))
+                .access(|access| access.role(Role::Button).label("エラーログをコピー"))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    copy_text(text.clone());
+                    ui.status_copied.set(true);
+                    set_timeout(Duration::from_millis(1_200), move || {
+                        ui.status_copied.set(false);
+                    });
+                })
+                .child(
+                    icon(
+                        if copied {
+                            icons::CHECK
+                        } else {
+                            icons::CONTENT_COPY
+                        },
+                        13.0_f32,
+                    )
+                    .text_color(rgb(if copied { ACCENT } else { TEXT_MUTED })),
+                )
+        } else {
+            div()
+        };
+        block = block.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(toggle)
+                .child(copy),
+        );
+        if expanded && let Some(detail) = &info.detail {
+            let mut line = String::new();
+            if let Some(status) = detail.http_status {
+                line.push_str(&format!("HTTP {status}"));
+                if detail.attempts > 0 {
+                    line.push_str(&format!(" · {}回試行", detail.attempts));
+                }
+            } else if detail.attempts > 0 {
+                line = format!("{}回試行", detail.attempts);
+            }
+            let mut body = div().w_full().flex().flex_col().gap(2.0_f32).select_text();
+            if !line.is_empty() {
+                body = body.child(mono_text(line, 9.5, TEXT_SECONDARY).select_text().w_full());
+            }
+            if let Some(at) = detail.last_attempt {
+                body = body.child(
+                    ui_text(format!("最終試行 {}", clock_label(at)), 9.5, TEXT_MUTED)
+                        .select_text()
+                        .w_full(),
+                );
+            }
+            body = body.child(
+                mono_text(detail.raw.clone(), 9.5, TEXT_SECONDARY)
+                    .select_text()
+                    .w_full(),
+            );
+            block = block.child(body);
+        }
+        card = card.child(block);
     }
     if info.pending > 0 {
-        card = card.child(ui_text(format!("未送信 {}", info.pending), 10.5, WARNING));
+        card = card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(ui_text("未送信", 10.5, TEXT_MUTED))
+                .child(ui_text(format!("{}件", info.pending), 10.5, WARNING)),
+        );
     }
     if info.can_retry {
         let session = session.clone();

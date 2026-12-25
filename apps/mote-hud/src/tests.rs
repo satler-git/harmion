@@ -1,4 +1,8 @@
 use super::*;
+use anti_webui::core::Ui;
+use anti_webui::core::event::*;
+use anti_webui::core::geometry::{PointF, Scale, SizeI};
+use anti_webui::core::tree::{Document, NodeId, NodeKind, with_doc};
 
 #[test]
 fn appending_to_the_clipboard_keeps_a_single_separator() {
@@ -213,6 +217,179 @@ fn the_status_popover_names_connection_error_and_unsent_count() {
     assert_eq!(info.connection, "未接続");
     assert_eq!(info.error, Some("mote connect で再接続"));
     assert!(info.can_retry);
+}
+
+#[test]
+fn the_status_badge_stays_consistent_with_unreachable_errors() {
+    let mut model = fixture_model();
+    model.status = Status::Offline;
+    model.from_cache = true;
+    model.error = Some("Io(Os { code: 111, kind: ConnectionRefused })".into());
+    let info = status_info(&model);
+    assert_eq!(info.connection, "前回の一覧");
+    assert_eq!(info.badge, "オフライン");
+    assert_ne!(info.badge, "接続済み");
+    let detail = info.detail.as_ref().expect("the raw error is kept");
+    assert_eq!(detail.http_status, None);
+    let log = diagnostic_text(&info);
+    assert!(log.contains("状態 オフライン"), "{log}");
+    assert!(
+        log.contains("Io(Os { code: 111, kind: ConnectionRefused })"),
+        "{log}"
+    );
+
+    model.status = Status::Connected;
+    model.from_cache = false;
+    let info = status_info(&model);
+    assert_eq!(info.badge, "応答なし");
+    assert_ne!(info.badge, "接続済み");
+
+    model.status = Status::NoCredentials;
+    model.error = None;
+    let info = status_info(&model);
+    assert_eq!(info.badge, "未接続");
+    assert_eq!(info.error, Some("mote connect で再接続"));
+}
+
+#[test]
+fn the_status_detail_keeps_http_status_attempts_and_the_copy_text() {
+    let mut model = fixture_model();
+    model.status = Status::Connected;
+    model.error = Some("HTTP 500: 保存に失敗しました".into());
+    model.error_seq = 3;
+    model.error_at = Some(1_766_000_000_000_000);
+    model.error_attempts = 5;
+    let info = status_info(&model);
+    assert_eq!(info.error, Some("操作を保存できませんでした"));
+    let detail = info.detail.as_ref().expect("detail");
+    assert_eq!(detail.http_status, Some(500));
+    assert_eq!(detail.attempts, 5);
+    assert_eq!(detail.last_attempt, Some(1_766_000_000_000_000));
+    let text = diagnostic_text(&info);
+    assert!(text.contains("HTTP 500 · 5回試行"), "{text}");
+    assert!(text.contains("最終試行 "), "{text}");
+    assert!(text.contains("HTTP 500: 保存に失敗しました"), "{text}");
+    assert_eq!(parse_http_status("status 503"), Some(503));
+    assert_eq!(parse_http_status("Io(Os { code: 111 })"), None);
+}
+
+#[test]
+fn the_status_popover_toggles_selectable_detail_and_shows_copy() {
+    let mut model = fixture_model();
+    model.status = Status::Offline;
+    model.error = Some("HTTP 500: 保存に失敗しました".into());
+    model.error_seq = 1;
+    model.error_at = Some(1_766_000_000_000_000);
+    model.error_attempts = 5;
+    model.pending.push(PendingCapture {
+        version: 1,
+        content_id: "ab".repeat(32),
+        request_id: "cd".repeat(32),
+        created_at_micros: now(),
+        body: "未送信".into(),
+        reply_to: None,
+    });
+    let session = Session::test_session(model);
+    let ui = UiState::new();
+    ui.status_open.set(true);
+    let mut harness = Ui::new(move || status_mark(ui, Some(session.clone())));
+    harness.handle_event(WindowEvent::Resized {
+        size: SizeI::new(640, 680),
+        scale: Scale(100),
+    });
+    harness.update();
+
+    let text = visible_text();
+    assert!(text.contains("詳細"), "{text}");
+    assert!(text.contains("オフライン"), "{text}");
+    assert!(!text.contains("接続済み"), "{text}");
+    assert!(!text.contains("HTTP 500 · 5回試行"), "{text}");
+
+    let toggle = find_text_node("詳細").expect("the detail toggle is drawn");
+    click_node(&mut harness, toggle);
+    let text = visible_text();
+    assert!(text.contains("HTTP 500 · 5回試行"), "{text}");
+    assert!(text.contains("HTTP 500: 保存に失敗しました"), "{text}");
+    let raw = find_text_node("HTTP 500: 保存に失敗しました").expect("the raw error is drawn");
+    assert_eq!(
+        with_doc(|document| document.nodes[raw].computed.user_select),
+        UserSelect::Text,
+        "the detail body is selectable"
+    );
+    let copy_icon = find_text_node(&icons::CONTENT_COPY.ch.to_string())
+        .expect("the copy button is drawn beside the expanded detail");
+    let copy_button = with_doc(|document| {
+        let mut node = copy_icon;
+        while document.nodes[node].listeners.click.is_none() {
+            node = document.nodes[node]
+                .parent
+                .expect("the copy glyph sits in a button");
+        }
+        node
+    });
+    assert!(copy_button != toggle, "the copy button is its own action");
+}
+
+fn find_text_node(wanted: &str) -> Option<NodeId> {
+    with_doc(|document| {
+        let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+        while let Some(id) = stack.pop() {
+            if let NodeKind::Text(text) = &document.nodes[id].kind
+                && text.text == wanted
+            {
+                return Some(id);
+            }
+            stack.extend(document.nodes[id].children.iter().copied());
+        }
+        None
+    })
+}
+
+fn visible_text() -> String {
+    fn collect(document: &Document, id: NodeId, out: &mut String) {
+        let Some(node) = document.get(id) else {
+            return;
+        };
+        if !node.visible {
+            return;
+        }
+        if let NodeKind::Text(text) = &node.kind
+            && !text.text.trim().is_empty()
+        {
+            out.push_str(&text.text);
+            out.push('\n');
+        }
+        for &child in &node.children {
+            collect(document, child, out);
+        }
+    }
+    with_doc(|document| {
+        let mut out = String::new();
+        if let Some(root) = document.root {
+            collect(document, root, &mut out);
+        }
+        out
+    })
+}
+
+fn click_node(ui: &mut Ui, id: NodeId) {
+    let point = with_doc(|document| {
+        let rect = document.window_rect(id).expect("node laid out");
+        PointF::new(
+            rect.x as f32 + rect.width as f32 / 2.0,
+            rect.y as f32 + rect.height as f32 / 2.0,
+        )
+    });
+    for pressed in [true, false] {
+        ui.handle_event(WindowEvent::PointerButton {
+            position: point,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+    }
+    ui.update();
 }
 
 #[test]

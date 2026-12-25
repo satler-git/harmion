@@ -71,6 +71,57 @@ enum HomeSort {
     Orphan,
 }
 
+/// Why the last save attempt failed, as far as the status popover reports it.
+///
+/// The save layer classifies a transport failure and a server failure with an
+/// unknown outcome into the same `SourceError` kind (`Unknown`), so the raw
+/// message is the only place to tell them apart without changing the source
+/// boundary. Unreachable stays an offline dot; a server-side failure is the
+/// needs-intervention dot; an unknown outcome that the worker is resending is
+/// the retry-waiting dot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveProblemKind {
+    Unreachable,
+    Retrying,
+    Server,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SaveProblem {
+    kind: SaveProblemKind,
+    /// Human-readable short reason.
+    summary: String,
+    /// The raw error body kept for the detail view and the copy action.
+    raw: String,
+    http_status: Option<u16>,
+    attempts: u32,
+    last_attempt: Option<OffsetDateTime>,
+    /// Set when 「再試行を中止（ローカル下書きを保持）」 stopped automatic retries.
+    stopped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusKind {
+    Normal,
+    Saving,
+    Retrying,
+    Error,
+    Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StatusSnapshot {
+    kind: StatusKind,
+    header: &'static str,
+    badge: &'static str,
+    target: &'static str,
+    pending: usize,
+    error_summary: Option<String>,
+    problem: Option<SaveProblem>,
+    can_retry: bool,
+    can_stop: bool,
+}
+
 /// Result of checking a cached basis before building a write plan.
 enum BasisOutcome {
     Proceed,
@@ -329,6 +380,15 @@ struct DocumentBuffer {
     /// Set while a failed heading rewrite is cancelled: the committed body is
     /// restored programmatically, not as new user input.
     restoring_text: Cell<bool>,
+    /// The latest save failure shown in the status popover. Cleared on success
+    /// or when the buffer is installed from the server.
+    save_problem: Signal<Option<SaveProblem>>,
+    /// Total failed attempts for the current draft since the last success.
+    save_attempts: Cell<u32>,
+    /// Set by 「再試行を中止（ローカル下書きを保持）」. Automatic retries,
+    /// worker retries and background flushes stay stopped until an explicit
+    /// retry (the popover button or Ctrl+S).
+    retry_stopped: Cell<bool>,
     /// A subscription delete removed this Content from the list. The draft and
     /// view stay readable, but no autosave or close flush may write it.
     deleted: Cell<bool>,
@@ -380,6 +440,9 @@ impl DocumentBuffer {
             pending_workspace: RefCell::new(None),
             last_change: RefCell::new(None),
             restoring_text: Cell::new(false),
+            save_problem: signal(None),
+            save_attempts: Cell::new(0),
+            retry_stopped: Cell::new(false),
             deleted: Cell::new(false),
         }
     }
@@ -811,6 +874,9 @@ pub(crate) struct FolioCore {
     /// advance this; per-Content positions do, so an unrelated save cannot
     /// skip older events for another Content.
     subscription_sequence: Cell<u64>,
+    /// Bumped whenever a buffer's save state, pending count or error changes
+    /// so the top-right status dot and popover recompute.
+    status_version: Signal<u64>,
     subscription_positions: RefCell<BTreeMap<String, u64>>,
     subscription_snapshot: RefCell<Option<SubscriptionSnapshot>>,
     subscription_deferred: RefCell<BTreeMap<String, DeferredSubscription>>,
@@ -864,6 +930,48 @@ impl FolioCore {
         self.next_view_id.set(id + 1);
         format!("v{id}")
     }
+
+    fn bump_status(&self) {
+        self.status_version
+            .update(|version| *version = version.wrapping_add(1));
+    }
+
+    /// Records a failed save attempt and bumps the status version so the
+    /// top-right dot and popover recompute. Attempts are counted per failed
+    /// attempt; a success clears them.
+    fn record_save_problem(&self, id: &str, kind: SaveProblemKind, raw: &str) {
+        let Some(buffer) = self.buffers.borrow().get(id).cloned() else {
+            return;
+        };
+        let attempts = buffer.save_attempts.get().wrapping_add(1);
+        buffer.save_attempts.set(attempts);
+        let http_status = match kind {
+            SaveProblemKind::Server => parse_http_status(raw).or(Some(500)),
+            SaveProblemKind::Unreachable | SaveProblemKind::Retrying => parse_http_status(raw),
+        };
+        buffer.save_problem.set(Some(SaveProblem {
+            kind,
+            summary: save_problem_summary(kind).to_owned(),
+            raw: raw.to_owned(),
+            http_status,
+            attempts,
+            last_attempt: Some(local_now()),
+            stopped: false,
+        }));
+        self.bump_status();
+    }
+
+    fn clear_save_problem(&self, id: &str) {
+        let Some(buffer) = self.buffers.borrow().get(id).cloned() else {
+            return;
+        };
+        buffer.save_attempts.set(0);
+        buffer.retry_stopped.set(false);
+        if buffer.save_problem.get_untracked().is_some() {
+            buffer.save_problem.set(None);
+        }
+        self.bump_status();
+    }
 }
 
 #[derive(Clone)]
@@ -915,6 +1023,14 @@ pub(crate) struct FolioState {
     top_hover: Signal<bool>,
     hover_generation: Rc<Cell<u64>>,
     status_dot: NodeRef,
+    /// The top-right connection status popover is open. It is a non-modal
+    /// disclosure: click, outside click and Esc close it without stopping the
+    /// page behind it.
+    status_open: Signal<bool>,
+    /// The error detail section inside the status popover is expanded.
+    status_detail_open: Signal<bool>,
+    /// The error log was just copied (the copy button shows a check briefly).
+    status_copied: Signal<bool>,
     root: NodeRef,
     add_button: NodeRef,
     /// The active document whose editor already received focus from the
@@ -1122,6 +1238,7 @@ impl FolioState {
             subscription_pump_scheduled: Cell::new(false),
             subscription_pump_active: Cell::new(false),
             subscription_sequence: Cell::new(0),
+            status_version: signal(0),
             subscription_positions: RefCell::new(BTreeMap::new()),
             subscription_snapshot: RefCell::new(None),
             subscription_deferred: RefCell::new(BTreeMap::new()),
@@ -1193,6 +1310,9 @@ impl FolioState {
             top_hover: signal(false),
             hover_generation: Rc::new(Cell::new(0)),
             status_dot: node_ref(),
+            status_open: signal(false),
+            status_detail_open: signal(false),
+            status_copied: signal(false),
             root: node_ref(),
             add_button: node_ref(),
             focused_document: Rc::new(RefCell::new(None)),
@@ -1387,13 +1507,15 @@ impl FolioState {
 
     fn buffer_for(&self, id: &str) -> Rc<DocumentBuffer> {
         let mut buffers = self.buffers.borrow_mut();
-        buffers
+        let mut created = false;
+        let buffer = buffers
             .entry(id.to_owned())
             .or_insert_with(|| {
                 // A buffer can be created from the embed prefetch effect, whose
                 // own owner re-runs and disposes what it created. Give the
                 // buffer a dedicated owner that lives until the buffer is
                 // released.
+                created = true;
                 let ((), owner) = create_root(|| ());
                 owner.with(|| {
                     let buffer = DocumentBuffer::new();
@@ -1401,7 +1523,12 @@ impl FolioState {
                     Rc::new(buffer)
                 })
             })
-            .clone()
+            .clone();
+        drop(buffers);
+        if created {
+            self.bump_status();
+        }
+        buffer
     }
 
     /// Every buffer reachable from `roots` through editable embed edges,
@@ -1509,6 +1636,9 @@ impl FolioState {
         }
         for owner in disposed {
             owner.dispose();
+        }
+        if !released.is_empty() {
+            self.bump_status();
         }
         if self
             .last_editor_focus
@@ -1765,6 +1895,7 @@ impl FolioState {
         buffer.load_error.set(None);
         buffer.title_error.set(None);
         buffer.title_draft.set(page.title.clone());
+        self.clear_save_problem(id);
         if update_summary_counts {
             self.update_summary_counts(id, &links);
         }
@@ -1903,6 +2034,7 @@ impl FolioState {
                     }
                     buffer.dirty.set(false);
                     buffer.save_error.set(None);
+                    self.clear_save_problem(id);
                 }
             }
             self.redecorate_embed_hosts_of(id);
@@ -1920,6 +2052,7 @@ impl FolioState {
         } else {
             self.schedule_save(id, AUTOSAVE_DELAY_MS);
         }
+        self.bump_status();
         self.redecorate_embed_hosts_of(id);
         self.prune_stale_embed_views();
     }
@@ -1965,8 +2098,12 @@ impl FolioState {
         };
         // A conflicted Content does not autosave: retrying would either loop on
         // the same 409 or overwrite the other device. Only the explicit
-        // 「この端末の下書きで上書き」 action retries.
-        if buffer.conflict.get_untracked().is_some() || buffer.deleted.get() {
+        // 「この端末の下書きで上書き」 action retries. A stopped retry keeps
+        // the local draft without sending again until the user retries.
+        if buffer.conflict.get_untracked().is_some()
+            || buffer.deleted.get()
+            || buffer.retry_stopped.get()
+        {
             return;
         }
         let token = buffer.schedule_token.get().wrapping_add(1);
@@ -1977,7 +2114,10 @@ impl FolioState {
             let Some(buffer) = state.buffer(&id) else {
                 return;
             };
-            if buffer.schedule_token.get() != token || !buffer.dirty.get() {
+            if buffer.schedule_token.get() != token
+                || !buffer.dirty.get()
+                || buffer.retry_stopped.get()
+            {
                 return;
             }
             state.save_document(&id);
@@ -2011,6 +2151,9 @@ impl FolioState {
         if !allow_conflicted && buffer.conflict.get_untracked().is_some() {
             return;
         }
+        if buffer.retry_stopped.get() && !allow_conflicted {
+            return;
+        }
         // A plan whose result is unknown is retried before any new body is
         // sent. Its snapshot was fixed when it was created. A worker-owned plan
         // must not be submitted twice while it is still running.
@@ -2029,6 +2172,7 @@ impl FolioState {
         if *buffer.saved_body.borrow() == body && !allow_conflicted {
             buffer.dirty.set(false);
             buffer.save_error.set(None);
+            self.clear_save_problem(id);
             return;
         }
         if allow_conflicted {
@@ -2057,11 +2201,13 @@ impl FolioState {
         if *buffer.saved_body.borrow() == body && !allow_conflicted {
             buffer.dirty.set(false);
             buffer.save_error.set(None);
+            self.clear_save_problem(id);
             return;
         }
         let basis = buffer.basis.borrow().clone();
         if basis.edit_token.is_empty() {
             buffer.save_error.set(Some("保存できません".to_owned()));
+            self.record_save_problem(id, SaveProblemKind::Server, "保存できません");
             self.status.set(self.source.status());
             return;
         }
@@ -2106,6 +2252,7 @@ impl FolioState {
         if let Some(buffer) = self.buffer(id) {
             *buffer.pending_write.borrow_mut() = Some(plan.request_id.clone());
         }
+        self.bump_status();
     }
 
     fn finish_write(&self, plan: &WritePlan) {
@@ -2118,6 +2265,7 @@ impl FolioState {
                 }
             }
         }
+        self.bump_status();
     }
 
     fn submit_plan(
@@ -2135,7 +2283,17 @@ impl FolioState {
             pending.allow_conflicted = allow_conflicted;
             pending.allow_basis_retry = allow_basis_retry;
         }
+        if let Some(buffer) = self.buffer(id) {
+            // A retry is in flight again; do not keep showing the previous
+            // failure while the new attempt is running. The attempt count is
+            // kept until a success clears it.
+            if buffer.save_problem.get_untracked().is_some() {
+                buffer.save_problem.set(None);
+            }
+            buffer.retry_stopped.set(false);
+        }
         self.save_runner.submit_plan(plan);
+        self.bump_status();
         self.ensure_save_pump();
     }
 
@@ -2981,6 +3139,7 @@ impl FolioState {
                 if let Some(buffer) = self.buffer(&id) {
                     buffer.save_error.set(Some("保存できません".to_owned()));
                 }
+                self.record_save_problem(&id, SaveProblemKind::Retrying, &error.to_string());
                 self.status.set(self.source.status());
             }
             SaveEvent::Basis {
@@ -3029,7 +3188,14 @@ impl FolioState {
                         pending.in_flight = false;
                     }
                     eprintln!("wiki-gui: save outcome unknown for {id}: {error}");
-                    self.note_save_failure(&id);
+                    self.note_save_failure_with(
+                        &id,
+                        &error.to_string(),
+                        classify_save_error(
+                            &error.to_string(),
+                            self.source.status() == Source::Server,
+                        ),
+                    );
                     self.status.set(self.source.status());
                     return;
                 }
@@ -3062,7 +3228,7 @@ impl FolioState {
                     return;
                 }
                 eprintln!("wiki-gui: save failed for {id}: {error}");
-                self.note_save_failure(&id);
+                self.note_save_failure_with(&id, &error.to_string(), SaveProblemKind::Server);
                 self.apply_deferred_after_write(&id);
                 self.status.set(self.source.status());
             }
@@ -3111,6 +3277,7 @@ impl FolioState {
             self.update_summary_after_save(id, &stored, &operation);
             self.embed_revs
                 .update(|revs| revs.insert(id.to_owned(), operation.rev));
+            self.clear_save_problem(id);
             if generation == buffer.save_generation.get() {
                 buffer.dirty.set(false);
                 buffer.save_error.set(None);
@@ -3176,7 +3343,12 @@ impl FolioState {
             Err(error) => {
                 eprintln!("wiki-gui: basis read failed for {id}: {error}");
                 buffer.basis_needs_check.set(true);
-                self.note_save_failure(id);
+                let kind = if error.affects_status {
+                    SaveProblemKind::Unreachable
+                } else {
+                    SaveProblemKind::Server
+                };
+                self.note_save_failure_with(id, &error.message, kind);
                 self.status.set(self.source.status());
                 return;
             }
@@ -3286,11 +3458,26 @@ impl FolioState {
     }
 
     fn note_save_failure(&self, id: &str) {
+        let raw = self
+            .buffer(id)
+            .and_then(|buffer| buffer.save_problem.get_untracked())
+            .map(|problem| problem.raw)
+            .unwrap_or_else(|| "保存できません".to_owned());
+        let connected = self.source.status() == Source::Server;
+        let kind = classify_save_error(&raw, connected);
+        self.note_save_failure_with(id, &raw, kind);
+    }
+
+    fn note_save_failure_with(&self, id: &str, raw: &str, kind: SaveProblemKind) {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
         buffer.save_error.set(Some("保存できません".to_owned()));
         if buffer.conflict.get_untracked().is_some() {
+            return;
+        }
+        self.record_save_problem(id, kind, raw);
+        if buffer.retry_stopped.get() {
             return;
         }
         let delay = buffer
@@ -3337,6 +3524,11 @@ impl FolioState {
         // look like a save that can still succeed and pin the window forever.
         if buffer.deleted.get() {
             return true;
+        }
+        if buffer.retry_stopped.get() {
+            // 「ローカル下書きを保持」 deliberately keeps the draft without
+            // sending. Closing must not silently retry or discard it.
+            return !buffer.dirty.get();
         }
         if buffer.dirty.get() {
             self.save_document(id);
@@ -3388,6 +3580,117 @@ impl FolioState {
         let _ = self.flush_reachable_from(&id);
     }
 
+    /// 「今すぐ再試行」 in the status popover: resume every stopped or failed
+    /// draft now instead of waiting for the next backoff.
+    fn retry_status(&self) {
+        let ids: Vec<String> = self
+            .buffers
+            .borrow()
+            .iter()
+            .filter(|(_, buffer)| {
+                buffer.dirty.get()
+                    || buffer.save_problem.get_untracked().is_some()
+                    || buffer.pending_write.borrow().is_some()
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            // Offline with no pending draft: the explicit retry is a
+            // connection refresh rather than a save.
+            self.refresh_summaries();
+            return;
+        }
+        for id in ids {
+            let Some(buffer) = self.buffer(&id) else {
+                continue;
+            };
+            buffer.retry_stopped.set(false);
+            buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
+            if buffer.save_problem.get_untracked().is_some() {
+                buffer.save_problem.set(None);
+            }
+            self.bump_status();
+            self.save_document_inner(&id, false);
+        }
+    }
+
+    /// 「再試行を中止（ローカル下書きを保持）」: cancel the worker's retry
+    /// loop and the UI retry timer, keep the dirty draft, and stop automatic
+    /// sending until an explicit retry.
+    fn stop_retrying(&self) {
+        let ids: Vec<String> = self
+            .buffers
+            .borrow()
+            .iter()
+            .filter(|(_, buffer)| {
+                buffer.dirty.get()
+                    || buffer.save_problem.get_untracked().is_some()
+                    || buffer.pending_write.borrow().is_some()
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut changed = false;
+        for id in ids {
+            let Some(buffer) = self.buffer(&id) else {
+                continue;
+            };
+            let token = buffer.schedule_token.get().wrapping_add(1);
+            buffer.schedule_token.set(token);
+            buffer.retry_stopped.set(true);
+            buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
+            if let Some(pending) = self.writes.borrow_mut().remove(&id) {
+                self.save_runner.cancel_plan(&pending.plan.request_id);
+            }
+            *buffer.pending_write.borrow_mut() = None;
+            self.pending_basis.borrow_mut().remove(&id);
+            if let Some(mut problem) = buffer.save_problem.get_untracked() {
+                problem.stopped = true;
+                buffer.save_problem.set(Some(problem));
+            } else if buffer.dirty.get() {
+                let raw = buffer
+                    .save_error
+                    .get_untracked()
+                    .unwrap_or_else(|| "保存できません".to_owned());
+                let kind = classify_save_error(&raw, self.source.status() == Source::Server);
+                let http_status = match kind {
+                    SaveProblemKind::Server => parse_http_status(&raw).or(Some(500)),
+                    SaveProblemKind::Unreachable | SaveProblemKind::Retrying => {
+                        parse_http_status(&raw)
+                    }
+                };
+                buffer.save_problem.set(Some(SaveProblem {
+                    kind,
+                    summary: save_problem_summary(kind).to_owned(),
+                    raw,
+                    http_status,
+                    attempts: buffer.save_attempts.get().max(1),
+                    last_attempt: Some(local_now()),
+                    stopped: true,
+                }));
+            }
+            if buffer.dirty.get() && buffer.save_error.get_untracked().is_none() {
+                buffer.save_error.set(Some("保存できません".to_owned()));
+            }
+            changed = true;
+        }
+        if changed {
+            self.bump_status();
+        }
+    }
+
+    fn toggle_status(&self) {
+        let open = !self.status_open.get_untracked();
+        self.status_open.set(open);
+        self.status_detail_open.set(false);
+        self.status_copied.set(false);
+    }
+
+    fn close_status(&self) {
+        self.status_open.set(false);
+        self.status_detail_open.set(false);
+        self.status_copied.set(false);
+    }
+
     /// Brings the document that failed to save into view: its own tab when it
     /// has one, otherwise the tab that hosts the embed showing its error.
     fn show_save_failure(&self, id: &str) {
@@ -3418,6 +3721,17 @@ impl FolioState {
         }
         let mut all_ok = true;
         for id in ids {
+            if let Some(buffer) = self.buffer(&id)
+                && buffer.retry_stopped.get()
+            {
+                // An explicit save (Ctrl+S or the Neovim command) resumes a
+                // stopped retry.
+                buffer.retry_stopped.set(false);
+                if buffer.save_problem.get_untracked().is_some() {
+                    buffer.save_problem.set(None);
+                }
+                self.bump_status();
+            }
             if !self.flush_buffer(&id) {
                 all_ok = false;
                 self.show_save_failure(&id);
@@ -3494,6 +3808,7 @@ impl FolioState {
         buffer.title_error.set(None);
         buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
         buffer.conflict.set(Some(conflict.clone()));
+        self.clear_save_problem(id);
     }
 
     /// The "読み直す" action: replaces the local draft with the server's copy
@@ -5920,6 +6235,99 @@ fn local_today() -> Date {
         .date()
 }
 
+fn local_now() -> OffsetDateTime {
+    OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc())
+}
+
+fn clock_label(at: OffsetDateTime) -> String {
+    format!("{:02}:{:02}:{:02}", at.hour(), at.minute(), at.second())
+}
+
+fn save_problem_summary(kind: SaveProblemKind) -> &'static str {
+    match kind {
+        // Unreachable, resend-unknown and server-side failures all read to the
+        // user as "the server did not answer"; the badge separates offline
+        // from needs-intervention.
+        SaveProblemKind::Unreachable | SaveProblemKind::Retrying | SaveProblemKind::Server => {
+            "サーバーが応答しません"
+        }
+    }
+}
+
+/// Pulls an HTTP status out of the raw error text when the transport included
+/// one (`HTTP 500`, `500: ...`). The local wiki RPC reports its code only in
+/// the JSON-RPC error, which the source boundary drops; a server-side failure
+/// without a printed code is reported as the generic 500.
+fn parse_http_status(raw: &str) -> Option<u16> {
+    let lower = raw.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(index) = rest.find("http") {
+        let after = &rest[index + 4..];
+        let after = after.trim_start_matches(['/', ' ', ':', '-', '_']);
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if digits.len() == 3
+            && let Ok(code) = digits.parse::<u16>()
+            && (400..600).contains(&code)
+        {
+            return Some(code);
+        }
+        rest = &rest[index + 4..];
+    }
+    for code in 400u16..600 {
+        let text = code.to_string();
+        if lower.contains(&format!("status {text}"))
+            || lower.contains(&format!("code {text}"))
+            || lower.contains(&format!("code: {text}"))
+            || lower.contains(&format!("code:{text}"))
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Classifies a save failure using the raw message because the source
+/// boundary folds transport failures and 5xx responses into the same kind.
+fn classify_save_error(raw: &str, source_connected: bool) -> SaveProblemKind {
+    if parse_http_status(raw).is_some_and(|status| status >= 500) {
+        return SaveProblemKind::Server;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let unreachable = lower.contains("connect ")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("server closed")
+        || lower.contains("no such file")
+        || lower.contains("broken pipe")
+        || lower.contains("timed out")
+        || lower.contains("i/o error")
+        || lower.contains("io(")
+        || lower.contains("offline")
+        || lower.contains("unreachable")
+        || lower.contains("network")
+        || lower.contains("応答しません")
+        || lower.contains("接続できません");
+    if unreachable {
+        return SaveProblemKind::Unreachable;
+    }
+    if lower.contains("internal")
+        || lower.contains("server error")
+        || lower.contains("node disconnected")
+        || lower.contains("http 5")
+        || lower == "500"
+        || lower.contains(" 500")
+        || lower.contains("500 ")
+    {
+        return SaveProblemKind::Server;
+    }
+    if source_connected {
+        SaveProblemKind::Retrying
+    } else {
+        SaveProblemKind::Unreachable
+    }
+}
+
 /// `YYYY-MM-DD HH:MM` in the local zone for a UTC microsecond timestamp.
 fn minute_label(micros: i64) -> Option<String> {
     if micros < 1_000_000_000_000_000 {
@@ -6143,6 +6551,7 @@ pub(crate) fn layout(state: &FolioState) -> Div {
     let key_state = state.clone();
     let mouse_state = state.clone();
     let close_state = state.clone();
+    let status_click_state = state.clone();
     on_close_request(move |request| {
         // Flush this window's dirty documents and discard only its ViewState.
         // If a save is still pending the window is kept open and the close is
@@ -6174,6 +6583,13 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .text_color(TEXT)
         .font_family(sans.as_str())
         .on_key_down(move |event| handle_key(&key_state, event))
+        .on_click(move |_event| {
+            // An outside click closes the non-modal status popover without
+            // preventing the click that landed on the page behind it.
+            if status_click_state.status_open.get_untracked() {
+                status_click_state.close_status();
+            }
+        })
         // Mouse side buttons use the same navigation history as Alt+Left/Right
         // (X11/Wayland report BTN_SIDE and BTN_EXTRA as Other(0x113/0x114)).
         .on_aux_click(move |event| match event.button {
@@ -6189,10 +6605,7 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         })
         .child(top_bar(state))
         .child(body_area(state))
-        .child(dyn_view({
-            let state = state.clone();
-            move || connection_dot(&state)
-        }))
+        .child(status_trigger(state))
         .child(dyn_view({
             let state = state.clone();
             move || chooser_view(&state)
@@ -6616,16 +7029,545 @@ fn hover_changed(state: &FolioState, inside: bool) {
     }
 }
 
-fn connection_dot(state: &FolioState) -> Div {
-    let connected = state.status.get() == Source::Server;
+/// Aggregates every open buffer into the top-right status dot, popover and
+/// action state. It subscribes to each buffer's save problem so the popover
+/// updates while it stays open.
+fn status_snapshot(state: &FolioState) -> StatusSnapshot {
+    // The version is bumped for non-signal changes (dirty flags, pending
+    // writes, released buffers), so reading it here ties the view to them.
+    let _version = state.status_version.get();
+    let source_status = state.status.get();
+    let mut pending = 0usize;
+    let mut most_recent: Option<SaveProblem> = None;
+    let mut any_server = false;
+    let mut any_unreachable = false;
+    let mut any_retrying = false;
+    let mut any_stopped = false;
+    for buffer in state.buffers.borrow().values() {
+        // A revision conflict is a separate notice with its own actions, not
+        // an automatic save in progress. Do not turn the status dot into a
+        // saving or error state for it.
+        if buffer.conflict.get_untracked().is_some() {
+            continue;
+        }
+        let dirty = buffer.dirty.get();
+        let pending_write = buffer.pending_write.borrow().is_some();
+        if dirty || pending_write {
+            pending += 1;
+        }
+        if let Some(problem) = buffer.save_problem.get() {
+            match problem.kind {
+                SaveProblemKind::Server => any_server = true,
+                SaveProblemKind::Unreachable => any_unreachable = true,
+                SaveProblemKind::Retrying => any_retrying = true,
+            }
+            if problem.stopped {
+                any_stopped = true;
+            }
+            let newer = most_recent
+                .as_ref()
+                .is_none_or(|current| problem.last_attempt >= current.last_attempt);
+            if newer {
+                most_recent = Some(problem);
+            }
+        }
+    }
+    let in_flight = !state.writes.borrow().is_empty() || !state.pending_basis.borrow().is_empty();
+    let kind = if any_server {
+        StatusKind::Error
+    } else if any_unreachable {
+        StatusKind::Offline
+    } else if any_retrying {
+        if any_stopped {
+            StatusKind::Error
+        } else {
+            StatusKind::Retrying
+        }
+    } else if any_stopped {
+        StatusKind::Error
+    } else if in_flight || (pending > 0 && source_status == Source::Server) {
+        StatusKind::Saving
+    } else if source_status != Source::Server {
+        StatusKind::Offline
+    } else {
+        StatusKind::Normal
+    };
+    let (header, badge) = match kind {
+        StatusKind::Normal => ("同期済み", "接続済み"),
+        StatusKind::Saving => ("保存中", "保存中"),
+        StatusKind::Retrying => ("再試行中", "再試行中"),
+        StatusKind::Error => ("保存できません", "応答なし"),
+        StatusKind::Offline => ("オフライン", "オフライン"),
+    };
+    let error_summary = most_recent
+        .as_ref()
+        .map(|problem| problem.summary.clone())
+        .or_else(|| match kind {
+            StatusKind::Offline | StatusKind::Error | StatusKind::Retrying => {
+                Some("サーバーが応答しません".to_owned())
+            }
+            StatusKind::Normal | StatusKind::Saving => None,
+        });
+    let can_retry = matches!(
+        kind,
+        StatusKind::Retrying | StatusKind::Error | StatusKind::Offline
+    );
+    let can_stop = most_recent
+        .as_ref()
+        .is_some_and(|problem| !problem.stopped && (pending > 0 || problem.attempts > 0));
+    StatusSnapshot {
+        kind,
+        header,
+        badge,
+        target: "接続先 ローカル",
+        pending,
+        error_summary,
+        problem: most_recent,
+        can_retry,
+        can_stop,
+    }
+}
+
+fn status_dot_color(kind: StatusKind) -> Color {
+    match kind {
+        StatusKind::Normal => HAIRLINE_STRONG,
+        StatusKind::Saving => ACCENT,
+        StatusKind::Retrying => WARNING,
+        StatusKind::Error => DANGER,
+        StatusKind::Offline => MISSING,
+    }
+}
+
+fn status_badge_color(kind: StatusKind) -> Color {
+    match kind {
+        StatusKind::Normal => TEXT_MUTED,
+        StatusKind::Saving => ACCENT,
+        StatusKind::Retrying => WARNING,
+        StatusKind::Error => DANGER,
+        StatusKind::Offline => MISSING,
+    }
+}
+
+fn status_dot_view(state: &FolioState, snapshot: &StatusSnapshot) -> Div {
+    let color = status_dot_color(snapshot.kind);
+    let mut root = div().relative().size(HIT_TARGET);
+    match snapshot.kind {
+        StatusKind::Saving => {
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(8.0_f32)
+                    .top(8.0_f32)
+                    .size(12.0_f32)
+                    .rounded(RADIUS_ICON)
+                    .border(1.5_f32)
+                    .border_color(ACCENT),
+            );
+        }
+        StatusKind::Retrying => {
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(7.0_f32)
+                    .top(7.0_f32)
+                    .size(14.0_f32)
+                    .rounded(RADIUS_ROUND)
+                    .bg(Color::from_rgba(0xe7bc812e)),
+            );
+        }
+        StatusKind::Error => {
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(7.0_f32)
+                    .top(7.0_f32)
+                    .size(14.0_f32)
+                    .rounded(RADIUS_ROUND)
+                    .bg(Color::from_rgba(0xd8838338)),
+            );
+        }
+        StatusKind::Normal | StatusKind::Offline => {}
+    }
+    root.child(
+        div()
+            .node_ref(state.status_dot)
+            .absolute()
+            .left(11.0_f32)
+            .top(11.0_f32)
+            .size(6.0_f32)
+            .rounded(RADIUS_ROUND)
+            .bg(color),
+    )
+}
+
+fn status_badge(label: &str, color: Color) -> Div {
     div()
-        .node_ref(state.status_dot)
+        .h(18.0_f32)
+        .px(6.0_f32)
+        .rounded(RADIUS_TINY)
+        .bg(SURFACE_RAISED)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            text(label.to_owned())
+                .font_family(sans())
+                .text_size(TYPE_LABEL)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color),
+        )
+}
+
+fn status_action(label: &'static str, primary: bool, click: impl Fn() + 'static) -> Div {
+    div()
+        .h(30.0_f32)
+        .px(12.0_f32)
+        .rounded(RADIUS_ICON)
+        .bg(if primary { ACCENT } else { SURFACE })
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(move |style| {
+            if primary {
+                style
+            } else {
+                style.bg(SURFACE_HOVER)
+            }
+        })
+        .access(move |access| access.role(Role::Button).label(label.to_owned()))
+        .on_click(move |event| {
+            event.stop_propagation();
+            click();
+        })
+        .child(
+            text(label.to_owned())
+                .font_family(sans())
+                .text_size(TYPE_SMALL)
+                .font_weight(if primary {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if primary { BG } else { TEXT_MUTED }),
+        )
+}
+
+/// Plain-text diagnostic copied by the detail row's copy button.
+fn diagnostic_text(snapshot: &StatusSnapshot) -> String {
+    let mut out = String::new();
+    out.push_str(snapshot.target);
+    out.push('\n');
+    out.push_str("状態 ");
+    out.push_str(snapshot.header);
+    out.push(' ');
+    out.push_str(snapshot.badge);
+    out.push('\n');
+    if let Some(summary) = &snapshot.error_summary {
+        out.push_str("エラー ");
+        out.push_str(summary);
+        out.push('\n');
+    }
+    if let Some(problem) = &snapshot.problem {
+        let attempt = match problem.http_status {
+            Some(status) => format!("HTTP {status} · {}回試行", problem.attempts),
+            None => format!("{}回試行", problem.attempts),
+        };
+        out.push_str(&attempt);
+        out.push('\n');
+        if let Some(at) = problem.last_attempt {
+            out.push_str(&format!("最終試行 {}", clock_label(at)));
+            out.push('\n');
+        }
+        out.push_str(&problem.raw);
+        if !problem.raw.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn status_popover_view(state: &FolioState, snapshot: &StatusSnapshot) -> Div {
+    let close_state = state.clone();
+    let mark_color = status_dot_color(snapshot.kind);
+    let header = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(8.0_f32)
+                .child(div().size(8.0_f32).rounded(RADIUS_ROUND).bg(mark_color))
+                .child(
+                    text(snapshot.header)
+                        .font_family(sans())
+                        .text_size(TYPE_SMALL)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT),
+                ),
+        )
+        .child(
+            div()
+                .size(HIT_TARGET)
+                .flex_none()
+                .rounded(RADIUS_ICON)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.role(Role::Button).label("閉じる"))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    close_state.close_status();
+                })
+                .child(icon(icons::CLOSE, 14.0_f32).text_color(TEXT_FAINT)),
+        );
+    let target = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            text(snapshot.target)
+                .font_family(sans())
+                .text_size(TYPE_CAPTION)
+                .text_color(TEXT_MUTED),
+        )
+        .child(status_badge(
+            snapshot.badge,
+            status_badge_color(snapshot.kind),
+        ));
+    let mut card = div()
         .absolute()
-        .right(26.0_f32)
-        .top(19.0_f32)
-        .size(6.0_f32)
-        .rounded(RADIUS_ROUND)
-        .bg(if connected { HAIRLINE_STRONG } else { DANGER })
+        .right(0.0_f32)
+        .top(36.0_f32)
+        .w(340.0_f32)
+        .rounded(RADIUS_PANEL)
+        .bg(ELEVATED)
+        .border(1.0_f32)
+        .border_color(HAIRLINE)
+        .shadow_lg()
+        .p(16.0_f32)
+        .flex()
+        .flex_col()
+        .gap(12.0_f32)
+        .on_click(|event| event.stop_propagation())
+        .child(header)
+        .child(target);
+    if snapshot.kind != StatusKind::Normal && snapshot.pending > 0 {
+        card = card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("未回収の保存")
+                        .font_family(sans())
+                        .text_size(TYPE_CAPTION)
+                        .text_color(TEXT_MUTED),
+                )
+                .child(
+                    text(format!("{}件", snapshot.pending))
+                        .font_family(sans())
+                        .text_size(TYPE_CAPTION)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(WARNING),
+                ),
+        );
+    }
+    if let Some(summary) = &snapshot.error_summary {
+        let expanded = state.status_detail_open.get();
+        let copied = state.status_copied.get();
+        let toggle_state = state.clone();
+        let toggle = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(4.0_f32)
+            .cursor(CursorIcon::Pointer)
+            .hover(|style| style.bg(SURFACE_HOVER))
+            .on_click(move |event| {
+                event.stop_propagation();
+                toggle_state
+                    .status_detail_open
+                    .update(|open| *open = !*open);
+            })
+            .child(
+                icon(
+                    if expanded {
+                        icons::CHEVRON_UP
+                    } else {
+                        icons::EXPAND_MORE
+                    },
+                    12.0_f32,
+                )
+                .text_color(TEXT_FAINT),
+            )
+            .child(
+                text("詳細")
+                    .font_family(sans())
+                    .text_size(TYPE_CAPTION)
+                    .text_color(TEXT_FAINT),
+            );
+        let copy = if expanded && snapshot.problem.is_some() {
+            let copy_state = state.clone();
+            let log = diagnostic_text(snapshot);
+            div()
+                .size(24.0_f32)
+                .rounded(RADIUS_ICON)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorIcon::Pointer)
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .access(|access| access.role(Role::Button).label("エラーログをコピー"))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    set_clipboard(ClipboardKind::Clipboard, log.clone());
+                    copy_state.status_copied.set(true);
+                    let reset_state = copy_state.clone();
+                    set_timeout(Duration::from_millis(1_200), move || {
+                        reset_state.status_copied.set(false);
+                    });
+                })
+                .child(
+                    icon(
+                        if copied {
+                            icons::CHECK
+                        } else {
+                            icons::CONTENT_COPY
+                        },
+                        14.0_f32,
+                    )
+                    .text_color(if copied { SUCCESS } else { TEXT_MUTED }),
+                )
+        } else {
+            div()
+        };
+        let toggle_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(toggle)
+            .child(copy);
+        let mut block = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(6.0_f32)
+            .child(
+                text(summary.clone())
+                    .font_family(sans())
+                    .text_size(TYPE_SMALL)
+                    .line_height(LineHeight::Relative(1.5))
+                    .text_color(TEXT)
+                    .w_full(),
+            )
+            .child(toggle_row);
+        if expanded && let Some(problem) = &snapshot.problem {
+            let attempt = match problem.http_status {
+                Some(status) => format!("HTTP {status} · {}回試行", problem.attempts),
+                None => format!("{}回試行", problem.attempts),
+            };
+            let time = problem
+                .last_attempt
+                .map(|at| format!("最終試行 {}", clock_label(at)))
+                .unwrap_or_else(|| "最終試行 —".to_owned());
+            block = block.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(2.0_f32)
+                    .select_text()
+                    .child(
+                        text(attempt)
+                            .font_family(mono())
+                            .text_size(TYPE_CAPTION)
+                            .text_color(TEXT_MUTED)
+                            .select_text()
+                            .w_full(),
+                    )
+                    .child(
+                        text(time)
+                            .font_family(sans())
+                            .text_size(TYPE_CAPTION)
+                            .text_color(TEXT_MUTED)
+                            .select_text()
+                            .w_full(),
+                    )
+                    .child(
+                        text(problem.raw.clone())
+                            .font_family(mono())
+                            .text_size(TYPE_CAPTION)
+                            .text_color(TEXT_MUTED)
+                            .select_text()
+                            .w_full(),
+                    ),
+            );
+        }
+        card = card.child(block);
+    }
+    if snapshot.kind != StatusKind::Normal && (snapshot.can_stop || snapshot.can_retry) {
+        let mut actions = div().w_full().flex().flex_col().items_end().gap(8.0_f32);
+        if snapshot.can_stop {
+            let stop_state = state.clone();
+            actions = actions.child(status_action(
+                "再試行を中止（ローカル下書きを保持）",
+                false,
+                move || stop_state.stop_retrying(),
+            ));
+        }
+        if snapshot.can_retry {
+            let retry_state = state.clone();
+            actions = actions.child(status_action("今すぐ再試行", true, move || {
+                retry_state.retry_status()
+            }));
+        }
+        card = card.child(actions);
+    }
+    card
+}
+
+fn status_trigger(state: &FolioState) -> Div {
+    let click_state = state.clone();
+    div()
+        .absolute()
+        .right(15.0_f32)
+        .top(8.0_f32)
+        .size(HIT_TARGET)
+        .on_click(move |event| {
+            event.stop_propagation();
+            click_state.toggle_status();
+        })
+        .child(dyn_view({
+            let state = state.clone();
+            move || {
+                let snapshot = status_snapshot(&state);
+                status_dot_view(&state, &snapshot).into_view()
+            }
+        }))
+        .child(dyn_view({
+            let state = state.clone();
+            move || {
+                if !state.status_open.get() {
+                    return div().into_view();
+                }
+                let snapshot = status_snapshot(&state);
+                status_popover_view(&state, &snapshot).into_view()
+            }
+        }))
 }
 
 fn body_area(state: &FolioState) -> Div {
@@ -9940,6 +10882,11 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         }
         return;
     }
+    if state.status_open.get_untracked() && event.key == Key::Named(NamedKey::Escape) {
+        event.prevent_default();
+        state.close_status();
+        return;
+    }
     if primary && event.key.is_char('k') {
         event.prevent_default();
         state.open_palette();
@@ -10073,6 +11020,8 @@ mod tests {
         session: RefCell<Option<SessionFile>>,
         frecency: RefCell<Vec<FrecencyEntry>>,
         fail_save: Cell<bool>,
+        /// Raw message returned by a failed save; defaults to "offline save".
+        save_error_message: RefCell<Option<String>>,
         fail_load: Cell<bool>,
         fail_refresh: Cell<bool>,
         fail_search: Cell<bool>,
@@ -10266,6 +11215,7 @@ mod tests {
                 session: RefCell::new(None),
                 frecency: RefCell::new(Vec::new()),
                 fail_save: Cell::new(false),
+                save_error_message: RefCell::new(None),
                 fail_load: Cell::new(false),
                 fail_refresh: Cell::new(false),
                 fail_search: Cell::new(false),
@@ -10669,7 +11619,12 @@ mod tests {
             self.save_attempts.set(self.save_attempts.get() + 1);
             if self.fail_save.get() {
                 self.status.set(Source::Offline);
-                return Err(SourceError::plain("offline save"));
+                let message = self
+                    .save_error_message
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| "offline save".to_owned());
+                return Err(SourceError::plain(message));
             }
             self.status.set(Source::Server);
             let fingerprint = Self::plan_fingerprint(plan);
@@ -11084,6 +12039,12 @@ mod tests {
 
     fn advance_ui(ui: &mut Ui, millis: u64) {
         ui.tick(std::time::Instant::now() + std::time::Duration::from_millis(millis));
+        ui.update();
+    }
+
+    fn open_status(ui: &mut Ui, state: &FolioState) {
+        let dot = state.status_dot.get().expect("the status dot is mounted");
+        click_node(ui, dot);
         ui.update();
     }
 
@@ -13675,12 +14636,176 @@ mod tests {
         state.save_active();
         ui.update();
         assert_eq!(state.status.get_untracked(), Source::Offline);
-        assert_eq!(dot_color(&state), DANGER);
+        assert_eq!(
+            dot_color(&state),
+            MISSING,
+            "an unreachable save is the grey offline dot"
+        );
 
         source.fail_save.set(false);
         state.save_active();
         ui.update();
         assert_eq!(state.status.get_untracked(), Source::Server);
+        assert_eq!(dot_color(&state), HAIRLINE_STRONG);
+    }
+
+    #[test]
+    fn status_dot_shows_saving_retrying_and_error_states() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source.clone(), true, runner.clone());
+        let mut ui = mount(state.clone());
+        assert_eq!(dot_color(&state), HAIRLINE_STRONG);
+
+        let buffer = edit_buffer(&state, "p1", "draft");
+        ui.update();
+        assert_eq!(dot_color(&state), ACCENT, "a dirty draft is saving");
+        state.save_document("p1");
+        ui.update();
+        assert_eq!(dot_color(&state), ACCENT);
+
+        let plan = runner.plans.borrow()[0].clone();
+        runner.push(SaveEvent::PlanRetry {
+            request_id: plan.request_id.clone(),
+            error: SourceError::plain("response lost"),
+        });
+        state.pump_save_events();
+        ui.update();
+        assert_eq!(
+            dot_color(&state),
+            WARNING,
+            "PlanRetry is the retry-waiting state"
+        );
+
+        runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Err(SourceError::plain("HTTP 500: internal error")),
+        });
+        state.pump_save_events();
+        ui.update();
+        assert_eq!(
+            dot_color(&state),
+            DANGER,
+            "a server-side failure needs intervention"
+        );
+        assert!(buffer.dirty.get());
+    }
+
+    #[test]
+    fn status_popover_shows_details_copy_and_closes() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let _buffer = edit_buffer(&state, "p1", "draft");
+        *source.save_error_message.borrow_mut() = Some("HTTP 500: internal error".to_owned());
+        source.fail_save.set(true);
+        state.save_active();
+        state.save_active();
+        ui.update();
+
+        let snapshot = status_snapshot(&state);
+        assert_eq!(snapshot.kind, StatusKind::Error);
+        assert_eq!(snapshot.badge, "応答なし");
+        assert_eq!(snapshot.pending, 1);
+        let problem = snapshot.problem.as_ref().expect("a save problem");
+        assert_eq!(problem.http_status, Some(500));
+        assert_eq!(problem.attempts, 2);
+
+        open_status(&mut ui, &state);
+        assert!(state.status_open.get_untracked());
+        let text = visible_text();
+        assert!(text.contains("接続先 ローカル"), "{text}");
+        assert!(text.contains("応答なし"), "{text}");
+        assert!(!text.contains("接続済み"), "{text}");
+        assert!(text.contains("未回収の保存"), "{text}");
+        assert!(text.contains("1件"), "{text}");
+        assert!(text.contains("サーバーが応答しません"), "{text}");
+        assert!(text.contains("詳細"), "{text}");
+        assert!(!text.contains("HTTP 500 · 2回試行"), "{text}");
+
+        click_text_action(&mut ui, "詳細");
+        assert!(state.status_detail_open.get_untracked());
+        let text = visible_text();
+        assert!(text.contains("HTTP 500 · 2回試行"), "{text}");
+        assert!(text.contains("最終試行"), "{text}");
+        assert!(text.contains("HTTP 500: internal error"), "{text}");
+        let detail = find_text_node("HTTP 500: internal error").expect("the raw error is shown");
+        assert_eq!(
+            with_doc(|document| document.nodes[detail].computed.user_select),
+            UserSelect::Text,
+            "the detail body is selectable"
+        );
+
+        ui.take_requests();
+        let copy = click_icon_button_node(&icons::CONTENT_COPY.ch.to_string());
+        click_node(&mut ui, copy);
+        let copied = ui
+            .take_requests()
+            .into_iter()
+            .find_map(|request| match request {
+                anti_webui::core::platform::PlatformRequest::SetClipboard {
+                    kind: ClipboardKind::Clipboard,
+                    text,
+                } => Some(text),
+                _ => None,
+            })
+            .expect("the diagnostic text is copied");
+        assert!(copied.contains("接続先 ローカル"), "{copied}");
+        assert!(copied.contains("HTTP 500 · 2回試行"), "{copied}");
+        assert!(copied.contains("HTTP 500: internal error"), "{copied}");
+        assert!(state.status_copied.get_untracked());
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(!state.status_open.get_untracked());
+        assert!(!visible_text().contains("未回収の保存"));
+
+        open_status(&mut ui, &state);
+        click_point(&mut ui, PointF::new(640.0, 10.0));
+        assert!(
+            !state.status_open.get_untracked(),
+            "an outside click closes the popover"
+        );
+    }
+
+    #[test]
+    fn status_popover_stops_retries_and_keeps_the_local_draft() {
+        let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = edit_buffer(&state, "p1", "draft");
+        *source.save_error_message.borrow_mut() = Some("HTTP 500: internal error".to_owned());
+        source.fail_save.set(true);
+        state.save_active();
+        ui.update();
+        let attempts = source.save_attempts.get();
+        assert_eq!(attempts, 1);
+
+        open_status(&mut ui, &state);
+        let text = visible_text();
+        assert!(
+            text.contains("再試行を中止（ローカル下書きを保持）"),
+            "{text}"
+        );
+        assert!(text.contains("今すぐ再試行"), "{text}");
+        click_text_action(&mut ui, "再試行を中止（ローカル下書きを保持）");
+        assert!(buffer.retry_stopped.get());
+        assert!(buffer.dirty.get());
+        assert_eq!(buffer.text.get_untracked(), "draft");
+        assert!(buffer.pending_write.borrow().is_none());
+        assert_eq!(source.save_attempts.get(), attempts);
+        advance_ui(&mut ui, 60_000);
+        assert_eq!(
+            source.save_attempts.get(),
+            attempts,
+            "a stopped retry does not fire automatically"
+        );
+
+        source.fail_save.set(false);
+        click_text_action(&mut ui, "今すぐ再試行");
+        assert_eq!(source.save_attempts.get(), attempts + 1);
+        assert!(!buffer.dirty.get());
+        assert_eq!(buffer.save_error.get_untracked(), None);
+        assert!(buffer.save_problem.get_untracked().is_none());
         assert_eq!(dot_color(&state), HAIRLINE_STRONG);
     }
 
@@ -21898,6 +23023,7 @@ mod tests {
         plans: RefCell<Vec<WritePlan>>,
         bases: RefCell<Vec<(String, u64)>>,
         events: RefCell<VecDeque<SaveEvent>>,
+        cancelled: RefCell<Vec<String>>,
         async_mode: bool,
     }
 
@@ -21907,6 +23033,7 @@ mod tests {
                 plans: RefCell::new(Vec::new()),
                 bases: RefCell::new(Vec::new()),
                 events: RefCell::new(VecDeque::new()),
+                cancelled: RefCell::new(Vec::new()),
                 async_mode,
             })
         }
@@ -21923,6 +23050,10 @@ mod tests {
 
         fn submit_basis(&self, id: String, check_id: u64) {
             self.bases.borrow_mut().push((id, check_id));
+        }
+
+        fn cancel_plan(&self, request_id: &str) {
+            self.cancelled.borrow_mut().push(request_id.to_owned());
         }
 
         fn try_take(&self) -> Option<SaveEvent> {

@@ -164,26 +164,28 @@ moteHudRetrying = frame {
     popoverActions {
       retryButton {
         fill[0].color: rgb(85.098%, 75.2941%, 100%),
-        height: 26px,
-        padding-left: 10px,
-        padding-right: 10px,
 
         label {
           fill[0].color: rgb(14.1176%, 10.1961%, 20%),
           contents: "今すぐ再送"
         }
+
+        height: 26px,
+        padding-left: 10px,
+        padding-right: 10px
       }
 
       stopButton {
         fill[0].color: rgb(9.8039%, 8.2353%, 12.549%),
-        height: 26px,
-        padding-left: 10px,
-        padding-right: 10px,
 
         label {
           fill[0].color: rgb(78.8235%, 74.5098%, 85.8824%),
           contents: "再送を中止"
         }
+
+        height: 26px,
+        padding-left: 10px,
+        padding-right: 10px
       }
     }
 
@@ -199,9 +201,12 @@ moteHudRetrying = frame {
       }
     }
 
-    popoverError {
-      summary {
-        contents: "ノードが応答しません"
+    popoverTarget {
+      targetBadge {
+        badgeLabel {
+          fill[0].color: rgb(100%, 81.1765%, 43.9216%),
+          contents: "再試行中"
+        }
       }
     }
 
@@ -215,6 +220,12 @@ moteHudRetrying = frame {
         mark {
           fill[0].color: rgb(100%, 81.1765%, 43.9216%)
         }
+      }
+    }
+
+    popoverError {
+      summary {
+        contents: "ノードが応答しません"
       }
     }
   }
@@ -310,26 +321,28 @@ moteHudError = frame {
     popoverActions {
       retryButton {
         fill[0].color: rgb(85.098%, 75.2941%, 100%),
-        height: 26px,
-        padding-left: 10px,
-        padding-right: 10px,
 
         label {
           fill[0].color: rgb(14.1176%, 10.1961%, 20%),
           contents: "今すぐ再送"
         }
+
+        height: 26px,
+        padding-left: 10px,
+        padding-right: 10px
       }
 
       stopButton {
         fill[0].color: rgb(9.8039%, 8.2353%, 12.549%),
-        height: 26px,
-        padding-left: 10px,
-        padding-right: 10px,
 
         label {
           fill[0].color: rgb(78.8235%, 74.5098%, 85.8824%),
           contents: "再送を中止"
         }
+
+        height: 26px,
+        padding-left: 10px,
+        padding-right: 10px
       }
     }
 
@@ -345,15 +358,12 @@ moteHudError = frame {
       }
     }
 
-    popoverError {
-      detailToggle {
-        detailChevron {
-          contents: iconChevronUp
+    popoverTarget {
+      targetBadge {
+        badgeLabel {
+          fill[0].color: rgb(100%, 81.1765%, 43.9216%),
+          contents: "応答なし"
         }
-      }
-
-      detailBody {
-        display: .visible
       }
     }
 
@@ -367,6 +377,24 @@ moteHudError = frame {
         mark {
           fill[0].color: rgb(100%, 81.1765%, 43.9216%)
         }
+      }
+    }
+
+    popoverError {
+      detailToggle {
+        detailToggleLabel {
+          detailChevron {
+            contents: iconChevronUp
+          }
+        }
+
+        detailToggleCopy {
+          display: .visible
+        }
+      }
+
+      detailBody {
+        display: .visible
       }
     }
   }

@@ -337,8 +337,8 @@ variantAError = frame {
       }
 
       aErrorTargetState = text {
-        fill: colorTokens.colors.text-faint,
-        contents: "接続済み",
+        fill: colorTokens.colors.danger,
+        contents: "応答なし",
         font-size: typeScale.typeScale.caption
       }
     }
@@ -500,21 +500,34 @@ variantBError = frame {
     left: 128px,
     top: 44px,
 
+    popoverTarget {
+      targetBadge {
+        badgeLabel {
+          fill[0].color: colorTokens.colors.danger,
+          contents: "応答なし"
+        }
+      }
+
+      targetText {
+        contents: "接続先 ノード: 自宅"
+      }
+    }
+
     popoverError {
       detailToggle {
-        detailChevron {
-          contents: iconChevronUp
+        detailToggleLabel {
+          detailChevron {
+            contents: iconChevronUp
+          }
+        }
+
+        detailToggleCopy {
+          display: .visible
         }
       }
 
       detailBody {
         display: .visible
-      }
-    }
-
-    popoverTarget {
-      targetText {
-        contents: "接続先 ノード: 自宅"
       }
     }
   }
@@ -666,7 +679,8 @@ variantCError = frame {
 
       cErrorTargetBadge = frame : statusUi.statusBadge {
         badgeLabel {
-          contents: "接続済み"
+          fill[0].color: colorTokens.colors.danger,
+          contents: "応答なし"
         }
       }
     }

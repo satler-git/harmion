@@ -216,6 +216,8 @@ pub(super) fn layer_view(
         if ui.status_open.get() && event.key == Key::Named(NamedKey::Escape) {
             ui.status_open.set(false);
             ui.status_hovered.set(false);
+            ui.status_detail_open.set(false);
+            ui.status_copied.set(false);
             return;
         }
         match &event.key {
