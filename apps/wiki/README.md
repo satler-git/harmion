@@ -25,6 +25,10 @@ cargo build -p harmion-wiki-server -p harmion-wiki-gui -p harmion-wiki-lsp
 WIKI_SOCKET=target/wiki.sock ./target/debug/wiki-gui
 ```
 
+Without `--socket` or `WIKI_SOCKET`, the server and all clients use
+`$XDG_RUNTIME_DIR/harmion/wiki.sock` (falling back to
+`/tmp/harmion-wiki-m0.sock` when `XDG_RUNTIME_DIR` is unset).
+
 Search (`search` RPC and the GUI palette) requires the node backend
 (`serve --node DIR`). The `--data` JSON backend is a local fixture store and
 returns 503 for search, so the GUI does not keep a separate search index.
@@ -68,7 +72,7 @@ the node). What is still missing against a node:
 
 - app-level kind/delete conflict resolution (owner/admin only),
 - bulk `import` (outside the node write allowlist, returns 501),
-- push updates (reads are a startup snapshot; the GUI long-polls `watch`).
+- push updates (reads start from a startup snapshot; subscribe/resume follow changes).
 
 Prefer `wiki-server connect` over this mode for real data. See
 [docs/apps/folio/status.md](../../docs/apps/folio/status.md).
@@ -92,13 +96,17 @@ not `admin.secret`:
 ./target/debug/wiki-server connect --node ./node-a
 # approve the printed connection_id in `harmion tui` (approval inbox) or with
 # `harmion --node ./node-a connect-approve CONNECTION_ID`
-./target/debug/wiki-server serve --node ./node-a --socket target/wiki.sock
+# if this replaces an earlier Wiki registration, add `--replace` to connect-approve
+./target/debug/wiki-server serve --node ./node-a
 ```
 
 Tokens are stored in `<node>/credentials.json` with mode 0600 and refreshed
 before expiry. Add every kind produced by a `!` fence to the write grant, e.g.
-`--write-kind wiki,snippet,ledger,free`. Reads are a startup snapshot; live
-subscription catch-up is still pending.
+`--write-kind wiki,snippet,ledger,free`. Reads start from a startup snapshot;
+subscribe/resume follow node changes.
+
+For a desktop session, install and enable `harmion-wiki@main.service` as
+described in [docs/ops/linux-service.md](../../docs/ops/linux-service.md).
 
 The GUI writes a 0600 cache under the normal `~/.cache/harmion-wiki/`. If the
 server is stopped, it opens that cache and labels the window

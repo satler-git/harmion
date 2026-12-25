@@ -535,3 +535,91 @@ fn socket_attachment_put_get_round_trip_and_large_payload() {
     drop(server);
     let _ = std::fs::remove_dir_all(root);
 }
+
+fn wait_for_socket(server: &Server) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if UnixStream::connect(&server.socket).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "wiki-server did not start listening on {}",
+        server.socket.display()
+    );
+}
+
+#[test]
+fn default_socket_is_inside_the_xdg_runtime_directory() {
+    let root = temp_root();
+    let runtime = root.join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = runtime.join("harmion").join("wiki.sock");
+    let data = root.join("wiki.json");
+    let child = Command::new(env!("CARGO_BIN_EXE_wiki-server"))
+        .arg("serve")
+        .arg("--data")
+        .arg(&data)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env_remove("WIKI_SOCKET")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn wiki-server");
+    let server = Server {
+        child,
+        socket: socket.clone(),
+    };
+    wait_for_socket(&server);
+
+    let dir_mode = std::fs::metadata(runtime.join("harmion"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "socket directory must be owner-only");
+    let socket_mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
+    assert_eq!(socket_mode, 0o600, "socket must be owner-only");
+    let status = server.stop();
+    assert!(status.success(), "wiki-server exited with {status:?}");
+    assert!(
+        !socket.exists(),
+        "socket {} was left behind",
+        socket.display()
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn wiki_socket_environment_overrides_the_xdg_default() {
+    let root = temp_root();
+    let runtime = root.join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.join("override.sock");
+    let data = root.join("wiki.json");
+    let child = Command::new(env!("CARGO_BIN_EXE_wiki-server"))
+        .arg("serve")
+        .arg("--data")
+        .arg(&data)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("WIKI_SOCKET", &socket)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn wiki-server");
+    let server = Server {
+        child,
+        socket: socket.clone(),
+    };
+    wait_for_socket(&server);
+    assert!(
+        !runtime.join("harmion").join("wiki.sock").exists(),
+        "WIKI_SOCKET must win over the XDG default"
+    );
+    let status = server.stop();
+    assert!(status.success(), "wiki-server exited with {status:?}");
+    let _ = std::fs::remove_dir_all(root);
+}

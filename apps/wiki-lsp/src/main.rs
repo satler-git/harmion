@@ -3,7 +3,7 @@
 use std::io::{self, BufReader};
 use std::path::PathBuf;
 
-use harmion_wiki_lsp::{DEFAULT_SOCKET, LspServer};
+use harmion_wiki_lsp::{LspServer, default_socket_path, socket_path_from_env};
 
 fn main() {
     let socket = match parse_args() {
@@ -28,9 +28,7 @@ fn main() {
 }
 
 fn parse_args() -> Result<PathBuf, String> {
-    let mut socket = std::env::var_os("WIKI_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET));
+    let mut socket = socket_path_from_env();
 
     let mut args = std::env::args().skip(1).peekable();
     // Accept `wiki-lsp lsp --stdio` as well as the plugin's direct binary.
@@ -78,6 +76,6 @@ fn print_usage() {
          (used by the Neovim plugin) or the WIKI_SOCKET environment variable.\n\
          Default: {}",
         env!("CARGO_PKG_VERSION"),
-        DEFAULT_SOCKET
+        default_socket_path().display()
     );
 }

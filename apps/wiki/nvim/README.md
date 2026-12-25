@@ -15,6 +15,9 @@ vim.g.wiki_lsp_cmd = { "/path/to/harmion/target/debug/wiki-lsp" }
 
 `wiki-server` and `wiki-lsp` must be running / executable. The LSP is optional;
 if it fails, the plugin keeps editing and saving through JSON-RPC.
+Without `vim.g.wiki_socket`, the plugin uses `WIKI_SOCKET`, then
+`$XDG_RUNTIME_DIR/harmion/wiki.sock` (falling back to
+`/tmp/harmion-wiki-m0.sock` when `XDG_RUNTIME_DIR` is unset).
 
 ## Commands
 

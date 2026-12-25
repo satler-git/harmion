@@ -22,6 +22,7 @@ pub mod text;
 pub mod uri;
 
 pub use engine::LspServer;
+pub use harmion_wiki_core::{default_socket_path, socket_path_from_env};
 pub use server::DEFAULT_SOCKET;
 
 #[cfg(test)]

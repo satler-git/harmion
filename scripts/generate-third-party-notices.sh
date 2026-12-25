@@ -80,6 +80,8 @@ generate_artifact() {
 generate_artifact harmion apps/cli/Cargo.toml
 generate_artifact harmiond apps/daemon/Cargo.toml
 generate_artifact wiki-gui apps/wiki-gui/Cargo.toml
+generate_artifact wiki-server apps/wiki-server/Cargo.toml
+generate_artifact wiki-lsp apps/wiki-lsp/Cargo.toml
 generate_artifact mote apps/mote/Cargo.toml
 generate_artifact mote-hud apps/mote-hud/Cargo.toml
 generate_artifact notes-import apps/notes-import/Cargo.toml

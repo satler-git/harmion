@@ -1,0 +1,25 @@
+[Unit]
+Description=Harmion Wiki server (%i)
+Wants=harmion@%i.service
+After=harmion@%i.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart="%h/.local/bin/wiki-server" serve --node "%h/.local/share/harmion/%i"
+# The default socket is $XDG_RUNTIME_DIR/harmion/wiki.sock. Pin the user
+# runtime directory for the service so it matches desktop clients.
+Environment=XDG_RUNTIME_DIR=%t
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=wiki-server-%i
+
+[Install]
+WantedBy=default.target

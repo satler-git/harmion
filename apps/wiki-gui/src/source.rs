@@ -23,8 +23,6 @@ use crate::subscribe_worker::{
 use crate::write::{WritePlan, WriteReceipt, WriteStatus};
 use harmion_wiki_core::normalize_body;
 
-pub(crate) const DEFAULT_SOCKET: &str = "/tmp/harmion-wiki-m0.sock";
-
 /// One Content attribute in the wire shape shared with the node App API.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub(crate) struct Attribute {
@@ -420,7 +418,9 @@ pub(crate) fn summary_kind(summary: &Summary) -> String {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn socket_path() -> String {
-    std::env::var("WIKI_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET.to_owned())
+    harmion_wiki_core::socket_path_from_env()
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {

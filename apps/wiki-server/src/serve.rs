@@ -35,6 +35,7 @@ pub(super) fn serve(
     }
     .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
     let status = state.status();
+    ensure_socket_parent(path)?;
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_socket() => {
             fs::remove_file(path)?;
@@ -117,6 +118,22 @@ pub(super) fn serve(
     provider_loop::shutdown(provider_stop, provider_threads);
     eprintln!("wiki-server stopped");
     Ok(())
+}
+
+/// A fresh node may not have created `$XDG_RUNTIME_DIR/harmion` yet; the
+/// wiki server owns its socket directory and keeps it owner-only.
+fn ensure_socket_parent(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() || parent.is_dir() {
+        return Ok(());
+    }
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
 }
 
 /// Join request handlers, but only for a bounded time: a handler in the middle

@@ -422,6 +422,25 @@
             '';
           };
 
+          wiki-server = mkHarmion {
+            pname = "wiki-server";
+            package = "harmion-wiki-server";
+            bins = [ "wiki-server" ];
+            extraInstall = ''
+              install -Dm644 ${./deploy/systemd}/harmion-wiki@.service $out/share/systemd/user/harmion-wiki@.service
+              install -Dm644 ${./licenses/wiki-server}/THIRD-PARTY-NOTICES.txt $out/share/licenses/wiki-server/THIRD-PARTY-NOTICES.txt
+            '';
+          };
+
+          wiki-lsp = mkHarmion {
+            pname = "wiki-lsp";
+            package = "harmion-wiki-lsp";
+            bins = [ "wiki-lsp" ];
+            extraInstall = ''
+              install -Dm644 ${./licenses/wiki-lsp}/THIRD-PARTY-NOTICES.txt $out/share/licenses/wiki-lsp/THIRD-PARTY-NOTICES.txt
+            '';
+          };
+
           harmion-update = pkgs.writeShellScriptBin "harmion-update" (
             builtins.readFile ./scripts/harmion-update
           );
@@ -435,6 +454,8 @@
             mote-hud
             notes-import
             folio-desktop
+            wiki-server
+            wiki-lsp
             ;
 
           default = pkgs.buildEnv {
@@ -447,6 +468,8 @@
               harmion-update
               notes-import
               folio-desktop
+              wiki-server
+              wiki-lsp
             ];
           };
 

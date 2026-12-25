@@ -11,7 +11,7 @@ Harmion は、アプリから独立した個人データ基盤です。データ
 | Harmion node | Android 10+。ノード本体・管理UI・接続承認 | Obtainium / GitHub Releases |
 | Mote | Android 10+。Capture アプリ | Obtainium / GitHub Releases |
 | Folio | Android 10+。Wiki の閲覧と編集（0.0.x は開発中） | Obtainium / GitHub Releases |
-| native | Linux。`harmiond`、`harmion` CLI/TUI、`mote` CLI、`mote-hud`、`folio-desktop` | flake / `harmion-update` |
+| native | Linux。`harmiond`、`harmion` CLI/TUI、`mote` CLI、`mote-hud`、`folio-desktop`、`wiki-server`、`wiki-lsp` | flake / `harmion-update` |
 | Worker | Cloudflare Workers + Durable Objects。任意の中継 | [`deploy/cloudflare`](deploy/cloudflare/README.md) |
 
 ## Android（Obtainium）
@@ -64,7 +64,7 @@ clone から初めて入れる場合:
 
 版を固定する場合は `--version v0.2.0` のようにタグを渡す。
 
-`~/.local/bin` に symlink し、`~/.local/share/harmion/profiles/<tag>` を GC root として保持します。`mote-hud` と `folio-desktop` の desktop ファイルとアイコンも `~/.local/share/applications` と `~/.local/share/icons/hicolor/scalable/apps` に自動配置します。dotfiles や home-manager は介しません。`--systemd` で unit を配置し、`--restart` で `harmion@main.service` を再起動できます。
+`~/.local/bin` に symlink し、`~/.local/share/harmion/profiles/<tag>` を GC root として保持します。`mote-hud` と `folio-desktop` の desktop ファイルとアイコンも `~/.local/share/applications` と `~/.local/share/icons/hicolor/scalable/apps` に自動配置します。dotfiles や home-manager は介しません。`--systemd` で unit（`harmion@` / `harmion-wiki@` / backup）を配置し、`--restart` で `harmion@main.service` と `harmion-wiki@main.service` を再起動できます。`wiki-server` のソケット既定値は `$XDG_RUNTIME_DIR/harmion/wiki.sock`（`XDG_RUNTIME_DIR` 未設定時は `/tmp/harmion-wiki-m0.sock`）です。
 
 作業ツリーから入れる場合は `--from-local .` を使う。git checkoutでは**git管理下のファイルだけ**をビルドし、`target/` などのignored artifactはNix storeへコピーしない。未コミット・untrackedの変更は本番入力にしない。
 
@@ -72,7 +72,7 @@ flake から直接ビルドする場合:
 
 ```sh
 nix build .#default
-nix build .#harmiond .#harmion .#mote .#mote-hud .#folio-desktop
+nix build .#harmiond .#harmion .#mote .#mote-hud .#folio-desktop .#wiki-server .#wiki-lsp
 ```
 
 日常運用は[Linuxユーザーサービスと日常運用](docs/ops/linux-service.md)、複数ノードの起動は[native 複数ノード同期](docs/ops/native-quickstart.md)を参照してください。

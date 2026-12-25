@@ -47,7 +47,11 @@ use error::{
 };
 use store::{FenceSelection, State};
 
-const SOCKET_DEFAULT: &str = "/tmp/harmion-wiki-m0.sock";
+/// Explicit `--socket` wins; otherwise `WIKI_SOCKET` and the shared XDG
+/// runtime path decide the endpoint.
+fn default_socket() -> PathBuf {
+    harmion_wiki_core::socket_path_from_env()
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "wiki-server", about = "Wiki local-first JSON-RPC server")]
@@ -60,7 +64,7 @@ struct Cli {
 enum Command {
     /// Serve the Unix-socket JSON-RPC endpoint.
     Serve {
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
         /// Persist all Contents to this JSON file (atomic, mode 0600).
         /// Omit for an in-memory server seeded with fixtures.
@@ -122,22 +126,22 @@ enum Command {
         poll_secs: u64,
     },
     List {
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     Open {
         id: String,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     Workspace {
         id: String,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     Search {
         query: String,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     Save {
@@ -147,23 +151,23 @@ enum Command {
         /// Convert loose `!` fences into snippets and canonical host fences.
         #[arg(long)]
         auto_convert: bool,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     Status {
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     Conflicts {
         id: String,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     Transclude {
         id: String,
         #[arg(long, default_value_t = 1)]
         depth: u32,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     Export {
@@ -171,12 +175,12 @@ enum Command {
         dir: Option<PathBuf>,
         #[arg(long)]
         raw: bool,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     Import {
         dir: PathBuf,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     /// Create a page; the body is read from stdin.
@@ -187,7 +191,7 @@ enum Command {
         tags: Vec<String>,
         #[arg(long, value_delimiter = ',')]
         aliases: Vec<String>,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     /// Create a snippet; the body is read from stdin.
@@ -200,7 +204,7 @@ enum Command {
         language: Option<String>,
         #[arg(long, value_delimiter = ',')]
         kinds: Vec<String>,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     /// Convert one loose `!` fenced block into a snippet + canonical host body.
@@ -215,7 +219,7 @@ enum Command {
         end: Option<u64>,
         #[arg(long)]
         title: Option<String>,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     #[command(name = "update_meta")]
@@ -229,20 +233,20 @@ enum Command {
         tags: Vec<String>,
         #[arg(long, value_delimiter = ',')]
         aliases: Vec<String>,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     Delete {
         id: String,
         #[arg(long)]
         rev: Option<u64>,
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     /// Remove CAS originals that no Content references. Never runs automatically.
     #[command(name = "attachment_gc")]
     AttachmentGc {
-        #[arg(long, default_value = SOCKET_DEFAULT)]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
 }

@@ -13,7 +13,14 @@ local function server_cmd()
 end
 
 local function socket()
-  return vim.g.wiki_socket or vim.env.WIKI_SOCKET or "/tmp/harmion-wiki-m0.sock"
+  if vim.g.wiki_socket or vim.env.WIKI_SOCKET then
+    return vim.g.wiki_socket or vim.env.WIKI_SOCKET
+  end
+  local runtime = vim.env.XDG_RUNTIME_DIR
+  if runtime and runtime ~= "" then
+    return runtime .. "/harmion/wiki.sock"
+  end
+  return "/tmp/harmion-wiki-m0.sock"
 end
 
 local function run(args, stdin)

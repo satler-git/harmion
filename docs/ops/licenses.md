@@ -16,6 +16,8 @@
 | `mote-hud` | `apps/mote-hud/Cargo.toml` | Nix の `share/licenses/mote-hud/` |
 | `notes-import` | `apps/notes-import/Cargo.toml` | Nix の `share/licenses/notes-import/` |
 | `folio-desktop`（`wiki-gui`。デスクトップ） | `apps/wiki-gui/Cargo.toml` | バイナリに埋め込み、`folio-desktop --licenses` / `wiki-gui --licenses` で表示。Nix では `share/licenses/folio-desktop/` にも配置 |
+| `wiki-server` | `apps/wiki-server/Cargo.toml` | Nix の `share/licenses/wiki-server/` |
+| `wiki-lsp` | `apps/wiki-lsp/Cargo.toml` | Nix の `share/licenses/wiki-lsp/` |
 | Harmion node APK | Gradle 依存 + Android ネイティブ Rust | このアプリについて → ライセンス |
 | Mote APK | Gradle 依存 + Android ネイティブ Rust | 設定 → Mote について → ライセンス |
 
@@ -46,6 +48,8 @@ about-component.hbs               # Android ネイティブの連結用
 licenses/harmion/THIRD-PARTY-NOTICES.txt
 licenses/harmiond/THIRD-PARTY-NOTICES.txt
 licenses/wiki-gui/THIRD-PARTY-NOTICES.txt
+licenses/wiki-server/THIRD-PARTY-NOTICES.txt
+licenses/wiki-lsp/THIRD-PARTY-NOTICES.txt
 licenses/mote/THIRD-PARTY-NOTICES.txt
 licenses/mote-hud/THIRD-PARTY-NOTICES.txt
 licenses/notes-import/THIRD-PARTY-NOTICES.txt

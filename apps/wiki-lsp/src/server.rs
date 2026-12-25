@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 
 use crate::uri::is_content_id;
 
-pub const DEFAULT_SOCKET: &str = "/tmp/harmion-wiki-m0.sock";
+/// Fallback used when `XDG_RUNTIME_DIR` is unavailable. The actual default is
+/// [`harmion_wiki_core::default_socket_path`].
+pub const DEFAULT_SOCKET: &str = harmion_wiki_core::FALLBACK_SOCKET;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]

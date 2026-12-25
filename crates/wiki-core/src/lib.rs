@@ -18,6 +18,7 @@ mod list_controls;
 mod outline_edit;
 mod properties;
 mod search;
+mod socket;
 mod table;
 mod template;
 
@@ -33,6 +34,7 @@ pub use list_controls::*;
 pub use outline_edit::*;
 pub use properties::*;
 pub use search::*;
+pub use socket::*;
 pub use table::*;
 pub use template::*;
 

@@ -32,8 +32,8 @@ Options:
   --rollback        Switch back to the previous profile
   --list            List installed profiles
   --prune           Remove profiles other than current and previous
-  --systemd         Install harmion@.service and run daemon-reload
-  --restart         Restart harmion@<instance> after installing
+  --systemd         Install harmion@, harmion-wiki@ and backup units, then run daemon-reload
+  --restart         Restart harmion@<instance> and harmion-wiki@<instance> after installing
   --dry-run         Print what would be done
   -h, --help        Show this help
 EOF
@@ -220,7 +220,7 @@ if ((dry_run == 0)); then
     pointer "$profile" "$state/current"
     # harmion-admin was removed from the native profile; keep it in this list
     # solely so updating removes an old dangling ~/.local/bin/harmion-admin symlink.
-    for name in harmiond harmion mote mote-hud folio-desktop wiki-gui harmion-update notes-import harmion-admin; do
+    for name in harmiond harmion mote mote-hud folio-desktop wiki-gui wiki-server wiki-lsp harmion-update notes-import harmion-admin; do
         target="$state/current/bin/$name"
         if [[ ! -e "$target" ]]; then
             if [[ -L "$bin/$name" ]]; then
@@ -272,8 +272,9 @@ if ((with_systemd)); then
     mkdir -p "$unit_dir"
     if ((dry_run == 0)); then
         install -m 644 "$unit" "$unit_dir/harmion@.service"
-        # The backup units ship with harmiond; install them when present.
-        for name in harmion-backup@.service harmion-backup@.timer; do
+        # The backup units ship with harmiond and the Wiki unit with wiki-server;
+        # install them when present.
+        for name in harmion-backup@.service harmion-backup@.timer harmion-wiki@.service; do
             extra="$state/current/share/systemd/user/$name"
             if [[ -f "$extra" ]]; then
                 install -m 644 "$extra" "$unit_dir/$name"
@@ -288,8 +289,13 @@ fi
 if ((restart)); then
     if ((dry_run == 0)); then
         systemctl --user restart "harmion@$instance.service"
+        if systemctl --user cat "harmion-wiki@$instance.service" >/dev/null 2>&1; then
+            systemctl --user restart "harmion-wiki@$instance.service"
+        else
+            log "harmion-wiki@$instance.service is not installed; skipped restart"
+        fi
     else
-        log "would restart harmion@$instance.service"
+        log "would restart harmion@$instance.service and harmion-wiki@$instance.service"
     fi
 fi
 

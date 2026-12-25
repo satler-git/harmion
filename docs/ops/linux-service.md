@@ -1,11 +1,12 @@
 # Linux: user service と日常運用
 
-状態: 手順 / 対象: Linux native（harmiond）のユーザーサービスとバックアップ
-最終更新: 2026-12-19
-正となる実装: [deploy/systemd/harmion@.service](../../deploy/systemd/harmion@.service)、[deploy/backup/harmion-backup.sh](../../deploy/backup/harmion-backup.sh)
+状態: 手順 / 対象: Linux native（harmiond / wiki-server）のユーザーサービスとバックアップ
+最終更新: 2026-12-26
+正となる実装: [deploy/systemd/harmion@.service](../../deploy/systemd/harmion@.service)、[deploy/systemd/harmion-wiki@.service](../../deploy/systemd/harmion-wiki@.service)、[deploy/backup/harmion-backup.sh](../../deploy/backup/harmion-backup.sh)
 
 Linux の systemd **ユーザー**サービス用の任意の導入手順。リポジトリの
-[unit template](../../deploy/systemd/harmion@.service) を使う。以下の導入・停止・起動コマンドは
+[harmion@.service](../../deploy/systemd/harmion@.service) と
+[harmion-wiki@.service](../../deploy/systemd/harmion-wiki@.service) を使う。以下の導入・停止・起動コマンドは
 **所有者が内容を確認して自分で実行する手順**であり、ビルドや検証スクリプトは実行しない。
 root、システム全体のサービス、独自ログイン基盤は必要ない。
 
@@ -13,8 +14,9 @@ root、システム全体のサービス、独自ログイン基盤は必要な�
 
 - 実行ファイル: `~/.local/bin/harmiond`、`harmion`（管理TUI/CLIを含む）
 - unit: `~/.config/systemd/user/harmion@.service`
+- Wiki 用 unit: `~/.config/systemd/user/harmion-wiki@.service`
 - instance `main` のノード: `~/.local/share/harmion/main`
-- サービス名: `harmion@main.service`
+- サービス名: `harmion@main.service`、`harmion-wiki@main.service`
 
 instance は `main` や `work` のような単純な英数字・ハイフン・アンダースコアの名前にする。
 `/`、`.`、`..` や任意のパスを instance に渡さない。この template は systemd の `%h`
@@ -104,6 +106,43 @@ systemctl --user is-enabled harmion@main.service
 
 linger を有効にしない場合、ログアウト後にサービスが停止することを正常な挙動として扱う。
 Linux/Android 端末が常時稼働することを複製の成立条件にしない。
+
+## Wiki server（Folio Desktop）
+
+Folio Desktop、Neovim、`wiki-lsp` は `wiki-server` の Unix ソケット JSON-RPC に接続する。
+`wiki-server serve --node` はノードの DB を直接読まず、`<node>/credentials.json` の
+アプリ資格情報でローカル App API（HTTP over UDS）を使う。読み書き・購読・Provider の
+attach はすべて通常のアプリ grant で行い、管理ソケットは使わない。
+
+- unit template: [harmion-wiki@.service](../../deploy/systemd/harmion-wiki@.service)
+- サービス名: `harmion-wiki@main.service`
+- 起動順: `Wants=harmion@%i.service` / `After=harmion@%i.service`
+- 再起動: `Restart=on-failure`（5秒後、60秒に3回で打ち切り）
+- ソケット既定値: `$XDG_RUNTIME_DIR/harmion/wiki.sock`
+  （`XDG_RUNTIME_DIR` 未設定時は `/tmp/harmion-wiki-m0.sock`）。`WIKI_SOCKET` で明示上書きできる
+- 実行例: `wiki-server serve --node "$HOME/.local/share/harmion/main"`
+
+`harmion-update --systemd` でほかの unit と一緒に配置され、`harmion-update --restart` で
+`harmion@main.service` と `harmion-wiki@main.service` を再起動する。初回は所有者が有効化する。
+
+```sh
+# 初回、または refresh が失効したときの接続認可
+wiki-server connect --node "$HOME/.local/share/harmion/main"
+# 別 terminal で所有者が承認する。既存 Provider を置き換える再接続では --replace を付ける。
+harmion --node "$HOME/.local/share/harmion/main" connect-list
+harmion --node "$HOME/.local/share/harmion/main" connect-approve CONNECTION_ID --replace
+
+systemctl --user daemon-reload
+systemctl --user enable --now harmion-wiki@main.service
+systemctl --user status harmion-wiki@main.service
+journalctl --user -u harmion-wiki@main.service -n 100 --no-pager
+```
+
+`connect-approve` は所有者の R2 操作なので、署名できる所有者鍵（ssh-agent など）と端末確認が必要。
+`credentials.json` はノードディレクトリに 0600 で保存され、access token は期限前に自動更新される。
+`harmion-wiki@main.service` を有効にすると `Wants=` により `harmion@main.service` も起動対象になる。
+ログアウト後に止めない場合は `loginctl enable-linger "$USER"` も必要。
+`wiki-server status` は既定のソケットに接続してバックエンドを確認できる。
 
 ## 暗号化したオフサイトバックアップ
 

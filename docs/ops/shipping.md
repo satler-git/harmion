@@ -1,6 +1,6 @@
 # Harmion の出荷（CI/CD）設計
 
-> 2026-12-25 更新: 管理 Web アプリ (`harmion-admin` / `apps/admin/ui`)、ブラウザ OAuth、管理用 loopback TLS/CA は削除した。現行の native 構成は `harmiond` / `harmion` CLI・TUI / `mote` / `mote-hud` / `folio-desktop` / `notes-import` で、npm ビルドは不要。
+> 2026-12-26 更新: 管理 Web アプリ (`harmion-admin` / `apps/admin/ui`)、ブラウザ OAuth、管理用 loopback TLS/CA は削除した。現行の native 構成は `harmiond` / `harmion` CLI・TUI / `mote` / `mote-hud` / `folio-desktop` / `wiki-server` / `wiki-lsp` / `notes-import` で、npm ビルドは不要。
 
 状態: 設計（実装済み）/ 対象: このリポジトリ全体 / 最終更新: 2026-12-19
 正となる実装: [.github/workflows](../../.github/workflows)、[scripts/](../../scripts)、[android/release-apps.toml](../../android/release-apps.toml)
@@ -24,7 +24,7 @@
 
 | 対象 | 今の作り | 出荷方法 | 状態 |
 |---|---|---|---|
-| native（`harmiond` / `harmion` / `mote` / `mote-hud` / `folio-desktop` / `harmion-update` / `notes-import`） | Cargo workspace | flake の `packages` と `harmion-update` | 実装済み |
+| native（`harmiond` / `harmion` / `mote` / `mote-hud` / `folio-desktop` / `wiki-server` / `wiki-lsp` / `harmion-update` / `notes-import`） | Cargo workspace | flake の `packages` と `harmion-update` | 実装済み |
 | Android node app | Gradle + JNI cdylib | [release-apps.toml](../../android/release-apps.toml) → タグで Release | 実装済み |
 | Android mote | Gradle app | 同じ。版は `version.properties` が正 | 実装済み |
 | Android folio | Gradle app | 同じ。版は `version.properties` が正 | 実装済み |
@@ -68,7 +68,7 @@
 
 | レーン | 対象 | タグ | 版の正 | 配布先 |
 |---|---|---|---|---|
-| native | `harmiond`, `harmion`, `mote`, `mote-hud`, `folio-desktop`, `harmion-update`, `notes-import`, desktop entries, systemd unit, backup script | `vX.Y.Z` | `[workspace.package].version` | `nix build .#default` + `harmion-update`（`~/.local/bin` と desktop エントリの symlink） |
+| native | `harmiond`, `harmion`, `mote`, `mote-hud`, `folio-desktop`, `wiki-server`, `wiki-lsp`, `harmion-update`, `notes-import`, desktop entries, systemd units, backup script | `vX.Y.Z` | `[workspace.package].version` | `nix build .#default` + `harmion-update`（`~/.local/bin` と desktop エントリの symlink） |
 | worker | `harmion-worker` wasm + `deploy/cloudflare` | `vX.Y.Z`（native と同じタグ。deploy は承認制） | 同上（workspace version） | Cloudflare（初期は prod のみ） |
 | Android node | `android/app` | `node-vX.Y.Z` | `android/app/version.properties` | GitHub Release APK（Obtainium） |
 | Android mote | `android/mote` | `mote-vX.Y.Z` | `android/mote/version.properties` | GitHub Release APK（Obtainium） |
@@ -226,28 +226,28 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 
 - `nix build .#harmiond` などの純粋ビルドを正とする。
 - flake に `packages.<system>` を追加する。中身は `rustPlatform.buildRustPackage`（fenix の stable を `makeRustPlatform` で使う）で、`cargoLock.lockFile = ./Cargo.lock`、`cargoBuildFlags = [ "-p" ... ]`。
-- native package は `mkHarmion` で `cargoBuildFlags = [ "--package" <crate> ]` を指定して作る（`harmiond` / `harmion` / `mote` / `mote-hud` / `folio-desktop` / `notes-import`）。Node/npm に依存する build script は無い。
+- native package は `mkHarmion` で `cargoBuildFlags = [ "--package" <crate> ]` を指定して作る（`harmiond` / `harmion` / `mote` / `mote-hud` / `folio-desktop` / `wiki-server` / `wiki-lsp` / `notes-import`）。Node/npm に依存する build script は無い。
 - `folio-desktop` は `WIKI_SANS_FONT` / `WIKI_SANS_SEMIBOLD_FONT` / `WIKI_MONO_FONT` をビルド時に設定する。フォントは `include_bytes!` されるので実行時依存にはならない。パッケージは `wiki-gui` を `folio-desktop` としてインストールし、互換のため `wiki-gui` も残す。
 - `wiki-gui` の `anti-webui` は git 依存（rev 固定）。`cargoLock` で解決できるが、ビルドに `git` とネットワークが要る。Nix の sandbox で問題になるなら `fetchgit` を明示する。
 - version は `[workspace.package] version` に集約し、各 crate は `version.workspace = true` にする（現状は各 crate に `0.1.0` が散っている）。`--version` の出力がタグと一致することを release CI で確認する。
 
 **成果物**
 
-- `harmion` / `harmiond` / `mote` / `mote-hud` / `folio-desktop` / `harmion-update` / `notes-import` のバイナリ
+- `harmion` / `harmiond` / `mote` / `mote-hud` / `folio-desktop` / `wiki-server` / `wiki-lsp` / `harmion-update` / `notes-import` のバイナリ
 - `mote-hud` / `folio-desktop` の `.desktop` とアイコン（`share/applications` / `share/icons/hicolor/scalable/apps`）
-- `deploy/systemd/*.service`、`deploy/backup/harmion-backup.sh`
+- `deploy/systemd/*.service`（`harmion@` / `harmion-wiki@` / `harmion-backup@`）、`deploy/backup/harmion-backup.sh`
 - これらを 1 つの `harmion` package（`bin/` + `share/harmion/`）にまとめると取り回しが楽。個別 package も残す。
 
 **配布**
 
 - `nix build .#default` の成果物を `harmion-update` が `~/.local/bin` に、desktop ファイルとアイコンを `~/.local/share/applications` / `~/.local/share/icons/hicolor/scalable/apps` に symlink する。GitHub Release の native バイナリは作らない。
-- `nix build .#harmiond` / `.#harmion` / `.#mote` / `.#mote-hud` / `.#folio-desktop` / `.#notes-import` を個別にも使える。
+- `nix build .#harmiond` / `.#harmion` / `.#mote` / `.#mote-hud` / `.#folio-desktop` / `.#wiki-server` / `.#wiki-lsp` / `.#notes-import` を個別にも使える。
 - Release 用の静的バイナリが必要になったら、そのときだけ `harmion-static`（musl）を追加する。今は作らない。
 - native のタグは GitHub のタグ（`vX.Y.Z`）と Cachix のビルドキャッシュで表現する。native の attestation は実装していない（配布が flake のみのため）。Android の APK の attestation も未実装。
 
 **systemd**
 
-- unit は `default` package の `share/systemd/user/` に入れる。`harmion-update --systemd` で `~/.config/systemd/user/` に置き、`--restart` のときだけサービスを再起動する。
+- unit は `default` package の `share/systemd/user/` に入れる。`harmion-update --systemd` で `~/.config/systemd/user/` に置き、`--restart` のときだけ `harmion@<instance>` と `harmion-wiki@<instance>` を再起動する。
 - dotfiles / home-manager の module は作らない。
 
 ### 6.2 Android
@@ -413,7 +413,7 @@ echo "::add-mask::$password"
 ```nix
 # harmion/flake.nix（将来）
 packages.<system> = {
-  default = ...;          # harmiond + harmion + mote + mote-hud + folio-desktop + notes-import + harmion-update の buildEnv
+  default = ...;          # harmiond + harmion + mote + mote-hud + folio-desktop + wiki-server + wiki-lsp + notes-import + harmion-update の buildEnv
   harmion = ...;          # CLI
   harmiond = ...;         # daemon
   folio-desktop = ...;    # Folio Desktop（wiki-gui。anti-webui の git 依存があるので別 package）
@@ -427,7 +427,7 @@ checks.<system> = { ... };
 ```
 
 - `packages` は **純粋**に保つ（secret を読まない）。
-- `default` は `harmiond` / `harmion` / `mote` / `mote-hud` / `folio-desktop` / `notes-import` / `harmion-update` と systemd unit・desktop ファイルをまとめた `buildEnv`。`harmion-update` はこれを 1 回の `nix build` で取る。
+- `default` は `harmiond` / `harmion` / `mote` / `mote-hud` / `folio-desktop` / `wiki-server` / `wiki-lsp` / `notes-import` / `harmion-update` と systemd unit・desktop ファイルをまとめた `buildEnv`。`harmion-update` はこれを 1 回の `nix build` で取る。
 - `harmion-static` は今は作らない。非 Nix 環境向けの配布が必要になったら追加する。
 
 ### 8.2 インストールは dotfiles を介さない
@@ -446,7 +446,7 @@ checks.<system> = { ... };
 - `profiles/<tag>` は `nix build --out-link` の後、`nix-store --add-root` で GC root として登録する。out-link を `mv` すると auto root が切れるため。
 - `current` を付け替えるだけで version が変わる。旧 profile を残せば `--rollback` できる。
 - 初回は既存の `~/.local/bin/harmion*`（実ファイル）を `~/.local/share/harmion/pre-install/` に退避してから symlink に置き換える。
-- systemd unit は `harmion-update --systemd` で `~/.config/systemd/user/` に置く。`--restart` のときだけサービスを再起動する。
+- systemd unit は `harmion-update --systemd` で `~/.config/systemd/user/` に置く。`--restart` のときだけ `harmion@<instance>` と `harmion-wiki@<instance>` を再起動する。
 
 ### 8.3 なぜ musl を使わないか
 
