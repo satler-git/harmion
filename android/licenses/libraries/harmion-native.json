@@ -1,6 +1,6 @@
 {
   "uniqueId": "dev.satler.harmion:native",
-  "artifactVersion": "0.3.0",
+  "artifactVersion": "0.4.0",
   "name": "Harmion native",
   "licenses": [
     "harmion-native"
