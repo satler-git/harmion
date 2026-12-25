@@ -1456,7 +1456,8 @@ fn decorate_rows(
 
     // Block syntax: headings, lists, quotes and code fences.
     let mut table_at = vec![None; line_count];
-    let mut code_at = vec![None; line_count];
+    let mut code_header_at = vec![None; line_count];
+    let mut code_footer_at = vec![None; line_count];
     let mut embed_at = vec![None; line_count];
     if let Some(document) = &document {
         for (index, block) in document.blocks.iter().enumerate() {
@@ -1666,28 +1667,70 @@ fn decorate_rows(
                     }
                 }
                 BlockKind::Code(code) => {
-                    for look in looks.iter_mut().skip(first).take(last - first + 1) {
-                        look.style = Some(Rc::new(
-                            Style::default()
-                                .bg(CODE_BG)
-                                .text_color(TEXT)
-                                .text_size(TYPE_CODE_EDITOR)
-                                .font_family(mono)
-                                .px(10.0_f32),
-                        ));
-                    }
-                    let caret_inside = (first..=last).contains(&caret_line);
-                    let selection_touches =
-                        selection.start < block.end && block.start < selection.end;
-                    let preview = code.closed && !caret_inside && !selection_touches;
-                    if !preview {
-                        // While the fence is being edited, colour its body
-                        // through LineLook; a closed block away from the caret
-                        // is a Row::Block preview and colours itself.
-                        apply_syntax_marks(cx, &mut looks, first + 1, &code.text, &code.language);
-                    }
-                    if preview {
-                        code_at[first] = Some(index);
+                    let touched = |line: usize| -> bool {
+                        let range = cx.line(line);
+                        line == caret_line
+                            || (selection.start < range.end && range.start < selection.end)
+                    };
+                    if code.closed && last > first {
+                        // The body is always editable source. It keeps the
+                        // preview's frame, line numbers and metrics, so moving
+                        // the caret into the fence never changes the layout.
+                        let body_start = first + 1;
+                        let body_count = last.saturating_sub(body_start);
+                        let number_width = code_number_width(body_count);
+                        let line_metrics = ListMetrics::body(mono, TYPE_DETAIL, LINE_CODE);
+                        let mono_owned = mono.to_owned();
+                        for (offset, line) in (body_start..last).enumerate() {
+                            if line >= line_count {
+                                break;
+                            }
+                            let look = &mut looks[line];
+                            look.style = Some(Rc::new(code_body_line_style(mono, number_width)));
+                            let number = offset + 1;
+                            let key = hash_of(&format!(
+                                "code-line-number {line} {number} {number_width}"
+                            ));
+                            let mono_for_line = mono_owned.clone();
+                            look.replace.push((
+                                0..0,
+                                Some(Widget::new(key, move || {
+                                    code_line_number_view(
+                                        number,
+                                        number_width,
+                                        line_metrics,
+                                        &mono_for_line,
+                                    )
+                                })),
+                            ));
+                        }
+                        apply_syntax_marks(cx, &mut looks, body_start, &code.text, &code.language);
+                        // The opening and closing fence lines stay editable at
+                        // the caret. Away from the caret they are the preview
+                        // header and footer, at exactly the same height.
+                        if touched(first) {
+                            looks[first].style = Some(Rc::new(code_header_line_style(mono)));
+                        } else {
+                            code_header_at[first] = Some(index);
+                        }
+                        if touched(last) {
+                            looks[last].style = Some(Rc::new(code_footer_line_style(mono)));
+                        } else {
+                            code_footer_at[last] = Some(index);
+                        }
+                    } else {
+                        // An unclosed fence stays plain editable source; it has
+                        // no header or closing line to frame.
+                        for look in looks.iter_mut().skip(first).take(last - first + 1) {
+                            look.style = Some(Rc::new(
+                                Style::default()
+                                    .bg(CODE_BG)
+                                    .text_color(TEXT)
+                                    .text_size(TYPE_CODE_EDITOR)
+                                    .font_family(mono)
+                                    .px(10.0_f32),
+                            ));
+                        }
                     }
                 }
                 BlockKind::Embed(embed) => {
@@ -1807,7 +1850,7 @@ fn decorate_rows(
                 widget,
             });
             line += covered;
-        } else if let Some(index) = code_at[line] {
+        } else if let Some(index) = code_header_at[line] {
             let block = &document
                 .as_ref()
                 .expect("code block requires a document")
@@ -1815,14 +1858,25 @@ fn decorate_rows(
             let BlockKind::Code(code) = &block.kind else {
                 unreachable!();
             };
-            let covered = (block.end_line - block.start_line + 1).min(line_count - line);
-            let widget = code_block_widget(block.start, code.clone(), mono, None);
+            let widget = code_header_widget(block.start, code.clone(), mono);
             rows.push(Row::Block {
-                lines: covered,
-                style: Some(Rc::new(Style::default().py(6.0_f32))),
+                lines: 1,
+                style: None,
                 widget,
             });
-            line += covered;
+            line += 1;
+        } else if let Some(index) = code_footer_at[line] {
+            let block = &document
+                .as_ref()
+                .expect("code block requires a document")
+                .blocks[index];
+            let widget = code_footer_widget(block.start);
+            rows.push(Row::Block {
+                lines: 1,
+                style: None,
+                widget,
+            });
+            line += 1;
         } else if let Some(index) = embed_at[line] {
             let block = &document.as_ref().expect("embed requires a document").blocks[index];
             let BlockKind::Embed(embed) = &block.kind else {
@@ -1967,109 +2021,173 @@ fn code_line_view(
         .line_height(LineHeight::Relative(LINE_CODE))
 }
 
-fn code_block_widget(
-    start: usize,
-    code: CodeBlock,
+/// Code fence geometry. The preview and editable forms share these numbers so
+/// entering or leaving the fence never changes any row's height or inset.
+const CODE_BLOCK_PAD_X: f32 = 16.0;
+const CODE_BLOCK_HEADER_HEIGHT: f32 = 36.0;
+const CODE_BLOCK_HEADER_GAP: f32 = 6.0;
+const CODE_BLOCK_LINE_GAP: f32 = 3.0;
+const CODE_BLOCK_NUMBER_GAP: f32 = 14.0;
+const CODE_BLOCK_FOOTER_HEIGHT: f32 = 12.0;
+const CODE_BLOCK_FOOTER_GAP: f32 = 5.0;
+
+fn code_number_width(lines: usize) -> f32 {
+    let digits = lines.max(1).to_string().len();
+    (digits as f32 * 7.5_f32).max(12.0_f32)
+}
+
+fn code_body_line_style(mono: &str, number_width: f32) -> Style {
+    Style::default()
+        .bg(CODE_BG)
+        .font_family(mono)
+        .text_size(TYPE_DETAIL)
+        .line_height(LineHeight::Relative(LINE_CODE))
+        .text_color(TEXT)
+        .pl(CODE_BLOCK_PAD_X + number_width + CODE_BLOCK_NUMBER_GAP)
+        .pr(CODE_BLOCK_PAD_X)
+        .pb(CODE_BLOCK_LINE_GAP)
+}
+
+fn code_header_line_style(mono: &str) -> Style {
+    Style::default()
+        .bg(CODE_BG)
+        .rounded_t(BLOCK_RADIUS)
+        .font_family(mono)
+        .text_size(TYPE_LABEL)
+        .text_color(TEXT_FAINT)
+        .h(CODE_BLOCK_HEADER_HEIGHT)
+        .mt(CODE_BLOCK_HEADER_GAP)
+        .pl(CODE_BLOCK_PAD_X)
+        .pr(6.0_f32)
+        .flex()
+        .items_center()
+}
+
+fn code_footer_line_style(mono: &str) -> Style {
+    Style::default()
+        .bg(CODE_BG)
+        .rounded_b(BLOCK_RADIUS)
+        .font_family(mono)
+        .text_size(TYPE_LABEL)
+        .text_color(TEXT_FAINT)
+        .h(CODE_BLOCK_FOOTER_HEIGHT)
+        .mb(CODE_BLOCK_FOOTER_GAP)
+        .pl(CODE_BLOCK_PAD_X)
+        .pr(6.0_f32)
+        .flex()
+        .items_center()
+}
+
+/// The line number of an editable code line. It is a zero-width inline box in
+/// the left gutter, like the list markers, so it never shifts the code text.
+fn code_line_number_view(
+    number: usize,
+    number_width: f32,
+    metrics: ListMetrics,
     mono: &str,
-    breakout: Option<Signal<f32>>,
-) -> Widget {
-    let key = hash_of(&format!("code {start}"));
-    let mono = mono.to_owned();
-    Widget::new(key, move || {
-        let line_layout = code_lines_with_offsets(&code.text);
-        let digits = line_layout.len().max(1).to_string().len();
-        let number_width = (digits as f32 * 7.5_f32).max(12.0_f32);
-        let language = if code.language.trim().is_empty() {
-            "text".to_owned()
-        } else {
-            code.language.clone()
-        };
-        let highlight_language = language.clone();
-        let body = code.text.clone();
-        let mut rows = breakout_padding(
-            div().flex().flex_col().w_full().pb(14.0_f32).gap(3.0_f32),
-            breakout,
-            16.0_f32,
-            16.0_f32,
-        );
-        for (index, (line_offset, line)) in line_layout.iter().enumerate() {
-            let line_text = line.clone();
-            let line_offset = *line_offset;
-            let language_for_line = highlight_language.clone();
-            let body_for_line = code.text.clone();
-            let mono_for_line = mono.clone();
-            let line_view = dyn_view(move || {
-                let colors = syntax::highlight(&language_for_line, &body_for_line);
-                code_line_view(&line_text, line_offset, &colors, &mono_for_line)
-            });
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .items_center()
-                    .gap(14.0_f32)
-                    .child(
-                        text((index + 1).to_string())
-                            .font_family(mono.as_str())
-                            .text_size(TYPE_CAPTION)
-                            .line_height(LineHeight::Relative(LINE_CODE))
-                            .text_color(TEXT_FAINT)
-                            .text_align(TextAlign::Right)
-                            .w(number_width),
-                    )
-                    .child(line_view),
-            );
-        }
-        let copy_button = move || {
-            let body = body.clone();
+) -> View {
+    div()
+        .relative()
+        .w(0.0_f32)
+        .h(metrics.line_height)
+        .mb(-metrics.descent())
+        .select_none()
+        .child(
             div()
-                .size(HIT_TARGET)
+                .absolute()
+                .left(-(number_width + CODE_BLOCK_NUMBER_GAP))
+                .top(0.0_f32)
+                .w(number_width)
+                .h(metrics.line_height)
                 .flex()
                 .items_center()
-                .justify_center()
-                .rounded(RADIUS_ICON)
-                .cursor(CursorIcon::Pointer)
-                .hover(|style| style.bg(SURFACE_RAISED))
-                .access(|access| access.label("コードをコピー"))
-                .on_click(move |event| {
-                    event.stop_propagation();
-                    set_clipboard(ClipboardKind::Clipboard, body.clone());
-                })
-                .child(icon(icons::CONTENT_COPY, 14.0_f32))
-        };
-        breakout_root(
-            div()
-                .flex()
-                .flex_col()
-                .rounded(BLOCK_RADIUS)
-                .bg(CODE_BG)
-                .overflow_clip(),
-            breakout,
+                .justify_end()
+                .child(
+                    text(number.to_string())
+                        .font_family(mono)
+                        .text_size(TYPE_CAPTION)
+                        .line_height(LineHeight::Relative(LINE_CODE))
+                        .text_color(TEXT_FAINT),
+                ),
         )
-        .child(
-            breakout_padding(
+        .into_view()
+}
+
+fn code_header_widget(start: usize, code: CodeBlock, mono: &str) -> Widget {
+    let language = if code.language.trim().is_empty() {
+        "text".to_owned()
+    } else {
+        code.language.clone()
+    };
+    let body = code.text.clone();
+    let key = hash_of(&format!(
+        "code-header {start} {language:?} {}",
+        hash_of(&body)
+    ));
+    let mono = mono.to_owned();
+    Widget::new(key, move || {
+        let body = body.clone();
+        let language = language.clone();
+        let mono = mono.clone();
+        let copy_button = div()
+            .size(HIT_TARGET)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(RADIUS_ICON)
+            .cursor(CursorIcon::Pointer)
+            .hover(|style| style.bg(SURFACE_RAISED))
+            .access(|access| access.label("コードをコピー"))
+            .on_click(move |event| {
+                event.stop_propagation();
+                set_clipboard(ClipboardKind::Clipboard, body.clone());
+            })
+            .child(icon(icons::CONTENT_COPY, 14.0_f32));
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(div().w_full().h(CODE_BLOCK_HEADER_GAP))
+            .child(
                 div()
+                    .w_full()
+                    .h(CODE_BLOCK_HEADER_HEIGHT)
                     .flex()
                     .flex_row()
-                    .w_full()
-                    .h(36.0_f32)
                     .items_center()
-                    .justify_between(),
-                breakout,
-                16.0_f32,
-                6.0_f32,
+                    .justify_between()
+                    .bg(CODE_BG)
+                    .rounded_t(BLOCK_RADIUS)
+                    .pl(CODE_BLOCK_PAD_X)
+                    .pr(6.0_f32)
+                    .child(
+                        text(language)
+                            .font_family(mono.as_str())
+                            .text_size(TYPE_LABEL)
+                            .text_color(TEXT_FAINT),
+                    )
+                    .child(copy_button),
             )
+            .into_view()
+    })
+}
+
+fn code_footer_widget(start: usize) -> Widget {
+    let key = hash_of(&format!("code-footer {start}"));
+    Widget::new(key, move || {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
             .child(
-                text(language)
-                    .font_family(mono.as_str())
-                    .text_size(TYPE_LABEL)
-                    .text_color(TEXT_FAINT),
+                div()
+                    .w_full()
+                    .h(CODE_BLOCK_FOOTER_HEIGHT)
+                    .bg(CODE_BG)
+                    .rounded_b(BLOCK_RADIUS),
             )
-            .child(copy_button()),
-        )
-        .child(rows)
-        .into_view()
+            .child(div().w_full().h(CODE_BLOCK_FOOTER_GAP))
+            .into_view()
     })
 }
 
@@ -5912,7 +6030,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_code_block_away_from_caret_renders_as_one_block_with_chrome() {
+    fn closed_code_block_away_from_caret_keeps_its_chrome_and_line_numbers() {
         let proof = Proof::new();
         let source = "intro\n\n```rust\nfn main() {}\nlet x = 1;\n```\n\nafter\n";
         proof.source.set(source.to_owned());
@@ -5922,20 +6040,18 @@ mod tests {
         ui.update();
 
         let rows = displayed_rows(&proof);
-        assert_eq!(rows[2], "<block>", "the closed code fence is one block row");
-        assert!(
-            !rows
-                .iter()
-                .any(|row| row.contains("```") || row == "fn main() {}" || row == "let x = 1;"),
-            "the source lines are not rows: {rows:?}"
-        );
+        assert_eq!(rows[2], "<block>", "the opening fence is the header row");
+        assert_eq!(rows[3], "fn main() {}");
+        assert_eq!(rows[4], "let x = 1;");
+        assert_eq!(rows[5], "<block>", "the closing fence is the footer row");
 
         let texts = text_nodes(&proof);
-        assert!(texts.iter().any(|text| text == "rust"), "{texts:?}");
-        assert!(texts.iter().any(|text| text == "1"), "{texts:?}");
-        assert!(texts.iter().any(|text| text == "2"), "{texts:?}");
-        assert!(texts.iter().any(|text| text == "fn main() {}"), "{texts:?}");
-        assert!(texts.iter().any(|text| text == "let x = 1;"), "{texts:?}");
+        let trimmed: Vec<&str> = texts.iter().map(|text| text.trim_end()).collect();
+        assert!(trimmed.contains(&"rust"), "{texts:?}");
+        assert!(trimmed.contains(&"1"), "{texts:?}");
+        assert!(trimmed.contains(&"2"), "{texts:?}");
+        assert!(trimmed.contains(&"fn main() {}"), "{texts:?}");
+        assert!(trimmed.contains(&"let x = 1;"), "{texts:?}");
         assert!(!texts.iter().any(|text| text.contains("```")), "{texts:?}");
         assert_eq!(
             text_font_family(&proof, "fn main() {}"),
@@ -5945,7 +6061,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_collapsed_code_block_reveals_editable_source_lines() {
+    fn clicking_the_code_fence_header_and_footer_reveals_their_source_lines() {
         let proof = Proof::new();
         let source = "intro\n\n```rust\nfn main() {}\nlet x = 1;\n```\n\nafter\n";
         proof.source.set(source.to_owned());
@@ -5961,19 +6077,34 @@ mod tests {
         assert_eq!(
             selection(&proof),
             (start, start),
-            "clicking a block places the caret at its start"
+            "clicking the header places the caret on the opening fence"
         );
 
         let rows = displayed_rows(&proof);
         assert_eq!(rows[2], "```rust");
         assert_eq!(rows[3], "fn main() {}");
         assert_eq!(rows[4], "let x = 1;");
-        assert_eq!(rows[5], "```");
+        assert_eq!(
+            rows[5], "<block>",
+            "the closing fence stays the footer until it is clicked"
+        );
         assert_eq!(
             text_font_family(&proof, "let x = 1;"),
             Some(crate::fonts().1.clone()),
             "editable code lines use the mono font"
         );
+
+        let footer = row_rect(&proof, 5);
+        click(&mut ui, at(footer, 0.5, 0.5), 10);
+        let close = source.rfind("```").unwrap();
+        assert_eq!(
+            selection(&proof),
+            (close, close),
+            "clicking the footer places the caret on the closing fence"
+        );
+        let rows = displayed_rows(&proof);
+        assert_eq!(rows[2], "<block>");
+        assert_eq!(rows[5], "```");
 
         let end = source.find("let x = 1;").unwrap() + "let x = 1;".len();
         proof.editor.select(end, end);
@@ -5990,7 +6121,111 @@ mod tests {
         assert_eq!(
             displayed_rows(&proof)[2],
             "<block>",
-            "leaving the block collapses it again"
+            "leaving the opening fence turns it back into the header"
+        );
+        assert_eq!(displayed_rows(&proof)[5], "<block>");
+    }
+
+    #[test]
+    fn code_fence_caret_motion_keeps_frame_line_numbers_and_geometry() {
+        let proof = Proof::new();
+        let source = "intro\n\n```rust\nfn main() {}\nlet x = 1;\n```\n\nafter\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let rows_before = displayed_rows(&proof);
+        let rects_before = (
+            row_rect(&proof, 2),
+            row_rect(&proof, 3),
+            row_rect(&proof, 4),
+            row_rect(&proof, 5),
+        );
+        let text_before = (line_text_rect(&proof, 3), line_text_rect(&proof, 4));
+        let after_block_before = row_rect(&proof, 6);
+        let number_before = find_text_node(&proof, "1").expect("line number 1");
+        let number_rect_before = with_doc(|d| d.window_rect(number_before).expect("laid out"));
+        assert!(
+            find_text_node(&proof, "rust").is_some(),
+            "the header keeps its language label"
+        );
+        assert!(
+            find_text_node(&proof, &icons::CONTENT_COPY.ch.to_string()).is_some(),
+            "the header keeps its copy control"
+        );
+
+        let body = source.find("let x = 1;").unwrap() + 3;
+        proof.editor.select(body, body);
+        ui.update();
+        assert_eq!(
+            displayed_rows(&proof),
+            rows_before,
+            "the caret inside the body keeps every row"
+        );
+        assert_eq!(
+            rects_before,
+            (
+                row_rect(&proof, 2),
+                row_rect(&proof, 3),
+                row_rect(&proof, 4),
+                row_rect(&proof, 5),
+            ),
+            "entering the code body does not move or resize the block"
+        );
+        assert_eq!(
+            text_before,
+            (line_text_rect(&proof, 3), line_text_rect(&proof, 4),),
+            "the code text stays at the same x and y"
+        );
+        let number_after = find_text_node(&proof, "1").expect("line number 1");
+        assert_eq!(
+            number_rect_before,
+            with_doc(|d| d.window_rect(number_after).expect("laid out")),
+            "line numbers stay aligned while editing"
+        );
+        assert!(
+            find_text_node(&proof, "rust").is_some(),
+            "the header survives while editing the body"
+        );
+        assert!(find_text_node(&proof, "2").is_some());
+
+        // The raw opening and closing fence lines remain editable, at the same
+        // header/footer heights as the frames they replace.
+        let open = source.find("```rust").unwrap();
+        proof.editor.select(open + 1, open + 1);
+        ui.update();
+        assert_eq!(displayed_rows(&proof)[2], "```rust");
+        assert_eq!(
+            row_rect(&proof, 3),
+            rects_before.1,
+            "editing the opening fence does not move the code below it"
+        );
+        assert_eq!(
+            row_rect(&proof, 5),
+            rects_before.3,
+            "the footer keeps its place while the opening fence is edited"
+        );
+
+        let close = source.rfind("```").unwrap();
+        proof.editor.select(close + 1, close + 1);
+        ui.update();
+        assert_eq!(displayed_rows(&proof)[5], "```");
+        assert_eq!(
+            row_rect(&proof, 6),
+            after_block_before,
+            "editing the closing fence keeps the following line in place"
+        );
+        assert_eq!(row_rect(&proof, 3), rects_before.1);
+
+        proof.editor.select(0, 0);
+        ui.update();
+        assert_eq!(displayed_rows(&proof), rows_before);
+        assert_eq!(
+            row_rect(&proof, 5),
+            rects_before.3,
+            "leaving the fence restores the same geometry"
         );
     }
 

@@ -18874,14 +18874,12 @@ mod tests {
             assert_eq!(rect.width, 800, "{name} stays within the 800px column");
         }
         let code_text = find("fn x() {}").expect("the code line is drawn");
-        let code_line = with_doc(|document| {
-            let parent = document.nodes[code_text].parent.expect("the code row");
-            document.window_rect(parent).expect("laid out")
-        });
+        let code_text_rect =
+            with_doc(|document| document.window_rect(code_text).expect("laid out"));
         assert_eq!(
-            code_line.x,
-            column_left + 16,
-            "the code line stays on the column left padding"
+            code_text_rect.x,
+            column_left + 16 + 12 + 14,
+            "the code text sits after the block padding and the line-number gutter"
         );
         let cell_padding = with_doc(|document| document.nodes[cell].computed.padding_left);
         assert_eq!(
@@ -18910,14 +18908,12 @@ mod tests {
             "the code block keeps the 800px column width"
         );
         let code_text = find("fn x() {}").expect("the code line is drawn");
-        let code_line = with_doc(|document| {
-            let parent = document.nodes[code_text].parent.expect("the code row");
-            document.window_rect(parent).expect("laid out")
-        });
+        let code_text_rect =
+            with_doc(|document| document.window_rect(code_text).expect("laid out"));
         assert_eq!(
-            code_line.x,
-            column_left + 16,
-            "the code line still lines up with the column at a narrow width"
+            code_text_rect.x,
+            column_left + 16 + 12 + 14,
+            "the code text still lines up with the column at a narrow width"
         );
     }
 
