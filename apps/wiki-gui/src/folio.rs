@@ -6141,6 +6141,7 @@ fn palette_highlight(
 pub(crate) fn layout(state: &FolioState) -> Div {
     let (sans, _mono) = super::fonts();
     let key_state = state.clone();
+    let mouse_state = state.clone();
     let close_state = state.clone();
     on_close_request(move |request| {
         // Flush this window's dirty documents and discard only its ViewState.
@@ -6173,6 +6174,19 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .text_color(TEXT)
         .font_family(sans.as_str())
         .on_key_down(move |event| handle_key(&key_state, event))
+        // Mouse side buttons use the same navigation history as Alt+Left/Right
+        // (X11/Wayland report BTN_SIDE and BTN_EXTRA as Other(0x113/0x114)).
+        .on_aux_click(move |event| match event.button {
+            Some(PointerButton::Other(0x113)) => {
+                event.stop_propagation();
+                mouse_state.back();
+            }
+            Some(PointerButton::Other(0x114)) => {
+                event.stop_propagation();
+                mouse_state.forward();
+            }
+            _ => {}
+        })
         .child(top_bar(state))
         .child(body_area(state))
         .child(dyn_view({
@@ -11369,6 +11383,19 @@ mod tests {
             position: point,
             modifiers: Modifiers::default(),
         });
+        ui.update();
+    }
+
+    fn click_other_button(ui: &mut Ui, point: PointF, button: PointerButton) {
+        for pressed in [true, false] {
+            ui.handle_event(WindowEvent::PointerButton {
+                position: point,
+                button,
+                pressed,
+                modifiers: Modifiers::default(),
+                time: if pressed { 0 } else { 5 },
+            });
+        }
         ui.update();
     }
 
@@ -23673,5 +23700,90 @@ mod tests {
         );
         assert!(p3.dirty.get(), "a failed flush keeps the edit and the tab");
         source.fail_save.set(false);
+    }
+
+    #[test]
+    fn alt_and_mouse_history_shortcuts_work_from_editors_and_title_inputs() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source, true);
+        state.open("p2", "Two", "page", false);
+        let mut ui = mount(state.clone());
+        let p2 = buffer_of(&state, "p2");
+        p2.host.focus();
+        p2.editor.select(0, 0);
+        ui.update();
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+
+        press_named(
+            &mut ui,
+            NamedKey::ArrowLeft,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(
+            state.active_id().as_deref(),
+            Some("p2"),
+            "Ctrl+Left stays a text motion instead of navigating history"
+        );
+        press_named(
+            &mut ui,
+            NamedKey::ArrowLeft,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+        press_named(
+            &mut ui,
+            NamedKey::ArrowRight,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+
+        let title = find_edit_node("Two").expect("title input");
+        with_doc(|document| document.pending_focus = Some(Some(title)));
+        ui.update();
+        press_named(
+            &mut ui,
+            NamedKey::ArrowLeft,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(
+            state.active_id().as_deref(),
+            Some("p1"),
+            "Alt+Left works while the title input owns the keyboard"
+        );
+        press_named(
+            &mut ui,
+            NamedKey::ArrowRight,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+
+        let point = PointF::new(600.0, 400.0);
+        click_other_button(&mut ui, point, PointerButton::Other(0x113));
+        assert_eq!(
+            state.active_id().as_deref(),
+            Some("p1"),
+            "the back side button uses the same history"
+        );
+        click_other_button(&mut ui, point, PointerButton::Other(0x114));
+        assert_eq!(
+            state.active_id().as_deref(),
+            Some("p2"),
+            "the forward side button uses the same history"
+        );
     }
 }
