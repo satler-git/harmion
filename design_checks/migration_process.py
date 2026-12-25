@@ -218,7 +218,7 @@ def main():
             body_file.write_text("migration fixture body\n")
             request_file = private / "create.req"
             created = run(
-                [CLI, "--node", node, "create", body_file, request_file, "note"], env=env
+                [CLI, "--node", node, "content", "create", body_file, request_file, "note"], env=env
             )
             content_id = created["content_id"]
             assert len(content_id) == 64
@@ -226,7 +226,7 @@ def main():
             # Disable enforcement only for setup, create an approved OAuth app,
             # then restore enforcement so migration preserves enforce=true.
             rc, out = pty_confirm(
-                [CLI, "--node", node, "--owner-key", primary, "owner-enforce", "false"], env=env
+                [CLI, "--node", node, "--owner-key", primary, "owner", "enforce", "false"], env=env
             )
             assert rc == 0, out
             sock = json.loads((node / "connection.json").read_text())["socket"]
@@ -241,7 +241,7 @@ def main():
             assert status == 200, started
             connection_id = started["connection_id"]
             request_secret = started["request_secret"]
-            run([CLI, "--node", node, "connect-approve", connection_id], env=env)
+            run([CLI, "--node", node, "connect", "approve", connection_id], env=env)
             status_req = json.dumps(
                 {"connection_id": connection_id, "request_secret": request_secret}
             ).encode()
@@ -261,7 +261,7 @@ def main():
             assert status == 200 and tokens["token_type"] == "Bearer", tokens
             ordinary_access_token = tokens["access_token"]
             rc, out = pty_confirm(
-                [CLI, "--node", node, "--owner-key", primary, "owner-enforce", "true"], env=env
+                [CLI, "--node", node, "--owner-key", primary, "owner", "enforce", "true"], env=env
             )
             assert rc == 0, out
             daemon.stop()
@@ -349,10 +349,10 @@ def main():
             assert legacy == (1, None, None, 0, 0, 0, 0), legacy
             assert len(ordinary) == 1 and ordinary[0][1] == 0, ordinary
 
-            status = run([CLI, "--node", node, "owner-status"], env=env)
+            status = run([CLI, "--node", node, "owner", "status"], env=env)
             assert status["enforce"] is True and status["audit_valid"] is True, status
             assert len(status["credentials"]) == 1, status
-            got = run([CLI, "--node", node, "get", content_id], env=env)
+            got = run([CLI, "--node", node, "content", "get", content_id], env=env)
             assert got["content"]["body"] == "migration fixture body\n", got
             # The retired admin credential no longer authenticates; the ordinary
             # connected app's OAuth token still reads the preserved Content.
@@ -363,17 +363,17 @@ def main():
             )
             assert status == 200 and body["content"]["body"] == "migration fixture body\n", (status, body)
             rc, out = pty_confirm(
-                [CLI, "--node", node, "--owner-key", wrong, "owner-enforce", "false"], env=env
+                [CLI, "--node", node, "--owner-key", wrong, "owner", "enforce", "false"], env=env
             )
             assert rc != 0 and ("OwnerAssertionInvalid" in out or "owner_assertion_invalid" in out), out
-            assert run([CLI, "--node", node, "owner-status"], env=env)["enforce"] is True
+            assert run([CLI, "--node", node, "owner", "status"], env=env)["enforce"] is True
             daemon.stop()
 
             # Restarting the migrated node is idempotent.
             daemon.start()
             assert counts(node) == after
             assert not (node / "admin.secret").exists()
-            assert run([CLI, "--node", node, "owner-status"], env=env)["enforce"] is True
+            assert run([CLI, "--node", node, "owner", "status"], env=env)["enforce"] is True
             assert (node / "oauth-identity.json").exists()
         finally:
             daemon.stop()

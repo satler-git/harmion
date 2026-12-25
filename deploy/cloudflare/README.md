@@ -156,7 +156,7 @@ Generate the manifest from an active cluster instead of composing it by hand.
 On the native founder, approve the Worker's `registration-code` first, then:
 
 ```sh
-harmion --node /path/to/node provision-manifest worker-registration.json \
+harmion --node /path/to/node peer provision-manifest worker-registration.json \
   --out manifest.json
 ```
 
@@ -221,7 +221,7 @@ GitHub Actions deploys with a scoped Cloudflare API token stored in the
   backed up separately (see `docs/ops/linux-service.md`); DO time-travel restore has
   not been tested.
 - Monitoring: `/state` for liveness, `/ready` for configuration/provisioning,
-  Cloudflare logs/metrics for 5xx/429, and native `sync-status` for staleness.
+  Cloudflare logs/metrics for 5xx/429, and native `sync status` for staleness.
   The admin API has no rate limiter of its own; protect it with Access/WAF if
   exposed beyond the owner.
 - Cost: Durable Object SQL storage, requests and outbound fetch egress. Free-plan

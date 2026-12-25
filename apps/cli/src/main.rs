@@ -2,7 +2,10 @@ mod cli;
 mod tui;
 
 use clap::Parser;
-use cli::{Cli, Command as CliCommand, NodeCommand};
+use cli::{
+    AppCommand, Cli, Command as CliCommand, ConnectCommand, ContentCommand, InterpreterCommand,
+    MergeCommand, NodeCommand, OwnerCommand, PeerCommand, SyncCommand,
+};
 use domain::{Change, ContentId, Field, UpdateId, Value};
 use harmion_client::{
     Client, ManagementClient, OwnerSigner, ProtectedDir, SshSigner,
@@ -302,7 +305,7 @@ impl OwnerCli {
 
     fn configured_signer(&self, path: &Path) -> Result<SshSigner> {
         if self.fingerprints.is_empty() {
-            return Err("no active owner credentials are known; run `harmion owner-status`".into());
+            return Err("no active owner credentials are known; run `harmion owner status`".into());
         }
         let fingerprint = harmion_client::ssh_key_file_fingerprint(path).ok_or_else(|| {
             format!(
@@ -323,7 +326,7 @@ impl OwnerCli {
 
     fn signer(&self) -> Result<SshSigner> {
         if self.fingerprints.is_empty() {
-            return Err("no active owner credentials are known; run `harmion owner-status`".into());
+            return Err("no active owner credentials are known; run `harmion owner status`".into());
         }
         if let Some(path) = &self.configured_key {
             return self.configured_signer(path);
@@ -433,12 +436,7 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
     // Validate app-only commands before contacting the management plane, so a
     // missing token or `--ssh` is reported directly instead of as a connection
     // error.
-    let app = if matches!(
-        &cli.command,
-        CliCommand::InterpreterRegister { .. }
-            | CliCommand::InterpreterCall { .. }
-            | CliCommand::InterpreterCancel { .. }
-    ) {
+    let app = if cli.command.is_app_only() {
         Some(app_client(cli, directory)?)
     } else {
         None
@@ -453,350 +451,380 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
         }
     };
     let owner = OwnerCli::new(&management, cli.owner_key.as_deref()).await?;
-    let command = cli.command.operation();
+    let operation = cli.command.operation();
     match &cli.command {
-        CliCommand::Join { path } | CliCommand::JoinRecovery { path } => {
-            let body = read(path, MAX_RECORD_BYTES)?;
-            let summary = file_approval_summary(command, path, &body);
-            let registration = owner
-                .call(&management, command, &body, None, &summary)
-                .await?;
-            if let Some(directory) = directory
-                && cli.ssh.is_none()
-            {
-                let bytes = serde_json::to_vec(&registration)?;
-                ProtectedDir::open(directory)?.replace("peer.json", &bytes)?;
-            }
-            Ok(registration)
-        }
-        CliCommand::Node { .. } => unreachable!("node list is handled before opening a node"),
         CliCommand::Licenses => unreachable!("licenses is handled before opening a node"),
-        CliCommand::Identity | CliCommand::Capabilities | CliCommand::Members => {
-            Ok(management.call(command, &[]).await?)
-        }
-        CliCommand::Permissions => Ok(management.call("permissions", &[]).await?),
-        CliCommand::SyncStatus { update } => {
-            let body = match update {
-                Some(id) => unhex::<32>(id)?.to_vec(),
-                None => Vec::new(),
-            };
-            Ok(management.call("sync-status", &body).await?)
-        }
-        CliCommand::Export { path } => Ok(owner.export(&management, path).await?),
-        CliCommand::Get { id } | CliCommand::Conflicts { id } | CliCommand::Inspect { id } => {
-            Ok(management.call(command, &unhex::<32>(id)?).await?)
-        }
-        CliCommand::Sync { id } => Ok(management.call("sync", &unhex::<32>(id)?).await?),
-        CliCommand::Retire { id }
-        | CliCommand::DismissRetirement { id }
-        | CliCommand::ConfirmRetirement { id } => {
-            let id = unhex::<32>(id)?;
-            owner
-                .call(
-                    &management,
-                    command,
-                    &id,
-                    Some(id),
-                    &format!("{command}: ノード/証明 {}", hex(&id)),
-                )
-                .await
-        }
-        CliCommand::Approve { path }
-        | CliCommand::ChangeGrants { path }
-        | CliCommand::TrustRecoveryPeer { path } => {
-            let body = read(path, MAX_RECORD_BYTES)?;
-            let summary = file_approval_summary(command, path, &body);
-            owner
-                .call(&management, command, &body, None, &summary)
-                .await
-        }
-        CliCommand::InterpreterList => Ok(management.call("interpreter-list", &[]).await?),
-        CliCommand::ConnectList => Ok(management.call("connect-list", &[]).await?),
-        CliCommand::ConnectApprove { id, deny, replace } => {
-            let body = serde_json::to_vec(&ConnectionApproval {
-                connection_id: id.to_string(),
-                allow: !deny,
-                replace: *replace,
-                expires_at: None,
-            })?;
-            owner
-                .call(
-                    &management,
-                    "connect-approve",
-                    &body,
-                    None,
-                    &format!(
-                        "接続要求 {} を{}",
-                        one_line(id),
-                        if *deny { "拒否" } else { "承認" }
-                    ),
-                )
-                .await
-        }
-        CliCommand::InterpreterDescribe { id } => Ok(management
-            .call("interpreter-describe", &unhex::<32>(id)?)
-            .await?),
-        CliCommand::InterpreterRegister { path } => {
-            let registration = interpreter::decode_registration(&read(
-                path,
-                interpreter::MAX_REGISTRATION_BYTES,
-            )?)?;
-            let app = app
-                .as_ref()
-                .ok_or("interpreter app command is missing its app client")?;
-            Ok(app.interpreter_register(&registration).await?)
-        }
-        CliCommand::InterpreterApprove { id, replace } => {
-            let provider = ProviderId(unhex(id)?);
-            let body = serde_json::to_vec(&serde_json::json!({
-                "provider_id": provider,
-                "replace": *replace,
-            }))?;
-            owner
-                .call(
-                    &management,
-                    "interpreter-approve",
-                    &body,
-                    Some(provider.0),
-                    &format!("Interpreter Provider {id} を承認"),
-                )
-                .await
-        }
-        CliCommand::InterpreterCall { request } => {
-            let request = interpreter::decode_call_request(&read(
-                request,
-                interpreter::MAX_CALL_REQUEST_BYTES,
-            )?)?;
-            let app = app
-                .as_ref()
-                .ok_or("interpreter app command is missing its app client")?;
-            Ok(app.interpreter_call(&request).await?)
-        }
-        CliCommand::InterpreterCancel { id } => {
-            let app = app
-                .as_ref()
-                .ok_or("interpreter app command is missing its app client")?;
-            Ok(app.interpreter_cancel(InvocationId(unhex(id)?)).await?)
-        }
-        CliCommand::ProvisionManifest { peer, out } => {
-            let body = peer_registration(peer)?;
-            let summary = file_approval_summary(command, peer, &body);
-            let manifest = owner
-                .call(&management, command, &body, None, &summary)
-                .await?;
-            match out {
-                Some(path) => {
-                    let mut text = serde_json::to_string_pretty(&manifest)?;
-                    text.push('\n');
-                    write_output(path, text.as_bytes())?;
-                    Ok(serde_json::json!({"written":path}))
+        CliCommand::Node { command } => match command {
+            NodeCommand::List => unreachable!("node list is handled before opening a node"),
+            NodeCommand::Identity | NodeCommand::Capabilities | NodeCommand::Permissions => {
+                Ok(management.call(operation, &[]).await?)
+            }
+        },
+        CliCommand::Owner { command } => match command {
+            OwnerCommand::Status => Ok(management.owner_status().await?),
+            OwnerCommand::Enroll { key, label } => {
+                let public_key = String::from_utf8(read(key, 16 * 1024)?)?;
+                let summary = owner_enroll_summary(key, &public_key, label);
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "public_key": public_key,
+                    "label": label,
+                }))?;
+                owner
+                    .call(&management, operation, &body, None, &summary)
+                    .await
+            }
+            OwnerCommand::Revoke { credential } => {
+                let credential = unhex::<32>(credential)?;
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "credential": hex(&credential),
+                }))?;
+                let summary = owner_revoke_summary(&credential);
+                owner
+                    .call(&management, operation, &body, Some(credential), &summary)
+                    .await
+            }
+            OwnerCommand::Recover {
+                recovery_code_file,
+                key,
+                label,
+            } => {
+                let code = String::from_utf8(read_owner_only_file(recovery_code_file, 128)?)?;
+                let code = code.trim();
+                if code.is_empty() {
+                    return Err("recovery code file is empty".into());
                 }
-                None => Ok(manifest),
+                let public_key = String::from_utf8(read(key, 16 * 1024)?)?;
+                let summary = owner_recover_summary(key, &public_key, label);
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "recovery_code": code,
+                    "public_key": public_key,
+                    "label": label,
+                }))?;
+                confirm(&summary)?;
+                Ok(management.call(operation, &body).await?)
+            }
+            OwnerCommand::Enforce { enable } => {
+                let body = serde_json::to_vec(&serde_json::json!({"enforce": enable}))?;
+                owner
+                    .call(
+                        &management,
+                        operation,
+                        &body,
+                        None,
+                        &format!(
+                            "所有者enforcementを{}",
+                            if *enable { "有効" } else { "無効" }
+                        ),
+                    )
+                    .await
+            }
+            OwnerCommand::RotateRecovery => {
+                let summary = "回復コードを再発行し、旧コードを失効させる";
+                owner.call(&management, operation, &[], None, summary).await
+            }
+        },
+        CliCommand::Peer { command } => match command {
+            PeerCommand::List => Ok(management.call(operation, &[]).await?),
+            PeerCommand::Join { path } | PeerCommand::JoinRecovery { path } => {
+                let body = read(path, MAX_RECORD_BYTES)?;
+                let summary = file_approval_summary(operation, path, &body);
+                let registration = owner
+                    .call(&management, operation, &body, None, &summary)
+                    .await?;
+                if let Some(directory) = directory
+                    && cli.ssh.is_none()
+                {
+                    let bytes = serde_json::to_vec(&registration)?;
+                    ProtectedDir::open(directory)?.replace("peer.json", &bytes)?;
+                }
+                Ok(registration)
+            }
+            PeerCommand::Approve { path } | PeerCommand::TrustRecoveryPeer { path } => {
+                let body = read(path, MAX_RECORD_BYTES)?;
+                let summary = file_approval_summary(operation, path, &body);
+                owner
+                    .call(&management, operation, &body, None, &summary)
+                    .await
+            }
+            PeerCommand::ProvisionManifest { peer, out } => {
+                let body = peer_registration(peer)?;
+                let summary = file_approval_summary(operation, peer, &body);
+                let manifest = owner
+                    .call(&management, operation, &body, None, &summary)
+                    .await?;
+                match out {
+                    Some(path) => {
+                        let mut text = serde_json::to_string_pretty(&manifest)?;
+                        text.push('\n');
+                        write_output(path, text.as_bytes())?;
+                        Ok(serde_json::json!({"written":path}))
+                    }
+                    None => Ok(manifest),
+                }
+            }
+            PeerCommand::Retire { id }
+            | PeerCommand::DismissRetirement { id }
+            | PeerCommand::ConfirmRetirement { id } => {
+                let id = unhex::<32>(id)?;
+                owner
+                    .call(
+                        &management,
+                        operation,
+                        &id,
+                        Some(id),
+                        &format!("{operation}: ノード/証明 {}", hex(&id)),
+                    )
+                    .await
+            }
+        },
+        CliCommand::Sync { command, id } => {
+            if let Some(SyncCommand::Status { update }) = command {
+                let body = match update {
+                    Some(id) => unhex::<32>(id)?.to_vec(),
+                    None => Vec::new(),
+                };
+                Ok(management.call("sync-status", &body).await?)
+            } else {
+                let id = match command {
+                    Some(SyncCommand::Run { id }) => id.as_str(),
+                    None => id
+                        .as_deref()
+                        .ok_or("sync requires a peer node ID, `sync run ID`, or `sync status`")?,
+                    Some(SyncCommand::Status { .. }) => unreachable!(),
+                };
+                Ok(management.call("sync", &unhex::<32>(id)?).await?)
             }
         }
-        CliCommand::OwnerStatus => Ok(management.owner_status().await?),
-        CliCommand::OwnerEnroll { key, label } => {
-            let public_key = String::from_utf8(read(key, 16 * 1024)?)?;
-            let summary = owner_enroll_summary(key, &public_key, label);
-            let body = serde_json::to_vec(&serde_json::json!({
-                "public_key": public_key,
-                "label": label,
-            }))?;
-            owner
-                .call(&management, "owner-enroll", &body, None, &summary)
-                .await
-        }
-        CliCommand::OwnerRevoke { credential } => {
-            let credential = unhex::<32>(credential)?;
-            let body = serde_json::to_vec(&serde_json::json!({
-                "credential": hex(&credential),
-            }))?;
-            let summary = owner_revoke_summary(&credential);
-            owner
-                .call(
-                    &management,
-                    "owner-revoke",
-                    &body,
-                    Some(credential),
-                    &summary,
-                )
-                .await
-        }
-        CliCommand::OwnerRecover {
-            recovery_code_file,
-            key,
-            label,
-        } => {
-            let code = String::from_utf8(read_owner_only_file(recovery_code_file, 128)?)?;
-            let code = code.trim();
-            if code.is_empty() {
-                return Err("recovery code file is empty".into());
+        CliCommand::Connect { command } => match command {
+            ConnectCommand::List => Ok(management.call(operation, &[]).await?),
+            ConnectCommand::Approve { id, deny, replace } => {
+                let body = serde_json::to_vec(&ConnectionApproval {
+                    connection_id: id.to_string(),
+                    allow: !deny,
+                    replace: *replace,
+                    expires_at: None,
+                })?;
+                owner
+                    .call(
+                        &management,
+                        operation,
+                        &body,
+                        None,
+                        &format!(
+                            "接続要求 {} を{}",
+                            one_line(id),
+                            if *deny { "拒否" } else { "承認" }
+                        ),
+                    )
+                    .await
             }
-            let public_key = String::from_utf8(read(key, 16 * 1024)?)?;
-            let summary = owner_recover_summary(key, &public_key, label);
-            let body = serde_json::to_vec(&serde_json::json!({
-                "recovery_code": code,
-                "public_key": public_key,
-                "label": label,
-            }))?;
-            confirm(&summary)?;
-            Ok(management.call("owner-recover", &body).await?)
-        }
-        CliCommand::OwnerRotateRecovery => {
-            let summary = "回復コードを再発行し、旧コードを失効させる";
-            owner
-                .call(&management, "owner-rotate-recovery", &[], None, summary)
-                .await
-        }
-        CliCommand::OwnerEnforce { enable } => {
-            let body = serde_json::to_vec(&serde_json::json!({"enforce": enable}))?;
-            owner
-                .call(
-                    &management,
-                    "owner-enforce",
-                    &body,
-                    None,
-                    &format!(
-                        "所有者enforcementを{}",
-                        if *enable { "有効" } else { "無効" }
-                    ),
-                )
-                .await
-        }
-        CliCommand::Save { path } => {
-            let bytes = read(path, MAX_RECORD_BYTES)?;
-            decode_save_request(&bytes)?;
-            Ok(management.call("save", &bytes).await?)
-        }
-        CliCommand::Create {
-            source,
-            request_file,
-            kinds,
-        } => {
-            let mut fields = body(source)?;
-            for kind in kinds {
-                fields.insert(Field::Kind(kind.clone()), Value::Kind(true));
+        },
+        CliCommand::App { command } => match command {
+            AppCommand::Grants { path } => {
+                let body = read(path, MAX_RECORD_BYTES)?;
+                let summary = file_approval_summary(operation, path, &body);
+                owner
+                    .call(&management, operation, &body, None, &summary)
+                    .await
             }
-            save(
-                &management,
-                ContentId(random_id()?),
-                Command::Create { fields },
+        },
+        CliCommand::Interpreter { command } => match command {
+            InterpreterCommand::List => Ok(management.call(operation, &[]).await?),
+            InterpreterCommand::Describe { id } => {
+                Ok(management.call(operation, &unhex::<32>(id)?).await?)
+            }
+            InterpreterCommand::Register { path } => {
+                let registration = interpreter::decode_registration(&read(
+                    path,
+                    interpreter::MAX_REGISTRATION_BYTES,
+                )?)?;
+                let app = app
+                    .as_ref()
+                    .ok_or("interpreter app command is missing its app client")?;
+                Ok(app.interpreter_register(&registration).await?)
+            }
+            InterpreterCommand::Approve { id, replace } => {
+                let provider = ProviderId(unhex(id)?);
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "provider_id": provider,
+                    "replace": *replace,
+                }))?;
+                owner
+                    .call(
+                        &management,
+                        operation,
+                        &body,
+                        Some(provider.0),
+                        &format!("Interpreter Provider {id} を承認"),
+                    )
+                    .await
+            }
+            InterpreterCommand::Call { request } => {
+                let request = interpreter::decode_call_request(&read(
+                    request,
+                    interpreter::MAX_CALL_REQUEST_BYTES,
+                )?)?;
+                let app = app
+                    .as_ref()
+                    .ok_or("interpreter app command is missing its app client")?;
+                Ok(app.interpreter_call(&request).await?)
+            }
+            InterpreterCommand::Cancel { id } => {
+                let app = app
+                    .as_ref()
+                    .ok_or("interpreter app command is missing its app client")?;
+                Ok(app.interpreter_cancel(InvocationId(unhex(id)?)).await?)
+            }
+        },
+        CliCommand::Content { command } => match command {
+            ContentCommand::Get { id }
+            | ContentCommand::Conflicts { id }
+            | ContentCommand::Inspect { id } => {
+                Ok(management.call(operation, &unhex::<32>(id)?).await?)
+            }
+            ContentCommand::Export { path } => Ok(owner.export(&management, path).await?),
+            ContentCommand::Save { path } => {
+                let bytes = read(path, MAX_RECORD_BYTES)?;
+                decode_save_request(&bytes)?;
+                Ok(management.call("save", &bytes).await?)
+            }
+            ContentCommand::Create {
+                source,
                 request_file,
-            )
-            .await
-        }
-        CliCommand::Edit {
-            id,
-            token,
-            source,
-            request_file,
-        }
-        | CliCommand::Restore {
-            id,
-            token,
-            source,
-            request_file,
-        } => {
-            let token = EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?);
-            let fields = body(source)?;
-            let command = if command == "edit" {
-                Command::Edit { token, fields }
-            } else {
-                Command::Restore { token, fields }
-            };
-            save(&management, ContentId(unhex(id)?), command, request_file).await
-        }
-        CliCommand::Delete {
-            id,
-            token,
-            request_file,
-        }
-        | CliCommand::Keep {
-            id,
-            token,
-            request_file,
-        } => {
-            let token = EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?);
-            let command = if command == "delete" {
-                Command::Delete { token }
-            } else {
-                Command::Keep { token }
-            };
-            save(&management, ContentId(unhex(id)?), command, request_file).await
-        }
-        CliCommand::Resolve {
-            id,
-            token,
-            source,
-            request_file,
-            versions,
-        } => {
-            let value = body(source)?.remove(&Field::Body).expect("body field");
-            let replaces = versions
-                .iter()
-                .map(|v| unhex(v).map(UpdateId))
-                .collect::<std::result::Result<_, _>>()?;
-            let command = Command::Resolve {
-                token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
-                changes: [(Field::Body, Change { value, replaces })].into(),
-            };
-            save(&management, ContentId(unhex(id)?), command, request_file).await
-        }
-        CliCommand::Select {
-            id,
-            token,
-            selections,
-            request_file,
-        } => {
-            let selections = parse_selections(serde_json::from_slice(&read(
-                selections,
-                MAX_RECORD_BYTES,
-            )?)?)?;
-            let command = Command::Select {
-                token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
-                selections,
-            };
-            save(&management, ContentId(unhex(id)?), command, request_file).await
-        }
-        CliCommand::Tui { .. } => unreachable!("TUI is handled before execute"),
-        CliCommand::MergeBase {
-            id,
-            token,
-            left,
-            right,
-            base,
-        }
-        | CliCommand::MergePlan {
-            id,
-            token,
-            left,
-            right,
-            base,
-        } => {
-            let request = MergeInputRequest {
-                content: ContentId(unhex(id)?),
-                token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
-                left: UpdateId(unhex(left)?),
-                right: UpdateId(unhex(right)?),
-                part: MergePart::Base(
-                    base.as_ref()
-                        .map(|id| unhex(id).map(UpdateId))
-                        .transpose()?,
-                ),
-            };
-            if command == "merge-base" {
-                Ok(serde_json::to_value(
-                    management.merge_input(request).await?,
-                )?)
-            } else {
-                Ok(serde_json::to_value(management.merge_plan(request).await?)?)
+                kinds,
+            } => {
+                let mut fields = body(source)?;
+                for kind in kinds {
+                    fields.insert(Field::Kind(kind.clone()), Value::Kind(true));
+                }
+                save(
+                    &management,
+                    ContentId(random_id()?),
+                    Command::Create { fields },
+                    request_file,
+                )
+                .await
             }
-        }
+            ContentCommand::Edit {
+                id,
+                token,
+                source,
+                request_file,
+            }
+            | ContentCommand::Restore {
+                id,
+                token,
+                source,
+                request_file,
+            } => {
+                let token = EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?);
+                let fields = body(source)?;
+                let command = if operation == "edit" {
+                    Command::Edit { token, fields }
+                } else {
+                    Command::Restore { token, fields }
+                };
+                save(&management, ContentId(unhex(id)?), command, request_file).await
+            }
+            ContentCommand::Delete {
+                id,
+                token,
+                request_file,
+            }
+            | ContentCommand::Keep {
+                id,
+                token,
+                request_file,
+            } => {
+                let token = EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?);
+                let command = if operation == "delete" {
+                    Command::Delete { token }
+                } else {
+                    Command::Keep { token }
+                };
+                save(&management, ContentId(unhex(id)?), command, request_file).await
+            }
+            ContentCommand::Resolve {
+                id,
+                token,
+                source,
+                request_file,
+                versions,
+            } => {
+                let value = body(source)?.remove(&Field::Body).expect("body field");
+                let replaces = versions
+                    .iter()
+                    .map(|v| unhex(v).map(UpdateId))
+                    .collect::<std::result::Result<_, _>>()?;
+                let command = Command::Resolve {
+                    token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
+                    changes: [(Field::Body, Change { value, replaces })].into(),
+                };
+                save(&management, ContentId(unhex(id)?), command, request_file).await
+            }
+            ContentCommand::Select {
+                id,
+                token,
+                selections,
+                request_file,
+            } => {
+                let selections = parse_selections(serde_json::from_slice(&read(
+                    selections,
+                    MAX_RECORD_BYTES,
+                )?)?)?;
+                let command = Command::Select {
+                    token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
+                    selections,
+                };
+                save(&management, ContentId(unhex(id)?), command, request_file).await
+            }
+            ContentCommand::Merge { command } => {
+                let (id, token, left, right, base) = match command {
+                    MergeCommand::Base {
+                        id,
+                        token,
+                        left,
+                        right,
+                        base,
+                    }
+                    | MergeCommand::Plan {
+                        id,
+                        token,
+                        left,
+                        right,
+                        base,
+                    } => (id, token, left, right, base),
+                };
+                let request = MergeInputRequest {
+                    content: ContentId(unhex(id)?),
+                    token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
+                    left: UpdateId(unhex(left)?),
+                    right: UpdateId(unhex(right)?),
+                    part: MergePart::Base(
+                        base.as_ref()
+                            .map(|id| unhex(id).map(UpdateId))
+                            .transpose()?,
+                    ),
+                };
+                if operation == "merge-base" {
+                    Ok(serde_json::to_value(
+                        management.merge_input(request).await?,
+                    )?)
+                } else {
+                    Ok(serde_json::to_value(management.merge_plan(request).await?)?)
+                }
+            }
+        },
+        CliCommand::Tui { .. } => unreachable!("TUI is handled before execute"),
     }
 }
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    if let Err(message) = cli.command.validate() {
+        eprintln!("harmion: {message}");
+        std::process::exit(1);
+    }
     if matches!(cli.command, CliCommand::Licenses) {
         print!(
             "{}",
@@ -1001,13 +1029,19 @@ mod tests {
 
     #[test]
     fn interpreter_app_commands_require_an_explicit_local_token_file() {
-        let cli = Cli::try_parse_from(["harmion", "interpreter-call", "call.json"]).unwrap();
+        let cli = Cli::try_parse_from(["harmion", "interpreter", "call", "call.json"]).unwrap();
         let error = app_client(&cli, None).err().unwrap().to_string();
         assert!(error.contains("--app-token-file"), "{error}");
 
-        let cli =
-            Cli::try_parse_from(["harmion", "--ssh", "host", "interpreter-call", "call.json"])
-                .unwrap();
+        let cli = Cli::try_parse_from([
+            "harmion",
+            "--ssh",
+            "host",
+            "interpreter",
+            "call",
+            "call.json",
+        ])
+        .unwrap();
         let error = app_client(&cli, None).err().unwrap().to_string();
         assert!(error.contains("--ssh"), "{error}");
     }

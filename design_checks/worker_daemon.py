@@ -206,10 +206,10 @@ def main():
 
                 a.start(extra_options=("--signed-https-root", str(ca)))
 
-                a.cli("approve", registration_path)
+                a.cli("peer", "approve", registration_path)
                 manifest_path = directory / "manifest.json"
                 written = a.cli(
-                    "provision-manifest", registration_path, "--out", manifest_path
+                    "peer", "provision-manifest", registration_path, "--out", manifest_path
                 )
                 require(written.get("written") == str(manifest_path), written)
                 manifest = json.loads(manifest_path.read_text())
@@ -238,10 +238,10 @@ def main():
                 b = Node(directory / "b", cluster)
                 nodes.append(b)
                 b.start(extra_options=("--signed-https-root", str(ca)))
-                a.cli("approve", b.path / "peer.json")
-                b.cli("join", a.path / "peer.json")
+                a.cli("peer", "approve", b.path / "peer.json")
+                b.cli("peer", "join", a.path / "peer.json")
                 sync(b, a.identity["node_id"])
-                view = b.cli("get", first_content)
+                view = b.cli("content", "get", first_content)
                 require(view["content"]["body"] == "first record from daemon A", view)
                 print("PASS: second daemon joined the cluster and pulled from A", flush=True)
 
@@ -252,9 +252,9 @@ def main():
                 report = sync(a, worker_node)
                 require(int(report["uploaded"]) >= 1, report)
                 sync(a, b.identity["node_id"])
-                b.cli("approve", registration_path)
+                b.cli("peer", "approve", registration_path)
                 report = sync(b, worker_node)
-                view = b.cli("get", second_content)
+                view = b.cli("content", "get", second_content)
                 require(view["content"]["body"] == "second record through workerd", view)
                 print("PASS: second daemon pulled a record from the Worker", flush=True)
 
@@ -266,7 +266,7 @@ def main():
                 third_content = third["content_id"]
                 sync(a, worker_node)
                 sync(b, worker_node)
-                view = b.cli("get", third_content)
+                view = b.cli("content", "get", third_content)
                 require(view["content"]["body"] == "third record after restart", view)
                 print("PASS: daemons restarted and the Worker kept serving", flush=True)
 

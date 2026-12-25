@@ -35,8 +35,8 @@ target/debug/harmiond run ./node-b
 signed-HTTPSのPeerが所有者提供のprivate CA配下にいる場合は、そのCA証明書（DER）を`--signed-https-root /path/to/ca.der`で追加できる（繰り返し指定可）。WebPKIのchain・hostname・期限・server-auth検証は無効化されず、追加rootはtrust anchorとしてだけ使われる。通常のCloudflare公開証明書では不要。
 
 ```sh
-target/debug/harmion --node ./node-a approve ./node-b/peer.json
-target/debug/harmion --node ./node-b join ./node-a/peer.json
+target/debug/harmion --node ./node-a peer approve ./node-b/peer.json
+target/debug/harmion --node ./node-b peer join ./node-a/peer.json
 target/debug/harmion --node ./node-a sync NODE_B_ID
 ```
 
@@ -53,8 +53,8 @@ target/debug/harmion --node ./node-a sync NODE_B_ID
 すでに動いているクラスタのfounderで、Workerの登録を承認し、Workerの`/provision`へ渡すmanifestを生成する。Workerの管理APIから`harmion-peer:v1:z:`コードまたは登録JSONを得ておく。
 
 ```sh
-target/debug/harmion --node ./node-a approve ./worker-registration.json
-target/debug/harmion --node ./node-a provision-manifest ./worker-registration.json --out manifest.json
+target/debug/harmion --node ./node-a peer approve ./worker-registration.json
+target/debug/harmion --node ./node-a peer provision-manifest ./worker-registration.json --out manifest.json
 ```
 
 manifestは対象member、root anchor、root-firstのAdmission証明書列、Activeなcontactsを含む公開情報だけで、秘密情報は含まない。対象は先にapprove済みでActiveである必要がある。生成したJSONをWorkerの`/provision`へ`x-harmion-bootstrap`付きでPOSTし、以後は通常の`sync`で同期する。
@@ -90,7 +90,7 @@ harmiond reset-peer-v2 ./node-a
 
 ## OAuth・アプリ接続（現行）
 
-ブラウザ OAuth、ローカル OAuth origin/CA、`oauth-provision`、`oauth-register`、`oauth-consent`、管理 Web アプリ（`harmion-admin run`）は [ノード管理の再設計](../core/node-management.md) により廃止した。現行のローカルアプリ接続は、アプリがネイティブの App API（HTTP over UDS）へ `connect-start` を送り、所有者が `harmion tui` または管理 CLI（`harmion connect-list` / `connect-approve`）で承認し、アプリが `connect-status` → `connect-complete` → `POST /app/v1/oauth-token` で token を得る流れである。詳細は [App API の契約](../core/app-api.md) と [node-management.md](../core/node-management.md) を参照する。
+ブラウザ OAuth、ローカル OAuth origin/CA、`oauth-provision`、`oauth-register`、`oauth-consent`、管理 Web アプリ（`harmion-admin run`）は [ノード管理の再設計](../core/node-management.md) により廃止した。現行のローカルアプリ接続は、アプリがネイティブの App API（HTTP over UDS）へ `connect-start` を送り、所有者が `harmion tui` または管理 CLI（`harmion connect list` / `connect approve`）で承認し、アプリが `connect-status` → `connect-complete` → `POST /app/v1/oauth-token` で token を得る流れである。詳細は [App API の契約](../core/app-api.md) と [node-management.md](../core/node-management.md) を参照する。
 
 Android SDK アプリだけは別UID制約のため、Binder FD ブリッジ実装まで証明書固定の loopback HTTPS データプレーンを保持する。Android の管理操作は in-process JNI 経由で所有者管理プレーンを使う。
 
@@ -98,9 +98,9 @@ Android SDK アプリだけは別UID制約のため、Binder FD ブリッジ実�
 
 ```sh
 harmion --node ./node-a tui
-harmion --node ./node-a connect-list
-harmion --node ./node-a connect-approve CONNECTION_ID
-harmion --node ./node-a connect-approve CONNECTION_ID --deny
+harmion --node ./node-a connect list
+harmion --node ./node-a connect approve CONNECTION_ID
+harmion --node ./node-a connect approve CONNECTION_ID --deny
 ```
 
 初回の所有者登録は daemon 停止中のホストで `harmiond owner-enroll --ssh-key PATH` を実行する。以降の R2 操作は管理プレーン/TUI の確認と所有者 SSH 署名で行う。
@@ -109,21 +109,21 @@ harmion --node ./node-a connect-approve CONNECTION_ID --deny
 
 ```sh
 printf 'hello\n' > body.txt
-target/debug/harmion --node ./node-a create body.txt ./node-a/create-1.bin note
+target/debug/harmion --node ./node-a content create body.txt ./node-a/create-1.bin note
 target/debug/harmion --node ./node-a sync NODE_B_ID
-target/debug/harmion --node ./node-b get CONTENT_ID
+target/debug/harmion --node ./node-b content get CONTENT_ID
 ```
 
-createの出力に`content_id`と結果viewが含まれる。getの`edit_token`で編集する。
+`content create`の出力に`content_id`と結果viewが含まれる。`content get`の`edit_token`で編集する。
 
 ```sh
-target/debug/harmion --node ./node-a edit CONTENT_ID EDIT_TOKEN body.txt ./node-a/edit-1.bin
+target/debug/harmion --node ./node-a content edit CONTENT_ID EDIT_TOKEN body.txt ./node-a/edit-1.bin
 ```
 
 保存要求ファイルは送信前に0600で新規作成される。親directoryも所有者限定（0700等）でなければ拒否する。要求ファイルの上書きはしない。タイムアウトや接続断で成功不明の場合は、同じファイルを再送する。
 
 ```sh
-target/debug/harmion --node ./node-a save ./node-a/edit-1.bin
+target/debug/harmion --node ./node-a content save ./node-a/edit-1.bin
 ```
 
 再送結果は元の保存時点の結果であり、現在値の取得とは異なる。credential失効・現在の権限も再検査する。
@@ -133,27 +133,27 @@ target/debug/harmion --node ./node-a save ./node-a/edit-1.bin
 保存成功はこの端末への永続化を意味する。別端末への受領確認は、保存結果の `update_id` で別途取得する。
 
 ```sh
-target/debug/harmion --node ./node-a sync-status
-target/debug/harmion --node ./node-a sync-status --update UPDATE_ID
+target/debug/harmion --node ./node-a sync status
+target/debug/harmion --node ./node-a sync status --update UPDATE_ID
 ```
 
 所有者用の読み取り操作で、ネットワーク接続は行わない。Peer ごとの `last_success_at` は最後に完了した自発同期の確認時刻、`last_failure` は最新の試行が失敗した場合の分類と時刻。成功すると失敗表示を消し、失敗しても以前の受領確認は保持する。手動の `sync NODE_B_ID` と自動同期の両方が観測を更新する。
 
 `update_confirmed: true` はそのPeerで当該更新の受領を確認済み。`false` は観測位置が足りず未確認、`null` は更新未指定または有効な観測なし。どちらも未受領とは断定できない。`unconfirmed_local` は確認したログ位置に含まれない更新件数であり、中継更新も含む。初回同期で取得した更新は、次の同期まで未確認に残ることがある。
 
-初回・旧DB移行直後は観測なし。ノード再起動後も確認を保持するが、新しい Node ID でのバックアップ復元先には引き継がない。現在のオンライン状態、第三ノードへの伝播や将来のバックアップを保証する表示ではない。参加・保留状態は `members` も確認する。取得権限・各フィールドと失敗コードの詳細は [同期状態のAPI契約](../core/app-api.md#所有者向け同期状態更新の受領確認) を参照。
+初回・旧DB移行直後は観測なし。ノード再起動後も確認を保持するが、新しい Node ID でのバックアップ復元先には引き継がない。現在のオンライン状態、第三ノードへの伝播や将来のバックアップを保証する表示ではない。参加・保留状態は `peer list` も確認する。取得権限・各フィールドと失敗コードの詳細は [同期状態のAPI契約](../core/app-api.md#所有者向け同期状態更新の受領確認) を参照。
 
 ## 競合と停止
 
-ノードの参加状態は`members`で確認する。通常の退役は有効な端末で`retire NODE_ID`を実行し、他端末へ同期する。承認元が退役しても、維持対象に入った別ノードの承認は残る。
+ノードの参加状態は`peer list`で確認する。通常の退役は有効な端末で`peer retire NODE_ID`を実行し、他端末へ同期する。承認元が退役しても、維持対象に入った別ノードの承認は残る。
 
-相互退役や発行元の退役で確認できなくなった退役証明は`pending_retirements`へ出る。対象は`conflict`となりデータ同期を停止する。`sync`が退役・競合エラーを返しても、その前段の管理証明はcommit済みの場合がある。`members`で現在の状態を確認する。
+相互退役や発行元の退役で確認できなくなった退役証明は`pending_retirements`へ出る。対象は`conflict`となりデータ同期を停止する。`sync`が退役・競合エラーを返しても、その前段の管理証明はcommit済みの場合がある。`peer list`で現在の状態を確認する。
 
 独立して有効な端末で、各証明IDに対して次のいずれかを選ぶ。
 
 ```sh
-target/debug/harmion --node ./active-node confirm-retirement CERTIFICATE_ID
-target/debug/harmion --node ./active-node dismiss-retirement CERTIFICATE_ID
+target/debug/harmion --node ./active-node peer confirm-retirement CERTIFICATE_ID
+target/debug/harmion --node ./active-node peer dismiss-retirement CERTIFICATE_ID
 ```
 
 前者は新たな有効な退役証明と古い保留証明の却下を原子的に保存し、後者は保留証明だけを却下する。有効な退役証明そのものの取り消しには使えない。相互退役でAを残してBを退役させるなら、Bを対象とする証明を確定し、Aを対象とする証明を却下する。
@@ -161,18 +161,18 @@ target/debug/harmion --node ./active-node dismiss-retirement CERTIFICATE_ID
 独立した有効ノードが使えない場合は、新しいNode IDの回復ノードを同じclusterで作り、所有者が次を行う。回復用trustは自動伝播しないため、各対象端末で公開鍵・登録ファイル全体を別経路確認する。
 
 ```sh
-target/debug/harmion --node ./recovery join-recovery ./node-a/peer.json
-target/debug/harmion --node ./node-a trust-recovery-peer ./recovery/peer.json
-target/debug/harmion --node ./node-b trust-recovery-peer ./recovery/peer.json
-target/debug/harmion --node ./recovery approve ./node-a/peer.json
-target/debug/harmion --node ./recovery approve ./node-b/peer.json
+target/debug/harmion --node ./recovery peer join-recovery ./node-a/peer.json
+target/debug/harmion --node ./node-a peer trust-recovery-peer ./recovery/peer.json
+target/debug/harmion --node ./node-b peer trust-recovery-peer ./recovery/peer.json
+target/debug/harmion --node ./recovery peer approve ./node-a/peer.json
+target/debug/harmion --node ./recovery peer approve ./node-b/peer.json
 ```
 
 回復ノードから双方へsyncして証拠を集め、membersの証明IDを確定／却下した後、もう一度syncする。同期先が保留・退役中ならデータ同期部分のエラーは想定される。状態を見ずに一括再承認して回避しない。詳細は[参加・退役証明の契約](../../contracts/membership-v1.md)を参照。
 
-`conflicts CONTENT_ID`の`view.edit_token`と本文候補の`versions`を使い、`resolve CONTENT_ID TOKEN BODY_FILE REQUEST_FILE VERSION_ID...`で明示した候補を置換する。未観測の並行更新は保持する。
+`content conflicts CONTENT_ID`の`view.edit_token`と本文候補の`versions`を使い、`content resolve CONTENT_ID TOKEN BODY_FILE REQUEST_FILE VERSION_ID...`で明示した候補を置換する。未観測の並行更新は保持する。
 
-削除は`delete CONTENT_ID TOKEN REQUEST_FILE`。管理`inspect CONTENT_ID`で削除済みContentを取得でき、`keep`で削除競合の生存を選べる。`restore CONTENT_ID TOKEN BODY_FILE REQUEST_FILE`は既知フィールドを置換する操作で、このCLIコマンドは本文しか指定しないため、既知の属性・kindを消す。属性を含む復元はSDKのSaveRequestで全フィールドを明示する。
+削除は`content delete CONTENT_ID TOKEN REQUEST_FILE`。管理`content inspect CONTENT_ID`で削除済みContentを取得でき、`content keep`で削除競合の生存を選べる。`content restore CONTENT_ID TOKEN BODY_FILE REQUEST_FILE`は既知フィールドを置換する操作で、このCLIコマンドは本文しか指定しないため、既知の属性・kindを消す。属性を含む復元はSDKのSaveRequestで全フィールドを明示する。
 
 自ノードからの自動同期は起動時、Contentの新規保存が確定したとき、および周期照合で行う。周期は標準30秒で、`--sync-seconds 1`等で変更できる。0では自ノードからの開始は手動操作に限り、復帰監視も起動しない。認証済みPeerからの同期は受け付ける。到達不能なPeerは通常は保存後も最大1時間のbackoffとjitterに従い、状態が変化した時だけstderrへ記録する。SIGINT/SIGTERMで接続taskと同期taskを停止する。再起動後もID・鍵・ログ・cursor・編集token・再送結果を保持する。
 
@@ -199,16 +199,16 @@ target/debug/harmiond run ./node-a
 
 ```sh
 # 状態と直近の監査
-target/debug/harmion --node ./node-a owner-status
+target/debug/harmion --node ./node-a owner status
 
 # バックアップ鍵の追加（端末で承認し、既存鍵で署名する）
 target/debug/harmion --node ./node-a --owner-key ~/.ssh/id_ed25519.pub \
-  owner-enroll ~/.ssh/backup.pub --label backup
+  owner enroll ~/.ssh/backup.pub --label backup
 
 # 回復コードで全credentialを置き換える（コードは0600のファイルから読む）
 printf '%s\n' 'RECOVERY_CODE' > ~/.config/harmion/recovery-code
 chmod 600 ~/.config/harmion/recovery-code
-target/debug/harmion --node ./node-a owner-recover \
+target/debug/harmion --node ./node-a owner recover \
   --recovery-code-file ~/.config/harmion/recovery-code ~/.ssh/new.pub
 ```
 
@@ -225,8 +225,8 @@ FIDO2の`sk-ssh-ed25519@openssh.com`、PIVカード、`ssh-add -c`を使うと�
 
 ```sh
 harmion node list                 # main などの初期化済みノード名
-harmion --node main identity      # 名前で指定
-harmion identity                  # --node 省略時は main
+harmion --node main node identity      # 名前で指定
+harmion node identity             # --node 省略時は main
 ```
 
 `HARMION_NODE_ROOT` を設定すると名前の探索 root を変更できる。
@@ -250,7 +250,7 @@ target/debug/harmiond run ./restored-node
 
 復元先は未作成のディレクトリを指定する。入力はノードディレクトリのバックアップ。復元するデータは、更新IDを維持した本文・属性・kind・競合・削除を含む受理済み履歴。所有者のcredential・policy・監査チェーン、資格情報、アプリ登録、同期カーソルと参加状態は新しいノードのものを使う。復元直後は `owner_policy.enforce=true`・credential なしで起動するため、grant変更・参加・退役・Export・owner管理はすべて失敗する。`owner-enroll` で所有者鍵を登録してから再開する。OAuthが必要なら新しいノードで設定する。
 
-既存クラスタへは、有効なノードで `approve`、復元先で `join` してから `sync` する。この同期でバックアップにだけあった更新とクラスタ側にだけあった更新も突き合わせる。有効なノードが残っていない場合でもローカルのContentは復元できる。元クラスタへの再参加には有効な承認元が必要。
+既存クラスタへは、有効なノードで `peer approve`、復元先で `peer join` してから `sync` する。この同期でバックアップにだけあった更新とクラスタ側にだけあった更新も突き合わせる。有効なノードが残っていない場合でもローカルのContentは復元できる。元クラスタへの再参加には有効な承認元が必要。
 
 
 ## Interpreter
@@ -259,16 +259,16 @@ Interpreterはノード内の登録・承認・呼び出し仲介だけを行い
 
 1. Providerアプリは`provide`（と任意の`provide_names`）、呼び出し元アプリは`call`（と必要な`read`）を持つよう、所有者が`issue-app`または`change-grants`で付与する。`provide_names`は許可するProvider名だけを列挙し、空なら全名前を許可する。
 2. Providerアプリは`POST /app/v1/interpreter-register`へmanifestを送る。grantが名前を事前許可していれば`approved`、そうでなければ`pending`。
-3. 所有者が `harmion --node NODE_DIR interpreter-list` で確認し、必要なら `harmion --node NODE_DIR interpreter-approve PROVIDER_ID` で承認する。同名の承認済み Provider を置き換えるときだけ `--replace` を付ける。統合接続では手順1〜3が管理プレーン（TUI/CLI、Android は in-process）の接続承認にまとまる。
+3. 所有者が `harmion --node NODE_DIR interpreter list` で確認し、必要なら `harmion --node NODE_DIR interpreter approve PROVIDER_ID` で承認する。同名の承認済み Provider を置き換えるときだけ `--replace` を付ける。統合接続では手順1〜3が管理プレーン（TUI/CLI、Android は in-process）の接続承認にまとまる。
 4. ProviderはRust SDKの`ProviderClient::connect`で`/provider/v1/connect`へ接続し、`next()`で`interpreter.invoke`を受けて`succeed`/`fail`を返す。`next()`が`Closed`を返した後は`reconnect`または`reconnect_with_retry`で再接続できる。ノードは20秒ごとにPingを送る。ブラウザProvider用の`interpreter-ticket`/OAuth originは廃止した。
 5. 呼び出し元は`interpreter-call`へ、Provider名・明示入力・`get`/`query`で得たContent IDと編集トークン・timeoutを渡す。CLI は一覧・定義・承認を管理プレーンで行い、アプリ固有の登録・呼び出し・キャンセルには通常の App API access token を `--app-token-file FILE`（0600）で渡す。
 
 ```sh
-harmion --node NODE_DIR interpreter-list
-harmion --node NODE_DIR interpreter-describe PROVIDER_ID
-harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter-register manifest.json
-harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter-call call.json
-harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter-cancel INVOCATION_ID
+harmion --node NODE_DIR interpreter list
+harmion --node NODE_DIR interpreter describe PROVIDER_ID
+harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter register manifest.json
+harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter call call.json
+harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter cancel INVOCATION_ID
 ```
 
 `call.json`の例。`TOKEN`は呼び出し元が取得した編集トークンで、Providerへは渡らない。`timeout_ms`は100〜30000。
@@ -290,7 +290,7 @@ Providerが未接続なら503、timeoutなら504、明示cancelなら409を返�
 新しい出力ディレクトリを指定して管理者用 CLI から実行する。
 
 ```sh
-target/debug/harmion --node ./node-a export ./harmion-export
+target/debug/harmion --node ./node-a content export ./harmion-export
 ```
 
 本文は `bodies/`、現在値・候補・削除記録は `metadata.jsonl` に入る。完了後に `manifest.json` が作られる。ディレクトリとファイルの読み書きは所有者に限定する。 [Export v1の形式](../../contracts/export-v1.md)
@@ -316,7 +316,7 @@ cargo build -p harmion-net-native --example tls_forward
 python3 design_checks/worker_daemon.py
 ```
 
-worker_daemon.py は実`harmiond`のfounderと2台目のdaemonを起動し、Workerの登録コードを承認、`provision-manifest`で生成したmanifestをworkerdの`/provision`へ投入する。AからWorkerへのpush、Bの参加とAからのpull、BがWorkerだけから新規recordをpullする経路、A/B再起動、2回目のprovision拒否を確認する。TLSはlocalhostの使い捨てCAで終端し、`--signed-https-root`でそのCAだけを追加trust anchorにする。公開CloudflareのTLS・Access・課金は対象外。
+worker_daemon.py は実`harmiond`のfounderと2台目のdaemonを起動し、Workerの登録コードを承認、`peer provision-manifest`で生成したmanifestをworkerdの`/provision`へ投入する。AからWorkerへのpush、Bの参加とAからのpull、BがWorkerだけから新規recordをpullする経路、A/B再起動、2回目のprovision拒否を確認する。TLSはlocalhostの使い捨てCAで終端し、`--signed-https-root`でそのCAだけを追加trust anchorにする。公開CloudflareのTLS・Access・課金は対象外。
 
 引数なしのテストはHTTPS経路を明示的に選び、一時directoryに独立したdaemonを2つ起動し、CLI経由で分断編集、競合解決中の追加更新、削除競合、クラッシュ後の再送、周期同期、退役を検証する。localhostの待受け権限が必要。
 

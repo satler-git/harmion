@@ -79,7 +79,12 @@ class Node:
     def write(self, operation, *prefix, body=None, versions=()):
         self.counter += 1
         request = self.path / f"request-{self.counter}.bin"
-        args = [operation, *prefix]
+        if operation in {
+            "create", "edit", "delete", "keep", "resolve", "restore", "select", "save",
+        }:
+            args = ["content", operation, *prefix]
+        else:
+            args = [operation, *prefix]
         if body is not None:
             source = self.path / "body.txt"
             source.write_text(body)
@@ -110,14 +115,14 @@ def main():
             # Reinitialization and second daemon must not replace live identity or credentials.
             command(DAEMON, "init", a.path, ok=False)
             command(DAEMON, "run", a.path, ok=False)
-            a.cli("approve", b.path / "peer.json")
-            b.cli("join", a.path / "peer.json")
+            a.cli("peer", "approve", b.path / "peer.json")
+            b.cli("peer", "join", a.path / "peer.json")
             created = a.write("create", body="base")
             content = created["content_id"]
             created_update = created["result"]["update_id"]
 
             def status(update=None):
-                args = ["sync-status"]
+                args = ["sync", "status"]
                 if update is not None:
                     args += ["--update", update]
                 result = a.cli(*args)
@@ -137,8 +142,8 @@ def main():
             assert confirmed["update_confirmed"] is True
             assert confirmed["unconfirmed_local"] == "0"
             assert confirmed["last_failure"] is None
-            old_a = a.cli("get", content)["edit_token"]
-            old_b = b.cli("get", content)["edit_token"]
+            old_a = a.cli("content", "get", content)["edit_token"]
+            old_b = b.cli("content", "get", content)["edit_token"]
             b.stop()
             offline_update = a.write("edit", content, old_a, body="offline A")["result"]["update_id"]
             assert status(offline_update)["update_confirmed"] is False
@@ -150,29 +155,29 @@ def main():
             b.start()
             b.write("edit", content, old_b, body="offline B")
             sync()
-            conflicts = a.cli("conflicts", content)
+            conflicts = a.cli("content", "conflicts", content)
             assert len(conflicts["candidates"][0]["candidates"]) == 2
-            assert a.cli("get", content)["content"] == b.cli("get", content)["content"]
+            assert a.cli("content", "get", content)["content"] == b.cli("content", "get", content)["content"]
             versions = [v for c in conflicts["candidates"][0]["candidates"] for v in c["versions"]]
-            unseen = b.cli("get", content)["edit_token"]
+            unseen = b.cli("content", "get", content)["edit_token"]
             a.write("resolve", content, conflicts["view"]["edit_token"], body="resolved", versions=versions)
             b.write("edit", content, unseen, body="late B")
             sync()
-            conflicts = a.cli("conflicts", content)
+            conflicts = a.cli("content", "conflicts", content)
             assert len(conflicts["candidates"][0]["candidates"]) == 2, "late update was lost"
             versions = [v for c in conflicts["candidates"][0]["candidates"] for v in c["versions"]]
             a.write("resolve", content, conflicts["view"]["edit_token"], body="final", versions=versions)
             sync()
-            assert not b.cli("get", content)["conflicts"]
-            edit_b = b.cli("get", content)["edit_token"]
-            a.write("delete", content, a.cli("get", content)["edit_token"])
+            assert not b.cli("content", "get", content)["conflicts"]
+            edit_b = b.cli("content", "get", content)["edit_token"]
+            a.write("delete", content, a.cli("content", "get", content)["edit_token"])
             b.write("edit", content, edit_b, body="edit during delete")
             sync()
-            assert a.cli("inspect", content)["view"]["deletion_conflict"]
-            assert b.cli("inspect", content)["view"]["deletion_conflict"]
-            a.write("keep", content, a.cli("inspect", content)["view"]["edit_token"])
+            assert a.cli("content", "inspect", content)["view"]["deletion_conflict"]
+            assert b.cli("content", "inspect", content)["view"]["deletion_conflict"]
+            a.write("keep", content, a.cli("content", "inspect", content)["view"]["edit_token"])
             sync()
-            assert not b.cli("get", content)["deletion_conflict"]
+            assert not b.cli("content", "get", content)["deletion_conflict"]
             # Crash after committed operations; replay original create returns original receipt.
             certificate = a.ready["peer"]["binding"]
             status_before_restart = status(created_update)
@@ -180,7 +185,7 @@ def main():
             a.start()
             assert status(created_update) == status_before_restart, "replication observations lost on restart"
             assert certificate == a.ready["peer"]["binding"]
-            assert a.cli("save", created["request_file"]) == created["result"]
+            assert a.cli("content", "save", created["request_file"]) == created["result"]
             sync()
             quiet = a.cli("sync", b.identity["node_id"])
             assert quiet["uploaded"] == quiet["downloaded"] == "0", "echo did not terminate"
@@ -195,7 +200,7 @@ def main():
                 deadline = time.monotonic() + 15
                 while True:
                     result = subprocess.run(
-                        [str(CLI), "--node", str(b.path), "get", content_id],
+                        [str(CLI), "--node", str(b.path), "content", "get", content_id],
                         capture_output=True, text=True, timeout=10,
                     )
                     if result.returncode == 0:
@@ -208,8 +213,8 @@ def main():
             # B is manual-only. Replication now requires A's save trigger.
             automatic = a.write("create", body="save-triggered sync")["content_id"]
             wait_for_sync(automatic, "save-triggered sync")
-            a.cli("retire", b.identity["node_id"])
-            a.cli("approve", b.path / "peer.json", ok=False)
+            a.cli("peer", "retire", b.identity["node_id"])
+            a.cli("peer", "approve", b.path / "peer.json", ok=False)
             b.cli("sync", a.identity["node_id"], ok=False)
             for node in nodes:
                 for name in ["node.db", "private-key.der", "connection.json", "iroh.secret"]:

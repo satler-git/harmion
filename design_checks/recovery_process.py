@@ -13,7 +13,7 @@ from two_process_sync import CLI, Node, transport_fixture
 
 
 def status(node, peer):
-    return next(item for item in node.cli("sync-status")["peers"]
+    return next(item for item in node.cli("sync", "status")["peers"]
                 if item["node"] == peer.identity["node_id"])
 
 
@@ -52,8 +52,8 @@ def main():
             nodes.append(b)
             a.start()
             b.start()
-            a.cli("approve", b.path / "peer.json")
-            b.cli("join", a.path / "peer.json")
+            a.cli("peer", "approve", b.path / "peer.json")
+            b.cli("peer", "join", a.path / "peer.json")
             b.cli("sync", a.identity["node_id"])
             b.stop()
             a.stop()

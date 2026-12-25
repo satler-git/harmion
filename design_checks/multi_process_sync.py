@@ -14,7 +14,7 @@ def await_content(node, content, body):
     deadline = time.monotonic() + 20
     while True:
         result = subprocess.run(
-            [str(CLI), "--node", str(node.path), "get", content],
+            [str(CLI), "--node", str(node.path), "content", "get", content],
             capture_output=True, text=True, timeout=10,
         )
         if result.returncode == 0:
@@ -36,8 +36,8 @@ def main():
             # Explicit adjacent approvals isolate data forwarding from membership.
             chain = list(zip(nodes, nodes[1:]))
             for left, right in chain:
-                left.cli("approve", right.path / "peer.json")
-                right.cli("join", left.path / "peer.json")
+                left.cli("peer", "approve", right.path / "peer.json")
+                right.cli("peer", "join", left.path / "peer.json")
                 left.cli("sync", right.identity["node_id"])
 
             def rounds(edges, count=2):
@@ -49,7 +49,7 @@ def main():
 
             content = a.write("create", body="base")["content_id"]
             rounds(chain)
-            tokens = [node.cli("get", content)["edit_token"] for node in nodes]
+            tokens = [node.cli("content", "get", content)["edit_token"] for node in nodes]
             # Keep the middle offline while opposite sides save independent edits.
             c.stop()
             a.write("edit", content, tokens[0], body="partition A")
@@ -57,26 +57,26 @@ def main():
             rounds([chain[0], chain[-1]])
             c.start()
             rounds(chain)
-            views = [node.cli("get", content)["content"] for node in nodes]
+            views = [node.cli("content", "get", content)["content"] for node in nodes]
             assert all(view == views[0] for view in views)
-            conflicts = b.cli("conflicts", content)
+            conflicts = b.cli("content", "conflicts", content)
             assert len(conflicts["candidates"][0]["candidates"]) == 2
             versions = [v for candidate in conflicts["candidates"][0]["candidates"] for v in candidate["versions"]]
-            late_token = e.cli("get", content)["edit_token"]
+            late_token = e.cli("content", "get", content)["edit_token"]
             b.write("resolve", content, conflicts["view"]["edit_token"], body="resolved", versions=versions)
             e.write("edit", content, late_token, body="late edit")
             # Add an independent path to exercise duplicate forwarding around a cycle.
-            e.cli("approve", a.path / "peer.json")
-            a.cli("approve", e.path / "peer.json")
+            e.cli("peer", "approve", a.path / "peer.json")
+            a.cli("peer", "approve", e.path / "peer.json")
             ring = chain + [(e, a)]
             rounds(ring, 3)
             for node in nodes:
-                assert len(node.cli("conflicts", content)["candidates"][0]["candidates"]) == 2
-            snapshots = [node.cli("get", content)["content"] for node in nodes]
+                assert len(node.cli("content", "conflicts", content)["candidates"][0]["candidates"]) == 2
+            snapshots = [node.cli("content", "get", content)["content"] for node in nodes]
             assert all(snapshot == snapshots[0] for snapshot in snapshots)
             c.stop(crash=True)
             c.start()
-            assert c.cli("get", content)["content"] == snapshots[0]
+            assert c.cli("content", "get", content)["content"] == snapshots[0]
             rounds(ring)
             for left, right in ring:
                 quiet = left.cli("sync", right.identity["node_id"])

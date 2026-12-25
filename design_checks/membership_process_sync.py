@@ -8,13 +8,13 @@ from two_process_sync import Node, transport_fixture
 
 
 def statuses(node):
-    return {item["node_id"]: item["state"] for item in node.cli("members")["members"]}
+    return {item["node_id"]: item["state"] for item in node.cli("peer", "list")["members"]}
 
 
 def dismiss_target(node, target):
-    for pending in node.cli("members")["pending_retirements"]:
+    for pending in node.cli("peer", "list")["pending_retirements"]:
         if pending["target"] == target.identity["node_id"]:
-            node.cli("dismiss-retirement", pending["certificate_id"])
+            node.cli("peer", "dismiss-retirement", pending["certificate_id"])
 
 
 def main():
@@ -29,8 +29,8 @@ def main():
             # New nodes bootstrap one known peer; no B-C or A-D approval.
             edges = [(a, b), (a, c), (c, d)]
             for left, right in edges:
-                left.cli("approve", right.path / "peer.json")
-                right.cli("join", left.path / "peer.json")
+                left.cli("peer", "approve", right.path / "peer.json")
+                right.cli("peer", "join", left.path / "peer.json")
                 left.cli("sync", right.identity["node_id"])
             for _ in range(4):
                 for left, right in edges:
@@ -39,9 +39,9 @@ def main():
                 assert statuses(node) == {n.identity["node_id"]: "active" for n in nodes}
             created = d.write("create", body="admitted through C")["content_id"]
             d.cli("sync", b.identity["node_id"])
-            assert b.cli("get", created)["content"]["body"] == "admitted through C"
+            assert b.cli("content", "get", created)["content"]["body"] == "admitted through C"
             # A's retirement of C reaches B. C's confirmed approval of D survives.
-            a.cli("retire", c.identity["node_id"])
+            a.cli("peer", "retire", c.identity["node_id"])
             a.cli("sync", b.identity["node_id"])
             b.cli("sync", d.identity["node_id"])
             for node in [a, b, d]:
@@ -49,11 +49,11 @@ def main():
                 assert statuses(node)[d.identity["node_id"]] == "active"
             c.cli("sync", b.identity["node_id"], ok=False)
             assert statuses(c)[c.identity["node_id"]] == "retired"
-            b.cli("approve", c.path / "peer.json", ok=False)
-            c.cli("approve", d.path / "peer.json", ok=False)
+            b.cli("peer", "approve", c.path / "peer.json", ok=False)
+            c.cli("peer", "approve", d.path / "peer.json", ok=False)
             # Retirements issued before exchange are a management conflict.
-            a.cli("retire", b.identity["node_id"])
-            b.cli("retire", a.identity["node_id"])
+            a.cli("peer", "retire", b.identity["node_id"])
+            b.cli("peer", "retire", a.identity["node_id"])
             a.cli("sync", b.identity["node_id"], ok=False)
             b.cli("sync", a.identity["node_id"], ok=False)
             d.cli("sync", a.identity["node_id"], ok=False)
@@ -62,9 +62,9 @@ def main():
                 assert current[a.identity["node_id"]] == "conflict", current
                 assert current[b.identity["node_id"]] == "conflict", current
                 assert current[d.identity["node_id"]] == "active", current
-            a.cli("retire", b.identity["node_id"], ok=False)
+            a.cli("peer", "retire", b.identity["node_id"], ok=False)
             # D is independently active; its owner confirms B's retirement.
-            d.cli("retire", b.identity["node_id"])
+            d.cli("peer", "retire", b.identity["node_id"])
             dismiss_target(d, a)
             d.cli("sync", a.identity["node_id"])
             d.cli("sync", b.identity["node_id"], ok=False)
@@ -75,9 +75,9 @@ def main():
             a.stop(crash=True)
             a.start()
             assert statuses(a)[b.identity["node_id"]] == "retired"
-            a.cli("approve", b.path / "peer.json", ok=False)
+            a.cli("peer", "approve", b.path / "peer.json", ok=False)
             a.cli("sync", d.identity["node_id"])
-            assert a.cli("get", created)["content"]["body"] == "admitted through C"
+            assert a.cli("content", "get", created)["content"]["body"] == "admitted through C"
             print("PASS: four daemons, signed admission/retirement forwarding, retained child, self-retirement, mutual conflict, third-node confirmation, restart")
         finally:
             for node in nodes:
@@ -94,25 +94,25 @@ def owner_recovery():
                 nodes.append(node)
                 node.start()
             a, b, recovery = nodes
-            a.cli("approve", b.path / "peer.json")
-            b.cli("join", a.path / "peer.json")
+            a.cli("peer", "approve", b.path / "peer.json")
+            b.cli("peer", "join", a.path / "peer.json")
             a.cli("sync", b.identity["node_id"])
-            a.cli("trust-recovery-peer", recovery.path / "peer.json", ok=False)
-            a.cli("retire", b.identity["node_id"])
-            b.cli("retire", a.identity["node_id"])
+            a.cli("peer", "trust-recovery-peer", recovery.path / "peer.json", ok=False)
+            a.cli("peer", "retire", b.identity["node_id"])
+            b.cli("peer", "retire", a.identity["node_id"])
             a.cli("sync", b.identity["node_id"], ok=False)
             b.cli("sync", a.identity["node_id"], ok=False)
-            recovery.cli("join-recovery", a.path / "peer.json")
-            a.cli("trust-recovery-peer", recovery.path / "peer.json")
+            recovery.cli("peer", "join-recovery", a.path / "peer.json")
+            a.cli("peer", "trust-recovery-peer", recovery.path / "peer.json")
             a.cli("sync", b.identity["node_id"], ok=False)
             # A local owner's recovery trust is never silently accepted by B.
             assert statuses(b).get(recovery.identity["node_id"]) != "active"
-            b.cli("trust-recovery-peer", recovery.path / "peer.json")
+            b.cli("peer", "trust-recovery-peer", recovery.path / "peer.json")
             for node in [a, b]:
-                recovery.cli("approve", node.path / "peer.json")
+                recovery.cli("peer", "approve", node.path / "peer.json")
             recovery.cli("sync", a.identity["node_id"], ok=False)
             recovery.cli("sync", b.identity["node_id"], ok=False)
-            recovery.cli("retire", b.identity["node_id"])
+            recovery.cli("peer", "retire", b.identity["node_id"])
             dismiss_target(recovery, a)
             recovery.cli("sync", a.identity["node_id"])
             recovery.cli("sync", b.identity["node_id"], ok=False)
@@ -137,27 +137,27 @@ def unseen_retirement():
                 node.start()
             a, b, c = nodes
             for node in [b, c]:
-                a.cli("approve", node.path / "peer.json")
-                node.cli("join", a.path / "peer.json")
+                a.cli("peer", "approve", node.path / "peer.json")
+                node.cli("peer", "join", a.path / "peer.json")
                 a.cli("sync", node.identity["node_id"])
             for _ in range(2):
                 a.cli("sync", b.identity["node_id"])
                 a.cli("sync", c.identity["node_id"])
-            c.cli("retire", b.identity["node_id"])
-            a.cli("retire", c.identity["node_id"])
+            c.cli("peer", "retire", b.identity["node_id"])
+            a.cli("peer", "retire", c.identity["node_id"])
             c.cli("sync", a.identity["node_id"], ok=False)
             a.cli("sync", b.identity["node_id"], ok=False)
             assert statuses(a)[b.identity["node_id"]] == "conflict"
             assert statuses(b)[b.identity["node_id"]] == "conflict"
-            pending = a.cli("members")["pending_retirements"]
+            pending = a.cli("peer", "list")["pending_retirements"]
             assert len(pending) == 1
             certificate = pending[0]["certificate_id"]
-            b.cli("dismiss-retirement", certificate, ok=False)
-            a.cli("confirm-retirement", certificate)
-            assert not a.cli("members")["pending_retirements"]
+            b.cli("peer", "dismiss-retirement", certificate, ok=False)
+            a.cli("peer", "confirm-retirement", certificate)
+            assert not a.cli("peer", "list")["pending_retirements"]
             a.cli("sync", b.identity["node_id"], ok=False)
             assert statuses(b)[b.identity["node_id"]] == "retired"
-            a.cli("dismiss-retirement", certificate, ok=False)
+            a.cli("peer", "dismiss-retirement", certificate, ok=False)
             print("PASS: unseen retirement after issuer retirement holds target; explicit confirmation replaces pending proof atomically")
         finally:
             for node in nodes:

@@ -52,7 +52,7 @@ install -m 600 deploy/systemd/harmion@.service \
 ```
 
 既存クラスタへ追加する場合は `init` に `--cluster CLUSTER_ID` を指定する。
-参加承認と `join`、iroh relay/discovery、OAuth の詳細は
+参加承認と `peer join`、iroh relay/discovery、OAuth の詳細は
 [native の手順](native-quickstart.md#起動と参加)に従う。unit は保存済み設定を使う。
 初期設定は n0 公開リレー・探索を使う開発用構成であり、本番の到達性保証ではない。
 ブラウザ OAuth・管理 Web の CA 登録・管理 UI 自動起動は廃止した。管理は `harmion tui` / 管理 CLI を UDS で使う。
@@ -84,13 +84,13 @@ unit に初期化・復元・鍵生成の `ExecStartPre` はない。初期化�
 
 ```sh
 journalctl --user -u harmion@main.service -n 100 --no-pager
-"$HOME/.local/bin/harmion" --node "$HOME/.local/share/harmion/main" sync-status
+"$HOME/.local/bin/harmion" --node "$HOME/.local/share/harmion/main" sync status
 ```
 
 標準出力の公開登録・ready JSON と標準エラーの診断ログは journal に記録される。
 credential、編集トークン、秘密鍵を unit の引数・環境変数・ログへ追加しない。
 ログを他人に渡す場合は Node ID・接続情報などの公開メタデータも確認する。
-`sync-status` はローカル保存済みの観測を読み、ネットワーク同期を起こさない。
+`sync status` はローカル保存済みの観測を読み、ネットワーク同期を起こさない。
 保存成功はローカル永続化、受領確認はそのPeerで過去に確認した保存、到達性は現在の接続状態であり別物。
 Android が電池・ネットワークの都合で停止していても正常な運用であり、停止・退役を意味しない。
 
@@ -129,8 +129,8 @@ attach はすべて通常のアプリ grant で行い、管理ソケットは使
 # 初回、または refresh が失効したときの接続認可
 wiki-server connect --node "$HOME/.local/share/harmion/main"
 # 別 terminal で所有者が承認する。既存 Provider を置き換える再接続では --replace を付ける。
-harmion --node "$HOME/.local/share/harmion/main" connect-list
-harmion --node "$HOME/.local/share/harmion/main" connect-approve CONNECTION_ID --replace
+harmion --node "$HOME/.local/share/harmion/main" connect list
+harmion --node "$HOME/.local/share/harmion/main" connect approve CONNECTION_ID --replace
 
 systemctl --user daemon-reload
 systemctl --user enable --now harmion-wiki@main.service
@@ -138,7 +138,7 @@ systemctl --user status harmion-wiki@main.service
 journalctl --user -u harmion-wiki@main.service -n 100 --no-pager
 ```
 
-`connect-approve` は所有者の R2 操作なので、署名できる所有者鍵（ssh-agent など）と端末確認が必要。
+`connect approve` は所有者の R2 操作なので、署名できる所有者鍵（ssh-agent など）と端末確認が必要。
 `credentials.json` はノードディレクトリに 0600 で保存され、access token は期限前に自動更新される。
 `harmion-wiki@main.service` を有効にすると `Wants=` により `harmion@main.service` も起動対象になる。
 ログアウト後に止めない場合は `loginctl enable-linger "$USER"` も必要。
@@ -303,10 +303,10 @@ tar -C "$HOME/.local/share/harmion-restore" -xf "$HOME/.local/share/harmion-back
 rm -rf "$HOME/.local/share/harmion-restore" "$HOME/.local/share/harmion-backup.tar"
 ```
 
-復元演習の合否には `identity` だけでなく、`owner-status` の `enforce=true` と
-`audit_valid=true`、再登録した鍵での `owner-enroll`/`join` 成功を含める。
+復元演習の合否には `node identity` だけでなく、`owner status` の `enforce=true` と
+`audit_valid=true`、再登録した鍵での `owner enroll`/`peer join` 成功を含める。
 
-復元演習は四半期に1回以上行い、復元先で `identity`・`sync-status` が読めることを確認する。
+復元演習は四半期に1回以上行い、復元先で `node identity`・`sync status` が読めることを確認する。
 GPG passphrase を失うとバックアップは復号できない。passphrase とノード鍵を同じ場所へ
 置かず、少なくとも1つはオフライン媒体へ保管する。
 
@@ -368,12 +368,12 @@ scripts/cleanup-legacy-admin.sh --apply
 
    ```sh
    systemctl --user is-active harmion@main.service
-   harmion --node "$HOME/.local/share/harmion/main" owner-status
-   harmion --node "$HOME/.local/share/harmion/main" capabilities
+   harmion --node "$HOME/.local/share/harmion/main" owner status
+   harmion --node "$HOME/.local/share/harmion/main" node capabilities
    harmion --node "$HOME/.local/share/harmion/main" tui
    ```
 
-   `owner-status` が `enforce` と所有者 credential を保持し、`capabilities` に `merge-plan`/`export` と
+   `owner status` が `enforce` と所有者 credential を保持し、`node capabilities` に `merge-plan`/`export` と
    `management_subscriptions`/`management_progress`/`management_cancel` が出て、TUI で既存の Content と
    アプリを閲覧できればよい。ノードディレクトリに `admin.secret` がなく、旧 admin app が失効している
    ことも確認する。UDS は runtime dir の 0700 ディレクトリに 0600 で作られる。
@@ -421,7 +421,7 @@ systemctl --user start harmion@main.service
 古いバックアップを元の場所へ戻し、同じ Node ID のまま再開する方法を rollback として使わない。
 相手の受領済み cursor と食い違って更新が届かなくなる可能性がある。
 バックアップから復元する場合は対応するバイナリで `harmiond restore BACKUP_DIR NEW_DIR` を使い、
-**新しい Node ID・鍵・ログ世代で**復元した後、有効なノードから再承認を受けて `join` / `sync` する。
+**新しい Node ID・鍵・ログ世代で**復元した後、有効なノードから再承認を受けて `peer join` / `sync` する。
 詳細と有効なノードがない場合の制限は[復元契約](native-quickstart.md#古いノードバックアップからの復元)を参照。
 復元先は新しい instance を使うか、unit の絶対パスを明示的に変更する。古いノードを同時に起動しない。
 Export は可読なデータ搬出であり、この秘密情報を含む運用バックアップと同じではない。

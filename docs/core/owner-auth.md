@@ -153,14 +153,14 @@ R2 の認可は操作本体と別の transaction で、challenge の消費と `a
 - `admin.secret` と bootstrap admin app 資格情報は廃止した。新規ノードは `admin.secret` を作らず、admin app 行も持たない。管理操作は OS 認証された管理プレーン（UDS / SSH stdio / Android in-process）の所有者プリンシパルで実行する。
 - CLI/TUI と Android の Content 操作は管理プレーンの所有者操作を使う。ローカルアプリは通常の統合接続フローで得た access/refresh token を App API に使う。`harmion` CLI のアプリ固有操作（Interpreter 登録・呼び出し・キャンセル）は `--app-token-file FILE` で通常の access token を明示し、暗黙の管理者資格情報は持たない。
 - 旧ノードの `admin.secret` は起動時に削除し、旧 admin app 行は失効・grant 初期化する。管理プレーンへ移行しても通常アプリ・Content・所有者 credential・enforce・監査・membership は維持される。
-- `harmion --node DIR owner-status` で credential、enforce、回復コードの有無、監査を表示する。所有者鍵の追加・失効・回復は管理プレーンの `owner-enroll`・`owner-revoke`・`owner-recover`、回復コードの再発行は `owner-rotate-recovery` で行う。OS 鍵保管への移動は将来の改善とする。
+- `harmion --node DIR owner status` で credential、enforce、回復コードの有無、監査を表示する。所有者鍵の追加・失効・回復は管理プレーンの `owner-enroll`・`owner-revoke`・`owner-recover`、回復コードの再発行は `owner-rotate-recovery` で行う。OS 鍵保管への移動は将来の改善とする。
 
 ### 4.6 監査
 
 - 監査はノードDBの`owner_audit`テーブルへ追記する。R2 認可時は challenge 消費と同じ認可 transaction で `authorized` を記録する。操作本体側（revoke/recover/enforce 等）が操作結果を記録する場合も、認可の `authorized` 記録とは別のエントリ・transaction である。操作本体の成否は `result=authorized` とは別である。
 - 記録: seq、時刻、actor、operation、target、args hash、credential ID、challenge ID、session ID、result、直前行のhash、entry hash。
 - 本文・トークン・秘密・OAuth codeは記録しない。
-- CLI `owner-status` と TUI の所有者画面で直近の記録と詳細を確認できる。直近32件のチェーン整合性を `audit_valid` で返す。
+- CLI `owner status` と TUI の所有者画面で直近の記録と詳細を確認できる。直近32件のチェーン整合性を `audit_valid` で返す。
 - 同一ユーザーはDBを書き換えられるため、これは改ざん検知であって改ざん防止ではない。必要なら外部へエクスポートする。
 - ファイル出力はExportや外部監査向けに後から追加する。DBを正とする。
 

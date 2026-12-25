@@ -198,7 +198,7 @@ statement は `HOA1\0` に続けて `cluster`、`node`、`operation`、`target`�
 ブラウザリダイレクト、PKCE challenge、loopback callback、OAuth origin、管理用 loopback HTTPS/CA、管理 Web アプリは削除した。接続の状態機械（要求 → 所有者承認 → 単回 code → access/refresh → 回転・再利用検出・期限・失効）は保持し、入口をローカル App API の UDS HTTP と所有者管理プレーンに置く。
 
 1. アプリは App API の `connect-start` に version 2 offer（アプリ名、grant、任意の Provider manifest）を送る。App API は `connection_id` と `request_secret` を返す（redirect_uri/web_origin/PKCE/state はない）。
-2. 所有者は管理 TUI (`harmion tui`) または管理 CLI の `connect-list` / `connect-approve` で要求を確認・承認/拒否する。承認は所有者プリンシパルで実行される。
+2. 所有者は管理 TUI (`harmion tui`) または管理 CLI の `connect list` / `connect approve` で要求を確認・承認/拒否する。承認は所有者プリンシパルで実行される。
 3. アプリは `request_secret` を付けて `connect-status` を確認し、承認後に `connect-complete` を呼ぶ。応答は `code`、`client_id`、`provider`/`providers` であり、access/refresh token は直接返さない。アプリは同じ `request_secret` で `connect-cancel` を呼び、pending の要求だけを取り下げられる。
 4. アプリは App API のローカル token endpoint `POST /app/v1/oauth-token` に JSON で `grant_type`、`client_id`、`code`（または `refresh_token`）を送り、access/refresh token と期限・scope を得る。code は60秒・単回。refresh は回転し、120秒以内の再送は失われた応答の再試行として同じ系列を維持し、それを過ぎた再利用は系列を失効させる。
 5. access token は App API の `Authorization: Bearer` に使う。grant 変更・アプリ失効・Provider 承認は管理プレーンの所有者操作で行う。アプリ自身は `revoke-self` で自分の grant/OAuth 系列を失効できる。
@@ -211,7 +211,7 @@ statement は `HOA1\0` に続けて `cluster`、`node`、`operation`、`target`�
 
 管理プレーンの `provision-manifest` は、所有者がすでに承認済みでActiveな SignedHttps Peer の v4 登録JSONを本文に指定して呼ぶ。App API の `provision-manifest` は削除した。応答は Worker の `/provision` にそのまま渡せる JSON で、`own`（対象のmember）、`root`（クラスタanchorの証明書、16進）、`evidence`（anchorから対象までのAdmit証明書列、root-first、16進の配列）、`contacts`（現在Activeな他のmember）を含む。秘密は含まない。
 
-対象が未承認・未Active・別identityの場合は発行しない。権限不足は HTTP 403、資格情報の失効は HTTP 401。CLI は `harmion provision-manifest <登録JSONファイル|harmion-peer:v1:z:コード> [--out PATH]` で、`--out` を省略すると標準出力へ返す。承認（`approve`）の後に実行し、得たJSONを `/provision` のbootstrap要求へ渡す。再適用の冪等性と競合拒否は `/provision` 側の契約に従う。
+対象が未承認・未Active・別identityの場合は発行しない。権限不足は HTTP 403、資格情報の失効は HTTP 401。CLI は `harmion peer provision-manifest <登録JSONファイル|harmion-peer:v1:z:コード> [--out PATH]` で、`--out` を省略すると標準出力へ返す。承認（`peer approve`）の後に実行し、得たJSONを `/provision` のbootstrap要求へ渡す。再適用の冪等性と競合拒否は `/provision` 側の契約に従う。
 
 管理プレーンの `capabilities` は `merge-plan`・`provision-manifest` 等の対応操作と上限、購読・進捗通知・キャンセル対応（`management_subscriptions`・`management_progress`・`management_cancel`）を返す。App API の `capabilities` はアプリ向け対応操作・上限を返し、`permissions` は自分の grant を返す。
 
@@ -229,7 +229,7 @@ statement は `HOA1\0` に続けて `cluster`、`node`、`operation`、`target`�
 - 取得はローカル状態を読み、ネットワーク接続や同期を起こさない。手動・自動の自発同期が観測を更新する。途中失敗したラウンドの一部ACKは初版では新しい成功観測にしない。観測のDB保存要求を出す前のキャンセルや、保存がコミットされない終了・保存失敗では以前の観測が残る。DB workerへ保存を依頼した後は、呼出し元がキャンセルされても保存が完了し得る。その場合も実際の保存完了まで同一Peerの自発同期を直列化し、古い結果が新しい試行を上書きしない。受領済みの更新や受信cursorを取り消す処理ではない。
 - 観測はSQLite schema v10で保持し再起動後も取得できる。バックアップを新しい Node ID で復元したノードには引き継がない。過去の受領確認は現在オンラインであること、第三ノードへの伝播、将来のバックアップ耐久性、クラスタ全体の最新性を保証しない。何台で保存完了とするかというポリシーも追加しない。
 
-Rust SDK は型付き `Client::sync_status(Option<UpdateId>)`、CLI は `sync-status [--update UPDATE_ID]` を提供する。ローカル保存成功のreceiptとは独立した照会とする。
+Rust SDK は型付き `Client::sync_status(Option<UpdateId>)`、CLI は `sync status [--update UPDATE_ID]` を提供する。ローカル保存成功のreceiptとは独立した照会とする。
 
 ### 同期フロンティア
 
@@ -267,7 +267,7 @@ ProviderはApp API（ローカルはHTTP over UDS、Android SDKは暫定pinned l
 
 grant JSONの`call`と`provide`、`provide_names`は追加フィールドで、false・空のときは従来どおり出力しない。`provide_names`を列挙したアプリが同じ名前のProviderを登録すると、所有者承認を待たずにapprovedになる。grant変更で外れた名前の登録はsupersededになる。`call`/`provide`はRead/Writeを含意せず、所有者の管理権限判定は従来のread/write/manageで維持する。
 
-Rust SDKは`Client::interpreter_list`・`interpreter_describe`・`interpreter_register`・`interpreter_call`・`interpreter_cancel`と、Provider用の`ProviderClient`を提供する（App API は `interpreter-approve` を提供しないため、SDK の承認は管理プレーン/TUI が行う）。ストリーミング入力は`Client::call("interpreter-call-stream", frame_json)`で`start`/`chunk`/`end`/`cancel`を送る。CLIは管理プレーン経由で`interpreter-list`・`interpreter-describe`・`interpreter-approve`、通常のApp資格情報を使うアプリ操作として `--app-token-file` 付きで`interpreter-register`・`interpreter-call`・`interpreter-cancel`を提供する。`admin.secret` による暗黙の管理者資格情報は持たない。
+Rust SDKは`Client::interpreter_list`・`interpreter_describe`・`interpreter_register`・`interpreter_call`・`interpreter_cancel`と、Provider用の`ProviderClient`を提供する（App API は `interpreter-approve` を提供しないため、SDK の承認は管理プレーン/TUI が行う）。ストリーミング入力は`Client::call("interpreter-call-stream", frame_json)`で`start`/`chunk`/`end`/`cancel`を送る。CLIは管理プレーン経由で`interpreter list`・`interpreter describe`・`interpreter approve`、通常のApp資格情報を使うアプリ操作として `--app-token-file` 付きで`interpreter register`・`interpreter call`・`interpreter cancel`を提供する。`admin.secret` による暗黙の管理者資格情報は持たない。
 
 ### 統合接続
 

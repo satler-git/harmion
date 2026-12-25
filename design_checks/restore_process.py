@@ -44,8 +44,8 @@ def main():
             nodes.append(peer)
             original.start()
             peer.start()
-            original.cli("approve", peer.path / "peer.json")
-            peer.cli("join", original.path / "peer.json")
+            original.cli("peer", "approve", peer.path / "peer.json")
+            peer.cli("peer", "join", original.path / "peer.json")
             original.cli("sync", peer.identity["node_id"])
             command(DAEMON, "restore", original.path, root / "live-copy", ok=False)
             first = original.write("create", body="backup only")
@@ -55,7 +55,7 @@ def main():
             before = (backup / "node.db").read_bytes()
             command(DAEMON, "restore", backup, peer.path, ok=False)
             second = peer.write("create", body="peer only")
-            peer.cli("get", first["content_id"], ok=False)
+            peer.cli("content", "get", first["content_id"], ok=False)
 
             restored = Node(root / "restored", backup=backup)
             nodes.append(restored)
@@ -67,13 +67,13 @@ def main():
                 assert (restored.path / name).read_bytes() != (backup / name).read_bytes()
             assert not (restored.path / "admin.secret").exists()
             restored.start()
-            restored.cli("get", second["content_id"], ok=False)
-            assert restored.cli("get", first["content_id"])["content"]["body"] == "backup only"
-            restored.cli("save", backup / "request-1.bin", ok=False)
+            restored.cli("content", "get", second["content_id"], ok=False)
+            assert restored.cli("content", "get", first["content_id"])["content"]["body"] == "backup only"
+            restored.cli("content", "save", backup / "request-1.bin", ok=False)
             # Owner credentials do not cross the restore boundary: R2 must be
             # fail-closed until the owner re-enrolls a key on the stopped node.
-            assert restored.cli("owner-status")["enforce"] is True
-            restored.cli("join", peer.path / "peer.json", ok=False)
+            assert restored.cli("owner", "status")["enforce"] is True
+            restored.cli("peer", "join", peer.path / "peer.json", ok=False)
             restored.stop()
             owner_key = root / "restore-owner-key"
             subprocess.run(
@@ -84,22 +84,22 @@ def main():
             command(DAEMON, "owner-enroll", restored.path,
                     "--ssh-key", owner_key.with_name("restore-owner-key.pub"))
             restored.start()
-            status = restored.cli("owner-status")
+            status = restored.cli("owner", "status")
             assert status["enforce"] is True and status["audit_valid"] is True
             owner_env = {
                 **os.environ,
                 "HARMION_OWNER_SSH_KEY": str(owner_key.with_name("restore-owner-key.pub")),
             }
-            peer.cli("approve", restored.path / "peer.json")
+            peer.cli("peer", "approve", restored.path / "peer.json")
             cli_with_owner_approval(
-                restored, "join", peer.path / "peer.json", env=owner_env
+                restored, "peer", "join", peer.path / "peer.json", env=owner_env
             )
             restored.cli("sync", peer.identity["node_id"])
-            assert peer.cli("get", first["content_id"])["content"]["body"] == "backup only"
-            assert restored.cli("get", second["content_id"])["content"]["body"] == "peer only"
+            assert peer.cli("content", "get", first["content_id"])["content"]["body"] == "backup only"
+            assert restored.cli("content", "get", second["content_id"])["content"]["body"] == "peer only"
             third = restored.write("create", body="after restore")
             restored.cli("sync", peer.identity["node_id"])
-            assert peer.cli("get", third["content_id"])["content"]["body"] == "after restore"
+            assert peer.cli("content", "get", third["content_id"])["content"]["body"] == "after restore"
             print("PASS: offline backup, new node and credentials, bidirectional catch-up and new save")
         finally:
             for node in reversed(nodes):

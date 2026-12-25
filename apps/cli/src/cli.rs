@@ -30,45 +30,110 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Show third-party licenses bundled with this binary.
     Licenses,
-    /// Manage local nodes.
+    /// Manage local nodes, identity, capabilities, and permissions.
     Node {
         #[command(subcommand)]
         command: NodeCommand,
     },
+    /// Manage owner credentials, enforcement, and recovery.
+    Owner {
+        #[command(subcommand)]
+        command: OwnerCommand,
+    },
+    /// Manage peers and membership.
+    Peer {
+        #[command(subcommand)]
+        command: PeerCommand,
+    },
+    /// Run synchronization or read synchronization status.
+    #[command(
+        args_conflicts_with_subcommands = true,
+        subcommand_precedence_over_arg = true
+    )]
+    Sync {
+        #[command(subcommand)]
+        command: Option<SyncCommand>,
+        /// Peer node ID to synchronize with (shorthand for `sync run ID`).
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+    },
+    /// Manage integrated connection requests.
+    Connect {
+        #[command(subcommand)]
+        command: ConnectCommand,
+    },
+    /// Change application grants.
+    App {
+        #[command(subcommand)]
+        command: AppCommand,
+    },
+    /// Manage Interpreter providers and invocations.
+    Interpreter {
+        #[command(subcommand)]
+        command: InterpreterCommand,
+    },
+    /// Read or modify content.
+    Content {
+        #[command(subcommand)]
+        command: ContentCommand,
+    },
+    /// Open the interactive management TUI.
+    Tui {
+        /// Initial screen: approvals, nodes, apps, owner, export, or content.
+        screen: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum NodeCommand {
+    /// List initialized local node names.
+    List,
     /// Read node identity.
     Identity,
     /// Read supported capabilities.
     Capabilities,
     /// Read current permissions.
     Permissions,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum OwnerCommand {
+    /// Show owner credentials, enforcement and recent approvals.
+    Status,
+    /// Add a backup owner SSH public key (requires an existing owner approval).
+    Enroll {
+        key: String,
+        #[arg(long, default_value = "owner")]
+        label: String,
+    },
+    /// Revoke an owner credential by its ID (requires an existing approval).
+    Revoke { credential: String },
+    /// Recover ownership with the offline recovery code and a new SSH key.
+    Recover {
+        /// File holding the one-time recovery code (mode 0600).
+        #[arg(long, value_name = "PATH")]
+        recovery_code_file: String,
+        key: String,
+        #[arg(long, default_value = "owner")]
+        label: String,
+    },
+    /// Enable or disable owner enforcement.
+    Enforce {
+        #[arg(action = clap::ArgAction::Set)]
+        enable: bool,
+    },
+    /// Reissue the offline recovery code and invalidate the old one.
+    RotateRecovery,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum PeerCommand {
     /// List cluster members.
-    Members,
+    List,
     /// Join using an owner-verified peer registration.
     Join { path: String },
     /// Join for explicit local owner recovery.
     JoinRecovery { path: String },
-    /// Export into a new owner-only directory.
-    Export { path: String },
-    /// Get content.
-    Get { id: String },
-    /// Read content conflicts.
-    Conflicts { id: String },
-    /// Inspect content history.
-    Inspect { id: String },
-    /// Synchronize with a peer.
-    Sync { id: String },
-    /// Read historical replication confirmations (owner only; does not contact peers).
-    SyncStatus {
-        /// Check a saved update ID, not a Content ID. Unconfirmed does not mean absent.
-        #[arg(long, value_name = "UPDATE_ID")]
-        update: Option<String>,
-    },
-    /// Retire a peer.
-    Retire { id: String },
-    /// Dismiss retirement evidence.
-    DismissRetirement { id: String },
-    /// Confirm retirement evidence.
-    ConfirmRetirement { id: String },
     /// Approve a peer registration.
     Approve { path: String },
     /// Export the provisioning manifest for an approved signed-HTTPS peer.
@@ -79,64 +144,75 @@ pub(crate) enum Command {
         #[arg(long, value_name = "PATH")]
         out: Option<String>,
     },
-    /// Change application grants.
-    ChangeGrants { path: String },
-    /// List Interpreter providers visible to this app.
-    InterpreterList,
-    /// Describe an Interpreter provider by ID.
-    InterpreterDescribe { id: String },
-    /// Register or update this app's interpreter manifest from a JSON file.
-    InterpreterRegister { path: String },
-    /// Approve a pending Interpreter provider (owner only).
-    InterpreterApprove {
+    /// Retire a peer.
+    Retire { id: String },
+    /// Dismiss retirement evidence.
+    DismissRetirement { id: String },
+    /// Confirm retirement evidence.
+    ConfirmRetirement { id: String },
+    /// Trust a peer for explicit local owner recovery.
+    TrustRecoveryPeer { path: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SyncCommand {
+    /// Synchronize with a peer.
+    Run {
+        /// Peer node ID.
         id: String,
-        #[arg(long)]
-        replace: bool,
     },
-    /// Call an Interpreter using a JSON request file.
-    InterpreterCall { request: String },
-    /// Cancel one of this app's interpreter invocations.
-    InterpreterCancel { id: String },
+    /// Read historical replication confirmations (owner only; does not contact peers).
+    Status {
+        /// Check a saved update ID, not a Content ID. Unconfirmed does not mean absent.
+        #[arg(long, value_name = "UPDATE_ID")]
+        update: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ConnectCommand {
     /// List integrated connection requests.
-    ConnectList,
+    List,
     /// Approve or deny an integrated connection request (owner only).
-    ConnectApprove {
+    Approve {
         id: String,
         #[arg(long)]
         deny: bool,
         #[arg(long)]
         replace: bool,
     },
-    /// Trust a peer for explicit local owner recovery.
-    TrustRecoveryPeer { path: String },
-    /// Show owner credentials, enforcement and recent approvals.
-    OwnerStatus,
-    /// Add a backup owner SSH public key (requires an existing owner approval).
-    OwnerEnroll {
-        key: String,
-        #[arg(long, default_value = "owner")]
-        label: String,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AppCommand {
+    /// Change application grants.
+    Grants { path: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum InterpreterCommand {
+    /// List Interpreter providers visible to this app.
+    List,
+    /// Describe an Interpreter provider by ID.
+    Describe { id: String },
+    /// Register or update this app's interpreter manifest from a JSON file.
+    Register { path: String },
+    /// Approve a pending Interpreter provider (owner only).
+    Approve {
+        id: String,
+        #[arg(long)]
+        replace: bool,
     },
-    /// Revoke an owner credential by its ID (requires an existing approval).
-    OwnerRevoke { credential: String },
-    /// Recover ownership with the offline recovery code and a new SSH key.
-    OwnerRecover {
-        /// File holding the one-time recovery code (mode 0600).
-        #[arg(long, value_name = "PATH")]
-        recovery_code_file: String,
-        key: String,
-        #[arg(long, default_value = "owner")]
-        label: String,
-    },
-    /// Enable or disable owner enforcement.
-    OwnerEnforce {
-        #[arg(action = clap::ArgAction::Set)]
-        enable: bool,
-    },
-    /// Reissue the offline recovery code and invalidate the old one.
-    OwnerRotateRecovery,
-    /// Replay a persisted save request.
-    Save { path: String },
+    /// Call an Interpreter using a JSON request file.
+    Call { request: String },
+    /// Cancel one of this app's interpreter invocations.
+    Cancel { id: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ContentCommand {
+    /// Get content.
+    Get { id: String },
     /// Create content from a body file.
     Create {
         source: String,
@@ -150,6 +226,8 @@ pub(crate) enum Command {
         source: String,
         request_file: String,
     },
+    /// Replay a persisted save request.
+    Save { path: String },
     /// Restore content, replacing all known fields with the supplied body.
     Restore {
         id: String,
@@ -185,13 +263,23 @@ pub(crate) enum Command {
         selections: String,
         request_file: String,
     },
-    /// Open the interactive management TUI.
-    Tui {
-        /// Initial screen: approvals, nodes, apps, owner, export, or content.
-        screen: Option<String>,
+    /// Read content conflicts.
+    Conflicts { id: String },
+    /// Inspect content history.
+    Inspect { id: String },
+    /// Export all data into a new owner-only directory.
+    Export { path: String },
+    /// Read merge inputs or plan a merge.
+    Merge {
+        #[command(subcommand)]
+        command: MergeCommand,
     },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum MergeCommand {
     /// Read merge inputs.
-    MergeBase {
+    Base {
         id: String,
         token: String,
         left: String,
@@ -199,7 +287,7 @@ pub(crate) enum Command {
         base: Option<String>,
     },
     /// Plan a merge.
-    MergePlan {
+    Plan {
         id: String,
         token: String,
         left: String,
@@ -208,61 +296,138 @@ pub(crate) enum Command {
     },
 }
 
-#[derive(Subcommand)]
-pub(crate) enum NodeCommand {
-    /// List initialized local node names.
-    List,
-}
-
 impl Command {
     pub fn operation(&self) -> &'static str {
         match self {
             Self::Licenses => "licenses",
-            Self::Node { .. } => "node",
+            Self::Node { command } => command.operation(),
+            Self::Owner { command } => command.operation(),
+            Self::Peer { command } => command.operation(),
+            Self::Sync { command, .. } => match command {
+                Some(SyncCommand::Status { .. }) => "sync-status",
+                _ => "sync",
+            },
+            Self::Connect { command } => command.operation(),
+            Self::App { command } => command.operation(),
+            Self::Interpreter { command } => command.operation(),
+            Self::Content { command } => command.operation(),
+            Self::Tui { .. } => "tui",
+        }
+    }
+
+    /// Reject `sync` without either a positional ID or a subcommand.
+    pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if let Self::Sync {
+            command: None,
+            id: None,
+        } = self
+        {
+            return Err("sync requires a peer ID, `sync run ID`, or `sync status`");
+        }
+        Ok(())
+    }
+
+    pub fn is_app_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Interpreter {
+                command: InterpreterCommand::Register { .. }
+                    | InterpreterCommand::Call { .. }
+                    | InterpreterCommand::Cancel { .. }
+            }
+        )
+    }
+}
+
+impl NodeCommand {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::List => "node",
             Self::Identity => "identity",
             Self::Capabilities => "capabilities",
             Self::Permissions => "permissions",
-            Self::Members => "members",
+        }
+    }
+}
+
+impl OwnerCommand {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Status => "owner-status",
+            Self::Enroll { .. } => "owner-enroll",
+            Self::Revoke { .. } => "owner-revoke",
+            Self::Recover { .. } => "owner-recover",
+            Self::Enforce { .. } => "owner-enforce",
+            Self::RotateRecovery => "owner-rotate-recovery",
+        }
+    }
+}
+
+impl PeerCommand {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::List => "members",
             Self::Join { .. } => "join",
             Self::JoinRecovery { .. } => "join-recovery",
-            Self::Export { .. } => "export",
-            Self::Get { .. } => "get",
-            Self::Conflicts { .. } => "conflicts",
-            Self::Inspect { .. } => "inspect",
-            Self::Sync { .. } => "sync",
-            Self::SyncStatus { .. } => "sync-status",
+            Self::Approve { .. } => "approve",
+            Self::ProvisionManifest { .. } => "provision-manifest",
             Self::Retire { .. } => "retire",
             Self::DismissRetirement { .. } => "dismiss-retirement",
             Self::ConfirmRetirement { .. } => "confirm-retirement",
-            Self::Approve { .. } => "approve",
-            Self::ProvisionManifest { .. } => "provision-manifest",
-            Self::ChangeGrants { .. } => "change-grants",
-            Self::InterpreterList => "interpreter-list",
-            Self::InterpreterDescribe { .. } => "interpreter-describe",
-            Self::InterpreterRegister { .. } => "interpreter-register",
-            Self::InterpreterApprove { .. } => "interpreter-approve",
-            Self::InterpreterCall { .. } => "interpreter-call",
-            Self::InterpreterCancel { .. } => "interpreter-cancel",
-            Self::ConnectList => "connect-list",
-            Self::ConnectApprove { .. } => "connect-approve",
             Self::TrustRecoveryPeer { .. } => "trust-recovery-peer",
-            Self::OwnerStatus => "owner-status",
-            Self::OwnerEnroll { .. } => "owner-enroll",
-            Self::OwnerRevoke { .. } => "owner-revoke",
-            Self::OwnerRecover { .. } => "owner-recover",
-            Self::OwnerEnforce { .. } => "owner-enforce",
-            Self::OwnerRotateRecovery => "owner-rotate-recovery",
-            Self::Save { .. } => "save",
+        }
+    }
+}
+
+impl ConnectCommand {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::List => "connect-list",
+            Self::Approve { .. } => "connect-approve",
+        }
+    }
+}
+
+impl AppCommand {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Grants { .. } => "change-grants",
+        }
+    }
+}
+
+impl InterpreterCommand {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::List => "interpreter-list",
+            Self::Describe { .. } => "interpreter-describe",
+            Self::Register { .. } => "interpreter-register",
+            Self::Approve { .. } => "interpreter-approve",
+            Self::Call { .. } => "interpreter-call",
+            Self::Cancel { .. } => "interpreter-cancel",
+        }
+    }
+}
+
+impl ContentCommand {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Get { .. } => "get",
             Self::Create { .. } => "create",
             Self::Edit { .. } => "edit",
+            Self::Save { .. } => "save",
             Self::Restore { .. } => "restore",
             Self::Delete { .. } => "delete",
             Self::Keep { .. } => "keep",
             Self::Resolve { .. } => "resolve",
             Self::Select { .. } => "select",
-            Self::Tui { .. } => "tui",
-            Self::MergeBase { .. } => "merge-base",
-            Self::MergePlan { .. } => "merge-plan",
+            Self::Conflicts { .. } => "conflicts",
+            Self::Inspect { .. } => "inspect",
+            Self::Export { .. } => "export",
+            Self::Merge { command } => match command {
+                MergeCommand::Base { .. } => "merge-base",
+                MergeCommand::Plan { .. } => "merge-plan",
+            },
         }
     }
 }
@@ -280,118 +445,376 @@ mod tests {
     }
 
     #[test]
-    fn resolve_requires_versions_and_preserves_their_order() {
-        assert!(parse(&["resolve", "id", "token", "body", "request"]).is_err());
-        let cli = parse(&["resolve", "id", "token", "body", "request", "v2", "v1"]).unwrap();
-        let Command::Resolve { versions, .. } = cli.command else {
-            panic!("expected resolve")
-        };
-        assert_eq!(versions, ["v2", "v1"]);
-    }
-
-    #[test]
-    fn sync_status_accepts_an_optional_update_id() {
-        let cli = parse(&["sync-status"]).unwrap();
-        assert!(matches!(cli.command, Command::SyncStatus { update: None }));
-        let cli = parse(&["sync-status", "--update", "update-id"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::SyncStatus { update: Some(id) } if id == "update-id")
-        );
-        assert!(parse(&["sync-status", "content-id"]).is_err());
-        assert!(parse(&["sync-status", "--update"]).is_err());
-    }
-
-    #[test]
-    fn owner_enforce_takes_an_explicit_boolean() {
-        let cli = parse(&["owner-enforce", "true"]).unwrap();
+    fn node_subcommands_cover_list_identity_capabilities_and_permissions() {
         assert!(matches!(
-            cli.command,
-            Command::OwnerEnforce { enable: true }
+            parse(&["node", "list"]).unwrap().command,
+            Command::Node {
+                command: NodeCommand::List
+            }
         ));
-        let cli = parse(&["owner-enforce", "false"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::OwnerEnforce { enable: false }
-        ));
-        assert!(parse(&["owner-enforce"]).is_err());
-        assert!(parse(&["owner-enforce", "maybe"]).is_err());
-    }
-
-    #[test]
-    fn owner_rotate_recovery_parses_and_takes_no_arguments() {
-        let cli = parse(&["owner-rotate-recovery"]).unwrap();
-        assert!(matches!(cli.command, Command::OwnerRotateRecovery));
-        assert!(parse(&["owner-rotate-recovery", "extra"]).is_err());
-    }
-
-    #[test]
-    fn merge_base_accepts_at_most_one_explicit_base() {
-        for operation in ["merge-base", "merge-plan"] {
-            assert!(parse(&[operation, "id", "token", "left", "right"]).is_ok());
-            assert!(parse(&[operation, "id", "token", "left", "right", "base"]).is_ok());
-            assert!(parse(&[operation, "id", "token", "left", "right", "base", "extra"]).is_err());
+        for (arguments, operation) in [
+            (&["node", "identity"][..], "identity"),
+            (&["node", "capabilities"][..], "capabilities"),
+            (&["node", "permissions"][..], "permissions"),
+        ] {
+            let cli = parse(arguments).unwrap();
+            assert_eq!(cli.command.operation(), operation);
         }
+        assert!(matches!(
+            parse(&["node", "identity"]).unwrap().command,
+            Command::Node {
+                command: NodeCommand::Identity
+            }
+        ));
+        assert!(parse(&["node"]).is_err());
+        assert!(parse(&["identity"]).is_err());
+    }
+
+    #[test]
+    fn owner_subcommands_keep_their_arguments() {
+        let cli = parse(&["owner", "status"]).unwrap();
+        assert_eq!(cli.command.operation(), "owner-status");
+        let cli = parse(&["owner", "enroll", "/tmp/key.pub", "--label", "backup"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Owner {
+                command: OwnerCommand::Enroll { ref key, ref label }
+            } if key == "/tmp/key.pub" && label == "backup"
+        ));
+        let cli = parse(&["owner", "revoke", "credential"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Owner {
+                command: OwnerCommand::Revoke { ref credential }
+            } if credential == "credential"
+        ));
+        let cli = parse(&[
+            "owner",
+            "recover",
+            "--recovery-code-file",
+            "/tmp/code",
+            "/tmp/new.pub",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Owner {
+                command: OwnerCommand::Recover {
+                    ref recovery_code_file,
+                    ref key,
+                    ref label,
+                }
+            } if recovery_code_file == "/tmp/code" && key == "/tmp/new.pub" && label == "owner"
+        ));
+        assert!(matches!(
+            parse(&["owner", "enforce", "true"]).unwrap().command,
+            Command::Owner {
+                command: OwnerCommand::Enforce { enable: true }
+            }
+        ));
+        assert!(matches!(
+            parse(&["owner", "enforce", "false"]).unwrap().command,
+            Command::Owner {
+                command: OwnerCommand::Enforce { enable: false }
+            }
+        ));
+        assert!(parse(&["owner", "enforce"]).is_err());
+        assert!(parse(&["owner", "enforce", "maybe"]).is_err());
+        let cli = parse(&["owner", "rotate-recovery"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Owner {
+                command: OwnerCommand::RotateRecovery
+            }
+        ));
+        assert_eq!(cli.command.operation(), "owner-rotate-recovery");
+        assert!(parse(&["owner", "rotate-recovery", "extra"]).is_err());
+        assert!(parse(&["owner-status"]).is_err());
+    }
+
+    #[test]
+    fn peer_subcommands_keep_their_operations() {
+        for (arguments, operation) in [
+            (&["peer", "list"][..], "members"),
+            (&["peer", "join", "peer.json"][..], "join"),
+            (&["peer", "join-recovery", "peer.json"][..], "join-recovery"),
+            (&["peer", "approve", "peer.json"][..], "approve"),
+            (&["peer", "retire", "id"][..], "retire"),
+            (
+                &["peer", "dismiss-retirement", "id"][..],
+                "dismiss-retirement",
+            ),
+            (
+                &["peer", "confirm-retirement", "id"][..],
+                "confirm-retirement",
+            ),
+            (
+                &["peer", "trust-recovery-peer", "peer.json"][..],
+                "trust-recovery-peer",
+            ),
+        ] {
+            let cli = parse(arguments).unwrap();
+            assert_eq!(cli.command.operation(), operation, "{arguments:?}");
+        }
+        let cli = parse(&["peer", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Peer {
+                command: PeerCommand::List
+            }
+        ));
+        assert!(parse(&["members"]).is_err());
     }
 
     #[test]
     fn provision_manifest_accepts_a_file_or_code_and_optional_output() {
-        let cli = parse(&["provision-manifest", "peer.json"]).unwrap();
+        let cli = parse(&["peer", "provision-manifest", "peer.json"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::ProvisionManifest { out: None, .. }
+            Command::Peer {
+                command: PeerCommand::ProvisionManifest { out: None, .. }
+            }
         ));
         let cli = parse(&[
+            "peer",
             "provision-manifest",
             "harmion-peer:v1:z:abc",
             "--out",
             "manifest.json",
         ])
         .unwrap();
-        let Command::ProvisionManifest { peer, out } = cli.command else {
+        let Command::Peer {
+            command: PeerCommand::ProvisionManifest { peer, out },
+        } = cli.command
+        else {
             panic!("expected provision-manifest")
         };
         assert_eq!(peer, "harmion-peer:v1:z:abc");
         assert_eq!(out.as_deref(), Some("manifest.json"));
-        assert!(parse(&["provision-manifest", "peer", "extra"]).is_err());
+        assert!(parse(&["peer", "provision-manifest", "peer", "extra"]).is_err());
+        assert!(parse(&["provision-manifest", "peer.json"]).is_err());
     }
 
     #[test]
-    fn interpreter_commands_parse_provider_and_invocation_ids() {
-        assert!(matches!(
-            parse(&["interpreter-list"]).unwrap().command,
-            Command::InterpreterList
-        ));
-        let cli = parse(&["interpreter-describe", "id"]).unwrap();
-        assert!(matches!(cli.command, Command::InterpreterDescribe { id } if id == "id"));
-        let cli = parse(&["interpreter-approve", "id", "--replace"]).unwrap();
+    fn sync_supports_shorthand_run_and_status() {
+        let cli = parse(&["sync", "peer-id"]).unwrap();
+        assert_eq!(cli.command.operation(), "sync");
         assert!(matches!(
             cli.command,
-            Command::InterpreterApprove { id, replace: true } if id == "id"
+            Command::Sync {
+                command: None,
+                id: Some(ref id)
+            } if id == "peer-id"
         ));
-        let cli = parse(&["interpreter-register", "manifest.json"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::InterpreterRegister { path } if path == "manifest.json")
+        let cli = parse(&["sync", "run", "peer-id"]).unwrap();
+        assert_eq!(cli.command.operation(), "sync");
+        assert!(matches!(
+            cli.command,
+            Command::Sync {
+                command: Some(SyncCommand::Run { ref id }),
+                id: None,
+            } if id == "peer-id"
+        ));
+        let cli = parse(&["sync", "status"]).unwrap();
+        assert_eq!(cli.command.operation(), "sync-status");
+        assert!(matches!(
+            cli.command,
+            Command::Sync {
+                command: Some(SyncCommand::Status { update: None }),
+                id: None,
+            }
+        ));
+        let cli = parse(&["sync", "status", "--update", "update-id"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Sync {
+                command: Some(SyncCommand::Status { update: Some(ref id) }),
+                ..
+            } if id == "update-id"
+        ));
+        assert!(parse(&["sync", "status", "content-id"]).is_err());
+        assert!(parse(&["sync", "status", "--update"]).is_err());
+        let cli = parse(&["sync"]).unwrap();
+        assert!(cli.command.validate().is_err());
+        assert!(parse(&["sync", "run"]).is_err());
+        assert!(parse(&["sync-status"]).is_err());
+    }
+
+    #[test]
+    fn connect_app_and_interpreter_subcommands_parse() {
+        assert!(matches!(
+            parse(&["connect", "list"]).unwrap().command,
+            Command::Connect {
+                command: ConnectCommand::List
+            }
+        ));
+        assert!(matches!(
+            parse(&["connect", "approve", "id", "--deny", "--replace"])
+                .unwrap()
+                .command,
+            Command::Connect {
+                command: ConnectCommand::Approve {
+                    ref id,
+                    deny: true,
+                    replace: true,
+                }
+            } if id == "id"
+        ));
+        assert!(matches!(
+            parse(&["app", "grants", "grants.json"]).unwrap().command,
+            Command::App {
+                command: AppCommand::Grants { ref path }
+            } if path == "grants.json"
+        ));
+        assert_eq!(
+            parse(&["app", "grants", "grants.json"])
+                .unwrap()
+                .command
+                .operation(),
+            "change-grants"
         );
-        let cli = parse(&["interpreter-call", "call.json"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::InterpreterCall { request } if request == "call.json")
+
+        assert_eq!(
+            parse(&["interpreter", "list"]).unwrap().command.operation(),
+            "interpreter-list"
         );
-        let cli = parse(&["interpreter-cancel", "id"]).unwrap();
-        assert!(matches!(cli.command, Command::InterpreterCancel { id } if id == "id"));
-        assert!(parse(&["interpreter-describe"]).is_err());
-        assert!(parse(&["interpreter-cancel", "id", "extra"]).is_err());
+        let cli = parse(&["interpreter", "describe", "id"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Interpreter {
+                command: InterpreterCommand::Describe { ref id }
+            } if id == "id"
+        ));
+        let cli = parse(&["interpreter", "approve", "id", "--replace"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Interpreter {
+                command: InterpreterCommand::Approve { ref id, replace: true }
+            } if id == "id"
+        ));
+        let cli = parse(&["interpreter", "register", "manifest.json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Interpreter {
+                command: InterpreterCommand::Register { ref path }
+            } if path == "manifest.json"
+        ));
+        assert!(cli.command.is_app_only());
+        let cli = parse(&["interpreter", "call", "call.json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Interpreter {
+                command: InterpreterCommand::Call { ref request }
+            } if request == "call.json"
+        ));
+        assert!(cli.command.is_app_only());
+        let cli = parse(&["interpreter", "cancel", "id"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Interpreter {
+                command: InterpreterCommand::Cancel { ref id }
+            } if id == "id"
+        ));
+        assert!(cli.command.is_app_only());
+        assert!(parse(&["interpreter"]).is_err());
+        assert!(parse(&["interpreter", "describe"]).is_err());
+        assert!(parse(&["interpreter", "cancel", "id", "extra"]).is_err());
+    }
+
+    #[test]
+    fn content_subcommands_validate_versions_and_merge_bases() {
+        assert!(matches!(
+            parse(&["content", "get", "id"]).unwrap().command,
+            Command::Content {
+                command: ContentCommand::Get { ref id }
+            } if id == "id"
+        ));
+        assert!(matches!(
+            parse(&["content", "create", "body", "request", "note"])
+                .unwrap()
+                .command,
+            Command::Content {
+                command: ContentCommand::Create {
+                    ref source,
+                    ref request_file,
+                    ref kinds,
+                }
+            } if source == "body" && request_file == "request" && kinds == &["note".to_owned()]
+        ));
+        assert!(matches!(
+            parse(&["content", "save", "request"]).unwrap().command,
+            Command::Content {
+                command: ContentCommand::Save { ref path }
+            } if path == "request"
+        ));
+        assert!(parse(&["content", "resolve", "id", "token", "body", "request"]).is_err());
+        let cli = parse(&[
+            "content", "resolve", "id", "token", "body", "request", "v2", "v1",
+        ])
+        .unwrap();
+        let Command::Content {
+            command: ContentCommand::Resolve { versions, .. },
+        } = cli.command
+        else {
+            panic!("expected resolve")
+        };
+        assert_eq!(versions, ["v2", "v1"]);
+        assert!(matches!(
+            parse(&["content", "edit", "id", "token", "body", "request"])
+                .unwrap()
+                .command,
+            Command::Content {
+                command: ContentCommand::Edit { .. }
+            }
+        ));
+        for operation in ["base", "plan"] {
+            let no_base = [
+                "content", "merge", operation, "id", "token", "left", "right",
+            ];
+            assert!(parse(&no_base).is_ok());
+            let with_base = [
+                "content", "merge", operation, "id", "token", "left", "right", "base",
+            ];
+            assert!(parse(&with_base).is_ok());
+            let extra = [
+                "content", "merge", operation, "id", "token", "left", "right", "base", "extra",
+            ];
+            assert!(parse(&extra).is_err());
+        }
+        let cli = parse(&["content", "merge", "base", "id", "token", "l", "r"]).unwrap();
+        assert_eq!(cli.command.operation(), "merge-base");
+        let cli = parse(&["content", "merge", "plan", "id", "token", "l", "r"]).unwrap();
+        assert_eq!(cli.command.operation(), "merge-plan");
+        assert!(matches!(
+            parse(&["content", "export", "path"]).unwrap().command,
+            Command::Content {
+                command: ContentCommand::Export { ref path }
+            } if path == "path"
+        ));
+        assert!(parse(&["get", "id"]).is_err());
+        assert!(parse(&["merge-base", "id"]).is_err());
     }
 
     #[test]
     fn app_token_file_is_a_global_option() {
-        let cli = parse(&["--app-token-file", "token", "interpreter-call", "call.json"]).unwrap();
+        let cli = parse(&[
+            "--app-token-file",
+            "token",
+            "interpreter",
+            "call",
+            "call.json",
+        ])
+        .unwrap();
         assert_eq!(cli.app_token_file.as_deref(), Some("token"));
         assert!(matches!(
             cli.command,
-            Command::InterpreterCall { ref request } if request == "call.json"
+            Command::Interpreter {
+                command: InterpreterCommand::Call { ref request }
+            } if request == "call.json"
         ));
         let cli = parse(&[
-            "interpreter-register",
+            "interpreter",
+            "register",
             "manifest.json",
             "--app-token-file",
             "token",
@@ -400,15 +823,22 @@ mod tests {
         assert_eq!(cli.app_token_file.as_deref(), Some("token"));
         assert!(matches!(
             cli.command,
-            Command::InterpreterRegister { ref path } if path == "manifest.json"
+            Command::Interpreter {
+                command: InterpreterCommand::Register { ref path }
+            } if path == "manifest.json"
         ));
     }
 
     #[test]
-    fn licenses_is_a_local_command() {
+    fn licenses_and_tui_are_top_level_commands() {
         let cli = Cli::try_parse_from(["harmion", "licenses"]).unwrap();
         assert!(cli.node.is_none());
         assert!(matches!(cli.command, Command::Licenses));
+        let cli = Cli::try_parse_from(["harmion", "tui", "approvals"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Tui { screen: Some(ref screen) } if screen == "approvals"
+        ));
     }
 
     #[test]
@@ -421,14 +851,14 @@ mod tests {
             clap::error::ErrorKind::DisplayHelp
         );
         assert_eq!(
-            parse(&["edit", "id"]).err().unwrap().kind(),
+            parse(&["content", "edit", "id"]).err().unwrap().kind(),
             clap::error::ErrorKind::MissingRequiredArgument
         );
         assert_eq!(
             parse(&["unknown"]).err().unwrap().kind(),
             clap::error::ErrorKind::InvalidSubcommand
         );
-        let cli = Cli::try_parse_from(["harmion", "identity"]).unwrap();
+        let cli = Cli::try_parse_from(["harmion", "node", "identity"]).unwrap();
         assert!(cli.node.is_none());
         assert!(matches!(
             Cli::try_parse_from(["harmion", "node", "list"])

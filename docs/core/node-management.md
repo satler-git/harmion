@@ -106,7 +106,7 @@ Cloudflare ── 別系統 ─────────────────�
 ### 6.1 現状
 
 - Desktop の初回登録は `harmiond owner-enroll --ssh-key PATH`。daemon 停止中にノードディレクトリロックを保持して DB を直接開き、`enroll_initial` を呼んで `enforce=1` と回復コードを一度だけ返す。`admin.secret` の管理grantは参照しない。
-- Desktop の追加登録は `harmion owner-enroll`。既存の所有者 assertion が必要な R2。
+- Desktop の追加登録は `harmion owner enroll`。既存の所有者 assertion が必要な R2。
 - Restore は credential なし・`enforce=1` にして、offline の再登録を必須にする。
 - Android の初回登録はアプリ内の `enrollOwner`。実行中の node で in-process 管理チャネルから `enroll_initial` を呼ぶ（credentialが0件のときだけ成功し、`admin.secret` は確認しない）。所有者鍵はアプリが生成した Ed25519 seed で、Android Keystore の AES-GCM 鍵（生体認証必須）で包んで保存する。署名は SSHSIG、namespace は `harmion-owner`。
 - Android の追加・失効・回復・enforce は既存の `OwnerAdmin` 経由で R2 を呼ぶ。

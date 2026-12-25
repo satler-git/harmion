@@ -96,17 +96,17 @@ def check(node, directory):
         assert json.loads(gzip.decompress(decoded)) == snapshot["identity"]
 
         content = node.write("create", body="head\ncenter\ntail\n")["content_id"]
-        fixed = node.cli("get", content)["edit_token"]
+        fixed = node.cli("content", "get", content)["edit_token"]
         a = node.write("edit", content, fixed, body="LEFT\ncenter\ntail\n")["result"]["update_id"]
         b = node.write("edit", content, fixed, body="head\ncenter\nRIGHT\n")["result"]["update_id"]
         assert call("/contents", {}, session)["items"][0]["conflicted"]
         inspected = call("/inspect", {"content":content}, session)
         token = inspected["token"]
-        base = node.cli("merge-base", content, token, a, b)
+        base = node.cli("content", "merge", "base", content, token, a, b)
         assert base["text"] == "head\ncenter\ntail\n"
         proposal = call("/merge", {"content":content, "token":token, "left":a, "right":b}, session)
         assert proposal["text"] == "LEFT\ncenter\nRIGHT\n" and not proposal["has_conflicts"]
-        assert len(node.cli("conflicts", content)["candidates"][0]["candidates"]) == 2
+        assert len(node.cli("content", "conflicts", content)["candidates"][0]["candidates"]) == 2
         late = node.write("edit", content, fixed, body="late\n")["result"]["update_id"]
         call("/merge", {"content":content, "token":token, "left":a, "right":late}, session, status=400)
         edit = {"type":"body","text":proposal["text"],"versions":[a,b]}
@@ -121,27 +121,27 @@ def check(node, directory):
         picks = [{"field":conflict["field"], "version":result["update_id"], "replaces":list(versions)}]
         call("/resolve", {"content":content, "token":new_view["token"], "request_id":"2" * 64,
                           "edit":{"type":"select","fields":picks}}, session)
-        merged_view = node.cli("get", content)
+        merged_view = node.cli("content", "get", content)
         assert merged_view["content"]["body"] == proposal["text"]
         node.write("delete", content, merged_view["edit_token"])
         deleted = call("/inspect", {"content":content}, session)
         assert deleted["deleted"]
         call("/resolve", {"content":content, "token":deleted["token"], "request_id":"3" * 64,
                           "edit":{"type":"restore","text":"restored","fields":[]}}, session)
-        assert node.cli("get", content)["content"]["body"] == "restored"
+        assert node.cli("content", "get", content)["content"]["body"] == "restored"
 
         def size_prefix(value):
             return len(value).to_bytes(4, "big") + value
 
-        typed = node.cli("create", node.path / "body.txt", node.path / "typed-create", "wiki")["content_id"]
-        base = bytes.fromhex(node.cli("get", typed)["edit_token"])
+        typed = node.cli("content", "create", node.path / "body.txt", node.path / "typed-create", "wiki")["content_id"]
+        base = bytes.fromhex(node.cli("content", "get", typed)["edit_token"])
         decimal = b"90071992547409931234567"
         attribute = b"\x01" + size_prefix(b"wiki") + size_prefix(b"score") + b"\x01\x03" + size_prefix(decimal)
         raw = b"HRQ\x00\x00\x00\x00\x01" + os.urandom(32) + bytes.fromhex(typed) + b"\x01" + base
         edit_file = node.path / "typed-edit"
         edit_file.write_bytes(raw + b"\x00\x00\x00\x01" + attribute)
-        node.cli("save", edit_file)
-        node.write("delete", typed, node.cli("get", typed)["edit_token"])
+        node.cli("content", "save", edit_file)
+        node.write("delete", typed, node.cli("content", "get", typed)["edit_token"])
         typed_deleted = call("/inspect", {"content":typed}, session)
         fields = [{"field":group["field"],"version":group["candidates"][0]["versions"][0]}
                   for group in typed_deleted["groups"] if group["field"]["type"] != "body"]
@@ -149,12 +149,12 @@ def check(node, directory):
         assert attribute_group["candidates"][0]["value"]["value"] == decimal.decode()
         call("/resolve", {"content":typed, "token":typed_deleted["token"], "request_id":"4" * 64,
                           "edit":{"type":"restore","text":"typed","fields":fields}}, session)
-        typed_content = node.cli("get", typed)["content"]
+        typed_content = node.cli("content", "get", typed)["content"]
         assert typed_content["attributes"][0]["value"] == int(decimal)
         assert typed_content["kinds"] == ["wiki"]
 
         overlap = node.write("create", body="same line\n")["content_id"]
-        shared_token = node.cli("get", overlap)["edit_token"]
+        shared_token = node.cli("content", "get", overlap)["edit_token"]
         left = node.write("edit", overlap, shared_token, body="left line\n")["result"]["update_id"]
         right = node.write("edit", overlap, shared_token, body="right line\n")["result"]["update_id"]
         overlap_view = call("/inspect", {"content":overlap}, session)
@@ -178,9 +178,9 @@ def check(node, directory):
                        for member in call("/members", {}, session)["members"])
             call("/peer-confirm", {"ticket":preview["ticket"]}, session)
             call("/peer-confirm", {"ticket":preview["ticket"]}, session, status=410)
-            peer.cli("join", node.path / "peer.json")
+            peer.cli("peer", "join", node.path / "peer.json")
             call("/node", {"type":"sync","node":peer.identity["node_id"]}, session)
-            assert peer.cli("get", content)["content"]["body"] == "restored"
+            assert peer.cli("content", "get", content)["content"]["body"] == "restored"
             assert any(member["node_id"] == peer.identity["node_id"]
                        for member in call("/members", {}, session)["members"])
         finally:

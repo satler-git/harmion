@@ -95,7 +95,7 @@ not `admin.secret`:
 ```sh
 ./target/debug/wiki-server connect --node ./node-a
 # approve the printed connection_id in `harmion tui` (approval inbox) or with
-# `harmion --node ./node-a connect-approve CONNECTION_ID`
+# `harmion --node ./node-a connect approve CONNECTION_ID`
 # if this replaces an earlier Wiki registration, add `--replace` to connect-approve
 ./target/debug/wiki-server serve --node ./node-a
 ```

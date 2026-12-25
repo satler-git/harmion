@@ -25,7 +25,7 @@ def flow(node, directory):
     assert subprocess.check_output([DAEMON, "oauth-root", node.path]) == root.read_bytes()
     node.start(extra_options=("--oauth-listen", "127.0.0.1:0"))
     origin = node.ready["oauth_origin"]
-    assert node.cli("capabilities")["oauth_origin"] == origin
+    assert node.cli("node", "capabilities")["oauth_origin"] == origin
     assert origin.startswith("https://127.0.0.1:")
     try:
         urlopen(origin + "/oauth/consent", timeout=5)
@@ -129,7 +129,7 @@ def flow(node, directory):
     assert app_call("permissions", access) == desired_grants
     allowed = node.write("create", body="readable")["content_id"]
     # Existing CLI adds kinds after the request path, so create the filtered item explicitly.
-    noted = node.cli("create", node.path / "body.txt", node.path / "note-request", "Note")["content_id"]
+    noted = node.cli("content", "create", node.path / "body.txt", node.path / "note-request", "Note")["content_id"]
     assert app_call("get", access, bytes.fromhex(noted))["content"]["body"] == "readable"
     app_call("get", access, bytes.fromhex(allowed), status=404)
     authorize("deny", access)
@@ -158,7 +158,7 @@ def flow(node, directory):
     def change_grants(grants, revoked=False, ok=True):
         request = directory / "change-grants.json"
         request.write_text(json.dumps({"app_id": client, "grants": grants, "revoked": revoked}))
-        node.cli("change-grants", request, ok=ok)
+        node.cli("app", "grants", request, ok=ok)
 
     change_grants(grants)
     assert app_call("permissions", third["access_token"]) == grants
