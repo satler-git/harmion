@@ -606,6 +606,8 @@ enum PaletteAction {
     CopyPlain,
     /// Copies the active page with embeds expanded and wiki links resolved.
     CopyExpanded,
+    /// Copies the active page's `ContentId`.
+    CopyId,
     Heading {
         line: usize,
         level: usize,
@@ -655,6 +657,16 @@ const COPY_QUERIES: &[&str] = &[
 fn is_copy_query(query: &str) -> bool {
     let query = query.trim().to_ascii_lowercase();
     COPY_QUERIES.contains(&query.as_str())
+}
+
+/// Keywords that reveal the ContentId copy command. Like the other shell
+/// commands it only appears while searching, and the create row stays.
+fn is_id_copy_query(query: &str) -> bool {
+    let query = query.trim().to_ascii_lowercase();
+    matches!(
+        query.as_str(),
+        "id" | "content id" | "contentid" | "idをコピー" | "コンテンツid" | "コンテンツ id"
+    )
 }
 
 /// Rewrites wiki links in expanded copy text into their visible names.
@@ -4781,6 +4793,18 @@ impl FolioState {
         self.close_palette();
     }
 
+    /// Copies the active page's full ContentId for handing the page to another
+    /// tool or agent.
+    fn copy_active_page_id(&self) {
+        let Some((id, _)) = self.active_page_content() else {
+            self.palette_notice
+                .set(Some("開いているページがありません".to_owned()));
+            return;
+        };
+        set_clipboard(ClipboardKind::Clipboard, id);
+        self.close_palette();
+    }
+
     /// Copies the active page after asking the server's `wiki/transclude`
     /// expansion (depth 3) to inline embeds and snippet fences. Missing
     /// references and cycles are left as the server's safe comments. Internal
@@ -4910,7 +4934,9 @@ impl FolioState {
             let needle = query.trim();
             let neovim_keyword = is_neovim_query(needle);
             let neovim = neovim_keyword && self.active_page_content().is_some();
-            let copy = is_copy_query(needle) && self.active_page_content().is_some();
+            let has_page = self.active_page_content().is_some();
+            let copy = is_copy_query(needle) && has_page;
+            let copy_id = has_page && (copy || is_id_copy_query(needle));
             if needle.is_empty() {
                 self.refresh_today();
                 for summary in self.frecency_pages().into_iter().take(PALETTE_EMPTY_LIMIT) {
@@ -5010,6 +5036,15 @@ impl FolioState {
                         nested: false,
                     });
                 }
+                if copy_id {
+                    items.push(PaletteItem {
+                        title: "ID をコピー".to_owned(),
+                        excerpt: String::new(),
+                        action: PaletteAction::CopyId,
+                        shortcut: None,
+                        nested: false,
+                    });
+                }
                 if search {
                     match self.source.search(needle) {
                         Ok(results) => {
@@ -5018,6 +5053,7 @@ impl FolioState {
                                 && !home
                                 && !neovim
                                 && !copy
+                                && !copy_id
                                 && exact_page.is_none()
                             {
                                 notice = Some("見つかりません".to_owned());
@@ -5138,6 +5174,7 @@ impl FolioState {
             }
             PaletteAction::CopyPlain => self.copy_active_page_raw(),
             PaletteAction::CopyExpanded => self.copy_active_page_expanded(),
+            PaletteAction::CopyId => self.copy_active_page_id(),
             PaletteAction::Heading { line, .. } => {
                 self.close_palette();
                 self.jump_to_heading(line);
@@ -6503,6 +6540,38 @@ fn icon_button(symbol: &'static icons::Symbol, enabled: bool, click: impl Fn() +
         })
         .on_click(move |_| click())
         .child(icon(symbol, 18.0_f32).text_color(if enabled { TEXT_MUTED } else { TEXT_FAINT }))
+}
+
+/// Copies a page's full ContentId and briefly shows a check mark. The caller
+/// supplies the surrounding row or gutter; this is only the button itself.
+fn id_copy_button(id: String, copied: Signal<bool>, size: f32) -> Div {
+    let click_id = id;
+    div()
+        .size(size)
+        .flex_none()
+        .rounded(RADIUS_ICON)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Button).label("ID をコピー"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            set_clipboard(ClipboardKind::Clipboard, click_id.clone());
+            copied.set(true);
+            let copied = copied;
+            set_timeout(Duration::from_millis(1_200), move || copied.set(false));
+        })
+        .child(dyn_view(move || {
+            if copied.get() {
+                icon(icons::CHECK, 14.0_f32).text_color(SUCCESS).into_view()
+            } else {
+                icon(icons::CONTENT_COPY, 14.0_f32)
+                    .text_color(TEXT_MUTED)
+                    .into_view()
+            }
+        }))
 }
 
 fn hover_changed(state: &FolioState, inside: bool) {
@@ -8035,6 +8104,11 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
     });
     let title_state = state.clone();
     let title_id = id.to_owned();
+    // The copy affordance lives in the left gutter and is only drawn while the
+    // title row is hovered. It is absolutely positioned, so the title and body
+    // keep the same left edge at all times.
+    let title_hover = signal(false);
+    let title_copied = signal(false);
     let title_view = dyn_view(move || {
         let Some(buffer) = title_state.buffer(&title_id) else {
             return div().into_view();
@@ -8072,6 +8146,32 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
                     blur_state.commit_title(&blur_id, &text);
                 }
             });
+        let hover_button = {
+            let title_id = title_id.clone();
+            let hover = title_hover;
+            let copied = title_copied;
+            let state = title_state.clone();
+            dyn_view(move || {
+                if !hover.get() || state.buffer(&title_id).is_none() {
+                    return div().into_view();
+                }
+                div()
+                    .absolute()
+                    .left(-24.0_f32)
+                    .top(0.0_f32)
+                    .bottom(0.0_f32)
+                    .flex()
+                    .items_center()
+                    .child(id_copy_button(title_id.clone(), copied, 24.0_f32))
+                    .into_view()
+            })
+        };
+        let input_row = div()
+            .relative()
+            .w_full()
+            .on_hover(move |inside| title_hover.set(inside))
+            .child(input)
+            .child(hover_button);
         // Only the error row is reactive: a title error appearing or clearing
         // must not rebuild the input and steal its focus.
         let error_state = title_state.clone();
@@ -8095,7 +8195,7 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
             .flex_col()
             .w_full()
             .mb(18.0_f32)
-            .child(input)
+            .child(input_row)
             .child(error_view)
             .into_view()
     });
@@ -8560,6 +8660,7 @@ fn info_view(state: &FolioState) -> View {
     let close_state = state.clone();
     let overlay = state.info_overlay;
     let content_state = state.clone();
+    let id_copied = signal(false);
     let content = dyn_view(move || {
         let Some(id) = content_state.active_id() else {
             return div().into_view();
@@ -8573,7 +8674,31 @@ fn info_view(state: &FolioState) -> View {
             .iter()
             .filter(|attribute| attribute.namespace == "user")
             .collect();
-        let mut rows = div().w_full().flex().flex_col().gap(6.0_f32);
+        let id_row = div()
+            .w_full()
+            .min_h(28.0_f32)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(12.0_f32)
+            .child(
+                text("ID")
+                    .font_family(mono())
+                    .text_size(TYPE_DETAIL)
+                    .text_color(TEXT_MUTED)
+                    .w(120.0_f32),
+            )
+            .child(
+                text(id.clone())
+                    .font_family(mono())
+                    .text_size(TYPE_DETAIL)
+                    .text_color(TEXT)
+                    .select_text()
+                    .flex_1()
+                    .min_w(0.0_f32),
+            )
+            .child(id_copy_button(id, id_copied, HIT_TARGET));
+        let mut rows = div().w_full().flex().flex_col().gap(6.0_f32).child(id_row);
         if !properties.is_empty() {
             rows = rows.child(
                 div()
@@ -9051,6 +9176,7 @@ fn palette_view(state: &FolioState) -> View {
                     | PaletteAction::Neovim
                     | PaletteAction::CopyPlain
                     | PaletteAction::CopyExpanded
+                    | PaletteAction::CopyId
             );
             let mut row = palette_row(&results_state, index, item, index == selected, highlight);
             if index > 0 && (compact || previous_compact) {
@@ -9223,13 +9349,14 @@ fn palette_row(
         | PaletteAction::Home
         | PaletteAction::Neovim
         | PaletteAction::CopyPlain
-        | PaletteAction::CopyExpanded => {
+        | PaletteAction::CopyExpanded
+        | PaletteAction::CopyId => {
             let (symbol, icon_color, label_color, label_font) = match &item.action {
                 PaletteAction::Create { .. } => (icons::ADD, ACCENT, ACCENT, sans()),
                 PaletteAction::Daily { .. } => (icons::CALENDAR_TODAY, TEXT_FAINT, TEXT, mono()),
                 PaletteAction::Home => (icons::HOME, TEXT_MUTED, TEXT, sans()),
                 PaletteAction::Neovim => (icons::OPEN_IN_NEW, TEXT_MUTED, TEXT, sans()),
-                PaletteAction::CopyPlain | PaletteAction::CopyExpanded => {
+                PaletteAction::CopyPlain | PaletteAction::CopyExpanded | PaletteAction::CopyId => {
                     (icons::CONTENT_COPY, TEXT_MUTED, TEXT, sans())
                 }
                 _ => (icons::SETTINGS, TEXT_MUTED, TEXT, sans()),
@@ -11211,6 +11338,21 @@ mod tests {
                 time: 0,
             });
         }
+        ui.update();
+    }
+
+    fn hover_node(ui: &mut Ui, id: NodeId) {
+        let point = with_doc(|document| {
+            let rect = document.window_rect(id).expect("node laid out");
+            PointF::new(
+                rect.x as f32 + rect.width as f32 / 2.0,
+                rect.y as f32 + rect.height as f32 / 2.0,
+            )
+        });
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: point,
+            modifiers: Modifiers::default(),
+        });
         ui.update();
     }
 
@@ -23087,6 +23229,200 @@ mod tests {
         state.save_active();
         assert!(source.save_attempts.get() > 0);
         assert_eq!(buffer.saved_body.borrow().as_str(), "still editable");
+    }
+
+    #[test]
+    fn title_gutter_copy_icon_appears_on_hover_and_copies_the_content_id() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let title = find_edit_node("Alpha").expect("title input");
+        let before = with_doc(|document| document.window_rect(title).expect("laid out"));
+        let copy_glyph = icons::CONTENT_COPY.ch.to_string();
+        assert!(
+            find_text_node(&copy_glyph).is_none(),
+            "the gutter copy control is hidden before the title row is hovered"
+        );
+
+        hover_node(&mut ui, title);
+        let hovered = with_doc(|document| document.window_rect(title).expect("laid out"));
+        assert_eq!(
+            before, hovered,
+            "showing the gutter control must not shift the title or body"
+        );
+        assert!(find_text_node(&copy_glyph).is_some());
+
+        ui.take_requests();
+        click_icon_button(&mut ui, &copy_glyph);
+        let requests = ui.take_requests();
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard {
+                    kind: anti_webui::core::event::ClipboardKind::Clipboard,
+                    text,
+                } if text == "p1"
+            )),
+            "the full ContentId is copied: {requests:?}"
+        );
+        assert!(
+            find_text_node(&icons::CHECK.ch.to_string()).is_some(),
+            "the copy control shows a check after copying"
+        );
+        advance_ui(&mut ui, 1_300);
+        assert!(
+            find_text_node(&copy_glyph).is_some(),
+            "the copy icon returns after the brief feedback"
+        );
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn ctrl_i_shows_the_content_id_and_copies_it_from_the_inspector() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let source = FakeSource::new(&[(id, "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "i");
+        ui.update();
+        assert!(state.info_open.get_untracked());
+
+        let text = visible_text();
+        assert!(text.contains("ID"), "{text}");
+        assert!(text.contains(id), "the full ContentId is shown: {text}");
+        let value = find_text_node(id).expect("the ContentId value is drawn");
+        assert_eq!(
+            with_doc(|document| document.nodes[value].computed.user_select),
+            UserSelect::Text,
+            "the inspector's ContentId value can be selected and copied"
+        );
+
+        ui.take_requests();
+        let copy_glyph = icons::CONTENT_COPY.ch.to_string();
+        click_icon_button(&mut ui, &copy_glyph);
+        let requests = ui.take_requests();
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard {
+                    kind: anti_webui::core::event::ClipboardKind::Clipboard,
+                    text,
+                } if text == id
+            )),
+            "the inspector copies the full ContentId: {requests:?}"
+        );
+        assert!(
+            find_text_node(&icons::CHECK.ch.to_string()).is_some(),
+            "the inspector shows the copied feedback"
+        );
+    }
+
+    #[test]
+    fn palette_id_copy_command_is_search_only_and_copies_the_content_id() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        assert!(
+            state
+                .palette_items
+                .get_untracked()
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::CopyId)),
+            "the ID command is hidden on empty input"
+        );
+
+        for query in ["ID", "id", "content id", "コンテンツID", "IDをコピー"] {
+            state.set_palette_query(query);
+            ui.update();
+            let items = state.palette_items.get_untracked();
+            let item = items
+                .iter()
+                .find(|item| matches!(item.action, PaletteAction::CopyId))
+                .unwrap_or_else(|| panic!("missing ID copy command for {query}"));
+            assert_eq!(item.title, "ID をコピー");
+            assert!(
+                items.iter().any(|item| matches!(
+                    &item.action,
+                    PaletteAction::Create { title } if title == query
+                )),
+                "the create row is not suppressed for {query}"
+            );
+        }
+
+        state.set_palette_query("コピー");
+        ui.update();
+        let items = state.palette_items.get_untracked();
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item.action, PaletteAction::CopyId))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item.action, PaletteAction::CopyPlain))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item.action, PaletteAction::CopyExpanded))
+        );
+        assert!(
+            items.iter().any(|item| matches!(
+                &item.action,
+                PaletteAction::Create { title } if title == "コピー"
+            )),
+            "the create row remains next to the copy commands"
+        );
+
+        state.set_palette_query("Alpha");
+        ui.update();
+        assert!(
+            state
+                .palette_items
+                .get_untracked()
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::CopyId)),
+            "a normal page search does not show the ID command"
+        );
+
+        state.set_palette_query("id");
+        ui.update();
+        ui.take_requests();
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert!(!state.palette_open.get_untracked());
+        let requests = ui.take_requests();
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard {
+                    kind: anti_webui::core::event::ClipboardKind::Clipboard,
+                    text,
+                } if text == "p1"
+            )),
+            "the ID command copies the active ContentId: {requests:?}"
+        );
+
+        state.open_home();
+        shortcut(&mut ui, "k");
+        state.set_palette_query("id");
+        ui.update();
+        let items = state.palette_items.get_untracked();
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item.action, PaletteAction::CopyId)),
+            "the home tab has no ContentId to copy"
+        );
+        assert!(
+            items.iter().any(|item| matches!(
+                &item.action,
+                PaletteAction::Create { title } if title == "id"
+            )),
+            "the create row remains usable on the home tab"
+        );
     }
 
     #[test]
