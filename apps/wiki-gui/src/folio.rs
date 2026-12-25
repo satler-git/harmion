@@ -6165,6 +6165,10 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         // A focusable root receives shell shortcuts when the active tab has no
         // editor of its own (a home tab, for example).
         .focusable()
+        // Selection is opt-in: chrome uses the default Text inheritance from
+        // AntiWebUI, so the root turns it off and each user-selectable surface
+        // (editors, text inputs, inspector values) turns it back on.
+        .select_none()
         .bg(BG)
         .text_color(TEXT)
         .font_family(sans.as_str())
@@ -8126,6 +8130,7 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
         let input = text_input()
             .value(draft)
             .w_full()
+            .select_text()
             .px(0.0_f32)
             .py(2.0_f32)
             .bg(BG)
@@ -8910,6 +8915,7 @@ fn info_property_field(key: &str, value: &str) -> Div {
                 .font_family(sans())
                 .text_size(TYPE_DETAIL)
                 .text_color(TEXT)
+                .select_text()
                 .flex_1()
                 .min_w(0.0_f32),
         )
@@ -9124,6 +9130,7 @@ fn palette_view(state: &FolioState) -> View {
     let input = text_input()
         .value(state.palette_query)
         .node_ref(state.palette_input)
+        .select_text()
         .w_full()
         .h(30.0_f32)
         .px(0.0_f32)
@@ -23422,6 +23429,110 @@ mod tests {
                 PaletteAction::Create { title } if title == "id"
             )),
             "the create row remains usable on the home tab"
+        );
+    }
+
+    #[test]
+    fn selection_is_opt_in_and_body_and_title_keep_select_all_copy_and_edit() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let root = state.root.get().expect("root");
+        assert_eq!(
+            with_doc(|document| document.nodes[root].computed.user_select),
+            UserSelect::None,
+            "the app root turns selection off"
+        );
+        let title = find_edit_node("Alpha").expect("title input");
+        assert_eq!(
+            with_doc(|document| document.nodes[title].computed.user_select),
+            UserSelect::Text,
+            "the title input opts back into selection"
+        );
+        let p1 = buffer_of(&state, "p1");
+        let body = p1.host.get().expect("body editor");
+        assert_eq!(
+            with_doc(|document| document.nodes[body].computed.user_select),
+            UserSelect::Text,
+            "the body editor opts back into selection"
+        );
+
+        p1.host.focus();
+        p1.editor.select(0, 0);
+        ui.update();
+        shortcut_with(
+            &mut ui,
+            "a",
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(
+            p1.editor.with(|editor| (editor.anchor, editor.focus)),
+            Some((0, 4)),
+            "Ctrl+A selects the whole body"
+        );
+        ui.take_requests();
+        shortcut_with(
+            &mut ui,
+            "c",
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        let requests = ui.take_requests();
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard {
+                    kind: anti_webui::core::event::ClipboardKind::Clipboard,
+                    text,
+                } if text == "body"
+            )),
+            "Ctrl+C copies the selected body text: {requests:?}"
+        );
+        type_text(&mut ui, "X");
+        assert_eq!(p1.text.get_untracked(), "X", "typing still edits the body");
+
+        with_doc(|document| document.pending_focus = Some(Some(title)));
+        ui.update();
+        shortcut_with(
+            &mut ui,
+            "a",
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.take_requests();
+        shortcut_with(
+            &mut ui,
+            "c",
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        let requests = ui.take_requests();
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard {
+                    kind: anti_webui::core::event::ClipboardKind::Clipboard,
+                    text,
+                } if text == "Alpha"
+            )),
+            "Ctrl+A and Ctrl+C also work in the title input: {requests:?}"
+        );
+
+        shortcut(&mut ui, "k");
+        let palette_input = state.palette_input.get().expect("palette input");
+        assert_eq!(
+            with_doc(|document| document.nodes[palette_input].computed.user_select),
+            UserSelect::Text,
+            "the command palette input opts back into selection"
         );
     }
 

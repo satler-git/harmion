@@ -596,6 +596,7 @@ pub(crate) fn editor_view(
         .text_size(body_size)
         .text_color(TEXT)
         .line_height(LineHeight::Relative(body_height))
+        .select_text()
         .w_full();
     if focus_signal.is_some() || on_focus.is_some() {
         let focus = focus.clone();
@@ -2019,6 +2020,7 @@ fn code_line_view(
         .font_family(mono)
         .text_size(TYPE_DETAIL)
         .line_height(LineHeight::Relative(LINE_CODE))
+        .select_text()
 }
 
 /// Code fence geometry. The preview and editable forms share these numbers so
@@ -3889,7 +3891,8 @@ fn page_embed_body_view(
                 .font_family(sans.as_str())
                 .text_size(TYPE_EMBED_BODY)
                 .line_height(LineHeight::Relative(LINE_EMBED_BODY))
-                .text_color(TEXT_MUTED),
+                .text_color(TEXT_MUTED)
+                .select_text(),
         );
         line += 1;
     }
@@ -4098,6 +4101,7 @@ fn embed_body_view(
                     .text_size(TYPE_DETAIL)
                     .line_height(LineHeight::Relative(LINE_CODE))
                     .text_color(TEXT_MUTED)
+                    .select_text()
                     .into_view()
             };
             column = column.child(
@@ -4124,7 +4128,8 @@ fn embed_body_view(
                     .font_family(sans.as_str())
                     .text_size(TYPE_EMBED_BODY)
                     .line_height(LineHeight::Relative(LINE_EMBED))
-                    .text_color(TEXT_MUTED),
+                    .text_color(TEXT_MUTED)
+                    .select_text(),
             );
         }
         line += 1;
@@ -4852,7 +4857,8 @@ fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) 
                 .font_family(font)
                 .text_size(if is_json { 12.5_f32 } else { 14.0_f32 })
                 .line_height(LineHeight::Relative(LINE_EMBED))
-                .text_color(TEXT_MUTED),
+                .text_color(TEXT_MUTED)
+                .select_text(),
         );
     }
     column.into_view()
@@ -4960,6 +4966,7 @@ fn cell_field(
     let mut field = text_input()
         .value(draft)
         .node_ref(reference)
+        .select_text()
         .w_full()
         .px(12.0_f32)
         .py(8.0_f32)
