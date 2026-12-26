@@ -35,8 +35,8 @@ use harmion_wiki_core::{
     BlockKind, CodeBlock, Embed, FenceSpec, GUIDE_DASH_OFF, GUIDE_DASH_ON, InlineKind, KeyInput,
     LinkTarget, ListMarker, TableBlock, TableCell, context_for, embed_removal_range,
     escape_table_cell, evaluate as evaluate_edit_rule, hidden_line_indices, indent_guides,
-    inline_spans, line_index_of, parse_document, retain_folds, reveal_folds, task_item_at,
-    toggle_fold, toggle_task_at, unescape_table_cell, visible_list_controls,
+    inline_spans, is_rule_key, line_index_of, parse_document, retain_folds, reveal_folds,
+    task_item_at, toggle_fold, toggle_task_at, unescape_table_cell, visible_list_controls,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -933,15 +933,18 @@ fn apply_edit_rules(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) -> 
     if event.is_default_prevented() {
         return false;
     }
+    let Some(input) = rule_key_input(event) else {
+        return false;
+    };
+    if !is_rule_key(input) {
+        return false;
+    }
     let Some(host_id) = host.get() else {
         return false;
     };
     if anti_webui::core::tree::with_doc(|d| d.state.focused) != Some(host_id) {
         return false;
     }
-    let Some(input) = rule_key_input(event) else {
-        return false;
-    };
     let Some((text, anchor, focus, preedit, read_only)) = editor.with(|e| {
         (
             e.text.to_string(),
@@ -1555,12 +1558,23 @@ fn decorate_rows(
     }
     let line_count = cx.line_count();
     let focused = anti_webui::core::tree::with_doc(|d| d.state.focused) == parent_host.get();
-    let caret_line = if caret_source_needs_focus && !focused {
-        usize::MAX
-    } else {
+    // Without focus no line is the caret's line: the preview shows every
+    // marker as rich content instead of keeping the last caret line as source.
+    let _ = caret_source_needs_focus;
+    let caret_line = if focused {
         cx.line_of(cx.focus)
+    } else {
+        usize::MAX
     };
     let selection = cx.selection();
+    let marker_near = |line: usize, line_start: usize, start: usize, end: usize| -> bool {
+        let marker_start = line_start + start;
+        let marker_end = line_start + end;
+        if line == caret_line && cx.focus >= marker_start && cx.focus <= marker_end {
+            return true;
+        }
+        !selection.is_empty() && selection.start <= marker_end && marker_start <= selection.end
+    };
     let mono = super::fonts().1.as_str();
     let mut looks: Vec<LineLook> = vec![LineLook::default(); line_count];
     let hidden_lines: BTreeSet<usize> = if folded.is_some() && !folds.is_empty() {
@@ -1814,22 +1828,14 @@ fn decorate_rows(
                                 start..end,
                                 Rc::new(Style::default().text_color(TEXT_FAINT)),
                             ));
-                            let mut kept_end = end;
-                            while kept_end > start
-                                && line.as_bytes()[kept_end - 1].is_ascii_whitespace()
-                            {
-                                kept_end -= 1;
-                            }
-                            if kept_end < end {
-                                let raw = metrics.measure(&line[start..kept_end]);
-                                let pad = (TASK_MARKER_SLOT - raw).max(0.0);
-                                if pad > 0.0 {
-                                    let key = hash_of(&format!("task-pad {first} {kept_end}"));
-                                    look.replace.push((
-                                        kept_end..end,
-                                        Some(Widget::new(key, move || indent_view(pad, metrics))),
-                                    ));
-                                }
+                            let raw = metrics.measure(&line[start..end]);
+                            let pad = (TASK_MARKER_SLOT - raw).max(0.0);
+                            if pad > 0.0 {
+                                let key = hash_of(&format!("task-pad {first} {end}"));
+                                look.replace.push((
+                                    end..end,
+                                    Some(Widget::new(key, move || indent_view(pad, metrics))),
+                                ));
                             }
                         } else {
                             let key = hash_of(&format!(
@@ -1876,9 +1882,7 @@ fn decorate_rows(
                             }
                         };
                         if let Some((start, end)) = prefix {
-                            let touched = first == caret_line
-                                || (selection.start < line_range.start + end
-                                    && line_range.start < selection.end);
+                            let touched = marker_near(first, line_range.start, start, end);
                             match marker {
                                 ListMarker::Bullet(_) => {
                                     look.hanging_indent = indent_width + LIST_GUTTER;
@@ -1887,23 +1891,20 @@ fn decorate_rows(
                                             start..end,
                                             Rc::new(Style::default().text_color(TEXT_FAINT)),
                                         ));
-                                        // Keep the source marker visible but pad
-                                        // its slot to the dot widget's 18px.
-                                        if end > start && line.as_bytes()[end - 1] == b' ' {
-                                            let symbol_end = end - 1;
-                                            let raw = metrics.measure(&line[start..symbol_end]);
-                                            let pad = (LIST_GUTTER - raw).max(0.0);
-                                            if pad > 0.0 {
-                                                let key = hash_of(&format!(
-                                                    "bullet-pad {first} {symbol_end}"
-                                                ));
-                                                look.replace.push((
-                                                    symbol_end..end,
-                                                    Some(Widget::new(key, move || {
-                                                        indent_view(pad, metrics)
-                                                    })),
-                                                ));
-                                            }
+                                        // Keep the source marker, including its
+                                        // space, intact and add the slot pad
+                                        // after it so no character becomes a
+                                        // zero-width replaced range.
+                                        let raw = metrics.measure(&line[start..end]);
+                                        let pad = (LIST_GUTTER - raw).max(0.0);
+                                        if pad > 0.0 {
+                                            let key = hash_of(&format!("bullet-pad {first} {end}"));
+                                            look.replace.push((
+                                                end..end,
+                                                Some(Widget::new(key, move || {
+                                                    indent_view(pad, metrics)
+                                                })),
+                                            ));
                                         }
                                     } else {
                                         let key = hash_of(&format!("list {first} dot"));
@@ -2549,6 +2550,9 @@ pub(crate) struct AttachmentContent {
     pub(crate) width: Option<u32>,
     pub(crate) height: Option<u32>,
     pub(crate) bytes: Option<Arc<[u8]>>,
+    /// Why the original could not be read, when it is known. `None` while it
+    /// is still pending or after it arrived.
+    pub(crate) failure: Option<crate::source::AttachmentFailure>,
 }
 
 /// The content an embed points at.
@@ -2670,6 +2674,15 @@ pub(crate) trait EmbedResolver {
     ) {
     }
 
+    /// Copies an attachment original to the system clipboard.
+    fn copy_attachment(&self, _name: &str, _bytes: &Arc<[u8]>, _media_type: &str) {}
+
+    /// Saves an attachment original to a user-chosen file.
+    fn save_attachment(&self, _name: &str, _bytes: &Arc<[u8]>) {}
+
+    /// Opens an attachment original in an external application.
+    fn open_attachment_external(&self, _name: &str, _bytes: &Arc<[u8]>, _media_type: &str) {}
+
     /// Retries reading a missing attachment original.
     fn retry_attachment(&self, _embed: &EmbedRef) {}
 
@@ -2691,6 +2704,9 @@ pub(crate) struct StaticEmbedResolver {
     opened: Rc<RefCell<Vec<(String, String, String)>>>,
     opened_attachments: Rc<RefCell<Vec<String>>>,
     retried_attachments: Rc<RefCell<Vec<String>>>,
+    copied_attachments: Rc<RefCell<Vec<String>>>,
+    saved_attachments: Rc<RefCell<Vec<String>>>,
+    externally_opened_attachments: Rc<RefCell<Vec<String>>>,
 }
 
 impl StaticEmbedResolver {
@@ -2714,6 +2730,21 @@ impl StaticEmbedResolver {
     #[cfg(test)]
     pub(crate) fn retried_attachments(&self) -> Vec<String> {
         self.retried_attachments.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copied_attachments(&self) -> Vec<String> {
+        self.copied_attachments.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saved_attachments(&self) -> Vec<String> {
+        self.saved_attachments.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn externally_opened_attachments(&self) -> Vec<String> {
+        self.externally_opened_attachments.borrow().clone()
     }
 }
 
@@ -2749,6 +2780,20 @@ impl EmbedResolver for StaticEmbedResolver {
         self.retried_attachments
             .borrow_mut()
             .push(embed_cache_key(embed));
+    }
+
+    fn copy_attachment(&self, name: &str, _bytes: &Arc<[u8]>, _media_type: &str) {
+        self.copied_attachments.borrow_mut().push(name.to_owned());
+    }
+
+    fn save_attachment(&self, name: &str, _bytes: &Arc<[u8]>) {
+        self.saved_attachments.borrow_mut().push(name.to_owned());
+    }
+
+    fn open_attachment_external(&self, name: &str, _bytes: &Arc<[u8]>, _media_type: &str) {
+        self.externally_opened_attachments
+            .borrow_mut()
+            .push(name.to_owned());
     }
 }
 
@@ -2798,6 +2843,18 @@ impl EmbedResolver for SeenResolver {
         height: Option<u32>,
     ) {
         self.inner.open_attachment(name, bytes, width, height);
+    }
+
+    fn copy_attachment(&self, name: &str, bytes: &Arc<[u8]>, media_type: &str) {
+        self.inner.copy_attachment(name, bytes, media_type);
+    }
+
+    fn save_attachment(&self, name: &str, bytes: &Arc<[u8]>) {
+        self.inner.save_attachment(name, bytes);
+    }
+
+    fn open_attachment_external(&self, name: &str, bytes: &Arc<[u8]>, media_type: &str) {
+        self.inner.open_attachment_external(name, bytes, media_type);
     }
 
     fn retry_attachment(&self, embed: &EmbedRef) {
@@ -2952,7 +3009,7 @@ fn embed_block_widget(
             // Never format the original bytes into the widget key.
             let attachment = content.attachment.as_ref();
             format!(
-                "attachment:{:?}:{:?}:{}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                "attachment:{:?}:{:?}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
                 content.id,
                 content.title,
                 attachment.map_or("", |a| a.hash.as_str()),
@@ -2961,6 +3018,7 @@ fn embed_block_widget(
                 attachment.map_or("", |a| a.media_type.as_str()),
                 attachment.and_then(|a| a.width),
                 attachment.and_then(|a| a.height),
+                attachment.and_then(|a| a.failure.as_ref()),
             )
         }
         _ => format!("{state:?}"),
@@ -3399,9 +3457,64 @@ fn embed_menu_item(label: &str, sans: &str, action: impl Fn() + 'static) -> Div 
         )
 }
 
+/// The largest width and height a picture can take when fitted into a box:
+/// `contain`. With `allow_upscale` false a smaller original keeps its natural
+/// size instead of stretching to the box.
+pub(crate) fn contain_size(
+    natural_width: f32,
+    natural_height: f32,
+    max_width: f32,
+    max_height: f32,
+    allow_upscale: bool,
+) -> (f32, f32) {
+    if natural_width <= 0.0 || natural_height <= 0.0 || max_width <= 0.0 || max_height <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut scale = (max_width / natural_width).min(max_height / natural_height);
+    if !allow_upscale {
+        scale = scale.min(1.0);
+    }
+    (natural_width * scale, natural_height * scale)
+}
+
+/// A reasonable height limit for an inline image relative to the window.
+fn inline_image_max_height() -> f32 {
+    let height = anti_webui::core::tree::with_doc(|document| {
+        document.scale.to_logical(document.viewport.height as f32)
+    });
+    if height.is_finite() && height > 0.0 {
+        (height * 0.7).clamp(160.0, 720.0)
+    } else {
+        480.0
+    }
+}
+
+fn image_action_button(
+    symbol: &'static icons::Symbol,
+    label: &'static str,
+    action: impl Fn() + 'static,
+) -> Div {
+    div()
+        .size(28.0_f32)
+        .rounded(RADIUS_ICON)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .bg(SCRIM_POPOVER)
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(move |access| access.role(Role::Button).label(label))
+        .on_click(move |event| {
+            event.stop_propagation();
+            action();
+        })
+        .child(icon(symbol, 14.0_f32).text_color(TEXT_MUTED))
+}
+
 /// An attachment image is inline: no cap, no frame, no closing line. The
-/// filename is hidden until hover; a missing original shows the filename and a
-/// quiet retry icon instead.
+/// filename and actions are hidden until hover; a missing original shows the
+/// filename and a quiet retry icon instead.
 fn attachment_block_view(
     embed: &EmbedRef,
     content: &EmbedContent,
@@ -3419,7 +3532,7 @@ fn attachment_block_view(
     };
     let Some(bytes) = attachment.bytes.clone() else {
         resolver.note_pending_attachment(path);
-        return pending_attachment_view(embed, &name, mono, resolver);
+        return pending_attachment_view(embed, &name, mono, resolver, attachment.failure.as_ref());
     };
     let just_replaced_pending = resolver.take_pending_attachment(path);
     let is_image = attachment.media_type.starts_with("image/");
@@ -3441,24 +3554,62 @@ fn attachment_block_view(
             .into_view();
     }
     let hovered = signal(false);
+    let menu = signal(false);
     let open_resolver = resolver.clone();
     let open_name = name.clone();
     let open_bytes = bytes.clone();
     let open_width = attachment.width;
     let open_height = attachment.height;
-    let mut picture = img(ImageSource::Bytes(bytes))
-        .w_full()
+    let media_type = attachment.media_type.clone();
+    let natural = attachment
+        .width
+        .zip(attachment.height)
+        .filter(|(width, height)| *width > 0 && *height > 0)
+        .map(|(width, height)| (width as f32, height as f32));
+    let available_width = signal(0.0_f32);
+    let max_height = inline_image_max_height();
+    let fitted = move || -> (f32, f32) {
+        match natural {
+            Some((width, height)) => {
+                let available = {
+                    let current = available_width.get();
+                    if current > 0.0 { current } else { 800.0 }
+                };
+                contain_size(width, height, available, max_height, false)
+            }
+            None => (0.0, 0.0),
+        }
+    };
+    let mut picture = img(ImageSource::Bytes(bytes.clone()))
         .rounded(RADIUS_CONTROL)
         .cursor(CursorIcon::Pointer)
         .on_click(move |event| {
             event.stop_propagation();
             open_resolver.open_attachment(&open_name, &open_bytes, open_width, open_height);
         });
-    if let (Some(width), Some(height)) = (attachment.width, attachment.height)
-        && width > 0
-        && height > 0
-    {
-        picture = picture.aspect_ratio(width as f32 / height as f32);
+    if natural.is_some() {
+        picture = picture.dyn_style(move |mut style| {
+            let (width, height) = fitted();
+            if width > 0.0 && height > 0.0 {
+                style.width = Some(Length::Px(width));
+                style.height = Some(Length::Px(height));
+            } else {
+                style.width = Some(Length::Percent(100.0));
+            }
+            style.max_width = Some(Length::Percent(100.0));
+            style.max_height = Some(Length::Px(max_height));
+            style.object_fit = Some(ObjectFit::Contain);
+            style
+        });
+    } else {
+        picture = picture
+            .w_full()
+            .max_h(max_height)
+            .object_fit(ObjectFit::Contain)
+            .aspect_ratio({
+                let (width, height) = attachment.width.zip(attachment.height).unwrap_or((4, 3));
+                width as f32 / height.max(1) as f32
+            });
     }
     let chip_name = name.clone();
     let chip = dyn_view(move || {
@@ -3484,11 +3635,139 @@ fn attachment_block_view(
             )
             .into_view()
     });
-    let mut root = div()
+    let action_resolver = resolver.clone();
+    let action_name = name.clone();
+    let action_bytes = bytes.clone();
+    let action_media_type = media_type.clone();
+    let actions = dyn_view(move || {
+        if !hovered.get() && !menu.get() {
+            return div().into_view();
+        }
+        let copy_resolver = action_resolver.clone();
+        let copy_name = action_name.clone();
+        let copy_bytes = action_bytes.clone();
+        let copy_media_type = action_media_type.clone();
+        let save_resolver = action_resolver.clone();
+        let save_name = action_name.clone();
+        let save_bytes = action_bytes.clone();
+        let open_resolver = action_resolver.clone();
+        let open_name = action_name.clone();
+        let open_bytes = action_bytes.clone();
+        let open_media_type = action_media_type.clone();
+        div()
+            .absolute()
+            .right(12.0_f32)
+            .top(12.0_f32)
+            .flex()
+            .flex_row()
+            .gap(4.0_f32)
+            .child(image_action_button(
+                icons::CONTENT_COPY,
+                "画像をコピー",
+                move || copy_resolver.copy_attachment(&copy_name, &copy_bytes, &copy_media_type),
+            ))
+            .child(image_action_button(
+                icons::DOWNLOAD,
+                "名前を付けて保存",
+                move || save_resolver.save_attachment(&save_name, &save_bytes),
+            ))
+            .child(image_action_button(
+                icons::OPEN_IN_NEW,
+                "外部アプリで開く",
+                move || {
+                    open_resolver.open_attachment_external(
+                        &open_name,
+                        &open_bytes,
+                        &open_media_type,
+                    )
+                },
+            ))
+            .into_view()
+    });
+    let context_menu = {
+        let menu_resolver = resolver.clone();
+        let menu_name = name.clone();
+        let menu_bytes = bytes.clone();
+        let menu_media_type = media_type.clone();
+        let sans = super::fonts().0.clone();
+        let menu_signal = menu;
+        dyn_view(move || {
+            if !menu.get() {
+                return div().into_view();
+            }
+            div()
+                .absolute()
+                .right(8.0_f32)
+                .top(46.0_f32)
+                .z_index(30)
+                .flex()
+                .flex_col()
+                .p(4.0_f32)
+                .gap(2.0_f32)
+                .bg(ELEVATED)
+                .border(1.0_f32)
+                .border_color(HAIRLINE)
+                .rounded(RADIUS_CONTROL)
+                .child(embed_menu_item("画像をコピー", sans.as_str(), {
+                    let resolver = menu_resolver.clone();
+                    let name = menu_name.clone();
+                    let bytes = menu_bytes.clone();
+                    let media_type = menu_media_type.clone();
+                    move || {
+                        menu_signal.set(false);
+                        resolver.copy_attachment(&name, &bytes, &media_type);
+                    }
+                }))
+                .child(embed_menu_item("名前を付けて保存", sans.as_str(), {
+                    let resolver = menu_resolver.clone();
+                    let name = menu_name.clone();
+                    let bytes = menu_bytes.clone();
+                    move || {
+                        menu_signal.set(false);
+                        resolver.save_attachment(&name, &bytes);
+                    }
+                }))
+                .child(embed_menu_item("外部アプリで開く", sans.as_str(), {
+                    let resolver = menu_resolver.clone();
+                    let name = menu_name.clone();
+                    let bytes = menu_bytes.clone();
+                    let media_type = menu_media_type.clone();
+                    move || {
+                        menu_signal.set(false);
+                        resolver.open_attachment_external(&name, &bytes, &media_type);
+                    }
+                }))
+                .into_view()
+        })
+    };
+    let mut inner = div()
         .relative()
-        .on_hover(move |value| hovered.set(value))
+        .flex_none()
+        .dyn_style(move |mut style| {
+            let (width, height) = fitted();
+            if width > 0.0 && height > 0.0 {
+                style.width = Some(Length::Px(width));
+                style.height = Some(Length::Px(height));
+            }
+            style
+        })
         .child(picture)
+        .child(actions)
+        .child(context_menu)
         .child(chip);
+    if natural.is_none() {
+        inner = inner.w_full();
+    }
+    let mut root = div()
+        .on_resized(move |width, _| available_width.set_if_changed(width))
+        .on_hover(move |value| hovered.set(value))
+        .on_aux_click(move |event| {
+            if matches!(event.button, Some(PointerButton::Secondary)) {
+                event.stop_propagation();
+                menu.update(|open| *open = !*open);
+            }
+        })
+        .child(inner);
     if just_replaced_pending && let Some(scroll) = scroll {
         let node = node_ref();
         let anchor_node = node;
@@ -3527,7 +3806,17 @@ fn pending_attachment_view(
     name: &str,
     mono: &str,
     resolver: Rc<dyn EmbedResolver>,
+    failure: Option<&crate::source::AttachmentFailure>,
 ) -> View {
+    let status = match failure {
+        None => "同期待ち",
+        Some(crate::source::AttachmentFailure::Missing(_)) => "見つかりません",
+        Some(crate::source::AttachmentFailure::Unsupported(_)) => "未対応",
+        Some(
+            crate::source::AttachmentFailure::Unavailable(_)
+            | crate::source::AttachmentFailure::Rejected(_),
+        ) => "取得できません",
+    };
     let retry_embed = embed.clone();
     let retry = div()
         .size(HIT_TARGET)
@@ -3577,7 +3866,7 @@ fn pending_attachment_view(
                 .gap(4.0_f32)
                 .flex_none()
                 .child(
-                    text("同期待ち")
+                    text(status)
                         .font_family(super::fonts().0.as_str())
                         .text_size(TYPE_CAPTION)
                         .text_color(TEXT_MUTED),
@@ -6739,6 +7028,7 @@ mod tests {
                 width: Some(4),
                 height: Some(3),
                 bytes: bytes.map(|bytes| Arc::from(bytes.into_boxed_slice())),
+                failure: None,
             }),
         })
     }
@@ -8171,6 +8461,69 @@ mod tests {
     }
 
     #[test]
+    fn an_attachment_context_menu_offers_copy_save_and_external_open() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:att]]\n".to_owned());
+        proof.resolver.insert(
+            &page_embed("att"),
+            attachment_embed("att", "receipt.png", Some(tiny_png())),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let image = image_node(&proof).expect("the image is drawn");
+        let rect = with_doc(|d| d.window_rect(image).expect("image laid out"));
+        let right_click = at(rect, 0.5, 0.5);
+        for (label, check) in [
+            (
+                "画像をコピー",
+                Box::new(|resolver: &StaticEmbedResolver| resolver.copied_attachments())
+                    as Box<dyn Fn(&StaticEmbedResolver) -> Vec<String>>,
+            ),
+            (
+                "名前を付けて保存",
+                Box::new(|resolver: &StaticEmbedResolver| resolver.saved_attachments()),
+            ),
+            (
+                "外部アプリで開く",
+                Box::new(|resolver: &StaticEmbedResolver| resolver.externally_opened_attachments()),
+            ),
+        ] {
+            click_with(
+                &mut ui,
+                right_click,
+                PointerButton::Secondary,
+                Modifiers::default(),
+                0,
+            );
+            let texts = text_nodes(&proof);
+            assert!(texts.iter().any(|text| text == label), "{texts:?}");
+            click_text_node(&mut ui, &proof, label);
+            assert_eq!(check(&proof.resolver), vec!["receipt.png".to_owned()]);
+        }
+    }
+
+    #[test]
+    fn contain_size_keeps_the_aspect_ratio_and_never_upscales_inline() {
+        assert_eq!(
+            contain_size(120.0, 80.0, 800.0, 630.0, false),
+            (120.0, 80.0)
+        );
+        assert_eq!(
+            contain_size(2000.0, 4000.0, 960.0, 630.0, false),
+            (315.0, 630.0)
+        );
+        let (width, height) = contain_size(4.0, 3.0, 1000.0, 580.0, true);
+        assert!(
+            (width / height - 4.0 / 3.0).abs() < 0.001,
+            "{width}x{height}"
+        );
+        assert!(height <= 580.0);
+    }
+
+    #[test]
     fn attachment_widget_key_tracks_metadata_changes() {
         fn widget_key(state: EmbedState) -> u64 {
             let resolver: Rc<dyn EmbedResolver> = Rc::new(StaticEmbedResolver::default());
@@ -8375,6 +8728,44 @@ mod tests {
     }
 
     #[test]
+    fn a_bullet_marker_expands_near_the_marker_only_and_collapses_on_blur() {
+        let proof = Proof::new();
+        proof.source.set("intro\n- item\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        // Caret inside the body: the marker stays the rich dot.
+        proof.editor.select(9, 9);
+        ui.update();
+        assert_eq!(displayed_rows(&proof)[1], "item");
+        assert!(
+            row_has_dot(&proof, 1),
+            "the body caret shows the bullet dot"
+        );
+
+        // Right next to `- ` the raw source expands and keeps its space.
+        proof.editor.select(8, 8);
+        ui.update();
+        assert_eq!(
+            displayed_rows(&proof)[1],
+            "- item",
+            "the near marker keeps the hyphen's space"
+        );
+        assert!(!row_has_dot(&proof, 1));
+
+        // Leaving the editor restores the rich preview for the last line.
+        proof.editor.select(9, 9);
+        ui.update();
+        proof.host.blur();
+        ui.update();
+        assert_eq!(
+            displayed_rows(&proof)[1],
+            "item",
+            "blur returns the last caret line to the rich preview"
+        );
+        assert!(row_has_dot(&proof, 1));
+    }
+
+    #[test]
     fn clicking_a_task_checkbox_toggles_one_undoable_edit_and_keeps_the_caret() {
         let proof = Proof::new();
         proof
@@ -8496,7 +8887,7 @@ mod tests {
             proof.folded.get_untracked().is_empty(),
             "a hidden line reveals itself when the caret enters"
         );
-        assert_eq!(displayed_rows(&proof)[3], "-child2");
+        assert_eq!(displayed_rows(&proof)[3], "- child2");
 
         // Clicking the chevron again folds and unfolds.
         let chevron = row_clickable_rect(&proof, 1).expect("fold chevron is clickable");
@@ -9054,6 +9445,26 @@ mod tests {
         typ(&mut ui, "_");
         assert_eq!(proof.source.get_untracked(), "attachment_");
         assert_eq!(selection(&proof), (11, 11));
+    }
+
+    #[test]
+    fn japanese_text_does_not_suppress_symmetric_marker_auto_pairs() {
+        for marker in ["*", "_", "~"] {
+            let proof = Proof::new();
+            proof.source.set("日本語".to_owned());
+            let mut ui = mount(proof.clone());
+            proof.host.focus();
+            proof.editor.select(9, 9);
+            ui.update();
+
+            typ(&mut ui, marker);
+            assert_eq!(
+                proof.source.get_untracked(),
+                format!("日本語{marker}{marker}"),
+                "typing {marker:?} beside Japanese auto-pairs"
+            );
+            assert_eq!(selection(&proof), (10, 10));
+        }
     }
 
     #[test]

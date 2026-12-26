@@ -1106,9 +1106,10 @@ pub(crate) struct LocalSource {
     /// before caching them.
     attachment_cache: RefCell<AttachmentCache>,
     attachment_clock: Cell<u64>,
-    /// Latest failed fetch per `(ContentId, hash)`. Bounded like the success
-    /// cache so a missing attachment does not remain in loading forever.
-    attachment_failures: RefCell<BTreeMap<(String, String), AttachmentFailure>>,
+    /// Latest failed fetch per `(ContentId, hash)` with its LRU stamp. Bounded
+    /// like the success cache so a missing attachment does not remain in
+    /// loading forever and the entry just recorded is never the one evicted.
+    attachment_failures: RefCell<BTreeMap<(String, String), (u64, AttachmentFailure)>>,
     socket: String,
     status: Cell<Source>,
 }
@@ -1278,10 +1279,15 @@ impl LocalSource {
     /// Records the latest attachment fetch failure so callers can render a
     /// missing/error state instead of an indefinite loading row.
     fn record_attachment_failure(&self, id: &str, hash: &str, failure: AttachmentFailure) {
+        let tick = self.attachment_clock_tick();
         let mut failures = self.attachment_failures.borrow_mut();
-        failures.insert((id.to_owned(), hash.to_owned()), failure);
+        failures.insert((id.to_owned(), hash.to_owned()), (tick, failure));
         while failures.len() > MAX_ATTACHMENT_CACHE_ENTRIES {
-            let Some(key) = failures.keys().next().cloned() else {
+            let oldest = failures
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(key, _)| key.clone());
+            let Some(key) = oldest else {
                 break;
             };
             failures.remove(&key);
@@ -1313,7 +1319,10 @@ impl LocalSource {
             Some(501) => AttachmentFailure::Unsupported(format!(
                 "このサーバーは添付取得に対応していません: {detail}"
             )),
-            Some(503) => AttachmentFailure::Unavailable(format!(
+            Some(429) => AttachmentFailure::Unavailable(format!(
+                "添付を取得できません（要求が多すぎます）: {detail}"
+            )),
+            Some(502..=504) => AttachmentFailure::Unavailable(format!(
                 "添付を取得できません（ノードが一時的に利用できません）: {detail}"
             )),
             _ => AttachmentFailure::Rejected(format!("添付を取得できません: {detail}")),
@@ -1323,30 +1332,35 @@ impl LocalSource {
     }
 
     /// A workspace read for an attachment is followed by the renderer's
-    /// attachment fetch. Verify the original here so a permanently missing or
-    /// unsupported original becomes an unresolved (missing) embed instead of a
-    /// loading row that never completes. Transient failures keep the workspace
-    /// so the embed can retry when the connection recovers. A successful
-    /// preflight fills the attachment cache for the renderer's next call.
-    fn verify_attachment_workspace(&self, workspace: &Workspace) -> Result<(), String> {
+    /// attachment fetch. Preflight the original here so a missing or
+    /// unsupported original records its failure state while the workspace
+    /// metadata still loads. A permanent failure is not fetched again here; a
+    /// successful preflight fills the attachment cache for the renderer's next
+    /// call.
+    fn verify_attachment_workspace(&self, workspace: &Workspace) {
         let page = &workspace.page;
         let is_attachment =
             page.kinds.iter().any(|kind| kind == "attachment") || page.content_type == "attachment";
         if !is_attachment {
-            return Ok(());
+            return;
         }
         let Some(hash) = attribute_string(&page.attributes, "attachment", "hash") else {
-            return Err("添付の参照がありません（attachment.hash がありません）".to_owned());
+            self.record_attachment_failure(
+                &page.id,
+                "",
+                AttachmentFailure::Missing(
+                    "添付の参照がありません（attachment.hash がありません）".to_owned(),
+                ),
+            );
+            return;
         };
-        match self.attachment_get(&page.id, &hash) {
-            Ok(_) => Ok(()),
-            Err(message) => {
-                let transient = self
-                    .attachment_failure(&page.id, &hash)
-                    .is_some_and(|failure| failure.is_transient());
-                if transient { Ok(()) } else { Err(message) }
-            }
+        if self
+            .attachment_failure(&page.id, &hash)
+            .is_some_and(|failure| !failure.is_transient())
+        {
+            return;
         }
+        let _ = self.attachment_get(&page.id, &hash);
     }
 
     /// Records an unhealthy connection. A later successful RPC (save retry,
@@ -1662,7 +1676,7 @@ impl WikiSource for LocalSource {
             }
             Source::Empty => Err("ページがありません。".to_owned()),
         }?;
-        self.verify_attachment_workspace(&workspace)?;
+        self.verify_attachment_workspace(&workspace);
         Ok(workspace)
     }
 
@@ -1922,10 +1936,14 @@ impl WikiSource for LocalSource {
     }
 
     fn attachment_failure(&self, id: &str, hash: &str) -> Option<AttachmentFailure> {
+        let tick = self.attachment_clock_tick();
         self.attachment_failures
-            .borrow()
-            .get(&(id.to_owned(), hash.to_owned()))
-            .cloned()
+            .borrow_mut()
+            .get_mut(&(id.to_owned(), hash.to_owned()))
+            .map(|(stamp, failure)| {
+                *stamp = tick;
+                failure.clone()
+            })
     }
 
     fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError> {
@@ -2054,7 +2072,7 @@ impl WikiSource for LocalSource {
                     // provider's own short message (for example an unknown
                     // provider name) with its code.
                     self.mark_connected();
-                    if failure.code == Some(503) {
+                    if failure.code == Some(429) || matches!(failure.code, Some(502..=504)) {
                         Err(ProviderCallError::Unavailable(message))
                     } else {
                         Err(ProviderCallError::Failed {
@@ -2092,19 +2110,27 @@ impl WikiSource for LocalSource {
     }
 }
 
-/// The first prose line of a page body, used for card excerpts without a
-/// hard cut; headings, fences and backlink sections are skipped.
+/// The prose of a page body for a card excerpt: headings, fences and the
+/// legacy backlink suffix are skipped, then multiple lines are joined up to
+/// the card's visible length so a bulleted page keeps its items.
 pub(crate) fn excerpt_of(body: &str) -> String {
-    body.lines()
+    const CARD_EXCERPT_CHARS: usize = 160;
+    let text = body
+        .lines()
         .map(str::trim)
-        .find(|line| {
+        .filter(|line| {
             !line.is_empty()
                 && !line.starts_with('#')
                 && !line.starts_with("!```")
                 && !line.starts_with("```")
                 && !line.starts_with("関連:")
         })
-        .unwrap_or_default()
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.chars()
+        .take(CARD_EXCERPT_CHARS)
+        .collect::<String>()
+        .trim_end()
         .to_owned()
 }
 
@@ -2117,7 +2143,19 @@ mod tests {
     fn excerpt_of_keeps_the_first_prose_line_without_a_hard_cut() {
         let line =
             "長い行をカードのフェードで自然に処理するために、ハードカットと省略記号を付けない。";
-        assert_eq!(excerpt_of(&format!("# 見出し\n\n{line}\n\n次の段落")), line);
+        let excerpt = excerpt_of(&format!("# 見出し\n\n{line}\n\n次の段落"));
+        assert!(excerpt.starts_with(line), "{excerpt}");
+        assert!(excerpt.contains("次の段落"), "{excerpt}");
+        assert!(!excerpt.contains("見出し"), "{excerpt}");
+    }
+
+    #[test]
+    fn excerpt_of_joins_bullet_items_without_stopping_at_the_first_line() {
+        let body = "- 一つ目の項目\n- 二つ目の項目\n- 三つ目の項目\n";
+        let excerpt = excerpt_of(body);
+        assert!(excerpt.contains("一つ目の項目"), "{excerpt}");
+        assert!(excerpt.contains("二つ目の項目"), "{excerpt}");
+        assert!(excerpt.contains("三つ目の項目"), "{excerpt}");
     }
 
     #[test]
@@ -2356,7 +2394,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_of_a_missing_attachment_transitions_to_a_missing_state() {
+    fn workspace_of_a_missing_attachment_keeps_metadata_and_records_missing() {
         let hash = "ab".repeat(32);
         let (socket, handle) = mock_sequence_server(
             "attachment-workspace-missing",
@@ -2366,8 +2404,10 @@ mod tests {
             ],
         );
         let source = test_local_source(&socket);
-        let error = source.workspace("att-1").expect_err("missing original");
-        assert!(error.contains("見つかりません"), "{error}");
+        let workspace = source
+            .workspace("att-1")
+            .expect("a missing original keeps the metadata");
+        assert_eq!(workspace.page.id, "att-1");
         let failure = source
             .attachment_failure("att-1", &hash)
             .expect("missing state recorded");
@@ -2432,8 +2472,15 @@ mod tests {
             vec![json!({"id": 1, "result": attachment_workspace_value("att-1", None)})],
         );
         let source = test_local_source(&socket);
-        let error = source.workspace("att-1").expect_err("no attachment.hash");
-        assert!(error.contains("attachment.hash"), "{error}");
+        let workspace = source
+            .workspace("att-1")
+            .expect("no attachment.hash still loads metadata");
+        assert_eq!(workspace.page.id, "att-1");
+        let failure = source
+            .attachment_failure("att-1", "")
+            .expect("missing reference recorded");
+        assert!(failure.is_missing(), "{failure:?}");
+        assert!(failure.message().contains("attachment.hash"), "{failure:?}");
         handle.join().expect("mock server");
         let _ = std::fs::remove_file(socket);
     }
@@ -2665,6 +2712,62 @@ mod tests {
         assert!(failure.is_transient(), "{failure:?}");
         assert!(!failure.is_missing(), "{failure:?}");
         assert_ne!(source.status.get(), Source::Server);
+    }
+
+    #[test]
+    fn attachment_temporary_http_failures_are_transient() {
+        for code in [429, 502, 504] {
+            let hash = format!("{code:032x}");
+            let (socket, handle) =
+                mock_error_server(&format!("attachment-transient-{code}"), code, "temporary");
+            let source = test_local_source(&socket);
+            let _ = source.attachment_get("att-1", &hash);
+            let failure = source
+                .attachment_failure("att-1", &hash)
+                .expect("transient failure recorded");
+            assert!(failure.is_transient(), "{code}: {failure:?}");
+            assert!(!failure.is_missing(), "{code}: {failure:?}");
+            assert_eq!(source.status.get(), Source::Server);
+            handle.join().expect("mock server");
+            let _ = std::fs::remove_file(socket);
+        }
+    }
+
+    #[test]
+    fn attachment_failures_evict_the_least_recently_used_entry() {
+        let source = test_local_source("unused");
+        for index in 0..(MAX_ATTACHMENT_CACHE_ENTRIES + 2) {
+            source.record_attachment_failure(
+                &format!("att-{index:02}"),
+                "hash",
+                AttachmentFailure::Missing(format!("missing {index}")),
+            );
+        }
+        assert_eq!(
+            source.attachment_failures.borrow().len(),
+            MAX_ATTACHMENT_CACHE_ENTRIES
+        );
+        let newest = format!("att-{:02}", MAX_ATTACHMENT_CACHE_ENTRIES + 1);
+        assert!(
+            source.attachment_failure(&newest, "hash").is_some(),
+            "the entry just recorded survives eviction"
+        );
+        assert!(
+            source.attachment_failure("att-00", "hash").is_none(),
+            "the oldest entry is evicted"
+        );
+        // Touching an entry refreshes it before the next insert evicts.
+        assert!(source.attachment_failure("att-02", "hash").is_some());
+        source.record_attachment_failure(
+            "att-new",
+            "hash",
+            AttachmentFailure::Missing("missing new".to_owned()),
+        );
+        assert!(
+            source.attachment_failure("att-02", "hash").is_some(),
+            "a recently used failure is kept"
+        );
+        assert!(source.attachment_failure("att-03", "hash").is_none());
     }
 
     #[test]

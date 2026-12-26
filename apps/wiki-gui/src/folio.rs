@@ -17,8 +17,8 @@ use super::*;
 use crate::editor_proof::{
     AttachmentContent, CollectionContent, CollectionItem, EditorOptions, EmbedContent, EmbedEdit,
     EmbedRef, EmbedResolver, EmbedState, FindHighlights, LinkActivation, LinkClick, LinkGesture,
-    LinkOpener, TitleSet, editor_view, embed_cache_key, embed_has_fragment, embeds_in, hash_of,
-    intrinsic_embed_state, title_set,
+    LinkOpener, TitleSet, contain_size, editor_view, embed_cache_key, embed_has_fragment,
+    embeds_in, hash_of, intrinsic_embed_state, title_set,
 };
 use crate::folio_cards::{
     LinkRows, PageCard, TwoHopRow, card_grid_with_gesture, column_count, dedupe_links, grid_width,
@@ -27,7 +27,8 @@ use crate::folio_cards::{
 use crate::folio_theme::*;
 use crate::save_worker::{SaveEvent, SaveRunner};
 use crate::source::{
-    Attribute, ConflictField, attribute as source_attribute, attribute_string, excerpt_of,
+    AttachmentFailure, Attribute, ConflictField, attribute as source_attribute, attribute_string,
+    excerpt_of,
 };
 use crate::subscribe_worker::{
     EmptySubscriptionRunner, SubscriptionChange, SubscriptionCheckpoint, SubscriptionEvent,
@@ -76,6 +77,8 @@ const MAX_CLOSED_TABS: usize = 50;
 /// The home's sort mode. The three buttons are icons only (design §6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HomeSort {
+    /// Recent write: the server's newest-first list order.
+    Updated,
     Frecency,
     Linked,
     Orphan,
@@ -1081,6 +1084,8 @@ pub(crate) struct FolioState {
     calendar_overlay: NodeRef,
     /// The attachment shown in the full-screen viewer, if any.
     lightbox: Signal<Option<LightboxImage>>,
+    /// Fetched original bytes for card thumbnails, keyed by attachment id.
+    thumbnail_cache: RefCell<BTreeMap<String, Option<Arc<[u8]>>>>,
     top_hover: Signal<bool>,
     hover_generation: Rc<Cell<u64>>,
     status_dot: NodeRef,
@@ -1372,7 +1377,7 @@ impl FolioState {
             delete_target: signal(None),
             delete_error: signal(None),
             delete_overlay: node_ref(),
-            home_sort: signal(HomeSort::Frecency),
+            home_sort: signal(HomeSort::Updated),
             palette_open: signal(false),
             palette_query: signal(String::new()),
             palette_headings: signal(false),
@@ -1386,6 +1391,7 @@ impl FolioState {
             calendar_selected: signal(today),
             calendar_overlay: node_ref(),
             lightbox: signal(None),
+            thumbnail_cache: RefCell::new(BTreeMap::new()),
             top_hover: signal(false),
             hover_generation: Rc::new(Cell::new(0)),
             status_dot: node_ref(),
@@ -2106,7 +2112,7 @@ impl FolioState {
             return;
         }
         *buffer.last_change.borrow_mut() = Some(text.to_owned());
-        let matches_saved = *buffer.saved_body.borrow() == text;
+        let matches_saved = bodies_match(&buffer.saved_body.borrow(), text);
         if matches_saved {
             // Either the user reverted the buffer to its saved text or this is
             // the editor echoing a programmatic sync from a load/save result.
@@ -2264,7 +2270,7 @@ impl FolioState {
             return;
         }
         let body = buffer.text.get_untracked();
-        if *buffer.saved_body.borrow() == body && !allow_conflicted {
+        if bodies_match(&buffer.saved_body.borrow(), &body) && !allow_conflicted {
             buffer.dirty.set(false);
             buffer.save_error.set(None);
             self.clear_save_problem(id);
@@ -2293,7 +2299,7 @@ impl FolioState {
             return;
         };
         let body = buffer.text.get_untracked();
-        if *buffer.saved_body.borrow() == body && !allow_conflicted {
+        if bodies_match(&buffer.saved_body.borrow(), &body) && !allow_conflicted {
             buffer.dirty.set(false);
             buffer.save_error.set(None);
             self.clear_save_problem(id);
@@ -3376,7 +3382,7 @@ impl FolioState {
             if generation == buffer.save_generation.get() {
                 buffer.dirty.set(false);
                 buffer.save_error.set(None);
-                if buffer.text.get_untracked() != stored {
+                if !bodies_match(&buffer.text.get_untracked(), &stored) {
                     buffer.text.set(stored);
                 }
             } else {
@@ -4454,14 +4460,17 @@ impl FolioState {
         let (title, kind) = self
             .ensure_buffer_loaded(id)
             .unwrap_or((fallback_title, fallback_kind));
-        let from_home = current_id.as_deref().is_some_and(is_home_id);
-        if from_home && let Some(current) = current_id.as_deref() {
-            self.home_scrolls.borrow_mut().remove(current);
-        }
+        let home_from = current_id
+            .as_deref()
+            .filter(|current| is_home_id(current))
+            .map(str::to_owned);
         let current_scroll = current_id
             .as_deref()
             .map(|current| self.current_scroll_for(current))
             .unwrap_or(0.0);
+        if let Some(current) = home_from.as_deref() {
+            self.home_scrolls.borrow_mut().remove(current);
+        }
         // A plain navigation starts a new history entry; an older history
         // scroll restoration must not fire on the page being opened now.
         *self.pending_scroll.borrow_mut() = None;
@@ -4480,12 +4489,12 @@ impl FolioState {
                 tab.title = title;
                 tab.kind = kind;
                 tab.folded.set(Vec::new());
-                if from_home {
-                    // The temporary home tab is overwritten, not kept in
-                    // history.
-                    tab.history = vec![id.to_owned()];
-                    tab.history_scroll = vec![0.0];
-                    tab.history_index = 0;
+                if let Some(home) = &home_from {
+                    // The home tab is overwritten by the page, but it stays
+                    // one history step back so Back returns to the home view.
+                    tab.history = vec![home.clone(), id.to_owned()];
+                    tab.history_scroll = vec![current_scroll, 0.0];
+                    tab.history_index = 1;
                 } else {
                     let upto = tab.history_index.min(tab.history.len().saturating_sub(1));
                     let mut history = tab.history[..=upto].to_vec();
@@ -4511,6 +4520,14 @@ impl FolioState {
 
     /// The scroll offset of the window's view of `id`, in logical pixels.
     fn current_scroll_for(&self, id: &str) -> f32 {
+        if is_home_id(id) {
+            return self
+                .home_scrolls
+                .borrow()
+                .get(id)
+                .map(|scroll| scroll.scroll_offset().y)
+                .unwrap_or(0.0);
+        }
         let Some((_, view)) = self.view_for_id(id) else {
             return 0.0;
         };
@@ -4527,15 +4544,26 @@ impl FolioState {
         if pending_id != id {
             return;
         }
-        let Some((_, _, view)) = self.active_view() else {
-            return;
+        let scroll = if is_home_id(id) {
+            let Some(scroll) = self.home_scrolls.borrow().get(id).copied() else {
+                return;
+            };
+            if scroll.get().is_none() {
+                return;
+            }
+            scroll
+        } else {
+            let Some((_, _, view)) = self.active_view() else {
+                return;
+            };
+            if view.host.get().is_none() {
+                return;
+            }
+            view.scroll
         };
-        if view.host.get().is_none() {
-            return;
-        }
         self.pending_scroll.borrow_mut().take();
         let physical = anti_webui::core::tree::with_doc(|document| document.scale.px(y));
-        view.scroll.scroll_to_after_layout(0, physical);
+        scroll.scroll_to_after_layout(0, physical);
     }
 
     fn back(&self) {
@@ -4587,6 +4615,28 @@ impl FolioState {
             });
             *self.pending_scroll.borrow_mut() = Some((id.clone(), target_scroll));
             self.apply_pending_scroll(&id);
+            return;
+        }
+        if is_home_id(&id) {
+            if !self.flush_buffer(&tab.id) {
+                return;
+            }
+            let old_id = tab.id.clone();
+            self.discard_view(&tab.view_id);
+            self.tabs.update(|tabs| {
+                if let Some(tab) = tabs.get_mut(index) {
+                    save_scroll(tab);
+                    tab.id = id.clone();
+                    tab.title = HOME_TAB_TITLE.to_owned();
+                    tab.kind = "home".to_owned();
+                    tab.history_index = position;
+                    tab.folded.set(Vec::new());
+                }
+            });
+            *self.pending_scroll.borrow_mut() = Some((id.clone(), target_scroll));
+            self.apply_pending_scroll(&id);
+            self.release_buffer_if_unused(&old_id);
+            self.persist_session();
             return;
         }
         if let Some(other) = self.find_tab(&id) {
@@ -4675,7 +4725,17 @@ impl FolioState {
                 buffer.info.set(PageInfo::default());
                 buffer.loaded.set(true);
                 buffer.text.set(content.body.clone());
-                let tab = FolioTab {
+                let active_index = self.active_index();
+                let active_tab = self.tabs.get_untracked().get(active_index).cloned();
+                let home_from = active_tab
+                    .as_ref()
+                    .filter(|current| is_home_id(&current.id))
+                    .map(|current| current.id.clone());
+                let home_scroll = home_from
+                    .as_deref()
+                    .map(|home| self.current_scroll_for(home))
+                    .unwrap_or(0.0);
+                let mut tab = FolioTab {
                     id: content.id.clone(),
                     title: content.title.clone(),
                     kind: content.content_type.clone(),
@@ -4685,14 +4745,15 @@ impl FolioState {
                     view_id: self.next_view_id(),
                     folded: signal(Vec::new()),
                 };
-                let active_index = self.active_index();
-                let from_home = self
-                    .tabs
-                    .get_untracked()
-                    .get(active_index)
-                    .is_some_and(|current| is_home_id(&current.id));
-                if from_home {
-                    // Opening a new page from the temporary home overwrites it.
+                if let Some(home) = &home_from {
+                    // The home tab is overwritten, but it stays one history
+                    // step back so Back returns to the home view.
+                    self.home_scrolls.borrow_mut().remove(home);
+                    tab.history = vec![home.clone(), content.id.clone()];
+                    tab.history_scroll = vec![home_scroll, 0.0];
+                    tab.history_index = 1;
+                }
+                if home_from.is_some() {
                     self.tabs.update(|tabs| {
                         if let Some(current) = tabs.get_mut(active_index) {
                             *current = tab;
@@ -5172,6 +5233,50 @@ impl FolioState {
             return Some(summary.id);
         }
         self.create_page_and_open("設定", "# 設定\n\n", gesture)
+    }
+
+    /// The original bytes for one card thumbnail, fetched through the source
+    /// and cached per attachment id. A missing or permanently failed original
+    /// stays as the quiet placeholder instead of retrying on every repaint.
+    fn thumbnail_for(&self, id: &str) -> Option<Arc<[u8]>> {
+        if let Some(cached) = self.thumbnail_cache.borrow().get(id) {
+            return cached.clone();
+        }
+        let summary = self
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == id)?;
+        let hash = attribute_string(&summary.attributes, "attachment", "hash")?;
+        if attribute_string(&summary.attributes, "attachment", "media_type")
+            .is_some_and(|media| !media.starts_with("image/"))
+        {
+            self.thumbnail_cache
+                .borrow_mut()
+                .insert(id.to_owned(), None);
+            return None;
+        }
+        if self
+            .source
+            .attachment_failure(id, &hash)
+            .is_some_and(|failure| !failure.is_transient())
+        {
+            self.thumbnail_cache
+                .borrow_mut()
+                .insert(id.to_owned(), None);
+            return None;
+        }
+        let bytes = self
+            .source
+            .attachment_get(id, &hash)
+            .ok()
+            .map(|bytes| Arc::from(bytes.into_boxed_slice()));
+        if bytes.is_some() || self.source.attachment_failure(id, &hash).is_some() {
+            self.thumbnail_cache
+                .borrow_mut()
+                .insert(id.to_owned(), bytes.clone());
+        }
+        bytes
     }
 
     fn record_frecency(&self, id: &str) {
@@ -6312,8 +6417,19 @@ impl FolioState {
         match replace_page_match(&text, range.clone(), &query, options, &replacement) {
             Ok(inserted) => {
                 if inserted != text[range.clone()] {
+                    let next_start = range.start + inserted.len();
                     view.editor.replace(range, &inserted);
                     self.recompute_find();
+                    let matches = self.find_matches.get_untracked();
+                    let index = matches
+                        .iter()
+                        .position(|candidate| candidate.start >= next_start)
+                        .unwrap_or(0);
+                    self.find_index.set(index);
+                    self.find_highlights.set_if_changed(FindHighlights {
+                        matches,
+                        active: self.find_matches.get_untracked().get(index).cloned(),
+                    });
                     self.scroll_to_active_find_match();
                 }
             }
@@ -6550,7 +6666,7 @@ impl FolioState {
                         continue;
                     };
                     if workspace.page.rev == buffer.rev.get()
-                        && workspace.page.body == *buffer.saved_body.borrow()
+                        && bodies_match(&workspace.page.body, &buffer.saved_body.borrow())
                     {
                         continue;
                     }
@@ -7037,6 +7153,9 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             return;
         }
         let Some((buffer, view)) = focus_state.view_for_id(&id) else {
+            if is_home_id(&id) {
+                focus_state.apply_pending_scroll(&id);
+            }
             if focus_state.root.get().is_some() {
                 focus_state.root.focus();
             }
@@ -7293,6 +7412,7 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
     .flex_1()
     .min_w(0.0_f32)
     .overflow_clip()
+    .whitespace_nowrap()
     .font_family(sans())
     .text_size(TYPE_SMALL)
     .font_weight(FontWeight::SEMIBOLD)
@@ -8122,7 +8242,9 @@ fn link_section(state: &FolioState, buffer: Rc<DocumentBuffer>) -> View {
             let summaries = rows_state.summaries.get();
             let titles = rows_state.current_display_titles();
             let own_title = buffer.saved_title.borrow().clone();
-            link_rows(&links, &body, &summaries, &titles, &own_title)
+            link_rows(&links, &body, &summaries, &titles, &own_title, &|id| {
+                rows_state.thumbnail_for(id)
+            })
         },
         move |target: &str, gesture: LinkGesture| {
             if let Some(title) = target.strip_prefix("missing:") {
@@ -8195,6 +8317,162 @@ fn clamp_offset(body: &str, offset: usize) -> usize {
     offset
 }
 
+/// Whether two bodies are the same stored body. The server normalizes the
+/// trailing newline on save; a receipt must not rewrite the editor text just
+/// because it added that canonical newline, which would make the layout jump
+/// after every edit.
+fn bodies_match(left: &str, right: &str) -> bool {
+    harmion_wiki_core::normalize_body(left) == harmion_wiki_core::normalize_body(right)
+}
+
+/// A file name safe to use as one component under the download or temp
+/// directory. Anything with a path component is reduced to its last name.
+fn safe_attachment_name(name: &str) -> String {
+    std::path::Path::new(name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .map(str::to_owned)
+        .unwrap_or_else(|| "attachment".to_owned())
+}
+
+/// A path under `dir` that does not overwrite an existing file.
+fn unique_attachment_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let name = safe_attachment_name(name);
+    let first = dir.join(&name);
+    if !first.exists() {
+        return first;
+    }
+    let path = std::path::Path::new(&name);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("attachment");
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    (1..)
+        .map(|index| match extension {
+            Some(extension) => dir.join(format!("{stem} ({index}).{extension}")),
+            None => dir.join(format!("{stem} ({index})")),
+        })
+        .find(|candidate| !candidate.exists())
+        .expect("a free file name exists")
+}
+
+fn write_unique_attachment(
+    dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|error| format!("保存先を作成できません: {error}"))?;
+    let path = unique_attachment_path(dir, name);
+    std::fs::write(&path, bytes).map_err(|error| format!("画像を保存できません: {error}"))?;
+    Ok(path)
+}
+
+fn downloads_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("XDG_DOWNLOAD_DIR")
+        && !dir.trim().is_empty()
+    {
+        return std::path::PathBuf::from(dir);
+    }
+    std::env::var("HOME")
+        .map(|home| std::path::PathBuf::from(home).join("Downloads"))
+        .unwrap_or_else(|_| std::env::temp_dir())
+}
+
+fn copy_attachment_to_clipboard(bytes: &[u8], media_type: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mime = if media_type.starts_with("image/") {
+        media_type
+    } else {
+        "image/png"
+    };
+    let mut child = Command::new("wl-copy")
+        .arg("--type")
+        .arg(mime)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("画像をクリップボードへコピーできません: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|error| format!("画像をクリップボードへコピーできません: {error}"))?;
+    }
+    let _ = child.wait();
+    Ok(())
+}
+
+fn save_attachment_as(name: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let name = safe_attachment_name(name);
+    let downloads = downloads_dir();
+    let default_path = unique_attachment_path(&downloads, &name);
+    let dialogs: [(&str, Vec<String>); 2] = [
+        (
+            "zenity",
+            vec![
+                "--file-selection".to_owned(),
+                "--save".to_owned(),
+                "--confirm-overwrite".to_owned(),
+                format!("--filename={}", default_path.display()),
+            ],
+        ),
+        (
+            "kdialog",
+            vec![
+                "--getsavefilename".to_owned(),
+                default_path.display().to_string(),
+            ],
+        ),
+    ];
+    for (program, args) in dialogs {
+        let Ok(child) = Command::new(program)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            let Ok(output) = child.wait_with_output() else {
+                return;
+            };
+            if !output.status.success() {
+                return;
+            }
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if path.is_empty() {
+                return;
+            }
+            if let Err(error) = std::fs::write(&path, bytes) {
+                eprintln!("wiki-gui: 画像を保存できません: {error}");
+            }
+        });
+        return Ok(());
+    }
+    write_unique_attachment(&downloads, &name, bytes).map(|_| ())
+}
+
+fn open_attachment_externally(name: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let dir =
+        std::env::temp_dir().join(format!("harmion-folio-attachments-{}", std::process::id()));
+    let path = write_unique_attachment(&dir, name, bytes)?;
+    Command::new("xdg-open")
+        .arg(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("外部アプリで開けません: {error}"))?;
+    Ok(())
+}
+
 /// The edit that inserts the canonical `![[id:<id>]]` embed. When the cursor is
 /// in the middle of a text line, newlines are added around the embed so the
 /// parser sees it as its own block; on an empty line the embed alone is
@@ -8223,7 +8501,11 @@ fn display_excerpt(raw: &str, titles: &BTreeMap<String, String>) -> String {
     harmion_wiki_core::plain_excerpt_with(raw, &|id| titles.get(id).cloned())
 }
 
-fn page_card(summary: &Summary, titles: &BTreeMap<String, String>) -> PageCard {
+fn page_card(
+    summary: &Summary,
+    titles: &BTreeMap<String, String>,
+    thumbnail: Option<Arc<[u8]>>,
+) -> PageCard {
     PageCard {
         id: summary.id.clone(),
         title: summary.title.clone(),
@@ -8233,6 +8515,7 @@ fn page_card(summary: &Summary, titles: &BTreeMap<String, String>) -> PageCard {
             .as_ref()
             .map(|id| crate::folio_cards::CardImage {
                 id: Some(id.clone()),
+                bytes: thumbnail,
             }),
         missing: false,
     }
@@ -8247,16 +8530,23 @@ fn link_rows(
     summaries: &[Summary],
     titles: &BTreeMap<String, String>,
     own_title: &str,
+    thumbnail: &dyn Fn(&str) -> Option<Arc<[u8]>>,
 ) -> LinkRows {
     let direct: Vec<PageCard> = links
         .outgoing
         .iter()
-        .map(|summary| page_card(summary, titles))
+        .map(|summary| {
+            let bytes = summary.thumbnail.as_deref().and_then(thumbnail);
+            page_card(summary, titles, bytes)
+        })
         .collect();
     let backlinks: Vec<PageCard> = links
         .backlinks
         .iter()
-        .map(|summary| page_card(summary, titles))
+        .map(|summary| {
+            let bytes = summary.thumbnail.as_deref().and_then(thumbnail);
+            page_card(summary, titles, bytes)
+        })
         .collect();
     let mut direct = direct;
     let mut seen_ids: BTreeSet<String> = direct.iter().map(|card| card.id.clone()).collect();
@@ -8294,11 +8584,14 @@ fn link_rows(
     let mut rows: Vec<TwoHopRow> = Vec::new();
     for hop in &links.two_hop {
         if let Some(row) = rows.iter_mut().find(|row| row.anchor.id == hop.via.id) {
-            row.children.push(page_card(&hop.target, titles));
+            let bytes = hop.target.thumbnail.as_deref().and_then(thumbnail);
+            row.children.push(page_card(&hop.target, titles, bytes));
         } else {
+            let via_bytes = hop.via.thumbnail.as_deref().and_then(thumbnail);
+            let target_bytes = hop.target.thumbnail.as_deref().and_then(thumbnail);
             rows.push(TwoHopRow {
-                anchor: page_card(&hop.via, titles),
-                children: vec![page_card(&hop.target, titles)],
+                anchor: page_card(&hop.via, titles, via_bytes),
+                children: vec![page_card(&hop.target, titles, target_bytes)],
             });
         }
     }
@@ -8315,12 +8608,54 @@ fn home_row(state: &FolioState, id: &str) -> Div {
         .home_scrolls
         .borrow_mut()
         .insert(id.to_owned(), scroll);
+    {
+        let pending_state = state.clone();
+        let pending_id = id.to_owned();
+        effect(move || {
+            let _ = scroll.get();
+            pending_state.apply_pending_scroll(&pending_id);
+        });
+    }
+    let visible = signal(HOME_PAGE_LIMIT);
+    let content_height = signal(f32::INFINITY);
+    let load_state = state.clone();
+    let load_more: Rc<dyn Fn()> = Rc::new(move || {
+        let total = home_pages(&load_state).len();
+        if visible.get_untracked() < total {
+            visible.update(|value| *value = value.saturating_add(HOME_PAGE_LIMIT));
+        }
+    });
+    let scroll_load = load_more.clone();
+    let scroll_node = scroll;
+    let row_resize_load = load_more.clone();
     let row = div()
         .node_ref(scroll)
         .w_full()
         .flex_1()
         .min_h(0.0_f32)
         .overflow_y_scroll()
+        .on_scrolled(move |point| {
+            let near_bottom = scroll_node.get().is_some_and(|node| {
+                anti_webui::core::tree::with_doc(|document| {
+                    let Some(node) = document.nodes.get(node) else {
+                        return false;
+                    };
+                    let pad = node.padding_abs();
+                    let max_scroll = (node.content_size.height - pad.height).max(0);
+                    let remaining = document.scale.to_logical(max_scroll as f32) - point.y;
+                    let viewport = document.scale.to_logical(node.rect.height as f32);
+                    remaining <= (viewport * 1.5).max(200.0)
+                })
+            });
+            if near_bottom {
+                scroll_load();
+            }
+        })
+        .on_resized(move |_, viewport| {
+            if content_height.get_untracked() <= viewport + 1.0 {
+                row_resize_load();
+            }
+        })
         .dyn_style(move |style| {
             if active_state.active_id().as_deref() == Some(active_id.as_str()) {
                 style
@@ -8330,7 +8665,6 @@ fn home_row(state: &FolioState, id: &str) -> Div {
                 hidden
             }
         });
-    let visible = signal(HOME_PAGE_LIMIT);
     let page_ids = Rc::new(RefCell::new(Vec::<String>::new()));
     let cards_state = state.clone();
     let cards_ids = page_ids.clone();
@@ -8343,7 +8677,13 @@ fn home_row(state: &FolioState, id: &str) -> Div {
         *cards_ids.borrow_mut() = shown.iter().map(|summary| summary.id.clone()).collect();
         shown
             .into_iter()
-            .map(|summary| page_card(summary, &titles).card())
+            .map(|summary| {
+                let bytes = summary
+                    .thumbnail
+                    .as_deref()
+                    .and_then(|id| cards_state.thumbnail_for(id));
+                page_card(summary, &titles, bytes).card()
+            })
             .collect::<Vec<_>>()
     };
     let open_state = state.clone();
@@ -8354,41 +8694,7 @@ fn home_row(state: &FolioState, id: &str) -> Div {
             open_state.open_card(&id, gesture);
         }
     });
-    let more_state = state.clone();
-    let more = dyn_view(move || {
-        let total = home_pages(&more_state).len();
-        let count = visible.get();
-        if count >= total {
-            return div().into_view();
-        }
-        div()
-            .w_full()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .h(36.0_f32)
-                    .px(16.0_f32)
-                    .rounded(RADIUS_CONTROL)
-                    .bg(SURFACE)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorIcon::Pointer)
-                    .hover(|style| style.bg(SURFACE_HOVER))
-                    .access(|access| access.role(Role::Button).label("さらに表示"))
-                    .on_click(move |_| {
-                        visible.update(|value| *value = value.saturating_add(HOME_PAGE_LIMIT));
-                    })
-                    .child(
-                        text("さらに表示")
-                            .font_family(sans())
-                            .text_size(TYPE_SMALL)
-                            .text_color(TEXT_MUTED),
-                    ),
-            )
-            .into_view()
-    });
+    let fill_load = load_more.clone();
     row.child(
         div()
             .w_full()
@@ -8397,9 +8703,18 @@ fn home_row(state: &FolioState, id: &str) -> Div {
             .pt(16.0_f32)
             .pb(120.0_f32)
             .gap(16.0_f32)
+            .on_resized(move |_, height| {
+                content_height.set_if_changed(height);
+                let viewport = scroll
+                    .logical_rect()
+                    .map(|rect| rect.height)
+                    .unwrap_or(f32::INFINITY);
+                if height <= viewport + 1.0 {
+                    fill_load();
+                }
+            })
             .child(home_header(state))
-            .child(grid)
-            .child(more),
+            .child(grid),
     )
 }
 
@@ -8437,8 +8752,14 @@ fn home_header_inner(state: &FolioState) -> Div {
         .gap(2.0_f32)
         .child(home_sort_button(
             state,
-            HomeSort::Frecency,
+            HomeSort::Updated,
             icons::SORT,
+            "更新順",
+        ))
+        .child(home_sort_button(
+            state,
+            HomeSort::Frecency,
+            icons::HISTORY,
             "よく開く順",
         ))
         .child(home_sort_button(
@@ -8595,6 +8916,7 @@ fn home_pages(state: &FolioState) -> Vec<Summary> {
         .filter(|summary| summary.is_page())
         .collect();
     match state.home_sort.get() {
+        HomeSort::Updated => {}
         HomeSort::Frecency => return state.frecency_pages(),
         HomeSort::Linked => pages.sort_by_key(|summary| std::cmp::Reverse(summary.link_count())),
         HomeSort::Orphan => pages.retain(|summary| summary.is_orphan()),
@@ -8916,6 +9238,24 @@ impl EmbedResolver for FolioEmbedResolver {
             width,
             height,
         }));
+    }
+
+    fn copy_attachment(&self, name: &str, bytes: &Arc<[u8]>, media_type: &str) {
+        if let Err(error) = copy_attachment_to_clipboard(bytes, media_type) {
+            eprintln!("wiki-gui: {name}: {error}");
+        }
+    }
+
+    fn save_attachment(&self, name: &str, bytes: &Arc<[u8]>) {
+        if let Err(error) = save_attachment_as(name, bytes) {
+            eprintln!("wiki-gui: {name}: {error}");
+        }
+    }
+
+    fn open_attachment_external(&self, name: &str, bytes: &Arc<[u8]>, _media_type: &str) {
+        if let Err(error) = open_attachment_externally(name, bytes) {
+            eprintln!("wiki-gui: {name}: {error}");
+        }
     }
 
     fn retry_attachment(&self, embed: &EmbedRef) {
@@ -9526,6 +9866,7 @@ fn resolve_embed(
     match state.source.workspace(id) {
         Ok(workspace) => {
             let mut content = embed_content(&workspace.page);
+            let mut resolved_ok = true;
             if content.kind == "attachment" {
                 let hash = content
                     .attachment
@@ -9537,17 +9878,47 @@ fn resolve_embed(
                     .as_ref()
                     .map(|attachment| attachment.binding.clone())
                     .unwrap_or_default();
-                let mut bytes = state.source.attachment_get(id, &hash).ok();
-                if let Some(data) = &bytes {
-                    let hash_ok = hash.is_empty() || crate::source::sha256_hex(data) == hash;
-                    let binding_ok = binding.is_empty()
-                        || crate::source::attachment_binding(id, data) == binding;
-                    if !hash_ok || !binding_ok {
-                        bytes = None;
+                let known = state.source.attachment_failure(id, &hash);
+                let mut bytes: Option<Vec<u8>> = None;
+                let mut failure = known.clone();
+                // A settled missing/unsupported original is not fetched again
+                // on every edit; an explicit retry bumps the revision and
+                // comes back through here. A transient failure retries.
+                let retry = failure
+                    .as_ref()
+                    .is_none_or(|failure| failure.is_transient());
+                if retry {
+                    match state.source.attachment_get(id, &hash) {
+                        Ok(data) => {
+                            let hash_ok =
+                                hash.is_empty() || crate::source::sha256_hex(&data) == hash;
+                            let binding_ok = binding.is_empty()
+                                || crate::source::attachment_binding(id, &data) == binding;
+                            if hash_ok && binding_ok {
+                                bytes = Some(data);
+                                failure = None;
+                            } else {
+                                failure = Some(AttachmentFailure::Rejected(
+                                    "添付の hash が一致しません".to_owned(),
+                                ));
+                            }
+                        }
+                        Err(_) => {
+                            failure = state.source.attachment_failure(id, &hash);
+                            if failure
+                                .as_ref()
+                                .is_none_or(|failure| failure.is_transient())
+                            {
+                                // Not settled: cache with no revision so the
+                                // next pass retries once the source recovers.
+                                resolved_ok = false;
+                            }
+                        }
                     }
                 }
                 if let Some(attachment) = content.attachment.as_mut() {
                     attachment.bytes = bytes.map(Arc::from);
+                    attachment.failure = failure;
                 }
             }
             if let EmbedRef::Fence { spec, .. } = embed
@@ -9567,7 +9938,7 @@ fn resolve_embed(
                     state.apply_workspace_to_buffer(id, workspace);
                 }
             }
-            (EmbedState::Resolved(content), true)
+            (EmbedState::Resolved(content), resolved_ok)
         }
         Err(_) => (EmbedState::Unresolved, false),
     }
@@ -9590,6 +9961,7 @@ fn embed_content(page: &Content) -> EmbedContent {
             .and_then(Value::as_u64)
             .map(|value| value as u32),
         bytes: None,
+        failure: None,
     });
     EmbedContent {
         id: page.id.clone(),
@@ -10164,17 +10536,47 @@ fn lightbox_view(state: &FolioState) -> View {
             close_state.close_lightbox();
         })
         .child(icon(icons::CLOSE, 15.0_f32).text_color(TEXT_MUTED));
-    let mut picture = img(ImageSource::Bytes(image.bytes))
-        .w_full()
-        .max_w(1000.0_f32)
-        .max_h(580.0_f32)
+    let viewport = anti_webui::core::tree::with_doc(|document| {
+        (
+            document.scale.to_logical(document.viewport.width as f32),
+            document.scale.to_logical(document.viewport.height as f32),
+        )
+    });
+    let available = signal(viewport);
+    let natural = image
+        .width
+        .zip(image.height)
+        .filter(|(width, height)| *width > 0 && *height > 0);
+    let mut picture = img(ImageSource::Bytes(image.bytes.clone()))
         .rounded(RADIUS_CONTROL)
         .on_click(|event| event.stop_propagation());
-    if let (Some(width), Some(height)) = (image.width, image.height)
-        && width > 0
-        && height > 0
-    {
-        picture = picture.aspect_ratio(width as f32 / height as f32);
+    match natural {
+        Some((width, height)) => {
+            let width = width as f32;
+            let height = height as f32;
+            picture = picture.dyn_style(move |mut style| {
+                let (viewport_width, viewport_height) = available.get();
+                let max_width = (viewport_width - 96.0).clamp(120.0, 1000.0);
+                let max_height = (viewport_height - 140.0).clamp(120.0, 580.0);
+                let (shown_width, shown_height) =
+                    contain_size(width, height, max_width, max_height, true);
+                if shown_width > 0.0 && shown_height > 0.0 {
+                    style.width = Some(Length::Px(shown_width));
+                    style.height = Some(Length::Px(shown_height));
+                }
+                style.max_width = Some(Length::Px(max_width));
+                style.max_height = Some(Length::Px(max_height));
+                style.object_fit = Some(ObjectFit::Contain);
+                style
+            });
+        }
+        None => {
+            picture = picture
+                .w_full()
+                .max_w(1000.0_f32)
+                .max_h(580.0_f32)
+                .object_fit(ObjectFit::Contain);
+        }
     }
     let view = div()
         .absolute()
@@ -10189,6 +10591,9 @@ fn lightbox_view(state: &FolioState) -> View {
         .gap(16.0_f32)
         .bg(SCRIM_LIGHTBOX)
         .node_ref(overlay)
+        .on_resized(move |width, height| {
+            available.set_if_changed((width, height));
+        })
         .focusable()
         .on_click(move |event| {
             event.stop_propagation();
@@ -11909,6 +12314,7 @@ mod tests {
         attachments: RefCell<BTreeMap<String, Vec<u8>>>,
         attachment_puts: RefCell<Vec<(String, String, Vec<u8>)>>,
         attachment_gets: Cell<usize>,
+        attachment_failures: RefCell<BTreeMap<(String, String), AttachmentFailure>>,
         fail_attachment_get: Cell<bool>,
         fail_attachment_put: Cell<bool>,
         next_attachment: Cell<usize>,
@@ -12104,6 +12510,7 @@ mod tests {
                 attachments: RefCell::new(BTreeMap::new()),
                 attachment_puts: RefCell::new(Vec::new()),
                 attachment_gets: Cell::new(0),
+                attachment_failures: RefCell::new(BTreeMap::new()),
                 fail_attachment_get: Cell::new(false),
                 fail_attachment_put: Cell::new(false),
                 next_attachment: Cell::new(0),
@@ -12761,6 +13168,13 @@ mod tests {
                 .get(id)
                 .cloned()
                 .ok_or_else(|| "attachment unavailable".to_owned())
+        }
+
+        fn attachment_failure(&self, id: &str, hash: &str) -> Option<AttachmentFailure> {
+            self.attachment_failures
+                .borrow()
+                .get(&(id.to_owned(), hash.to_owned()))
+                .cloned()
         }
 
         fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError> {
@@ -15046,6 +15460,10 @@ mod tests {
             tab_title_rect.0.right() <= tab_title_rect.1.x,
             "the tab title never overlaps the close button: {tab_title_rect:?}"
         );
+        assert!(
+            tab_title_rect.0.height <= (TYPE_SMALL * 1.6).ceil() as i32 + 2,
+            "the tab title stays on one line: {tab_title_rect:?}"
+        );
 
         let heading = find_edit_node(&long_title).expect("the title field is drawn");
         let heading_rect = with_doc(|document| {
@@ -15564,12 +15982,16 @@ mod tests {
         state.save_active();
         assert_eq!(source.saves.borrow().len(), 1);
         assert_eq!(p1.saved_body.borrow().as_str(), "xfirst\n");
-        assert_eq!(p1.text.get_untracked(), "xfirst\n");
+        assert_eq!(
+            p1.text.get_untracked(),
+            "xfirst",
+            "the receipt must not add the canonical newline while editing"
+        );
         assert!(!p1.dirty.get());
         assert_eq!(p1.save_error.get_untracked(), None);
         assert_eq!(
             p1.editor.with(|editor| (*editor.text).clone()),
-            Some("xfirst\n".to_owned())
+            Some("xfirst".to_owned())
         );
 
         state.save_active();
@@ -15577,6 +15999,18 @@ mod tests {
             source.saves.borrow().len(),
             1,
             "reconciliation must not schedule another save"
+        );
+
+        p1.editor.select(6, 6);
+        ui.update();
+        type_text(&mut ui, "!");
+        assert_eq!(p1.text.get_untracked(), "xfirst!");
+        state.save_active();
+        assert_eq!(source.saves.borrow().len(), 2);
+        assert_eq!(
+            p1.text.get_untracked(),
+            "xfirst!",
+            "each save keeps the editor text without a newline jump"
         );
     }
 
@@ -18199,7 +18633,7 @@ mod tests {
     }
 
     #[test]
-    fn home_defaults_to_frecency_sorts_and_shows_icon_tooltips() {
+    fn home_defaults_to_updated_and_keeps_frecency_as_a_sort_choice() {
         let source = FakeSource::new(&[
             ("a", "Alpha", "ex-alpha"),
             ("b", "Beta", "ex-beta"),
@@ -18230,19 +18664,34 @@ mod tests {
         let text = visible_text();
         assert_eq!(
             order_of(&text, &["Alpha", "Beta", "Gamma"]),
-            vec!["Alpha", "Gamma", "Beta"],
-            "the default home order is frecency"
+            vec!["Alpha", "Beta", "Gamma"],
+            "the default home order is the recent-write list order"
         );
         assert!(
-            !text.contains("よく開く順") && !text.contains("リンクが多い順"),
+            !text.contains("更新順")
+                && !text.contains("よく開く順")
+                && !text.contains("リンクが多い順"),
             "tooltips stay hidden until hovered: {text}"
         );
 
         let sort_icon = find_text_node(&icons::SORT.ch.to_string()).expect("sort icon");
         hover_node(&mut ui, sort_icon);
         assert!(
+            visible_text().contains("更新順"),
+            "the updated-sort icon explains itself on hover"
+        );
+
+        click_icon_button(&mut ui, &icons::HISTORY.ch.to_string());
+        ui.update();
+        let text = visible_text();
+        assert_eq!(
+            order_of(&text, &["Alpha", "Beta", "Gamma"]),
+            vec!["Alpha", "Gamma", "Beta"],
+            "frecency remains a selectable sort"
+        );
+        assert!(
             visible_text().contains("よく開く順"),
-            "the sort icon explains itself on hover"
+            "the frecency icon explains itself on hover"
         );
 
         click_icon_button(&mut ui, &icons::LINK.ch.to_string());
@@ -18267,12 +18716,12 @@ mod tests {
         with_doc(|document| {
             assert_eq!(document.nodes[selected].computed.background, SURFACE_RAISED)
         });
-        let other = click_icon_button_node(&icons::SORT.ch.to_string());
+        let other = click_icon_button_node(&icons::HISTORY.ch.to_string());
         with_doc(|document| assert_ne!(document.nodes[other].computed.background, SURFACE_RAISED));
     }
 
     #[test]
-    fn home_limits_rendered_cards_and_loads_more_on_demand() {
+    fn home_loads_more_cards_automatically_near_the_end() {
         let pages: Vec<(String, String, String)> = (0..130)
             .map(|index| {
                 (
@@ -18289,12 +18738,12 @@ mod tests {
         let source = FakeSource::new(&refs);
         let state = FolioState::new(source, true);
         let mut ui = mount(state.clone());
-        shortcut(&mut ui, "t");
-        state.close_tab_by_id("p0");
         ui.handle_event(WindowEvent::Resized {
-            size: SizeI::new(1280, 5000),
+            size: SizeI::new(1280, 600),
             scale: Scale::ONE,
         });
+        shortcut(&mut ui, "t");
+        state.close_tab_by_id("p0");
         ui.update();
 
         let text = visible_text();
@@ -18304,19 +18753,34 @@ mod tests {
             !text.contains("Page 060"),
             "cards past the first batch are not built"
         );
-        click_text_action(&mut ui, "さらに表示");
+        assert!(
+            !text.contains("さらに表示"),
+            "there is no manual load button"
+        );
+
+        let home_id = state.active_id().expect("home tab active");
+        let scroll = state
+            .home_scrolls
+            .borrow()
+            .get(&home_id)
+            .copied()
+            .expect("home scroll node");
+        scroll.scroll_to(0.0, 100_000.0);
+        ui.update();
         ui.update();
         let text = visible_text();
         assert!(text.contains("Page 060"));
         assert!(text.contains("Page 119"));
         assert!(!text.contains("Page 120"));
-        click_text_action(&mut ui, "さらに表示");
+
+        scroll.scroll_to(0.0, 200_000.0);
+        ui.update();
         ui.update();
         let text = visible_text();
         assert!(text.contains("Page 129"));
         assert!(
             !text.contains("さらに表示"),
-            "the load-more action disappears at the end"
+            "the list ends without a load-more action"
         );
     }
 
@@ -18496,7 +18960,7 @@ mod tests {
         };
         let summaries = source.summaries.borrow().clone();
         let titles = BTreeMap::from([("p2".to_owned(), "Two".to_owned())]);
-        let rows = link_rows(&links, "", &summaries, &titles, "One");
+        let rows = link_rows(&links, "", &summaries, &titles, "One", &|_| None);
         assert!(
             rows.top.iter().any(|card| card.id == "p2"),
             "a direct link stays in the top row even when it anchors a 2-hop row"
@@ -22119,6 +22583,17 @@ mod tests {
 
         let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
         source.add_attachment("att-1", "narrow.png", "image/png", Some(&tiny_png(4, 3)));
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            let page = &mut workspaces.get_mut("att-1").expect("attachment page").page;
+            for attribute in &mut page.attributes {
+                match attribute.key.as_str() {
+                    "width" => attribute.value = json!(400),
+                    "height" => attribute.value = json!(300),
+                    _ => {}
+                }
+            }
+        }
         let state = FolioState::new(source, true);
         let mut ui = mount(state.clone());
         ui.handle_event(WindowEvent::Resized {
@@ -22135,8 +22610,74 @@ mod tests {
             rect.x, column_left,
             "an image that fits stays in the column"
         );
-        assert_eq!(rect.width, 800, "an image that fits keeps the column width");
+        assert_eq!(
+            (rect.width, rect.height),
+            (400, 300),
+            "an image keeps its natural size instead of stretching to the column"
+        );
         ui.update();
+    }
+
+    #[test]
+    fn an_image_is_never_upscaled_and_a_tall_one_is_height_capped() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
+        source.add_attachment("att-1", "small.png", "image/png", Some(&tiny_png(4, 3)));
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            let page = &mut workspaces.get_mut("att-1").expect("attachment page").page;
+            for attribute in &mut page.attributes {
+                match attribute.key.as_str() {
+                    "width" => attribute.value = json!(120),
+                    "height" => attribute.value = json!(80),
+                    _ => {}
+                }
+            }
+        }
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale(120),
+        });
+        ui.update();
+        let image = find_image_node().expect("the small image is drawn");
+        let rect = with_doc(|document| document.window_rect(image).expect("image laid out"));
+        assert_eq!(
+            (rect.width, rect.height),
+            (120, 80),
+            "a low-resolution image is not stretched past its natural size"
+        );
+
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
+        source.add_attachment("att-1", "tall.png", "image/png", Some(&tiny_png(4, 3)));
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            let page = &mut workspaces.get_mut("att-1").expect("attachment page").page;
+            for attribute in &mut page.attributes {
+                match attribute.key.as_str() {
+                    "width" => attribute.value = json!(2000),
+                    "height" => attribute.value = json!(4000),
+                    _ => {}
+                }
+            }
+        }
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale(120),
+        });
+        ui.update();
+        let image = find_image_node().expect("the tall image is drawn");
+        let rect = with_doc(|document| document.window_rect(image).expect("image laid out"));
+        assert!(
+            rect.height <= 720,
+            "the tall image is capped to a fraction of the viewport: {rect:?}"
+        );
+        assert!(
+            (rect.width as f32 / rect.height as f32 - 0.5).abs() < 0.02,
+            "the capped image keeps its aspect ratio: {rect:?}"
+        );
     }
 
     #[test]
@@ -26524,6 +27065,254 @@ mod tests {
             scroll.scroll_offset().y > 0.0,
             "the page follows the active match near the end: {}",
             scroll.scroll_offset().y
+        );
+    }
+
+    #[test]
+    fn home_is_a_history_step_so_back_returns_to_it_in_one_go() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "t");
+        ui.update();
+        let home_id = state.active_id().expect("home active");
+        assert!(is_home_id(&home_id));
+
+        state.open_page("p2", "Two", "page");
+        ui.update();
+        let tab = state.tabs.get_untracked()[state.active_index()].clone();
+        assert_eq!(tab.id, "p2");
+        assert_eq!(
+            tab.history,
+            vec![home_id.clone(), "p2".to_owned()],
+            "the home view is kept one step back"
+        );
+        assert_eq!(tab.history_index, 1);
+
+        state.back();
+        ui.update();
+        ui.update();
+        assert_eq!(
+            state.active_id().as_deref(),
+            Some(home_id.as_str()),
+            "Back returns to home in one step"
+        );
+
+        state.forward();
+        ui.update();
+        ui.update();
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+    }
+
+    #[test]
+    fn going_back_to_home_restores_the_home_scroll_position() {
+        let pages: Vec<(String, String, String)> = (0..80)
+            .map(|index| {
+                (
+                    format!("p{index}"),
+                    format!("Page {index}"),
+                    "body".to_owned(),
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &str, &str)> = pages
+            .iter()
+            .map(|(id, title, body)| (id.as_str(), title.as_str(), body.as_str()))
+            .collect();
+        let source = FakeSource::new(&refs);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "t");
+        ui.update();
+        let home_id = state.active_id().expect("home active");
+        let scroll = state
+            .home_scrolls
+            .borrow()
+            .get(&home_id)
+            .copied()
+            .expect("home scroll node");
+        scroll.scroll_to(0.0, 300.0);
+        ui.update();
+        let before = scroll.scroll_offset().y;
+        assert!(before > 0.0, "the home can scroll: {before}");
+
+        state.open_page("p2", "Page 2", "page");
+        ui.update();
+        state.back();
+        ui.update();
+        ui.update();
+        assert_eq!(state.active_id().as_deref(), Some(home_id.as_str()));
+        let restored = state
+            .home_scrolls
+            .borrow()
+            .get(&home_id)
+            .copied()
+            .expect("home scroll node after back")
+            .scroll_offset()
+            .y;
+        assert!(
+            (restored - before).abs() < 2.0,
+            "back restores the home scroll: {restored} vs {before}"
+        );
+    }
+
+    #[test]
+    fn home_cards_draw_the_real_thumbnail_original() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let bytes = tiny_png(4, 3);
+        let attachment = source.add_attachment("att-1", "thumb.png", "image/png", Some(&bytes));
+        source
+            .summaries
+            .borrow_mut()
+            .iter_mut()
+            .find(|summary| summary.id == "p1")
+            .expect("p1 summary")
+            .thumbnail = Some(attachment.id.clone());
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "t");
+        state.close_tab_by_id("p1");
+        ui.update();
+        assert!(
+            find_image_node().is_some(),
+            "the home card draws the attachment image instead of only the placeholder"
+        );
+    }
+
+    #[test]
+    fn a_transient_attachment_failure_is_not_cached_as_settled_and_recovers() {
+        let bytes = tiny_png(4, 3);
+        let hash = crate::source::sha256_hex(&bytes);
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
+        source.add_attachment("att-1", "pic.png", "image/png", Some(&bytes));
+        source.attachment_failures.borrow_mut().insert(
+            ("att-1".to_owned(), hash),
+            AttachmentFailure::Unavailable("temporary".to_owned()),
+        );
+        source.fail_attachment_get.set(true);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        assert!(find_image_node().is_none());
+        let buffer = buffer_of(&state, "p1");
+        assert!(
+            buffer
+                .embeds
+                .get_untracked()
+                .values()
+                .any(|entry| entry.rev.is_none()),
+            "a transient failure keeps no settled revision"
+        );
+
+        source.fail_attachment_get.set(false);
+        let body = "intro\n\n![[id:att-1]]\n ".to_owned();
+        buffer.text.set(body.clone());
+        state.on_buffer_change("p1", &body);
+        ui.update();
+        assert!(
+            find_image_node().is_some(),
+            "the attachment resolves after the temporary failure clears"
+        );
+    }
+
+    #[test]
+    fn a_missing_attachment_original_is_not_fetched_again_on_every_edit() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
+        source.add_attachment("att-1", "missing.png", "image/png", None);
+        source.attachment_failures.borrow_mut().insert(
+            ("att-1".to_owned(), String::new()),
+            AttachmentFailure::Missing("添付の原本が見つかりません".to_owned()),
+        );
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let text = visible_text();
+        assert!(text.contains("missing.png"), "{text}");
+        assert!(text.contains("見つかりません"), "{text}");
+        let gets = source.attachment_gets.get();
+
+        let buffer = buffer_of(&state, "p1");
+        let body = "intro\n\n![[id:att-1]]\nchanged".to_owned();
+        buffer.text.set(body.clone());
+        state.on_buffer_change("p1", &body);
+        ui.update();
+        assert_eq!(
+            source.attachment_gets.get(),
+            gets,
+            "a settled missing original is not re-fetched for an edit"
+        );
+    }
+
+    #[test]
+    fn replacing_one_match_with_the_query_text_advances_past_the_inserted_match() {
+        let source = FakeSource::new(&[("p1", "One", "foo foo")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        shortcut(&mut ui, "h");
+        ui.update();
+        state.set_find_query("foo".to_owned());
+        state.set_find_replace("foofoo".to_owned());
+        ui.update();
+        assert_eq!(state.find_matches.get_untracked().len(), 2);
+
+        click_text_action(&mut ui, "1件置換");
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "foofoo foo");
+        let matches = state.find_matches.get_untracked();
+        let index = state.find_index.get_untracked();
+        assert_eq!(
+            matches.get(index).map(|range| range.start),
+            Some(7),
+            "the active match moves past the inserted search text: {matches:?} index {index}"
+        );
+    }
+
+    #[test]
+    fn the_lightbox_keeps_the_image_aspect_ratio_with_contain_sizing() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![[id:att-1]]\n")]);
+        source.add_attachment("att-1", "wide.png", "image/png", Some(&tiny_png(4, 3)));
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            let page = &mut workspaces.get_mut("att-1").expect("attachment page").page;
+            for attribute in &mut page.attributes {
+                match attribute.key.as_str() {
+                    "width" => attribute.value = json!(1200),
+                    "height" => attribute.value = json!(800),
+                    _ => {}
+                }
+            }
+        }
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        let image = find_image_node().expect("the inline image is drawn");
+        click_node(&mut ui, image);
+        assert!(state.lightbox.get_untracked().is_some());
+
+        let filename = find_text_node("wide.png").expect("the viewer filename");
+        let viewer_image = with_doc(|document| {
+            let chip = document.nodes[filename].parent.expect("chip");
+            let overlay = document.nodes[chip].parent.expect("overlay");
+            document.nodes[overlay]
+                .children
+                .iter()
+                .copied()
+                .find(|id| matches!(document.nodes[*id].kind, NodeKind::Image(_)))
+                .expect("viewer image")
+        });
+        let rect = with_doc(|document| {
+            document
+                .window_rect(viewer_image)
+                .expect("viewer image laid out")
+        });
+        assert!(rect.width <= 1000, "{rect:?}");
+        assert!(rect.height <= 580, "{rect:?}");
+        assert!(
+            (rect.width as f32 / rect.height as f32 - 1.5).abs() < 0.02,
+            "the viewer preserves the 3:2 aspect ratio: {rect:?}"
         );
     }
 }

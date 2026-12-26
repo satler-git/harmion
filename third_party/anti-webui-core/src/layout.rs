@@ -1888,6 +1888,9 @@ impl Engine<'_> {
         if let Some(row) = &data.row {
             data.layout
                 .set_hanging_indent(scale.pxf(row.hanging_indent));
+        } else {
+            // A node that is no longer a row of an editor keeps no indent from when it was one.
+            data.layout.set_hanging_indent(0.0);
         }
         let width = match w {
             Some(w) => w,

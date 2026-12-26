@@ -418,7 +418,16 @@ fn display(line: &str, look: &LineLook, preedit: Option<(usize, &str)>) -> Displ
     let shown = text.len();
     text.push(' ');
 
-    let overlaps = |a: usize, b: usize| look.dashed.iter().any(|r| r.start < b && a < r.end);
+    let dashed: Vec<Range<usize>> = look
+        .dashed
+        .iter()
+        .filter_map(|r| {
+            let a = floor_char_boundary(line, r.start);
+            let b = floor_char_boundary(line, r.end).max(a);
+            (a < b).then_some(a..b)
+        })
+        .collect();
+    let overlaps = |a: usize, b: usize| dashed.iter().any(|r| r.start < b && a < r.end);
     let mut spans: Vec<SpanData> = Vec::new();
     for (m, style) in tidy(&look.marks, line) {
         let align = look
@@ -3129,6 +3138,26 @@ mod tests {
         assert_eq!(d.spans.len(), 1);
         assert_eq!(d.spans[0].range, 0..4);
         assert!(d.spans[0].dashed_underline);
+    }
+
+    #[test]
+    fn a_dashed_range_inside_characters_covers_its_whole_ones() {
+        let style = Rc::new(Style::default().underline());
+        // "ééx": each "é" is two bytes.
+        let look = LineLook {
+            marks: vec![(0..2, style.clone()), (2..4, style.clone()), (4..5, style)],
+            // Starts and ends inside characters: it means the first "é".
+            dashed: vec![1..3],
+            ..Default::default()
+        };
+        let d = display("ééx", &look, None);
+        assert_eq!(d.spans.len(), 3);
+        assert_eq!(d.spans[0].range, 0..2);
+        assert!(d.spans[0].dashed_underline);
+        assert_eq!(d.spans[1].range, 2..4);
+        assert!(!d.spans[1].dashed_underline);
+        assert_eq!(d.spans[2].range, 4..5);
+        assert!(!d.spans[2].dashed_underline);
     }
 
     #[test]

@@ -155,9 +155,18 @@ pub fn context_for(text: &str, anchor: usize, focus: usize, preedit: bool) -> Ed
     }
 }
 
+/// Whether any rule can act on `event`. Characters outside the rule alphabet
+/// always pass through, so callers can skip building a context for them.
+pub fn is_rule_key(event: KeyInput) -> bool {
+    match event {
+        KeyInput::Char(ch) => matches!(ch, '[' | ']' | '(' | ')' | '*' | '_' | '`' | '~'),
+        KeyInput::Enter | KeyInput::Backspace | KeyInput::Tab | KeyInput::ShiftTab => true,
+    }
+}
+
 /// Evaluates the rule table in priority order. The first matching rule wins.
 pub fn evaluate(event: KeyInput, ctx: &EditContext) -> Option<EditPatch> {
-    if ctx.preedit || ctx.has_selection() {
+    if !is_rule_key(event) || ctx.preedit || ctx.has_selection() {
         return None;
     }
     for rule in RULES {
@@ -177,7 +186,7 @@ fn floor_boundary(text: &str, at: usize) -> usize {
 }
 
 fn is_identifier_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
+    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 fn noop(cursor: usize) -> EditPatch {
@@ -404,6 +413,9 @@ fn rule_double_bracket(event: KeyInput, ctx: &EditContext) -> Option<EditPatch> 
     if event != KeyInput::Char('[') {
         return None;
     }
+    if ctx.in_code_fence || ctx.in_inline_code {
+        return None;
+    }
     let cursor = ctx.cursor();
     if ctx.text[..cursor].ends_with('[') && ctx.text[cursor..].starts_with(']') {
         return Some(EditPatch {
@@ -467,10 +479,10 @@ fn rule_auto_pair(event: KeyInput, ctx: &EditContext) -> Option<EditPatch> {
         '~' => ("~", "~"),
         _ => return None,
     };
+    if ctx.in_code_fence || ctx.in_inline_code {
+        return None;
+    }
     if open == close {
-        if ctx.in_code_fence || ctx.in_inline_code {
-            return None;
-        }
         let prev = ctx.text[..ctx.cursor()].chars().next_back();
         let next = ctx.text[ctx.cursor()..].chars().next();
         if prev.is_some_and(is_identifier_char) || next.is_some_and(is_identifier_char) {
@@ -672,6 +684,52 @@ mod tests {
     }
 
     #[test]
+    fn japanese_text_is_not_an_identifier_guard() {
+        assert_rule("日本語|", KeyInput::Char('*'), "日本語*|*");
+        assert_rule("日本語|", KeyInput::Char('_'), "日本語_|_");
+        assert_rule("日本語|", KeyInput::Char('~'), "日本語~|~");
+        assert_rule("|日本語", KeyInput::Char('*'), "*|*日本語");
+        assert_rule("|日本語", KeyInput::Char('_'), "_|_日本語");
+        assert_rule("|日本語", KeyInput::Char('~'), "~|~日本語");
+        assert_rule("日|本", KeyInput::Char('*'), "日*|*本");
+        assert_rule("日|本", KeyInput::Char('_'), "日_|_本");
+        // ASCII identifiers still suppress the markers.
+        assert_rule("x|9", KeyInput::Char('_'), "x_|9");
+        assert_rule("attachment|", KeyInput::Char('_'), "attachment_|");
+        assert_rule("attachment|put", KeyInput::Char('_'), "attachment_|put");
+        assert_rule("x9|y", KeyInput::Char('*'), "x9*|y");
+    }
+
+    #[test]
+    fn rule_key_prefilter_matches_rule_inputs() {
+        for event in [
+            KeyInput::Enter,
+            KeyInput::Backspace,
+            KeyInput::Tab,
+            KeyInput::ShiftTab,
+        ] {
+            assert!(is_rule_key(event), "{event:?}");
+        }
+        for ch in ['[', ']', '(', ')', '*', '_', '`', '~'] {
+            assert!(is_rule_key(KeyInput::Char(ch)), "{ch:?}");
+        }
+        for ch in ['a', 'Z', '0', ' ', '\n', 'あ', '「', '!', '-', '#'] {
+            assert!(!is_rule_key(KeyInput::Char(ch)), "{ch:?}");
+        }
+        // A filtered key never fires a rule, even in a rule-friendly context.
+        let ctx = context_for("[|]", 1, 1, false);
+        assert_eq!(evaluate(KeyInput::Char('a'), &ctx), None);
+        assert_eq!(
+            evaluate(KeyInput::Char('['), &ctx),
+            Some(EditPatch {
+                range: 1..1,
+                insert: "[]".to_owned(),
+                caret: 2,
+            })
+        );
+    }
+
+    #[test]
     fn ime_preedit_never_runs_a_rule() {
         let text = "[|]";
         let (clean, cursor) = split_marked(text);
@@ -697,6 +755,18 @@ mod tests {
         assert_rule("`a|b`", KeyInput::Char('*'), "`a*|b`");
         assert_rule("`foo|`", KeyInput::Char('_'), "`foo_|`");
         assert_rule("- `foo|`", KeyInput::Enter, "- `foo\n|`");
+    }
+
+    #[test]
+    fn code_suppresses_brackets_and_parens() {
+        // `[` between `[|]` does not expand inside a fence or inline code.
+        assert_rule("```\n[|]\n```", KeyInput::Char('['), "```\n[[|]\n```");
+        assert_rule("`[|]`", KeyInput::Char('['), "`[[|]`");
+        // `[` and `(` do not auto-pair inside a fence or inline code.
+        assert_rule("```\n|\n```", KeyInput::Char('['), "```\n[|\n```");
+        assert_rule("```\n|\n```", KeyInput::Char('('), "```\n(|\n```");
+        assert_rule("`a|b`", KeyInput::Char('['), "`a[|b`");
+        assert_rule("`a|`", KeyInput::Char('('), "`a(|`");
     }
 
     #[test]

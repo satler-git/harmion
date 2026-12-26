@@ -112,6 +112,18 @@ pub(crate) const EXPAND_MORE: &Symbol = &Symbol {
     family: FAMILY,
     ch: '\u{e06d}',
 };
+/// Lucide `download`.
+pub(crate) const DOWNLOAD: &Symbol = &Symbol {
+    font: LUCIDE_FONT,
+    family: FAMILY,
+    ch: '\u{e0b2}',
+};
+/// Lucide `history`.
+pub(crate) const HISTORY: &Symbol = &Symbol {
+    font: LUCIDE_FONT,
+    family: FAMILY,
+    ch: '\u{e1f5}',
+};
 /// Lucide `house`.
 pub(crate) const HOME: &Symbol = &Symbol {
     font: LUCIDE_FONT,

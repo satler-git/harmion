@@ -2228,7 +2228,7 @@ impl<F: Fn(Brush) -> (Color, bool, bool, bool)> Lettering<'_, F> {
                 let x0 = (ox + glyph_run.offset()).round() as i32;
                 let x1 = (ox + glyph_run.offset() + glyph_run.advance()).round() as i32;
                 let baseline = (oy + glyph_run.baseline()).round() as i32;
-                let mut fill = |rect: RectI| {
+                let mut fill = |rect: RectI, color: Color| {
                     if color.is_transparent() || rect.is_empty() {
                         return;
                     }
@@ -2245,27 +2245,29 @@ impl<F: Fn(Brush) -> (Color, bool, bool, bool)> Lettering<'_, F> {
                     let t = m.underline_size.round().max(1.0) as i32;
                     let y = baseline - m.underline_offset.round() as i32;
                     if dashed {
+                        let t = ((m.underline_size * 0.5).round().max(1.0) as i32).min(t);
+                        let dash_color = fade(color, 0.65);
                         for (a, b) in dashed_runs(x0, x1, scale) {
-                            fill(RectI::new(a, y, b - a, t));
+                            fill(RectI::new(a, y, b - a, t), dash_color);
                         }
                     } else {
-                        fill(RectI::new(x0, y, x1 - x0, t));
+                        fill(RectI::new(x0, y, x1 - x0, t), color);
                     }
                 }
                 if strikethrough {
                     let t = m.strikethrough_size.round().max(1.0) as i32;
                     let y = baseline - m.strikethrough_offset.round() as i32;
-                    fill(RectI::new(x0, y, x1 - x0, t));
+                    fill(RectI::new(x0, y, x1 - x0, t), color);
                 }
             }
         }
     }
 }
 
-/// The runs of a `3px on / 6px off` dashed line across `x0..x1`, in physical pixels.
+/// The runs of a `2px on / 3px off` dashed line across `x0..x1`, in physical pixels.
 fn dashed_runs(x0: i32, x1: i32, scale: f32) -> Vec<(i32, i32)> {
-    let on = (3.0 * scale).round().max(1.0) as i32;
-    let off = (6.0 * scale).round().max(1.0) as i32;
+    let on = (2.0 * scale).round().max(1.0) as i32;
+    let off = (3.0 * scale).round().max(1.0) as i32;
     let mut runs = Vec::new();
     let mut x = x0;
     while x < x1 {
@@ -2281,9 +2283,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_dashed_underline_has_three_on_and_six_off_logical_pixels() {
-        assert_eq!(dashed_runs(0, 20, 1.0), vec![(0, 3), (9, 12), (18, 20)]);
-        assert_eq!(dashed_runs(0, 20, 2.0), vec![(0, 6), (18, 20)]);
+    fn a_dashed_underline_has_two_on_and_three_off_logical_pixels() {
+        assert_eq!(
+            dashed_runs(0, 20, 1.0),
+            vec![(0, 2), (5, 7), (10, 12), (15, 17)]
+        );
+        assert_eq!(dashed_runs(0, 20, 2.0), vec![(0, 4), (10, 14)]);
         // A small scale still leaves at least a pixel on and off.
         assert_eq!(dashed_runs(0, 4, 0.1), vec![(0, 1), (2, 3)]);
     }

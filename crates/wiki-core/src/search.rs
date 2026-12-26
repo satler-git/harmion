@@ -154,6 +154,16 @@ pub fn plain_excerpt_with(body: &str, resolve: &dyn Fn(&str) -> Option<String>) 
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A short plain-text card excerpt: the same marker, link and inline code
+/// stripping as [`plain_excerpt`], with lines joined by spaces and at most
+/// `max_chars` characters (never splitting a character).
+pub fn card_excerpt(body: &str, max_chars: usize) -> String {
+    let mut out: String = plain_excerpt(body).chars().take(max_chars).collect();
+    let trimmed = out.trim_end().len();
+    out.truncate(trimmed);
+    out
+}
+
 /// One stretch of normalized text and the original characters it came from.
 struct NormalizedSegment {
     normalized_start: usize,
@@ -391,6 +401,41 @@ mod tests {
         assert!(out.contains("needle"));
         assert!(out.contains('Ａ'));
         assert!(out.contains('㈱'));
+    }
+
+    #[test]
+    fn card_excerpt_handles_empty_bodies_and_zero_limits() {
+        assert_eq!(card_excerpt("", 80), "");
+        assert_eq!(card_excerpt("\n\n  \n", 80), "");
+        assert_eq!(card_excerpt("text", 0), "");
+    }
+
+    #[test]
+    fn card_excerpt_joins_headings_blank_lines_and_paragraphs() {
+        let body = "# Title\n\nFirst paragraph.\n\n> Second paragraph with \
+                    `code`, **bold**, ~~old~~ and [[Page|label]].\n\n```\nignored fence\n```";
+        assert_eq!(
+            card_excerpt(body, 200),
+            "Title First paragraph. Second paragraph with code, bold, old and label. ignored fence"
+        );
+    }
+
+    #[test]
+    fn card_excerpt_keeps_many_bullet_items_up_to_the_limit() {
+        let body = "- one\n- two\n- three";
+        assert_eq!(card_excerpt(body, 100), "one two three");
+        assert_eq!(card_excerpt(body, 11), "one two thr");
+        assert_eq!(card_excerpt(body, 7), "one two");
+    }
+
+    #[test]
+    fn card_excerpt_truncates_on_character_boundaries() {
+        let body = "日本語のテキスト";
+        assert_eq!(card_excerpt(body, 3), "日本語");
+        assert_eq!(card_excerpt(body, 2), "日本");
+        let out = card_excerpt(body, 4);
+        assert_eq!(out, "日本語の");
+        assert_eq!(out.chars().count(), 4);
     }
 
     #[test]

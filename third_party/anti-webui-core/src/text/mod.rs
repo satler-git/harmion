@@ -894,7 +894,13 @@ impl TextLayout {
 
     /// Sets how far wrapped lines after the first are indented, in physical pixels.
     pub fn set_hanging_indent(&mut self, amount: f32) {
+        if self.hanging_indent.to_bits() == amount.to_bits() {
+            return;
+        }
         self.hanging_indent = amount;
+        // Both caches describe lines broken at the old indent.
+        self.broken_at = None;
+        self.aligned = None;
     }
 
     pub fn align(&mut self, width: i32, align: TextAlign) {
@@ -1137,6 +1143,59 @@ mod tests {
         let lines: Vec<_> = layout.layout.lines().collect();
         assert!(lines.len() > 1);
         assert!(lines.iter().all(|line| line.metrics().indent == 0.0));
+    }
+
+    #[test]
+    fn a_new_hanging_indent_recomputes_the_broken_and_aligned_lines() {
+        let mut ts = japanese();
+        let style = ShapeStyle {
+            family: FontFamily::default(),
+            size: 16.0,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+            axes: FontAxes::default(),
+            optical_size: 16.0,
+            line_height: None,
+            letter_spacing: 0.0,
+            wrap: true,
+        };
+        let mut layout = TextLayout::default();
+        layout.shape(
+            &mut ts,
+            "the quick brown fox jumps over the lazy dog",
+            1,
+            &style,
+        );
+        let indents = |layout: &TextLayout| -> Vec<f32> {
+            layout
+                .layout
+                .lines()
+                .map(|line| line.metrics().indent)
+                .collect()
+        };
+        layout.break_lines(Some(120));
+        let before = indents(&layout);
+        assert!(before.len() > 1, "the text should wrap");
+        assert!(before.iter().all(|indent| *indent == 0.0), "{before:?}");
+        // Breaking again after the indent changes moves the wrapped lines in.
+        layout.set_hanging_indent(24.0);
+        layout.break_lines(Some(120));
+        let after = indents(&layout);
+        assert!(after.len() > 1);
+        assert_eq!(after[0], 0.0);
+        assert!(after[1..].iter().all(|indent| *indent == 24.0), "{after:?}");
+        // Alignment remembers the indent too: it breaks again when the indent changes.
+        layout.set_hanging_indent(0.0);
+        layout.break_lines(Some(120));
+        layout.align(120, TextAlign::Center);
+        layout.set_hanging_indent(24.0);
+        layout.align(120, TextAlign::Center);
+        let aligned = indents(&layout);
+        assert_eq!(aligned[0], 0.0);
+        assert!(
+            aligned[1..].iter().all(|indent| *indent == 24.0),
+            "{aligned:?}"
+        );
     }
 
     /// What preparing relies on: otherwise every text goes all the way to fontconfig again.

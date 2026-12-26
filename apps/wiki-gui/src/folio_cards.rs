@@ -7,11 +7,10 @@
 //!
 //! ## Images
 //!
-//! There is no image pipeline yet. [`CardImage`] carries the identity a future
-//! loader will resolve, and a card with an image renders the design's empty slot
-//! — an 88px `SURFACE_RAISED` band with a faint image glyph — instead of pixels.
-//! The layout is the one the mockup gives (`home.elyx` `card4`), so dropping the
-//! bytes in later changes only [`image_slot`].
+//! [`CardImage`] carries the attachment identity and, when the source has it,
+//! the original bytes. A card with bytes draws the image in the 88px band; a
+//! known image whose bytes are not available keeps the quiet placeholder band
+//! (`home.elyx` `card4`).
 //!
 //! ## The excerpt fade
 //!
@@ -25,8 +24,9 @@
 use super::*;
 use crate::editor_proof::{LinkGesture, link_gesture};
 use crate::folio_theme::{
-    HAIRLINE, LINE_EXCERPT, LINE_TITLE, MISSING, RADIUS_PANEL, SURFACE, SURFACE_HOVER,
-    SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_CARD_EXCERPT, TYPE_CARD_TITLE,
+    ACCENT_QUIET, HAIRLINE, LINE_EXCERPT, LINE_TITLE, MISSING, RADIUS_PANEL, SURFACE,
+    SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_CARD_EXCERPT,
+    TYPE_CARD_TITLE,
 };
 
 /// Card width from design §6 (`220×176`, 16px gaps, 20px sides).
@@ -69,14 +69,13 @@ type IndexOpener = Rc<dyn Fn(usize, LinkGesture)>;
 type PageOpener = Rc<dyn Fn(&str, LinkGesture)>;
 
 /// The image of a card.
-///
-/// No image pipeline exists yet, so the id is only carried for the loader that
-/// will resolve it; the card renders the empty slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CardImage {
-    /// Identifies the image for a future loader. `None` when the page is known
+    /// Identifies the image for the loader. `None` when the page is known
     /// to have an image but its attachment id is not resolved yet.
     pub(crate) id: Option<String>,
+    /// The attachment original when it has been fetched and verified.
+    pub(crate) bytes: Option<Arc<[u8]>>,
 }
 
 /// One card's data. `anchor` selects the 2-hop variant from design §8.
@@ -424,7 +423,7 @@ fn card_view(card: &Card, on_click: &CardClick) -> Div {
                     style.height = Some(Length::Px(image_height.get()));
                     style
                 })
-                .child(image_slot());
+                .child(image_slot(card.image.as_ref().expect("an image card")));
             root = root.child(band);
             if !card.excerpt.is_empty() {
                 root = root.child(excerpt);
@@ -529,7 +528,7 @@ fn anchor_card(card: &Card, on_click: &CardClick) -> Div {
         .flex_row()
         .rounded(CARD_RADIUS)
         .overflow_clip()
-        .bg(SURFACE)
+        .bg(ACCENT_QUIET)
         .hover(|style| style.bg(SURFACE_HOVER))
         .cursor(CursorIcon::Pointer)
         .access({
@@ -632,15 +631,24 @@ fn fit_title(title: &str) -> String {
     }
     out.into_iter().collect()
 }
-/// The placeholder band for a card that has an image. See the module docs.
-fn image_slot() -> Div {
-    div()
+/// The image band for a card: the original when it is available, otherwise the
+/// quiet placeholder. See the module docs.
+fn image_slot(image: &CardImage) -> Div {
+    let band = div()
         .w_full()
         .h_full()
         .flex()
         .items_center()
-        .justify_center()
-        .bg(SURFACE_RAISED)
+        .justify_center();
+    if let Some(bytes) = &image.bytes {
+        return band.child(
+            img(ImageSource::Bytes(bytes.clone()))
+                .w_full()
+                .h_full()
+                .object_fit(ObjectFit::Cover),
+        );
+    }
+    band.bg(SURFACE_RAISED)
         .child(icon(icons::PHOTO, IMAGE_ICON).text_color(TEXT_FAINT))
 }
 
@@ -877,6 +885,7 @@ mod tests {
             excerpt: "短い抜粋".to_owned(),
             image: Some(CardImage {
                 id: Some("a-1".to_owned()),
+                bytes: None,
             }),
             anchor: false,
             missing: false,
@@ -972,7 +981,10 @@ mod tests {
         let _ui = mount(vec![Card {
             title: "固定費の見直し".to_owned(),
             excerpt: "これは出てはいけない".to_owned(),
-            image: Some(CardImage { id: None }),
+            image: Some(CardImage {
+                id: None,
+                bytes: None,
+            }),
             anchor: true,
             missing: false,
         }]);
@@ -987,6 +999,7 @@ mod tests {
             let node = &d.nodes[root];
             assert_eq!(node.computed.border_left_width, 0.0);
             assert_eq!(node.computed.radius_top_left, CARD_RADIUS);
+            assert_eq!(node.computed.background, ACCENT_QUIET);
         });
         assert!(
             !texts().iter().any(|text| text == "これは出てはいけない"),

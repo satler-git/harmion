@@ -59,12 +59,27 @@ pub fn replace_all(
         return Ok(None);
     }
     let regex = compile(query, options)?;
-    let next = if options.regex {
-        regex.replace_all(text, replacement).into_owned()
-    } else {
-        regex.replace_all(text, NoExpand(replacement)).into_owned()
-    };
-    Ok((next != text).then_some(next))
+    if !options.regex {
+        let next = regex.replace_all(text, NoExpand(replacement)).into_owned();
+        return Ok((next != text).then_some(next));
+    }
+    // Only replace non-empty matches, matching `find_matches`; zero-width
+    // matches would otherwise insert the replacement where nothing matched.
+    let mut out = String::with_capacity(text.len());
+    let mut last_end = 0usize;
+    for captures in regex.captures_iter(text) {
+        let Some(matched) = captures.get(0) else {
+            continue;
+        };
+        if matched.is_empty() {
+            continue;
+        }
+        out.push_str(&text[last_end..matched.start()]);
+        captures.expand(replacement, &mut out);
+        last_end = matched.end();
+    }
+    out.push_str(&text[last_end..]);
+    Ok((out != text).then_some(out))
 }
 
 /// The text one match at `range` is replaced with. Regex mode expands
@@ -77,6 +92,18 @@ pub fn replacement_for(
     options: SearchOptions,
     replacement: &str,
 ) -> Result<String, String> {
+    if range.start > range.end
+        || range.end > text.len()
+        || !text.is_char_boundary(range.start)
+        || !text.is_char_boundary(range.end)
+    {
+        return Err(format!(
+            "invalid match range {}..{} for text of {} bytes",
+            range.start,
+            range.end,
+            text.len()
+        ));
+    }
     if !options.regex || query.is_empty() {
         return Ok(replacement.to_owned());
     }
@@ -244,6 +271,60 @@ mod tests {
         assert_eq!(
             replace_one("abc", 1..9, "bc", literal(false), "x").unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn replacement_for_rejects_invalid_ranges_instead_of_panicking() {
+        let text = "あいう";
+        for (start, end) in [(0, 1), (1, 0), (3, 4), (0, 4), (9, 2), (0, usize::MAX)] {
+            let range = start..end;
+            let error = replacement_for(text, range.clone(), "(.)", regex(false), "$1")
+                .expect_err("invalid regex range must error");
+            assert!(!error.is_empty());
+            assert!(
+                replacement_for(text, range.clone(), "x", literal(false), "y").is_err(),
+                "{range:?}"
+            );
+        }
+        assert_eq!(
+            replacement_for(text, 0..3, "(.)", regex(false), "$1").unwrap(),
+            "あ"
+        );
+        assert_eq!(
+            replacement_for(text, 3..6, "x", literal(false), "y").unwrap(),
+            "y"
+        );
+    }
+
+    #[test]
+    fn replace_all_skips_zero_width_matches() {
+        assert_eq!(
+            replace_all("bbb", "a*", regex(false), "X").unwrap(),
+            None,
+            "empty matches alone leave the text unchanged"
+        );
+        assert_eq!(
+            replace_all("aab", "a*", regex(false), "X").unwrap(),
+            Some("Xb".to_owned()),
+            "only the non-empty `aa` match is replaced"
+        );
+        assert_eq!(
+            replace_all("aab", "(a*)", regex(false), "[$1]").unwrap(),
+            Some("[aa]b".to_owned()),
+            "capture expansion still applies to non-empty matches"
+        );
+        assert_eq!(
+            replace_all("b", "^", regex(false), "X").unwrap(),
+            None,
+            "an anchored empty match must not insert the replacement"
+        );
+        // The zero-width `^` branch is skipped; the non-empty `a` at 1..2 is
+        // the only match, exactly like `find_matches`.
+        assert_eq!(find_matches("ba", "^|a", regex(false)).unwrap(), vec![1..2]);
+        assert_eq!(
+            replace_all("ba", "^|a", regex(false), "X").unwrap(),
+            Some("bX".to_owned())
         );
     }
 }
