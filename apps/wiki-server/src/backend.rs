@@ -1587,7 +1587,16 @@ fn content_from_view(view: &Json) -> Option<Content> {
                 _ => None,
             })
             .unwrap_or(0),
-        updated_at: attr("updated_at").and_then(Json::as_i64).unwrap_or(0),
+        // The App API sends timestamps as decimal strings (see
+        // docs/core/app-api.md); older local payloads may use a number. Accept
+        // both so node-backed `list` can actually order by last write.
+        updated_at: attr("updated_at")
+            .and_then(|value| match value {
+                Json::Number(number) => number.as_i64(),
+                Json::String(text) => text.parse::<i64>().ok(),
+                _ => None,
+            })
+            .unwrap_or(0),
         updated_label: attr_string("updated_label").unwrap_or_default(),
         edit_token: view
             .get("edit_token")
@@ -1812,6 +1821,29 @@ mod tests {
         assert_eq!(other.key, "title");
         assert_eq!(other.value, json!("kept"));
         assert_eq!(other.extra["future"], json!(7));
+    }
+
+    #[test]
+    fn maps_string_encoded_updated_at_from_a_node_read_view() {
+        let view = json!({
+            "content": {
+                "id": "3f2a9c1e00000000000000000000000000000000000000000000000000000001",
+                "body": "body\n",
+                "kinds": ["wiki"],
+                "attributes": [
+                    {"namespace": "wiki", "key": "type", "value": "page"},
+                    {"namespace": "wiki", "key": "title", "value": "Page"},
+                    {"namespace": "wiki", "key": "created_at", "value": "1700000000000000"},
+                    {"namespace": "wiki", "key": "updated_at", "value": "1766000000000000"}
+                ]
+            },
+            "edit_token": "00",
+            "conflicts": [],
+            "deletion_conflict": false
+        });
+        let content = content_from_view(&view).expect("the view maps");
+        assert_eq!(content.updated_at, 1_766_000_000_000_000);
+        assert_eq!(content.created_at, 1_700_000_000_000_000);
     }
 
     #[test]

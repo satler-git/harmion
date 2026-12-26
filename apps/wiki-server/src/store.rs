@@ -318,17 +318,9 @@ impl State {
             })
             .collect::<Vec<_>>();
         items.sort_by(|a, b| {
-            let a_updated = self
-                .contents
-                .get(&a.id)
-                .map(|content| content.updated_at)
-                .unwrap_or(0);
-            let b_updated = self
-                .contents
-                .get(&b.id)
-                .map(|content| content.updated_at)
-                .unwrap_or(0);
-            b_updated.cmp(&a_updated).then_with(|| a.id.cmp(&b.id))
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
         });
         items
     }

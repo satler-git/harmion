@@ -86,6 +86,10 @@ pub(crate) struct Summary {
     /// `(created, id)` (design.md §9 / D-58); older payloads omit it.
     #[serde(default)]
     pub(crate) created: String,
+    /// Last write time in Unix epoch microseconds. The home's updated sort
+    /// orders by this; older servers omit it and read as zero.
+    #[serde(default)]
+    pub(crate) updated_at: i64,
     #[serde(default)]
     pub(crate) updated_label: String,
     #[serde(default)]
@@ -231,6 +235,7 @@ impl From<&Content> for Summary {
             attributes: content.attributes.clone(),
             rev: content.rev,
             created: content.created.clone(),
+            updated_at: content.updated_at,
             updated_label: content.updated_label.clone(),
             excerpt: excerpt_of(&content.body),
             outgoing_count: None,

@@ -65,6 +65,22 @@ const FIND_REGEX_ERROR: &str = "正規表現が正しくありません";
 /// windows keep a 20px gutter on each side instead.
 const FIND_BAR_WIDTH: f32 = 460.0;
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Result of probing the system clipboard for an image at `Ctrl+V`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClipboardImage {
+    /// The clipboard holds no image type (or no clipboard tool is available);
+    /// the normal text paste proceeds.
+    None,
+    Image {
+        name: String,
+        media_type: String,
+        bytes: Vec<u8>,
+    },
+    /// An image type was found but its bytes could not be read.
+    Error(String),
+}
+
+type ClipboardImageReader = Box<dyn Fn() -> ClipboardImage>;
 const MAX_RETRY_DELAY_MS: u64 = 8_000;
 /// How often a deferred external update checks whether the IME composition
 /// that postponed it has ended.
@@ -1160,6 +1176,13 @@ pub(crate) struct FolioState {
     /// `Ctrl+F` in-page find bar. Non-modal; focus returns to the editor on
     /// close. All of its signals live together in `FindState`.
     find: FindState,
+    /// Shared generation for in-page menus (embed cap, attachment actions,
+    /// Interpreter). Any interaction outside a menu advances it so every open
+    /// menu closes; opening another menu advances it as well.
+    menu_generation: Signal<u64>,
+    /// Probes the system clipboard for an image when the editor gets Ctrl+V.
+    /// Replaced by tests so the paste path does not touch the real clipboard.
+    clipboard_image_reader: Rc<RefCell<ClipboardImageReader>>,
     /// Scroll containers of home tabs, keyed by tab id, for `j`/`k` paging.
     home_scrolls: Rc<RefCell<BTreeMap<String, NodeRef>>>,
     root: NodeRef,
@@ -1448,6 +1471,8 @@ impl FolioState {
             status_detail_open: signal(false),
             status_copied: signal(false),
             find: FindState::new(),
+            menu_generation: signal(0),
+            clipboard_image_reader: Rc::new(RefCell::new(Box::new(read_clipboard_image))),
             home_scrolls: Rc::new(RefCell::new(BTreeMap::new())),
             root: node_ref(),
             add_button: node_ref(),
@@ -2098,6 +2123,87 @@ impl FolioState {
                 state.release_buffer_if_unused(&id);
             }
         });
+    }
+
+    /// The focused editor and its ContentId, or `None` when focus is not in a
+    /// body or in-place embed editor (the title, table cells and modal inputs
+    /// are `Edit` nodes and keep the normal text paste).
+    fn focused_editor_target(&self) -> Option<(String, EditorRef)> {
+        let focused = anti_webui::core::tree::with_doc(|document| document.state.focused)?;
+        let is_editor = anti_webui::core::tree::with_doc(|document| {
+            matches!(
+                document.get(focused).map(|node| &node.kind),
+                Some(anti_webui::core::tree::NodeKind::Editor(_))
+            )
+        });
+        if !is_editor {
+            return None;
+        }
+        let (id, editor, host) = self.last_editor_focus.borrow().clone()?;
+        let host_id = host.get()?;
+        let within_host = anti_webui::core::tree::with_doc(|document| {
+            let mut current = Some(focused);
+            while let Some(node) = current {
+                if node == host_id {
+                    return true;
+                }
+                current = document.get(node).and_then(|node| node.parent);
+            }
+            false
+        });
+        within_host.then_some((id, editor))
+    }
+
+    /// Handles `Ctrl+V` in an editor. Returns true when the key is consumed:
+    /// an image was uploaded and its embed inserted, or reading an image that
+    /// the clipboard advertises failed and the short notice was shown. Returns
+    /// false when the clipboard has no image so the framework performs the
+    /// normal text paste.
+    fn paste_clipboard_image(&self) -> bool {
+        let Some((id, editor)) = self.focused_editor_target() else {
+            return false;
+        };
+        if self.buffer(&id).is_none() {
+            return false;
+        }
+        let image = (self.clipboard_image_reader.borrow())();
+        match image {
+            ClipboardImage::None => false,
+            ClipboardImage::Error(message) => {
+                self.attachment_error.set(Some(message));
+                true
+            }
+            ClipboardImage::Image {
+                name,
+                media_type,
+                bytes,
+            } => {
+                if bytes.len() > MAX_ATTACHMENT_BYTES {
+                    self.attachment_error
+                        .set(Some("10 MiB を超えています".to_owned()));
+                    return true;
+                }
+                self.attachment_error.set(None);
+                let content = match self.source.attachment_put(&name, &media_type, &bytes) {
+                    Ok(content) => content,
+                    Err(_) => {
+                        self.attachment_error
+                            .set(Some("添付を保存できません".to_owned()));
+                        return true;
+                    }
+                };
+                self.replace_summary(&content);
+                self.status.set(self.source.status());
+                let body = editor.text();
+                let at = clamp_offset(
+                    &body,
+                    editor.with(|editor| editor.focus).unwrap_or_default(),
+                );
+                let (range, insertion) = attachment_markup(&body, at, &content.id);
+                editor.replace(range, &insertion);
+                true
+            }
+        }
     }
 
     /// Inserts `![[id]]` references for dropped image files at the cursor (or
@@ -3631,9 +3737,15 @@ impl FolioState {
 
     fn update_summary_after_save(&self, id: &str, body: &str, receipt: &OperationReceipt) {
         let excerpt = excerpt_of(body);
+        let updated_at = if receipt.updated_at > 0 {
+            receipt.updated_at
+        } else {
+            unix_now_micros()
+        };
         self.summaries.update(|items| {
             if let Some(summary) = items.iter_mut().find(|summary| summary.id == id) {
                 summary.rev = receipt.rev;
+                summary.updated_at = updated_at;
                 summary.updated_label = "たった今".to_owned();
                 summary.excerpt = excerpt.clone();
             }
@@ -4382,6 +4494,94 @@ impl FolioState {
         );
     }
 
+    /// `Ctrl+Shift+N`: opens a fresh independent window over the shared core.
+    /// It starts on the temporary home tab like `Ctrl+T`, so the new window
+    /// has a usable surface immediately.
+    fn open_new_window(&self) {
+        let state = Self::new_window_state(self.core.clone());
+        state.open_home();
+        open_window(
+            WindowOptions::new()
+                .title("Folio")
+                .size(1600, 1000)
+                .top_level(),
+            move || layout(&state),
+        );
+        self.persist_session();
+    }
+
+    /// Moves the active tab into a new window. A page is flushed first so the
+    /// shared buffer has no unsaved title/body race; the new window gets a
+    /// fresh view over the same ContentId. Moving the only tab closes the now
+    /// empty source window (it is not the last window because the destination
+    /// is registered before the source is unregistered).
+    fn detach_active_tab(&self) {
+        let index = self.active_index();
+        let Some(source) = self.tabs.get_untracked().get(index).cloned() else {
+            return;
+        };
+        let id = source.id.clone();
+        let is_home = is_home_id(&id);
+        if !is_home && (!self.flush_title_draft(&id) || !self.flush_buffer(&id)) {
+            // Keep the tab in this window when its edits could not be saved.
+            return;
+        }
+        let destination = Self::new_window_state(self.core.clone());
+        if is_home {
+            destination.open_home();
+        } else {
+            let moved = FolioTab {
+                id: source.id.clone(),
+                title: source.title.clone(),
+                kind: source.kind.clone(),
+                history: source.history.clone(),
+                history_scroll: source.history_scroll.clone(),
+                history_index: source.history_index,
+                view_id: self.next_view_id(),
+                folded: signal(Vec::new()),
+            };
+            destination.tabs.set(vec![moved]);
+            destination.active.set(0);
+        }
+        open_window(
+            WindowOptions::new()
+                .title("Folio")
+                .size(1600, 1000)
+                .top_level(),
+            move || layout(&destination),
+        );
+        let remaining: Vec<FolioTab> = self
+            .tabs
+            .get_untracked()
+            .into_iter()
+            .enumerate()
+            .filter(|(position, _)| *position != index)
+            .map(|(_, tab)| tab)
+            .collect();
+        let remaining_len = remaining.len();
+        let active = self.active_index();
+        self.discard_view(&source.view_id);
+        self.home_scrolls.borrow_mut().remove(&source.id);
+        self.tabs.set(remaining);
+        if remaining_len == 0 {
+            self.active.set(0);
+            self.finish_window_close(false);
+            current_window().close();
+        } else {
+            let new_active = if index < active {
+                active - 1
+            } else {
+                active.min(remaining_len - 1)
+            };
+            self.active.set(new_active);
+            if !is_home {
+                self.release_buffer_if_unused(&id);
+                self.prune_interpreter_reruns(&[id]);
+            }
+            self.persist_session();
+        }
+    }
+
     /// Builds a window state with one page open and a pending heading fragment.
     fn new_window_for(&self, id: &str, title: &str, kind: &str, fragment: Option<&str>) -> Self {
         let state = self.window_opening(id, title, kind);
@@ -5112,9 +5312,11 @@ impl FolioState {
     }
 
     /// Creates the page a title link points at and opens it. A failure keeps the
-    /// body unchanged and surfaces a short error.
+    /// body unchanged and surfaces a short error. Every title-based creation
+    /// path shares this empty-body start; the title is not duplicated into the
+    /// body as a heading.
     fn create_and_open(&self, title: &str, gesture: LinkGesture) {
-        let _ = self.create_page_and_open(title, &format!("# {title}\n\n"), gesture);
+        let _ = self.create_page_and_open(title, "", gesture);
     }
 
     /// Creates a page with an explicit body and opens it with `gesture`.
@@ -5270,7 +5472,7 @@ impl FolioState {
             self.open_with_gesture(&summary.id, &summary.title, &summary.content_type, gesture);
             return Some(summary.id);
         }
-        self.create_page_and_open("設定", "# 設定\n\n", gesture)
+        self.create_page_and_open("設定", "", gesture)
     }
 
     /// The original bytes for one card thumbnail, fetched through the source
@@ -5776,8 +5978,7 @@ impl FolioState {
             }
             PaletteAction::Create { title } => {
                 self.close_palette();
-                let body = format!("# {title}\n\n");
-                let _ = self.create_page_and_open(&title, &body, gesture);
+                self.create_and_open(&title, gesture);
             }
             PaletteAction::Settings => {
                 self.close_palette();
@@ -6346,6 +6547,11 @@ impl FolioState {
         self.find.open.set(false);
         self.find.error.set(None);
         self.find.index.set(0);
+        // The query and replacement are not persisted across closes: opening
+        // the bar again starts from a clean search instead of resurrecting
+        // the previous one.
+        self.find.query.set(String::new());
+        self.find.replace.set(String::new());
         *self.find.tab.borrow_mut() = None;
         self.find
             .highlights
@@ -6611,6 +6817,22 @@ impl FolioState {
         }
     }
 
+    /// Advances the in-page menu generation (closing any open embed or
+    /// attachment menu) and returns the new value for the menu being opened.
+    fn claim_menu(&self) -> u64 {
+        let next = self.menu_generation.get_untracked().wrapping_add(1);
+        self.menu_generation.set(next);
+        next
+    }
+
+    /// Closes every open in-page menu. Called for interactions outside a
+    /// menu: any other click, Escape or key input, scrolling and menu actions
+    /// that stop propagation.
+    fn dismiss_menus(&self) {
+        let next = self.menu_generation.get_untracked().wrapping_add(1);
+        self.menu_generation.set(next);
+    }
+
     /// Replaces one summary in place, preserving the list order and the link
     /// counts. `Summary::from` has no counts; losing the existing ones would
     /// break the home's link sort and orphan filter until the next `list`.
@@ -6782,6 +7004,13 @@ fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn unix_now_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_micros().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
 }
 
@@ -7108,6 +7337,7 @@ pub(crate) fn layout(state: &FolioState) -> Div {
     let mouse_state = state.clone();
     let close_state = state.clone();
     let status_click_state = state.clone();
+    let scroll_state = state.clone();
     on_close_request(move |request| {
         // Flush this window's dirty documents and discard only its ViewState.
         // If a save is still pending the window is kept open and the close is
@@ -7145,22 +7375,31 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .on_click(move |_event| {
             // An outside click closes the non-modal status popover without
             // preventing the click that landed on the page behind it.
+            status_click_state.dismiss_menus();
             if status_click_state.status_open.get_untracked() {
                 status_click_state.close_status();
             }
         })
+        .on_scroll(move |_| {
+            // Any scroll under the pointer puts an open menu away with the
+            // content it was anchored to.
+            scroll_state.dismiss_menus();
+        })
         // Mouse side buttons use the same navigation history as Alt+Left/Right
         // (X11/Wayland report BTN_SIDE and BTN_EXTRA as Other(0x113/0x114)).
-        .on_aux_click(move |event| match event.button {
-            Some(PointerButton::Other(0x113)) => {
-                event.stop_propagation();
-                mouse_state.back();
+        .on_aux_click(move |event| {
+            mouse_state.dismiss_menus();
+            match event.button {
+                Some(PointerButton::Other(0x113)) => {
+                    event.stop_propagation();
+                    mouse_state.back();
+                }
+                Some(PointerButton::Other(0x114)) => {
+                    event.stop_propagation();
+                    mouse_state.forward();
+                }
+                _ => {}
             }
-            Some(PointerButton::Other(0x114)) => {
-                event.stop_propagation();
-                mouse_state.forward();
-            }
-            _ => {}
         })
         .child(top_bar(state))
         .child(body_area(state))
@@ -8480,6 +8719,157 @@ fn copy_attachment_to_clipboard(bytes: &[u8], media_type: &str) -> Result<(), St
     Ok(())
 }
 
+/// The image MIME type to paste, preferring PNG/JPEG/WebP/GIF over any other
+/// image type the clipboard advertises.
+fn select_clipboard_image_type(list: &str) -> Option<String> {
+    let types: Vec<&str> = list
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    for preferred in [
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "image/svg+xml",
+    ] {
+        if types
+            .iter()
+            .any(|media| media.eq_ignore_ascii_case(preferred))
+        {
+            return Some(preferred.to_owned());
+        }
+    }
+    types
+        .into_iter()
+        .find(|media| media.to_ascii_lowercase().starts_with("image/"))
+        .map(str::to_owned)
+}
+
+fn clipboard_image_name(media_type: &str) -> String {
+    let extension = match media_type.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "image/bmp" => "bmp",
+        "image/tiff" => "tiff",
+        _ => "png",
+    };
+    format!("clipboard.{extension}")
+}
+
+/// Runs one clipboard command. `Ok(None)` means the program ran but reported
+/// no usable clipboard (not an error the user needs to see); `Err` carries a
+/// failure worth notifying about, including a missing clipboard tool only
+/// when the caller asked for data after seeing an image type.
+fn clipboard_command(
+    program: &str,
+    args: &[&str],
+    missing_is_no_image: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::process::{Command, Stdio};
+    match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(output) if output.status.success() => Ok(Some(output.stdout)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && missing_is_no_image => {
+            Ok(None)
+        }
+        Err(error) => Err(format!("{program}: {error}")),
+    }
+}
+
+/// Probes one clipboard backend (Wayland `wl-paste` or X11 `xclip`).
+fn probe_clipboard_backend<F>(list: (&str, &[&str]), fetch: F) -> ClipboardImage
+where
+    F: Fn(&str) -> Result<Option<Vec<u8>>, String>,
+{
+    let (program, args) = list;
+    let types = match clipboard_command(program, args, true) {
+        Ok(Some(types)) => types,
+        Ok(None) => return ClipboardImage::None,
+        Err(error) => {
+            eprintln!("wiki-gui: clipboard probe failed: {error}");
+            return ClipboardImage::Error("画像をクリップボードから取得できません".to_owned());
+        }
+    };
+    let Some(media_type) = select_clipboard_image_type(&String::from_utf8_lossy(&types)) else {
+        return ClipboardImage::None;
+    };
+    let bytes = match fetch(&media_type) {
+        Ok(Some(bytes)) if !bytes.is_empty() => bytes,
+        Ok(Some(_)) => {
+            return ClipboardImage::Error("画像をクリップボードから取得できません".to_owned());
+        }
+        Ok(None) => {
+            return ClipboardImage::Error("画像をクリップボードから取得できません".to_owned());
+        }
+        Err(error) => {
+            eprintln!("wiki-gui: clipboard image read failed: {error}");
+            return ClipboardImage::Error("画像をクリップボードから取得できません".to_owned());
+        }
+    };
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return ClipboardImage::Error("10 MiB を超えています".to_owned());
+    }
+    ClipboardImage::Image {
+        name: clipboard_image_name(&media_type),
+        media_type,
+        bytes,
+    }
+}
+
+/// Reads an image from the system clipboard, compatible with the existing
+/// `wl-copy` image copy path. Wayland is tried first when available, then
+/// X11. No image (or no clipboard tool) leaves Ctrl+V on the normal text paste
+/// path; a detected image that cannot be read becomes an error notice.
+fn read_clipboard_image() -> ClipboardImage {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
+    let mut failure = None;
+    if wayland {
+        let image = probe_clipboard_backend(("wl-paste", &["--list-types"]), |media| {
+            clipboard_command("wl-paste", &["--no-newline", "--type", media], false)
+        });
+        match image {
+            ClipboardImage::Image { .. } => return image,
+            ClipboardImage::Error(message) => failure = Some(message),
+            ClipboardImage::None => {}
+        }
+    }
+    if x11 {
+        let image = probe_clipboard_backend(
+            ("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"]),
+            |media| {
+                clipboard_command(
+                    "xclip",
+                    &["-selection", "clipboard", "-t", media, "-o"],
+                    false,
+                )
+            },
+        );
+        match image {
+            ClipboardImage::Image { .. } => return image,
+            ClipboardImage::Error(message) => {
+                if failure.is_none() {
+                    failure = Some(message);
+                }
+            }
+            ClipboardImage::None => {}
+        }
+    }
+    match failure {
+        Some(message) => ClipboardImage::Error(message),
+        None => ClipboardImage::None,
+    }
+}
+
 fn save_attachment_as(name: &str, bytes: &[u8]) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let name = safe_attachment_name(name);
@@ -8908,7 +9298,8 @@ fn hover_tooltip(label: &'static str, hovered: Signal<bool>) -> View {
                 text(label)
                     .font_family(sans())
                     .text_size(TYPE_CAPTION)
-                    .text_color(TEXT),
+                    .text_color(TEXT)
+                    .whitespace_nowrap(),
             )
             .into_view()
     })
@@ -8979,9 +9370,11 @@ fn home_sort_button(
         .child(hover_tooltip(label, hovered))
 }
 
-/// The home's pages in the selected order. Updated keeps the server's
-/// newest-first list order; linked sorts by total link count; orphan keeps
-/// only pages with no backlinks.
+/// The home's pages in the selected order. Updated orders by the last-write
+/// timestamp while keeping the incoming order for ties (an older server that
+/// omits `updated_at` leaves every value at zero, so the list order remains
+/// the fallback); linked sorts by total link count; orphan keeps only pages
+/// with no backlinks.
 fn home_pages(state: &FolioState) -> Vec<Summary> {
     let mut pages: Vec<Summary> = state
         .summaries
@@ -8990,7 +9383,7 @@ fn home_pages(state: &FolioState) -> Vec<Summary> {
         .filter(|summary| summary.is_page())
         .collect();
     match state.home_sort.get() {
-        HomeSort::Updated => {}
+        HomeSort::Updated => pages.sort_by_key(|page| std::cmp::Reverse(page.updated_at)),
         HomeSort::Frecency => return state.frecency_pages(),
         HomeSort::Linked => pages.sort_by_key(|summary| std::cmp::Reverse(summary.link_count())),
         HomeSort::Orphan => pages.retain(|summary| summary.is_orphan()),
@@ -9362,6 +9755,14 @@ impl EmbedResolver for FolioEmbedResolver {
 
     fn take_pending_attachment(&self, path: &str) -> bool {
         self.state.pending_attachments.borrow_mut().remove(path)
+    }
+
+    fn menu_generation(&self) -> Option<Signal<u64>> {
+        Some(self.state.menu_generation)
+    }
+
+    fn claim_menu(&self) -> u64 {
+        self.state.claim_menu()
     }
 }
 
@@ -12351,6 +12752,10 @@ fn calendar_handle_key(state: &FolioState, event: &KeyboardEvent) {
 }
 
 fn handle_key(state: &FolioState, event: &KeyboardEvent) {
+    // Any key is an interaction outside an in-page menu (embed cap,
+    // attachment actions, Interpreter): put open menus away before handling
+    // the key itself.
+    state.dismiss_menus();
     // An IME composition owns its keys: Escape, Enter and the shell shortcuts
     // must not cancel or steal the unfinished input. This covers every focused
     // edit/editor (body, embed, table cell, title, palette input).
@@ -12461,6 +12866,23 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         state.close_find();
         return;
     }
+    // If focus somehow fell out of the find inputs (for example onto the
+    // shell root after a layout refresh), Enter still steps the open search
+    // instead of being swallowed. Text inputs and editors keep their own
+    // typing/Enter behavior.
+    if state.find.open.get_untracked()
+        && !focused_text_input()
+        && !primary
+        && !alt
+        && event.key == Key::Named(NamedKey::Enter)
+    {
+        event.prevent_default();
+        state.find_step(!event.modifiers.shift);
+        if state.find.query_input.get().is_some() {
+            state.find.query_input.focus();
+        }
+        return;
+    }
     if primary && event.key.is_char('f') {
         event.prevent_default();
         state.open_find(false);
@@ -12471,9 +12893,19 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         state.open_find(true);
         return;
     }
+    if primary && !event.modifiers.alt && event.key.is_char('v') && state.paste_clipboard_image() {
+        event.prevent_default();
+        return;
+    }
     if primary && event.key.is_char('k') {
         event.prevent_default();
         state.open_palette();
+    } else if primary && event.modifiers.shift && event.key.is_char('n') {
+        event.prevent_default();
+        state.open_new_window();
+    } else if primary && event.modifiers.alt && event.key.is_char('n') {
+        event.prevent_default();
+        state.detach_active_tab();
     } else if primary && event.modifiers.shift && event.key.is_char('o') {
         event.prevent_default();
         state.open_palette_headings();
@@ -13848,6 +14280,28 @@ mod tests {
                 stack.extend(document.nodes[id].children.iter().copied());
             }
             None
+        })
+    }
+
+    /// The clickable card that holds the title text.
+    fn find_card_node(title: &str) -> NodeId {
+        with_doc(|document| {
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && text.text == title
+                {
+                    let mut at = id;
+                    while let Some(parent) = document.nodes[at].parent {
+                        if document.nodes[parent].listeners.click.is_some() {
+                            return parent;
+                        }
+                        at = parent;
+                    }
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            panic!("no card titled {title:?}");
         })
     }
 
@@ -16126,7 +16580,7 @@ mod tests {
             let mut id = title;
             loop {
                 let rect = document.nodes[id].rect;
-                if rect.width == 220 && rect.height == 176 {
+                if rect.width == 220 && rect.height == 220 {
                     return document.nodes[id].abs;
                 }
                 id = document.nodes[id].parent.expect("the card ancestor");
@@ -16870,7 +17324,8 @@ mod tests {
         assert_eq!(summary.title, "Fresh Page");
         assert_eq!(
             buffer_of(&state, &active).text.get_untracked(),
-            "# Fresh Page\n\n"
+            "",
+            "a page created from an unresolved link starts with an empty body"
         );
     }
 
@@ -17089,7 +17544,11 @@ mod tests {
         submit_title(&mut ui, &state, &id, "Renamed");
 
         assert_eq!(state.tabs.get_untracked()[0].title, "Renamed");
-        assert_eq!(buffer_of(&state, &id).text.get_untracked(), "# Renamed\n\n");
+        assert_eq!(
+            buffer_of(&state, &id).text.get_untracked(),
+            "",
+            "renaming an empty-body page stays metadata-only"
+        );
         assert!(
             state
                 .summaries
@@ -18349,7 +18808,7 @@ mod tests {
         assert_ne!(active, "s1", "a snippet must not satisfy a page link");
         assert_eq!(
             buffer_of(&state, &active).text.get_untracked(),
-            "# Dup\n\n",
+            "",
             "the page is created instead"
         );
     }
@@ -18553,10 +19012,10 @@ mod tests {
         let text = visible_text();
         assert!(text.contains("新しい項目"), "{text}");
         assert!(
-            text.contains("未作成"),
-            "the missing link card is marked quietly: {text}"
+            !text.contains("未作成"),
+            "the missing link card is told apart by its title style alone: {text}"
         );
-        click_text_action(&mut ui, "未作成");
+        click_node(&mut ui, find_card_node("新しい項目"));
         let active = state.active_id_untracked().expect("an active tab");
         let tab = state
             .tab_for(&active)
@@ -18990,6 +19449,14 @@ mod tests {
             visible_text().contains("更新順"),
             "the updated-sort icon explains itself on hover"
         );
+        let tooltip = find_text_node("更新順").expect("the tooltip text");
+        with_doc(|document| {
+            assert_eq!(
+                document.nodes[tooltip].computed.white_space,
+                WhiteSpace::Pre,
+                "the tooltip stays on one horizontal line instead of wrapping per glyph"
+            );
+        });
 
         click_icon_button(&mut ui, &icons::HISTORY.ch.to_string());
         ui.update();
@@ -19756,7 +20223,8 @@ mod tests {
         assert_eq!(tab.title, "新規");
         assert_eq!(
             buffer_of(&state, &active).text.get_untracked(),
-            "# 新規\n\n"
+            "",
+            "a page created from the palette starts without an auto heading"
         );
         let entries = source.frecency.borrow();
         let entry = entries
@@ -22841,7 +23309,7 @@ mod tests {
             for attribute in &mut page.attributes {
                 match attribute.key.as_str() {
                     "width" => attribute.value = json!(2400),
-                    "height" => attribute.value = json!(1250),
+                    "height" => attribute.value = json!(800),
                     _ => {}
                 }
             }
@@ -22981,8 +23449,8 @@ mod tests {
         let image = find_image_node().expect("the tall image is drawn");
         let rect = with_doc(|document| document.window_rect(image).expect("image laid out"));
         assert!(
-            rect.height <= 720,
-            "the tall image is capped to a fraction of the viewport: {rect:?}"
+            rect.height <= 400,
+            "the tall image is capped to a compact fraction of the viewport: {rect:?}"
         );
         assert!(
             (rect.width as f32 / rect.height as f32 - 0.5).abs() < 0.02,
@@ -27463,11 +27931,18 @@ mod tests {
             state.find.highlights.get_untracked().matches.is_empty(),
             "the old page's highlights are dropped"
         );
+        assert_eq!(
+            state.find.query.get_untracked(),
+            "",
+            "closing the bar clears the query for the next open"
+        );
         assert!(!visible_text().contains("1件置換"));
 
         shortcut(&mut ui, "f");
         ui.update();
         assert!(state.find.open.get_untracked());
+        type_text(&mut ui, "foo");
+        ui.update();
         assert_eq!(
             state.find.highlights.get_untracked().matches.len(),
             1,
@@ -27663,6 +28138,100 @@ mod tests {
     }
 
     #[test]
+    fn enter_and_shift_enter_step_between_matches_and_scroll_to_the_active_one() {
+        let mut body = String::from("needle at the top\n");
+        for index in 0..80 {
+            body.push_str(&format!("line {index}\n"));
+        }
+        body.push_str("needle near the end\n");
+        let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        ui.update();
+        shortcut(&mut ui, "f");
+        ui.update();
+        type_text(&mut ui, "needle");
+        ui.update();
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 2);
+        assert_eq!(state.find.index.get_untracked(), 0);
+        let scroll = state.view_for_id("p1").expect("view").1.scroll;
+        let top = scroll.scroll_offset().y;
+        assert!(top < 5.0, "the first match starts at the top: {top}");
+
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert_eq!(state.find.index.get_untracked(), 1);
+        let at_end = scroll.scroll_offset().y;
+        assert!(
+            at_end > top,
+            "Enter scrolls the off-screen next match into view: {at_end} vs {top}"
+        );
+        assert_eq!(
+            focused_node(),
+            state.find.query_input.get(),
+            "stepping keeps focus in the search input"
+        );
+
+        press_named(
+            &mut ui,
+            NamedKey::Enter,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert_eq!(state.find.index.get_untracked(), 0);
+        assert!(
+            scroll.scroll_offset().y < at_end,
+            "Shift+Enter scrolls back to the previous match: {} (was {at_end})",
+            scroll.scroll_offset().y
+        );
+
+        // Even if focus fell outside the inputs, the open find bar still steps
+        // on Enter and returns focus to the search field.
+        state.root.focus();
+        ui.update();
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert_eq!(state.find.index.get_untracked(), 1);
+        assert_eq!(focused_node(), state.find.query_input.get());
+    }
+
+    #[test]
+    fn closing_the_find_bar_clears_the_query_and_replacement() {
+        let source = FakeSource::new(&[("p1", "One", "alpha beta alpha")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        ui.update();
+        shortcut(&mut ui, "f");
+        ui.update();
+        type_text(&mut ui, "alpha");
+        state.set_find_replace("X".to_owned());
+        ui.update();
+        assert_eq!(state.find.query.get_untracked(), "alpha");
+        assert_eq!(state.find.replace.get_untracked(), "X");
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(!state.find.open.get_untracked());
+        assert_eq!(state.find.query.get_untracked(), "");
+        assert_eq!(state.find.replace.get_untracked(), "");
+        assert!(state.find.highlights.get_untracked().matches.is_empty());
+
+        shortcut(&mut ui, "f");
+        ui.update();
+        assert!(state.find.open.get_untracked());
+        assert_eq!(state.find.query.get_untracked(), "");
+        assert_eq!(state.find.replace.get_untracked(), "");
+        assert!(state.find.highlights.get_untracked().matches.is_empty());
+    }
+
+    #[test]
     fn home_is_a_history_step_so_back_returns_to_it_in_one_go() {
         let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
         let state = FolioState::new(source, true);
@@ -27762,14 +28331,31 @@ mod tests {
             .find(|summary| summary.id == "p1")
             .expect("p1 summary")
             .thumbnail = Some(attachment.id.clone());
+        source
+            .summaries
+            .borrow_mut()
+            .iter_mut()
+            .find(|summary| summary.id == "p1")
+            .expect("p1 summary")
+            .excerpt = "最初の行\n次の行".to_owned();
         let state = FolioState::new(source, true);
         let mut ui = mount(state.clone());
         shortcut(&mut ui, "t");
         state.close_tab_by_id("p1");
         ui.update();
+        let image = find_image_node()
+            .expect("the home card draws the attachment image instead of only the placeholder");
+        with_doc(|document| {
+            assert_eq!(
+                document.nodes[image].computed.object_fit,
+                ObjectFit::Contain,
+                "the home thumbnail shows the whole image"
+            );
+        });
+        let text = visible_text();
         assert!(
-            find_image_node().is_some(),
-            "the home card draws the attachment image instead of only the placeholder"
+            text.contains("最初の行") && text.contains("次の行"),
+            "a multi-line summary excerpt is shown on the thumbnail card: {text}"
         );
     }
 
@@ -27907,6 +28493,372 @@ mod tests {
         assert!(
             (rect.width as f32 / rect.height as f32 - 1.5).abs() < 0.02,
             "the viewer preserves the 3:2 aspect ratio: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn ctrl_v_with_a_clipboard_image_uploads_an_attachment_embed() {
+        let source = FakeSource::new(&[("p1", "One", "hello world")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        buffer.editor.select(5, 5);
+        ui.update();
+        let calls = Rc::new(Cell::new(0));
+        let counter = calls.clone();
+        *state.clipboard_image_reader.borrow_mut() = Box::new(move || {
+            counter.set(counter.get() + 1);
+            ClipboardImage::Image {
+                name: "clipboard.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                bytes: tiny_png(2, 2),
+            }
+        });
+
+        shortcut_with(&mut ui, "v", Modifiers::PRIMARY);
+        ui.update();
+
+        assert_eq!(calls.get(), 1, "the clipboard is probed once per Ctrl+V");
+        let puts = source.attachment_puts.borrow();
+        assert_eq!(
+            puts.len(),
+            1,
+            "the image is uploaded through attachment_put"
+        );
+        assert_eq!(puts[0].0, "clipboard.png");
+        assert_eq!(puts[0].1, "image/png");
+        assert_eq!(puts[0].2, tiny_png(2, 2));
+        let body = buffer.text.get_untracked();
+        assert!(body.contains("![[id:att-0]]"), "{body}");
+        assert!(buffer.dirty.get(), "the insertion is an editor edit");
+    }
+
+    #[test]
+    fn ctrl_v_without_an_image_keeps_the_normal_text_paste_path() {
+        let source = FakeSource::new(&[("p1", "One", "hello world")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        buffer.editor.select(0, 0);
+        ui.update();
+        *state.clipboard_image_reader.borrow_mut() = Box::new(|| ClipboardImage::None);
+        ui.take_requests();
+
+        shortcut_with(&mut ui, "v", Modifiers::PRIMARY);
+
+        assert!(
+            ui.take_requests().iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::Paste(
+                    anti_webui::core::event::ClipboardKind::Clipboard
+                )
+            )),
+            "no image leaves Ctrl+V to the framework's text paste"
+        );
+        assert!(source.attachment_puts.borrow().is_empty());
+        assert_eq!(buffer.text.get_untracked(), "hello world");
+    }
+
+    #[test]
+    fn ctrl_v_in_an_embedded_editor_pastes_into_that_target_buffer() {
+        let source = FakeSource::new(&[
+            ("p1", "Host", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Target", "target body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p2 = buffer_of(&state, "p2");
+        let view = embed_view_of(&p2);
+        view.host.focus();
+        view.editor.select(0, 0);
+        ui.update();
+        *state.clipboard_image_reader.borrow_mut() = Box::new(|| ClipboardImage::Image {
+            name: "clipboard.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            bytes: tiny_png(2, 2),
+        });
+
+        shortcut_with(&mut ui, "v", Modifiers::PRIMARY);
+        ui.update();
+
+        assert_eq!(source.attachment_puts.borrow().len(), 1);
+        assert!(
+            p2.text.get_untracked().contains("![[id:att-0]]"),
+            "the embed target receives the attachment embed: {}",
+            p2.text.get_untracked()
+        );
+        assert_eq!(
+            buffer_of(&state, "p1").text.get_untracked(),
+            "intro\n\n![[id:p2]]\n",
+            "the host body is not rewritten"
+        );
+    }
+
+    #[test]
+    fn ctrl_v_clipboard_image_failures_notify_without_touching_the_document() {
+        let source = FakeSource::new(&[("p1", "One", "hello world")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        buffer.editor.select(0, 0);
+        ui.update();
+        *state.clipboard_image_reader.borrow_mut() =
+            Box::new(|| ClipboardImage::Error("画像をクリップボードから取得できません".to_owned()));
+
+        shortcut_with(&mut ui, "v", Modifiers::PRIMARY);
+        ui.update();
+        assert_eq!(
+            state.attachment_error.get_untracked().as_deref(),
+            Some("画像をクリップボードから取得できません")
+        );
+        assert!(source.attachment_puts.borrow().is_empty());
+        assert_eq!(buffer.text.get_untracked(), "hello world");
+
+        source.fail_attachment_put.set(true);
+        *state.clipboard_image_reader.borrow_mut() = Box::new(|| ClipboardImage::Image {
+            name: "clipboard.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            bytes: tiny_png(2, 2),
+        });
+        shortcut_with(&mut ui, "v", Modifiers::PRIMARY);
+        ui.update();
+        assert_eq!(
+            state.attachment_error.get_untracked().as_deref(),
+            Some("添付を保存できません")
+        );
+        assert_eq!(buffer.text.get_untracked(), "hello world");
+    }
+
+    #[test]
+    fn clipboard_image_type_selection_prefers_common_image_types() {
+        assert_eq!(
+            select_clipboard_image_type("text/plain\nimage/png\n"),
+            Some("image/png".to_owned())
+        );
+        assert_eq!(
+            select_clipboard_image_type("image/jpeg\nimage/png\n"),
+            Some("image/png".to_owned())
+        );
+        assert_eq!(
+            select_clipboard_image_type("text/plain\nimage/webp\n"),
+            Some("image/webp".to_owned())
+        );
+        assert_eq!(select_clipboard_image_type("text/plain\n"), None);
+        assert_eq!(clipboard_image_name("image/png"), "clipboard.png");
+        assert_eq!(clipboard_image_name("image/jpeg"), "clipboard.jpg");
+    }
+
+    #[test]
+    fn ctrl_shift_n_opens_a_new_window_with_home() {
+        let source = FakeSource::new(&[("p1", "One", "one")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let _ = anti_webui::core::window::take_opens();
+
+        shortcut_with(
+            &mut ui,
+            "n",
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+
+        let opens = anti_webui::core::window::take_opens();
+        assert_eq!(opens.len(), 1, "Ctrl+Shift+N asks for one new window");
+        assert!(opens[0].options.top_level);
+        assert_eq!(state.windows.borrow().len(), 2);
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+        let all = state.all_tabs();
+        assert!(all.iter().any(|tab| tab.id == "p1"));
+        assert!(
+            all.iter().any(|tab| is_home_id(&tab.id)),
+            "the new window opens on the temporary home tab"
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_n_moves_the_active_tab_to_a_new_window() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        state.open("p2", "Two", "page", true);
+        state.switch_tab(1);
+        ui.update();
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+        let _ = anti_webui::core::window::take_opens();
+
+        shortcut_with(
+            &mut ui,
+            "n",
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+
+        let opens = anti_webui::core::window::take_opens();
+        assert_eq!(opens.len(), 1, "the tab is detached into one new window");
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+        assert_eq!(state.windows.borrow().len(), 2);
+        let all = state.all_tabs();
+        assert_eq!(all.iter().filter(|tab| tab.id == "p2").count(), 1);
+        assert!(
+            state.closed_tabs.get_untracked().is_empty(),
+            "moving a tab is not closing it"
+        );
+        assert!(
+            state.buffer("p2").is_some(),
+            "the shared buffer stays alive"
+        );
+    }
+
+    #[test]
+    fn detaching_the_only_tab_closes_the_empty_source_window_safely() {
+        let source = FakeSource::new(&[("p1", "One", "one")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let _ = anti_webui::core::window::take_opens();
+
+        shortcut_with(
+            &mut ui,
+            "n",
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+
+        let opens = anti_webui::core::window::take_opens();
+        assert_eq!(opens.len(), 1);
+        assert_eq!(state.tabs.get_untracked().len(), 0);
+        let windows = state.windows.borrow();
+        assert_eq!(
+            windows.len(),
+            1,
+            "the source window is unregistered after its only tab moves"
+        );
+        let destination_tabs = windows[0].tabs.get_untracked();
+        assert_eq!(destination_tabs.len(), 1);
+        assert_eq!(destination_tabs[0].id, "p1");
+    }
+
+    #[test]
+    fn attachment_and_embed_menus_close_on_outside_interaction() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:att-1]]\n\n![[id:p2]]\n"),
+            ("p2", "Two", "two"),
+        ]);
+        source.add_attachment("att-1", "wide.png", "image/png", Some(&tiny_png(4, 3)));
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        let image = find_image_node().expect("the inline image is drawn");
+        let center = with_doc(|document| {
+            let rect = document.window_rect(image).expect("image laid out");
+            PointF::new(
+                rect.x as f32 + rect.width as f32 / 2.0,
+                rect.y as f32 + rect.height as f32 / 2.0,
+            )
+        });
+        let outside = PointF::new(4.0, 4.0);
+
+        // Outside click.
+        click_other_button(&mut ui, center, PointerButton::Secondary);
+        assert!(visible_text().contains("画像をコピー"));
+        click_point(&mut ui, outside);
+        assert!(!visible_text().contains("画像をコピー"));
+
+        // Escape.
+        click_other_button(&mut ui, center, PointerButton::Secondary);
+        assert!(visible_text().contains("画像をコピー"));
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(!visible_text().contains("画像をコピー"));
+
+        // Scrolling.
+        click_other_button(&mut ui, center, PointerButton::Secondary);
+        assert!(visible_text().contains("画像をコピー"));
+        ui.handle_event(WindowEvent::Scroll {
+            position: center,
+            delta_x: 0.0,
+            delta_y: 32.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Wheel,
+            phase: ScrollPhase::Single,
+            time: 0,
+        });
+        ui.update();
+        assert!(!visible_text().contains("画像をコピー"));
+
+        // Another interaction: a key press closes the embed menu too.
+        click_embed_menu_for_title(&mut ui, "Two");
+        assert!(visible_text().contains("リンク解除"));
+        type_text(&mut ui, "x");
+        assert!(!visible_text().contains("リンク解除"));
+    }
+
+    #[test]
+    fn home_updated_sort_orders_by_timestamp_and_reorders_after_save() {
+        let source = FakeSource::new(&[
+            ("a", "Alpha", "alpha body"),
+            ("b", "Beta", "beta body"),
+            ("c", "Gamma", "gamma body"),
+        ]);
+        {
+            let mut summaries = source.summaries.borrow_mut();
+            for summary in summaries.iter_mut() {
+                summary.updated_at = match summary.id.as_str() {
+                    "b" => 1,
+                    _ => 0,
+                };
+            }
+        }
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "t");
+        ui.update();
+        // Close the initial page tab so only home cards supply the titles.
+        state.close_tab_by_id("a");
+        ui.update();
+        let text = visible_text();
+        assert_eq!(
+            order_of(&text, &["Alpha", "Beta", "Gamma"]),
+            vec!["Beta", "Alpha", "Gamma"],
+            "updated order follows updated_at, not the incoming vector order: {text}"
+        );
+
+        // Editing Alpha makes it the newest page and re-sorts the home cards.
+        state.open("a", "Alpha", "page", true);
+        ui.update();
+        state.switch_tab(1);
+        ui.update();
+        let buffer = buffer_of(&state, "a");
+        buffer.text.set("alpha edited".to_owned());
+        state.on_buffer_change("a", "alpha edited");
+        state.save_active();
+        ui.update();
+        state.switch_tab(0);
+        ui.update();
+        let text = visible_text();
+        assert_eq!(
+            order_of(&text, &["Alpha", "Beta", "Gamma"]),
+            vec!["Alpha", "Beta", "Gamma"],
+            "saving updates the summary timestamp and re-sorts home: {text}"
         );
     }
 }

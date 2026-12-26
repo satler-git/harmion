@@ -1266,6 +1266,39 @@ fn list_and_workspace_share_resolved_link_counts() {
     assert_eq!(value["data"].as_array().unwrap().len(), 2);
 }
 
+#[test]
+fn list_orders_by_updated_at_newest_first_and_carries_the_timestamp() {
+    let mut first = Content::fixture("a", "page", "First", "first\n".to_owned());
+    first.updated_at = 100;
+    let mut second = Content::fixture("b", "page", "Second", "second\n".to_owned());
+    second.updated_at = 300;
+    let mut third = Content::fixture("c", "page", "Third", "third\n".to_owned());
+    third.updated_at = 200;
+    let mut state = State::from_contents(
+        [
+            (first.id.clone(), first),
+            (second.id.clone(), second),
+            (third.id.clone(), third),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let list = state.list();
+    assert_eq!(
+        list.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+        vec!["b", "c", "a"]
+    );
+    assert_eq!(list[0].updated_at, 300);
+    assert_eq!(list[1].updated_at, 200);
+
+    // A save moves the edited page to the front on the next list.
+    let saved = state.save("a", 1, "edited\n".to_owned()).unwrap();
+    assert!(saved.updated_at > 300);
+    let list = state.list();
+    assert_eq!(list[0].id, "a");
+    assert_eq!(list[0].updated_at, saved.updated_at);
+}
+
 trait UnwrapOrPanic<T> {
     fn unwrap_or_panic(self, key: &str) -> T;
 }

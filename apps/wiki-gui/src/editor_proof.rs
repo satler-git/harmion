@@ -2694,6 +2694,76 @@ pub(crate) trait EmbedResolver {
     fn take_pending_attachment(&self, _path: &str) -> bool {
         false
     }
+
+    /// A per-window generation that advances whenever a menu opens or the
+    /// shell sees an interaction outside it. Menus close when it moves.
+    fn menu_generation(&self) -> Option<Signal<u64>> {
+        None
+    }
+
+    /// Advances the menu generation (closing any other open menu) and returns
+    /// the new value. The shell records that value for the menu it opens.
+    fn claim_menu(&self) -> u64 {
+        0
+    }
+}
+
+/// One open/close state for an in-page menu (embed cap, attachment actions,
+/// Interpreter). It closes when the shell advances the menu generation, which
+/// happens on outside clicks, Escape, scrolling, other menu opens and any
+/// other interaction the shell handles.
+#[derive(Clone)]
+struct MenuHandle {
+    menu: Signal<bool>,
+    opened_at: Rc<Cell<u64>>,
+    resolver: Rc<dyn EmbedResolver>,
+}
+
+impl MenuHandle {
+    fn new(menu: Signal<bool>, resolver: Rc<dyn EmbedResolver>) -> Self {
+        let opened_at = Rc::new(Cell::new(u64::MAX));
+        if let Some(generation) = resolver.menu_generation() {
+            let menu_signal = menu;
+            let opened = opened_at.clone();
+            effect(move || {
+                let current = generation.get();
+                if menu_signal.get_untracked() && opened.get() != current {
+                    menu_signal.set(false);
+                }
+            });
+        }
+        Self {
+            menu,
+            opened_at,
+            resolver,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.menu.get()
+    }
+
+    fn open(&self) {
+        if self.menu.get_untracked() {
+            return;
+        }
+        self.opened_at.set(self.resolver.claim_menu());
+        self.menu.set(true);
+    }
+
+    fn close(&self) {
+        if self.menu.get_untracked() {
+            self.menu.set(false);
+        }
+    }
+
+    fn toggle(&self) {
+        if self.menu.get_untracked() {
+            self.close();
+        } else {
+            self.open();
+        }
+    }
 }
 
 /// An in-memory resolver: the proof fills it directly, the shell backs it with a
@@ -2867,6 +2937,14 @@ impl EmbedResolver for SeenResolver {
 
     fn take_pending_attachment(&self, path: &str) -> bool {
         self.inner.take_pending_attachment(path)
+    }
+
+    fn menu_generation(&self) -> Option<Signal<u64>> {
+        self.inner.menu_generation()
+    }
+
+    fn claim_menu(&self) -> u64 {
+        self.inner.claim_menu()
     }
 }
 
@@ -3121,7 +3199,7 @@ fn embed_block_view(
     }
     match state {
         EmbedState::QueryInvalid => {
-            return query_invalid_view(embed, source_text, unlink);
+            return query_invalid_view(embed, source_text, resolver, unlink);
         }
         EmbedState::Collection(collection) => {
             return collection_block_view(
@@ -3139,7 +3217,7 @@ fn embed_block_view(
         _ => {}
     }
     let EmbedState::Resolved(content) = state else {
-        return unresolved_embed_view(embed, source_text, unlink);
+        return unresolved_embed_view(embed, source_text, resolver, unlink);
     };
     let content = content.clone();
     if content.kind == "attachment" {
@@ -3243,6 +3321,7 @@ fn embed_cap(
     // depth 1–2 exists, so depth 3 keeps the quiet open-only cap. It still
     // folds like the shallower caps.
     let read_only = depth >= 3;
+    let menu_handle = MenuHandle::new(menu, resolver.clone());
     let title_color = if read_only { TEXT_MUTED } else { TEXT };
     let toggle = div()
         .size(HIT_TARGET)
@@ -3342,6 +3421,7 @@ fn embed_cap(
     }
     // Depth 3 is read-only: it offers open only, no menu.
     if !read_only {
+        let menu_toggle = menu_handle.clone();
         actions = actions.child(
             div()
                 .size(HIT_TARGET)
@@ -3355,20 +3435,21 @@ fn embed_cap(
                 .access(|access| access.label("メニュー"))
                 .on_click(move |event| {
                     event.stop_propagation();
-                    menu.update(|value| *value = !*value);
+                    menu_toggle.toggle();
                 })
                 .child(icon(icons::MORE_HORIZ, 16.0_f32).text_color(TEXT_FAINT)),
         );
     }
     let popup = {
         let menu_resolver = resolver.clone();
+        let menu_handle = menu_handle.clone();
         let menu_id = id.clone();
         let menu_title = title.clone();
         let menu_kind = content.kind.clone();
         let menu_sans = sans.clone();
         let menu_unlink = unlink.clone();
         dyn_view(move || {
-            if !menu.get() {
+            if !menu_handle.is_open() {
                 return div().into_view();
             }
             let mut items = breakout_popup_right(
@@ -3388,6 +3469,7 @@ fn embed_cap(
             );
             if !menu_id.is_empty() {
                 let open_resolver = menu_resolver.clone();
+                let open_menu = menu_handle.clone();
                 let open_id = menu_id.clone();
                 let open_title = menu_title.clone();
                 let open_kind = menu_kind.clone();
@@ -3395,13 +3477,15 @@ fn embed_cap(
                     "ページで開く",
                     &menu_sans,
                     move || {
+                        open_menu.close();
                         open_resolver.open(&open_id, &open_title, &open_kind);
                     },
                 ));
             }
             if let Some(unlink) = menu_unlink.clone() {
+                let unlink_menu = menu_handle.clone();
                 items = items.child(embed_menu_item("リンク解除", &menu_sans, move || {
-                    menu.set(false);
+                    unlink_menu.close();
                     unlink.run();
                 }));
             }
@@ -3477,15 +3561,17 @@ pub(crate) fn contain_size(
     (natural_width * scale, natural_height * scale)
 }
 
-/// A reasonable height limit for an inline image relative to the window.
+/// A restrained height limit for an inline image relative to the window.
+/// Large pictures are viewed in the lightbox; the body keeps them compact so
+/// one image does not push the surrounding prose off screen.
 fn inline_image_max_height() -> f32 {
     let height = anti_webui::core::tree::with_doc(|document| {
         document.scale.to_logical(document.viewport.height as f32)
     });
     if height.is_finite() && height > 0.0 {
-        (height * 0.7).clamp(160.0, 720.0)
+        (height * 0.5).clamp(180.0, 400.0)
     } else {
-        480.0
+        400.0
     }
 }
 
@@ -3555,7 +3641,9 @@ fn attachment_block_view(
     }
     let hovered = signal(false);
     let menu = signal(false);
+    let menu_handle = MenuHandle::new(menu, resolver.clone());
     let open_resolver = resolver.clone();
+    let open_menu = menu_handle.clone();
     let open_name = name.clone();
     let open_bytes = bytes.clone();
     let open_width = attachment.width;
@@ -3585,6 +3673,7 @@ fn attachment_block_view(
         .cursor(CursorIcon::Pointer)
         .on_click(move |event| {
             event.stop_propagation();
+            open_menu.close();
             open_resolver.open_attachment(&open_name, &open_bytes, open_width, open_height);
         });
     if natural.is_some() {
@@ -3639,8 +3728,9 @@ fn attachment_block_view(
     let action_name = name.clone();
     let action_bytes = bytes.clone();
     let action_media_type = media_type.clone();
+    let action_menu = menu_handle.clone();
     let actions = dyn_view(move || {
-        if !hovered.get() && !menu.get() {
+        if !hovered.get() && !action_menu.is_open() {
             return div().into_view();
         }
         let copy_resolver = action_resolver.clone();
@@ -3654,6 +3744,9 @@ fn attachment_block_view(
         let open_name = action_name.clone();
         let open_bytes = action_bytes.clone();
         let open_media_type = action_media_type.clone();
+        let copy_menu = action_menu.clone();
+        let save_menu = action_menu.clone();
+        let external_menu = action_menu.clone();
         div()
             .absolute()
             .right(12.0_f32)
@@ -3664,17 +3757,24 @@ fn attachment_block_view(
             .child(image_action_button(
                 icons::CONTENT_COPY,
                 "画像をコピー",
-                move || copy_resolver.copy_attachment(&copy_name, &copy_bytes, &copy_media_type),
+                move || {
+                    copy_menu.close();
+                    copy_resolver.copy_attachment(&copy_name, &copy_bytes, &copy_media_type);
+                },
             ))
             .child(image_action_button(
                 icons::DOWNLOAD,
                 "名前を付けて保存",
-                move || save_resolver.save_attachment(&save_name, &save_bytes),
+                move || {
+                    save_menu.close();
+                    save_resolver.save_attachment(&save_name, &save_bytes);
+                },
             ))
             .child(image_action_button(
                 icons::OPEN_IN_NEW,
                 "外部アプリで開く",
                 move || {
+                    external_menu.close();
                     open_resolver.open_attachment_external(
                         &open_name,
                         &open_bytes,
@@ -3690,9 +3790,9 @@ fn attachment_block_view(
         let menu_bytes = bytes.clone();
         let menu_media_type = media_type.clone();
         let sans = super::fonts().0.clone();
-        let menu_signal = menu;
+        let menu_handle = menu_handle.clone();
         dyn_view(move || {
-            if !menu.get() {
+            if !menu_handle.is_open() {
                 return div().into_view();
             }
             div()
@@ -3713,8 +3813,9 @@ fn attachment_block_view(
                     let name = menu_name.clone();
                     let bytes = menu_bytes.clone();
                     let media_type = menu_media_type.clone();
+                    let menu = menu_handle.clone();
                     move || {
-                        menu_signal.set(false);
+                        menu.close();
                         resolver.copy_attachment(&name, &bytes, &media_type);
                     }
                 }))
@@ -3722,8 +3823,9 @@ fn attachment_block_view(
                     let resolver = menu_resolver.clone();
                     let name = menu_name.clone();
                     let bytes = menu_bytes.clone();
+                    let menu = menu_handle.clone();
                     move || {
-                        menu_signal.set(false);
+                        menu.close();
                         resolver.save_attachment(&name, &bytes);
                     }
                 }))
@@ -3732,8 +3834,9 @@ fn attachment_block_view(
                     let name = menu_name.clone();
                     let bytes = menu_bytes.clone();
                     let media_type = menu_media_type.clone();
+                    let menu = menu_handle.clone();
                     move || {
-                        menu_signal.set(false);
+                        menu.close();
                         resolver.open_attachment_external(&name, &bytes, &media_type);
                     }
                 }))
@@ -3758,13 +3861,14 @@ fn attachment_block_view(
     if natural.is_none() {
         inner = inner.w_full();
     }
+    let aux_menu = menu_handle.clone();
     let mut root = div()
         .on_resized(move |width, _| available_width.set_if_changed(width))
         .on_hover(move |value| hovered.set(value))
         .on_aux_click(move |event| {
             if matches!(event.button, Some(PointerButton::Secondary)) {
                 event.stop_propagation();
-                menu.update(|open| *open = !*open);
+                aux_menu.toggle();
             }
         })
         .child(inner);
@@ -3788,10 +3892,13 @@ fn attachment_block_view(
         });
     }
     // An image wider than the 800px column breaks out into the free margin
-    // (attachments.elyx). An image that fits the column stays inside it.
+    // (attachments.elyx) when the height cap still lets it fill that space.
+    // When the height cap makes the fitted image narrower than the breakout
+    // area, centering keeps it aligned with the 800px column instead of
+    // pinning it to the breakout's left edge.
     let wide = attachment.width.is_some_and(|width| width > 800);
     if wide {
-        breakout_root(root, breakout).into_view()
+        breakout_root(root.flex().justify_center(), breakout).into_view()
     } else {
         root.w_full().into_view()
     }
@@ -4198,6 +4305,8 @@ fn page_embed_cap(
     let title = content.title.clone();
     let id = content.id.clone();
     let kind = content.kind.clone();
+    let menu_handle = MenuHandle::new(menu, resolver.clone());
+    let toggle_menu = menu_handle.clone();
     let toggle = div()
         .size(HIT_TARGET)
         .flex_none()
@@ -4210,6 +4319,7 @@ fn page_embed_cap(
         .access(|access| access.label("折りたたみ"))
         .on_click(move |event| {
             event.stop_propagation();
+            toggle_menu.close();
             collapsed.update(|value| *value = !*value);
         })
         .child(dyn_view(move || {
@@ -4251,6 +4361,7 @@ fn page_embed_cap(
         .flex_none();
     if !id.is_empty() {
         let open_resolver = resolver.clone();
+        let open_menu = menu_handle.clone();
         let open_id = id.clone();
         let open_title = title.clone();
         let open_kind = kind.clone();
@@ -4267,12 +4378,14 @@ fn page_embed_cap(
                 .access(|access| access.label("ページで開く"))
                 .on_click(move |event| {
                     event.stop_propagation();
+                    open_menu.close();
                     open_resolver.open(&open_id, &open_title, &open_kind);
                 })
                 .child(icon(icons::OPEN_IN_NEW, 15.0_f32).text_color(TEXT_MUTED)),
         );
     }
     if !read_only {
+        let menu_toggle = menu_handle.clone();
         actions = actions.child(
             div()
                 .size(HIT_TARGET)
@@ -4286,20 +4399,21 @@ fn page_embed_cap(
                 .access(|access| access.label("メニュー"))
                 .on_click(move |event| {
                     event.stop_propagation();
-                    menu.update(|value| *value = !*value);
+                    menu_toggle.toggle();
                 })
                 .child(icon(icons::MORE_HORIZ, 16.0_f32).text_color(TEXT_MUTED)),
         );
     }
     let popup = {
         let menu_resolver = resolver.clone();
+        let menu_handle = menu_handle.clone();
         let menu_id = id.clone();
         let menu_title = title.clone();
         let menu_kind = kind.clone();
         let menu_sans = sans.clone();
         let menu_unlink = unlink.clone();
         dyn_view(move || {
-            if read_only || !menu.get() {
+            if read_only || !menu_handle.is_open() {
                 return div().into_view();
             }
             let mut items = div()
@@ -4317,6 +4431,7 @@ fn page_embed_cap(
                 .rounded(RADIUS_CONTROL);
             if !menu_id.is_empty() {
                 let open_resolver = menu_resolver.clone();
+                let open_menu = menu_handle.clone();
                 let open_id = menu_id.clone();
                 let open_title = menu_title.clone();
                 let open_kind = menu_kind.clone();
@@ -4324,13 +4439,15 @@ fn page_embed_cap(
                     "ページで開く",
                     &menu_sans,
                     move || {
+                        open_menu.close();
                         open_resolver.open(&open_id, &open_title, &open_kind);
                     },
                 ));
             }
             if let Some(unlink) = menu_unlink.clone() {
+                let unlink_menu = menu_handle.clone();
                 items = items.child(embed_menu_item("リンク解除", &menu_sans, move || {
-                    menu.set(false);
+                    unlink_menu.close();
                     unlink.run();
                 }));
             }
@@ -4915,38 +5032,52 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
 
 /// An unresolved target: one quiet 36px row, without a cap or a warning color.
 /// Only the muted unlink icon, the target name and the menu are shown.
-fn unresolved_embed_view(embed: &EmbedRef, source_text: &str, unlink: Option<EmbedUnlink>) -> View {
-    quiet_embed_row(embed, source_text, None, unlink)
+fn unresolved_embed_view(
+    embed: &EmbedRef,
+    source_text: &str,
+    resolver: Rc<dyn EmbedResolver>,
+    unlink: Option<EmbedUnlink>,
+) -> View {
+    quiet_embed_row(embed, source_text, resolver, None, unlink)
 }
 
 /// A `!{{ query }}` whose condition cannot be parsed. The source stays
 /// editable (put the caret on its line); the row only says why nothing is
 /// expanded.
-fn query_invalid_view(embed: &EmbedRef, source_text: &str, unlink: Option<EmbedUnlink>) -> View {
-    quiet_embed_row(embed, source_text, Some("条件が不正です"), unlink)
+fn query_invalid_view(
+    embed: &EmbedRef,
+    source_text: &str,
+    resolver: Rc<dyn EmbedResolver>,
+    unlink: Option<EmbedUnlink>,
+) -> View {
+    quiet_embed_row(embed, source_text, resolver, Some("条件が不正です"), unlink)
 }
 
 fn quiet_embed_row(
     embed: &EmbedRef,
     source_text: &str,
+    resolver: Rc<dyn EmbedResolver>,
     message: Option<&str>,
     unlink: Option<EmbedUnlink>,
 ) -> View {
     let sans = super::fonts().0.as_str();
     let menu = signal(false);
+    let menu_handle = MenuHandle::new(menu, resolver);
     let title = embed_fallback_title(embed);
     let copy_text = source_text.to_owned();
     let menu_unlink = unlink.clone();
+    let popup_menu = menu_handle.clone();
     let popup = div()
         .absolute()
         .right(4.0_f32)
         .top(36.0_f32)
         .z_index(30)
         .child(dyn_view(move || {
-            if !menu.get() {
+            if !popup_menu.is_open() {
                 return div().into_view();
             }
             let copy = copy_text.clone();
+            let copy_menu = popup_menu.clone();
             let mut items = div()
                 .flex()
                 .flex_col()
@@ -4957,11 +5088,13 @@ fn quiet_embed_row(
                 .border_color(HAIRLINE)
                 .rounded(RADIUS_CONTROL)
                 .child(embed_menu_item("参照をコピー", sans, move || {
+                    copy_menu.close();
                     set_clipboard(ClipboardKind::Clipboard, copy.clone());
                 }));
             if let Some(unlink) = menu_unlink.clone() {
+                let unlink_menu = popup_menu.clone();
                 items = items.child(embed_menu_item("リンク解除", sans, move || {
-                    menu.set(false);
+                    unlink_menu.close();
                     unlink.run();
                 }));
             }
@@ -4991,6 +5124,7 @@ fn quiet_embed_row(
                 .text_color(TEXT_FAINT),
         );
     }
+    let more_menu = menu_handle.clone();
     div()
         .w_full()
         .h(36.0_f32)
@@ -5017,7 +5151,7 @@ fn quiet_embed_row(
                 .access(|access| access.label("メニュー"))
                 .on_click(move |event| {
                     event.stop_propagation();
-                    menu.update(|value| *value = !*value);
+                    more_menu.toggle();
                 })
                 .child(icon(icons::MORE_HORIZ, 14.0_f32).text_color(TEXT_FAINT)),
         )
@@ -5038,7 +5172,7 @@ fn interpreter_block_view(
     unlink: Option<EmbedUnlink>,
 ) -> View {
     let EmbedRef::Interpreter { provider, .. } = embed else {
-        return unresolved_embed_view(embed, source_text, unlink);
+        return unresolved_embed_view(embed, source_text, resolver, unlink);
     };
     match state {
         EmbedState::Resolved(content) => {
@@ -5081,7 +5215,7 @@ fn interpreter_block_view(
         ),
         EmbedState::Unresolved => interpreter_unresolved_view(provider),
         EmbedState::Collection(_) | EmbedState::QueryInvalid => {
-            unresolved_embed_view(embed, source_text, unlink)
+            unresolved_embed_view(embed, source_text, resolver, unlink)
         }
     }
 }
@@ -5161,6 +5295,8 @@ fn interpreter_cap(
     let (sans, mono) = super::fonts();
     let (title, kind) = interpreter_labels(provider);
     let menu = signal(false);
+    let menu_handle = MenuHandle::new(menu, resolver.clone());
+    let collapse_menu = menu_handle.clone();
     let mut left = div()
         .flex()
         .flex_row()
@@ -5181,6 +5317,7 @@ fn interpreter_cap(
                 .access(|access| access.label("折りたたみ"))
                 .on_click(move |event| {
                     event.stop_propagation();
+                    collapse_menu.close();
                     collapsed.update(|value| *value = !*value);
                 })
                 .child(dyn_view(move || {
@@ -5219,19 +5356,24 @@ fn interpreter_cap(
     }
     let rerun_embed = embed.clone();
     let rerun_resolver = resolver.clone();
+    let rerun_menu = menu_handle.clone();
     let refresh = interpreter_icon_action(icons::REFRESH, "再実行", TEXT_MUTED, move || {
+        rerun_menu.close();
         rerun_resolver.rerun(&rerun_embed);
     });
+    let more_menu = menu_handle.clone();
     let more = interpreter_icon_action(icons::MORE_HORIZ, "メニュー", TEXT_MUTED, move || {
-        menu.update(|value| *value = !*value);
+        more_menu.toggle();
     });
     let copy_text = source_text.to_owned();
     let menu_unlink = unlink.clone();
+    let popup_menu = menu_handle.clone();
     let popup = dyn_view(move || {
-        if !menu.get() {
+        if !popup_menu.is_open() {
             return div().into_view();
         }
         let copy = copy_text.clone();
+        let copy_menu = popup_menu.clone();
         let mut items = breakout_popup_right(
             div()
                 .absolute()
@@ -5251,15 +5393,17 @@ fn interpreter_cap(
             "参照をコピー",
             sans.as_str(),
             move || {
+                copy_menu.close();
                 set_clipboard(ClipboardKind::Clipboard, copy.clone());
             },
         ));
         if let Some(unlink) = menu_unlink.clone() {
+            let unlink_menu = popup_menu.clone();
             items = items.child(embed_menu_item(
                 "リンク解除",
                 sans.as_str(),
                 move || {
-                    menu.set(false);
+                    unlink_menu.close();
                     unlink.run();
                 },
             ));

@@ -157,6 +157,10 @@ pub struct Summary {
     /// Copied from `Content` for the same-title chooser's
     /// `(created, id)` order (design.md §9 / D-58).
     pub created: String,
+    /// Last write time in Unix epoch microseconds. The home's updated sort
+    /// orders by this value instead of relying on list order alone.
+    #[serde(default)]
+    pub updated_at: i64,
     pub updated_label: String,
     pub excerpt: String,
     /// Distinct outgoing links that resolve to existing Content. Only `list`
@@ -186,6 +190,7 @@ impl From<&Content> for Summary {
             attributes: content.attributes.clone(),
             rev: content.rev,
             created: content.created.clone(),
+            updated_at: content.updated_at,
             updated_label: content.updated_label.clone(),
             excerpt: excerpt(&content.body),
             outgoing_count: None,
@@ -275,8 +280,18 @@ pub fn clean_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// A card excerpt built from every prose line, not only the first one. Lines
+/// are kept separate so the card can show their structure, and the result is
+/// capped at the card's readable length so a long page does not build a huge
+/// payload. Headings, fences and the legacy backlink suffix are skipped.
 pub fn excerpt(body: &str) -> String {
-    clean_lines(body).into_iter().next().unwrap_or_default()
+    const SUMMARY_EXCERPT_CHARS: usize = 160;
+    let text = clean_lines(body).join("\n");
+    text.chars()
+        .take(SUMMARY_EXCERPT_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 /// Add `wiki` first, preserve every requested kind, and remove duplicates.
@@ -300,10 +315,29 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn excerpt_keeps_the_first_prose_line_without_a_hard_cut() {
+    fn excerpt_joins_multiple_prose_lines_without_stopping_at_the_first_newline() {
         let line =
             "長い行をカードのフェードで自然に処理するために、ハードカットと省略記号を付けない。";
-        assert_eq!(excerpt(&format!("# 見出し\n\n{line}\n\n次の段落")), line);
+        let text = excerpt(&format!("# 見出し\n\n{line}\n\n次の段落"));
+        assert!(text.contains(line), "{text}");
+        assert!(text.contains("次の段落"), "{text}");
+        assert!(!text.contains("見出し"), "{text}");
+        assert!(
+            text.chars().count() <= 160,
+            "the summary excerpt stays bounded: {}",
+            text.chars().count()
+        );
+    }
+
+    #[test]
+    fn excerpt_keeps_bullet_items_and_caps_the_length() {
+        let body = "- 一つ目の項目\n- 二つ目の項目\n- 三つ目の項目\n";
+        let text = excerpt(body);
+        assert!(text.contains("一つ目の項目"), "{text}");
+        assert!(text.contains("二つ目の項目"), "{text}");
+        assert!(text.contains("三つ目の項目"), "{text}");
+        let long = "あ".repeat(300);
+        assert_eq!(excerpt(&long).chars().count(), 160);
     }
 
     #[test]

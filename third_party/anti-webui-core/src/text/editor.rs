@@ -2548,6 +2548,13 @@ pub(crate) fn after_edit(host: NodeId, outcome: EditorOutcome) {
     if !(outcome.changed || outcome.moved) {
         return;
     }
+    // A programmatic selection (find stepping, link fragments) also moves the
+    // caret, so it has to request the same scroll-into-view pass as keyboard
+    // movement. Without this, selecting an off-screen match updates the
+    // selection but the page stays where it was.
+    if outcome.moved {
+        with_doc(|d| d.mark_caret_moved());
+    }
     // Those who follow the text hear of each change before the rows are decorated.
     let told = with_doc(|d| {
         let e = d.get_mut(host)?.editor_mut()?;

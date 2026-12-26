@@ -8,9 +8,10 @@
 //! ## Images
 //!
 //! [`CardImage`] carries the attachment identity and, when the source has it,
-//! the original bytes. A card with bytes draws the image in the 88px band; a
-//! known image whose bytes are not available keeps the quiet placeholder band
-//! (`home.elyx` `card4`).
+//! the original bytes. A card with bytes draws the whole image contained in a
+//! tall band on the card's raised surface, so covers and screenshots stay
+//! recognizable; a known image whose bytes are not available keeps the quiet
+//! placeholder band (`home.elyx` `card4`).
 //!
 //! ## The excerpt fade
 //!
@@ -29,10 +30,10 @@ use crate::folio_theme::{
     TYPE_CARD_TITLE,
 };
 
-/// Card width from design §6 (`220×176`, 16px gaps, 20px sides).
+/// Card width from design §6 (`220×220`, 16px gaps, 20px sides).
 pub(crate) const CARD_WIDTH: f32 = 220.0;
 /// Card height from design §6.
-pub(crate) const CARD_HEIGHT: f32 = 176.0;
+pub(crate) const CARD_HEIGHT: f32 = 220.0;
 /// Gap between cards of one row.
 pub(crate) const COLUMN_GAP: f32 = 16.0;
 /// Gap between rows of the same group: equal to [`COLUMN_GAP`].
@@ -58,10 +59,10 @@ const ANCHOR_PADDING_Y: f32 = 14.0;
 const FADE_HEIGHT: f32 = 26.0;
 const FADE_HOLD: f32 = 0.35;
 const FADE_WIDTH: f32 = CARD_WIDTH - 2.0 * CARD_PADDING;
-const IMAGE_HEIGHT: f32 = 88.0;
+const IMAGE_HEIGHT: f32 = 128.0;
 /// The image band gives space back to the excerpt until the excerpt fits, but
 /// never shrinks below this.
-const IMAGE_MIN_HEIGHT: f32 = 48.0;
+const IMAGE_MIN_HEIGHT: f32 = 96.0;
 const IMAGE_ICON: f32 = 24.0;
 
 type CardClick = Rc<dyn Fn(LinkGesture)>;
@@ -389,11 +390,6 @@ fn card_view(card: &Card, on_click: &CardClick) -> Div {
         .gap(CARD_GAP);
     root = root.child(card_title(card));
     if card.missing {
-        root = root.child(div().flex_none().child(ui_text(
-            "未作成".to_owned(),
-            TYPE_CARD_EXCERPT,
-            TEXT_FAINT,
-        )));
         return root;
     }
     match &card.image {
@@ -639,17 +635,18 @@ fn image_slot(image: &CardImage) -> Div {
         .h_full()
         .flex()
         .items_center()
-        .justify_center();
+        .justify_center()
+        .bg(SURFACE_RAISED)
+        .overflow_clip();
     if let Some(bytes) = &image.bytes {
         return band.child(
             img(ImageSource::Bytes(bytes.clone()))
                 .w_full()
                 .h_full()
-                .object_fit(ObjectFit::Cover),
+                .object_fit(ObjectFit::Contain),
         );
     }
-    band.bg(SURFACE_RAISED)
-        .child(icon(icons::PHOTO, IMAGE_ICON).text_color(TEXT_FAINT))
+    band.child(icon(icons::PHOTO, IMAGE_ICON).text_color(TEXT_FAINT))
 }
 
 fn excerpt_text(excerpt: &str) -> Text {
@@ -923,7 +920,7 @@ mod tests {
         assert!(backend_fade_nodes(short_root).is_empty());
 
         let long_text =
-            "長い抜粋の文章を何度も繰り返してカードの高さを超えるようにする。".repeat(4);
+            "長い抜粋の文章を何度も繰り返してカードの高さを超えるようにする。".repeat(8);
         let _long = mount(vec![card("長い", &long_text)]);
         let long_root = card_root("長い");
         let fades = backend_fade_nodes(long_root);
@@ -1303,5 +1300,69 @@ mod tests {
                 ("child-page".to_owned(), LinkGesture::NewWindow),
             ]
         );
+    }
+
+    #[test]
+    fn an_image_card_uses_a_tall_contained_thumbnail_and_keeps_its_excerpt() {
+        let bytes: Arc<[u8]> = Arc::from(vec![0u8; 1].into_boxed_slice());
+        let _ui = mount(vec![Card {
+            title: "写真".to_owned(),
+            excerpt: "短い抜粋".to_owned(),
+            image: Some(CardImage {
+                id: Some("a-1".to_owned()),
+                bytes: Some(bytes),
+            }),
+            anchor: false,
+            missing: false,
+        }]);
+        let root = card_root("写真");
+        let slot = children(root)[1];
+        assert_eq!(height(slot), IMAGE_HEIGHT as i32);
+        assert!(
+            height(slot) >= 120,
+            "the thumbnail band is tall enough to recognize the image"
+        );
+        let image = with_doc(|d| {
+            let mut stack = vec![slot];
+            while let Some(id) = stack.pop() {
+                if matches!(d.nodes[id].kind, NodeKind::Image(_)) {
+                    return id;
+                }
+                stack.extend(d.nodes[id].children.iter().copied());
+            }
+            panic!("the thumbnail image is drawn");
+        });
+        with_doc(|d| {
+            assert_eq!(
+                d.nodes[image].computed.object_fit,
+                ObjectFit::Contain,
+                "the whole thumbnail is shown instead of a centered cover crop"
+            );
+        });
+        assert!(
+            texts().iter().any(|text| text == "短い抜粋"),
+            "the excerpt stays visible"
+        );
+    }
+
+    #[test]
+    fn a_missing_card_has_no_sub_label_and_keeps_only_its_title() {
+        let _ui = mount(vec![Card {
+            title: "新しい項目".to_owned(),
+            excerpt: String::new(),
+            image: None,
+            anchor: false,
+            missing: true,
+        }]);
+        let root = card_root("新しい項目");
+        assert_eq!(children(root).len(), 1, "the title is the whole card");
+        assert!(
+            !texts().iter().any(|text| text == "未作成"),
+            "missing cards are distinguished by title colour alone"
+        );
+        let title = find_text("新しい項目");
+        with_doc(|d| {
+            assert_eq!(d.nodes[title].computed.color, MISSING);
+        });
     }
 }
