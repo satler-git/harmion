@@ -22,6 +22,8 @@ pub struct InlineSpan {
     pub kind: InlineKind,
     pub bold: bool,
     pub italic: bool,
+    /// Strikethrough (`~~...~~`).
+    pub strike: bool,
     /// Link target for `Link` spans (the part before `|`).
     pub target: Option<String>,
     /// Authored label for `Link` spans, when present.
@@ -55,6 +57,7 @@ pub fn inline_spans(text: &str) -> Vec<InlineSpan> {
             chars.len(),
             false,
             false,
+            false,
             &mut out,
         );
         if line.ends_with('\n') {
@@ -64,6 +67,7 @@ pub fn inline_spans(text: &str) -> Vec<InlineSpan> {
                 kind: InlineKind::Text,
                 bold: false,
                 italic: false,
+                strike: false,
                 target: None,
                 label: None,
             });
@@ -71,6 +75,107 @@ pub fn inline_spans(text: &str) -> Vec<InlineSpan> {
         line_start += line.len();
     }
     out
+}
+
+/// One complete inline construct (emphasis, code, link, web link or
+/// strikethrough) as the outermost source range it covers. Nested constructs
+/// stay inside the outer range, so an editor can reveal a whole element when
+/// the caret touches any part of it while leaving its neighbours rich.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineElement {
+    pub start: usize,
+    pub end: usize,
+}
+
+fn emphasis_marker(marker: &str) -> bool {
+    matches!(marker, "**" | "*" | "__" | "_" | "~~")
+}
+
+fn is_backtick_marker(marker: &str) -> bool {
+    !marker.is_empty() && marker.bytes().all(|byte| byte == b'`')
+}
+
+fn marker_expected_close(marker: &str) -> Option<&str> {
+    match marker {
+        "[[" | "![[" => Some("]]"),
+        _ if emphasis_marker(marker) || is_backtick_marker(marker) => Some(marker),
+        _ => None,
+    }
+}
+
+/// The outermost inline constructs of [text], in source order.
+pub fn inline_elements(text: &str) -> Vec<InlineElement> {
+    let spans = inline_spans(text);
+    let mut groups: Vec<InlineElement> = Vec::new();
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    for (index, span) in spans.iter().enumerate() {
+        if span.end <= span.start {
+            continue;
+        }
+        let slice = &text[span.start..span.end];
+        match span.kind {
+            InlineKind::Marker => {
+                if slice == "["
+                    && spans.get(index + 1).is_some_and(|next| {
+                        next.kind == InlineKind::WebLink && next.start == span.end
+                    })
+                {
+                    let label = &spans[index + 1];
+                    let mut end = label.end;
+                    if let Some(hidden) = spans.get(index + 2)
+                        && hidden.kind == InlineKind::Hidden
+                        && hidden.start == label.end
+                    {
+                        end = hidden.end;
+                    }
+                    groups.push(InlineElement {
+                        start: span.start,
+                        end,
+                    });
+                    continue;
+                }
+                if let Some(expected) = marker_expected_close(slice)
+                    && !stack.last().is_some_and(|(_, open)| open == expected)
+                {
+                    stack.push((span.start, expected.to_owned()));
+                    continue;
+                }
+                if let Some((start, _)) = stack.last()
+                    && stack
+                        .last()
+                        .is_some_and(|(_, expected)| expected.as_str() == slice)
+                {
+                    let start = *start;
+                    stack.pop();
+                    groups.push(InlineElement {
+                        start,
+                        end: span.end,
+                    });
+                }
+            }
+            InlineKind::WebLink => {
+                let covered = groups
+                    .iter()
+                    .any(|group| group.start <= span.start && span.end <= group.end);
+                if !covered {
+                    groups.push(InlineElement {
+                        start: span.start,
+                        end: span.end,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    groups.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    let mut outer: Vec<InlineElement> = Vec::new();
+    for group in groups {
+        if outer.last().is_some_and(|last| group.end <= last.end) {
+            continue;
+        }
+        outer.push(group);
+    }
+    outer
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -82,6 +187,7 @@ fn parse_range(
     end: usize,
     bold: bool,
     italic: bool,
+    strike: bool,
     out: &mut Vec<InlineSpan>,
 ) {
     let mut i = start;
@@ -97,6 +203,7 @@ fn parse_range(
         kind: InlineKind,
         bold: bool,
         italic: bool,
+        strike: bool,
     ) {
         if end <= start {
             return;
@@ -113,6 +220,7 @@ fn parse_range(
             kind,
             bold,
             italic,
+            strike,
             target: None,
             label: None,
         });
@@ -127,6 +235,7 @@ fn parse_range(
         to: usize,
         bold: bool,
         italic: bool,
+        strike: bool,
     ) {
         push(
             out,
@@ -138,6 +247,7 @@ fn parse_range(
             InlineKind::Text,
             bold,
             italic,
+            strike,
         );
     }
 
@@ -158,7 +268,7 @@ fn parse_range(
                 && can_open_bold(chars, i, end)
                 && can_close_bold(chars, close)
             {
-                flush(out, line, base, chars, plain, i, bold, italic);
+                flush(out, line, base, chars, plain, i, bold, italic, strike);
                 push(
                     out,
                     line,
@@ -169,8 +279,9 @@ fn parse_range(
                     InlineKind::Marker,
                     false,
                     false,
+                    false,
                 );
-                parse_range(line, chars, base, i + 2, close, true, italic, out);
+                parse_range(line, chars, base, i + 2, close, true, italic, strike, out);
                 push(
                     out,
                     line,
@@ -179,6 +290,7 @@ fn parse_range(
                     close,
                     close + 2,
                     InlineKind::Marker,
+                    false,
                     false,
                     false,
                 );
@@ -194,7 +306,7 @@ fn parse_range(
                 i = inner;
                 continue;
             };
-            flush(out, line, base, chars, plain, i, bold, italic);
+            flush(out, line, base, chars, plain, i, bold, italic, strike);
             push(
                 out,
                 line,
@@ -203,6 +315,7 @@ fn parse_range(
                 i,
                 inner,
                 InlineKind::Marker,
+                false,
                 false,
                 false,
             );
@@ -216,6 +329,7 @@ fn parse_range(
                 InlineKind::Code,
                 false,
                 false,
+                false,
             );
             push(
                 out,
@@ -227,6 +341,7 @@ fn parse_range(
                 InlineKind::Marker,
                 false,
                 false,
+                false,
             );
             i = close + width;
             plain = i;
@@ -236,7 +351,17 @@ fn parse_range(
             && let Some(close) = find_seq(chars, inner_start, end, &[']', ']'])
         {
             let pipe = find_char(chars, inner_start, close, '|');
-            flush(out, line, base, chars, plain, marker_start, bold, italic);
+            flush(
+                out,
+                line,
+                base,
+                chars,
+                plain,
+                marker_start,
+                bold,
+                italic,
+                strike,
+            );
             push(
                 out,
                 line,
@@ -245,6 +370,7 @@ fn parse_range(
                 marker_start,
                 inner_start,
                 InlineKind::Marker,
+                false,
                 false,
                 false,
             );
@@ -262,6 +388,7 @@ fn parse_range(
                         InlineKind::Link,
                         bold,
                         italic,
+                        strike,
                     );
                     if let Some(span) = out.last_mut() {
                         span.target = Some(target.clone());
@@ -276,6 +403,7 @@ fn parse_range(
                         InlineKind::Marker,
                         false,
                         false,
+                        false,
                     );
                 } else {
                     push(
@@ -286,6 +414,7 @@ fn parse_range(
                         inner_start,
                         pipe + 1,
                         InlineKind::Hidden,
+                        false,
                         false,
                         false,
                     );
@@ -299,6 +428,7 @@ fn parse_range(
                         InlineKind::Link,
                         bold,
                         italic,
+                        strike,
                     );
                     if let Some(span) = out.last_mut() {
                         span.target = Some(target.clone());
@@ -316,6 +446,7 @@ fn parse_range(
                     InlineKind::Link,
                     bold,
                     italic,
+                    strike,
                 );
                 if let Some(span) = out.last_mut() {
                     span.target = Some(target.clone());
@@ -331,13 +462,14 @@ fn parse_range(
                 InlineKind::Marker,
                 false,
                 false,
+                false,
             );
             i = close + 2;
             plain = i;
             continue;
         }
         if let Some((label_start, label_end, next, target)) = web_link(line, chars, i, end) {
-            flush(out, line, base, chars, plain, i, bold, italic);
+            flush(out, line, base, chars, plain, i, bold, italic, strike);
             push(
                 out,
                 line,
@@ -346,6 +478,7 @@ fn parse_range(
                 i,
                 label_start,
                 InlineKind::Marker,
+                false,
                 false,
                 false,
             );
@@ -359,6 +492,7 @@ fn parse_range(
                 InlineKind::WebLink,
                 bold,
                 italic,
+                strike,
             );
             out.last_mut().unwrap().target = Some(target);
             push(
@@ -371,10 +505,51 @@ fn parse_range(
                 InlineKind::Hidden,
                 false,
                 false,
+                false,
             );
             i = next;
             plain = i;
             continue;
+        }
+        if chars[i].ch == '~' && i + 1 < end && chars[i + 1].ch == '~' {
+            let mut close = find_seq(chars, i + 2, end, &['~', '~']);
+            while let Some(candidate) = close {
+                if candidate > i + 2 {
+                    break;
+                }
+                close = find_seq(chars, candidate + 2, end, &['~', '~']);
+            }
+            if let Some(close) = close {
+                flush(out, line, base, chars, plain, i, bold, italic, strike);
+                push(
+                    out,
+                    line,
+                    base,
+                    chars,
+                    i,
+                    i + 2,
+                    InlineKind::Marker,
+                    false,
+                    false,
+                    false,
+                );
+                parse_range(line, chars, base, i + 2, close, bold, italic, true, out);
+                push(
+                    out,
+                    line,
+                    base,
+                    chars,
+                    close,
+                    close + 2,
+                    InlineKind::Marker,
+                    false,
+                    false,
+                    false,
+                );
+                i = close + 2;
+                plain = i;
+                continue;
+            }
         }
         if (chars[i].ch == '*' || chars[i].ch == '_')
             && !(chars[i].ch == '*' && i + 1 < end && chars[i + 1].ch == '*')
@@ -391,7 +566,7 @@ fn parse_range(
                 && can_open_italic(chars, i, end, marker)
                 && can_close_italic(chars, close, end, marker)
             {
-                flush(out, line, base, chars, plain, i, bold, italic);
+                flush(out, line, base, chars, plain, i, bold, italic, strike);
                 push(
                     out,
                     line,
@@ -402,8 +577,9 @@ fn parse_range(
                     InlineKind::Marker,
                     false,
                     false,
+                    false,
                 );
-                parse_range(line, chars, base, i + 1, close, bold, true, out);
+                parse_range(line, chars, base, i + 1, close, bold, true, strike, out);
                 push(
                     out,
                     line,
@@ -414,6 +590,7 @@ fn parse_range(
                     InlineKind::Marker,
                     false,
                     false,
+                    false,
                 );
                 i = close + 1;
                 plain = i;
@@ -422,7 +599,7 @@ fn parse_range(
         }
         i += 1;
     }
-    flush(out, line, base, chars, plain, end, bold, italic);
+    flush(out, line, base, chars, plain, end, bold, italic, strike);
 }
 
 // Return the visible label, consumed source range and validated browser destination.
@@ -686,10 +863,62 @@ mod extra_tests {
                 kind: InlineKind::Text,
                 bold: false,
                 italic: false,
+                strike: false,
                 target: None,
                 label: None,
             }]
         );
+    }
+
+    #[test]
+    fn strikethrough_is_markers_plus_struck_text() {
+        let text = "a ~~old~~ b";
+        let spans: Vec<(InlineKind, &str)> = inline_spans(text)
+            .into_iter()
+            .map(|span| (span.kind, &text[span.start..span.end]))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (InlineKind::Text, "a "),
+                (InlineKind::Marker, "~~"),
+                (InlineKind::Text, "old"),
+                (InlineKind::Marker, "~~"),
+                (InlineKind::Text, " b"),
+            ]
+        );
+        let spans = inline_spans("~~old~~");
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.kind == InlineKind::Text && span.strike)
+        );
+        assert!(
+            !spans
+                .iter()
+                .any(|span| span.strike && span.kind == InlineKind::Marker)
+        );
+    }
+
+    #[test]
+    fn elements_cover_whole_constructs_and_skip_bare_text() {
+        let text = "a **bold *it* end** `code` [[id:abc|Label]] ~~old~~ [web](https://x.test)";
+        let elements = inline_elements(text);
+        let covered: Vec<&str> = elements
+            .iter()
+            .map(|element| &text[element.start..element.end])
+            .collect();
+        assert_eq!(
+            covered,
+            vec![
+                "**bold *it* end**",
+                "`code`",
+                "[[id:abc|Label]]",
+                "~~old~~",
+                "[web](https://x.test)",
+            ]
+        );
+        assert!(inline_elements("plain text").is_empty());
     }
 
     #[test]

@@ -188,6 +188,7 @@ pub struct InlineSpan {
     pub kind: InlineKind,
     pub bold: bool,
     pub italic: bool,
+    pub strike: bool,
     pub target: Option<String>,
     pub label: Option<String>,
 }
@@ -211,6 +212,7 @@ pub fn inline_spans(text: String) -> Vec<InlineSpan> {
             },
             bold: span.bold,
             italic: span.italic,
+            strike: span.strike,
             target: span.target,
             label: span.label,
         })
