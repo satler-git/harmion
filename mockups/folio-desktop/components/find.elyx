@@ -1,0 +1,501 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/search.svg" as iconSearch
+import "../assets/icons/chevron-up.svg" as iconChevronUp
+import "../assets/icons/chevron-down.svg" as iconChevronDown
+import "../assets/icons/close.svg" as iconClose
+
+// Ctrl+F のページ内検索・置換バー。
+// 上段: 検索入力（件数は入力欄の右端内側）・前へ／次へ・Aa・.*・閉じる。
+// 下段: 置換入力・1件置換・一括置換。
+//
+// 入力欄は panel の elevated から一段暗い bg 面にし、1px の枠を付ける。
+// フォーカスは入力欄の accent 枠と、その外側 2px の accent リングで示す。
+// リングは wrapper の padding 2px を accent の薄い面で塗って作る。
+// 置換欄も同じ見た目にし、プレースホルダ「置換」を常に出す。
+//
+// 押せる操作は elevated より一段明るい surface-hover の面と 1px hairline-strong の
+// 枠で示す。前へ／次へと Aa・.* はそれぞれ1組のセグメントボタンにし、ON の
+// セグメントだけ accent-quiet の面・accent の枠と文字にする。閉じる × は右端の
+// 枠なしアイコンのまま。件数は操作ボタン群と分離して検索入力欄の右端内側に置く。
+@variants(
+  findBarOpened,
+  findBarNone,
+  findBarError,
+  findBarReplaceFocus,
+  findBarCaseOn
+)
+export findBar = frame {
+  doc: "ページ内検索・置換バー。上段に検索入力（件数は右端内側）と、前へ／次へ・大文字小文字の区別 Aa・正規表現 .* のセグメントボタン、閉じるを置き、下段に置換入力と 1件置換・一括置換のボタンを置く。検索語「固定費」が 14 件中 2 件目に一致し、検索欄にフォーカスがある状態。",
+  left: 0px,
+  top: 0px,
+  width: 460px,
+  layout: {stack: {direction: .column, item-gap: 6px}},
+  fill: colorTokens.colors.elevated,
+  border: colorTokens.colors.hairline-strong,
+  shadow: {
+    drop-shadow: {
+      color: rgb(0%, 0%, 0%, 62.7451%),
+      offset: point(0px, 12px),
+      blur-radius: 32px
+    }
+  },
+  corner-radius: 10px,
+  padding: 8px,
+  children: [searchRow, replaceRow, errorRow],
+
+  searchRow = frame {
+    width: 100%,
+    height: 34px,
+    layout: {stack: {align-items: .center, item-gap: 6px}},
+    children: [searchRing, navSegment, toggleSegment, closeButton],
+
+    searchRing = frame {
+      width: 290px,
+      height: 34px,
+      layout: {stack: {}},
+      fill: {color: colorTokens.colors.accent, opacity: 0.3},
+      corner-radius: 8px,
+      padding: 2px,
+      children: searchField,
+
+      searchField = frame {
+        width: 286px,
+        height: 30px,
+        layout: {
+          stack: {
+            justify-content: .space-between,
+            align-items: .center,
+            item-gap: 6px
+          }
+        },
+        fill: colorTokens.colors.bg,
+        border: colorTokens.colors.accent,
+        corner-radius: 6px,
+        padding: [0px, 8px],
+        children: [searchLead, countLabel],
+
+        searchLead = frame {
+          layout: {stack: {align-items: .center, item-gap: 6px}},
+          children: [searchIcon, searchText, searchCaret],
+
+          searchIcon = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconSearch
+          }
+
+          searchText = text {
+            fill: colorTokens.colors.text,
+            contents: "固定費",
+            font-size: typeScale.typeScale.small
+          }
+
+          searchCaret = frame {
+            width: 2px,
+            height: 16px,
+            fill: colorTokens.colors.accent
+          }
+        }
+
+        countLabel = text {
+          width: 36px,
+          fill: colorTokens.colors.text-muted,
+          contents: "2/14",
+          font-size: typeScale.typeScale.caption,
+          font-family: "Monaspace Argon",
+          align: .right
+        }
+      }
+    }
+
+    navSegment = frame {
+      width: 54px,
+      height: 28px,
+      layout: {stack: {align-items: .center}},
+      fill: colorTokens.colors.surface-hover,
+      border: colorTokens.colors.hairline-strong,
+      corner-radius: 6px,
+      overflow: .clip,
+      children: [prevButton, nextButton],
+
+      prevButton = frame {
+        width: 26px,
+        height: 26px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        border: {color: colorTokens.colors.hairline, sides: .right},
+        children: prevIcon,
+
+        prevIcon = asset {
+          width: 14px,
+          height: 14px,
+          fill: colorTokens.colors.text,
+          contents: iconChevronUp
+        }
+      }
+
+      nextButton = frame {
+        width: 26px,
+        height: 26px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        children: nextIcon,
+
+        nextIcon = asset {
+          width: 14px,
+          height: 14px,
+          fill: colorTokens.colors.text,
+          contents: iconChevronDown
+        }
+      }
+    }
+
+    toggleSegment = frame {
+      width: 54px,
+      height: 28px,
+      layout: {stack: {align-items: .center}},
+      fill: colorTokens.colors.surface-hover,
+      border: colorTokens.colors.hairline-strong,
+      corner-radius: 6px,
+      overflow: .clip,
+      children: [caseToggle, regexToggle, toggleDivider],
+
+      caseToggle = frame {
+        width: 26px,
+        height: 26px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        fill: {color: .black, opacity: 0},
+        border: {color: colorTokens.colors.accent, opacity: 0},
+        corner-radius: 5px,
+        children: caseLabel,
+
+        caseLabel = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "Aa",
+          font-size: typeScale.typeScale.caption
+        }
+      }
+
+      regexToggle = frame {
+        width: 26px,
+        height: 26px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        fill: {color: .black, opacity: 0},
+        border: {color: colorTokens.colors.accent, opacity: 0},
+        corner-radius: 5px,
+        children: regexLabel,
+
+        regexLabel = text {
+          fill: colorTokens.colors.text-muted,
+          contents: ".*",
+          font-size: typeScale.typeScale.caption
+        }
+      }
+
+      toggleDivider = frame {
+        left: 26px,
+        top: 7px,
+        width: 1px,
+        height: 14px,
+        ignore-stack: .true,
+        fill: colorTokens.colors.hairline
+      }
+    }
+
+    closeButton = frame {
+      width: 26px,
+      height: 26px,
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      corner-radius: 5px,
+      children: closeIcon,
+
+      closeIcon = asset {
+        width: 14px,
+        height: 14px,
+        fill: colorTokens.colors.text-muted,
+        contents: iconClose
+      }
+    }
+  }
+
+  replaceRow = frame {
+    width: 100%,
+    height: 34px,
+    layout: {stack: {align-items: .center, item-gap: 6px}},
+    children: [replaceRing, replaceOne, replaceAll],
+
+    replaceRing = frame {
+      width: 298px,
+      height: 34px,
+      layout: {stack: {}},
+      fill: {color: colorTokens.colors.accent, opacity: 0},
+      corner-radius: 8px,
+      padding: 2px,
+      children: replaceField,
+
+      replaceField = frame {
+        width: 294px,
+        height: 30px,
+        layout: {stack: {align-items: .center, item-gap: 6px}},
+        fill: colorTokens.colors.bg,
+        border: colorTokens.colors.hairline-strong,
+        corner-radius: 6px,
+        padding: [0px, 8px],
+        children: [replaceText, replaceCaret],
+
+        replaceText = text {
+          fill: colorTokens.colors.text-muted,
+          contents: "置換",
+          font-size: typeScale.typeScale.small
+        }
+
+        replaceCaret = frame {
+          width: 2px,
+          height: 16px,
+          display: .none,
+          fill: colorTokens.colors.accent
+        }
+      }
+    }
+
+    replaceOne = frame {
+      width: 64px,
+      height: 28px,
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      fill: colorTokens.colors.surface-hover,
+      border: colorTokens.colors.hairline-strong,
+      corner-radius: 6px,
+      children: replaceOneLabel,
+
+      replaceOneLabel = text {
+        fill: colorTokens.colors.text,
+        contents: "1件置換",
+        font-size: typeScale.typeScale.caption
+      }
+    }
+
+    replaceAll = frame {
+      width: 68px,
+      height: 28px,
+      layout: {stack: {justify-content: .center, align-items: .center}},
+      fill: colorTokens.colors.surface-hover,
+      border: colorTokens.colors.hairline-strong,
+      corner-radius: 6px,
+      children: replaceAllLabel,
+
+      replaceAllLabel = text {
+        fill: colorTokens.colors.text,
+        contents: "一括置換",
+        font-size: typeScale.typeScale.caption
+      }
+    }
+  }
+
+  errorRow = frame {
+    width: 100%,
+    display: .none,
+    layout: {stack: {align-items: .center}},
+    children: errorText,
+
+    errorText = text {
+      fill: colorTokens.colors.danger,
+      contents: "正規表現が正しくありません",
+      font-size: typeScale.typeScale.caption
+    }
+  }
+}
+
+// Ctrl+F を押した直後。検索欄は空で、プレースホルダ「検索」と caret を出す。
+export findBarOpened = frame : findBar {
+  doc: "Ctrl+F を押した直後。検索欄は空で、枠の内側にプレースホルダ「検索」と caret を出し、右端内側の件数は 0/0。まだ一致が無いので前へ／次へと置換ボタンは淡色にして押せない見え方にする。置換欄には「置換」のプレースホルダを出す。",
+  left: 0px,
+  top: 160px,
+
+  searchRow {
+    searchRing {
+      searchField {
+        searchLead {
+          searchText {
+            fill[0].color: colorTokens.colors.text-muted,
+            contents: "検索"
+          }
+        }
+
+        countLabel {
+          contents: "0/0"
+        }
+      }
+    }
+
+    navSegment {
+      opacity: 0.45
+    }
+  }
+
+  replaceRow {
+    replaceOne {
+      opacity: 0.45
+    }
+
+    replaceAll {
+      opacity: 0.45
+    }
+  }
+}
+
+// 一致 0 件。エラー行は出さない。
+export findBarNone = frame : findBar {
+  doc: "検索語に一致が無い状態。件数は 0/0 で、エラー行は出さない。前へ／次へと置換ボタンは淡色にする。入力欄と枠は通常のフォーカス表示のまま。",
+  left: 0px,
+  top: 320px,
+
+  searchRow {
+    navSegment {
+      opacity: 0.45
+    }
+
+    searchRing {
+      searchField {
+        searchLead {
+          searchText {
+            contents: "領収書"
+          }
+        }
+
+        countLabel {
+          contents: "0/0"
+        }
+      }
+    }
+  }
+
+  replaceRow {
+    replaceOne {
+      opacity: 0.45
+    }
+
+    replaceAll {
+      opacity: 0.45
+    }
+  }
+}
+
+// 不正な正規表現。検索欄の枠とリングを danger にし、下に短いエラーを出す。
+export findBarError = frame : findBar {
+  doc: "正規表現を有効にしたまま不正なパターン「([」を入力した状態。検索欄の枠とリングを danger に替え、パネルの下に短いエラー文を出す。正規表現トグルの .* は accent-quiet の面、1px の accent 枠、accent の文字で有効を示す。一致が無いので移動と置換は淡色。",
+  left: 0px,
+  top: 480px,
+
+  searchRow {
+    searchRing {
+      fill[0].color: colorTokens.colors.danger,
+
+      searchField {
+        border[0].color: colorTokens.colors.danger,
+
+        searchLead {
+          searchText {
+            contents: "(["
+          }
+        }
+
+        countLabel {
+          contents: "0/0"
+        }
+      }
+
+      fill[0].opacity: 0.24
+    }
+
+    toggleSegment {
+      regexToggle {
+        fill[0].color: colorTokens.colors.accent-quiet,
+
+        regexLabel {
+          fill[0].color: colorTokens.colors.accent
+        }
+
+        fill[0].opacity: 1,
+        border[0].opacity: 1
+      }
+    }
+
+    navSegment {
+      opacity: 0.45
+    }
+  }
+
+  replaceRow {
+    replaceOne {
+      opacity: 0.45
+    }
+
+    replaceAll {
+      opacity: 0.45
+    }
+  }
+
+  errorRow {
+    display: .visible
+  }
+}
+
+// 置換欄にフォーカス。検索欄は通常の枠に戻り、置換欄に accent 枠とリングが出る。
+export findBarReplaceFocus = frame : findBar {
+  doc: "Ctrl+H で置換欄にフォーカスを移した状態。検索欄は通常の枠に戻り、置換欄の枠とリングが accent になる。置換欄は空なのでプレースホルダ「置換」と caret を出す。検索の一致件数は維持する。",
+  left: 0px,
+  top: 640px,
+
+  searchRow {
+    searchRing {
+      searchField {
+        border[0].color: colorTokens.colors.hairline-strong,
+
+        searchLead {
+          searchCaret {
+            display: .none
+          }
+        }
+      }
+
+      fill[0].opacity: 0
+    }
+  }
+
+  replaceRow {
+    replaceRing {
+      replaceField {
+        border[0].color: colorTokens.colors.accent,
+
+        replaceCaret {
+          display: .visible
+        }
+      }
+
+      fill[0].opacity: 0.3
+    }
+  }
+}
+
+// Aa を ON にした状態。ON のセグメントと OFF のセグメント、有効なボタンと
+// 0 件時に淡色になるボタンの差を見るための状態。
+export findBarCaseOn = frame : findBar {
+  doc: "大文字小文字の区別 Aa を有効にした状態。Aa のセグメントは accent-quiet の面、1px の accent 枠、accent の文字になり、OFF の .* と区別できる。検索語「固定費」は 2/14 件目で、前へ／次へと置換ボタンは有効のまま。",
+  left: 0px,
+  top: 800px,
+
+  searchRow {
+    toggleSegment {
+      caseToggle {
+        fill[0].color: colorTokens.colors.accent-quiet,
+
+        caseLabel {
+          fill[0].color: colorTokens.colors.accent
+        }
+
+        fill[0].opacity: 1,
+        border[0].opacity: 1
+      }
+    }
+  }
+}

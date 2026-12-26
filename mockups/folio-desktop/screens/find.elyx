@@ -1,0 +1,530 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/calendar.svg" as iconCalendar
+import "../components/find.elyx" as findUi
+
+// Ctrl+F のページ内検索・置換バーの配置と、狭い窓での収まり。
+// バーは右上ではなく、左下のデイリーボタンの少し右上（左 20px・下端 60px）に置く。
+// デイリーボタンは左 20px・下端 18px・高さ 30px なので、バーの下端 840px と
+// ボタンの上端 852px の間に 12px の余白が残り、重ならない。
+findWide = frame {
+  doc: "広いウィンドウ（1440×900）で Ctrl+F を開いた状態。検索・置換バーは右上ではなく左下のデイリー「12月26日 (土)」の少し右上に置き、デイリーボタンと重ならない。左端はボタンと同じ 20px、下端は 60px。幅 460px のバーは本文カラムの左余白側から左下寄りに浮く。検索語「固定費」は 2/14 件目。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document, findOverlay, dateOverlay],
+
+  // ---- 上端: 高さの予約だけ ----
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 42px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  // ---- 中: 検索バーの下に残る本文 ----
+  document = frame {
+    left: 0px,
+    top: 42px,
+    width: 1440px,
+    height: 858px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 858px,
+      layout: {stack: {direction: .column, item-gap: 18px}},
+      padding: [56px, 0px, 0px],
+      children: [
+        title,
+        paragraph1,
+        headingLine,
+        paragraph2,
+        listBlock,
+        paragraph3,
+        paragraph4
+      ],
+
+      title = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph1 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握し、変動費は週ごとに見直す。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      headingLine = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [headingCaret, headingText],
+
+        headingCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        headingText = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+          contents: "## 固定費の見直し",
+          font-size: typeScale.typeScale.h2,
+          font-style: "SemiBold"
+        }
+      }
+
+      paragraph2 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "家賃・通信費・保険料を先に書き出し、更新の時期と金額を並べる。固定費は一度決まると見直しが後回しになりやすいので、年末にまとめて確認する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      listBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        children: [listItem1, listItem2, listItem3, listItem4],
+
+        listItem1 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot1, listText1],
+
+          dot1 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot1Mark,
+
+            dot1Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          listText1 = text {
+            fill: colorTokens.colors.text,
+            contents: "家賃は毎月27日に引き落とされる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem2 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot2, listText2],
+
+          dot2 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot2Mark,
+
+            dot2Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          listText2 = text {
+            fill: colorTokens.colors.text,
+            contents: "通信費の内訳は毎月の請求書で確認する",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem3 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot3, listText3],
+
+          dot3 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot3Mark,
+
+            dot3Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          listText3 = text {
+            fill: colorTokens.colors.text,
+            contents: "保険料の更新は二年ごとに見直す",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem4 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot4, listText4],
+
+          dot4 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot4Mark,
+
+            dot4Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          listText4 = text {
+            fill: colorTokens.colors.text,
+            contents: "固定費の合計を月初めに前月と比べる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+      }
+
+      paragraph3 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "レシートは週末にまとめて仕分ける。固定費と変動費を分けて集計し、前月との差をこのページに残す。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      paragraph4 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "支払いの予定は毎週日曜に確認する。予定外の出費は翌日のうちにメモし、月末に買い物の傾向を見直す。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+    }
+  }
+
+  // ---- 検索・置換バー: 左下のデイリーの少し右上 ----
+  findOverlay = frame : findUi.findBar {
+    left: 20px,
+    top: 750px
+  }
+
+  // ---- 左下: デイリーボタン ----
+  dateOverlay = frame {
+    left: 20px,
+    bottom: 18px,
+    height: 30px,
+    layout: {stack: {align-items: .center, item-gap: 8px}},
+    fill: colorTokens.colors.surface,
+    corner-radius: 8px,
+    padding: [0px, 10px],
+    children: [dateIcon, dateText],
+
+    dateIcon = asset {
+      width: 14px,
+      height: 14px,
+      fill: colorTokens.colors.text-faint,
+      contents: iconCalendar
+    }
+
+    dateText = text {
+      fill: colorTokens.colors.text-muted,
+      contents: "12月26日 (土)",
+      font-size: typeScale.typeScale.small
+    }
+  }
+}
+
+// 狭い窓（720×900）。バーは 460px のまま収まり、左 20px・下端 60px を保つ。
+// 本文カラムは 720 - 48 = 672px。バーはその左下に浮き、デイリーと重ならない。
+findNarrow = frame {
+  doc: "狭いウィンドウ（720×900）。バーは 460px 幅のまま左 20px・下端 60px に収まり、デイリーボタンと重ならない。本文カラムは 720−48=672px で、バーはその左下に浮く。これより狭い窓では左右 20px を残してバー幅を window−40 にクランプし、上段の検索入力欄から縮める。アプリの通常の最小幅では折り返しは不要。",
+  left: 1840px,
+  top: 0px,
+  width: 720px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document, findOverlay, dateOverlay],
+
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 720px,
+    height: 42px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 688px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  document = frame {
+    left: 0px,
+    top: 42px,
+    width: 720px,
+    height: 858px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 672px,
+      height: 858px,
+      layout: {stack: {direction: .column, item-gap: 18px}},
+      padding: [56px, 0px, 0px],
+      children: [
+        title,
+        paragraph1,
+        headingLine,
+        paragraph2,
+        listBlock,
+        paragraph3,
+        paragraph4
+      ],
+
+      title = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph1 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握し、変動費は週ごとに見直す。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      headingLine = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        children: [headingCaret, headingText],
+
+        headingCaret = frame {
+          width: 2px,
+          height: 24px,
+          fill: colorTokens.colors.accent
+        }
+
+        headingText = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.text-faint},
+          contents: "## 固定費の見直し",
+          font-size: typeScale.typeScale.h2,
+          font-style: "SemiBold"
+        }
+      }
+
+      paragraph2 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "家賃・通信費・保険料を先に書き出し、更新の時期と金額を並べる。固定費は一度決まると見直しが後回しになりやすいので、年末にまとめて確認する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      listBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 8px}},
+        children: [listItem1, listItem2, listItem3, listItem4],
+
+        listItem1 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot1, listText1],
+
+          dot1 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot1Mark,
+
+            dot1Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          listText1 = text {
+            fill: colorTokens.colors.text,
+            contents: "家賃は毎月27日に引き落とされる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem2 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot2, listText2],
+
+          dot2 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot2Mark,
+
+            dot2Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          listText2 = text {
+            fill: colorTokens.colors.text,
+            contents: "通信費の内訳は毎月の請求書で確認する",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem3 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot3, listText3],
+
+          dot3 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot3Mark,
+
+            dot3Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          listText3 = text {
+            fill: colorTokens.colors.text,
+            contents: "保険料の更新は二年ごとに見直す",
+            font-size: typeScale.typeScale.body
+          }
+        }
+
+        listItem4 = frame {
+          width: 100%,
+          height: 24px,
+          layout: {stack: {align-items: .center}},
+          children: [dot4, listText4],
+
+          dot4 = frame {
+            width: 18px,
+            height: 18px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            children: dot4Mark,
+
+            dot4Mark = frame {
+              width: 5px,
+              height: 5px,
+              fill: colorTokens.colors.text-muted,
+              corner-radius: 3px
+            }
+          }
+
+          listText4 = text {
+            fill: colorTokens.colors.text,
+            contents: "固定費の合計を月初めに前月と比べる",
+            font-size: typeScale.typeScale.body
+          }
+        }
+      }
+
+      paragraph3 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "レシートは週末にまとめて仕分ける。固定費と変動費を分けて集計し、前月との差をこのページに残す。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      paragraph4 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "支払いの予定は毎週日曜に確認する。予定外の出費は翌日のうちにメモし、月末に買い物の傾向を見直す。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+    }
+  }
+
+  findOverlay = frame : findUi.findBar {
+    left: 20px,
+    top: 750px
+  }
+
+  dateOverlay = frame {
+    left: 20px,
+    bottom: 18px,
+    height: 30px,
+    layout: {stack: {align-items: .center, item-gap: 8px}},
+    fill: colorTokens.colors.surface,
+    corner-radius: 8px,
+    padding: [0px, 10px],
+    children: [dateIcon, dateText],
+
+    dateIcon = asset {
+      width: 14px,
+      height: 14px,
+      fill: colorTokens.colors.text-faint,
+      contents: iconCalendar
+    }
+
+    dateText = text {
+      fill: colorTokens.colors.text-muted,
+      contents: "12月26日 (土)",
+      font-size: typeScale.typeScale.small
+    }
+  }
+}

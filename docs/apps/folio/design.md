@@ -95,7 +95,7 @@
 
 - インスペクタの `user.*` は read-only で、編集・追加・削除は未実装。
 - パレット/カレンダーのスクリムは全画面（モックは top 42px から）。モーダル中に背面の top bar を操作させないための例外。
-- 未作成リンクは実線の下線（AntiWebUI の `LineLook` は bool underline のみで破線を持たない）。
+- 未作成リンクは破線下線（2026-12-26 時点の実装は 1px・3px on / 6px off）。ピッチ・太さ・色の候補は [screens/link-details.elyx](../../../mockups/folio-desktop/screens/link-details.elyx) で比較中（§5.7・§12）。
 - 埋め込みフォーカス時の `Ctrl+E` キーヒントは、キー処理を配線しないヒントは誤誘導になるため表示しない。
 - 2-hop の子の行間で同じページが重複し得る（P2、未修正）。
 
@@ -153,7 +153,7 @@
 - IME preedit 中は `decorate_rows` が直前の Row 列キャッシュを返し、再解析・再装飾しない。preedit 終了後に再解析する。フォーカス中の Edit/Editor の preedit を共通判定し、表セル・タイトル・パレットの変換中もシェルショートカットと Escape の戻りを抑止する。
 - preedit 中の外部更新・reload は `pending_workspace` に保留し、50ms の settle タイマーで終了を待って install する。最大約50ms遅延する。install 時は dirty／`save_generation` を確認し、保留中の編集があれば破棄して上書きしない。`on_buffer_change` で `pending_workspace` を無効化する。
 - 外部更新・競合リロードのクリーン install は `EditorData::clear_history` を直接呼んで Undo 履歴をクリアする。`Ctrl+R` の `refresh_summaries` は rev が異なる clean・非 preedit・非 conflict の開きタブ本文を workspace から install する（dirty は保持し、rev 一致時は余分な RPC を呼ばない）。`flush_all` は全 buffers を対象にし、pin された dirty／競合も保存して失敗で close を prevent する（clean な conflicted は従来どおり閉じられる）。`save_active` / `close_tab` / `flush_all` は未確定の `title_draft` を commit してから flush する。
-- 表は角丸 10px でクリップし、外枠 1px `hairline`、列（セル）間の縦罫線 1px `hairline` を引く。ヘッダ行のみ `surface-raised` の面＋SemiBold、本文行は面を持たない（背景色なし）。セルは 13px `text-muted`（フォーカス中は `text`）。解決済みリンクは `accent`・下線なし、未作成リンクは `missing` 色＋下線（AntiWebUI の `LineLook` は bool underline のみで破線を持たないため実線で代替）。本文タイポグラフィは §4 の実装メモのとおり。
+- 表は角丸 10px でクリップし、外枠 1px `hairline`、列（セル）間の縦罫線 1px `hairline` を引く。ヘッダ行のみ `surface-raised` の面＋SemiBold、本文行は面を持たない（背景色なし）。セルは 13px `text-muted`（フォーカス中は `text`）。解決済みリンクは `accent`・下線なし、未作成リンクは `missing` 色＋破線下線（実装は 1px・3px on / 6px off）。下線のピッチ・太さ・色は §5.7 と [screens/link-details.elyx](../../../mockups/folio-desktop/screens/link-details.elyx) で比較する。本文タイポグラフィは §4 の実装メモのとおり。
 - コードのハイライトは `syntax.rs` の独立した `SyntaxPalette` と直接 `tree-sitter` を使う単一パイプラインで行う（`anti-webui` の `code` フィーチャーには依存しない）。組み込み16言語（rust / c / cpp / python / javascript / typescript / tsx / json / toml / yaml / markdown / html / css / bash / go / nix）と `tree-sitter-ledger` による ledger / hledger に対応し、コードフェンスはブロック全体をパースする（複数行コメント・複数行文字列も正しく着色する）。文法・クエリは専用ワーカースレッドでオフスレッドコンパイルし、初回はプレーン表示から ready 後に再着色する。結果は単一の `(言語, 本文ハッシュ)` キャッシュ（上限512件）に保持し、capture 名は `SyntaxPalette` のトークンへ直接マップする（`CodeTheme` 変換層は持たない）。背景は `code-bg`。`fn` を `text-muted` にする旧モック規則は廃止し、キーワード・型・関数・文字列・数値・定数・コメント・変数・プロパティ・演算子/句読点・属性/マクロ等を色で区別する。プレビューは行範囲を `dyn_view` で描き、文法の ready に追従する。編集中のコードフェンスも `LineLook` で同じ色を使う。コードブロックのコピーアイコンは常時表示する。
 - タスクのチェックボックスは本文との間隔を 10px にした。入れ子リストのインデントはレベルごとに固定 33px とし、プロポーショナル本文フォントでも揃える。インデントガイドの x は親マーカーの5pxドット中心に合わせる（`anchor = indent_bytes - 1` を2バイト=1レベルとして `depth = anchor / 2`、`x = depth * 33 + 9`）。実線・破線の両ガイドを同じ列に載せ、行高全体をカバーして隣接行で連続させる（旧「スペース幅×インデントバイト列」の方式は廃止）。
 - 箇条書きガター・折りたたみ・タスクリスト・インデントガイドは、Android の規則を `crates/wiki-core/src/list_controls.rs` に移して Desktop と共有する（[記録](../../records/2026-12-22-folio-desktop-list-controls.md)）。非アクティブ行は箇条書きを 18px 枠内 5px ドット、タスクを 16px チェックボックス（完了は `accent` 面＋チェック＋本文取り消し線）で描き、カーソル行はソース記号を淡色のまま残す。チェックボックス／左ガターのシェブロンはクリックで編集・fold（1回の undo、キャレット保持）、`Ctrl+Enter` はキャレット行のタスク切替。隠れた行は高さ0に畳み、折りたたみ行末に控えめな「 …」を非編集ウィジェットで出す。`↑`/`↓` は隠れ行をスキップし、キャレットが隠れ行へ入ると展開する。ガイドは実線 2px・破線 3px on/6px off、本文行高 15px×1.75 から導出して隣接行で連続させる。fold 位置は編集でずれたとき `TextEdit(start/old_end/new_end)` で写像してから `retain_folds` する（折りたたみ行より上の編集に追従）。fold はタブごとの ViewState（`FolioTab` の Signal、Undo 対象外・永続化なし・タブ遷移でリセット）。Code/Table/Embed 内の行にはガター・ガイドを出さず、そのブロックを跨ぐ fold を拒否する。残制限: 折り返し行は最初の視覚行のみ、PageUp/PageDown は隠れ行をスキップしない、Code/Table/Embed を子に含む項目は fold 不可、埋め込み内エディタは fold なし、ガイド x は2バイト=1レベルの近似（タブ/スペース混在でずれ得る）、ヒットエリアはチェック 16px / シェブロン 18×22px、省略記号は非編集ウィジェット。
@@ -238,6 +238,22 @@
 - 本文の上に危険色を使わない短い通知を出し、競合した項目（本文・タイトル・タグ・別名）と2操作を置く。「読み直す」はサーバの写しで下書きを置き換える（競合時点より新しい版のときだけ）。「この端末の下書きで上書き」はサーバの現在の revision に対してこの端末の下書きを明示的に書く。
 - フィールド単位のマージや解決 UI は持たない。正となる解決はノードアプリの競合画面で行う（D-42・C-11）。Linux にはノードアプリの入口が無いため、Folio Desktop から競合画面へ誘導する導線は未実装。
 
+### 5.7 ページ内検索・置換（`Ctrl+F` / `Ctrl+H`）
+
+検索・置換は右上に固定せず、**左下のデイリーの少し右上**に浮かぶ2段のバーで行う（[components/find.elyx](../../../mockups/folio-desktop/components/find.elyx)、[screens/find.elyx](../../../mockups/folio-desktop/screens/find.elyx)）。
+
+- 開き方: `Ctrl+F` は検索欄、`Ctrl+H` は置換欄にフォーカスして開く。ホームタブでは開かない。`Esc` と `×` で閉じてエディタへフォーカスを戻す。モーダルにせず背面を暗くしない。
+- 位置: 左端 20px（デイリーボタンと同じ）、下端 60px。デイリーボタンは左 20px・下端 18px・高さ 30px なので、バーの下端（ウィンドウ下端から 60px）とボタンの上端（同じく 48px）の間に 12px 空き、重ならない。幅 460px。広い窓では本文カラム（800px 中央寄せ）の左余白側から左下寄りに浮く。狭い窓（720×900）でも 460px のまま収まり、本文カラムは 672px。これより狭い場合は左右 20px を残して幅をウィンドウ幅−40px にクランプし、上段の検索入力欄から縮める。
+- パネル: `elevated`、1px `hairline-strong`、角丸 10px、影は既存ポップアップと同じ、padding 8px、2段の間隔 6px。高さは内容に合わせ、エラー行が出ると上へ伸びる（下端位置は維持）。
+- 上段: 検索入力（左に検索アイコン、右端内側に件数を等幅 12px `text-muted`）、前へ／次へ（`↑`/`↓`）を1組のセグメントボタン、`Aa` と `.*` を1組のセグメントボタン、右端に枠なしの閉じる `×` を置く。Whole Word は置かない。件数は入力欄の右端内側に置き、操作ボタン群と分離する。`Enter`/`Shift+Enter` と `↑`/`↓` で移動する。
+- セグメント／ボタン: 前へ／次へと `Aa`・`.*` の各組、下段の 1件置換・一括置換は、`elevated` より一段明るい `surface-hover` 面＋1px `hairline-strong` 枠、角丸 6px、高さ 28px にする（上段の各セグメントは 26×26）。前へ／次へと `Aa`・`.*` はそれぞれ2つを1つの枠に収め、セグメントの間に 1px `hairline` の区切りを引く。`Aa` または `.*` の ON はそのセグメントだけ `accent-quiet` 面＋1px `accent` 枠＋`accent` 文字。OFF は透明な面＋`text-muted` 文字。閉じる `×` は枠なしアイコンで `text-muted` のまま。
+- 下段: 置換入力（プレースホルダ「置換」）、1件置換、一括置換。置換入力も上段と同じ枠・フォーカス表示を持つ。1件置換・一括置換は 64×28 / 68×28 の枠付きボタンにし、ラベルは `text`。
+- 入力欄: `bg` 面（パネルの `elevated` より暗い）、1px `hairline-strong`、角丸 6px、高さ 30px、左右 padding 8px、プレースホルダは `text-muted`、文字は 13px `text`。フォーカス時は枠を `accent` にし、その外側 2px を `accent` 30% のリングで囲む（wrapper の padding 2px を塗る）。置換欄のフォーカスも同じ。
+- 状態: ヒットあり（検索欄フォーカス）、開いた直後（検索欄は空で「検索」と caret）、0 件（件数 `0/0`、エラー行なし）、不正な正規表現（`.*` ON、検索欄の枠とリングを `danger`、下に短いエラー文「正規表現が正しくありません」）、置換欄フォーカス（検索欄は通常枠）、`Aa` ON（ヒットありのまま `Aa` を有効にした状態）。
+- 正規表現のエラー文は短い日本語1行にし、正規表現クレートの生のメッセージは出さない（現行実装は生のメッセージを danger 11px で出す。モックでは 12px の短い文）。
+- 一致が無いときは前へ／次へと置換ボタンを `opacity: 0.45` で淡色にし、有効時（`surface-hover` 面＋明るい文字）との差を見せる。トグルは OFF の通常表示のまま。
+- 本文の一致箇所は既存の `FIND_MATCH` / `FIND_ACTIVE` の面で示す（モックの状態バーでは入力欄の状態を主に見せる）。
+
 ## 6. ホーム（`Ctrl+T` の一時タブ）
 
 固定のホームタブを置かない。`Ctrl+T` で一時的に開き、ページを開くとそのタブごと上書きされる。
@@ -278,7 +294,7 @@
 
 - ホームと同じ**6列のカードグリッドを中央寄せ**にする。カードは `Summary.thumbnail` があれば画像プレースホルダのスロットを出す（実画像は未実装）。
 - **直リンクとバックリンクを区別せずフラットに並べる**（矢印も見出しも付けない）。相互リンクは1枚のカードに統合する。
-- **2-hop は経由元ごとに1行**とし、**1列目をタイトル専用のアンカーカード**にする。アンカーは抜粋も画像も出さず、タイトルをカード内の中央に置き、`colors.accent-quiet` の面と左端 3px の `colors.accent` ボーダー（カード自身の左ボーダー。角丸 12px でクリップ）で通常カードと区別する。アンカー自体もクリックで経由元へ移動できる（通常=現在タブ、Ctrl/Cmd=裏タブ、Shift=新ウィンドウ）。
+- **2-hop は経由元ごとに1行**とし、**1列目をタイトル専用のアンカーカード**にする。アンカーは抜粋も画像も出さず、タイトルをカード内の中央に置き、`colors.accent-quiet` の面だけで通常カードと区別する（左端の縦線装飾は持たない。角丸 12px でクリップ）。アンカー自体もクリックで経由元へ移動できる（通常=現在タブ、Ctrl/Cmd=裏タブ、Shift=新ウィンドウ）。左端の縦線なしで面の差が足りるかは [screens/link-details.elyx](../../../mockups/folio-desktop/screens/link-details.elyx) の `hopRowRestored` で確認する。
 - 子が6枚以上ある場合は**2行目以降へ折り返し、1列目は空ける**。
 - **重複を排除する**: 経由元として出したページは上段に出さず、上段に出したページは子に出さない。
 - **同一グループ内のカード間は縦横とも 16px**、由来の境界（直リンク・バックリンク群と 2-hop 群の間、経由元 via が異なる 2-hop 群同士の間）には **32px のグループ余白**を置く。見出しも不自然な空白も入れない。領域の下に 120px のボトムスペースを置く。
@@ -398,6 +414,8 @@
 elyx diagnostics                       # 全ファイルの検査
 elyx render mockups/folio-desktop/screens/editor.elyx --ref editor -o /tmp/editor.png
 elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tmp/editor-slate.png
+elyx render mockups/folio-desktop/screens/find.elyx --ref findWide -o /tmp/find-wide.png
+elyx render mockups/folio-desktop/screens/link-details.elyx --ref hopRowRestored -o /tmp/hop-row.png
 ```
 
 | ファイル | 内容 |
@@ -410,13 +428,16 @@ elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tm
 | `screens/home.elyx` | `Ctrl+T` の一時ホーム |
 | `screens/palette.elyx` | `Ctrl+K`（検索・空入力・完全一致あり／なし・設定・見出しジャンプ） |
 | `screens/calendar.elyx` | 日付オーバーレイのカレンダー |
-| `screens/links.elyx` | 本文下のリンク・2-hop 領域 |
+| `screens/links.elyx` | 本文下のリンク・2-hop 領域（アンカーは左縦線なしの `accent-quiet` 面） |
+| `screens/link-details.elyx` | 未作成リンクの破線下線4案と、左縦線なし `accent-quiet` の2-hop アンカー行 |
 | `screens/embed.elyx` | 埋め込みの各状態（Variant 1 改: 通常幅・狭い窓・フォーカス・メニュー・折りたたみ・深さ2/3/4・snippet・参照不可） |
 | `screens/attachments.elyx` | 添付（インライン・ブレイクアウト・拡大・ドロップ・未到着） |
 | `screens/interpreter.elyx` | Interpreter の結果・折りたたみ・メニュー・エラー・未接続 |
 | `screens/inspector.elyx` | `Ctrl+I` のポップアップ |
 | `screens/dialogs.elyx` | 同名リンクの選択・削除の確認 |
 | `screens/selection.elyx` | auto-surround の before/after |
+| `screens/find.elyx` | `Ctrl+F` の検索・置換バーの配置（広い窓 1440×900・狭い窓 720×900） |
+| `components/find.elyx` | 検索・置換バーの部品と6状態（開いた直後・ヒットあり・0件・正規表現エラー・置換欄フォーカス・Aa ON） |
 | `assets/icons/*.svg` | アイコン（`asset` の `fill` で着色する） |
 
 Mote HUD の左上アイコンと共通ポップオーバーの整合ドラフトは [mockups/mote-hud/status.elyx](../../../mockups/mote-hud/status.elyx)。
@@ -430,7 +451,7 @@ Mote HUD の左上アイコンと共通ポップオーバーの整合ドラフ�
 - カード間: `home.elyx` の行間を 16px、`links.elyx` はグループ内 16px・由来境界 32px。モックは固定高フレームのため、ボトム 120px はスクロール外として描画されない（実装側で確保）。
 - ブロック（`editor.elyx` / `embed.elyx` / `interpreter.elyx`）: コード・表・埋め込み・Interpreter の角丸 10px、未解決の非 Interpreter のみ 8px。ページ埋め込みと Interpreter は独立した下端線をやめ、本文コンテナ下端の 1px `hairline-strong` ボーダーへ統合（snippet は下端線なし）。
 - インデントガイド（`editor.elyx`）: 親マーカーの 5px ドット中心（x=37、2px 実線）に合わせた。
-- 2-hop アンカー（`links.elyx`）: 子ガイドをやめ、カード自身の左 3px `accent` ボーダー＋角丸 12px クリップにした。
+- 2-hop アンカー（`links.elyx`）: 子ガイドをやめ、カード自身の左 3px `accent` ボーダー＋角丸 12px クリップにした（2026-12-26 に左縦線を外し、`accent-quiet` の面のみへ変更。§12）。
 
 ### 2026-12-24 実UIフィードバック第2弾による変更・確認
 
@@ -486,6 +507,14 @@ Mote HUD の左上アイコンと共通ポップオーバーの整合ドラフ�
 - Mote HUD の左上アイコンのポップオーバーにも同じ詳細折りたたみ・エラーログコピー・選択可能な詳細を追加し、到達不能時のバッジを Folio と揃えた。
 - モック: `components/status.elyx` と `screens/status.elyx`、`mockups/mote-hud/status.elyx` を同期した。`components/status.elyx` に `badgeUnreachable` を追加し、詳細展開時のコピーボタンと生エラー本文を描く。
 - 検証: `cargo nextest run -p harmion-wiki-gui -p mote-hud --locked`、`cargo clippy -p harmion-wiki-gui -p mote-hud --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`elyx diagnostics`（0 errors / 0 warnings）、`perl scripts/check-doc-links.pl` が通ることを確認した。
+
+### 2026-12-26 ページ内検索・置換バーとリンク細部の確認モック
+
+- `Ctrl+F` の実装（2026-12-26、コミット d3ff742）は右上 460px のバーで、入力欄に枠とプレースホルダが無く、置換欄の視認性が課題だった。再配置と視認性改善の設計を [components/find.elyx](../../../mockups/folio-desktop/components/find.elyx) と [screens/find.elyx](../../../mockups/folio-desktop/screens/find.elyx) に起こした（§5.7）。バーは左下のデイリーの右上に置き、上下両方の入力欄に `bg` 面・1px 枠・フォーカスリング・プレースホルダを与える。実装は未着手。
+- 追記（同日）: 実機確認で「どれが押せるボタンか分かりづらい」との指摘を受け、件数を検索入力欄の右端内側へ移して操作ボタン群と分離した。前へ／次へと `Aa`・`.*` をそれぞれ1組のセグメントボタンにし、前へ／次へと下段の 1件置換・一括置換へ `surface-hover` の面＋1px `hairline-strong` 枠を与えた。`Aa` または `.*` の ON は `accent-quiet` 面＋`accent` 枠・文字、0 件時の移動・置換は `opacity: 0.45`。`Aa` ON の状態 `findBarCaseOn` を追加し、状態は6つになった。
+- 未作成リンクの下線: 実装は 1px・3px on / 6px off。`screens/link-details.elyx` に現状 `missingCurrent` と候補 `missingPitch`（2/3・`missing`）、`missingQuiet`（2/3・`text-faint`）、`missingDense`（2/2・`text-faint`）を比較表示した。太さは 1px のまま（現行レンダラの最小）で、推奨は候補Aの 2px on / 3px off・`missing`。採用案の確定後に正本の `selection.elyx` へ反映する。現時点の `selection.elyx` は現状の 3/6 に合わせてある。
+- 2-hop アンカー: 実装は左端の縦線を持たないが面が `surface` で通常カードと同じ。左端の縦線を付けず `accent-quiet` の面だけで区別する案を `screens/link-details.elyx` の `hopRowRestored` と `screens/links.elyx` に反映した（§8）。
+- 検証: `elyx diagnostics`（0 errors / 0 warnings）、`elyx render` で PNG を生成、`perl scripts/check-doc-links.pl`（broken 0）。Rust コードは変更していない。
 
 ## 13. 参照
 

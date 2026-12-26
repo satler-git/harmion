@@ -411,7 +411,7 @@ autoSurroundLink = frame {
             ignore-stack: .true,
             border: {
               color: colorTokens.colors.missing,
-              dash: [3px, 2px],
+              dash: [3px, 6px],
               sides: .bottom
             }
           }

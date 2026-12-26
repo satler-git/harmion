@@ -1,0 +1,584 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+
+// 未作成リンクの破線下線の比較。下線は文字の外側に 1px の枠線で描く。
+// 現行のレンダラは 1px 未満の太さを持たないため、太さは 1px のまま、
+// ピッチと色で線の主張を抑える候補を並べる。
+// いずれも本文 15px のリンク「レシート処理」「冪等性キー」に引く。
+missingCurrent = frame {
+  doc: "現状。1px、3px on / 6px off、missing。破線の間隔が広く、下線が粗く目立つ。",
+  left: 0px,
+  top: 0px,
+  width: 640px,
+  height: 110px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: colorTokens.colors.bg,
+  children: currentLine,
+
+  currentLine = frame {
+    height: 30px,
+    layout: {stack: {align-items: .center}},
+    children: [
+      currentHead1,
+      currentLink1,
+      currentTail1,
+      currentHead2,
+      currentLink2,
+      currentTail2
+    ],
+
+    currentHead1 = text {
+      fill: colorTokens.colors.text,
+      contents: "経費の精算は",
+      font-size: typeScale.typeScale.body
+    }
+
+    currentLink1 = frame {
+      height: 26px,
+      layout: {stack: {justify-content: .center}},
+      children: [currentLink1Text, currentLink1Rule],
+
+      currentLink1Text = text {
+        fill: colorTokens.colors.missing,
+        contents: "レシート処理",
+        font-size: typeScale.typeScale.body
+      }
+
+      currentLink1Rule = frame {
+        left: 0px,
+        top: 24px,
+        width: 100%,
+        height: 1px,
+        ignore-stack: .true,
+        border: {
+          color: colorTokens.colors.missing,
+          dash: [3px, 6px],
+          sides: .bottom
+        }
+      }
+    }
+
+    currentTail1 = text {
+      fill: colorTokens.colors.text,
+      contents: "にまとめる。",
+      font-size: typeScale.typeScale.body
+    }
+
+    currentHead2 = text {
+      fill: colorTokens.colors.text,
+      contents: "再送の設計は",
+      font-size: typeScale.typeScale.body
+    }
+
+    currentLink2 = frame {
+      height: 26px,
+      layout: {stack: {justify-content: .center}},
+      children: [currentLink2Text, currentLink2Rule],
+
+      currentLink2Text = text {
+        fill: colorTokens.colors.missing,
+        contents: "冪等性キー",
+        font-size: typeScale.typeScale.body
+      }
+
+      currentLink2Rule = frame {
+        left: 0px,
+        top: 24px,
+        width: 100%,
+        height: 1px,
+        ignore-stack: .true,
+        border: {
+          color: colorTokens.colors.missing,
+          dash: [3px, 6px],
+          sides: .bottom
+        }
+      }
+    }
+
+    currentTail2 = text {
+      fill: colorTokens.colors.text,
+      contents: "を参照。",
+      font-size: typeScale.typeScale.body
+    }
+  }
+}
+
+missingPitch = frame {
+  doc: "候補A。1px、2px on / 3px off、missing。ピッチを短くして破線を細かくし、色は本文に合わせたまま線の粗さだけを抑える。",
+  left: 0px,
+  top: 160px,
+  width: 640px,
+  height: 110px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: colorTokens.colors.bg,
+  children: pitchLine,
+
+  pitchLine = frame {
+    height: 30px,
+    layout: {stack: {align-items: .center}},
+    children: [
+      pitchHead1,
+      pitchLink1,
+      pitchTail1,
+      pitchHead2,
+      pitchLink2,
+      pitchTail2
+    ],
+
+    pitchHead1 = text {
+      fill: colorTokens.colors.text,
+      contents: "経費の精算は",
+      font-size: typeScale.typeScale.body
+    }
+
+    pitchLink1 = frame {
+      height: 26px,
+      layout: {stack: {justify-content: .center}},
+      children: [pitchLink1Text, pitchLink1Rule],
+
+      pitchLink1Text = text {
+        fill: colorTokens.colors.missing,
+        contents: "レシート処理",
+        font-size: typeScale.typeScale.body
+      }
+
+      pitchLink1Rule = frame {
+        left: 0px,
+        top: 24px,
+        width: 100%,
+        height: 1px,
+        ignore-stack: .true,
+        border: {
+          color: colorTokens.colors.missing,
+          dash: [2px, 3px],
+          sides: .bottom
+        }
+      }
+    }
+
+    pitchTail1 = text {
+      fill: colorTokens.colors.text,
+      contents: "にまとめる。",
+      font-size: typeScale.typeScale.body
+    }
+
+    pitchHead2 = text {
+      fill: colorTokens.colors.text,
+      contents: "再送の設計は",
+      font-size: typeScale.typeScale.body
+    }
+
+    pitchLink2 = frame {
+      height: 26px,
+      layout: {stack: {justify-content: .center}},
+      children: [pitchLink2Text, pitchLink2Rule],
+
+      pitchLink2Text = text {
+        fill: colorTokens.colors.missing,
+        contents: "冪等性キー",
+        font-size: typeScale.typeScale.body
+      }
+
+      pitchLink2Rule = frame {
+        left: 0px,
+        top: 24px,
+        width: 100%,
+        height: 1px,
+        ignore-stack: .true,
+        border: {
+          color: colorTokens.colors.missing,
+          dash: [2px, 3px],
+          sides: .bottom
+        }
+      }
+    }
+
+    pitchTail2 = text {
+      fill: colorTokens.colors.text,
+      contents: "を参照。",
+      font-size: typeScale.typeScale.body
+    }
+  }
+}
+
+missingQuiet = frame {
+  doc: "候補B。1px、2px on / 3px off、text-faint。ピッチを細かくしたうえで下線の色を一段落とし、本文の読みを邪魔しない。",
+  left: 0px,
+  top: 320px,
+  width: 640px,
+  height: 110px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: colorTokens.colors.bg,
+  children: quietLine,
+
+  quietLine = frame {
+    height: 30px,
+    layout: {stack: {align-items: .center}},
+    children: [
+      quietHead1,
+      quietLink1,
+      quietTail1,
+      quietHead2,
+      quietLink2,
+      quietTail2
+    ],
+
+    quietHead1 = text {
+      fill: colorTokens.colors.text,
+      contents: "経費の精算は",
+      font-size: typeScale.typeScale.body
+    }
+
+    quietLink1 = frame {
+      height: 26px,
+      layout: {stack: {justify-content: .center}},
+      children: [quietLink1Text, quietLink1Rule],
+
+      quietLink1Text = text {
+        fill: colorTokens.colors.missing,
+        contents: "レシート処理",
+        font-size: typeScale.typeScale.body
+      }
+
+      quietLink1Rule = frame {
+        left: 0px,
+        top: 24px,
+        width: 100%,
+        height: 1px,
+        ignore-stack: .true,
+        border: {
+          color: colorTokens.colors.text-faint,
+          dash: [2px, 3px],
+          sides: .bottom
+        }
+      }
+    }
+
+    quietTail1 = text {
+      fill: colorTokens.colors.text,
+      contents: "にまとめる。",
+      font-size: typeScale.typeScale.body
+    }
+
+    quietHead2 = text {
+      fill: colorTokens.colors.text,
+      contents: "再送の設計は",
+      font-size: typeScale.typeScale.body
+    }
+
+    quietLink2 = frame {
+      height: 26px,
+      layout: {stack: {justify-content: .center}},
+      children: [quietLink2Text, quietLink2Rule],
+
+      quietLink2Text = text {
+        fill: colorTokens.colors.missing,
+        contents: "冪等性キー",
+        font-size: typeScale.typeScale.body
+      }
+
+      quietLink2Rule = frame {
+        left: 0px,
+        top: 24px,
+        width: 100%,
+        height: 1px,
+        ignore-stack: .true,
+        border: {
+          color: colorTokens.colors.text-faint,
+          dash: [2px, 3px],
+          sides: .bottom
+        }
+      }
+    }
+
+    quietTail2 = text {
+      fill: colorTokens.colors.text,
+      contents: "を参照。",
+      font-size: typeScale.typeScale.body
+    }
+  }
+}
+
+missingDense = frame {
+  doc: "候補C。1px、2px on / 2px off、text-faint。間隔を詰めて点線に近づける。より控えめだが、下線の存在感は残る。",
+  left: 0px,
+  top: 480px,
+  width: 640px,
+  height: 110px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: colorTokens.colors.bg,
+  children: denseLine,
+
+  denseLine = frame {
+    height: 30px,
+    layout: {stack: {align-items: .center}},
+    children: [
+      denseHead1,
+      denseLink1,
+      denseTail1,
+      denseHead2,
+      denseLink2,
+      denseTail2
+    ],
+
+    denseHead1 = text {
+      fill: colorTokens.colors.text,
+      contents: "経費の精算は",
+      font-size: typeScale.typeScale.body
+    }
+
+    denseLink1 = frame {
+      height: 26px,
+      layout: {stack: {justify-content: .center}},
+      children: [denseLink1Text, denseLink1Rule],
+
+      denseLink1Text = text {
+        fill: colorTokens.colors.missing,
+        contents: "レシート処理",
+        font-size: typeScale.typeScale.body
+      }
+
+      denseLink1Rule = frame {
+        left: 0px,
+        top: 24px,
+        width: 100%,
+        height: 1px,
+        ignore-stack: .true,
+        border: {
+          color: colorTokens.colors.text-faint,
+          dash: [2px, 2px],
+          sides: .bottom
+        }
+      }
+    }
+
+    denseTail1 = text {
+      fill: colorTokens.colors.text,
+      contents: "にまとめる。",
+      font-size: typeScale.typeScale.body
+    }
+
+    denseHead2 = text {
+      fill: colorTokens.colors.text,
+      contents: "再送の設計は",
+      font-size: typeScale.typeScale.body
+    }
+
+    denseLink2 = frame {
+      height: 26px,
+      layout: {stack: {justify-content: .center}},
+      children: [denseLink2Text, denseLink2Rule],
+
+      denseLink2Text = text {
+        fill: colorTokens.colors.missing,
+        contents: "冪等性キー",
+        font-size: typeScale.typeScale.body
+      }
+
+      denseLink2Rule = frame {
+        left: 0px,
+        top: 24px,
+        width: 100%,
+        height: 1px,
+        ignore-stack: .true,
+        border: {
+          color: colorTokens.colors.text-faint,
+          dash: [2px, 2px],
+          sides: .bottom
+        }
+      }
+    }
+
+    denseTail2 = text {
+      fill: colorTokens.colors.text,
+      contents: "を参照。",
+      font-size: typeScale.typeScale.body
+    }
+  }
+}
+
+// 2-hop の1行。左端のアンカーは左端の縦線装飾を持たず、accent-quiet の面だけで
+// 通常カードと区別する。右の5枚は通常カード。1列目が経由元、2列目以降が子にあたる。
+hopRowRestored = frame {
+  doc: "2-hop の経由元を左端に置いた1行。左端のカードが経由元のアンカーで、左端の縦線装飾は付けず、accent-quiet の面だけで通常カードと区別する。タイトルだけを中央に置き、右の5枚は通常カード。",
+  left: 0px,
+  top: 640px,
+  width: 1440px,
+  height: 240px,
+  layout: {stack: {justify-content: .center, align-items: .center}},
+  fill: colorTokens.colors.bg,
+  children: hopCards,
+
+  hopCards = frame {
+    width: 1400px,
+    layout: {stack: {item-gap: 16px}},
+    children: [hopAnchor, hopChild1, hopChild2, hopChild3, hopChild4, hopChild5],
+
+    hopAnchor = frame {
+      width: 220px,
+      height: 176px,
+      layout: {
+        stack: {
+          direction: .column,
+          justify-content: .center,
+          align-items: .center
+        }
+      },
+      fill: colorTokens.colors.accent-quiet,
+      corner-radius: 12px,
+      overflow: .clip,
+      padding: [14px, 15px],
+      children: hopAnchorTitle,
+
+      hopAnchorTitle = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "固定費の見直し",
+        font-size: typeScale.typeScale.card-title,
+        font-style: "SemiBold",
+        line-height: 1.4,
+        align: .center
+      }
+    }
+
+    hopChild1 = frame {
+      width: 220px,
+      height: 176px,
+      layout: {stack: {direction: .column, item-gap: 6px}},
+      fill: colorTokens.colors.surface,
+      corner-radius: 12px,
+      overflow: .clip,
+      padding: 18px,
+      children: [hopChild1Title, hopChild1Body],
+
+      hopChild1Title = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "家賃の更新",
+        font-size: typeScale.typeScale.card-title,
+        font-style: "SemiBold",
+        line-height: 1.4
+      }
+
+      hopChild1Body = text {
+        width: 100%,
+        fill: colorTokens.colors.text-muted,
+        contents: "更新の時期と手数料を先に書き出す。契約書は更新の二か月前までに読み返す。",
+        font-size: typeScale.typeScale.card-excerpt,
+        line-height: 1.45
+      }
+    }
+
+    hopChild2 = frame {
+      width: 220px,
+      height: 176px,
+      layout: {stack: {direction: .column, item-gap: 6px}},
+      fill: colorTokens.colors.surface,
+      corner-radius: 12px,
+      overflow: .clip,
+      padding: 18px,
+      children: [hopChild2Title, hopChild2Body],
+
+      hopChild2Title = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "電気代の見直し",
+        font-size: typeScale.typeScale.card-title,
+        font-style: "SemiBold",
+        line-height: 1.4
+      }
+
+      hopChild2Body = text {
+        width: 100%,
+        fill: colorTokens.colors.text-muted,
+        contents: "契約アンペアと単価を確かめる。",
+        font-size: typeScale.typeScale.card-excerpt,
+        line-height: 1.45
+      }
+    }
+
+    hopChild3 = frame {
+      width: 220px,
+      height: 176px,
+      layout: {stack: {direction: .column, item-gap: 6px}},
+      fill: colorTokens.colors.surface,
+      corner-radius: 12px,
+      overflow: .clip,
+      padding: 18px,
+      children: [hopChild3Title, hopChild3Body],
+
+      hopChild3Title = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "水道代の見直し",
+        font-size: typeScale.typeScale.card-title,
+        font-style: "SemiBold",
+        line-height: 1.4
+      }
+
+      hopChild3Body = text {
+        width: 100%,
+        fill: colorTokens.colors.text-muted,
+        contents: "使用量を前年と比べる。",
+        font-size: typeScale.typeScale.card-excerpt,
+        line-height: 1.45
+      }
+    }
+
+    hopChild4 = frame {
+      width: 220px,
+      height: 176px,
+      layout: {stack: {direction: .column, item-gap: 6px}},
+      fill: colorTokens.colors.surface,
+      corner-radius: 12px,
+      overflow: .clip,
+      padding: 18px,
+      children: [hopChild4Title, hopChild4Body],
+
+      hopChild4Title = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "火災保険の更新",
+        font-size: typeScale.typeScale.card-title,
+        font-style: "SemiBold",
+        line-height: 1.4
+      }
+
+      hopChild4Body = text {
+        width: 100%,
+        fill: colorTokens.colors.text-muted,
+        contents: "補償の範囲と免責の額を前年と並べる。",
+        font-size: typeScale.typeScale.card-excerpt,
+        line-height: 1.45
+      }
+    }
+
+    hopChild5 = frame {
+      width: 220px,
+      height: 176px,
+      layout: {stack: {direction: .column, item-gap: 6px}},
+      fill: colorTokens.colors.surface,
+      corner-radius: 12px,
+      overflow: .clip,
+      padding: 18px,
+      children: [hopChild5Title, hopChild5Body],
+
+      hopChild5Title = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "生命保険の切り替え",
+        font-size: typeScale.typeScale.card-title,
+        font-style: "SemiBold",
+        line-height: 1.4
+      }
+
+      hopChild5Body = text {
+        width: 100%,
+        fill: colorTokens.colors.text-muted,
+        contents: "掛け金と期間を並べて比べる。",
+        font-size: typeScale.typeScale.card-excerpt,
+        line-height: 1.45
+      }
+    }
+  }
+}

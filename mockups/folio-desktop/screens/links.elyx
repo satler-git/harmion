@@ -516,18 +516,13 @@ links = frame {
             ],
 
             // 経由元。本文もサムネイルも持たず、タイトルだけを見せる。
-            // 面を accent-quiet にし、カード自身の左に accent の3pxボーダーを引いて通常カードと区別する。
+            // 左端の縦線は付けず、accent-quiet の面だけで通常カードと区別する。
             viaFixedCosts = frame {
-              doc: "2-hop の経由元「固定費の見直し」。本文と相互にリンクしているが1枚だけ出す。このカードをクリックすると固定費の見直しを開く。本文もサムネイルも持たず、薄い面と左端のアクセントボーダーだけで通常カードと区別する。",
+              doc: "2-hop の経由元「固定費の見直し」。本文と相互にリンクしているが1枚だけ出す。このカードをクリックすると固定費の見直しを開く。本文もサムネイルも持たず、左端の縦線は置かず accent-quiet の面だけで通常カードと区別する。",
               width: 220px,
               height: 176px,
               layout: {stack: {}},
               fill: colorTokens.colors.accent-quiet,
-              border: {
-                color: colorTokens.colors.accent,
-                width: 3px,
-                sides: .left
-              },
               corner-radius: 12px,
               overflow: .clip,
               children: viaFixedCostsBody,
@@ -814,16 +809,11 @@ links = frame {
 
             // 経由元。1行目と同じタイトル専用のアンカーカード。
             viaGoals2026 = frame {
-              doc: "2-hop の経由元「2026年の目標」。本文と相互にリンクしているが1枚だけ出す。このカードをクリックすると2026年の目標を開く。本文もサムネイルも持たず、薄い面と左端のアクセントボーダーだけで通常カードと区別する。",
+              doc: "2-hop の経由元「2026年の目標」。本文と相互にリンクしているが1枚だけ出す。このカードをクリックすると2026年の目標を開く。本文もサムネイルも持たず、左端の縦線は置かず accent-quiet の面だけで通常カードと区別する。",
               width: 220px,
               height: 176px,
               layout: {stack: {}},
               fill: colorTokens.colors.accent-quiet,
-              border: {
-                color: colorTokens.colors.accent,
-                width: 3px,
-                sides: .left
-              },
               corner-radius: 12px,
               overflow: .clip,
               children: viaGoals2026Body,
@@ -1290,14 +1280,13 @@ linksOverflow = frame {
             cardLifeInsurance
           ],
 
-          // 経由元。タイトルだけをカードの中央に置く。面は accent-quiet、カード自身の左が accent の3pxボーダー。
+          // 経由元。タイトルだけをカードの中央に置く。左端の縦線は置かず、面は accent-quiet。
           viaFixedCosts = frame {
             doc: "2-hop の経由元。子が6枚以上あるのでこの行はアンカー1枚と子5枚で埋まり、残りは次の行へ回る。",
             width: 220px,
             height: 176px,
             layout: {stack: {}},
             fill: colorTokens.colors.accent-quiet,
-            border: {color: colorTokens.colors.accent, width: 3px, sides: .left},
             corner-radius: 12px,
             overflow: .clip,
             children: viaFixedCostsBody,
