@@ -396,49 +396,45 @@ struct ProviderLoop {
 impl ProviderLoop {
     async fn run(mut self) {
         let mut failures = 0u32;
+        let mut rejected = None;
         loop {
             if *self.stop.borrow() {
                 return;
             }
-            if self.credentials.needs_refresh(auth::now_seconds())
-                && let Err(message) = self.refresh().await
-            {
-                eprintln!("provider: {message}");
-            }
-            let access = match self.credentials.access_bytes() {
-                Ok(access) => access,
-                Err(message) => {
-                    eprintln!("provider: {message}");
-                    return;
-                }
-            };
-            match ProviderClient::connect(self.info.clone(), access, self.provider_id).await {
-                Ok(mut client) => {
-                    failures = 0;
-                    eprintln!("provider: attached");
-                    let mut stop = self.stop.clone();
-                    // `serve` blocks on the node; a stop request must interrupt it
-                    // so the node sees the Provider close instead of a dropped peer.
-                    tokio::select! {
-                        result = self.serve(&mut client) => {
-                            if let Err(error) = result {
-                                eprintln!("provider: connection ended: {error}");
+            match self.prepare(rejected).await {
+                Ok(access) => {
+                    rejected = None;
+                    match ProviderClient::connect(self.info.clone(), access, self.provider_id).await
+                    {
+                        Ok(mut client) => {
+                            failures = 0;
+                            eprintln!("provider: attached");
+                            let mut stop = self.stop.clone();
+                            // `serve` blocks on the node; a stop request must interrupt it
+                            // so the node sees the Provider close instead of a dropped peer.
+                            tokio::select! {
+                                result = self.serve(&mut client) => {
+                                    if let Err(error) = result {
+                                        eprintln!("provider: connection ended: {error}");
+                                    }
+                                }
+                                _ = stop.changed() => {}
+                            }
+                            let _ = client.close().await;
+                            if *stop.borrow() {
+                                return;
                             }
                         }
-                        _ = stop.changed() => {}
-                    }
-                    let _ = client.close().await;
-                    if *stop.borrow() {
-                        return;
+                        Err(error) => {
+                            eprintln!("provider: attach failed: {error}");
+                            if error.is_status(401) {
+                                rejected = Some(access);
+                            }
+                        }
                     }
                 }
-                Err(error) => {
-                    eprintln!("provider: attach failed: {error}");
-                    if error.is_status(401)
-                        && let Err(message) = self.refresh().await
-                    {
-                        eprintln!("provider: {message}");
-                    }
+                Err(message) => {
+                    eprintln!("provider: {message}");
                 }
             }
             let delay = reconnect_delay(failures);
@@ -491,23 +487,42 @@ impl ProviderLoop {
         }
     }
 
-    /// Refresh and persist a rotated token pair before the next attach. The
-    /// stored credentials are only replaced after the new pair is on disk.
-    async fn refresh(&mut self) -> Result<(), String> {
+    /// Reload the credentials from disk under the shared refresh gate and
+    /// return a usable access token. A consumed refresh token must never be
+    /// presented again: the node would revoke the whole token family. `rejected`
+    /// is the access token the node just refused with 401; if another component
+    /// already rotated it, adopt the on-disk credentials without refreshing
+    /// again.
+    async fn prepare(&mut self, rejected: Option<[u8; 32]>) -> Result<[u8; 32], String> {
+        let _guard = auth::refresh_gate().await;
+        let mut credentials = Credentials::load(&self.dir)?;
+        if let Some(rejected) = rejected
+            && credentials.access_bytes().ok() != Some(rejected)
+        {
+            return self.adopt(credentials);
+        }
+        let forced = rejected.is_some();
+        if !forced && !credentials.needs_refresh(auth::now_seconds()) {
+            return self.adopt(credentials);
+        }
         let info = auth::connection_info(&self.dir)?;
         let client = harmion_client::Client::anonymous(info)
             .map_err(|error| format!("cannot open the node token endpoint: {error}"))?;
         let tokens = client
-            .token_refresh(&self.credentials.client_id, &self.credentials.refresh_token)
+            .token_refresh(&credentials.client_id, &credentials.refresh_token)
             .await
             .map_err(|error| auth::refresh_failure_message(&self.dir, &error))?;
-        let mut updated = self.credentials.clone();
-        updated.apply_refresh(tokens, auth::now_seconds());
-        updated
+        credentials.apply_refresh(tokens, auth::now_seconds());
+        credentials
             .save(&self.dir)
             .map_err(|message| format!("refreshed credentials could not be saved: {message}"))?;
-        self.credentials = updated;
-        Ok(())
+        self.adopt(credentials)
+    }
+
+    fn adopt(&mut self, credentials: Credentials) -> Result<[u8; 32], String> {
+        let access = credentials.access_bytes()?;
+        self.credentials = credentials;
+        Ok(access)
     }
 }
 
@@ -688,5 +703,81 @@ mod tests {
             reconnect_delay(u32::MAX),
             Duration::from_millis(MAX_RECONNECT_MILLIS)
         );
+    }
+
+    #[test]
+    fn provider_reloads_credentials_rotated_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "harmion-wiki-provider-refresh-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let token = |byte: u8| format!("{byte:02x}").repeat(32);
+        let stale = Credentials {
+            version: 1,
+            client_id: token(0xaa),
+            access_token: token(0x01),
+            refresh_token: token(0x02),
+            expires_at: auth::now_seconds() + 3600,
+            scope: "read:kind:d2lraQ".to_owned(),
+            provider_id: None,
+            providers: Vec::new(),
+        };
+        let fresh = Credentials {
+            access_token: token(0x11),
+            refresh_token: token(0x12),
+            ..stale.clone()
+        };
+        fresh.save(&dir).unwrap();
+
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let mut provider = ProviderLoop {
+            dir: dir.clone(),
+            info: ConnectionInfo {
+                version: 1,
+                cluster_id: "00".repeat(32),
+                node_id: "00".repeat(32),
+                socket: Some("/nonexistent/harmion.sock".to_owned()),
+                endpoint: None,
+                certificate: None,
+            },
+            provider_id: ProviderId([0x22; 32]),
+            credentials: stale,
+            state: Arc::new(Mutex::new(State::load(None).unwrap())),
+            stop: stop_rx,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // The stale in-memory credentials are replaced from disk without any
+        // token endpoint call; the fresh access token is not near expiry.
+        let access = runtime.block_on(provider.prepare(None)).unwrap();
+        assert_eq!(access, fresh.access_bytes().unwrap());
+        assert_eq!(provider.credentials, fresh);
+
+        // A rejected access token that another component already rotated is
+        // adopted from disk without presenting the refresh token again.
+        let rejected = Credentials {
+            access_token: token(0x01),
+            ..fresh.clone()
+        };
+        provider.credentials = rejected.clone();
+        let access = runtime
+            .block_on(provider.prepare(rejected.access_bytes().ok()))
+            .unwrap();
+        assert_eq!(access, fresh.access_bytes().unwrap());
+
+        let _ = stop;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

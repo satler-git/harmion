@@ -10,6 +10,7 @@ use std::{
     collections::BTreeSet,
     fmt,
     path::Path,
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -18,6 +19,7 @@ use harmion_client::protocol::interpreter::ProviderId;
 use harmion_client::protocol::{self, ConnectionInfo, FilterSpec};
 use harmion_client::{Error as ClientError, OAuthTokens, ProtectedDir};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, MutexGuard};
 
 pub const CREDENTIALS_FILE: &str = "credentials.json";
 pub const CONNECTION_FILE: &str = "connection.json";
@@ -25,6 +27,20 @@ const CREDENTIALS_VERSION: u32 = 1;
 const MAX_CREDENTIALS_BYTES: usize = 64 * 1024;
 /// Refresh shortly before the node would reject the access token.
 pub const REFRESH_SKEW_SECONDS: i64 = 60;
+
+/// Serializes refresh-token rotations inside this process. The node rotates the
+/// refresh token on every use and treats a consumed token presented after the
+/// replay grace window as theft, revoking the whole token family. Every
+/// component that may refresh (the node adapter, the subscription pump and the
+/// provider attach loops) must reload the credentials from disk and refresh
+/// while holding this gate.
+static REFRESH_GATE: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Acquire the in-process refresh gate. Sync callers (`NodeAdapter`) run this
+/// future on their own runtime; async callers await it directly.
+pub(crate) async fn refresh_gate() -> MutexGuard<'static, ()> {
+    REFRESH_GATE.get_or_init(|| Mutex::new(())).lock().await
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

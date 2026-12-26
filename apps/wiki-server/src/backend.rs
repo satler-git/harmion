@@ -18,7 +18,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 use harmion_client::protocol::{
     Command, ConnectionInfo, EditToken, RequestId, SaveRequest,
@@ -139,10 +138,6 @@ pub struct NodeAdapter {
     client: Client,
     runtime: std::sync::Arc<tokio::runtime::Runtime>,
 }
-
-/// The token refresh rotates the refresh token, so two adapters (save and the
-/// independent subscription pump) must not refresh concurrently.
-static REFRESH_GATE: OnceLock<Mutex<()>> = OnceLock::new();
 
 impl NodeAdapter {
     /// Load credentials, refresh them if they are at or near expiry, and build
@@ -840,8 +835,7 @@ impl NodeAdapter {
     /// The refresh token changes on every successful use, so a failure to write
     /// the new credentials is fatal for this process.
     fn refresh_credentials(&mut self) -> RpcResult<()> {
-        let gate = REFRESH_GATE.get_or_init(|| Mutex::new(()));
-        let _guard = gate.lock().expect("refresh gate");
+        let _guard = self.runtime.block_on(auth::refresh_gate());
         // Another adapter may already have rotated the pair. Re-read before
         // consuming the refresh token, and use the fresh access token directly
         // when it is still valid.
