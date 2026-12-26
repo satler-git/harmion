@@ -17,7 +17,7 @@
 | D-56 | 埋め込みの下端は**1px の閉じ線**（空帯を作らない）。折りたたみは上キャップ左端のトグルに一本化。ラベルは snippet の形式・言語のみ。**深さ上限は警告をやめ、通常のリンクへフォールバック**する |
 | D-57 | 添付画像は本文に**インライン**（幅広はブレイクアウト、クリックで全画面拡大、挿入は `Ctrl+V` とドラッグ＆ドロップ）。Interpreter の結果は埋め込みと同系統の静かな枠とし、**エラーも強調しない** |
 | D-58 | 書式は**ツールバーを持たず auto-surround**（選択中に `*` `` ` `` `[` を入力すると記号で囲む）。同名リンクの候補はページ名を出さず、**作成が古い順**（同時刻は Content ID 昇順）に並べる |
-| D-59 | 配色は **OKLCH ベースの低彩度ダーク**（UI 17 トークン＋状態用の `warning`、独立したコード用 `SyntaxPalette` 18 トークン、本文と主要 UI・コードは AA 4.5:1 以上）。フォントは本文が IBM Plex Sans JP、コードが Monaspace Argon |
+| D-59 | 配色は **OKLCH ベースの低彩度ダーク**（UI 18 トークン＋状態用の `warning`、独立したコード用 `SyntaxPalette` 18 トークン、本文と主要 UI・コードは AA 4.5:1 以上）。フォントは本文が IBM Plex Sans JP、コードが Monaspace Argon |
 | D-60 | アクセシビリティ（AT-SPI ブリッジ）は当面対象外。`wiki/workspace`（要件 §16 の Q18）は採らない |
 
 実装メモ（2026-12-24、旧シェル削除）: `wiki-gui` はフラグなしで Folio シェルを起動する。旧シェル選択用の互換フラグは 2026-12-24 に削除した。旧シェル専用モジュール（`runtime` / `shell` / `workspace_view` / `sidebar` / `inspector` / `palette` / `shelf` / `outline` / `overlays` / `toolbar` / `state_ops` / `markdown` / `markdown_render` / `text`）と旧シェル用ヘルパー・旧アイコン・`app_theme()`・`display()` を削除した。外部 Neovim 連携の `neovide.rs`、LSP、`apps/wiki/nvim` は維持する。`apps/wiki-gui/src/syntax.rs` で直接 `tree-sitter` を使う単一のハイライトパイプライン（`SyntaxPalette`、各言語の grammar クレート、`tree-sitter-ledger`、`tree-sitter-nix`）を実装し、旧 `highlight.rs` は削除した。`anti-webui` の `code` フィーチャーは使わない。
@@ -38,7 +38,7 @@
 - AT-SPI ブリッジが無い（D-60 で当面対象外）。
 - 見出しアンカーが private。目次や見出し連動は自前で分割する。
 - メディアクエリと Grid レイアウトが無い（幅の分岐は `on_resized` と signal、格子は flex の入れ子で組む）。
-- フレームワークはテーマの一括トークンを持たない。アプリ側の [folio_theme.rs](../../../apps/wiki-gui/src/folio_theme.rs) が UI 17 トークンと `Theme` の対応を持つ（D-59）。コード用は `syntax.rs` の独立した `SyntaxPalette` 18 トークン。
+- フレームワークはテーマの一括トークンを持たない。アプリ側の [folio_theme.rs](../../../apps/wiki-gui/src/folio_theme.rs) が UI 18 トークンと `Theme` の対応を持つ（D-59）。コード用は `syntax.rs` の独立した `SyntaxPalette` 18 トークン。
 
 ## 3. ウィンドウとタブ
 
@@ -246,12 +246,14 @@
 - 位置: 左端 20px（デイリーボタンと同じ）、下端 60px。デイリーボタンは左 20px・下端 18px・高さ 30px なので、バーの下端（ウィンドウ下端から 60px）とボタンの上端（同じく 48px）の間に 12px 空き、重ならない。幅 460px。広い窓では本文カラム（800px 中央寄せ）の左余白側から左下寄りに浮く。狭い窓（720×900）でも 460px のまま収まり、本文カラムは 672px。これより狭い場合は左右 20px を残して幅をウィンドウ幅−40px にクランプし、上段の検索入力欄から縮める。
 - パネル: `elevated`、1px `hairline-strong`、角丸 10px、影は既存ポップアップと同じ、padding 8px、2段の間隔 6px。高さは内容に合わせ、エラー行が出ると上へ伸びる（下端位置は維持）。
 - 上段: 検索入力（左に検索アイコン、右端内側に件数を等幅 12px `text-muted`）、前へ／次へ（`↑`/`↓`）を1組のセグメントボタン、`Aa` と `.*` を1組のセグメントボタン、右端に枠なしの閉じる `×` を置く。Whole Word は置かない。件数は入力欄の右端内側に置き、操作ボタン群と分離する。`Enter`/`Shift+Enter` と `↑`/`↓` で移動する。
-- セグメント／ボタン: 前へ／次へと `Aa`・`.*` の各組、下段の 1件置換・一括置換は、`elevated` より一段明るい `surface-hover` 面＋1px `hairline-strong` 枠、角丸 6px、高さ 28px にする（上段の各セグメントは 26×26）。前へ／次へと `Aa`・`.*` はそれぞれ2つを1つの枠に収め、セグメントの間に 1px `hairline` の区切りを引く。`Aa` または `.*` の ON はそのセグメントだけ `accent-quiet` 面＋1px `accent` 枠＋`accent` 文字。OFF は透明な面＋`text-muted` 文字。閉じる `×` は枠なしアイコンで `text-muted` のまま。
+- セグメント／ボタン: 前へ／次へと `Aa`・`.*` の各組、下段の 1件置換・一括置換は、`elevated` より一段明るい `surface-hover` 面＋1px `control-border` 枠、角丸 6px、高さ 28px にする（上段の各セグメントは 26×26）。前へ／次へと `Aa`・`.*` はそれぞれ2つを1つの枠に収め、セグメントの間に 1px `control-border` の区切りを引く。`control-border` は `hairline-strong` より一段明るく、バー地色に沈まない。`Aa` または `.*` の ON はそのセグメントだけ `accent-quiet` 面＋1px `accent` 枠＋`accent` 文字。OFF は透明な面＋`text-muted` 文字。閉じる `×` は枠なしアイコンで `text-muted` のまま。
 - 下段: 置換入力（プレースホルダ「置換」）、1件置換、一括置換。置換入力も上段と同じ枠・フォーカス表示を持つ。1件置換・一括置換は 64×28 / 68×28 の枠付きボタンにし、ラベルは `text`。
-- 入力欄: `bg` 面（パネルの `elevated` より暗い）、1px `hairline-strong`、角丸 6px、高さ 30px、左右 padding 8px、プレースホルダは `text-muted`、文字は 13px `text`。フォーカス時は枠を `accent` にし、その外側 2px を `accent` 30% のリングで囲む（wrapper の padding 2px を塗る）。置換欄のフォーカスも同じ。
+- 入力欄: `bg` 面（パネルの `elevated` より暗い）、1px `control-border`、角丸 6px、高さ 30px、左右 padding 8px、プレースホルダは `text-muted`、文字は 13px `text`。フォーカス時は枠を `accent` にし、その外側 2px を `accent` 30% のリングで囲む（wrapper の padding 2px を塗る）。置換欄のフォーカスも同じ。不正な正規表現では検索欄の枠とリングを `danger` にする。
 - 状態: ヒットあり（検索欄フォーカス）、開いた直後（検索欄は空で「検索」と caret）、0 件（件数 `0/0`、エラー行なし）、不正な正規表現（`.*` ON、検索欄の枠とリングを `danger`、下に短いエラー文「正規表現が正しくありません」）、置換欄フォーカス（検索欄は通常枠）、`Aa` ON（ヒットありのまま `Aa` を有効にした状態）。
 - 正規表現のエラー文は短い日本語1行にし、正規表現クレートの生のメッセージは出さない（現行実装は生のメッセージを danger 11px で出す。モックでは 12px の短い文）。
 - 一致が無いときは前へ／次へと置換ボタンを `opacity: 0.45` で淡色にし、有効時（`surface-hover` 面＋明るい文字）との差を見せる。トグルは OFF の通常表示のまま。
+- フォーカス: 前へ／次へ・`Aa`・`.*`・1件置換・一括置換をクリックしたあとは、直前にフォーカスしていた検索欄・置換欄・エディタへフォーカスを戻す（バーを開いた直後は `Ctrl+F` なら検索欄、`Ctrl+H` なら置換欄）。クリックでフォーカスがシェルの root に落ち、直後の打鍵・`Ctrl+Z`・`j`/`k` スクロールが誤動作する状態を作らない。
+- タブと IME: タブを切り替えるとバーを閉じ、ホームタブでは表示しない（ホームから戻っても開き直さない）。検索／置換入力の IME 変換中は `Enter`・`Esc`・矢印キーをバー操作に使わない。
 - 本文の一致箇所は既存の `FIND_MATCH` / `FIND_ACTIVE` の面で示す（モックの状態バーでは入力欄の状態を主に見せる）。
 
 ## 6. ホーム（`Ctrl+T` の一時タブ）
@@ -332,6 +334,7 @@
 | `selection` | `oklch(34% 0.040 282)` | `#34354C` | テキスト選択の面 |
 | `hairline` | `oklch(27% 0.010 282)` | `#25262B` | 区切り線 |
 | `hairline-strong` | `oklch(32% 0.013 282)` | `#323239` | インデントガイド・閉じ線 |
+| `control-border` | `oklch(50% 0.012 282)` | `#62636A` | 検索バーのボタン外枠・セグメント仕切り・非フォーカス入力枠（`hairline-strong` より一段明るく、バー地色に沈まない） |
 | `text` | `oklch(90% 0.006 282)` | `#DDDDE2` | タイトル・本文 |
 | `text-muted` | `oklch(70% 0.010 282)` | `#9D9EA5` | 抜粋・補足 |
 | `text-faint` | `oklch(55% 0.009 282)` | `#707177` | 構文記号・控えめなアイコン |
@@ -510,11 +513,20 @@ Mote HUD の左上アイコンと共通ポップオーバーの整合ドラフ�
 
 ### 2026-12-26 ページ内検索・置換バーとリンク細部の確認モック
 
-- `Ctrl+F` の実装（2026-12-26、コミット d3ff742）は右上 460px のバーで、入力欄に枠とプレースホルダが無く、置換欄の視認性が課題だった。再配置と視認性改善の設計を [components/find.elyx](../../../mockups/folio-desktop/components/find.elyx) と [screens/find.elyx](../../../mockups/folio-desktop/screens/find.elyx) に起こした（§5.7）。バーは左下のデイリーの右上に置き、上下両方の入力欄に `bg` 面・1px 枠・フォーカスリング・プレースホルダを与える。実装は未着手。
-- 追記（同日）: 実機確認で「どれが押せるボタンか分かりづらい」との指摘を受け、件数を検索入力欄の右端内側へ移して操作ボタン群と分離した。前へ／次へと `Aa`・`.*` をそれぞれ1組のセグメントボタンにし、前へ／次へと下段の 1件置換・一括置換へ `surface-hover` の面＋1px `hairline-strong` 枠を与えた。`Aa` または `.*` の ON は `accent-quiet` 面＋`accent` 枠・文字、0 件時の移動・置換は `opacity: 0.45`。`Aa` ON の状態 `findBarCaseOn` を追加し、状態は6つになった。
+- `Ctrl+F` の実装（2026-12-26、コミット d3ff742）は右上 460px のバーで、入力欄に枠とプレースホルダが無く、置換欄の視認性が課題だった。再配置と視認性改善の設計を [components/find.elyx](../../../mockups/folio-desktop/components/find.elyx) と [screens/find.elyx](../../../mockups/folio-desktop/screens/find.elyx) に起こした（§5.7）。バーは左下のデイリーの右上に置き、上下両方の入力欄に `bg` 面・1px 枠・フォーカスリング・プレースホルダを与える。同日に実装した（下記）。
+- 追記（同日）: 実機確認で「どれが押せるボタンか分かりづらい」との指摘を受け、件数を検索入力欄の右端内側へ移して操作ボタン群と分離した。前へ／次へと `Aa`・`.*` をそれぞれ1組のセグメントボタンにし、前へ／次へと下段の 1件置換・一括置換へ `surface-hover` の面＋1px `control-border` 枠を与えた。`Aa` または `.*` の ON は `accent-quiet` 面＋`accent` 枠・文字、0 件時の移動・置換は `opacity: 0.45`。`Aa` ON の状態 `findBarCaseOn` を追加し、状態は6つになった。
 - 未作成リンクの下線: 実装は 1px・3px on / 6px off。`screens/link-details.elyx` に現状 `missingCurrent` と候補 `missingPitch`（2/3・`missing`）、`missingQuiet`（2/3・`text-faint`）、`missingDense`（2/2・`text-faint`）を比較表示した。太さは 1px のまま（現行レンダラの最小）で、推奨は候補Aの 2px on / 3px off・`missing`。採用案の確定後に正本の `selection.elyx` へ反映する。現時点の `selection.elyx` は現状の 3/6 に合わせてある。
 - 2-hop アンカー: 実装は左端の縦線を持たないが面が `surface` で通常カードと同じ。左端の縦線を付けず `accent-quiet` の面だけで区別する案を `screens/link-details.elyx` の `hopRowRestored` と `screens/links.elyx` に反映した（§8）。
-- 検証: `elyx diagnostics`（0 errors / 0 warnings）、`elyx render` で PNG を生成、`perl scripts/check-doc-links.pl`（broken 0）。Rust コードは変更していない。
+- モック作成時点の検証: `elyx diagnostics`（0 errors / 0 warnings）、`elyx render` で PNG を生成、`perl scripts/check-doc-links.pl`（broken 0）。この時点では Rust コードは変更していない。
+
+### 2026-12-26 ページ内検索・置換バーの実装と監査残件の修正
+
+- 検索・置換バーを確定モックへ反映した。左下（left 20 / bottom 60、幅 460、狭い窓は窓幅−40 でクランプ）の2段パネル、検索入力欄の右端内側の件数、前へ／次へと `Aa`・`.*` のセグメント、1件置換・一括置換ボタン、0件時の淡色、`Aa` ON の `accent-quiet`、短い正規表現エラー文「正規表現が正しくありません」、IME 変換中の `Enter`・`Esc`・矢印ガードを実装した。
+- 配色: `control-border` を追加（`#62636A`、slate は `#5F646A`）し、ボタン外枠・セグメント内仕切り・非フォーカス入力枠へ適用した。[components/find.elyx](../../../mockups/folio-desktop/components/find.elyx) と `tokens/colors.elyx` / `tokens/colors-slate.elyx`、design.md §5.7・§10.1 を同期し、UI トークンは 18 になった。
+- 状態: [folio.rs](../../../apps/wiki-gui/src/folio.rs) の `FindState` に検索・置換・トグル・インデックス・エラーと一致一覧を集約し、一致一覧は `FindHighlights` に一本化した。タブ切替とホーム遷移ではバー・一致・ハイライトを閉じる。
+- 監査: M8 は検索バーの操作後に直前の検索欄・置換欄・エディタへフォーカスを戻す。M9 は入力の IME 変換中に `Enter`・`Esc`・矢印でバー操作しない。L5 はタブ・ホーム切替の整合。M3 は [source.rs](../../../apps/wiki-gui/src/source.rs) で JSON-RPC の `data.transient` を読み、502 の恒久失敗を `Rejected`、503/429 の一時失敗を `Unavailable` に分類する（provider_call と保存失敗も同じ判定）。
+- 回帰テスト: `find_controls_keep_focus_and_undo_working`、`replace_buttons_keep_focus_in_the_replace_field`、`find_and_replace_inputs_ignore_preedit_keys`、`switching_tabs_and_home_hides_the_find_bar`、`find_bar_sits_above_the_daily_button_and_fits_narrow_windows`、`attachment_failures_respect_the_servers_transient_flag`、`provider_calls_distinguish_permanent_and_transient_rpc_errors` を追加・更新した。
+- 検証: `cargo nextest run -p harmion-wiki-core -p harmion-wiki-server -p harmion-wiki-gui -p harmion-wiki-lsp --locked --no-fail-fast`（814 passed / 1 skipped）、`cargo clippy` 同4クレート `--all-targets -- -D warnings`、`cargo fmt --all -- --check`、`elyx diagnostics`（0 errors / 0 warnings）、`perl scripts/check-doc-links.pl`（broken 0）。
 
 ## 13. 参照
 

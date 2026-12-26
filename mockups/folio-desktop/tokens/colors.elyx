@@ -26,6 +26,7 @@ export colors = tokens {
   // --- 区切り ---
   hairline: oklch(27%, 0.010, 282deg), // #25262B 区切り線（最小限）
   hairline-strong: oklch(32%, 0.013, 282deg), // #323239 インデントガイド・閉じ線
+  control-border: oklch(50%, 0.012, 282deg), // #62636A 検索バーのボタン外枠・仕切り・非フォーカス入力枠
 
   // --- 文字 ---
   text: oklch(90%, 0.006, 282deg), // #DDDDE2 タイトル・本文・太字

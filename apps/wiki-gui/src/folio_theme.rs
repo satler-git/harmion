@@ -20,6 +20,10 @@ pub(crate) const SURFACE_HOVER: Color = Color::from_rgb(0x282934);
 pub(crate) const SELECTION: Color = Color::from_rgb(0x34354c);
 pub(crate) const HAIRLINE: Color = Color::from_rgb(0x25262b);
 pub(crate) const HAIRLINE_STRONG: Color = Color::from_rgb(0x323239);
+/// Finder control edges (button outlines, segment dividers and unfocused
+/// fields). One step brighter than `HAIRLINE_STRONG` so they stay visible on
+/// the `ELEVATED` bar and `BG` fields instead of sinking into them.
+pub(crate) const CONTROL_BORDER: Color = Color::from_rgb(0x62636a);
 pub(crate) const TEXT: Color = Color::from_rgb(0xdddde2);
 pub(crate) const TEXT_MUTED: Color = Color::from_rgb(0x9d9ea5);
 pub(crate) const TEXT_FAINT: Color = Color::from_rgb(0x707177);

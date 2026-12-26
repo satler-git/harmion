@@ -16,6 +16,7 @@ export slate-colors = tokens : base.colors {
   selection: oklch(34%, 0.040, 258deg), // #2B394D テキスト選択の面
   hairline: oklch(27%, 0.010, 258deg), // #23272B
   hairline-strong: oklch(32%, 0.013, 258deg), // #2F333A
+  control-border: oklch(50%, 0.012, 258deg), // #5F646A
   text: oklch(90%, 0.006, 258deg), // #DBDEE2
   text-muted: oklch(70%, 0.010, 258deg), // #9B9FA5
   text-faint: oklch(55%, 0.009, 258deg), // #6E7277

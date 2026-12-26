@@ -479,7 +479,8 @@ pub(crate) enum AttachmentFailure {
     Missing(String),
     /// The connected server has no attachment read (501).
     Unsupported(String),
-    /// The node could not provide the original right now (transport/503).
+    /// The node could not provide the original right now (transport, 503,
+    /// 429 or a server response marked `data.transient: true`).
     Unavailable(String),
     /// The server answered with another error or malformed data.
     Rejected(String),
@@ -786,6 +787,9 @@ struct RpcFailure {
     deletion_conflict: bool,
     /// The JSON-RPC error code, when the server answered with an error.
     code: Option<i64>,
+    /// The server's `data.transient` flag, when it described the failure as
+    /// temporary or permanent. Transports are transient without it.
+    transient: Option<bool>,
 }
 
 impl RpcFailure {
@@ -796,6 +800,7 @@ impl RpcFailure {
             conflict: None,
             deletion_conflict: false,
             code: None,
+            transient: None,
         }
     }
 
@@ -806,7 +811,23 @@ impl RpcFailure {
             conflict: conflict_from_error(error),
             deletion_conflict: is_deletion_conflict_error(error),
             code: error.get("code").and_then(Value::as_i64),
+            transient: error
+                .get("data")
+                .and_then(|data| data.get("transient"))
+                .and_then(Value::as_bool),
         }
+    }
+
+    /// Whether the server described this failure as temporary. Transports and
+    /// unhealthy connections are always transient. A JSON-RPC error honours
+    /// `data.transient`; older servers without it keep the HTTP-code fallback
+    /// (429 and 5xx are retried, other responses are permanent).
+    fn is_transient(&self) -> bool {
+        if self.affects_status {
+            return true;
+        }
+        self.transient
+            .unwrap_or(self.code == Some(429) || self.code.is_some_and(|code| code >= 500))
     }
 }
 
@@ -1150,7 +1171,7 @@ pub(crate) fn send_save_plan_at(
         Ok(value) => value,
         Err(failure) => {
             let has_conflict = failure.conflict.is_some();
-            let kind = if failure.affects_status || failure.code.is_some_and(|code| code >= 500) {
+            let kind = if failure.is_transient() {
                 WriteFailureKind::Unknown
             } else if failure.deletion_conflict {
                 WriteFailureKind::DeletionConflict
@@ -1311,6 +1332,7 @@ impl LocalSource {
             return AttachmentFailure::Unavailable(message);
         }
         self.mark_connected();
+        let transient = failure.is_transient();
         let failure = match failure.code {
             Some(404) => AttachmentFailure::Missing(format!(
                 "添付の原本が見つかりません（欠損または未同期）: {detail}"
@@ -1319,10 +1341,10 @@ impl LocalSource {
             Some(501) => AttachmentFailure::Unsupported(format!(
                 "このサーバーは添付取得に対応していません: {detail}"
             )),
-            Some(429) => AttachmentFailure::Unavailable(format!(
+            Some(429) if transient => AttachmentFailure::Unavailable(format!(
                 "添付を取得できません（要求が多すぎます）: {detail}"
             )),
-            Some(502..=504) => AttachmentFailure::Unavailable(format!(
+            _ if transient => AttachmentFailure::Unavailable(format!(
                 "添付を取得できません（ノードが一時的に利用できません）: {detail}"
             )),
             _ => AttachmentFailure::Rejected(format!("添付を取得できません: {detail}")),
@@ -2067,12 +2089,13 @@ impl WikiSource for LocalSource {
                     // its own and the next successful call syncs the status.
                     Err(ProviderCallError::Unavailable(message))
                 } else {
-                    // A JSON-RPC error is a healthy server answering. 503 means
-                    // the provider is not connected; any other error is the
-                    // provider's own short message (for example an unknown
+                    // A JSON-RPC error is a healthy server answering. Honour
+                    // the server's transient flag: a temporary provider/node
+                    // outage is `Unavailable`, while a permanent rejection is
+                    // the provider's short message (for example an unknown
                     // provider name) with its code.
                     self.mark_connected();
-                    if failure.code == Some(429) || matches!(failure.code, Some(502..=504)) {
+                    if failure.is_transient() {
                         Err(ProviderCallError::Unavailable(message))
                     } else {
                         Err(ProviderCallError::Failed {
@@ -2527,6 +2550,15 @@ mod tests {
         code: i64,
         message: &str,
     ) -> (String, std::thread::JoinHandle<Value>) {
+        mock_error_server_with_data(name, code, message, None)
+    }
+
+    fn mock_error_server_with_data(
+        name: &str,
+        code: i64,
+        message: &str,
+        data: Option<Value>,
+    ) -> (String, std::thread::JoinHandle<Value>) {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
 
@@ -2543,7 +2575,11 @@ mod tests {
                 .read_line(&mut line)
                 .expect("read request");
             let request: Value = serde_json::from_str(&line).expect("request json");
-            let response = json!({"id": 1, "error": {"code": code, "message": message}});
+            let mut error = json!({"code": code, "message": message});
+            if let Some(data) = data {
+                error["data"] = data;
+            }
+            let response = json!({"id": 1, "error": error});
             let mut bytes = serde_json::to_vec(&response).expect("response serializes");
             bytes.push(b'\n');
             stream.write_all(&bytes).expect("write response");
@@ -2715,22 +2751,85 @@ mod tests {
     }
 
     #[test]
-    fn attachment_temporary_http_failures_are_transient() {
-        for code in [429, 502, 504] {
+    fn attachment_failures_respect_the_servers_transient_flag() {
+        for (code, transient, expect_transient) in
+            [(502, false, false), (503, true, true), (429, true, true)]
+        {
             let hash = format!("{code:032x}");
-            let (socket, handle) =
-                mock_error_server(&format!("attachment-transient-{code}"), code, "temporary");
+            let (socket, handle) = mock_error_server_with_data(
+                &format!("attachment-flag-{code}"),
+                code,
+                "node failure",
+                Some(json!({"transient": transient})),
+            );
             let source = test_local_source(&socket);
             let _ = source.attachment_get("att-1", &hash);
             let failure = source
                 .attachment_failure("att-1", &hash)
-                .expect("transient failure recorded");
-            assert!(failure.is_transient(), "{code}: {failure:?}");
-            assert!(!failure.is_missing(), "{code}: {failure:?}");
+                .expect("failure recorded");
+            assert_eq!(
+                failure.is_transient(),
+                expect_transient,
+                "{code}: {failure:?}"
+            );
+            if expect_transient {
+                assert!(
+                    matches!(failure, AttachmentFailure::Unavailable(_)),
+                    "{code}: {failure:?}"
+                );
+            } else {
+                assert!(
+                    matches!(failure, AttachmentFailure::Rejected(_)),
+                    "{code}: {failure:?}"
+                );
+            }
             assert_eq!(source.status.get(), Source::Server);
             handle.join().expect("mock server");
             let _ = std::fs::remove_file(socket);
         }
+    }
+
+    #[test]
+    fn provider_calls_distinguish_permanent_and_transient_rpc_errors() {
+        let (socket, handle) = mock_error_server_with_data(
+            "provider-permanent",
+            502,
+            "provider protocol failure",
+            Some(json!({"transient": false})),
+        );
+        let source = test_local_source(&socket);
+        let error = source
+            .provider_call("demo", "p1", "")
+            .expect_err("permanent provider error");
+        assert!(
+            matches!(
+                error,
+                ProviderCallError::Failed {
+                    code: Some(502),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+
+        let (socket, handle) = mock_error_server_with_data(
+            "provider-transient",
+            503,
+            "provider unavailable",
+            Some(json!({"transient": true})),
+        );
+        let source = test_local_source(&socket);
+        let error = source
+            .provider_call("demo", "p1", "")
+            .expect_err("transient provider error");
+        assert!(
+            matches!(error, ProviderCallError::Unavailable(_)),
+            "{error:?}"
+        );
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
     }
 
     #[test]

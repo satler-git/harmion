@@ -58,6 +58,12 @@ const BODY_PADDING: f32 = 24.0;
 /// window, so 80px per side; a narrower window shrinks it to the free margin.
 const BREAKOUT_MAX: f32 = 80.0;
 const AUTOSAVE_DELAY_MS: u64 = 800;
+/// The in-page find bar shows one short message for an invalid regular
+/// expression instead of the regex engine's multi-line diagnostic.
+const FIND_REGEX_ERROR: &str = "正規表現が正しくありません";
+/// The in-page find bar's full width at ordinary window sizes; narrower
+/// windows keep a 20px gutter on each side instead.
+const FIND_BAR_WIDTH: f32 = 460.0;
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RETRY_DELAY_MS: u64 = 8_000;
 /// How often a deferred external update checks whether the IME composition
@@ -1038,6 +1044,60 @@ impl FolioCore {
     }
 }
 
+/// Which surface last had keyboard focus while the find bar was open. A
+/// control click blurs the input before its click handler runs, so the bar
+/// remembers the intended target and restores it explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FindFocus {
+    Query,
+    Replace,
+    Editor,
+}
+
+/// All in-page find/replace state. The match list lives only in
+/// `highlights`; counts and stepping read it from there instead of keeping a
+/// second copy in sync.
+#[derive(Clone)]
+struct FindState {
+    open: Signal<bool>,
+    query: Signal<String>,
+    query_input: NodeRef,
+    replace: Signal<String>,
+    replace_input: NodeRef,
+    /// Which input the next open focuses (`Ctrl+F` vs `Ctrl+H`).
+    focus_replace: Signal<bool>,
+    /// The surface a control click should return focus to.
+    focus_target: Signal<FindFocus>,
+    case_sensitive: Signal<bool>,
+    regex: Signal<bool>,
+    index: Signal<usize>,
+    error: Signal<Option<String>>,
+    /// Every match and the active one, in body bytes.
+    highlights: Signal<FindHighlights>,
+    /// The tab this bar was opened for. A different active tab hides it.
+    tab: Rc<RefCell<Option<String>>>,
+}
+
+impl FindState {
+    fn new() -> Self {
+        Self {
+            open: signal(false),
+            query: signal(String::new()),
+            query_input: node_ref(),
+            replace: signal(String::new()),
+            replace_input: node_ref(),
+            focus_replace: signal(false),
+            focus_target: signal(FindFocus::Query),
+            case_sensitive: signal(false),
+            regex: signal(false),
+            index: signal(0),
+            error: signal(None),
+            highlights: signal(FindHighlights::default()),
+            tab: Rc::new(RefCell::new(None)),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct FolioState {
     core: Rc<FolioCore>,
@@ -1097,20 +1157,9 @@ pub(crate) struct FolioState {
     status_detail_open: Signal<bool>,
     /// The error log was just copied (the copy button shows a check briefly).
     status_copied: Signal<bool>,
-    /// `Ctrl+F` in-page find bar: open, query/replacement, toggles, matches and
-    /// the active match index. Non-modal; focus returns to the editor on close.
-    find_open: Signal<bool>,
-    find_query: Signal<String>,
-    find_query_input: NodeRef,
-    find_replace: Signal<String>,
-    find_replace_input: NodeRef,
-    find_focus_replace: Signal<bool>,
-    find_case_sensitive: Signal<bool>,
-    find_regex: Signal<bool>,
-    find_index: Signal<usize>,
-    find_error: Signal<Option<String>>,
-    find_matches: Signal<Vec<std::ops::Range<usize>>>,
-    find_highlights: Signal<FindHighlights>,
+    /// `Ctrl+F` in-page find bar. Non-modal; focus returns to the editor on
+    /// close. All of its signals live together in `FindState`.
+    find: FindState,
     /// Scroll containers of home tabs, keyed by tab id, for `j`/`k` paging.
     home_scrolls: Rc<RefCell<BTreeMap<String, NodeRef>>>,
     root: NodeRef,
@@ -1398,18 +1447,7 @@ impl FolioState {
             status_open: signal(false),
             status_detail_open: signal(false),
             status_copied: signal(false),
-            find_open: signal(false),
-            find_query: signal(String::new()),
-            find_query_input: node_ref(),
-            find_replace: signal(String::new()),
-            find_replace_input: node_ref(),
-            find_focus_replace: signal(false),
-            find_case_sensitive: signal(false),
-            find_regex: signal(false),
-            find_index: signal(0),
-            find_error: signal(None),
-            find_matches: signal(Vec::new()),
-            find_highlights: signal(FindHighlights::default()),
+            find: FindState::new(),
             home_scrolls: Rc::new(RefCell::new(BTreeMap::new())),
             root: node_ref(),
             add_button: node_ref(),
@@ -6262,8 +6300,8 @@ impl FolioState {
 
     fn find_options(&self) -> SearchOptions {
         SearchOptions {
-            case_sensitive: self.find_case_sensitive.get_untracked(),
-            regex: self.find_regex.get_untracked(),
+            case_sensitive: self.find.case_sensitive.get_untracked(),
+            regex: self.find.regex.get_untracked(),
         }
     }
 
@@ -6276,13 +6314,19 @@ impl FolioState {
         if is_home_id(&id) {
             return;
         }
-        self.find_focus_replace.set(replace_focus);
-        self.find_open.set(true);
+        self.find.focus_replace.set(replace_focus);
+        self.find.focus_target.set(if replace_focus {
+            FindFocus::Replace
+        } else {
+            FindFocus::Query
+        });
+        *self.find.tab.borrow_mut() = Some(id);
+        self.find.open.set(true);
         self.recompute_find();
         let node = if replace_focus {
-            self.find_replace_input
+            self.find.replace_input
         } else {
-            self.find_query_input
+            self.find.query_input
         };
         if node.get().is_some() {
             node.focus();
@@ -6292,50 +6336,69 @@ impl FolioState {
     /// Closes the find bar, clears its highlights and returns focus to the
     /// editor so typing and undo work again immediately.
     fn close_find(&self) {
-        self.find_open.set(false);
-        self.find_error.set(None);
-        self.find_matches.set_if_changed(Vec::new());
-        self.find_highlights
-            .set_if_changed(FindHighlights::default());
+        self.hide_find();
         self.focus_active_editor();
     }
 
+    /// Hides the bar and clears page-specific match state without moving
+    /// focus. Tab switches rely on their own focus effect for the new tab.
+    fn hide_find(&self) {
+        self.find.open.set(false);
+        self.find.error.set(None);
+        self.find.index.set(0);
+        *self.find.tab.borrow_mut() = None;
+        self.find
+            .highlights
+            .set_if_changed(FindHighlights::default());
+    }
+
+    /// Restores focus after a find-bar control click. The click has already
+    /// moved focus to the shell root, so use the surface that was focused
+    /// before the click instead of whatever is focused now.
+    fn restore_find_focus(&self) {
+        match self.find.focus_target.get_untracked() {
+            FindFocus::Query => self.find.query_input.focus(),
+            FindFocus::Replace => self.find.replace_input.focus(),
+            FindFocus::Editor => self.focus_active_editor(),
+        }
+    }
+
     fn set_find_query(&self, query: String) {
-        self.find_query.set(query);
-        self.find_index.set(0);
+        self.find.query.set(query);
+        self.find.index.set(0);
         self.recompute_find();
         self.scroll_to_active_find_match();
     }
 
     fn set_find_replace(&self, text: String) {
-        self.find_replace.set(text);
+        self.find.replace.set(text);
     }
 
     fn toggle_find_case(&self) {
-        self.find_case_sensitive.update(|on| *on = !*on);
-        self.find_index.set(0);
+        self.find.case_sensitive.update(|on| *on = !*on);
+        self.find.index.set(0);
         self.recompute_find();
         self.scroll_to_active_find_match();
     }
 
     fn toggle_find_regex(&self) {
-        self.find_regex.update(|on| *on = !*on);
-        self.find_index.set(0);
+        self.find.regex.update(|on| *on = !*on);
+        self.find.index.set(0);
         self.recompute_find();
         self.scroll_to_active_find_match();
     }
 
     /// Recomputes the matches for the active page and publishes highlights.
-    /// An invalid regex becomes an error string, never a panic.
+    /// An invalid regex becomes a short error string, never a panic.
     fn recompute_find(&self) {
-        if !self.find_open.get_untracked() {
-            self.find_error.set_if_changed(None);
-            self.find_matches.set_if_changed(Vec::new());
-            self.find_highlights
+        if !self.find.open.get_untracked() {
+            self.find.error.set_if_changed(None);
+            self.find
+                .highlights
                 .set_if_changed(FindHighlights::default());
             return;
         }
-        let query = self.find_query.get_untracked();
+        let query = self.find.query.get_untracked();
         let options = self.find_options();
         let text = self
             .active_id_untracked()
@@ -6344,44 +6407,43 @@ impl FolioState {
             .unwrap_or_default();
         let (matches, error) = match find_page_matches(&text, &query, options) {
             Ok(matches) => (matches, None),
-            Err(message) => (Vec::new(), Some(message)),
+            Err(_) => (Vec::new(), Some(FIND_REGEX_ERROR.to_owned())),
         };
         let len = matches.len();
         let index = if len == 0 {
             0
         } else {
-            self.find_index.get_untracked().min(len - 1)
+            self.find.index.get_untracked().min(len - 1)
         };
-        self.find_index.set_if_changed(index);
-        self.find_error.set_if_changed(error);
+        self.find.index.set_if_changed(index);
+        self.find.error.set_if_changed(error);
         let active = matches.get(index).cloned();
-        let highlights = FindHighlights {
-            matches: matches.clone(),
-            active,
-        };
-        self.find_matches.set_if_changed(matches);
-        self.find_highlights.set_if_changed(highlights);
+        self.find
+            .highlights
+            .set_if_changed(FindHighlights { matches, active });
     }
 
     /// Steps to the next (or previous) match, wrapping around, and scrolls
     /// the active page to it.
     fn find_step(&self, forward: bool) {
         self.recompute_find();
-        let len = self.find_matches.get_untracked().len();
+        let highlights = self.find.highlights.get_untracked();
+        let len = highlights.matches.len();
         if len == 0 {
             return;
         }
-        let current = self.find_index.get_untracked().min(len - 1);
+        let current = self.find.index.get_untracked().min(len - 1);
         let next = if forward {
             (current + 1) % len
         } else {
             (current + len - 1) % len
         };
-        self.find_index.set(next);
-        let matches = self.find_matches.get_untracked();
-        let active = matches.get(next).cloned();
-        self.find_highlights
-            .set_if_changed(FindHighlights { matches, active });
+        self.find.index.set(next);
+        let active = highlights.matches.get(next).cloned();
+        self.find.highlights.set_if_changed(FindHighlights {
+            matches: highlights.matches,
+            active,
+        });
         self.scroll_to_active_find_match();
     }
 
@@ -6389,8 +6451,7 @@ impl FolioState {
         let Some((_, _, view)) = self.active_view() else {
             return;
         };
-        let matches = self.find_matches.get_untracked();
-        let Some(range) = matches.get(self.find_index.get_untracked()) else {
+        let Some(range) = self.find.highlights.get_untracked().active else {
             return;
         };
         // Selecting the active match moves the editor caret to it, and the
@@ -6406,34 +6467,33 @@ impl FolioState {
         let Some((_, buffer, view)) = self.active_view() else {
             return;
         };
-        let matches = self.find_matches.get_untracked();
-        let Some(range) = matches.get(self.find_index.get_untracked()).cloned() else {
+        let Some(range) = self.find.highlights.get_untracked().active else {
             return;
         };
         let text = buffer.text.get_untracked();
-        let query = self.find_query.get_untracked();
+        let query = self.find.query.get_untracked();
         let options = self.find_options();
-        let replacement = self.find_replace.get_untracked();
+        let replacement = self.find.replace.get_untracked();
         match replace_page_match(&text, range.clone(), &query, options, &replacement) {
             Ok(inserted) => {
                 if inserted != text[range.clone()] {
                     let next_start = range.start + inserted.len();
                     view.editor.replace(range, &inserted);
                     self.recompute_find();
-                    let matches = self.find_matches.get_untracked();
+                    let matches = self.find.highlights.get_untracked().matches;
                     let index = matches
                         .iter()
                         .position(|candidate| candidate.start >= next_start)
                         .unwrap_or(0);
-                    self.find_index.set(index);
-                    self.find_highlights.set_if_changed(FindHighlights {
-                        matches,
-                        active: self.find_matches.get_untracked().get(index).cloned(),
-                    });
+                    self.find.index.set(index);
+                    let active = matches.get(index).cloned();
+                    self.find
+                        .highlights
+                        .set_if_changed(FindHighlights { matches, active });
                     self.scroll_to_active_find_match();
                 }
             }
-            Err(message) => self.find_error.set(Some(message)),
+            Err(_) => self.find.error.set(Some(FIND_REGEX_ERROR.to_owned())),
         }
     }
 
@@ -6444,18 +6504,18 @@ impl FolioState {
             return;
         };
         let text = buffer.text.get_untracked();
-        let query = self.find_query.get_untracked();
+        let query = self.find.query.get_untracked();
         let options = self.find_options();
-        let replacement = self.find_replace.get_untracked();
+        let replacement = self.find.replace.get_untracked();
         match replace_page_all(&text, &query, options, &replacement) {
             Ok(Some(next)) => {
                 view.editor.replace(0..text.len(), &next);
-                self.find_index.set(0);
+                self.find.index.set(0);
                 self.recompute_find();
                 self.scroll_to_active_find_match();
             }
             Ok(None) => {}
-            Err(message) => self.find_error.set(Some(message)),
+            Err(_) => self.find.error.set(Some(FIND_REGEX_ERROR.to_owned())),
         }
     }
 
@@ -7060,9 +7120,12 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             }
         }
     });
+    let window_width = signal(0.0_f32);
+    let find_width = window_width;
     let root = div()
         .w_full()
         .h_full()
+        .on_resized(move |width, _| window_width.set_if_changed(width))
         .relative()
         .overflow_hidden()
         .flex()
@@ -7103,7 +7166,7 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .child(body_area(state))
         .child(dyn_view({
             let state = state.clone();
-            move || find_bar(&state)
+            move || find_bar(&state, find_width)
         }))
         .child(status_trigger(state))
         .child(dyn_view({
@@ -7195,14 +7258,14 @@ pub(crate) fn layout(state: &FolioState) -> Div {
     });
     let find_focus_state = state.clone();
     effect(move || {
-        if !find_focus_state.find_open.get() {
+        if !find_focus_state.find.open.get() {
             return;
         }
-        let replace = find_focus_state.find_focus_replace.get();
+        let replace = find_focus_state.find.focus_replace.get();
         let node = if replace {
-            find_focus_state.find_replace_input
+            find_focus_state.find.replace_input
         } else {
-            find_focus_state.find_query_input
+            find_focus_state.find.query_input
         };
         if node.get().is_some() {
             node.focus();
@@ -7210,10 +7273,21 @@ pub(crate) fn layout(state: &FolioState) -> Div {
     });
     let find_refresh_state = state.clone();
     effect(move || {
-        let _ = find_refresh_state.find_open.get();
-        let _ = find_refresh_state.active_index();
-        if let Some(id) = find_refresh_state.active_id_untracked()
-            && let Some(buffer) = find_refresh_state.buffer(&id)
+        let open = find_refresh_state.find.open.get();
+        let active = find_refresh_state.active_id();
+        if !open {
+            return;
+        }
+        // The find bar is per page. Switching tabs (or navigating the current
+        // tab to another page, including home) hides it instead of leaving
+        // old matches, counts or highlights attached to the new page.
+        let opened_for = find_refresh_state.find.tab.borrow().clone();
+        if opened_for.as_deref() != active.as_deref() {
+            find_refresh_state.hide_find();
+            return;
+        }
+        if let Some(id) = active.as_deref()
+            && let Some(buffer) = find_refresh_state.buffer(id)
         {
             let _ = buffer.text.get();
         }
@@ -8953,6 +9027,7 @@ fn editor_area(
     let on_focus: Rc<dyn Fn()> = Rc::new(move || {
         *focus_state.last_editor_focus.borrow_mut() =
             Some((focus_id.clone(), focus_editor, focus_host));
+        focus_state.find.focus_target.set(FindFocus::Editor);
     });
     // The occurrence path starts at this view, not just the ContentId, so two
     // windows showing the same page keep separate embed editor handles.
@@ -8983,7 +9058,7 @@ fn editor_area(
             folded: Some(folded),
             on_focus: Some(on_focus),
             scroll: Some(view.scroll),
-            find_highlights: Some(state.find_highlights),
+            find_highlights: Some(state.find.highlights),
         },
     )
     .read_only(false)
@@ -9203,6 +9278,7 @@ impl EmbedResolver for FolioEmbedResolver {
         let on_focus: Rc<dyn Fn()> = Rc::new(move || {
             *focus_state.last_editor_focus.borrow_mut() =
                 Some((focus_id.clone(), focus_editor, focus_host));
+            focus_state.find.focus_target.set(FindFocus::Editor);
         });
         Some(EmbedEdit {
             source: buffer.text,
@@ -10633,6 +10709,11 @@ fn lightbox_view(state: &FolioState) -> View {
 /// Handles Escape / Enter / arrows for one find-bar input without stopping
 /// ordinary typing, which still reaches the input's own editor.
 fn find_input_key(state: &FolioState, event: &KeyboardEvent, replace_field: bool) {
+    // An IME composition owns its keys: Enter, Esc and the arrow keys belong
+    // to the candidate window, not to find/replace actions.
+    if focused_editor_in_preedit() {
+        return;
+    }
     match &event.key {
         Key::Named(NamedKey::Escape) => {
             event.prevent_default();
@@ -10664,6 +10745,91 @@ fn find_input_key(state: &FolioState, event: &KeyboardEvent, replace_field: bool
     }
 }
 
+/// A framed pair of segments. Both the navigation arrows and the two
+/// toggles sit in one of these, with a visible divider between the segments.
+fn find_segment_group(children: Vec<Div>) -> Div {
+    div()
+        .w(54.0_f32)
+        .h(28.0_f32)
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .bg(SURFACE_HOVER)
+        .border(1.0_f32)
+        .border_color(CONTROL_BORDER)
+        .rounded(6.0_f32)
+        .overflow_hidden()
+        .children(children)
+}
+
+fn find_nav_button(
+    symbol: &'static icons::Symbol,
+    label: &'static str,
+    divider_right: bool,
+    click: impl Fn() + 'static,
+) -> Div {
+    let mut button = div()
+        .w(26.0_f32)
+        .h(26.0_f32)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .access(move |access| access.role(Role::Button).label(label))
+        .on_click(move |event| {
+            event.stop_propagation();
+            click();
+        })
+        .child(icon(symbol, 14.0_f32).text_color(TEXT));
+    if divider_right {
+        button = button.border_r(1.0_f32).border_color(CONTROL_BORDER);
+    }
+    button
+}
+
+fn find_toggle(
+    label: &'static str,
+    active: Signal<bool>,
+    divider_right: bool,
+    click: impl Fn() + 'static,
+) -> Div {
+    let mut segment = div()
+        .w(26.0_f32)
+        .h(26.0_f32)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(5.0_f32)
+        .cursor(CursorIcon::Pointer)
+        .dyn_style(move |style| {
+            if active.get() {
+                style.bg(ACCENT_QUIET).border(1.0_f32).border_color(ACCENT)
+            } else {
+                style
+            }
+        })
+        .access(move |access| access.role(Role::Button).label(label))
+        .on_click(move |event| {
+            event.stop_propagation();
+            click();
+        })
+        .child(
+            text(label)
+                .font_family(sans())
+                .text_size(TYPE_CAPTION)
+                .dyn_style(move |style| {
+                    style.text_color(if active.get() { ACCENT } else { TEXT_MUTED })
+                }),
+        );
+    if divider_right {
+        segment = segment.border_r(1.0_f32).border_color(CONTROL_BORDER);
+    }
+    segment
+}
+
 fn find_icon_action(
     symbol: &'static icons::Symbol,
     label: &'static str,
@@ -10671,6 +10837,7 @@ fn find_icon_action(
 ) -> Div {
     div()
         .size(26.0_f32)
+        .flex_none()
         .rounded(RADIUS_ACTION)
         .flex()
         .items_center()
@@ -10685,41 +10852,29 @@ fn find_icon_action(
         .child(icon(symbol, 14.0_f32).text_color(TEXT_MUTED))
 }
 
-fn find_text_action(label: &'static str, click: impl Fn() + 'static) -> Div {
+fn find_text_action(
+    state: &FolioState,
+    label: &'static str,
+    width: f32,
+    click: impl Fn() + 'static,
+) -> Div {
+    let disabled_state = state.clone();
     div()
-        .h(26.0_f32)
-        .px(8.0_f32)
-        .rounded(RADIUS_ACTION)
+        .w(width)
+        .h(28.0_f32)
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()
+        .rounded(6.0_f32)
+        .bg(SURFACE_HOVER)
+        .border(1.0_f32)
+        .border_color(CONTROL_BORDER)
         .cursor(CursorIcon::Pointer)
-        .hover(|style| style.bg(SURFACE_HOVER))
-        .access(move |access| access.role(Role::Button).label(label))
-        .on_click(move |event| {
-            event.stop_propagation();
-            click();
-        })
-        .child(
-            text(label)
-                .font_family(sans())
-                .text_size(TYPE_CAPTION)
-                .text_color(TEXT_MUTED),
-        )
-}
-
-fn find_toggle(label: &'static str, active: Signal<bool>, click: impl Fn() + 'static) -> Div {
-    div()
-        .h(24.0_f32)
-        .px(6.0_f32)
-        .rounded(RADIUS_ACTION)
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.border_color(TEXT_FAINT))
         .dyn_style(move |style| {
-            if active.get() {
-                style.bg(ACCENT_QUIET)
+            if disabled_state.find.highlights.get().matches.is_empty() {
+                style.opacity(0.45_f32)
             } else {
                 style
             }
@@ -10729,130 +10884,270 @@ fn find_toggle(label: &'static str, active: Signal<bool>, click: impl Fn() + 'st
             event.stop_propagation();
             click();
         })
-        .child(dyn_view(move || {
+        .child(
             text(label)
                 .font_family(sans())
                 .text_size(TYPE_CAPTION)
-                .text_color(if active.get() { ACCENT } else { TEXT_MUTED })
-                .into_view()
-        }))
+                .text_color(TEXT),
+        )
 }
 
 /// The `Ctrl+F` in-page find/replace bar: a compact two-row floating panel at
-/// the editor's top right. Escape or the close button dismisses it and returns
-/// focus to the editor.
-fn find_bar(state: &FolioState) -> View {
-    if !state.find_open.get() {
+/// the lower left, above the daily button. Escape or the close button
+/// dismisses it and returns focus to the editor.
+fn find_bar(state: &FolioState, window_width: Signal<f32>) -> View {
+    if !state.find.open.get() {
         return div().into_view();
     }
-    let close_state = state.clone();
+    let Some(active) = state.active_id() else {
+        return div().into_view();
+    };
+    if is_home_id(&active) {
+        return div().into_view();
+    }
+    if state.find.tab.borrow().as_deref() != Some(active.as_str()) {
+        return div().into_view();
+    }
     let query_state = state.clone();
     let search_key_state = state.clone();
+    let query_focus_state = state.clone();
     let search_input = text_input()
-        .value(state.find_query)
-        .node_ref(state.find_query_input)
+        .value(state.find.query)
+        .node_ref(state.find.query_input)
         .select_text()
         .w_full()
-        .h(28.0_f32)
+        .h_full()
         .px(0.0_f32)
-        .bg(ELEVATED)
+        .py(0.0_f32)
+        .bg(Color::TRANSPARENT)
         .font_family(sans())
         .text_size(TYPE_SMALL)
         .text_color(TEXT)
+        .placeholder("検索")
         .on_input(move |text| query_state.set_find_query(text.to_owned()))
-        .on_key_down(move |event| find_input_key(&search_key_state, event, false));
-    let replace_state = state.clone();
-    let replace_key_state = state.clone();
-    let replace_input = text_input()
-        .value(state.find_replace)
-        .node_ref(state.find_replace_input)
-        .select_text()
-        .w_full()
-        .h(28.0_f32)
-        .px(0.0_f32)
-        .bg(ELEVATED)
-        .font_family(sans())
-        .text_size(TYPE_SMALL)
-        .text_color(TEXT)
-        .on_input(move |text| replace_state.set_find_replace(text.to_owned()))
-        .on_key_down(move |event| find_input_key(&replace_key_state, event, true));
+        .on_key_down(move |event| find_input_key(&search_key_state, event, false))
+        .on_focus_change(move |focused| {
+            if focused {
+                query_focus_state.find.focus_target.set(FindFocus::Query);
+            }
+        });
     let count_state = state.clone();
     let count = dyn_view(move || {
-        let total = count_state.find_matches.get().len();
-        let index = count_state.find_index.get();
+        let total = count_state.find.highlights.get().matches.len();
+        let index = count_state.find.index.get();
         let label = if total == 0 {
             "0/0".to_owned()
         } else {
             format!("{}/{}", index + 1, total)
         };
         text(label)
+            .flex_none()
+            .w(36.0_f32)
+            .text_align(TextAlign::Right)
             .font_family(mono())
             .text_size(TYPE_CAPTION)
             .text_color(TEXT_MUTED)
             .into_view()
     });
-    let next_state = state.clone();
-    let prev_state = state.clone();
-    let case_state = state.clone();
-    let regex_state = state.clone();
-    let top = div()
-        .w_full()
+    let search_style_state = state.clone();
+    let search_click_state = state.clone();
+    let search_field = div()
+        .flex_1()
+        .min_w(0.0_f32)
+        .h(30.0_f32)
         .flex()
         .flex_row()
         .items_center()
-        .gap(4.0_f32)
+        .gap(6.0_f32)
+        .px(8.0_f32)
+        .rounded(6.0_f32)
+        .bg(BG)
+        .border(1.0_f32)
+        .border_color(CONTROL_BORDER)
+        .dyn_style(move |style| {
+            let focused = search_style_state.find.focus_target.get() == FindFocus::Query;
+            let error = search_style_state.find.error.get().is_some();
+            let style = style.border_color(if error {
+                DANGER
+            } else if focused {
+                ACCENT
+            } else {
+                CONTROL_BORDER
+            });
+            if focused {
+                style
+                    .outline(2.0_f32)
+                    .outline_offset(0.0_f32)
+                    .outline_color(if error {
+                        DANGER.with_alpha(0.24)
+                    } else {
+                        FIELD_FOCUS_RING
+                    })
+            } else {
+                style
+            }
+        })
+        .on_click(move |event| {
+            event.stop_propagation();
+            search_click_state.find.query_input.focus();
+        })
         .child(icon(icons::SEARCH, 14.0_f32).text_color(TEXT_FAINT))
-        .child(div().flex_1().min_w(0.0_f32).child(search_input))
-        .child(count)
-        .child(find_icon_action(icons::CHEVRON_UP, "前へ", move || {
-            prev_state.find_step(false)
-        }))
-        .child(find_icon_action(icons::EXPAND_MORE, "次へ", move || {
-            next_state.find_step(true)
-        }))
-        .child(find_toggle("Aa", state.find_case_sensitive, move || {
-            case_state.toggle_find_case()
-        }))
-        .child(find_toggle(".*", state.find_regex, move || {
-            regex_state.toggle_find_regex()
-        }))
-        .child(find_icon_action(icons::CLOSE, "閉じる", move || {
-            close_state.close_find()
-        }));
+        .child(search_input.flex_1().min_w(0.0_f32))
+        .child(count);
+    let replace_state = state.clone();
+    let replace_key_state = state.clone();
+    let replace_focus_state = state.clone();
+    let replace_input = text_input()
+        .value(state.find.replace)
+        .node_ref(state.find.replace_input)
+        .select_text()
+        .w_full()
+        .h_full()
+        .px(0.0_f32)
+        .py(0.0_f32)
+        .bg(Color::TRANSPARENT)
+        .font_family(sans())
+        .text_size(TYPE_SMALL)
+        .text_color(TEXT)
+        .placeholder("置換")
+        .on_input(move |text| replace_state.set_find_replace(text.to_owned()))
+        .on_key_down(move |event| find_input_key(&replace_key_state, event, true))
+        .on_focus_change(move |focused| {
+            if focused {
+                replace_focus_state
+                    .find
+                    .focus_target
+                    .set(FindFocus::Replace);
+            }
+        });
+    let replace_style_state = state.clone();
+    let replace_click_state = state.clone();
+    let replace_field = div()
+        .flex_1()
+        .min_w(0.0_f32)
+        .h(30.0_f32)
+        .flex()
+        .flex_row()
+        .items_center()
+        .px(8.0_f32)
+        .rounded(6.0_f32)
+        .bg(BG)
+        .border(1.0_f32)
+        .border_color(CONTROL_BORDER)
+        .dyn_style(move |style| {
+            if replace_style_state.find.focus_target.get() == FindFocus::Replace {
+                style
+                    .border_color(ACCENT)
+                    .outline(2.0_f32)
+                    .outline_offset(0.0_f32)
+                    .outline_color(FIELD_FOCUS_RING)
+            } else {
+                style.border_color(CONTROL_BORDER)
+            }
+        })
+        .on_click(move |event| {
+            event.stop_propagation();
+            replace_click_state.find.replace_input.focus();
+        })
+        .child(replace_input.flex_1().min_w(0.0_f32));
+    let prev_state = state.clone();
+    let next_state = state.clone();
+    let nav_disabled_state = state.clone();
+    let nav_group = find_segment_group(vec![
+        find_nav_button(icons::CHEVRON_UP, "前へ", true, move || {
+            prev_state.find_step(false);
+            prev_state.restore_find_focus();
+        }),
+        find_nav_button(icons::EXPAND_MORE, "次へ", false, move || {
+            next_state.find_step(true);
+            next_state.restore_find_focus();
+        }),
+    ])
+    .dyn_style(move |style| {
+        if nav_disabled_state.find.highlights.get().matches.is_empty() {
+            style.opacity(0.45_f32)
+        } else {
+            style
+        }
+    });
+    let case_state = state.clone();
+    let regex_state = state.clone();
+    let toggle_group = find_segment_group(vec![
+        find_toggle("Aa", state.find.case_sensitive, true, move || {
+            case_state.toggle_find_case();
+            case_state.restore_find_focus();
+        }),
+        find_toggle(".*", state.find.regex, false, move || {
+            regex_state.toggle_find_regex();
+            regex_state.restore_find_focus();
+        }),
+    ]);
+    let close_state = state.clone();
+    let close_button =
+        find_icon_action(icons::CLOSE, "閉じる", move || close_state.close_find());
+    let top = div()
+        .w_full()
+        .h(34.0_f32)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(6.0_f32)
+        .child(search_field)
+        .child(nav_group)
+        .child(toggle_group)
+        .child(close_button);
     let replace_one_state = state.clone();
     let replace_all_state = state.clone();
     let bottom = div()
         .w_full()
+        .h(34.0_f32)
         .flex()
         .flex_row()
         .items_center()
-        .gap(4.0_f32)
-        .child(div().flex_1().min_w(0.0_f32).child(replace_input))
-        .child(find_text_action("1件置換", move || {
-            replace_one_state.find_replace_one()
+        .gap(6.0_f32)
+        .child(replace_field)
+        .child(find_text_action(state, "1件置換", 64.0_f32, move || {
+            replace_one_state.find_replace_one();
+            replace_one_state.restore_find_focus();
         }))
-        .child(find_text_action("一括置換", move || {
-            replace_all_state.find_replace_all()
-        }));
+        .child(find_text_action(
+            state,
+            "一括置換",
+            68.0_f32,
+            move || {
+                replace_all_state.find_replace_all();
+                replace_all_state.restore_find_focus();
+            },
+        ));
     let retain_state = state.clone();
     let error_state = state.clone();
-    let error = dyn_view(move || match error_state.find_error.get() {
+    let error = dyn_view(move || match error_state.find.error.get() {
         Some(message) => text(message)
             .font_family(sans())
-            .text_size(TYPE_LABEL)
+            .text_size(TYPE_CAPTION)
             .text_color(DANGER)
-            .overflow_clip()
             .w_full()
             .into_view(),
         None => div().into_view(),
     });
+    let bar_width = window_width;
     div()
         .absolute()
-        .top(TOP_BAR_HEIGHT + 12.0_f32)
-        .right(24.0_f32)
-        .w(460.0_f32)
+        .left(20.0_f32)
+        .bottom(60.0_f32)
+        .w(FIND_BAR_WIDTH)
+        .dyn_style(move |mut style| {
+            let window = bar_width.get();
+            let width = if window > 0.0 {
+                (window - 40.0_f32).clamp(0.0_f32, FIND_BAR_WIDTH)
+            } else {
+                FIND_BAR_WIDTH
+            };
+            style.width = Some(Length::Px(width));
+            style
+        })
         .bg(ELEVATED)
-        .rounded(RADIUS_CONTROL)
+        .rounded(10.0_f32)
         .border(1.0_f32)
         .border_color(HAIRLINE_STRONG)
         .shadow_lg()
@@ -10865,10 +11160,10 @@ fn find_bar(state: &FolioState) -> View {
             // Buttons in the bar are not focusable, so a click would leave
             // focus on the shell root. Keep the find inputs as the key target.
             let focused = anti_webui::core::tree::with_doc(|document| document.state.focused);
-            let query = retain_state.find_query_input.get();
-            let replace = retain_state.find_replace_input.get();
+            let query = retain_state.find.query_input.get();
+            let replace = retain_state.find.replace_input.get();
             if focused != query && focused != replace && query.is_some() {
-                retain_state.find_query_input.focus();
+                retain_state.find.query_input.focus();
             }
         })
         .child(top)
@@ -12161,7 +12456,7 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         state.scroll_active_by(delta);
         return;
     }
-    if state.find_open.get_untracked() && event.key == Key::Named(NamedKey::Escape) {
+    if state.find.open.get_untracked() && event.key == Key::Named(NamedKey::Escape) {
         event.prevent_default();
         state.close_find();
         return;
@@ -13477,6 +13772,21 @@ mod tests {
 
     fn focused_node() -> Option<NodeId> {
         with_doc(|document| document.state.focused)
+    }
+
+    fn find_bar_root(state: &FolioState) -> Option<NodeId> {
+        let input = state.find.query_input.get()?;
+        with_doc(|document| {
+            let mut current = Some(input);
+            while let Some(id) = current {
+                let node = document.get(id)?;
+                if node.computed.background == ELEVATED {
+                    return Some(id);
+                }
+                current = node.parent;
+            }
+            None
+        })
     }
 
     fn buffer_of(state: &FolioState, id: &str) -> Rc<DocumentBuffer> {
@@ -26797,8 +27107,8 @@ mod tests {
 
         shortcut(&mut ui, "f");
         ui.update();
-        assert!(state.find_open.get_untracked());
-        assert_eq!(focused_node(), state.find_query_input.get());
+        assert!(state.find.open.get_untracked());
+        assert_eq!(focused_node(), state.find.query_input.get());
         let bar = visible_text();
         assert!(bar.contains("1件置換"), "{bar}");
         assert!(bar.contains("一括置換"), "{bar}");
@@ -26807,8 +27117,8 @@ mod tests {
 
         type_text(&mut ui, "alpha");
         ui.update();
-        assert_eq!(state.find_matches.get_untracked().len(), 3);
-        assert_eq!(state.find_index.get_untracked(), 0);
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 3);
+        assert_eq!(state.find.index.get_untracked(), 0);
         assert!(visible_text().contains("1/3"), "{}", visible_text());
         let highlighted = with_doc(|document| {
             let mut stack: Vec<NodeId> = document.root.into_iter().collect();
@@ -26829,12 +27139,12 @@ mod tests {
         assert!(highlighted, "the matches are highlighted in the editor");
 
         press_named(&mut ui, NamedKey::Enter, Modifiers::default());
-        assert_eq!(state.find_index.get_untracked(), 1);
+        assert_eq!(state.find.index.get_untracked(), 1);
         assert!(visible_text().contains("2/3"));
         press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
-        assert_eq!(state.find_index.get_untracked(), 2);
+        assert_eq!(state.find.index.get_untracked(), 2);
         press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
-        assert_eq!(state.find_index.get_untracked(), 1);
+        assert_eq!(state.find.index.get_untracked(), 1);
         press_named(
             &mut ui,
             NamedKey::Enter,
@@ -26843,10 +27153,10 @@ mod tests {
                 ..Modifiers::default()
             },
         );
-        assert_eq!(state.find_index.get_untracked(), 0);
+        assert_eq!(state.find.index.get_untracked(), 0);
 
         press_named(&mut ui, NamedKey::Escape, Modifiers::default());
-        assert!(!state.find_open.get_untracked());
+        assert!(!state.find.open.get_untracked());
         assert_eq!(focused_node(), buffer.host.get());
     }
 
@@ -26858,37 +27168,42 @@ mod tests {
         shortcut(&mut ui, "f");
         ui.update();
         type_text(&mut ui, "foo");
-        assert_eq!(state.find_matches.get_untracked().len(), 3);
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 3);
 
         click_text_action(&mut ui, "Aa");
         ui.update();
-        assert_eq!(state.find_matches.get_untracked().len(), 1);
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 1);
         click_text_action(&mut ui, "Aa");
         ui.update();
-        assert_eq!(state.find_matches.get_untracked().len(), 3);
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 3);
 
         state.set_find_query(r"\d+".to_owned());
         ui.update();
         click_text_action(&mut ui, ".*");
         ui.update();
-        assert_eq!(state.find_matches.get_untracked().len(), 3);
-        assert_eq!(state.find_error.get_untracked(), None);
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 3);
+        assert_eq!(state.find.error.get_untracked(), None);
 
         state.set_find_query("(".to_owned());
         ui.update();
         assert!(
-            state.find_error.get_untracked().is_some(),
+            state.find.error.get_untracked().is_some(),
             "an invalid regex is shown as an error"
         );
-        assert!(state.find_matches.get_untracked().is_empty());
+        assert!(state.find.highlights.get_untracked().matches.is_empty());
         assert!(
-            visible_text().contains("unclosed"),
-            "the error text is displayed safely: {}",
+            visible_text().contains(FIND_REGEX_ERROR),
+            "the short error text is displayed safely: {}",
+            visible_text()
+        );
+        assert!(
+            !visible_text().contains("unclosed"),
+            "the regex engine's raw diagnostic is not shown: {}",
             visible_text()
         );
 
         press_named(&mut ui, NamedKey::Escape, Modifiers::default());
-        assert!(!state.find_open.get_untracked());
+        assert!(!state.find.open.get_untracked());
     }
 
     #[test]
@@ -26899,17 +27214,17 @@ mod tests {
         let buffer = buffer_of(&state, "p1");
         shortcut(&mut ui, "h");
         ui.update();
-        assert!(state.find_open.get_untracked());
-        assert_eq!(focused_node(), state.find_replace_input.get());
+        assert!(state.find.open.get_untracked());
+        assert_eq!(focused_node(), state.find.replace_input.get());
         state.set_find_query("foo".to_owned());
         state.set_find_replace("X".to_owned());
         ui.update();
-        assert_eq!(state.find_matches.get_untracked().len(), 3);
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 3);
 
         click_text_action(&mut ui, "1件置換");
         ui.update();
         assert_eq!(buffer.text.get_untracked(), "X bar foo baz foo");
-        assert_eq!(state.find_matches.get_untracked().len(), 2);
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 2);
 
         press_named(&mut ui, NamedKey::Escape, Modifiers::default());
         assert_eq!(focused_node(), buffer.host.get());
@@ -26935,6 +27250,285 @@ mod tests {
             "foo bar foo baz foo",
             "one undo restores the bulk replacement"
         );
+    }
+
+    #[test]
+    fn find_controls_keep_focus_and_undo_working() {
+        let source = FakeSource::new(&[("p1", "One", "alpha beta alpha gamma alpha")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        ui.update();
+
+        shortcut(&mut ui, "f");
+        ui.update();
+        type_text(&mut ui, "alpha");
+        ui.update();
+        assert_eq!(focused_node(), state.find.query_input.get());
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 3);
+
+        click_text_action(&mut ui, "Aa");
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            state.find.query_input.get(),
+            "clicking a toggle restores the search input"
+        );
+        click_text_action(&mut ui, ".*");
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            state.find.query_input.get(),
+            "clicking the regex toggle restores the search input"
+        );
+        click_text_action(&mut ui, ".*");
+        ui.update();
+        click_text_action(&mut ui, "Aa");
+        ui.update();
+        type_text(&mut ui, "x");
+        ui.update();
+        assert_eq!(
+            state.find.query.get_untracked(),
+            "alphax",
+            "typing after the toggle still reaches the search input"
+        );
+        state.set_find_query("alpha".to_owned());
+        ui.update();
+
+        click_icon_button(&mut ui, &icons::EXPAND_MORE.ch.to_string());
+        ui.update();
+        assert_eq!(state.find.index.get_untracked(), 1);
+        assert_eq!(
+            focused_node(),
+            state.find.query_input.get(),
+            "the next-match button keeps focus in the search input"
+        );
+        click_icon_button(&mut ui, &icons::CHEVRON_UP.ch.to_string());
+        ui.update();
+        assert_eq!(state.find.index.get_untracked(), 0);
+        assert_eq!(focused_node(), state.find.query_input.get());
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(!state.find.open.get_untracked());
+        buffer.host.focus();
+        ui.update();
+        let (_, _, view) = state.active_view().expect("the active view");
+        view.editor.select(0, 0);
+        ui.update();
+        type_text(&mut ui, "X");
+        ui.update();
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "Xalpha beta alpha gamma alpha",
+            "the editor edit is new"
+        );
+        shortcut(&mut ui, "f");
+        ui.update();
+        buffer.host.focus();
+        ui.update();
+        click_text_action(&mut ui, "Aa");
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "a control clicked while the editor was focused returns to the editor"
+        );
+        shortcut(&mut ui, "z");
+        ui.update();
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "alpha beta alpha gamma alpha",
+            "Ctrl+Z still undoes the editor edit after clicking a bar control"
+        );
+    }
+
+    #[test]
+    fn replace_buttons_keep_focus_in_the_replace_field() {
+        let source = FakeSource::new(&[("p1", "One", "foo foo")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        shortcut(&mut ui, "h");
+        ui.update();
+        state.set_find_query("foo".to_owned());
+        ui.update();
+        type_text(&mut ui, "X");
+        ui.update();
+        assert_eq!(state.find.replace.get_untracked(), "X");
+        assert_eq!(focused_node(), state.find.replace_input.get());
+
+        click_text_action(&mut ui, "1件置換");
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "X foo");
+        assert_eq!(
+            focused_node(),
+            state.find.replace_input.get(),
+            "replacing one match restores the replace input"
+        );
+        type_text(&mut ui, "Y");
+        ui.update();
+        assert_ne!(
+            state.find.replace.get_untracked(),
+            "X",
+            "typing after the replace button reaches the replace input"
+        );
+
+        click_text_action(&mut ui, "一括置換");
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            state.find.replace_input.get(),
+            "bulk replace restores the replace input"
+        );
+    }
+
+    #[test]
+    fn find_and_replace_inputs_ignore_preedit_keys() {
+        let source = FakeSource::new(&[("p1", "One", "foo foo")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        shortcut(&mut ui, "f");
+        ui.update();
+        type_text(&mut ui, "foo");
+        ui.update();
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 2);
+        assert_eq!(focused_node(), state.find.query_input.get());
+
+        ime_preedit(&mut ui, Some("にほ"));
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(
+            state.find.index.get_untracked(),
+            0,
+            "Enter during preedit does not step the search"
+        );
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(
+            state.find.index.get_untracked(),
+            0,
+            "arrows during preedit do not step the search"
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(
+            state.find.open.get_untracked(),
+            "Escape during preedit keeps the find bar"
+        );
+        ime_preedit(&mut ui, None);
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(state.find.index.get_untracked(), 1);
+
+        state.set_find_replace("X".to_owned());
+        ui.update();
+        shortcut(&mut ui, "h");
+        ui.update();
+        assert_eq!(focused_node(), state.find.replace_input.get());
+        ime_preedit(&mut ui, Some("にほ"));
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "foo foo",
+            "Enter during preedit does not replace"
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(
+            state.find.open.get_untracked(),
+            "Escape during preedit keeps the replace bar"
+        );
+        ime_preedit(&mut ui, None);
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(!state.find.open.get_untracked());
+    }
+
+    #[test]
+    fn switching_tabs_and_home_hides_the_find_bar() {
+        let source = FakeSource::new(&[("p1", "One", "foo foo"), ("p2", "Two", "foo bar")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "f");
+        ui.update();
+        type_text(&mut ui, "foo");
+        ui.update();
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 2);
+
+        state.open("p2", "Two", "page", true);
+        state.switch_tab(1);
+        ui.update();
+        assert!(
+            !state.find.open.get_untracked(),
+            "switching tabs closes the find bar"
+        );
+        assert!(
+            state.find.highlights.get_untracked().matches.is_empty(),
+            "the old page's highlights are dropped"
+        );
+        assert!(!visible_text().contains("1件置換"));
+
+        shortcut(&mut ui, "f");
+        ui.update();
+        assert!(state.find.open.get_untracked());
+        assert_eq!(
+            state.find.highlights.get_untracked().matches.len(),
+            1,
+            "reopening on the new tab searches the new page"
+        );
+
+        shortcut(&mut ui, "t");
+        ui.update();
+        assert!(
+            state.active_id().is_some_and(|id| is_home_id(&id)),
+            "Ctrl+T opens the home tab"
+        );
+        assert!(
+            !state.find.open.get_untracked(),
+            "going home closes the find bar"
+        );
+        assert!(state.find.highlights.get_untracked().matches.is_empty());
+        shortcut(&mut ui, "f");
+        ui.update();
+        assert!(
+            !state.find.open.get_untracked(),
+            "Ctrl+F does nothing on the home tab"
+        );
+        assert!(!visible_text().contains("1件置換"));
+    }
+
+    #[test]
+    fn find_bar_sits_above_the_daily_button_and_fits_narrow_windows() {
+        let source = FakeSource::new(&[("p1", "One", "foo foo")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        shortcut(&mut ui, "f");
+        ui.update();
+        let bar = find_bar_root(&state).expect("the find bar");
+        let rect = with_doc(|document| document.window_rect(bar).expect("the bar is laid out"));
+        assert_eq!(rect.x, 20);
+        assert_eq!(rect.width, 460);
+        assert_eq!(
+            rect.y + rect.height,
+            900 - 60,
+            "the bar ends 60px above the window bottom"
+        );
+        assert!(
+            rect.y + rect.height <= 900 - 18 - 30 - 12,
+            "the bar clears the daily button by 12px"
+        );
+
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(400, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        let bar = find_bar_root(&state).expect("the find bar");
+        let rect = with_doc(|document| document.window_rect(bar).expect("the bar is laid out"));
+        assert_eq!(rect.x, 20);
+        assert_eq!(rect.width, 360, "narrow windows keep 20px gutters");
     }
 
     #[test]
@@ -27059,7 +27653,7 @@ mod tests {
         state.set_find_query("target".to_owned());
         ui.update();
         ui.update();
-        assert_eq!(state.find_matches.get_untracked().len(), 1);
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 1);
         let scroll = state.view_for_id("p1").expect("view").1.scroll;
         assert!(
             scroll.scroll_offset().y > 0.0,
@@ -27252,13 +27846,13 @@ mod tests {
         state.set_find_query("foo".to_owned());
         state.set_find_replace("foofoo".to_owned());
         ui.update();
-        assert_eq!(state.find_matches.get_untracked().len(), 2);
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 2);
 
         click_text_action(&mut ui, "1件置換");
         ui.update();
         assert_eq!(buffer.text.get_untracked(), "foofoo foo");
-        let matches = state.find_matches.get_untracked();
-        let index = state.find_index.get_untracked();
+        let matches = state.find.highlights.get_untracked().matches;
+        let index = state.find.index.get_untracked();
         assert_eq!(
             matches.get(index).map(|range| range.start),
             Some(7),
