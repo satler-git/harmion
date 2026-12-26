@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -22,14 +23,27 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
 fn temp_root(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "wiki-node-attachment-{}-{}-{name}",
+    let name = format!(
+        "hn-{}-{}-{name}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos()
-    ));
+    );
+    // The fake node and wiki-server sockets live inside the root, and Unix
+    // socket paths are limited to SUN_LEN (108 bytes on Linux). CI's TMPDIR is
+    // a long nix-shell directory, so use /tmp when the path would not fit.
+    const SUN_PATH_LIMIT: usize = 108;
+    let suffix = "/wiki.sock";
+    let base = if std::env::temp_dir().as_os_str().as_bytes().len() + 1 + name.len() + suffix.len()
+        >= SUN_PATH_LIMIT
+    {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let root = base.join(name);
     std::fs::create_dir_all(&root).unwrap();
     root
 }

@@ -2,6 +2,7 @@
 //! methods, then restart against the same `--data` file.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -45,14 +46,27 @@ impl Drop for Server {
 }
 
 fn temp_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "wiki-socket-test-{}-{}",
+    let name = format!(
+        "ws-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
-    ));
+    );
+    // The default socket path adds `/runtime/harmion/wiki.sock` below the
+    // root, and Unix socket paths are limited to SUN_LEN (108 bytes on Linux).
+    // CI's TMPDIR is a long nix-shell directory, so use /tmp when needed.
+    const SUN_PATH_LIMIT: usize = 108;
+    let suffix = "/runtime/harmion/wiki.sock";
+    let base = if std::env::temp_dir().as_os_str().as_bytes().len() + 1 + name.len() + suffix.len()
+        >= SUN_PATH_LIMIT
+    {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let root = base.join(name);
     std::fs::create_dir_all(&root).unwrap();
     root
 }
