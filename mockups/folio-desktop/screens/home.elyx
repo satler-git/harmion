@@ -9,13 +9,14 @@ import "../assets/icons/clock.svg" as iconClock
 import "../assets/icons/link.svg" as iconLink
 import "../assets/icons/search.svg" as iconSearch
 import "../assets/icons/sort.svg" as iconSort
+import "../assets/icons/history.svg" as iconHistory
 import "../assets/icons/circle-slash.svg" as iconCircleSlash
 
 @with-context()
 file {}
 
 home = frame {
-  doc: "Ctrl+T で開く一時的なホーム。固定のホームタブは持たず、ここからページを開くとこのタブごと上書きされる。1タブだけなのでタブバー・戻る/進む・+ は描かず、上端の 42px は高さの予約として空ける。更新の新しい順に6列4段のカードで並べ、各カードはタイトルを最上部に置いて本文の抜粋を見せる（サムネイル付きはタイトル → 画像 → 抜粋の順）。タイトルは長くても2行まで。抜粋は5行までで、4行目まではそのまま見せ、5行目だけを下端の面の色へ抜く。24枚の内訳: 長文=card1/5/8/11/15/18/21、1行の短文=card2/6/9/13/16/20/23、空ページ（本文なし）=card3/10/17/24、画像サムネイル=card4/7/12/14/19/22（card12/19 は抜粋なし、card5 はタイトル2行）。並び順はラベルを持たない3つのアイコンで切り替え、選択中のものだけ面で示す。",
+  doc: "Ctrl+T で開く一時的なホーム。固定のホームタブは持たず、ここからページを開くとこのタブごと上書きされる。1タブだけなのでタブバー・戻る/進む・+ は描かず、上端の 42px は高さの予約として空ける。更新の新しい順に6列4段のカードで並べ、各カードはタイトルを最上部に置いて本文の抜粋を見せる（サムネイル付きはタイトル → 画像 → 抜粋の順）。タイトルは長くても2行まで。抜粋は5行までで、4行目まではそのまま見せ、5行目だけを下端の面の色へ抜く。24枚の内訳: 長文=card1/5/8/11/15/18/21、1行の短文=card2/6/9/13/16/20/23、空ページ（本文なし）=card3/10/17/24、画像サムネイル=card4/7/12/14/19/22（card12/19 は抜粋なし、card5 はタイトル2行）。並び順はラベルを持たない4つのアイコンで切り替え、選択中のものだけ面で示す。",
   left: 0px,
   top: 0px,
   width: 1440px,
@@ -59,7 +60,7 @@ home = frame {
       padding: [16px, 20px, 0px],
       children: [headerRow, cardGrid],
 
-      // 左は並び順のアイコン3つ、右は入口のアイコンだけ。件数も説明も出さない。
+      // 左は並び順のアイコン4つ、右は入口のアイコンだけ。件数も説明も出さない。
       headerRow = frame {
         width: 100%,
         height: 36px,
@@ -67,15 +68,15 @@ home = frame {
         children: [sortGroup, headerActions],
 
         // 選択中のものだけ面で示す。ラベルは持たない。
-        // 3つを1つの薄いセグメント枠にまとめ、各ボタンは 38×32px。見た目は 16px。
+        // 4つを1つの薄いセグメント枠にまとめ、各ボタンは 38×32px。見た目は 16px。
         sortGroup = frame {
-          doc: "並び順の3つを1つの薄いセグメント枠にまとめる。ホバーで surface-hover の角丸背景を出す。",
+          doc: "並び順の4つを1つの薄いセグメント枠にまとめる。ホバーで surface-hover の角丸背景を出す。",
           height: 36px,
           layout: {stack: {align-items: .center, item-gap: 2px}},
           fill: colorTokens.colors.surface,
           corner-radius: 8px,
           padding: 2px,
-          children: [sortUpdated, sortLinked, sortOrphan],
+          children: [sortUpdated, sortFrecency, sortLinked, sortOrphan],
 
           sortUpdated = frame {
             doc: "更新の新しい順。",
@@ -91,6 +92,22 @@ home = frame {
               height: 16px,
               fill: colorTokens.colors.text,
               contents: iconSort
+            }
+          }
+
+          sortFrecency = frame {
+            doc: "よく開く順。",
+            width: 38px,
+            height: 32px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 7px,
+            children: sortFrecencyIcon,
+
+            sortFrecencyIcon = asset {
+              width: 16px,
+              height: 16px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconHistory
             }
           }
 

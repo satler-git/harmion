@@ -4,9 +4,10 @@ import "./editor.elyx" as editorScreen
 import "../assets/icons/close.svg" as iconClose
 import "../assets/icons/trash.svg" as iconTrash
 
-// メタ情報とプロパティの確認だけを担う軽量なポップアップ。リンクとバックリンクは本文の下に置き、ここには出さない。
+// メタ情報とプロパティの編集を担うポップアップ。リンクとバックリンクは本文の下に置き、ここには出さない。
+// プロパティは user.* だけを出す。キーは内部の名前空間を外し、名前だけを出す。
 inspector = frame {
-  doc: "Ctrl+I のポップアップ。タイトル、読み取り専用のプロパティ、更新日・作成日、ページ削除の入口だけを置く。",
+  doc: "Ctrl+I のポップアップ。タイトル、user.* プロパティの一覧とインライン編集、追加フォーム、更新日・作成日、ページ削除の入口を置く。",
   left: 0px,
   top: 0px,
   width: 1440px,
@@ -80,12 +81,12 @@ inspector = frame {
     }
 
     // user.* だけを出す。wiki.* と他アプリの属性はここに現れない。
-    // キーは内部の名前空間を外し、名前だけを出す。
+    // 追加も削除も同じ一覧の中で行う。キーは名前だけを等幅で出す。
     propsSection = frame {
-      doc: "user.* のプロパティを読み取り専用の素の行で示す。wiki.* と他アプリが書いた属性は一覧に出さない。内部の名前空間は user.* だが、画面にはキー名だけを出す。箱・背景・hover は付けない。",
+      doc: "user.* のプロパティ一覧。未編集の行は箱・背景を持たない素の行で、値のテキストをクリックするとその場で入力欄になる。due の行が編集中で、値の入力欄が bg 面、1px accent 枠、外側 2px の accent リングを持つ。各行の右端に 28px の削除ボタン（ゴミ箱）を置く。一覧の下に、名前と値の入力欄と「追加」ボタンを1行で置く。追加したキーは user.* として保存し、空の名前では追加できない。",
       width: 100%,
-      layout: {stack: {direction: .column, item-gap: 10px}},
-      children: [propsLabel, propRow1, propRow2, propRow3],
+      layout: {stack: {direction: .column, item-gap: 8px}},
+      children: [propsLabel, propList, divider, addForm],
 
       propsLabel = text {
         fill: colorTokens.colors.text-muted,
@@ -93,69 +94,211 @@ inspector = frame {
         font-size: typeScale.typeScale.tab
       }
 
-      propRow1 = frame {
+      propList = frame {
         width: 100%,
-        height: 32px,
-        layout: {stack: {align-items: .center, item-gap: 12px}},
-        children: [key1, value1],
+        layout: {stack: {direction: .column, item-gap: 2px}},
+        children: [propRow1, propRow2, propRow3],
 
-        key1 = text {
-          width: 120px,
-          fill: colorTokens.colors.text-muted,
-          contents: "status",
-          font-size: 12.5,
-          font-family: "Monaspace Argon"
+        propRow1 = frame {
+          width: 100%,
+          height: 32px,
+          layout: {stack: {align-items: .center, item-gap: 8px}},
+          children: [key1, value1, delete1],
+
+          key1 = text {
+            width: 112px,
+            fill: colorTokens.colors.text-muted,
+            contents: "status",
+            font-size: 12.5,
+            font-family: "Monaspace Argon"
+          }
+
+          value1 = text {
+            width: 324px,
+            fill: colorTokens.colors.text,
+            contents: "進行中",
+            font-size: typeScale.typeScale.small
+          }
+
+          delete1 = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: delete1Icon,
+
+            delete1Icon = asset {
+              width: 13px,
+              height: 13px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconTrash
+            }
+          }
         }
 
-        value1 = text {
+        propRow2 = frame {
           width: 100%,
-          fill: colorTokens.colors.text,
-          contents: "進行中",
-          font-size: typeScale.typeScale.small
+          height: 32px,
+          layout: {stack: {align-items: .center, item-gap: 8px}},
+          children: [key2, editingRing, delete2],
+
+          key2 = text {
+            width: 112px,
+            fill: colorTokens.colors.text-muted,
+            contents: "due",
+            font-size: 12.5,
+            font-family: "Monaspace Argon"
+          }
+
+          // インライン編集。値の欄だけを入力欄に替え、外側に accent のリングを出す。
+          editingRing = frame {
+            width: 324px,
+            height: 32px,
+            layout: {stack: {}},
+            fill: {color: colorTokens.colors.accent, opacity: 0.3},
+            corner-radius: 8px,
+            padding: 2px,
+            children: editingField,
+
+            editingField = frame {
+              width: 320px,
+              height: 28px,
+              layout: {stack: {align-items: .center, item-gap: 1px}},
+              fill: colorTokens.colors.bg,
+              border: colorTokens.colors.accent,
+              corner-radius: 6px,
+              padding: [0px, 8px],
+              children: [editingText, editingCaret],
+
+              editingText = text {
+                fill: colorTokens.colors.text,
+                contents: "2026-12-27",
+                font-size: typeScale.typeScale.small
+              }
+
+              editingCaret = frame {
+                width: 2px,
+                height: 16px,
+                fill: colorTokens.colors.accent
+              }
+            }
+          }
+
+          delete2 = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: delete2Icon,
+
+            delete2Icon = asset {
+              width: 13px,
+              height: 13px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconTrash
+            }
+          }
+        }
+
+        propRow3 = frame {
+          width: 100%,
+          height: 32px,
+          layout: {stack: {align-items: .center, item-gap: 8px}},
+          children: [key3, value3, delete3],
+
+          key3 = text {
+            width: 112px,
+            fill: colorTokens.colors.text-muted,
+            contents: "review",
+            font-size: 12.5,
+            font-family: "Monaspace Argon"
+          }
+
+          value3 = text {
+            width: 324px,
+            fill: colorTokens.colors.text,
+            contents: "毎月末",
+            font-size: typeScale.typeScale.small
+          }
+
+          delete3 = frame {
+            width: 28px,
+            height: 28px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 6px,
+            children: delete3Icon,
+
+            delete3Icon = asset {
+              width: 13px,
+              height: 13px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconTrash
+            }
+          }
         }
       }
 
-      propRow2 = frame {
+      divider = frame {
         width: 100%,
-        height: 32px,
-        layout: {stack: {align-items: .center, item-gap: 12px}},
-        children: [key2, value2],
-
-        key2 = text {
-          width: 120px,
-          fill: colorTokens.colors.text-muted,
-          contents: "due",
-          font-size: 12.5,
-          font-family: "Monaspace Argon"
-        }
-
-        value2 = text {
-          width: 100%,
-          fill: colorTokens.colors.text,
-          contents: "2026-12-27",
-          font-size: typeScale.typeScale.small
-        }
+        height: 1px,
+        fill: colorTokens.colors.hairline
       }
 
-      propRow3 = frame {
+      // 追加フォーム。名前は空のままなら追加できない。値は空でもよい。
+      addForm = frame {
         width: 100%,
         height: 32px,
-        layout: {stack: {align-items: .center, item-gap: 12px}},
-        children: [key3, value3],
+        layout: {stack: {align-items: .center, item-gap: 8px}},
+        children: [newKey, newValue, addButton],
 
-        key3 = text {
-          width: 120px,
-          fill: colorTokens.colors.text-muted,
-          contents: "review",
-          font-size: 12.5,
-          font-family: "Monaspace Argon"
+        newKey = frame {
+          width: 132px,
+          height: 28px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.bg,
+          border: colorTokens.colors.control-border,
+          corner-radius: 6px,
+          padding: [0px, 8px],
+          children: newKeyPlaceholder,
+
+          newKeyPlaceholder = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "名前",
+            font-size: typeScale.typeScale.caption
+          }
         }
 
-        value3 = text {
-          width: 100%,
-          fill: colorTokens.colors.text,
-          contents: "毎月末",
-          font-size: typeScale.typeScale.small
+        newValue = frame {
+          width: 268px,
+          height: 28px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.bg,
+          border: colorTokens.colors.control-border,
+          corner-radius: 6px,
+          padding: [0px, 8px],
+          children: newValuePlaceholder,
+
+          newValuePlaceholder = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "値",
+            font-size: typeScale.typeScale.caption
+          }
+        }
+
+        addButton = frame {
+          width: 64px,
+          height: 28px,
+          layout: {stack: {justify-content: .center, align-items: .center}},
+          fill: colorTokens.colors.surface-hover,
+          border: colorTokens.colors.control-border,
+          corner-radius: 6px,
+          children: addLabel,
+
+          addLabel = text {
+            fill: colorTokens.colors.text,
+            contents: "追加",
+            font-size: typeScale.typeScale.caption
+          }
         }
       }
     }

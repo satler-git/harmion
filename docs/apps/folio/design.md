@@ -86,7 +86,7 @@
 
 実装メモ（2026-12-22、2026-12-23 更新）:
 
-- `Ctrl+I` は読み取り専用のモーダルで、上部にタイトルと閉じるボタン、本文に `user.*` のみを「プロパティ」として read-only の素の行で表示し（キーは等幅 `text-muted`、値は sans で箱・背景なし、未編集のため hover も付けない）、フッターはテキストのみの「更新 YYYY-MM-DD HH:MM」「作成 YYYY-MM-DD HH:MM」（アイコンなし）と右下に「ページを削除」を置く。語数・タグ・別名・種類の行は出さない（種類の内部値 `page` 等も画面に出さない）。`user.*` の編集・追加・削除は未実装。ポップアップは上端から 180px の位置に置く。
+- `Ctrl+I` はモーダルで、上部にタイトルと閉じるボタン、本文に `user.*` のみを「プロパティ」として表示し（キーは等幅 `text-muted`、値は sans）、値のインライン編集・追加フォーム・行ごとの削除ボタンを持つ（§4.2）。フッターはテキストのみの「更新 YYYY-MM-DD HH:MM」「作成 YYYY-MM-DD HH:MM」（アイコンなし）と右下に「ページを削除」を置く。語数・タグ・別名・種類の行は出さない（種類の内部値 `page` 等も画面に出さない）。ポップアップは上端から 180px の位置に置く。
 - ホームタブやアクティブページが無いときは開かない。表示はアクティブタブ（ホスト）の情報で、埋め込み内の編集から開いた場合もホストの情報・ホストへのフォーカス復帰になる。
 - 表・コード・埋め込み・Interpreter のブレイクアウトは廃止し、本文 800px 内に収める。ブレイクアウトを維持するのは幅広画像だけで、intrinsic width が 800px を超えるとき `breakout = min(80, max(0, (幅-800)/2 - 24))` の範囲で左右へ広げ、狭い窓では縮小する。
 - 本文タイポグラフィは上余白 56px（タイトル y≈100）、本文 15px・行高 1.75、見出し h1=24 / h2=19 / h3=16。タイトル入力欄は 30px を維持する。
@@ -94,7 +94,7 @@
 
 残制限（2026-12-23）:
 
-- インスペクタの `user.*` は read-only で、編集・追加・削除は未実装。
+- インスペクタの `user.*` 編集は §4.2 の設計で、第3弾で実装する（2026-12-26 時点は read-only）。
 - パレット/カレンダーのスクリムは全画面（モックは top 42px から）。モーダル中に背面の top bar を操作させないための例外。
 - 未作成リンクは破線下線（2026-12-26 時点の実装は 1px・3px on / 6px off）。ピッチ・太さ・色の候補は [screens/link-details.elyx](../../../mockups/folio-desktop/screens/link-details.elyx) で比較中（§5.7・§12）。
 - 埋め込みフォーカス時の `Ctrl+E` キーヒントは、キー処理を配線しないヒントは誤誘導になるため表示しない。
@@ -138,6 +138,31 @@
 - モック同期: `screens/status.elyx`・`components/status.elyx`・`mockups/mote-hud/status.elyx` に詳細展開時のコピーボタン、生エラー本文、`badgeUnreachable` と到達不能時のバッジ整合を反映した。
 - HUD の現行ポップオーバーは 272px 幅・padding 12px・行間 6px・角丸 10px・再試行ボタン 26px のコンパクト形。ドラフトはこの寸法を `statusPopover` のインスタンス上書き（幅・padding・`item-gap`・角丸・ボタンの高さ）で再現し、HUD に無い状態バッジと詳細展開を共通案として足している。
 
+### 4.2 インスペクタのプロパティ編集（`Ctrl+I`）
+
+正本のモックは [screens/inspector.elyx](../../../mockups/folio-desktop/screens/inspector.elyx)。2026-12-26 時点の実装は read-only で、第3弾でこの節の編集 UI を入れる。
+
+- パネルは幅 520px、`elevated`、角丸 12px、上端から 180px、padding 20px、縦の間隔 20px。ヘッダはタイトル（24px SemiBold）と 28px の閉じるボタン。フッターとタイトル以外のメタ情報の構成は §4 の現行どおり。
+- 本文は `user.*` だけを「プロパティ」として出す（`wiki.*` と他アプリの属性は出さない）。キーは内部の名前空間 `user.` を外し、Monaspace Argon 12.5px `text-muted` で 112px の列に置く。値は sans 13px `text`。行は高さ 32px・行間 2px で、未編集の行は箱も背景も持たない（ホバー時のみ `surface-hover` の角丸 6px の面を出してよい）。値の列をクリックする（または行にフォーカスして `Enter`）と、その値だけがインラインの入力欄になる。
+- インライン編集の入力欄は `bg` 面、1px `control-border`、角丸 6px、高さ 28px、左右 padding 8px。フォーカス中は枠を `accent` にし、外側 2px を `accent` 30% のリングで囲む（§5.7 の入力欄と同じ）。`Enter` またはフォーカスを外して確定、`Esc` で取り消す。IME 変換中は `Enter`・`Esc` で確定・取り消しをしない。値が変わらないときは書かない。確定は本文と同じ自動保存に乗る。
+- 各行の右端に 28×28px の削除ボタン（ゴミ箱 13px）を置く。平常は `text-faint`、ホバーまたはフォーカスで `danger` と `surface-hover` の角丸 6px の面にする。押すと確認を挟まずその `user.*` 属性を消す。行が最後の1件になっても一覧は空のままで、追加フォームは残る。
+- 一覧の下に 1px `hairline` の区切り線を置き、追加フォームを1行で出す。名前欄（132×28px、プレースホルダ「名前」）と値欄（残り幅、プレースホルダ「値」）は `bg` 面＋1px `control-border`、角丸 6px、高さ 28px、左右 padding 8px。右端に 64×28px の「追加」ボタン（`surface-hover` 面＋1px `control-border`、角丸 6px、12px `text`）を置く。
+- 名前は trim して使い、先頭の `user.` は外す。名前が空のときは「追加」ボタンを `opacity: 0.45` にして押せない。値は空でもよい。既存のキーと同じ名前を追加したら行を増やさず既存の値を置き換える。追加するとフォームを空にして名前欄へフォーカスを戻す。追加・変更・削除は `user.*` 属性だけを書き換え、`wiki.*` と他アプリの属性には触れない。
+- フッターはテキストのみの「更新 YYYY-MM-DD HH:MM」「作成 YYYY-MM-DD HH:MM」と右下の「ページを削除」。ページ削除は §9 の確認ダイアログへ進み、プロパティの削除とは別物とする。
+
+### 4.3 設定画面（`Ctrl+K` → 設定）
+
+正本のモックは [screens/settings.elyx](../../../mockups/folio-desktop/screens/settings.elyx)。2026-12-26 時点の実装は「設定」ページを開く暫定で、第3弾でこの画面に置き換える。
+
+- `Ctrl+K` の「設定」コマンドから開くモーダル。中央寄せの幅 640px、上端 180px、`elevated`、角丸 12px、影は既存ポップアップと同じ、padding 20px、縦の間隔 20px。背景は `bg` のスクリムで沈める。`Esc`・スクリム・右上の 28px の × で閉じ、フォーカスを元の面へ戻す。保存ボタンを持たず、変更はその場で保存する。
+- 節は「テンプレート」と「ホーム」。節ラベルは 13px `text-muted`、項目名は 13px `text`、行は高さ 36px で、値を右側のコントロールに置く。説明文や補足は置かない。
+- 「テンプレート」の「デイリー」は今日のデイリーを作るときのテンプレート、「新規ページ」は新しいページを空のまま作るときの既定テンプレート。どちらも `folio-settings` Content の属性に保存し、値はテンプレート Content の ID、未設定は「なし」。
+- 選択欄は幅 260px、高さ 32px（`bg` 面、1px `control-border`、角丸 6px、左右 padding 10px、13px の値と右端の `chevron-down` 14px `text-faint`）。押すと直下に同じ幅の一覧を開く。一覧は `elevated`、1px `hairline-strong`、角丸 8px、影、padding 4px。先頭に「なし」、その下に `template` kind のページをタイトル順で並べ、現在値の行だけ `surface-hover` の面と右端の `check`（`accent`）で示す。項目は高さ 30px、左右 padding 10px、角丸 6px、13px `text`。最大8行で、超える分はスクロールする。選択するとその場で保存して閉じる。一覧を開いているときの `Esc` は先に一覧だけを閉じる。
+- 「ホーム」の「既定の並び順」は「更新の新しい順」「よく開く順」「リンクが多い順」「孤立ページ」の4択をセグメントで置く。コンテナは `bg` 面＋1px `control-border`、角丸 6px、高さ 32px、padding 2px、gap 2px。選択中のセグメントは `surface-hover` 面＋`text`、他は `text-muted`。内部値は `updated` / `frecency` / `linked` / `orphan` とし、未設定・未知の値は `updated` として読む。
+- ホーム右上の3つの並び替えボタンは、そのウィンドウで開いている間の切り替えだけを行い、既定の並び順を書き換えない。ホームを開くたびに `user.home-sort` から既定を読む。
+- 保存先は kind に `folio-settings` を持つ Content 1件（旧「設定」ページも読む）。無いときは最初の変更時に本文空の Content を作る。属性は `user.daily-template`（既存）、`user.new-page-template`、`user.home-sort`。`folio-settings` はパレットの候補とリンク補完の候補・作成から除く。
+- デイリーの生成は従来どおり `folio-settings` の `user.daily-template` が指すテンプレートを `{変数|フィルタ}` で展開する（[daily-note.md](daily-note.md) §5）。新規ページの既定テンプレートも同じ変数・フィルタで展開し、`{title}` には新しいページのタイトルを使い、テンプレート先頭の `user.*` frontmatter を新しいページの属性へコピーする（FR-58）。テンプレートが未設定・参照先なし・展開できないときは本文空で作る。`Ctrl+N`、未作成リンクからの作成、パレットの作成行、リンク補完の作成行のすべてに同じ規則を適用する。
+
 ## 5. 読み書きの体験
 
 ### 5.1 開いたら編集
@@ -146,7 +171,7 @@
 
 - 編集単位は文書1本。見出し・箇条書き・表・コードフェンスは `wiki-core` の派生解析であり、ブロック単位で本文を分けない。
 - カーソルのある行は記号を淡色で出し、他の行は記号を隠して描画する。IME 変換中は再解析も装飾の切り替えもしない。
-- 表はセルを直接編集し、コードフェンスは言語ラベル・行番号・コピー（アイコン、常時表示）を持つ。
+- 表はセルを直接編集し、コードフェンスは言語ラベル・行番号・コピー（アイコン、常時表示）を持つ。表の折り返しと行・列の編集は §5.9。
 - 保存は自動（停止後 800ms のデバウンス）。失敗だけ知らせる。
 
 実装メモ（2026-12-22）:
@@ -259,13 +284,36 @@
 - タブと IME: タブを切り替えるとバーを閉じ、ホームタブでは表示しない（ホームから戻っても開き直さない）。検索／置換入力の IME 変換中は `Enter`・`Esc`・矢印キーをバー操作に使わない。
 - 本文の一致箇所は既存の `FIND_MATCH` / `FIND_ACTIVE` の面で示す（モックの状態バーでは入力欄の状態を主に見せる）。
 
+### 5.8 リンク補完（`[[...]]`）
+
+正本のモックは [screens/link-completion.elyx](../../../mockups/folio-desktop/screens/link-completion.elyx)。
+
+- 本文の編集面で `[[` を入力すると、キャレットの直下に補完ポップアップを開く。`![[` でも `!` を残したまま同じ補完を使う。キャレットがリンクの外へ出るか `]]` を閉じると閉じる。`Esc` でも閉じ、本文は変えない。IME 変換中は開かない・更新しない・`Enter`/`Esc`/矢印で操作しない。
+- 絞り込み語は `[[` の後ろからキャレットまでの文字列（trim する）。対象はページのタイトルだけ（snippet・添付・`folio-settings` は出さない）。大文字小文字を区別せず部分一致し、前方一致を先に、次に部分一致、各群の中は更新の新しい順（同時刻は Content ID 昇順）で並べる。絞り込み語が空のときは更新の新しい順の候補だけを出し、作成行は出さない。
+- ポップアップは幅 360px、`elevated`、1px `hairline-strong`、角丸 10px、影は既存ポップアップと同じ、padding 4px。キャレットの左端に揃え、キャレットの下端から 4px 下に置く。ウィンドウの左右端から 12px を保つように横位置をクランプし、下に収まらないときはキャレットの上へ反転する。
+- 候補は高さ 30px、左右 padding 10px、角丸 6px、13px `text`。選択中の行だけ `surface-hover` の面で示し、枠線は付けない。ホバーも同じ面にする。絞り込み語と一致した部分だけを `accent` にする。候補は最大 20 件に絞り、一覧の高さは最大 8 行分（240px）で、溢れる分は縦にスクロールする。スクロールバーは溢れているときだけ右端に 4px 幅で出し、トラックを `hairline`、つまみを `control-border` にする。`↑`/`↓` で選択を移し、選択行が見える位置へスクロールする。
+- 完全一致するタイトルのページが無く、絞り込み語が空でないときは、候補一覧の下に 1px `hairline` の区切り線を置き、`＋ 『X』を作成` の行を高さ 34px で固定表示する。アイコンと文字は `accent`。作成行も `↑`/`↓` の選択対象に含め、選択中の面は候補と同じ `surface-hover`。完全一致するページがあるとき、絞り込み語が空のときは出さない。
+- `Enter`（または行のクリック）で確定する。既存ページを選ぶと、入力中の `[[...` を `[[タイトル]]` に置き換え、キャレットを閉じ記号の後ろへ置く（`![[` なら `!` を残す）。作成行を選ぶと、そのタイトルで新しいページを作成し（§4.3 の新規ページ既定テンプレートを使う）、元のタブの入力を `[[タイトル]]` に置き換えてから、そのページを新しいタブで開く（元のタブは残す。Android と同じ）。いずれも 1 回の undo で戻せる本文の編集にする。
+
+### 5.9 表の折り返しと行・列編集
+
+正本のモックは [screens/table-edit.elyx](../../../mockups/folio-desktop/screens/table-edit.elyx)、操作バーは [components/table-controls.elyx](../../../mockups/folio-desktop/components/table-controls.elyx)。
+
+- 表は本文 800px のカラム内に置く。セルの文字は列幅に合わせて折り返し、行の高さは最も高いセルに合わせる。セルは左右 12px・上下 8px の padding、13px・行高 1.5。ヘッダは `surface-raised` 面の SemiBold `text-muted`、本文行は面を持たず `text-muted`。フォーカス中のセルだけ文字を `text` にし、セル全体を 1.5px `accent` の枠と角丸 3px で囲む。行の区切りは 1px `hairline`、外枠は 1px `hairline` と角丸 10px。
+- 列幅は内容量から求める。各列の自然な幅を、ヘッダと本文のセルの中で最も広い「1行にしたときの文字幅」＋左右 padding 24px とし、96px〜320px にクランプする。合計が 800px 未満のときは、余りを自然な幅の比で各列へ配分して表を 800px いっぱいに広げる。合計が 800px を超えるときは自然な幅のまま表を 800px のビューポートでクリップし、表の中だけを横スクロールする。列幅はセルの編集・行や列の追加削除のたびに計算し直す。
+- 横スクロールのビューポートは本文幅 800px で、外枠の角丸 10px はビューポートに付く。表の下に高さ 8px のスクロールバーを出し、トラックを `hairline`、つまみを `control-border`、角丸 4px にする。つまみの幅は見えている割合（ビューポート幅÷表の幅）に合わせる。溢れているときだけ出す。フォーカス中のセルが右端の外へ出たら、そのセルが見える位置まで横スクロールする。
+- 表を編集中（セルまたは Markdown ソースにフォーカスがあるとき）だけ、表の直上右端に高さ 32px の操作バーを出す。バーは表ブロックの一部として高さを取り、編集中だけ表の上に現れる。右端は表のビューポートに揃え、表との間に 6px を空ける。バーの地は `elevated`、1px `control-border`、角丸 8px、padding 2px、ボタン間 2px。ボタンは 28×28px、アイコン 14px `text-muted`、角丸 6px で、ホバー時だけ `surface-hover` の面と `text` のアイコンにする。左から行追加・行削除｜列追加・列削除｜Markdown ソース編集の3組に分け、組の間に高さ 16px の 1px `control-border` を引く。各ボタンはホバーで「行を追加」「行を削除」「列を追加」「列を削除」「Markdown ソース」のツールチップを出す。
+- 操作の対象はフォーカス中のセルのある行・列。行追加はその下に空の本文行を1つ足し、新しい行の同じ列へフォーカスを移す。行削除はその本文行を消し、次の行（最後なら前の行）の同じ列へ移る。ヘッダ行にいるときは行削除を `opacity: 0.45` にして押せない。列追加はその右に空の列を足し、ヘッダも空にする。列削除はその列を消し、列が1つだけのときは `opacity: 0.45` で押せない。行削除で本文行が0になってもよい（ヘッダだけの表にする）。いずれも本文バッファへの1回の undo 可能な編集とし、自動保存に乗せる。
+- Markdown ソース編集のトグルを ON にすると、表の表示をやめて表の Markdown を行単位の等幅ソースとして `code-bg` の面（角丸 10px、padding 上下 12px・左右 16px、12.5px Monaspace Argon、行高 1.65）に出す。操作バーは同じ位置に残し、ソースのボタンだけを `accent-quiet` 面＋1px `accent` 枠＋`accent` アイコンにする。ソース編集中は行・列の4ボタンを `opacity: 0.45` にして押せない。もう一度押して OFF にすると、その時点のソースを表として再描画する。
+
 ## 6. ホーム（`Ctrl+T` の一時タブ）
 
 固定のホームタブを置かない。`Ctrl+T` で一時的に開き、ページを開くとそのタブごと上書きされる。
 
 - **6列の正方形寄りカードグリッドを中央寄せ**にする（220×220、列間16px・行間16px、部分行は左揃え）。幅が狭いときは列数が減る。ヘッダもグリッドの左端に揃える。日付オーバーレイを避けるため領域の下に 120px のボトムスペースを置く。
-- カードの規則: **タイトルを最上部**に置き、SemiBold ＋ `colors.text`。コンテンツ領域は4辺 18px の padding に統一する。本文の抜粋は 11.5px で残り高さを flex で満たし、**実際にオーバーフローしたときだけ**下端に高さ 26px のフェードを出す（カード面の色、ホバー時は hover 面。フェードはコンテンツ領域の下端＝カード下端-18px に接し、上端 35% は透明）。短い抜粋ではフェードを出さない。画像を持つページは**タイトル → 全幅の画像帯 → 抜粋**の順で出し、画像帯は基本 128px（カード幅いっぱい、左右の padding を負マージンで打ち消し、`surface-raised` の面に `contain` で画像全体を表示する）だが、抜粋が収まらないときは不足分だけ縮めて抜粋領域を確保する（最小 96px、それでも溢れる分はフェード）。抜粋は最初の改行で切らず、見出し・フェンスを除いた複数行を連結し、サーバ `model::excerpt()` と GUI `excerpt_of` ともにカードの表示長（160文字）に収める。末尾「…」は付けず、オーバーフローは下端フェードに一本化する（パレットの検索結果行のみ一覧性のため表示側で72文字に切り詰めて「…」を付ける）。`Summary.thumbnail` の実画像を表示し、未取得のときだけ画像プレースホルダのスロットを出す。未作成リンクのカードには「未作成」のサブラベルを出さず、タイトルの色とスタイルだけで区別する。空ページはタイトルのみ。長いタイトルは2行まで。
-- 並び替えは `surface` のセグメント枠（高さ36、padding 2、gap 2）に 38×32px のアイコンボタンを3つ並べる（更新順・リンクが多い順・孤立ページ）。ラベルは出さず、選択中のものだけ面で示す。更新順は各カードの `Summary.updated_at` 降順（同時刻はサーバ順）で、保存・作成で更新したカードは即座に再整列する。サーバの `list` も `updated_at` 降順で返し、node backend の文字列タイムスタンプも解釈する。リンクが多い順は `LINK` アイコン。ツールチップはボタン幅に制約されず 1 行で表示する（`whitespace_nowrap`）。
+- カードの規則: **タイトルを最上部**に置き、SemiBold ＋ `colors.text`。コンテンツ領域は4辺 18px の padding に統一する。本文の抜粋は 11.5px で残り高さを flex で満たし、**実際にオーバーフローしたときだけ**下端に高さ 26px のフェードを出す（カード面の色、ホバー時は hover 面。フェードはコンテンツ領域の下端＝カード下端-18px に接し、上端 35% は透明）。短い抜粋ではフェードを出さない。画像を持つページは**タイトル → 全幅の画像帯 → 抜粋**の順で出し、画像帯は基本 128px（カード幅いっぱい、左右の padding を負マージンで打ち消し、`surface-raised` の面に `contain` で画像全体を表示する）だが、抜粋が収まらないときは不足分だけ縮めて抜粋領域を確保する（最小 96px、それでも溢れる分はフェード）。`Summary.thumbnail` の実画像を表示し、未取得のときだけ画像プレースホルダのスロットを出す。未作成リンクのカードには「未作成」のサブラベルを出さず、タイトルの色とスタイルだけで区別する。空ページはタイトルのみ。長いタイトルは2行まで。
+- **抜粋は行単位で描く**（[screens/home-cards.elyx](../../../mockups/folio-desktop/screens/home-cards.elyx)）。サーバ `model::excerpt()` と GUI `excerpt_of` は、見出し・フェンス・空行・`関連:` 行だけを除いた本文の行を改行でつないだまま 160 文字まで渡し、先頭のインデントを保つ。カードは `\n` で分割し、先頭から最大 6 行を使う。各行は 11.5px `text-muted`・行高 1.45 の行とし、改行を連結しない。行頭に空白＋`-` / `*` / `+` ＋空白があれば箇条書きとして行頭の記号を外し、`•`（11.5px `text-faint`、8px の列）＋4px の間隔を前置する。インデントは行頭の空白から求め、タブ=1段・スペース2個=1段として 9px/段、深さは最大3段（27px）に丸める。箇条書きでない行は記号も字下げも付けない。本文の列は折り返し行の先頭が箇条書きの本文開始位置に揃う。最大 6 行に収まらない分・折り返しで領域を越える分は末尾「…」を付けず、下端フェードに一本化する。フェードは実際に溢れたときだけ出し、行が少ないカードは下端に余白を残す。このカードの抜粋規則はホームと本文下のリンク・2-hop 領域（§8）で共有する。パレットの検索結果行は一覧性のため表示側で72文字に切り詰めて「…」を付ける（従来どおり）。
+- 並び替えは `surface` のセグメント枠（高さ36、padding 2、gap 2）に 38×32px のアイコンボタンを4つ並べる（更新の新しい順・よく開く順・リンクが多い順・孤立ページ）。ラベルは出さず、選択中のものだけ面で示す。ホームを開いたときの既定は設定画面の `user.home-sort`（§4.3）で、未設定なら更新の新しい順。更新順は各カードの `Summary.updated_at` 降順（同時刻はサーバ順）で、保存・作成で更新したカードは即座に再整列する。サーバの `list` も `updated_at` 降順で返し、node backend の文字列タイムスタンプも解釈する。よく開く順は Frecency、リンクが多い順は `LINK` アイコン。ツールチップはボタン幅に制約されず 1 行で表示する（`whitespace_nowrap`）。
 - 右上に定期ノートへの入口（時計 `SCHEDULE`）・新規作成・`Ctrl+K` の 36×36px アイコンを間隔 8px で置く。件数は出さない。
 
 ## 7. コマンドパレット（`Ctrl+K`）
@@ -275,7 +323,7 @@
 - 空入力のときは **Frecency 順**（頻度×直近、現在のページに依存しない）。末尾に**日付タイトルのデイリー行**（例 `2026-12-21`）と `Ctrl+D` を置く。
 - 作成の行（`『X』を作る`、`Ctrl+Enter`）は、**入力語と完全一致するページが無いときだけ**出す。設定・ホーム・Neovim・コピーのコマンド行に一致した検索でも、完全一致ページが無ければコマンド行と作成行を併せて出す（2026-12-24 に変更）。
 - ページの新規作成は未作成リンクのクリック／未作成リンクカード／パレットの作成行／`Ctrl+N` のすべてで共通化し、本文空で始める（`# <title>` を自動挿入しない）。
-- **設定は常時表示しない**。「設定」と検索したときだけコマンドとして現れる。
+- **設定は常時表示しない**。「設定」と検索したときだけコマンドとして現れる。選ぶと §4.3 の設定画面を開く（2026-12-26 時点の実装は「設定」ページを開く／作る暫定）。
 - **ホームも常時表示しない**。空入力では出さず、`ホーム` または `home`（大小文字区別なし）と検索したときだけ、`Ctrl+T` のショートカットヒント付きコマンド行として現れる。選ぶと一時ホーム（カードグリッド一覧）を開く。設定と同じく、同じ語の完全一致ページがあってもコマンド行を出し、完全一致ページが無ければ作成行も併せて出す。
 - **外部エディタも常時表示しない**。空入力では出さず、`neovim` / `nvim` / `neovide` / `ネオビム` / `ネオヴィム`（大小文字区別なし）と検索したときだけ、ホームタブ以外のアクティブページがある場合に「Neovim で開く」コマンド行を出す。設定・ホームと同じく、同じ語の完全一致ページがあってもコマンド行を出し、完全一致ページが無ければ作成行も併せて出す。選ぶとアクティブページを保存（flush）してから `ContentId` を外部 Neovim で開き、成功時にパレットを閉じる。保存・起動に失敗したらパレット内に短いエラーを出して閉じない（D-51 の任意の副経路。常時ポーリングや双方向フォーカス同期はしない）。
 - **ページのコピーも常時表示しない**。ホームタブ以外のアクティブページがあるとき、`コピー` / `copy` / `展開` / `expand` / `plain` / `markdown` / `md` / `raw` / `そのまま` / `そのままコピー` / `展開して` / `展開してコピー` / `expanded` / `ソース` / `source`（大小文字区別なし）の完全一致検索で「そのままコピー」「展開してコピー」の2行を出す。完全一致ページが無ければ作成行も併せて出す。選ぶとパレットを閉じる。「そのままコピー」は現在のバッファの Markdown ソースをそのままクリップボードへ入れる（未保存の編集を含む）。「展開してコピー」はサーバの `wiki/transclude`（深さ3）で取り込みと snippet フェンスを展開し、失敗時は未解決・循環の安全なコメントを残し、`[[id:...|表示名]]` を表示名、`[[id:...]]` を現在のタイトル、`[[タイトル|表示名]]` を表示名に直したテキストをコピーする。展開 RPC に失敗したらパレットを閉じず「展開できません」を出す。
@@ -285,8 +333,8 @@
 実装メモ（2026-12-22）:
 
 - 空入力の Frecency は上位20件までに制限する。今日のページがその一覧に含まれるときは、重複を避けるため末尾のデイリー行を出さない（[記録](../../records/2026-12-22-folio-desktop-home-links-palette.md)）。
-- デイリー行と `Ctrl+D` / カレンダーが作るページは、`wiki.period=daily` / `wiki.date` / 使用時は `wiki.template` を属性に書き、`folio-settings`（旧「設定」ページ）の `user.daily-template` が指すテンプレート Content の本文を `{変数|フィルタ}` で展開して保存する（[daily-note.md](daily-note.md) §5）。テンプレートが無い・読めない・構文エラー・空結果のときは `# YYYY-MM-DD\n\n` を安全な既定本文として作る。既存デイリーは `wiki.period` / `wiki.date` を第一優先で探し、属性の無い旧 ISO タイトルのページも後方互換で再利用する。設定画面 UI は未実装で、設定コマンドは「設定」ページを開く暫定のまま。
-- 「設定」コマンドは、タイトル「設定」のページを開く／作る暫定（Desktop に設定画面が無いため）。
+- デイリー行と `Ctrl+D` / カレンダーが作るページは、`wiki.period=daily` / `wiki.date` / 使用時は `wiki.template` を属性に書き、`folio-settings`（旧「設定」ページ）の `user.daily-template` が指すテンプレート Content の本文を `{変数|フィルタ}` で展開して保存する（[daily-note.md](daily-note.md) §5）。テンプレートが無い・読めない・構文エラー・空結果のときは `# YYYY-MM-DD\n\n` を安全な既定本文として作る。既存デイリーは `wiki.period` / `wiki.date` を第一優先で探し、属性の無い旧 ISO タイトルのページも後方互換で再利用する。設定画面は §4.3 で設計し、第3弾で実装する。2026-12-26 時点の実装は「設定」ページを開く暫定のまま。
+- 「設定」コマンドは、タイトル「設定」のページを開く／作る暫定（Desktop に設定画面が無いため）。第3弾で §4.3 の設定画面へ置き換える。
 - 「ホーム」コマンドは `Ctrl+T` と同じ一時ホームを開く。検索語が `ホーム` / `home` のときだけコマンド行（アイコン `HOUSE`、ヒント `Ctrl+T`）を出し、検索結果・作成行は設定と同じ規則で扱う。パレット内で `Ctrl+T` を押してもホームを開く。
 - コマンド行があっても作成行を抑制しない（2026-12-24 に変更）。設定・ホーム・Neovim・コピーのいずれも、完全一致ページが無ければコマンド行と作成行を並べ、完全一致ページがあるときだけ作成行を出さない。
 - コピーは `Ctrl+K` の検索時のみ、ホームタブ以外のアクティブページがあるときだけ出す。`コピー` / `copy` / `展開` / `expand` / `plain` / `markdown` などの完全一致で2行（「そのままコピー」「展開してコピー」）を同時に出す。`そのままコピー` は `DocumentBuffer.text` をそのままクリップボードへ入れ、保存も flush もしない（未保存の編集を含む）。`展開してコピー` は `WikiSource::provider_call("wiki/transclude", id, "depth: 3")` の `display` を使い、`harmion_wiki_core::parse_links` で非埋め込みの wiki リンクを表示名へ書き換える。`[[id:<hex>|表示名]]` は表示名、ラベルなしの `[[id:<hex>]]` は現在のタイトル（summaries と開いている buffer の保存済みタイトル）、`[[タイトル|表示名]]` は表示名、`[[タイトル]]` はタイトルにする。ラベルなしでタイトルが見つからない ID は書き換えず残す。展開はサーバの保存済み本文を対象とし、未保存の下書きは含まない（raw コピーとの違い）。RPC 失敗時は「展開できません」を出し、パレットを閉じない。
@@ -298,7 +346,7 @@
 
 リンク・バックリンク・2-hop の居場所は**本文の直下に一本化**する。右のインスペクタや下部シェルフには分けない。
 
-- ホームと同じ**6列のカードグリッドを中央寄せ**にする。カードは `Summary.thumbnail` があれば実画像を高さ128px・`contain` で表示し、未取得のときだけプレースホルダを出す。
+- ホームと同じ**6列のカードグリッドを中央寄せ**にする。カードの抜粋はホームと同じ行単位表示（§6）を使う。カードは `Summary.thumbnail` があれば実画像を高さ128px・`contain` で表示し、未取得のときだけプレースホルダを出す。
 - **直リンクとバックリンクを区別せずフラットに並べる**（矢印も見出しも付けない）。相互リンクは1枚のカードに統合する。
 - **2-hop は経由元ごとに1行**とし、**1列目をタイトル専用のアンカーカード**にする。アンカーは抜粋も画像も出さず、タイトルをカード内の中央に置き、`colors.accent-quiet` の面だけで通常カードと区別する（左端の縦線装飾は持たない。角丸 12px でクリップ）。アンカー自体もクリックで経由元へ移動できる（通常=現在タブ、Ctrl/Cmd=裏タブ、Shift=新ウィンドウ）。左端の縦線なしで面の差が足りるかは [screens/link-details.elyx](../../../mockups/folio-desktop/screens/link-details.elyx) の `hopRowRestored` で確認する。
 - 子が6枚以上ある場合は**2行目以降へ折り返し、1列目は空ける**。
@@ -423,6 +471,10 @@ elyx render mockups/folio-desktop/screens/editor.elyx --ref editor -o /tmp/edito
 elyx render mockups/folio-desktop/screens/editor.elyx --context hue=slate -o /tmp/editor-slate.png
 elyx render mockups/folio-desktop/screens/find.elyx --ref findWide -o /tmp/find-wide.png
 elyx render mockups/folio-desktop/screens/link-details.elyx --ref hopRowRestored -o /tmp/hop-row.png
+elyx render mockups/folio-desktop/screens/home-cards.elyx --ref homeCards -o /tmp/home-cards.png
+elyx render mockups/folio-desktop/screens/link-completion.elyx --ref linkCompletion -o /tmp/link-completion.png
+elyx render mockups/folio-desktop/screens/table-edit.elyx --ref tableWrap -o /tmp/table-wrap.png
+elyx render mockups/folio-desktop/screens/settings.elyx --ref settings -o /tmp/settings.png
 ```
 
 | ファイル | 内容 |
@@ -433,6 +485,7 @@ elyx render mockups/folio-desktop/screens/link-details.elyx --ref hopRowRestored
 | `screens/status.elyx` | 右上ドット5状態とポップオーバー3案（平常時・要介入時） |
 | `screens/editor.elyx` | 本文の編集面と、上端の帯の出し分け |
 | `screens/home.elyx` | `Ctrl+T` の一時ホーム |
+| `screens/home-cards.elyx` | 第3弾のホームカード確認用（220×220、抜粋の行単位表示・箇条書きの浅いインデント・下端フェード） |
 | `screens/palette.elyx` | `Ctrl+K`（検索・空入力・完全一致あり／なし・設定・見出しジャンプ） |
 | `screens/calendar.elyx` | 日付オーバーレイのカレンダー |
 | `screens/links.elyx` | 本文下のリンク・2-hop 領域（アンカーは左縦線なしの `accent-quiet` 面） |
@@ -440,12 +493,16 @@ elyx render mockups/folio-desktop/screens/link-details.elyx --ref hopRowRestored
 | `screens/embed.elyx` | 埋め込みの各状態（Variant 1 改: 通常幅・狭い窓・フォーカス・メニュー・折りたたみ・深さ2/3/4・snippet・参照不可） |
 | `screens/attachments.elyx` | 添付（インライン・ブレイクアウト・拡大・ドロップ・未到着） |
 | `screens/interpreter.elyx` | Interpreter の結果・折りたたみ・メニュー・エラー・未接続 |
-| `screens/inspector.elyx` | `Ctrl+I` のポップアップ |
+| `screens/inspector.elyx` | `Ctrl+I` のポップアップ（`user.*` の一覧・インライン編集・追加フォーム・削除ボタン） |
 | `screens/dialogs.elyx` | 同名リンクの選択・削除の確認 |
 | `screens/selection.elyx` | auto-surround の before/after |
 | `screens/find.elyx` | `Ctrl+F` の検索・置換バーの配置（広い窓 1440×900・狭い窓 720×900） |
 | `components/find.elyx` | 検索・置換バーの部品と6状態（開いた直後・ヒットあり・0件・正規表現エラー・置換欄フォーカス・Aa ON） |
-| `assets/icons/*.svg` | アイコン（`asset` の `fill` で着色する） |
+| `screens/link-completion.elyx` | `[[...]]` リンク補完（候補あり・スクロール・作成行・完全一致） |
+| `screens/table-edit.elyx` | 表の折り返し・内容量に応じた列幅・横スクロール・Markdown ソース編集 |
+| `components/table-controls.elyx` | 表の操作バー（通常・Markdown ソース ON） |
+| `screens/settings.elyx` | 設定画面とテンプレート選択メニュー |
+| `assets/icons/*.svg` | アイコン（`asset` の `fill` で着色する。第3弾で `row-add` / `row-delete` / `column-add` / `column-delete` を追加） |
 
 Mote HUD の左上アイコンと共通ポップオーバーの整合ドラフトは [mockups/mote-hud/status.elyx](../../../mockups/mote-hud/status.elyx)。
 
@@ -531,6 +588,18 @@ Mote HUD の左上アイコンと共通ポップオーバーの整合ドラフ�
 - 監査: M8 は検索バーの操作後に直前の検索欄・置換欄・エディタへフォーカスを戻す。M9 は入力の IME 変換中に `Enter`・`Esc`・矢印でバー操作しない。L5 はタブ・ホーム切替の整合。M3 は [source.rs](../../../apps/wiki-gui/src/source.rs) で JSON-RPC の `data.transient` を読み、502 の恒久失敗を `Rejected`、503/429 の一時失敗を `Unavailable` に分類する（provider_call と保存失敗も同じ判定）。
 - 回帰テスト: `find_controls_keep_focus_and_undo_working`、`replace_buttons_keep_focus_in_the_replace_field`、`find_and_replace_inputs_ignore_preedit_keys`、`switching_tabs_and_home_hides_the_find_bar`、`find_bar_sits_above_the_daily_button_and_fits_narrow_windows`、`attachment_failures_respect_the_servers_transient_flag`、`provider_calls_distinguish_permanent_and_transient_rpc_errors` を追加・更新した。
 - 検証: `cargo nextest run -p harmion-wiki-core -p harmion-wiki-server -p harmion-wiki-gui -p harmion-wiki-lsp --locked --no-fail-fast`（814 passed / 1 skipped）、`cargo clippy` 同4クレート `--all-targets -- -D warnings`、`cargo fmt --all -- --check`、`elyx diagnostics`（0 errors / 0 warnings）、`perl scripts/check-doc-links.pl`（broken 0）。
+
+### 2026-12-26 第3弾 UI の確認モック
+
+第3弾で実装する4領域の UI を、実装前に目視確認できる確認用モックとして作った。Rust コードは変更していない。実装後に正本の `home.elyx` / `links.elyx` と各モックを同期する。
+
+- ホームカード: [screens/home-cards.elyx](../../../mockups/folio-desktop/screens/home-cards.elyx)。220×220 のカードで、抜粋を改行のまま1行ずつ描き、箇条書きは 9px/段の浅いインデント＋`•`、最大6行、溢れたときだけ下端26pxのフェードにした（§6）。テキストのみ・画像付きの両方と、収まるとき・溢れるとき、タイトル2行、空ページ、画像のみを含む。
+- リンク補完: [screens/link-completion.elyx](../../../mockups/folio-desktop/screens/link-completion.elyx)。`[[固定費` の入力中にキャレット直下へ幅360pxのポップアップを出し、選択行 `surface-hover`、一致部分 `accent`、8行分の高さとスクロールバー、候補下に固定した `『固定費』を作成` 行を描いた。完全一致がある状態は作成行なしで候補5件（§5.8）。
+- 表: [screens/table-edit.elyx](../../../mockups/folio-desktop/screens/table-edit.elyx) と [components/table-controls.elyx](../../../mockups/folio-desktop/components/table-controls.elyx)。セルの折り返し・行高の伸び・内容量に応じた列幅、800pxを超える表のクリップと高さ8pxの横スクロールバー、表の直上右端の操作バー（行追加・行削除・列追加・列削除・Markdown ソースのトグル）、ソース表示中の active 状態を描いた（§5.9）。操作バーのアイコン用に `assets/icons/row-add.svg`・`row-delete.svg`・`column-add.svg`・`column-delete.svg` を追加した。
+- 設定画面とインスペクタ: [screens/settings.elyx](../../../mockups/folio-desktop/screens/settings.elyx) に、デイリーテンプレート・新規ページ既定テンプレート・ホーム既定ソートの設定とテンプレート選択メニューを、[screens/inspector.elyx](../../../mockups/folio-desktop/screens/inspector.elyx) に `user.*` の一覧・インライン編集（`due` の行）・追加フォーム・行ごとの削除ボタンを描いた（§4.2・§4.3）。
+- モックで揃えたトークンと寸法: 操作バーと選択欄・追加フォームは `control-border` を枠に使う。設定画面は `elevated` 面、幅640px、選択欄260×32px、セグメント32px。インスペクタは既存の幅520px・padding20pxを維持し、プロパティの行を32px、追加フォームの入力とボタンを28pxにした。
+- `home.elyx` と `links.elyx` の既存カードは従来の連結表示のまま残している（実装時に §6 の行表示へ同期する）。設定コマンドも現行どおり「設定」ページを開く暫定のまま。
+- 検証: `elyx normalize -w`、`elyx diagnostics`（0 errors / 0 warnings）、`elyx render` で各モックの PNG を生成、`perl scripts/check-doc-links.pl`（broken 0）。Rust コードは変更していない。
 
 ## 13. 参照
 

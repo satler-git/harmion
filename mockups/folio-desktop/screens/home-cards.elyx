@@ -1,0 +1,1540 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/sort.svg" as iconSort
+import "../assets/icons/history.svg" as iconHistory
+import "../assets/icons/link.svg" as iconLink
+import "../assets/icons/circle-slash.svg" as iconCircleSlash
+import "../assets/icons/clock.svg" as iconClock
+import "../assets/icons/plus.svg" as iconPlus
+import "../assets/icons/search.svg" as iconSearch
+import "../assets/icons/image.svg" as iconImage
+
+@with-context()
+file {}
+
+// 第3弾のホームカード確認用モック。実画面のカード寸法 220×220 のまま、
+// 抜粋を「改行を保った行単位」で描く様子を示す。
+homeCards = frame {
+  doc: "第3弾のホームカード確認モック（2段×6枚）。220×220 のカードで、抜粋を1行ずつの行として描く。テキストのみのカードと画像付きカードの両方を含む。箇条書きは浅いインデント（1段=9px）と控えめな • で示し、長い行は本文の開始位置へぶら下げる。抜粋は最大6行で、実際に収まらないときだけ下端26pxを面の色へ抜く（card2・card4）。収まるカードにはフェードを出さず、下端に自然な余白を残す（card1・card3・card5 など）。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 600px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, shelf],
+
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 42px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  shelf = frame {
+    left: 0px,
+    top: 42px,
+    width: 1440px,
+    height: 558px,
+    layout: {stack: {direction: .column}},
+    overflow: .clip,
+    children: shelfColumn,
+
+    shelfColumn = frame {
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 16px}},
+      padding: [16px, 20px, 0px],
+      children: [headerRow, cardGrid],
+
+      headerRow = frame {
+        width: 100%,
+        height: 36px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [sortGroup, headerActions],
+
+        sortGroup = frame {
+          height: 36px,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 8px,
+          padding: 2px,
+          children: [sortUpdated, sortFrecency, sortLinked, sortOrphan],
+
+          sortUpdated = frame {
+            width: 38px,
+            height: 32px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-raised,
+            corner-radius: 7px,
+            children: sortUpdatedIcon,
+
+            sortUpdatedIcon = asset {
+              width: 16px,
+              height: 16px,
+              fill: colorTokens.colors.text,
+              contents: iconSort
+            }
+          }
+
+          sortFrecency = frame {
+            width: 38px,
+            height: 32px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 7px,
+            children: sortFrecencyIcon,
+
+            sortFrecencyIcon = asset {
+              width: 16px,
+              height: 16px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconHistory
+            }
+          }
+
+          sortLinked = frame {
+            width: 38px,
+            height: 32px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 7px,
+            children: sortLinkedIcon,
+
+            sortLinkedIcon = asset {
+              width: 16px,
+              height: 16px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconLink
+            }
+          }
+
+          sortOrphan = frame {
+            width: 38px,
+            height: 32px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 7px,
+            children: sortOrphanIcon,
+
+            sortOrphanIcon = asset {
+              width: 16px,
+              height: 16px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconCircleSlash
+            }
+          }
+        }
+
+        headerActions = frame {
+          height: 36px,
+          layout: {stack: {align-items: .center, item-gap: 8px}},
+          children: [scheduleButton, newPageButton, paletteButton],
+
+          scheduleButton = frame {
+            width: 36px,
+            height: 36px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 8px,
+            children: scheduleIcon,
+
+            scheduleIcon = asset {
+              width: 16px,
+              height: 16px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconClock
+            }
+          }
+
+          newPageButton = frame {
+            width: 36px,
+            height: 36px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 8px,
+            children: newPageIcon,
+
+            newPageIcon = asset {
+              width: 16px,
+              height: 16px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconPlus
+            }
+          }
+
+          paletteButton = frame {
+            width: 36px,
+            height: 36px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 8px,
+            children: paletteIcon,
+
+            paletteIcon = asset {
+              width: 16px,
+              height: 16px,
+              fill: colorTokens.colors.text-muted,
+              contents: iconSearch
+            }
+          }
+        }
+      }
+
+      cardGrid = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 16px}},
+        children: [cardRow1, cardRow2],
+
+        cardRow1 = frame {
+          width: 100%,
+          layout: {stack: {item-gap: 16px}},
+          children: [card1, card2, card3, card4, card5, card6]
+        }
+
+        cardRow2 = frame {
+          width: 100%,
+          layout: {stack: {item-gap: 16px}},
+          children: [card7, card8, card9, card10, card11, card12]
+        }
+
+        // card1
+        card1 = frame {
+          doc: "テキストのみ・6行。1段=9px の箇条書きで、長い行は本文の開始位置へ折り返す。6行が収まるのでフェードを出さず、下端に余白が残る。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card1Title, card1Body],
+
+          card1Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "家計の記録",
+            font-size: typeScale.typeScale.card-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card1Body = frame {
+            width: 100%,
+            height: 156px,
+            layout: {stack: {direction: .column}},
+            overflow: .clip,
+            children: [
+              card1Row1,
+              card1Row2,
+              card1Row3,
+              card1Row4,
+              card1Row5,
+              card1Row6
+            ],
+
+            card1Row1 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card1Row1Dot, card1Row1Text],
+
+              card1Row1Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card1Row1Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "固定費を先に書き出す",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card1Row2 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card1Row2Dot, card1Row2Text],
+
+              card1Row2Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card1Row2Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "家賃・通信・保険の3つを見直す",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card1Row3 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              padding: [0px, 0px, 0px, 9px],
+              children: [card1Row3Dot, card1Row3Text],
+
+              card1Row3Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card1Row3Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "乗り換えは春まで待ち、違約金の有無を先に確かめる",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card1Row4 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              padding: [0px, 0px, 0px, 9px],
+              children: [card1Row4Dot, card1Row4Text],
+
+              card1Row4Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card1Row4Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "通信費の内訳は請求書で確認する",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card1Row5 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card1Row5Dot, card1Row5Text],
+
+              card1Row5Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card1Row5Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "月末に一度だけ締めて翌月の予算を決める",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card1Row6 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card1Row6Dot, card1Row6Text],
+
+              card1Row6Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card1Row6Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "領収書は週末にまとめて仕分ける",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+          }
+        }
+
+        // card2
+        card2 = frame {
+          doc: "テキストのみ・タイトル2行・長い6行。折り返しで抜粋が領域を越えるため、下端26pxだけを面の色へ抜く。フェードは実際に溢れたときだけ出す。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card2Title, card2Body],
+
+          card2Title = text {
+            doc: "2行のタイトル。抜粋はその分だけ低い領域に収める。",
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "今年の固定費と変動費の見直し方針",
+            font-size: typeScale.typeScale.card-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card2Body = frame {
+            width: 100%,
+            height: 133px,
+            layout: {stack: {direction: .column}},
+            overflow: .clip,
+            children: [
+              card2Row1,
+              card2Row2,
+              card2Row3,
+              card2Row4,
+              card2Row5,
+              card2Row6,
+              card2Fade
+            ],
+
+            card2Row1 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card2Row1Dot, card2Row1Text],
+
+              card2Row1Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card2Row1Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "固定費は家賃・通信・保険の3つを対象にする",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card2Row2 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              padding: [0px, 0px, 0px, 9px],
+              children: [card2Row2Dot, card2Row2Text],
+
+              card2Row2Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card2Row2Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "乗り換えの手続きは春まで待つ",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card2Row3 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              padding: [0px, 0px, 0px, 9px],
+              children: [card2Row3Dot, card2Row3Text],
+
+              card2Row3Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card2Row3Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "違約金の有無と更新月を先に確かめる",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card2Row4 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card2Row4Dot, card2Row4Text],
+
+              card2Row4Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card2Row4Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "変動費は週ごとにレシートを集計する",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card2Row5 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              padding: [0px, 0px, 0px, 9px],
+              children: [card2Row5Dot, card2Row5Text],
+
+              card2Row5Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card2Row5Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "週末にまとめて仕分け、月ごとの傾向を見る",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card2Row6 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card2Row6Dot, card2Row6Text],
+
+              card2Row6Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card2Row6Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "月末に一度だけ締めて翌月の予算を決める",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card2Fade = frame {
+              left: 0px,
+              bottom: 0px,
+              width: 184px,
+              height: 26px,
+              ignore-stack: .true,
+              fill: {
+                linear-gradient: {
+                  angle: 180deg,
+                  stops: [
+                    stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                    stop(35%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                    stop(100%, colorTokens.colors.surface)
+                  ]
+                }
+              }
+            }
+          }
+        }
+
+        // card3
+        card3 = frame {
+          doc: "テキストのみ・短い3行。抜粋の領域は残り高さいっぱいに取り、文字が少ない分だけ下端が自然に空く。フェードを出さない。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card3Title, card3Body],
+
+          card3Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "来年の目標",
+            font-size: typeScale.typeScale.card-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card3Body = frame {
+            width: 100%,
+            height: 156px,
+            layout: {stack: {direction: .column}},
+            overflow: .clip,
+            children: [card3Row1, card3Row2, card3Row3],
+
+            card3Row1 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card3Row1Dot, card3Row1Text],
+
+              card3Row1Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card3Row1Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "読書は月2冊",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card3Row2 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card3Row2Dot, card3Row2Text],
+
+              card3Row2Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card3Row2Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "運動は週3回",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card3Row3 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              padding: [0px, 0px, 0px, 9px],
+              children: [card3Row3Dot, card3Row3Text],
+
+              card3Row3Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card3Row3Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "平日は朝に30分歩く",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+          }
+        }
+
+        // card4
+        card4 = frame {
+          doc: "画像付き・抜粋6行。画像帯を最小96pxまで縮めても入りきらないので、抜粋の下端だけを面の色へ抜く。箇条書きはテキストのみのカードと同じ行の作り。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          children: [card4Head, card4Thumb, card4Body],
+
+          card4Head = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [18px, 18px, 0px],
+            children: card4Title,
+
+            card4Title = text {
+              width: 100%,
+              fill: colorTokens.colors.text,
+              contents: "読み書ノート",
+              font-size: typeScale.typeScale.card-title,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          card4Thumb = frame {
+            doc: "画像帯は基本128px。抜粋を確保するために最小96pxまで縮めた状態。",
+            width: 100%,
+            height: 96px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-raised,
+            children: card4ThumbIcon,
+
+            card4ThumbIcon = asset {
+              width: 24px,
+              height: 24px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconImage
+            }
+          }
+
+          card4Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [0px, 18px, 18px],
+            children: card4Excerpt,
+
+            card4Excerpt = frame {
+              width: 100%,
+              height: 54px,
+              layout: {stack: {direction: .column}},
+              overflow: .clip,
+              children: [
+                card4ERow1,
+                card4ERow2,
+                card4ERow3,
+                card4ERow4,
+                card4ERow5,
+                card4ERow6,
+                card4Fade
+              ],
+
+              card4ERow1 = frame {
+                width: 100%,
+                layout: {stack: {item-gap: 4px}},
+                children: [card4ERow1Dot, card4ERow1Text],
+
+                card4ERow1Dot = text {
+                  width: 8px,
+                  fill: colorTokens.colors.text-faint,
+                  contents: "•",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+
+                card4ERow1Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "『ダンジョン飯』を読了した",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+              }
+
+              card4ERow2 = frame {
+                width: 100%,
+                layout: {stack: {item-gap: 4px}},
+                children: [card4ERow2Dot, card4ERow2Text],
+
+                card4ERow2Dot = text {
+                  width: 8px,
+                  fill: colorTokens.colors.text-faint,
+                  contents: "•",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+
+                card4ERow2Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "次は『保険の教科書』を読む",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+              }
+
+              card4ERow3 = frame {
+                width: 100%,
+                layout: {stack: {item-gap: 4px}},
+                padding: [0px, 0px, 0px, 9px],
+                children: [card4ERow3Dot, card4ERow3Text],
+
+                card4ERow3Dot = text {
+                  width: 8px,
+                  fill: colorTokens.colors.text-faint,
+                  contents: "•",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+
+                card4ERow3Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "第3章まで読む",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+              }
+
+              card4ERow4 = frame {
+                width: 100%,
+                layout: {stack: {item-gap: 4px}},
+                children: [card4ERow4Dot, card4ERow4Text],
+
+                card4ERow4Dot = text {
+                  width: 8px,
+                  fill: colorTokens.colors.text-faint,
+                  contents: "•",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+
+                card4ERow4Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "読んだら一言メモを残す",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+              }
+
+              card4ERow5 = frame {
+                width: 100%,
+                layout: {stack: {item-gap: 4px}},
+                children: [card4ERow5Dot, card4ERow5Text],
+
+                card4ERow5Dot = text {
+                  width: 8px,
+                  fill: colorTokens.colors.text-faint,
+                  contents: "•",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+
+                card4ERow5Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "気になった言葉はリンクにする",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+              }
+
+              card4ERow6 = frame {
+                width: 100%,
+                layout: {stack: {item-gap: 4px}},
+                children: [card4ERow6Dot, card4ERow6Text],
+
+                card4ERow6Dot = text {
+                  width: 8px,
+                  fill: colorTokens.colors.text-faint,
+                  contents: "•",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+
+                card4ERow6Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "月末に読み返す",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+              }
+
+              card4Fade = frame {
+                left: 0px,
+                bottom: 0px,
+                width: 184px,
+                height: 26px,
+                ignore-stack: .true,
+                fill: {
+                  linear-gradient: {
+                    angle: 180deg,
+                    stops: [
+                      stop(0%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                      stop(35%, rgb(9.4118%, 9.8039%, 12.1569%, 0%)),
+                      stop(100%, colorTokens.colors.surface)
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // card5
+        card5 = frame {
+          doc: "画像付き・抜粋2行。画像帯を116pxに縮めて2行を収め、フェードは出さない。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          children: [card5Head, card5Thumb, card5Body],
+
+          card5Head = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [18px, 18px, 0px],
+            children: card5Title,
+
+            card5Title = text {
+              width: 100%,
+              fill: colorTokens.colors.text,
+              contents: "旅行の計画",
+              font-size: typeScale.typeScale.card-title,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          card5Thumb = frame {
+            doc: "抜粋2行が収まる高さまで128pxから縮めた画像帯（116px）。",
+            width: 100%,
+            height: 116px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-raised,
+            children: card5ThumbIcon,
+
+            card5ThumbIcon = asset {
+              width: 24px,
+              height: 24px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconImage
+            }
+          }
+
+          card5Body = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [0px, 18px, 18px],
+            children: card5Excerpt,
+
+            card5Excerpt = frame {
+              width: 100%,
+              height: 34px,
+              layout: {stack: {direction: .column}},
+              overflow: .clip,
+              children: [card5ERow1, card5ERow2],
+
+              card5ERow1 = frame {
+                width: 100%,
+                layout: {stack: {item-gap: 4px}},
+                children: [card5ERow1Dot, card5ERow1Text],
+
+                card5ERow1Dot = text {
+                  width: 8px,
+                  fill: colorTokens.colors.text-faint,
+                  contents: "•",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+
+                card5ERow1Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "行き先は京都にする",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+              }
+
+              card5ERow2 = frame {
+                width: 100%,
+                layout: {stack: {item-gap: 4px}},
+                children: [card5ERow2Dot, card5ERow2Text],
+
+                card5ERow2Dot = text {
+                  width: 8px,
+                  fill: colorTokens.colors.text-faint,
+                  contents: "•",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+
+                card5ERow2Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "宿は駅から近くに取る",
+                  font-size: 11.5,
+                  line-height: 1.45
+                }
+              }
+            }
+          }
+        }
+
+        // card6
+        card6 = frame {
+          doc: "テキストのみ・箇条書きでない4行。箇条書きの記号とインデントを付けず、通常の行として改行を保つ。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card6Title, card6Body],
+
+          card6Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "レシート処理",
+            font-size: typeScale.typeScale.card-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card6Body = frame {
+            width: 100%,
+            height: 156px,
+            layout: {stack: {direction: .column}},
+            overflow: .clip,
+            children: [card6Row1, card6Row2, card6Row3, card6Row4],
+
+            card6Row1 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "レシートは週末に仕分ける。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            card6Row2 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "立て替えはその日のうちに記録する。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            card6Row3 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "確定申告の前に月ごとの集計を確認する。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            card6Row4 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "経費の内訳はページに残す。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        // card7
+        card7 = frame {
+          doc: "テキストのみ・通常行と箇条書きの混在。通常行は字下げも • も付けず、箇条書きの行だけに付ける。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card7Title, card7Body],
+
+          card7Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "固定費の見直し",
+            font-size: typeScale.typeScale.card-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card7Body = frame {
+            width: 100%,
+            height: 156px,
+            layout: {stack: {direction: .column}},
+            overflow: .clip,
+            children: [card7Row1, card7Row2, card7Row3, card7Row4, card7Row5],
+
+            card7Row1 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "家賃と保険を見直す。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            card7Row2 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card7Row2Dot, card7Row2Text],
+
+              card7Row2Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card7Row2Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "通信費は請求書で確認する",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card7Row3 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              padding: [0px, 0px, 0px, 9px],
+              children: [card7Row3Dot, card7Row3Text],
+
+              card7Row3Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card7Row3Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "乗り換え先は春に決める",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card7Row4 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "結果は月末にまとめる。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+
+            card7Row5 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card7Row5Dot, card7Row5Text],
+
+              card7Row5Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card7Row5Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "翌月の予算へ反映する",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+          }
+        }
+
+        // card8
+        card8 = frame {
+          doc: "テキストのみ・空ページ。本文がないので抜粋の領域も空のまま、タイトルだけを置く。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card8Title, card8Body],
+
+          card8Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "Rustのメモ",
+            font-size: typeScale.typeScale.card-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card8Body = frame {
+            width: 100%,
+            height: 156px,
+            layout: {stack: {direction: .column}},
+            overflow: .clip
+          }
+        }
+
+        // card9
+        card9 = frame {
+          doc: "画像付き・抜粋なし。画像帯128pxのままで、抜粋の行は描かない。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          children: [card9Head, card9Thumb],
+
+          card9Head = frame {
+            width: 100%,
+            layout: {stack: {direction: .column}},
+            padding: [18px, 18px, 0px],
+            children: card9Title,
+
+            card9Title = text {
+              width: 100%,
+              fill: colorTokens.colors.text,
+              contents: "台所の記録",
+              font-size: typeScale.typeScale.card-title,
+              font-style: "SemiBold",
+              line-height: 1.4
+            }
+          }
+
+          card9Thumb = frame {
+            width: 100%,
+            height: 128px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-raised,
+            children: card9ThumbIcon,
+
+            card9ThumbIcon = asset {
+              width: 24px,
+              height: 24px,
+              fill: colorTokens.colors.text-faint,
+              contents: iconImage
+            }
+          }
+        }
+
+        // card10
+        card10 = frame {
+          doc: "テキストのみ・深さ0〜3の箇条書き。1段9px の浅いインデントで、4段重なっても16px幅に収まる。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card10Title, card10Body],
+
+          card10Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "週次のふりかえり",
+            font-size: typeScale.typeScale.card-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card10Body = frame {
+            width: 100%,
+            height: 156px,
+            layout: {stack: {direction: .column}},
+            overflow: .clip,
+            children: [
+              card10Row1,
+              card10Row2,
+              card10Row3,
+              card10Row4,
+              card10Row5
+            ],
+
+            card10Row1 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card10Row1Dot, card10Row1Text],
+
+              card10Row1Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card10Row1Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "今週の作業を並べる",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card10Row2 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              padding: [0px, 0px, 0px, 9px],
+              children: [card10Row2Dot, card10Row2Text],
+
+              card10Row2Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card10Row2Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "終わったこと",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card10Row3 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              padding: [0px, 0px, 0px, 18px],
+              children: [card10Row3Dot, card10Row3Text],
+
+              card10Row3Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card10Row3Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "表の折り返しを入れた",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card10Row4 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              padding: [0px, 0px, 0px, 27px],
+              children: [card10Row4Dot, card10Row4Text],
+
+              card10Row4Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card10Row4Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "狭い窓で確認する",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card10Row5 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card10Row5Dot, card10Row5Text],
+
+              card10Row5Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card10Row5Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "来週の予定を書く",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+          }
+        }
+
+        // card11
+        card11 = frame {
+          doc: "テキストのみ・通常行1行。文字が少なくても抜粋領域は残り高さいっぱいに取り、下端を大きく空ける。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card11Title, card11Body],
+
+          card11Title = text {
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "2026年の目標",
+            font-size: typeScale.typeScale.card-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card11Body = frame {
+            width: 100%,
+            height: 156px,
+            layout: {stack: {direction: .column}},
+            overflow: .clip,
+            children: card11Row1,
+
+            card11Row1 = text {
+              width: 100%,
+              fill: colorTokens.colors.text-muted,
+              contents: "読書は月2冊、運動は週3回。",
+              font-size: 11.5,
+              line-height: 1.45
+            }
+          }
+        }
+
+        // card12
+        card12 = frame {
+          doc: "テキストのみ・タイトル2行・短い4行。タイトルが2行になっても抜粋は行単位のまま、フェードを出さずに収まる。",
+          width: 220px,
+          height: 220px,
+          layout: {stack: {direction: .column, item-gap: 6px}},
+          fill: colorTokens.colors.surface,
+          corner-radius: 12px,
+          overflow: .clip,
+          padding: 18px,
+          children: [card12Title, card12Body],
+
+          card12Title = text {
+            doc: "2行のタイトル。抜粋は4行。",
+            width: 100%,
+            fill: colorTokens.colors.text,
+            contents: "今年の固定費と変動費の見直し方針",
+            font-size: typeScale.typeScale.card-title,
+            font-style: "SemiBold",
+            line-height: 1.4
+          }
+
+          card12Body = frame {
+            width: 100%,
+            height: 133px,
+            layout: {stack: {direction: .column}},
+            overflow: .clip,
+            children: [card12Row1, card12Row2, card12Row3, card12Row4],
+
+            card12Row1 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card12Row1Dot, card12Row1Text],
+
+              card12Row1Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card12Row1Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "家賃・通信・保険",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card12Row2 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card12Row2Dot, card12Row2Text],
+
+              card12Row2Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card12Row2Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "乗り換えは春まで待つ",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card12Row3 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card12Row3Dot, card12Row3Text],
+
+              card12Row3Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card12Row3Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "違約金を先に確かめる",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+
+            card12Row4 = frame {
+              width: 100%,
+              layout: {stack: {item-gap: 4px}},
+              children: [card12Row4Dot, card12Row4Text],
+
+              card12Row4Dot = text {
+                width: 8px,
+                fill: colorTokens.colors.text-faint,
+                contents: "•",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+
+              card12Row4Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "月末に一度締める",
+                font-size: 11.5,
+                line-height: 1.45
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

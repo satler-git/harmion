@@ -1,0 +1,162 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../assets/icons/row-add.svg" as iconRowAdd
+import "../assets/icons/row-delete.svg" as iconRowDelete
+import "../assets/icons/column-add.svg" as iconColumnAdd
+import "../assets/icons/column-delete.svg" as iconColumnDelete
+import "../assets/icons/code.svg" as iconCode
+
+// 編集中の表の直上に右揃えで出す操作バー。
+// グループは [行追加・行削除] | [列追加・列削除] | [Markdown ソース].
+// ボタンは 28×28px、アイコンは 14px。地は elevated、1px control-border、
+// 角丸 8px、padding 2px。ホバーは surface-hover。Markdown ソースのトグルは
+// ON のとき accent-quiet の面＋accent の枠とアイコンで示す。
+@variants(tableControlsSource)
+export tableControls = frame {
+  doc: "編集中の表の直上に右揃えで置く操作バー。左から行追加・行削除、列追加・列削除、Markdown ソース編集のトグルを並べ、それぞれ1pxの control-border で3組に分ける。各ボタンは 28×28px、アイコンは 14px。通常は枠なしの透明な面で、ホバー時だけ surface-hover の角丸6pxの面を出す。",
+  left: 0px,
+  top: 0px,
+  width: 158px,
+  height: 32px,
+  layout: {stack: {align-items: .center, item-gap: 2px}},
+  fill: colorTokens.colors.elevated,
+  border: colorTokens.colors.control-border,
+  corner-radius: 8px,
+  padding: 2px,
+  children: [
+    addRow,
+    deleteRow,
+    rowDivider,
+    addColumn,
+    deleteColumn,
+    columnDivider,
+    sourceButton
+  ],
+
+  addRow = frame {
+    doc: "現在の行の下へ空の行を追加する。ツールチップは「行を追加」。",
+    width: 28px,
+    height: 28px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    corner-radius: 6px,
+    children: addRowIcon,
+
+    addRowIcon = asset {
+      width: 14px,
+      height: 14px,
+      fill: colorTokens.colors.text-muted,
+      contents: iconRowAdd
+    }
+  }
+
+  deleteRow = frame {
+    doc: "現在の行を削除する。ヘッダ行にいるとき、または本文行が無いときは淡色で押せない。ツールチップは「行を削除」。",
+    width: 28px,
+    height: 28px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    corner-radius: 6px,
+    children: deleteRowIcon,
+
+    deleteRowIcon = asset {
+      width: 14px,
+      height: 14px,
+      fill: colorTokens.colors.text-muted,
+      contents: iconRowDelete
+    }
+  }
+
+  rowDivider = frame {
+    width: 1px,
+    height: 16px,
+    fill: colorTokens.colors.control-border
+  }
+
+  addColumn = frame {
+    doc: "現在の列の右へ空の列を追加する。ツールチップは「列を追加」。",
+    width: 28px,
+    height: 28px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    corner-radius: 6px,
+    children: addColumnIcon,
+
+    addColumnIcon = asset {
+      width: 14px,
+      height: 14px,
+      fill: colorTokens.colors.text-muted,
+      contents: iconColumnAdd
+    }
+  }
+
+  deleteColumn = frame {
+    doc: "現在の列を削除する。列が1つしか無いときは淡色で押せない。ツールチップは「列を削除」。",
+    width: 28px,
+    height: 28px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    corner-radius: 6px,
+    children: deleteColumnIcon,
+
+    deleteColumnIcon = asset {
+      width: 14px,
+      height: 14px,
+      fill: colorTokens.colors.text-muted,
+      contents: iconColumnDelete
+    }
+  }
+
+  columnDivider = frame {
+    width: 1px,
+    height: 16px,
+    fill: colorTokens.colors.control-border
+  }
+
+  sourceButton = frame {
+    doc: "Markdown ソース編集のトグル。OFF は通常の枠なしアイコン。ON は accent-quiet の面、1px accent 枠、accent のアイコンにする。ツールチップは「Markdown ソース」。",
+    width: 28px,
+    height: 28px,
+    layout: {stack: {justify-content: .center, align-items: .center}},
+    fill: {color: .black, opacity: 0},
+    border: {color: colorTokens.colors.accent, opacity: 0},
+    corner-radius: 6px,
+    children: sourceIcon,
+
+    sourceIcon = asset {
+      width: 14px,
+      height: 14px,
+      fill: colorTokens.colors.text-muted,
+      contents: iconCode
+    }
+  }
+}
+
+// Markdown ソース編集のトグルを ON にした状態。
+export tableControlsSource = frame : tableControls {
+  doc: "Markdown ソース編集を ON にした操作バー。右端のソースボタンだけ accent-quiet の面、1px accent 枠、accent のアイコンになる。ソースを直接編集する間は行・列の4ボタンを opacity 0.45 にして押せない見え方にする。",
+  left: 0px,
+  top: 80px,
+
+  sourceButton {
+    fill[0].color: colorTokens.colors.accent-quiet,
+
+    sourceIcon {
+      fill[0].color: colorTokens.colors.accent
+    }
+
+    fill[0].opacity: 1,
+    border[0].opacity: 1
+  }
+
+  addRow {
+    opacity: 0.45
+  }
+
+  deleteRow {
+    opacity: 0.45
+  }
+
+  addColumn {
+    opacity: 0.45
+  }
+
+  deleteColumn {
+    opacity: 0.45
+  }
+}

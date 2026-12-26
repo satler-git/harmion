@@ -1,0 +1,452 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/chevron-down.svg" as iconChevronDown
+import "../assets/icons/check.svg" as iconCheck
+import "../assets/icons/close.svg" as iconClose
+import "./editor.elyx" as editorScreen
+
+// 設定画面。folio-settings Content の user.* 属性を編集する。
+// 項目はテンプレート（デイリー・新規ページ）とホーム（既定の並び順）。
+// 値は行の右側のコントロールで選び、変更はその場で保存する。
+settings = frame {
+  doc: "Ctrl+K の「設定」から開く設定画面。テンプレートの節にデイリーと新規ページの既定テンプレート、ホームの節に既定の並び順（更新の新しい順・よく開く順・リンクが多い順・孤立ページ）を置く。テンプレートはページの一覧から選び、「なし」もある。変更はその場で folio-settings へ保存し、保存ボタンは持たない。Esc・スクリム・×で閉じる。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [underlay, scrim, panel],
+
+  underlay = frame : editorScreen.editor {
+    left: 0px,
+    top: 0px,
+    opacity: 0.34
+  }
+
+  scrim = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 900px,
+    fill: {color: colorTokens.colors.bg, opacity: 0.5}
+  }
+
+  panel = frame {
+    left: 400px,
+    top: 180px,
+    width: 640px,
+    height: .auto,
+    layout: {stack: {direction: .column, item-gap: 20px}},
+    fill: colorTokens.colors.elevated,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 66.6667%),
+        offset: point(0px, 18px),
+        blur-radius: 44px
+      }
+    },
+    corner-radius: 12px,
+    padding: 20px,
+    children: [header, templateSection, sectionDivider, homeSection],
+
+    header = frame {
+      width: 100%,
+      height: 32px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      children: [headerTitle, closeButton],
+
+      headerTitle = text {
+        fill: colorTokens.colors.text,
+        contents: "設定",
+        font-size: typeScale.typeScale.h2,
+        font-style: "SemiBold"
+      }
+
+      closeButton = frame {
+        width: 28px,
+        height: 28px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        corner-radius: 6px,
+        children: closeIcon,
+
+        closeIcon = asset {
+          width: 15px,
+          height: 15px,
+          fill: colorTokens.colors.text-faint,
+          contents: iconClose
+        }
+      }
+    }
+
+    templateSection = frame {
+      doc: "テンプレートの節。デイリーは今日のデイリーを作るときに使うテンプレート、新規ページは新しいページを空のまま作るときに使う既定テンプレート。どちらも「なし」を選べる。",
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 10px}},
+      children: [templateLabel, rowDaily, rowNewPage],
+
+      templateLabel = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "テンプレート",
+        font-size: typeScale.typeScale.tab
+      }
+
+      rowDaily = frame {
+        width: 100%,
+        height: 36px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [dailyLabel, dailySelect],
+
+        dailyLabel = text {
+          fill: colorTokens.colors.text,
+          contents: "デイリー",
+          font-size: typeScale.typeScale.small
+        }
+
+        dailySelect = frame {
+          width: 260px,
+          height: 32px,
+          layout: {
+            stack: {
+              justify-content: .space-between,
+              align-items: .center,
+              item-gap: 8px
+            }
+          },
+          fill: colorTokens.colors.bg,
+          border: colorTokens.colors.control-border,
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: [dailyValue, dailyChevron],
+
+          dailyValue = text {
+            fill: colorTokens.colors.text,
+            contents: "日次テンプレート",
+            font-size: typeScale.typeScale.small
+          }
+
+          dailyChevron = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconChevronDown
+          }
+        }
+      }
+
+      rowNewPage = frame {
+        width: 100%,
+        height: 36px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [newPageLabel, newPageSelect],
+
+        newPageLabel = text {
+          fill: colorTokens.colors.text,
+          contents: "新規ページ",
+          font-size: typeScale.typeScale.small
+        }
+
+        newPageSelect = frame {
+          width: 260px,
+          height: 32px,
+          layout: {
+            stack: {
+              justify-content: .space-between,
+              align-items: .center,
+              item-gap: 8px
+            }
+          },
+          fill: colorTokens.colors.bg,
+          border: colorTokens.colors.control-border,
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: [newPageValue, newPageChevron],
+
+          newPageValue = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "なし",
+            font-size: typeScale.typeScale.small
+          }
+
+          newPageChevron = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.text-faint,
+            contents: iconChevronDown
+          }
+        }
+      }
+    }
+
+    sectionDivider = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline
+    }
+
+    homeSection = frame {
+      doc: "ホームの節。ホームを開いたときの既定の並び順を選ぶ。ホーム画面の右上にある3つの並び替えボタンは開いている間だけの切り替えで、既定の順はここで決める。",
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 10px}},
+      children: [homeLabel, rowHomeSort],
+
+      homeLabel = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "ホーム",
+        font-size: typeScale.typeScale.tab
+      }
+
+      rowHomeSort = frame {
+        width: 100%,
+        height: 36px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [homeSortLabel, sortSegment],
+
+        homeSortLabel = text {
+          fill: colorTokens.colors.text,
+          contents: "既定の並び順",
+          font-size: typeScale.typeScale.small
+        }
+
+        sortSegment = frame {
+          height: 32px,
+          layout: {stack: {align-items: .center, item-gap: 2px}},
+          fill: colorTokens.colors.bg,
+          border: colorTokens.colors.control-border,
+          corner-radius: 6px,
+          padding: 2px,
+          children: [sortUpdated, sortFrecency, sortLinked, sortOrphan],
+
+          sortUpdated = frame {
+            width: 104px,
+            height: 26px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            fill: colorTokens.colors.surface-hover,
+            corner-radius: 5px,
+            children: sortUpdatedText,
+
+            sortUpdatedText = text {
+              fill: colorTokens.colors.text,
+              contents: "更新の新しい順",
+              font-size: typeScale.typeScale.caption
+            }
+          }
+
+          sortFrecency = frame {
+            width: 80px,
+            height: 26px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 5px,
+            children: sortFrecencyText,
+
+            sortFrecencyText = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "よく開く順",
+              font-size: typeScale.typeScale.caption
+            }
+          }
+
+          sortLinked = frame {
+            width: 104px,
+            height: 26px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 5px,
+            children: sortLinkedText,
+
+            sortLinkedText = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "リンクが多い順",
+              font-size: typeScale.typeScale.caption
+            }
+          }
+
+          sortOrphan = frame {
+            width: 80px,
+            height: 26px,
+            layout: {stack: {justify-content: .center, align-items: .center}},
+            corner-radius: 5px,
+            children: sortOrphanText,
+
+            sortOrphanText = text {
+              fill: colorTokens.colors.text-muted,
+              contents: "孤立ページ",
+              font-size: typeScale.typeScale.caption
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+settingsTemplatePicker = frame {
+  doc: "新規ページの既定テンプレートを選ぶドロップダウンを開いた状態。選択欄の直下に同じ幅（260px）で開き、「なし」を先頭に、テンプレートのページをタイトル順で並べる。現在値の「なし」を surface-hover の面と右端のチェックで示す。項目は最大8行で、超える分はスクロールする。",
+  left: 0px,
+  top: 980px,
+  width: 640px,
+  height: 260px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [pickerRow, pickerMenu],
+
+  pickerRow = frame {
+    left: 20px,
+    top: 20px,
+    width: 600px,
+    height: 36px,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    children: [pickerLabel, pickerSelect],
+
+    pickerLabel = text {
+      fill: colorTokens.colors.text,
+      contents: "新規ページ",
+      font-size: typeScale.typeScale.small
+    }
+
+    pickerSelect = frame {
+      width: 260px,
+      height: 32px,
+      layout: {
+        stack: {
+          justify-content: .space-between,
+          align-items: .center,
+          item-gap: 8px
+        }
+      },
+      fill: colorTokens.colors.bg,
+      border: colorTokens.colors.accent,
+      corner-radius: 6px,
+      padding: [0px, 10px],
+      children: [pickerValue, pickerChevron],
+
+      pickerValue = text {
+        fill: colorTokens.colors.text,
+        contents: "なし",
+        font-size: typeScale.typeScale.small
+      }
+
+      pickerChevron = asset {
+        width: 14px,
+        height: 14px,
+        fill: colorTokens.colors.text-muted,
+        contents: iconChevronDown
+      }
+    }
+  }
+
+  pickerMenu = frame {
+    left: 360px,
+    top: 60px,
+    width: 260px,
+    layout: {stack: {direction: .column}},
+    fill: colorTokens.colors.elevated,
+    border: colorTokens.colors.hairline-strong,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 62.7451%),
+        offset: point(0px, 12px),
+        blur-radius: 32px
+      }
+    },
+    corner-radius: 8px,
+    overflow: .clip,
+    padding: 4px,
+    children: [
+      noneOption,
+      pickerDivider,
+      optionMeeting,
+      optionDaily,
+      optionReading,
+      optionWeekly
+    ],
+
+    noneOption = frame {
+      width: 100%,
+      height: 30px,
+      layout: {stack: {justify-content: .space-between, align-items: .center}},
+      fill: colorTokens.colors.surface-hover,
+      corner-radius: 6px,
+      padding: [0px, 10px],
+      children: [noneText, noneCheck],
+
+      noneText = text {
+        fill: colorTokens.colors.text,
+        contents: "なし",
+        font-size: typeScale.typeScale.small
+      }
+
+      noneCheck = asset {
+        width: 14px,
+        height: 14px,
+        fill: colorTokens.colors.accent,
+        contents: iconCheck
+      }
+    }
+
+    pickerDivider = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline
+    }
+
+    optionMeeting = frame {
+      width: 100%,
+      height: 30px,
+      layout: {stack: {align-items: .center}},
+      corner-radius: 6px,
+      padding: [0px, 10px],
+      children: optionMeetingText,
+
+      optionMeetingText = text {
+        fill: colorTokens.colors.text,
+        contents: "会議メモ",
+        font-size: typeScale.typeScale.small
+      }
+    }
+
+    optionDaily = frame {
+      width: 100%,
+      height: 30px,
+      layout: {stack: {align-items: .center}},
+      corner-radius: 6px,
+      padding: [0px, 10px],
+      children: optionDailyText,
+
+      optionDailyText = text {
+        fill: colorTokens.colors.text,
+        contents: "日次テンプレート",
+        font-size: typeScale.typeScale.small
+      }
+    }
+
+    optionReading = frame {
+      width: 100%,
+      height: 30px,
+      layout: {stack: {align-items: .center}},
+      corner-radius: 6px,
+      padding: [0px, 10px],
+      children: optionReadingText,
+
+      optionReadingText = text {
+        fill: colorTokens.colors.text,
+        contents: "読書ノート",
+        font-size: typeScale.typeScale.small
+      }
+    }
+
+    optionWeekly = frame {
+      width: 100%,
+      height: 30px,
+      layout: {stack: {align-items: .center}},
+      corner-radius: 6px,
+      padding: [0px, 10px],
+      children: optionWeeklyText,
+
+      optionWeeklyText = text {
+        fill: colorTokens.colors.text,
+        contents: "週次レビュー",
+        font-size: typeScale.typeScale.small
+      }
+    }
+  }
+}

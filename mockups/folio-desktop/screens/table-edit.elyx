@@ -1,0 +1,1036 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../components/table-controls.elyx" as tableUi
+
+@with-context()
+file {}
+
+// 表の折り返しと行列編集 UI の確認用モック。
+// セルは列幅に合わせて折り返し、行の高さは最も高いセルに合わせて伸びる。
+// 表を編集中は、表の直上右端に操作バー（行追加・行削除・列追加・列削除・Markdown ソース）を出す。
+tableWrap = frame {
+  doc: "表を編集中の状態。セル内の長い文は列幅で折り返し、行の高さは最も高いセルに合わせて伸びる。4列は内容量に応じた幅（152/360/104/184px）で合計800pxに収まり、横スクロールは出ない。第2行の内容セルにフォーカスがあり accent の枠で囲む。表の直上右端に操作バーを出す。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document],
+
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 42px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  document = frame {
+    left: 0px,
+    top: 42px,
+    width: 1440px,
+    height: 858px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 858px,
+      layout: {stack: {direction: .column, item-gap: 18px}},
+      padding: [56px, 0px, 0px],
+      children: [title, paragraph1, tableBlock, paragraph2],
+
+      title = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph1 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "固定費の見直しは、項目ごとに内容と担当を並べて確認する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      tableBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 6px}},
+        children: [toolbarRow, tableFrame],
+
+        toolbarRow = frame {
+          width: 100%,
+          height: 32px,
+          layout: {stack: {justify-content: .end, align-items: .center}},
+          children: toolbar,
+
+          toolbar = frame : tableUi.tableControls {}
+        }
+
+        tableFrame = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          border: colorTokens.colors.hairline,
+          corner-radius: 10px,
+          overflow: .clip,
+          children: [wrapHead, wrapR0, wrapR1, wrapR2],
+
+          wrapHead = frame {
+            width: 100%,
+            layout: {stack: {align-items: .stretch}},
+            fill: colorTokens.colors.surface-raised,
+            children: [wrapH0, wrapH1, wrapH2, wrapH3],
+
+            wrapH0 = frame {
+              width: 152px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.hairline, sides: .right},
+              padding: [8px, 12px],
+              children: wrapH0Text,
+
+              wrapH0Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "項目",
+                font-size: typeScale.typeScale.small,
+                font-style: "SemiBold",
+                line-height: 1.5
+              }
+            }
+
+            wrapH1 = frame {
+              width: 360px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.hairline, sides: .right},
+              padding: [8px, 12px],
+              children: wrapH1Text,
+
+              wrapH1Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "内容",
+                font-size: typeScale.typeScale.small,
+                font-style: "SemiBold",
+                line-height: 1.5
+              }
+            }
+
+            wrapH2 = frame {
+              width: 104px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.hairline, sides: .right},
+              padding: [8px, 12px],
+              children: wrapH2Text,
+
+              wrapH2Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "担当",
+                font-size: typeScale.typeScale.small,
+                font-style: "SemiBold",
+                line-height: 1.5
+              }
+            }
+
+            wrapH3 = frame {
+              width: 184px,
+              layout: {stack: {direction: .column}},
+              padding: [8px, 12px],
+              children: wrapH3Text,
+
+              wrapH3Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "期限",
+                font-size: typeScale.typeScale.small,
+                font-style: "SemiBold",
+                line-height: 1.5
+              }
+            }
+          }
+
+          wrapR0 = frame {
+            width: 100%,
+            layout: {stack: {align-items: .stretch}},
+            border: {color: colorTokens.colors.hairline, sides: .top},
+            children: [wrapR0C0, wrapR0C1, wrapR0C2, wrapR0C3],
+
+            wrapR0C0 = frame {
+              width: 152px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.hairline, sides: .right},
+              padding: [8px, 12px],
+              children: wrapR0C0Text,
+
+              wrapR0C0Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "通信費の見直し",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+
+            wrapR0C1 = frame {
+              width: 360px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.hairline, sides: .right},
+              padding: [8px, 12px],
+              children: wrapR0C1Text,
+
+              wrapR0C1Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "現在の契約と乗り換え先を並べ、違約金の有無と切り替え時期を確認する。",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+
+            wrapR0C2 = frame {
+              width: 104px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.hairline, sides: .right},
+              padding: [8px, 12px],
+              children: wrapR0C2Text,
+
+              wrapR0C2Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "佐藤",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+
+            wrapR0C3 = frame {
+              width: 184px,
+              layout: {stack: {direction: .column}},
+              padding: [8px, 12px],
+              children: wrapR0C3Text,
+
+              wrapR0C3Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "2027-01-15",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+          }
+
+          wrapR1 = frame {
+            width: 100%,
+            layout: {stack: {align-items: .stretch}},
+            border: {color: colorTokens.colors.hairline, sides: .top},
+            children: [wrapR1C0, wrapR1C1, wrapR1C2, wrapR1C3],
+
+            wrapR1C0 = frame {
+              width: 152px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.hairline, sides: .right},
+              padding: [8px, 12px],
+              children: wrapR1C0Text,
+
+              wrapR1C0Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "保険の更新",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+
+            wrapR1C1 = frame {
+              width: 360px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.accent, width: 1.5px},
+              corner-radius: 3px,
+              padding: [8px, 12px],
+              children: wrapR1C1Text,
+
+              wrapR1C1Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text,
+                contents: "火災保険と自動車保険の補償範囲を前年と比較する。",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+
+            wrapR1C2 = frame {
+              width: 104px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.hairline, sides: .right},
+              padding: [8px, 12px],
+              children: wrapR1C2Text,
+
+              wrapR1C2Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "鈴木",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+
+            wrapR1C3 = frame {
+              width: 184px,
+              layout: {stack: {direction: .column}},
+              padding: [8px, 12px],
+              children: wrapR1C3Text,
+
+              wrapR1C3Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "2027-02-01",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+          }
+
+          wrapR2 = frame {
+            width: 100%,
+            layout: {stack: {align-items: .stretch}},
+            border: {color: colorTokens.colors.hairline, sides: .top},
+            children: [wrapR2C0, wrapR2C1, wrapR2C2, wrapR2C3],
+
+            wrapR2C0 = frame {
+              width: 152px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.hairline, sides: .right},
+              padding: [8px, 12px],
+              children: wrapR2C0Text,
+
+              wrapR2C0Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "レシートの取り込み",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+
+            wrapR2C1 = frame {
+              width: 360px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.hairline, sides: .right},
+              padding: [8px, 12px],
+              children: wrapR2C1Text,
+
+              wrapR2C1Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "週末にまとめて仕分け、立て替えはその日のうちに記録する。",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+
+            wrapR2C2 = frame {
+              width: 104px,
+              layout: {stack: {direction: .column}},
+              border: {color: colorTokens.colors.hairline, sides: .right},
+              padding: [8px, 12px],
+              children: wrapR2C2Text,
+
+              wrapR2C2Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "佐藤",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+
+            wrapR2C3 = frame {
+              width: 184px,
+              layout: {stack: {direction: .column}},
+              padding: [8px, 12px],
+              children: wrapR2C3Text,
+
+              wrapR2C3Text = text {
+                width: 100%,
+                fill: colorTokens.colors.text-muted,
+                contents: "毎週",
+                font-size: typeScale.typeScale.small,
+                line-height: 1.5
+              }
+            }
+          }
+        }
+      }
+
+      paragraph2 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "担当と期限は表のまま残し、変更があればその場で直す。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+    }
+  }
+}
+
+tableScroll = frame {
+  doc: "ページ幅を超える表の状態。6列の内容量から求めた幅の合計は1070pxで、本文の800pxに収まらないため、表の中だけを横スクロールする。右端では第5列（状態）が途中で切れ、第6列（備考）は見えない。表の下に高さ8pxの横スクロールバー（track=hairline、thumb=control-border）を出し、つまみは見えている割合（800/1070）に合わせる。操作バーは横スクロールの外に固定し、表の右端に揃える。",
+  left: 0px,
+  top: 980px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document],
+
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 42px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  document = frame {
+    left: 0px,
+    top: 42px,
+    width: 1440px,
+    height: 858px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 858px,
+      layout: {stack: {direction: .column, item-gap: 18px}},
+      padding: [56px, 0px, 0px],
+      children: [title, paragraph1, tableBlock, paragraph2],
+
+      title = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph1 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "固定費の見直しは、項目ごとに内容と担当を並べて確認する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      tableBlock = frame {
+        width: 100%,
+        layout: {stack: {direction: .column, item-gap: 6px}},
+        children: [toolbarRow, tableClip, scrollbar],
+
+        toolbarRow = frame {
+          width: 100%,
+          height: 32px,
+          layout: {stack: {justify-content: .end, align-items: .center}},
+          children: toolbar,
+
+          toolbar = frame : tableUi.tableControls {}
+        }
+
+        tableClip = frame {
+          width: 100%,
+          layout: {stack: {direction: .column}},
+          border: colorTokens.colors.hairline,
+          corner-radius: 10px,
+          overflow: .clip,
+          children: scrollInner,
+
+          scrollInner = frame {
+            left: 0px,
+            top: 0px,
+            width: 1070px,
+            layout: {stack: {direction: .column}},
+            children: [scrollHead, scrollR0, scrollR1, scrollR2],
+
+            scrollHead = frame {
+              width: 100%,
+              layout: {stack: {align-items: .stretch}},
+              fill: colorTokens.colors.surface-raised,
+              children: [
+                scrollH0,
+                scrollH1,
+                scrollH2,
+                scrollH3,
+                scrollH4,
+                scrollH5
+              ],
+
+              scrollH0 = frame {
+                width: 160px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollH0Text,
+
+                scrollH0Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "項目",
+                  font-size: typeScale.typeScale.small,
+                  font-style: "SemiBold",
+                  line-height: 1.5
+                }
+              }
+
+              scrollH1 = frame {
+                width: 300px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollH1Text,
+
+                scrollH1Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "内容",
+                  font-size: typeScale.typeScale.small,
+                  font-style: "SemiBold",
+                  line-height: 1.5
+                }
+              }
+
+              scrollH2 = frame {
+                width: 100px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollH2Text,
+
+                scrollH2Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "担当",
+                  font-size: typeScale.typeScale.small,
+                  font-style: "SemiBold",
+                  line-height: 1.5
+                }
+              }
+
+              scrollH3 = frame {
+                width: 120px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollH3Text,
+
+                scrollH3Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "期限",
+                  font-size: typeScale.typeScale.small,
+                  font-style: "SemiBold",
+                  line-height: 1.5
+                }
+              }
+
+              scrollH4 = frame {
+                width: 150px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollH4Text,
+
+                scrollH4Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "状態",
+                  font-size: typeScale.typeScale.small,
+                  font-style: "SemiBold",
+                  line-height: 1.5
+                }
+              }
+
+              scrollH5 = frame {
+                width: 240px,
+                layout: {stack: {direction: .column}},
+                padding: [8px, 12px],
+                children: scrollH5Text,
+
+                scrollH5Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "備考",
+                  font-size: typeScale.typeScale.small,
+                  font-style: "SemiBold",
+                  line-height: 1.5
+                }
+              }
+            }
+
+            scrollR0 = frame {
+              width: 100%,
+              layout: {stack: {align-items: .stretch}},
+              border: {color: colorTokens.colors.hairline, sides: .top},
+              children: [
+                scrollR0C0,
+                scrollR0C1,
+                scrollR0C2,
+                scrollR0C3,
+                scrollR0C4,
+                scrollR0C5
+              ],
+
+              scrollR0C0 = frame {
+                width: 160px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR0C0Text,
+
+                scrollR0C0Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "通信費の見直し",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR0C1 = frame {
+                width: 300px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.accent, width: 1.5px},
+                corner-radius: 3px,
+                padding: [8px, 12px],
+                children: scrollR0C1Text,
+
+                scrollR0C1Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text,
+                  contents: "現在の契約と乗り換え先を並べ、違約金の有無と切り替え時期を確認する。",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR0C2 = frame {
+                width: 100px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR0C2Text,
+
+                scrollR0C2Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "佐藤",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR0C3 = frame {
+                width: 120px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR0C3Text,
+
+                scrollR0C3Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "2027-01-15",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR0C4 = frame {
+                width: 150px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR0C4Text,
+
+                scrollR0C4Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "進行中",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR0C5 = frame {
+                width: 240px,
+                layout: {stack: {direction: .column}},
+                padding: [8px, 12px],
+                children: scrollR0C5Text,
+
+                scrollR0C5Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "春に乗り換える",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+            }
+
+            scrollR1 = frame {
+              width: 100%,
+              layout: {stack: {align-items: .stretch}},
+              border: {color: colorTokens.colors.hairline, sides: .top},
+              children: [
+                scrollR1C0,
+                scrollR1C1,
+                scrollR1C2,
+                scrollR1C3,
+                scrollR1C4,
+                scrollR1C5
+              ],
+
+              scrollR1C0 = frame {
+                width: 160px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR1C0Text,
+
+                scrollR1C0Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "保険の更新",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR1C1 = frame {
+                width: 300px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR1C1Text,
+
+                scrollR1C1Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "火災保険と自動車保険の補償範囲を前年と比較する。",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR1C2 = frame {
+                width: 100px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR1C2Text,
+
+                scrollR1C2Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "鈴木",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR1C3 = frame {
+                width: 120px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR1C3Text,
+
+                scrollR1C3Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "2027-02-01",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR1C4 = frame {
+                width: 150px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR1C4Text,
+
+                scrollR1C4Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "保留",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR1C5 = frame {
+                width: 240px,
+                layout: {stack: {direction: .column}},
+                padding: [8px, 12px],
+                children: scrollR1C5Text,
+
+                scrollR1C5Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "見積もり待ち",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+            }
+
+            scrollR2 = frame {
+              width: 100%,
+              layout: {stack: {align-items: .stretch}},
+              border: {color: colorTokens.colors.hairline, sides: .top},
+              children: [
+                scrollR2C0,
+                scrollR2C1,
+                scrollR2C2,
+                scrollR2C3,
+                scrollR2C4,
+                scrollR2C5
+              ],
+
+              scrollR2C0 = frame {
+                width: 160px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR2C0Text,
+
+                scrollR2C0Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "レシートの取り込み",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR2C1 = frame {
+                width: 300px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR2C1Text,
+
+                scrollR2C1Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "週末にまとめて仕分ける。",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR2C2 = frame {
+                width: 100px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR2C2Text,
+
+                scrollR2C2Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "佐藤",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR2C3 = frame {
+                width: 120px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR2C3Text,
+
+                scrollR2C3Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "毎週",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR2C4 = frame {
+                width: 150px,
+                layout: {stack: {direction: .column}},
+                border: {color: colorTokens.colors.hairline, sides: .right},
+                padding: [8px, 12px],
+                children: scrollR2C4Text,
+
+                scrollR2C4Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "完了",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+
+              scrollR2C5 = frame {
+                width: 240px,
+                layout: {stack: {direction: .column}},
+                padding: [8px, 12px],
+                children: scrollR2C5Text,
+
+                scrollR2C5Text = text {
+                  width: 100%,
+                  fill: colorTokens.colors.text-muted,
+                  contents: "集計に反映済み",
+                  font-size: typeScale.typeScale.small,
+                  line-height: 1.5
+                }
+              }
+            }
+          }
+        }
+
+        scrollbar = frame {
+          width: 800px,
+          height: 8px,
+          fill: colorTokens.colors.hairline,
+          corner-radius: 4px,
+          children: scrollThumb,
+
+          scrollThumb = frame {
+            left: 0px,
+            top: 0px,
+            width: 598px,
+            height: 8px,
+            fill: colorTokens.colors.control-border,
+            corner-radius: 4px
+          }
+        }
+      }
+
+      paragraph2 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "横に続きがあるときは、表の下のつまみで見る列を移す。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+    }
+  }
+}
+
+tableSource = frame {
+  doc: "Markdown ソース編集のトグルを ON にした状態。表の表示が消え、表の Markdown を行単位の等幅ソースとして code-bg の面に出す。操作バーは同じ位置（右上）に残り、ソースのトグルだけが accent-quiet の面・accent の枠とアイコンになる。",
+  left: 0px,
+  top: 1960px,
+  width: 1440px,
+  height: 360px,
+  layout: {stack: {justify-content: .center}},
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: sourceColumn,
+
+  sourceColumn = frame {
+    width: 800px,
+    height: 360px,
+    layout: {stack: {direction: .column, item-gap: 6px}},
+    padding: [40px, 0px, 0px],
+    children: [sourceToolbarRow, sourceBlock],
+
+    sourceToolbarRow = frame {
+      width: 100%,
+      height: 32px,
+      layout: {stack: {justify-content: .end, align-items: .center}},
+      children: sourceToolbar,
+
+      sourceToolbar = frame : tableUi.tableControlsSource {}
+    }
+
+    sourceBlock = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      fill: colorTokens.colors.code-bg,
+      corner-radius: 10px,
+      overflow: .clip,
+      padding: [12px, 16px],
+      children: [sourceLine1, sourceLine2, sourceLine3, sourceLine4],
+
+      sourceLine1 = frame {
+        width: 100%,
+        layout: {stack: {align-items: .center}},
+        children: [sourceLine1Text, sourceCaret],
+
+        sourceLine1Text = text {
+          fill: colorTokens.colors.text,
+          contents: "| 項目 | 内容 | 担当 | 期限 |",
+          font-size: 12.5,
+          font-family: "Monaspace Argon",
+          line-height: 1.65
+        }
+
+        sourceCaret = frame {
+          width: 2px,
+          height: 16px,
+          fill: colorTokens.colors.accent
+        }
+      }
+
+      sourceLine2 = text {
+        width: 100%,
+        fill: colorTokens.colors.text-faint,
+        contents: "| --- | --- | --- | --- |",
+        font-size: 12.5,
+        font-family: "Monaspace Argon",
+        line-height: 1.65
+      }
+
+      sourceLine3 = text {
+        width: 100%,
+        fill: colorTokens.colors.text-muted,
+        contents: "| 通信費の見直し | 現在の契約と乗り換え先を並べ、違約金の有無と切り替え時期を確認する。 | 佐藤 | 2027-01-15 |",
+        font-size: 12.5,
+        font-family: "Monaspace Argon",
+        line-height: 1.65
+      }
+
+      sourceLine4 = text {
+        width: 100%,
+        fill: colorTokens.colors.text-muted,
+        contents: "| 保険の更新 | 火災保険と自動車保険の補償範囲を前年と比較する。 | 鈴木 | 2027-02-01 |",
+        font-size: 12.5,
+        font-family: "Monaspace Argon",
+        line-height: 1.65
+      }
+    }
+  }
+}

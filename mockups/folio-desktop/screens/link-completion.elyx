@@ -1,0 +1,524 @@
+import "../tokens/colors.elyx" as colorTokens
+import "../tokens/type.elyx" as typeScale
+import "../assets/icons/plus.svg" as iconPlus
+
+@with-context()
+file {}
+
+// [[...]] のリンク補完ポップアップ。本文のキャレット直下に追従し、
+// 既存ページの候補と、完全一致が無いときの新規作成行を並べる。
+linkCompletion = frame {
+  doc: "本文編集中に [[固定費 まで入力し、キャレット直下のポップアップで候補を絞り込んでいる状態。完全一致するページが無いので、候補リストの下に『固定費』を作成する行を固定表示する。候補は8行分の高さに収め、溢れる分はスクロールする（右端の細いスクロールバー）。先頭の候補を surface-hover の面で選択し、絞り込み語と一致した部分を accent で示す。候補は最大20件、一覧は最大8行。",
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  height: 900px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [reservedTop, document, popup],
+
+  reservedTop = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 42px,
+    children: statusDot,
+
+    statusDot = frame {
+      left: 1408px,
+      top: 19px,
+      width: 6px,
+      height: 6px,
+      fill: colorTokens.colors.hairline-strong,
+      corner-radius: 3px
+    }
+  }
+
+  document = frame {
+    left: 0px,
+    top: 42px,
+    width: 1440px,
+    height: 858px,
+    layout: {stack: {justify-content: .center}},
+    overflow: .clip,
+    children: column,
+
+    column = frame {
+      width: 800px,
+      height: 858px,
+      layout: {stack: {direction: .column, item-gap: 18px}},
+      padding: [56px, 0px, 0px],
+      children: [title, paragraph1, editLine, paragraph2, paragraph3],
+
+      title = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "家計の記録",
+        font-size: typeScale.typeScale.display,
+        font-style: "SemiBold"
+      }
+
+      paragraph1 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "毎月の支出を hledger のジャーナルで管理している。固定費は先に把握し、変動費は週ごとに見直す。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      // 入力中の行。キャレットは [[固定費 の直後にある。
+      editLine = frame {
+        width: 100%,
+        height: 28px,
+        layout: {stack: {align-items: .center}},
+        children: [beforeText, brackets, queryText, editCaret],
+
+        beforeText = text {
+          fill: colorTokens.colors.text,
+          contents: "来月の見直しは",
+          font-size: typeScale.typeScale.body
+        }
+
+        brackets = text {
+          fill: colorTokens.colors.text-faint,
+          contents: "[[",
+          font-size: typeScale.typeScale.body
+        }
+
+        queryText = text {
+          fill: colorTokens.colors.text,
+          contents: "固定費",
+          font-size: typeScale.typeScale.body
+        }
+
+        editCaret = frame {
+          width: 2px,
+          height: 20px,
+          fill: colorTokens.colors.accent
+        }
+      }
+
+      paragraph2 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "家賃・通信費・保険料を先に書き出し、更新の時期と金額を並べる。固定費は一度決まると見直しが後回しになりやすいので、年末にまとめて確認する。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+
+      paragraph3 = text {
+        width: 100%,
+        fill: colorTokens.colors.text,
+        contents: "変動費は週ごとにレシートを集計し、月末に一度だけ締める。",
+        font-size: typeScale.typeScale.body,
+        line-height: 1.75
+      }
+    }
+  }
+
+  popup = frame {
+    doc: "キャレット直下に4pxの間隔で出すポップアップ。幅360px、elevated 面、1px hairline-strong 枠、角丸10px、影は既存ポップアップと同じ。候補一覧は8行分（240px）の高さで、溢れる候補は縦にスクロールする。右端の細いスクロールバーは溢れているときだけ出す。",
+    left: 480px,
+    top: 248px,
+    width: 360px,
+    layout: {stack: {direction: .column}},
+    fill: colorTokens.colors.elevated,
+    border: colorTokens.colors.hairline-strong,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 62.7451%),
+        offset: point(0px, 12px),
+        blur-radius: 32px
+      }
+    },
+    corner-radius: 10px,
+    overflow: .clip,
+    padding: 4px,
+    children: [candidatesViewport, createArea],
+
+    candidatesViewport = frame {
+      width: 100%,
+      height: 240px,
+      overflow: .clip,
+      children: [candidateList, scrollTrack],
+
+      candidateList = frame {
+        left: 0px,
+        top: 0px,
+        width: 100%,
+        layout: {stack: {direction: .column}},
+        children: [hit1, hit2, hit3, hit4, hit5, hit6, hit7, hit8, hit9, hit10],
+
+        hit1 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.surface-hover,
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: hit1Text,
+
+          hit1Text = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費の見直し",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        hit2 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: hit2Text,
+
+          hit2Text = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費を下げる手順",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        hit3 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: hit3Text,
+
+          hit3Text = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費の内訳",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        hit4 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: hit4Text,
+
+          hit4Text = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費と変動費",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        hit5 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: hit5Text,
+
+          hit5Text = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費メモ",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        hit6 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: hit6Text,
+
+          hit6Text = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+            contents: "固定費レポート",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        hit7 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: hit7Text,
+
+          hit7Text = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [3, 6], fill: colorTokens.colors.accent},
+            contents: "月末の固定費",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        hit8 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: hit8Text,
+
+          hit8Text = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [3, 6], fill: colorTokens.colors.accent},
+            contents: "家計の固定費",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        hit9 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: hit9Text,
+
+          hit9Text = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [3, 6], fill: colorTokens.colors.accent},
+            contents: "去年の固定費",
+            font-size: typeScale.typeScale.small
+          }
+        }
+
+        hit10 = frame {
+          width: 100%,
+          height: 30px,
+          layout: {stack: {align-items: .center}},
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: hit10Text,
+
+          hit10Text = text {
+            fill: colorTokens.colors.text,
+            subrange: {range: [4, 7], fill: colorTokens.colors.accent},
+            contents: "通信費と固定費",
+            font-size: typeScale.typeScale.small
+          }
+        }
+      }
+
+      scrollTrack = frame {
+        left: 346px,
+        top: 2px,
+        width: 4px,
+        height: 236px,
+        fill: colorTokens.colors.hairline,
+        corner-radius: 2px,
+        children: scrollThumb,
+
+        scrollThumb = frame {
+          width: 4px,
+          height: 188px,
+          fill: colorTokens.colors.control-border,
+          corner-radius: 2px
+        }
+      }
+    }
+
+    createArea = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      padding: [4px, 0px, 0px],
+      children: [createDivider, createRow],
+
+      createDivider = frame {
+        width: 100%,
+        height: 1px,
+        fill: colorTokens.colors.hairline
+      }
+
+      createRow = frame {
+        width: 100%,
+        height: 34px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 8px,
+        padding: [0px, 10px],
+        children: createLeft,
+
+        createLeft = frame {
+          layout: {stack: {align-items: .center, item-gap: 8px}},
+          children: [createIcon, createLabel],
+
+          createIcon = asset {
+            width: 14px,
+            height: 14px,
+            fill: colorTokens.colors.accent,
+            contents: iconPlus
+          }
+
+          createLabel = text {
+            fill: colorTokens.colors.accent,
+            contents: "『固定費』を作成",
+            font-size: typeScale.typeScale.small
+          }
+        }
+      }
+    }
+  }
+}
+
+linkCompletionExact = frame {
+  doc: "完全一致するページ『固定費』があるときの状態。完全一致の行が先頭で選択され、新規作成の行は出ない。候補は5件なので一覧の高さは5行分（150px）に縮む。それ以外の見た目（キャレット直下、幅360px、8行超でスクロール）は同じ。",
+  left: 0px,
+  top: 980px,
+  width: 760px,
+  height: 380px,
+  fill: colorTokens.colors.bg,
+  overflow: .clip,
+  children: [detailLine, exactPopup],
+
+  detailLine = frame {
+    left: 40px,
+    top: 40px,
+    width: 680px,
+    height: 28px,
+    layout: {stack: {align-items: .center}},
+    children: [exactBefore, exactBrackets, exactQuery, exactCaret],
+
+    exactBefore = text {
+      fill: colorTokens.colors.text,
+      contents: "来月の見直しは",
+      font-size: typeScale.typeScale.body
+    }
+
+    exactBrackets = text {
+      fill: colorTokens.colors.text-faint,
+      contents: "[[",
+      font-size: typeScale.typeScale.body
+    }
+
+    exactQuery = text {
+      fill: colorTokens.colors.text,
+      contents: "固定費",
+      font-size: typeScale.typeScale.body
+    }
+
+    exactCaret = frame {
+      width: 2px,
+      height: 20px,
+      fill: colorTokens.colors.accent
+    }
+  }
+
+  exactPopup = frame {
+    left: 200px,
+    top: 68px,
+    width: 360px,
+    layout: {stack: {direction: .column}},
+    fill: colorTokens.colors.elevated,
+    border: colorTokens.colors.hairline-strong,
+    shadow: {
+      drop-shadow: {
+        color: rgb(0%, 0%, 0%, 62.7451%),
+        offset: point(0px, 12px),
+        blur-radius: 32px
+      }
+    },
+    corner-radius: 10px,
+    overflow: .clip,
+    padding: 4px,
+    children: exactList,
+
+    exactList = frame {
+      width: 100%,
+      height: 150px,
+      layout: {stack: {direction: .column}},
+      children: [exactHit1, exactHit2, exactHit3, exactHit4, exactHit5],
+
+      exactHit1 = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        fill: colorTokens.colors.surface-hover,
+        corner-radius: 6px,
+        padding: [0px, 10px],
+        children: exactHit1Text,
+
+        exactHit1Text = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+          contents: "固定費",
+          font-size: typeScale.typeScale.small
+        }
+      }
+
+      exactHit2 = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 6px,
+        padding: [0px, 10px],
+        children: exactHit2Text,
+
+        exactHit2Text = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+          contents: "固定費の見直し",
+          font-size: typeScale.typeScale.small
+        }
+      }
+
+      exactHit3 = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 6px,
+        padding: [0px, 10px],
+        children: exactHit3Text,
+
+        exactHit3Text = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+          contents: "固定費を下げる手順",
+          font-size: typeScale.typeScale.small
+        }
+      }
+
+      exactHit4 = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 6px,
+        padding: [0px, 10px],
+        children: exactHit4Text,
+
+        exactHit4Text = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [0, 3], fill: colorTokens.colors.accent},
+          contents: "固定費と変動費",
+          font-size: typeScale.typeScale.small
+        }
+      }
+
+      exactHit5 = frame {
+        width: 100%,
+        height: 30px,
+        layout: {stack: {align-items: .center}},
+        corner-radius: 6px,
+        padding: [0px, 10px],
+        children: exactHit5Text,
+
+        exactHit5Text = text {
+          fill: colorTokens.colors.text,
+          subrange: {range: [3, 6], fill: colorTokens.colors.accent},
+          contents: "月末の固定費",
+          font-size: typeScale.typeScale.small
+        }
+      }
+    }
+  }
+}
