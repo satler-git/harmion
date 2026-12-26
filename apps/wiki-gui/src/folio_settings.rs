@@ -20,6 +20,7 @@ const PICKER_MAX_HEIGHT: f32 = PICKER_ITEM_HEIGHT * 8.0;
 pub(crate) enum TemplateField {
     Daily,
     NewPage,
+    DailyStartHour,
 }
 
 impl TemplateField {
@@ -27,6 +28,7 @@ impl TemplateField {
         match self {
             Self::Daily => "daily-template",
             Self::NewPage => "new-page-template",
+            Self::DailyStartHour => "daily-day-start-hour",
         }
     }
 
@@ -34,6 +36,7 @@ impl TemplateField {
         match self {
             Self::Daily => "デイリー",
             Self::NewPage => "新規ページ",
+            Self::DailyStartHour => "デイリーの開始時刻",
         }
     }
 
@@ -41,6 +44,7 @@ impl TemplateField {
         match self {
             Self::Daily => "デイリーのテンプレート",
             Self::NewPage => "新規ページのテンプレート",
+            Self::DailyStartHour => "デイリーの開始時刻",
         }
     }
 
@@ -48,8 +52,19 @@ impl TemplateField {
         match self {
             Self::Daily => ui.daily_select,
             Self::NewPage => ui.new_page_select,
+            Self::DailyStartHour => ui.day_start_select,
         }
     }
+}
+
+const DAY_START_OPTIONS: std::ops::RangeInclusive<u8> = 0..=6;
+
+fn day_start_hour_value(state: &FolioState) -> u8 {
+    harmion_wiki_core::daily_start_hour(state.settings_value("daily-day-start-hour").as_deref())
+}
+
+fn day_start_label(hour: u8) -> String {
+    format!("{hour}:00")
 }
 
 /// Transient UI state of the settings modal for one window.
@@ -63,6 +78,7 @@ pub(crate) struct SettingsUi {
     pub(crate) error: Signal<Option<String>>,
     pub(crate) daily_select: NodeRef,
     pub(crate) new_page_select: NodeRef,
+    pub(crate) day_start_select: NodeRef,
 }
 
 impl SettingsUi {
@@ -75,6 +91,7 @@ impl SettingsUi {
             error: signal(None),
             daily_select: node_ref(),
             new_page_select: node_ref(),
+            day_start_select: node_ref(),
         }
     }
 
@@ -119,6 +136,10 @@ fn select_template(state: &FolioState, field: TemplateField, value: Option<&str>
 }
 
 fn current_template_label(state: &FolioState, field: TemplateField) -> (Option<String>, String) {
+    if field == TemplateField::DailyStartHour {
+        let hour = day_start_hour_value(state);
+        return (Some(hour.to_string()), day_start_label(hour));
+    }
     let current = state.settings_value(field.setting_key());
     let templates = state.settings_template_options();
     let label = current
@@ -206,6 +227,9 @@ fn template_menu(state: &FolioState, window_width: Signal<f32>) -> View {
     } else {
         anchor_x
     };
+    if field == TemplateField::DailyStartHour {
+        return day_start_menu(state, field, left, anchor_y);
+    }
     let templates = state.settings_template_options();
     let current = state.settings_value(field.setting_key());
     let none_selected = current.is_none();
@@ -316,6 +340,76 @@ fn template_menu(state: &FolioState, window_width: Signal<f32>) -> View {
         .p(4.0_f32)
         .on_click(|event| event.stop_propagation())
         .child(scroll)
+        .into_view()
+}
+
+fn day_start_menu(state: &FolioState, field: TemplateField, left: f32, anchor_y: f32) -> View {
+    let current = day_start_hour_value(state);
+    let mut items = div().w_full().flex().flex_col();
+    for hour in DAY_START_OPTIONS {
+        let selected = current == hour;
+        let click_state = state.clone();
+        let value = hour.to_string();
+        let label = day_start_label(hour);
+        let mut row = div()
+            .w_full()
+            .h(PICKER_ITEM_HEIGHT)
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(8.0_f32)
+            .px(10.0_f32)
+            .rounded(6.0_f32)
+            .cursor(CursorIcon::Pointer)
+            .access({
+                let label = label.clone();
+                move |access| access.role(Role::Button).label(label.clone())
+            })
+            .hover(|style| style.bg(SURFACE_HOVER))
+            .on_click(move |event| {
+                event.stop_propagation();
+                select_template(&click_state, field, Some(value.as_str()));
+            })
+            .child(
+                text(label)
+                    .font_family(sans())
+                    .text_size(TYPE_SMALL)
+                    .text_color(TEXT)
+                    .whitespace_nowrap(),
+            );
+        if selected {
+            row = row
+                .bg(SURFACE_HOVER)
+                .child(icon(icons::CHECK, 14.0_f32).text_color(ACCENT));
+        }
+        items = items.child(row);
+    }
+    div()
+        .absolute()
+        .left(left)
+        .top(anchor_y)
+        .z_index(80)
+        .w(SELECT_WIDTH)
+        .flex()
+        .flex_col()
+        .bg(ELEVATED)
+        .border(1.0_f32)
+        .border_color(HAIRLINE_STRONG)
+        .rounded(8.0_f32)
+        .shadow(BoxShadow {
+            offset_x: 0.0_f32,
+            offset_y: 12.0_f32,
+            blur: 32.0_f32,
+            spread: 0.0_f32,
+            color: Color::from_rgba(0x000000a0),
+            inset: false,
+        })
+        .overflow_clip()
+        .p(4.0_f32)
+        .on_click(|event| event.stop_propagation())
+        .child(items)
         .into_view()
 }
 
@@ -533,12 +627,26 @@ pub(crate) fn settings_view(
             template_select(state, TemplateField::NewPage),
         ));
 
-    let divider = div()
+    let daily_section = div()
         .w_full()
-        .h(1.0_f32)
         .flex_none()
+        .flex()
+        .flex_col()
+        .gap(10.0_f32)
         .mb(20.0_f32)
-        .bg(HAIRLINE);
+        .child(setting_row(
+            TemplateField::DailyStartHour.item_label(),
+            template_select(state, TemplateField::DailyStartHour),
+        ));
+
+    let divider = || {
+        div()
+            .w_full()
+            .h(1.0_f32)
+            .flex_none()
+            .mb(20.0_f32)
+            .bg(HAIRLINE)
+    };
 
     let home_section = div()
         .w_full()
@@ -558,7 +666,9 @@ pub(crate) fn settings_view(
         .scrollbar_color(Color::TRANSPARENT)
         .child(error)
         .child(template_section)
-        .child(divider)
+        .child(divider())
+        .child(daily_section)
+        .child(divider())
         .child(home_section);
 
     let panel = div()

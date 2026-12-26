@@ -40,8 +40,9 @@ use crate::write::{
     WriteStatus,
 };
 use harmion_wiki_core::{
-    LinkCompletionCandidate, SearchOptions, find_matches as find_page_matches,
-    replace_all as replace_page_all, replacement_for as replace_page_match,
+    LinkCompletionCandidate, SearchOptions, daily_date_for_time, daily_start_hour,
+    find_matches as find_page_matches, replace_all as replace_page_all,
+    replacement_for as replace_page_match,
 };
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -208,7 +209,11 @@ struct PendingBasis {
 const PALETTE_SEARCH_DEBOUNCE_MS: u64 = 120;
 const PALETTE_EMPTY_LIMIT: usize = 20;
 
+#[cfg(test)]
 type TodayClock = Rc<dyn Fn() -> Date>;
+/// The local wall clock the daily date is derived from. Tests inject it so the
+/// start-hour boundary can be exercised at an exact minute.
+type NowClock = Rc<dyn Fn() -> OffsetDateTime>;
 
 /// Opens a Content in the external editor. The default goes through
 /// [`neovide::Manager`] (Neovide / Neovim); tests replace it with a probe.
@@ -965,7 +970,7 @@ pub(crate) struct FolioCore {
     /// Local date for "today", refreshed at use and at local midnight. A signal
     /// so tests can pin it through the injected clock.
     today: Signal<Date>,
-    clock: TodayClock,
+    clock: NowClock,
     /// Closed-tab history shared by every window (`Ctrl+Shift+T`).
     closed_tabs: Signal<Vec<ClosedTab>>,
     /// The tabs signals of every open window, used to decide whether a buffer
@@ -1228,8 +1233,9 @@ pub(crate) struct FolioState {
     property_new_key_input: NodeRef,
     property_new_value_input: NodeRef,
     property_error: Signal<Option<String>>,
-    /// `Ctrl+K` → 「設定」 modal (design.md §4.3).
-    pub(crate) settings: crate::folio_settings::SettingsUi,
+    /// `Ctrl+K` → 「設定」 modal (design.md §4.3). Shared like `find` so state
+    /// clones stay small.
+    pub(crate) settings: Rc<crate::folio_settings::SettingsUi>,
     /// The delete confirmation dialog and its target.
     delete_open: Signal<bool>,
     delete_target: Signal<Option<DeleteTarget>>,
@@ -1327,7 +1333,7 @@ impl Deref for FolioState {
 
 impl FolioState {
     pub(crate) fn new(source: Rc<dyn WikiSource>, snapshot: bool) -> Self {
-        Self::new_with_clock(source, snapshot, Rc::new(local_today))
+        Self::new_with_now_clock_and_runners(source, snapshot, Rc::new(local_now), None, None)
     }
 
     #[cfg(test)]
@@ -1336,7 +1342,13 @@ impl FolioState {
         snapshot: bool,
         runner: Rc<dyn SaveRunner>,
     ) -> Self {
-        Self::new_with_clock_and_runners(source, snapshot, Rc::new(local_today), Some(runner), None)
+        Self::new_with_now_clock_and_runners(
+            source,
+            snapshot,
+            Rc::new(local_now),
+            Some(runner),
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -1345,10 +1357,10 @@ impl FolioState {
         snapshot: bool,
         subscription: Rc<dyn SubscriptionRunner>,
     ) -> Self {
-        Self::new_with_clock_and_runners(
+        Self::new_with_now_clock_and_runners(
             source,
             snapshot,
-            Rc::new(local_today),
+            Rc::new(local_now),
             None,
             Some(subscription),
         )
@@ -1361,29 +1373,32 @@ impl FolioState {
         save: Rc<dyn SaveRunner>,
         subscription: Rc<dyn SubscriptionRunner>,
     ) -> Self {
-        Self::new_with_clock_and_runners(
+        Self::new_with_now_clock_and_runners(
             source,
             snapshot,
-            Rc::new(local_today),
+            Rc::new(local_now),
             Some(save),
             Some(subscription),
         )
     }
 
+    #[cfg(test)]
     fn new_with_clock(source: Rc<dyn WikiSource>, snapshot: bool, clock: TodayClock) -> Self {
-        Self::new_with_clock_and_runners(source, snapshot, clock, None, None)
+        let now_clock: NowClock = Rc::new(move || date_at_noon(clock()));
+        Self::new_with_now_clock_and_runners(source, snapshot, now_clock, None, None)
     }
 
-    fn new_with_clock_and_runners(
+    fn new_with_now_clock_and_runners(
         source: Rc<dyn WikiSource>,
         snapshot: bool,
-        clock: TodayClock,
+        clock: NowClock,
         runner: Option<Rc<dyn SaveRunner>>,
         subscription_runner: Option<Rc<dyn SubscriptionRunner>>,
     ) -> Self {
         let summaries = source.summaries();
         let frecency = source.frecency();
-        let today = clock();
+        let start_hour = daily_start_hour_for_summaries(&summaries);
+        let today = daily_date_from_now(&clock(), start_hour);
         let titles = title_set(
             summaries
                 .iter()
@@ -1558,7 +1573,7 @@ impl FolioState {
             property_new_key_input: node_ref(),
             property_new_value_input: node_ref(),
             property_error: signal(None),
-            settings: crate::folio_settings::SettingsUi::new(),
+            settings: Rc::new(crate::folio_settings::SettingsUi::new()),
             delete_open: signal(false),
             delete_target: signal(None),
             delete_error: signal(None),
@@ -1611,16 +1626,22 @@ impl FolioState {
     /// Recomputes today from the injected clock. Called whenever a date-based
     /// action is used so a long-lived window does not stay on yesterday.
     fn refresh_today(&self) {
-        let today = (self.clock)();
+        let start_hour = daily_start_hour_for_summaries(&self.summaries.get_untracked());
+        let today = daily_date_from_now(&(self.clock)(), start_hour);
         if self.today.get_untracked() != today {
             self.today.set(today);
         }
     }
 
+    /// The configured start hour for a daily day (`0..=6`, default midnight).
+    pub(crate) fn daily_day_start_hour(&self) -> u8 {
+        daily_start_hour(self.settings_value("daily-day-start-hour").as_deref())
+    }
+
     fn schedule_midnight_refresh(&self) {
         let state = self.clone();
         set_timeout(
-            Duration::from_millis(millis_until_next_local_midnight()),
+            Duration::from_millis(millis_until_next_daily_start(self.daily_day_start_hour())),
             move || {
                 state.refresh_today();
                 state.schedule_midnight_refresh();
@@ -5812,6 +5833,9 @@ impl FolioState {
         if key == "home-sort" {
             self.home_sort.set(home_sort_from_value(value));
         }
+        if key == "daily-day-start-hour" {
+            self.refresh_today();
+        }
         Ok(())
     }
 
@@ -7781,14 +7805,49 @@ fn unix_now_micros() -> i64 {
         .unwrap_or(0)
 }
 
-fn local_today() -> Date {
-    OffsetDateTime::now_local()
-        .unwrap_or_else(|_| OffsetDateTime::now_utc())
-        .date()
-}
-
 fn local_now() -> OffsetDateTime {
     OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc())
+}
+
+/// A fixed calendar date at local noon for date-only test clocks: noon is
+/// after every selectable daily start hour, so the date is used unchanged.
+#[cfg(test)]
+fn date_at_noon(date: Date) -> OffsetDateTime {
+    let offset = local_now().offset();
+    date.midnight().assume_offset(offset) + time::Duration::hours(12)
+}
+
+/// The effective daily date for a local clock and start hour.
+fn daily_date_from_now(now: &OffsetDateTime, start_hour: u8) -> Date {
+    let local = iso_date(now.date());
+    let daily = daily_date_for_time(&local, now.hour(), start_hour);
+    parse_iso_date(&daily).unwrap_or_else(|| now.date())
+}
+
+fn parse_iso_date(value: &str) -> Option<Date> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i32 = value[0..4].parse().ok()?;
+    let month = Month::try_from(value[5..7].parse::<u8>().ok()?).ok()?;
+    let day: u8 = value[8..10].parse().ok()?;
+    Date::from_calendar_date(year, month, day).ok()
+}
+
+/// `user.daily-day-start-hour` from the settings Content in `summaries`.
+fn daily_start_hour_for_summaries(summaries: &[Summary]) -> u8 {
+    let settings = summaries
+        .iter()
+        .find(|summary| summary.kinds.iter().any(|kind| kind == "folio-settings"))
+        .or_else(|| {
+            summaries
+                .iter()
+                .find(|summary| summary.is_page() && summary.title == "設定")
+        });
+    let value = settings
+        .and_then(|summary| attribute_string(&summary.attributes, "user", "daily-day-start-hour"));
+    daily_start_hour(value.as_deref())
 }
 
 fn clock_label(at: OffsetDateTime) -> String {
@@ -7900,10 +7959,16 @@ fn minute_label(micros: i64) -> Option<String> {
     ))
 }
 
-fn millis_until_next_local_midnight() -> u64 {
-    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-    let tomorrow = now.date().next_day().unwrap_or_else(|| now.date());
-    let next = tomorrow.midnight().assume_offset(now.offset());
+/// Milliseconds until the next daily date boundary at `start_hour` local time.
+fn millis_until_next_daily_start(start_hour: u8) -> u64 {
+    let now = local_now();
+    let boundary = now.date().midnight().assume_offset(now.offset())
+        + time::Duration::hours(i64::from(start_hour.min(6)));
+    let next = if boundary > now {
+        boundary
+    } else {
+        boundary + time::Duration::days(1)
+    };
     let millis = (next - now).whole_milliseconds();
     millis.clamp(1, i64::MAX as i128) as u64
 }
@@ -15697,6 +15762,23 @@ mod tests {
         (state, day)
     }
 
+    fn state_with_local_now(
+        source: Rc<dyn WikiSource>,
+        snapshot: bool,
+        now: OffsetDateTime,
+    ) -> (FolioState, Rc<Cell<OffsetDateTime>>) {
+        let clock = Rc::new(Cell::new(now));
+        let now_clock = clock.clone();
+        let state = FolioState::new_with_now_clock_and_runners(
+            source,
+            snapshot,
+            Rc::new(move || now_clock.get()),
+            None,
+            None,
+        );
+        (state, clock)
+    }
+
     fn type_text(ui: &mut Ui, text: &str) {
         for c in text.chars() {
             let text = c.to_string();
@@ -22761,6 +22843,100 @@ mod tests {
             state.tabs.get_untracked()[state.active_index()].title,
             "2026-12-22"
         );
+    }
+
+    #[test]
+    fn daily_start_hour_five_uses_the_previous_day_before_five() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        source.seed_page(
+            "set1",
+            "設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[("user", "daily-day-start-hour", "5")],
+        );
+        let day22 = Date::from_calendar_date(2026, Month::December, 22).expect("date");
+        let day21 = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let before_five = day22.midnight().assume_utc() + time::Duration::minutes(4 * 60 + 59);
+        let (state, clock) = state_with_local_now(source.clone(), true, before_five);
+        let mut ui = mount(state.clone());
+        assert_eq!(
+            state.today.get_untracked(),
+            day21,
+            "04:59 belongs to the previous daily day"
+        );
+        assert!(visible_text().contains(&jp_date(day21)));
+        assert!(!visible_text().contains(&jp_date(day22)));
+
+        clock.set(day22.midnight().assume_utc() + time::Duration::hours(5));
+        state.refresh_today();
+        ui.update();
+        assert_eq!(
+            state.today.get_untracked(),
+            day22,
+            "05:00 starts the new daily day"
+        );
+        assert!(visible_text().contains(&jp_date(day22)));
+
+        shortcut(&mut ui, "d");
+        ui.update();
+        assert_eq!(
+            state.tabs.get_untracked()[state.active_index()].title,
+            "2026-12-22",
+            "Ctrl+D opens the 05:00 daily"
+        );
+        assert_eq!(
+            source.workspaces.borrow().get("p1").unwrap().page.title,
+            "Alpha"
+        );
+    }
+
+    #[test]
+    fn settings_daily_start_hour_saves_immediately_and_updates_the_date_button() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+        let day22 = Date::from_calendar_date(2026, Month::December, 22).expect("date");
+        let day21 = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+        let before_five = day22.midnight().assume_utc() + time::Duration::minutes(4 * 60 + 59);
+        let (state, _) = state_with_local_now(source.clone(), true, before_five);
+        let mut ui = mount(state.clone());
+        assert_eq!(state.today.get_untracked(), day22);
+
+        shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
+        ui.update();
+        let text = visible_text();
+        assert!(
+            text.contains("デイリーの開始時刻") && text.contains("0:00"),
+            "the settings modal shows the start hour: {text}"
+        );
+        let select = state
+            .settings
+            .day_start_select
+            .get()
+            .expect("daily start select");
+        click_node(&mut ui, select);
+        ui.update();
+        let overlay = state.settings.overlay.get().expect("settings overlay");
+        click_text_inside(&mut ui, overlay, "5:00");
+        let (_, attrs) = settings_workspace_attributes(&source).expect("settings content");
+        assert_eq!(
+            attribute_string(&attrs, "user", "daily-day-start-hour").as_deref(),
+            Some("5")
+        );
+        assert_eq!(
+            state.today.get_untracked(),
+            day21,
+            "saving 5:00 immediately re-evaluates the daily date"
+        );
+        assert!(state.settings.open.get_untracked(), "the modal stays open");
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        let label = jp_date(day21);
+        assert!(
+            visible_text().contains(&label),
+            "the lower-left date button shows the shifted day: {}",
+            visible_text()
+        );
+        assert!(!visible_text().contains(&jp_date(day22)));
     }
 
     #[test]
