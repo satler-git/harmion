@@ -114,6 +114,7 @@ data class InlineSpan(
     val kind: InlineKind,
     val bold: Boolean = false,
     val italic: Boolean = false,
+    val strike: Boolean = false,
     val target: String? = null,
     val label: String? = null,
 )

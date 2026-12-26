@@ -109,6 +109,7 @@ object FolioDocuments {
                 },
                 bold = span.bold,
                 italic = span.italic,
+                strike = span.strike,
                 target = span.target,
                 label = span.label,
             )

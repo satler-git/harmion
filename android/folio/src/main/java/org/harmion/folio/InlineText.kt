@@ -71,7 +71,12 @@ internal fun inlineRendering(
                         ),
                     ) { append(chunk) }
                 InlineKind.WEB_LINK -> withLink(LinkAnnotation.Url(requireNotNull(span.target))) {
-                    withStyle(SpanStyle(color = FolioColors.Primary, textDecoration = TextDecoration.Underline)) { append(chunk) }
+                    withStyle(
+                        SpanStyle(
+                            color = FolioColors.Primary,
+                            textDecoration = strikeDecoration(span.strike, TextDecoration.Underline),
+                        ),
+                    ) { append(chunk) }
                 }
                 InlineKind.LINK -> {
                     val start = length
@@ -81,23 +86,21 @@ internal fun inlineRendering(
                 }
                 InlineKind.TEXT -> {
                     val style =
-                        when {
-                            span.bold && span.italic ->
-                                SpanStyle(
-                                    fontWeight = FontWeight.Bold,
-                                    fontStyle = FontStyle.Italic,
-                                )
-                            span.bold -> SpanStyle(fontWeight = FontWeight.Bold)
-                            span.italic -> SpanStyle(fontStyle = FontStyle.Italic)
-                            else -> null
+                        if (span.bold || span.italic || span.strike) {
+                            SpanStyle(
+                                fontWeight = if (span.bold) FontWeight.Bold else null,
+                                fontStyle = if (span.italic) FontStyle.Italic else null,
+                                textDecoration = if (span.strike) TextDecoration.LineThrough else null,
+                            )
+                        } else {
+                            null
                         }
                     if (style == null) append(chunk) else withStyle(style) { append(chunk) }
                 }
             }
         }
     }
-    val (rendered, ranges) = applyStrikethrough(base, missing)
-    return InlineRendering(rendered, ranges)
+    return InlineRendering(base, missing)
 }
 
 /** Draws inline Markdown, adding the dashed underline for unresolved links. */
@@ -128,54 +131,12 @@ internal fun InlineMarkdownText(
     )
 }
 
-private val STRIKE = Regex("""~~(.+?)~~""")
-
-/** Removes `~~` delimiters and draws a line through the enclosed span. */
-private fun applyStrikethrough(
-    text: AnnotatedString,
-    ranges: List<IntRange>,
-): Pair<AnnotatedString, List<IntRange>> {
-    val matches = STRIKE.findAll(text.text).toList()
-    if (matches.isEmpty()) return text to ranges
-    val removed = BooleanArray(text.length)
-    for (match in matches) {
-        val start = match.range.first
-        val end = match.range.last
-        if (start + 1 <= end) {
-            removed[start] = true
-            removed[start + 1] = true
-        }
-        if (end - 1 >= start) {
-            removed[end - 1] = true
-            removed[end] = true
-        }
+private fun strikeDecoration(strike: Boolean, base: TextDecoration? = null): TextDecoration? =
+    when {
+        !strike -> base
+        base == null -> TextDecoration.LineThrough
+        else -> base + TextDecoration.LineThrough
     }
-    val removedBefore = IntArray(text.length + 1)
-    for (index in text.indices) {
-        removedBefore[index + 1] = removedBefore[index] + if (removed[index]) 1 else 0
-    }
-    fun mapOffset(offset: Int): Int =
-        offset.coerceIn(0, text.length) - removedBefore[offset.coerceIn(0, text.length)]
-    val mapped =
-        ranges.mapNotNull { range ->
-            val start = mapOffset(range.first)
-            val end = mapOffset(range.last + 1)
-            if (end > start) start until end else null
-        }
-    val out = buildAnnotatedString {
-        var cursor = 0
-        for (match in matches) {
-            if (match.range.first > cursor) append(text.subSequence(cursor, match.range.first))
-            val content = match.groups[1] ?: continue
-            withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
-                append(text.subSequence(content.range.first, content.range.last + 1))
-            }
-            cursor = match.range.last + 1
-        }
-        if (cursor < text.length) append(text.subSequence(cursor, text.length))
-    }
-    return out to mapped
-}
 
 /** Reads a GFM task marker at the start of a list item text. */
 internal data class TaskText(val checked: Boolean, val body: String)
@@ -209,7 +170,7 @@ private fun AnnotatedString.Builder.appendLink(
             withStyle(
                 SpanStyle(
                     color = FolioColors.Primary,
-                    textDecoration = TextDecoration.Underline,
+                    textDecoration = strikeDecoration(span.strike, TextDecoration.Underline),
                     fontWeight = if (span.bold) FontWeight.Bold else FontWeight.Normal,
                 ),
             ) { append(label) }
@@ -229,16 +190,28 @@ private fun AnnotatedString.Builder.appendLink(
             null
         }
     if (click != null) {
+        val style =
+            if (span.strike) {
+                SpanStyle(color = FolioColors.MissingLinkBody, textDecoration = TextDecoration.LineThrough)
+            } else {
+                MISSING_LINK
+            }
         withLink(
             LinkAnnotation.Clickable(
                 tag = title,
                 linkInteractionListener = { click() },
             ),
         ) {
-            withStyle(MISSING_LINK) { append(label) }
+            withStyle(style) { append(label) }
         }
     } else {
-        withStyle(MISSING_LINK) { append(label) }
+        val style =
+            if (span.strike) {
+                SpanStyle(color = FolioColors.MissingLinkBody, textDecoration = TextDecoration.LineThrough)
+            } else {
+                MISSING_LINK
+            }
+        withStyle(style) { append(label) }
     }
     return true
 }
