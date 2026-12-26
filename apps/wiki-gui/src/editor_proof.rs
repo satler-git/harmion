@@ -67,6 +67,8 @@ pub(crate) enum LinkGesture {
     /// Shift: a new window. Deferred while the shell owns one `App` and one
     /// `FolioState`; see `FolioState::activate_link`.
     NewWindow,
+    /// The command palette's `Shift+Enter`: a new tab in the current window.
+    NewTab,
 }
 
 /// Where the clicked link sits in the host body, when the click came from the

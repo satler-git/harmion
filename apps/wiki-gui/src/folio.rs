@@ -4768,6 +4768,42 @@ impl FolioState {
         self.open(id, title, kind, false);
     }
 
+    /// Opens a page in a fresh tab without replacing the current tab, and
+    /// activates the new tab. The command palette uses this for `Shift+Enter`.
+    fn open_in_new_tab(&self, id: &str, title: &str, kind: &str) {
+        let summary = self
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == id);
+        let fallback_title = summary
+            .as_ref()
+            .map(|summary| summary.title.clone())
+            .unwrap_or_else(|| title.to_owned());
+        let fallback_kind = summary
+            .as_ref()
+            .map(|summary| summary.content_type.clone())
+            .unwrap_or_else(|| kind.to_owned());
+        let (title, kind) = self
+            .ensure_buffer_loaded(id)
+            .unwrap_or((fallback_title, fallback_kind));
+        let tab = FolioTab {
+            id: id.to_owned(),
+            title,
+            kind,
+            history: vec![id.to_owned()],
+            history_scroll: vec![0.0],
+            history_index: 0,
+            view_id: self.next_view_id(),
+            folded: signal(Vec::new()),
+        };
+        let index = self.tabs.get_untracked().len();
+        *self.pending_scroll.borrow_mut() = None;
+        self.tabs.update(|tabs| tabs.push(tab));
+        self.active.set(index);
+        self.persist_session();
+    }
+
     /// `Ctrl+T` and the tab bar's `+`: open a new temporary home tab. Existing
     /// home tabs stay open, so several can be used at once (design §6).
     fn open_home(&self) {
@@ -5463,6 +5499,12 @@ impl FolioState {
             LinkGesture::Background => self.open(id, title, kind, true),
             LinkGesture::NewWindow => {
                 self.open_in_new_window_with_fragment(id, title, kind, fragment)
+            }
+            LinkGesture::NewTab => {
+                self.open_in_new_tab(id, title, kind);
+                if let Some(fragment) = fragment {
+                    self.jump_to_fragment(fragment);
+                }
             }
         }
     }
@@ -6382,6 +6424,25 @@ impl FolioState {
     fn palette_execute_selected(&self) {
         let index = self.palette_selected.get_untracked();
         self.palette_execute_index(index, LinkGesture::Current);
+    }
+
+    /// `Shift+Enter` in the palette: open the highlighted page or create row
+    /// in a new tab instead of switching the current tab.
+    fn palette_execute_selected_new_tab(&self) {
+        let index = self.palette_selected.get_untracked();
+        let action = self
+            .palette_items
+            .get_untracked()
+            .get(index)
+            .map(|item| item.action.clone());
+        match action {
+            Some(action @ PaletteAction::Page { .. })
+            | Some(action @ PaletteAction::Create { .. })
+            | Some(action @ PaletteAction::Daily { .. }) => {
+                self.execute_palette_action(action, LinkGesture::NewTab);
+            }
+            _ => self.palette_execute_selected(),
+        }
     }
 
     fn palette_execute_create(&self) {
@@ -14232,6 +14293,8 @@ fn palette_handle_key(state: &FolioState, event: &KeyboardEvent) {
             event.prevent_default();
             if primary {
                 state.palette_execute_create();
+            } else if event.modifiers.shift {
+                state.palette_execute_selected_new_tab();
             } else {
                 state.palette_execute_selected();
             }
@@ -22382,6 +22445,85 @@ mod tests {
             entries
                 .iter()
                 .any(|entry| entry.id == "p3" && entry.count == 1)
+        );
+    }
+
+    #[test]
+    fn palette_shift_enter_opens_page_and_create_rows_in_new_tabs() {
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "a"),
+            ("p2", "Beta", "b"),
+            ("p3", "Gamma", "c"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        assert_eq!(
+            state
+                .tabs
+                .get_untracked()
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1"]
+        );
+
+        // A page candidate in a new tab keeps the current tab untouched.
+        shortcut(&mut ui, "k");
+        state.set_palette_query("Beta");
+        ui.update();
+        press_named(
+            &mut ui,
+            NamedKey::Enter,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert!(!state.palette_open.get_untracked());
+        assert_eq!(
+            state
+                .tabs
+                .get_untracked()
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1", "p2"],
+            "Shift+Enter appends a tab instead of replacing the current one"
+        );
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+
+        // The create row does the same and opens the new page in its own tab.
+        shortcut(&mut ui, "k");
+        state.set_palette_query("Delta");
+        ui.update();
+        let items = state.palette_items.get_untracked();
+        assert!(
+            matches!(
+                items
+                    .get(state.palette_selected.get_untracked())
+                    .map(|item| &item.action),
+                Some(PaletteAction::Create { title }) if title == "Delta"
+            ),
+            "the create row is selected"
+        );
+        press_named(
+            &mut ui,
+            NamedKey::Enter,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        let tabs = state.tabs.get_untracked();
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[0].id, "p1");
+        assert_eq!(tabs[1].id, "p2");
+        assert_eq!(tabs[2].title, "Delta");
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some(tabs[2].id.as_str())
         );
     }
 
