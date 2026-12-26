@@ -705,6 +705,34 @@ pub fn normalize_daily_date(value: &str) -> Option<String> {
     parse_iso_date(trimmed).map(|_| trimmed.to_owned())
 }
 
+/// The maximum selectable start hour for a daily day (`6:00`).
+pub const DAILY_DAY_START_HOUR_MAX: u8 = 6;
+
+/// Parse the `user.daily-day-start-hour` setting. The value is the integer
+/// `0..=6` (a user may still have an older string); anything missing, invalid
+/// or out of range falls back to midnight (`0`).
+pub fn daily_start_hour(value: Option<&str>) -> u8 {
+    value
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .filter(|hour| *hour <= DAILY_DAY_START_HOUR_MAX)
+        .unwrap_or(0)
+}
+
+/// The daily date for a local date and hour when a day starts at `start_hour`.
+/// Hours before the start hour belong to the previous calendar day.
+pub fn daily_date_for_time(local_date: &str, hour: u8, start_hour: u8) -> String {
+    let start_hour = if start_hour <= DAILY_DAY_START_HOUR_MAX {
+        start_hour
+    } else {
+        0
+    };
+    if hour < start_hour {
+        add_days(local_date, -1).unwrap_or_else(|| local_date.to_owned())
+    } else {
+        local_date.to_owned()
+    }
+}
+
 /// The date a daily page stands for. `period` wins over the legacy `template`;
 /// a page with a non-daily period is not a daily even if it carries an ISO
 /// `date`. A missing `period` with `wiki.date` still resolves for old data.
@@ -1101,5 +1129,26 @@ mod tests {
         assert_eq!(add_days("2026-03-01", -1).as_deref(), Some("2026-02-28"));
         assert_eq!(add_days("2024-03-01", -1).as_deref(), Some("2024-02-29"));
         assert_eq!(add_days("2026-01-01", -1).as_deref(), Some("2025-12-31"));
+    }
+
+    #[test]
+    fn daily_start_hour_shifts_early_morning_to_the_previous_day() {
+        assert_eq!(daily_date_for_time("2026-12-22", 4, 5), "2026-12-21");
+        assert_eq!(daily_date_for_time("2026-12-22", 5, 5), "2026-12-22");
+        assert_eq!(daily_date_for_time("2026-01-01", 0, 5), "2025-12-31");
+        assert_eq!(daily_date_for_time("2026-12-22", 0, 0), "2026-12-22");
+        assert_eq!(daily_date_for_time("2026-12-22", 6, 5), "2026-12-22");
+    }
+
+    #[test]
+    fn daily_start_hour_setting_accepts_only_zero_to_six() {
+        assert_eq!(daily_start_hour(None), 0);
+        assert_eq!(daily_start_hour(Some("")), 0);
+        assert_eq!(daily_start_hour(Some("5")), 5);
+        assert_eq!(daily_start_hour(Some(" 6 ")), 6);
+        assert_eq!(daily_start_hour(Some("0")), 0);
+        assert_eq!(daily_start_hour(Some("7")), 0);
+        assert_eq!(daily_start_hour(Some("-1")), 0);
+        assert_eq!(daily_start_hour(Some("five")), 0);
     }
 }
