@@ -1122,6 +1122,16 @@ enum FindFocus {
     Editor,
 }
 
+/// The caret and page scroll from just before `Ctrl+F` opened the bar. When
+/// the query matches nothing, closing the bar restores this instead of leaving
+/// the caret at the last transient match (or at the file start).
+#[derive(Clone)]
+struct FindOrigin {
+    id: String,
+    selection: Option<(usize, usize)>,
+    scroll: (f32, f32),
+}
+
 /// All in-page find/replace state. The match list lives only in
 /// `highlights`; counts and stepping read it from there instead of keeping a
 /// second copy in sync.
@@ -1144,6 +1154,9 @@ struct FindState {
     highlights: Signal<FindHighlights>,
     /// The tab this bar was opened for. A different active tab hides it.
     tab: Rc<RefCell<Option<String>>>,
+    /// Where the editor was before the bar opened, restored when no match is
+    /// active on close.
+    origin: Rc<RefCell<Option<FindOrigin>>>,
 }
 
 impl FindState {
@@ -1162,6 +1175,7 @@ impl FindState {
             error: signal(None),
             highlights: signal(FindHighlights::default()),
             tab: Rc::new(RefCell::new(None)),
+            origin: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -1285,8 +1299,9 @@ pub(crate) struct FolioState {
     /// The error log was just copied (the copy button shows a check briefly).
     status_copied: Signal<bool>,
     /// `Ctrl+F` in-page find bar. Non-modal; focus returns to the editor on
-    /// close. All of its signals live together in `FindState`.
-    find: FindState,
+    /// close. All of its signals live together in `FindState`. Shared by every
+    /// clone of the state handle so copies stay small.
+    find: Rc<FindState>,
     /// Shared generation for in-page menus (embed cap, attachment actions,
     /// Interpreter). Any interaction outside a menu advances it so every open
     /// menu closes; opening another menu advances it as well.
@@ -1605,7 +1620,7 @@ impl FolioState {
             status_detail_open: signal(false),
             status_copied: signal(false),
             completion: CompletionUi::new(),
-            find: FindState::new(),
+            find: Rc::new(FindState::new()),
             menu_generation: signal(0),
             clipboard_image_reader: Rc::new(RefCell::new(Box::new(read_clipboard_image))),
             home_scrolls: Rc::new(RefCell::new(BTreeMap::new())),
@@ -7361,6 +7376,16 @@ impl FolioState {
         if is_home_id(&id) {
             return;
         }
+        if !self.find.open.get_untracked() {
+            *self.find.origin.borrow_mut() = self.active_view().map(|(_, _, view)| {
+                let scroll = view.scroll.scroll_offset();
+                FindOrigin {
+                    id: id.clone(),
+                    selection: view.editor.with(|editor| editor.selection_range()),
+                    scroll: (scroll.x, scroll.y),
+                }
+            });
+        }
         self.find.focus_replace.set(replace_focus);
         self.find.focus_target.set(if replace_focus {
             FindFocus::Replace
@@ -7381,10 +7406,40 @@ impl FolioState {
     }
 
     /// Closes the find bar, clears its highlights and returns focus to the
-    /// editor so typing and undo work again immediately.
+    /// editor. With an active match the match stays selected; otherwise the
+    /// caret and scroll from before the bar opened are restored.
     fn close_find(&self) {
+        let origin = self.find.origin.borrow().clone();
+        let active = self.find.highlights.get_untracked().active;
         self.hide_find();
         self.focus_active_editor();
+        if let Some(range) = active {
+            if let Some((_, _, view)) = self.active_view() {
+                view.editor.select(range.start, range.end);
+            }
+            return;
+        }
+        let Some(origin) = origin else {
+            return;
+        };
+        if self.active_id_untracked().as_deref() != Some(origin.id.as_str()) {
+            return;
+        }
+        let Some((_, _, view)) = self.active_view() else {
+            return;
+        };
+        if let Some((anchor, focus)) = origin.selection
+            && view.editor.with(|editor| editor.selection_range()) != Some((anchor, focus))
+        {
+            view.editor.select(anchor, focus);
+        }
+        let (x, y) = anti_webui::core::tree::with_doc(|document| {
+            (
+                document.scale.px(origin.scroll.0),
+                document.scale.px(origin.scroll.1),
+            )
+        });
+        view.scroll.scroll_to_after_layout(x, y);
     }
 
     /// Hides the bar and clears page-specific match state without moving
@@ -7399,6 +7454,7 @@ impl FolioState {
         self.find.query.set(String::new());
         self.find.replace.set(String::new());
         *self.find.tab.borrow_mut() = None;
+        *self.find.origin.borrow_mut() = None;
         self.find
             .highlights
             .set_if_changed(FindHighlights::default());
@@ -29691,6 +29747,100 @@ mod tests {
         press_named(&mut ui, NamedKey::Escape, Modifiers::default());
         assert!(!state.find.open.get_untracked());
         assert_eq!(focused_node(), buffer.host.get());
+    }
+
+    #[test]
+    fn escaping_the_find_bar_keeps_the_caret_and_scroll_when_nothing_matched() {
+        let body: String = (0..80)
+            .map(|line| format!("line {line} alpha beta"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let (_, _, view) = state.active_view().expect("active view");
+        buffer.host.focus();
+        let caret = body.find("line 40").unwrap() + 2;
+        view.editor.select(caret, caret);
+        ui.update();
+        view.scroll.scroll_to(0.0, 300.0);
+        ui.update();
+        let scroll_before = view.scroll.scroll_offset().y;
+        assert_eq!(
+            view.editor.with(|editor| editor.selection_range()),
+            Some((caret, caret))
+        );
+        assert!(scroll_before > 0.0, "the body is scrolled before find");
+
+        shortcut(&mut ui, "f");
+        ui.update();
+        assert!(state.find.open.get_untracked());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+
+        assert!(!state.find.open.get_untracked());
+        assert_eq!(focused_node(), buffer.host.get());
+        let (_, _, view) = state.active_view().expect("active view");
+        assert_eq!(
+            view.editor.with(|editor| editor.selection_range()),
+            Some((caret, caret)),
+            "Esc with an empty query keeps the pre-find caret"
+        );
+        assert_eq!(
+            view.scroll.scroll_offset().y,
+            scroll_before,
+            "Esc with an empty query keeps the pre-find scroll position"
+        );
+
+        // A query with no hits must restore the same caret and scroll too.
+        shortcut(&mut ui, "f");
+        ui.update();
+        type_text(&mut ui, "no-such-text");
+        ui.update();
+        assert_eq!(state.find.highlights.get_untracked().matches.len(), 0);
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        let (_, _, view) = state.active_view().expect("active view");
+        assert_eq!(focused_node(), buffer.host.get());
+        assert_eq!(
+            view.editor.with(|editor| editor.selection_range()),
+            Some((caret, caret)),
+            "Esc with zero hits keeps the pre-find caret"
+        );
+        assert_eq!(
+            view.scroll.scroll_offset().y,
+            scroll_before,
+            "Esc with zero hits keeps the pre-find scroll position"
+        );
+    }
+
+    #[test]
+    fn escaping_the_find_bar_keeps_the_active_match_selected() {
+        let source = FakeSource::new(&[("p1", "One", "alpha beta alpha gamma alpha")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        ui.update();
+        shortcut(&mut ui, "f");
+        ui.update();
+        type_text(&mut ui, "alpha");
+        ui.update();
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert_eq!(state.find.index.get_untracked(), 1);
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(!state.find.open.get_untracked());
+        assert_eq!(focused_node(), buffer.host.get());
+        let (_, _, view) = state.active_view().expect("active view");
+        assert_eq!(
+            view.editor.with(|editor| editor.selection_range()),
+            Some((11, 16)),
+            "Esc keeps the active match selected for immediate editing"
+        );
     }
 
     #[test]
