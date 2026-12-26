@@ -13,8 +13,8 @@
 //!
 //! Subscriptions use an independent adapter and runtime: the pump waits on the
 //! node without holding the store mutex, then maps snapshot/change/reset events
-//! to server Content changes. Not implemented: `update_meta` (the Wiki RPC has
-//! no node-backed metadata editor yet) and conflict resolution.
+//! to server Content changes. Metadata edits map wiki fields and arbitrary
+//! attributes to node Edit fields; conflict resolution stays local.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -97,6 +97,16 @@ pub(crate) trait NodeBackend: Send {
         tags: Option<&[String]>,
         aliases: Option<&[String]>,
     ) -> RpcResult<NodeSavedOperation>;
+    /// Replace the Content's non-wiki-mapped attributes with `attributes`.
+    fn update_attributes(
+        &mut self,
+        id: &str,
+        expected_body: &str,
+        attributes: &[Attribute],
+    ) -> RpcResult<NodeSavedOperation> {
+        let _ = (id, expected_body, attributes);
+        Err(self.write_unsupported("update_attributes"))
+    }
     fn search(&mut self, query: &str) -> RpcResult<Vec<String>>;
     fn fetch_content(&mut self, id: &str) -> RpcResult<Content>;
     /// Store one attachment original and create its Content on the node.
@@ -678,6 +688,56 @@ impl NodeAdapter {
         saved_operation(&value)
     }
 
+    /// Replace the Content's arbitrary attributes on the node. Dedicated wiki
+    /// metadata (`wiki.title`, `wiki.tags`, ...) is not part of
+    /// `Content::attributes`, so it is neither rewritten nor removed here.
+    pub fn update_attributes(
+        &mut self,
+        id: &str,
+        expected_body: &str,
+        attributes: &[Attribute],
+    ) -> RpcResult<NodeSavedOperation> {
+        let content = parse_content_id(id)?;
+        let view = self.get_view(content)?;
+        let current_body = view
+            .pointer("/content/body")
+            .and_then(Json::as_str)
+            .unwrap_or_default();
+        if current_body != expected_body {
+            return Err(RpcError::conflict(
+                "the node Content changed since this snapshot",
+            ));
+        }
+        let token = read_edit_token(&view)?;
+        let current_content = content_from_view(&view)
+            .ok_or_else(|| node_protocol_error("node returned a malformed content view"))?;
+        let fields = attribute_update_fields(&current_content.attributes, attributes);
+        if fields.is_empty() {
+            return Ok(NodeSavedOperation {
+                update_id: String::new(),
+                edit_token: current_content.edit_token,
+                body_update_id: current_content.body_update_id,
+                conflicts: Vec::new(),
+                conflicts_omitted: false,
+                deletion_conflict: false,
+                updated_at: 0,
+                view: None,
+            });
+        }
+        let request = SaveRequest {
+            request_id: RequestId(random_id().map_err(|error| {
+                RpcError::internal(format!("cannot create node request id: {error}"))
+            })?),
+            content_id: ContentId(content),
+            command: Command::Edit {
+                token: EditToken(token),
+                fields,
+            },
+        };
+        let value = self.save_request(&request)?;
+        saved_operation(&value)
+    }
+
     /// Search through the node's standard Search API. Title, aliases, tags and
     /// snippet metadata are searched before the body, matching the Wiki RPC
     /// summary fields that callers render.
@@ -737,7 +797,6 @@ impl NodeAdapter {
                 "reason": "this method has no node-backed mapping in the Wiki JSON-RPC contract",
                 "limitations": [
                     "reads are a startup snapshot; no subscribe/resume catch-up",
-                    "update_meta has no node-backed metadata editor",
                     "conflict resolution is not exposed to apps",
                     "node attachment originals accept image/* media types and are collected by the node, not the Wiki server",
                 ],
@@ -916,6 +975,54 @@ fn create_fields(content: &Content) -> RpcResult<BTreeMap<Field, Value>> {
             .or_insert_with(|| Value::Attribute(attribute_value_from_json(&stored.value)));
     }
     Ok(fields)
+}
+
+/// Node Edit fields that turn the current arbitrary attributes into the
+/// desired list: changed/new attributes are written and missing ones are
+/// removed. Unchanged attributes are left out of the Edit.
+fn attribute_update_fields(current: &[Attribute], desired: &[Attribute]) -> BTreeMap<Field, Value> {
+    let current = current
+        .iter()
+        .map(|attribute| {
+            (
+                (attribute.namespace.clone(), attribute.key.clone()),
+                attribute_value_from_json(&attribute.value),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let desired = desired
+        .iter()
+        .map(|attribute| {
+            (
+                (attribute.namespace.clone(), attribute.key.clone()),
+                attribute_value_from_json(&attribute.value),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut fields = BTreeMap::new();
+    for (key, value) in &desired {
+        if current.get(key) != Some(value) {
+            fields.insert(
+                Field::Attribute {
+                    namespace: key.0.clone(),
+                    key: key.1.clone(),
+                },
+                Value::Attribute(value.clone()),
+            );
+        }
+    }
+    for key in current.keys() {
+        if !desired.contains_key(key) {
+            fields.insert(
+                Field::Attribute {
+                    namespace: key.0.clone(),
+                    key: key.1.clone(),
+                },
+                Value::Absent,
+            );
+        }
+    }
+    fields
 }
 
 /// Convert a JSON attribute value into the node's typed attribute value.
@@ -1751,6 +1858,15 @@ impl NodeBackend for NodeAdapter {
         NodeAdapter::update_meta(self, id, expected_body, title, tags, aliases)
     }
 
+    fn update_attributes(
+        &mut self,
+        id: &str,
+        expected_body: &str,
+        attributes: &[Attribute],
+    ) -> RpcResult<NodeSavedOperation> {
+        NodeAdapter::update_attributes(self, id, expected_body, attributes)
+    }
+
     fn search(&mut self, query: &str) -> RpcResult<Vec<String>> {
         NodeAdapter::search(self, query)
     }
@@ -1994,6 +2110,52 @@ mod tests {
             attribute("user", "status"),
             Value::Attribute(AttributeValue::String("active".into()))
         );
+    }
+
+    #[test]
+    fn attribute_update_fields_only_emit_changed_and_removed_entries() {
+        let current = vec![
+            Attribute::new("user", "status", json!("draft")),
+            Attribute::new("user", "keep", json!(1)),
+            Attribute::new("attachment", "old", json!(true)),
+        ];
+        let desired = vec![
+            Attribute::new("user", "status", json!("done")),
+            Attribute::new("user", "keep", json!(1)),
+            Attribute::new("user", "new", json!({"nested": [1]})),
+        ];
+        let fields = attribute_update_fields(&current, &desired);
+        assert_eq!(
+            fields.len(),
+            3,
+            "changed, added and removed only: {fields:?}"
+        );
+        assert_eq!(
+            fields[&Field::Attribute {
+                namespace: "user".into(),
+                key: "status".into(),
+            }],
+            Value::Attribute(AttributeValue::String("done".into()))
+        );
+        assert!(matches!(
+            fields[&Field::Attribute {
+                namespace: "user".into(),
+                key: "new".into(),
+            }],
+            Value::Attribute(AttributeValue::Object(_))
+        ));
+        assert_eq!(
+            fields[&Field::Attribute {
+                namespace: "attachment".into(),
+                key: "old".into(),
+            }],
+            Value::Absent
+        );
+        assert!(!fields.contains_key(&Field::Attribute {
+            namespace: "user".into(),
+            key: "keep".into(),
+        }));
+        assert!(attribute_update_fields(&desired, &desired).is_empty());
     }
 
     #[test]

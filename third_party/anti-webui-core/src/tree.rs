@@ -620,6 +620,8 @@ pub struct Document {
     pub resized: Vec<NodeId>,
     /// What [`start_drag`](crate::drag::start_drag) asked for, which the next event picks up.
     pub(crate) drag_request: Option<crate::drag::DragRequest>,
+    /// One-shot callbacks run after the next layout pass has positioned nodes.
+    pub(crate) after_layout: Vec<Box<dyn FnOnce()>>,
     /// Painting asks for pictures while the rest of the document stays as it is.
     pub images: RefCell<crate::images::ImageStore>,
     pub videos: RefCell<crate::video::VideoStore>,
@@ -691,6 +693,7 @@ impl Default for Document {
             scrolled: Vec::new(),
             resized: Vec::new(),
             drag_request: None,
+            after_layout: Vec::new(),
             images: RefCell::default(),
             videos: RefCell::default(),
             fullscreen: Fullscreen::default(),

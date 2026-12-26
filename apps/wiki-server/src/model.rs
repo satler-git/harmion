@@ -283,10 +283,27 @@ pub fn clean_lines(text: &str) -> Vec<String> {
 /// A card excerpt built from every prose line, not only the first one. Lines
 /// are kept separate so the card can show their structure, and the result is
 /// capped at the card's readable length so a long page does not build a huge
-/// payload. Headings, fences and the legacy backlink suffix are skipped.
+/// payload. Headings, fences and the legacy backlink suffix are skipped;
+/// leading indentation is kept because the card renders nested lists.
 pub fn excerpt(body: &str) -> String {
     const SUMMARY_EXCERPT_CHARS: usize = 160;
-    let text = clean_lines(body).join("\n");
+    let text = body
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("!```")
+                || trimmed.starts_with("```")
+                || trimmed.starts_with("関連:")
+            {
+                None
+            } else {
+                Some(line.trim_end())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     text.chars()
         .take(SUMMARY_EXCERPT_CHARS)
         .collect::<String>()
@@ -338,6 +355,14 @@ mod tests {
         assert!(text.contains("三つ目の項目"), "{text}");
         let long = "あ".repeat(300);
         assert_eq!(excerpt(&long).chars().count(), 160);
+    }
+
+    #[test]
+    fn excerpt_preserves_nested_bullet_indentation() {
+        let body =
+            "- top   \n  - nested\n    - deeper\n\t- tabbed\n# 見出し\n```\n!```\n\n関連: legacy\n";
+        let text = excerpt(body);
+        assert_eq!(text, "- top\n  - nested\n    - deeper\n\t- tabbed");
     }
 
     #[test]

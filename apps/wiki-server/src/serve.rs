@@ -559,11 +559,24 @@ pub(super) fn dispatch_result(
             } else {
                 None
             };
+            let attributes = if params.get("attributes").is_some() {
+                Some(optional_attributes(params, "attributes")?)
+            } else {
+                None
+            };
             let mut state = state.lock().expect("state lock");
-            Ok(
-                serde_json::to_value(state.update_meta(&id, rev, title, tags, aliases)?)
-                    .expect("content serializes"),
-            )
+            let updated = match attributes {
+                Some(attributes) => state.update_meta_with_attributes(
+                    &id,
+                    rev,
+                    title,
+                    tags,
+                    aliases,
+                    Some(attributes),
+                )?,
+                None => state.update_meta(&id, rev, title, tags, aliases)?,
+            };
+            Ok(serde_json::to_value(updated).expect("content serializes"))
         }
         "create_page" => {
             let title = required_str(params, "title")?;
@@ -995,6 +1008,64 @@ mod tests {
             &stop,
         );
         assert_eq!(legacy["result"]["body"], "legacy\n");
+    }
+
+    #[test]
+    fn update_meta_round_trips_attributes_and_checks_revision() {
+        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let pages = page_ids(&state, 1);
+        let (id, _, rev) = pages[0].clone();
+        let updated = rpc(
+            &state,
+            "update_meta",
+            json!({
+                "id": id,
+                "rev": rev,
+                "attributes": [
+                    {"namespace": "user", "key": "status", "value": "進行中"},
+                    {"namespace": "user", "key": "due", "value": {"date": "2026-12-31"}}
+                ]
+            }),
+        );
+        assert!(
+            updated.get("error").is_none(),
+            "update_meta failed: {updated}"
+        );
+        let attributes = updated["result"]["attributes"].as_array().unwrap();
+        assert_eq!(attributes.len(), 2);
+        assert_eq!(attributes[0]["namespace"], "user");
+        assert_eq!(attributes[0]["key"], "status");
+        assert_eq!(attributes[0]["value"], "進行中");
+        assert_eq!(attributes[1]["value"]["date"], "2026-12-31");
+        let updated_rev = updated["result"]["rev"].as_u64().unwrap();
+        assert_eq!(updated_rev, rev + 1);
+
+        let conflict = rpc(
+            &state,
+            "update_meta",
+            json!({"id": id, "rev": rev, "attributes": []}),
+        );
+        assert_eq!(conflict["error"]["code"], 409);
+        assert_eq!(
+            conflict["error"]["data"]["fields"][0]["field"]["type"],
+            "attributes"
+        );
+
+        let cleared = rpc(
+            &state,
+            "update_meta",
+            json!({"id": id, "rev": updated_rev, "attributes": []}),
+        );
+        assert!(cleared.get("error").is_none(), "clear failed: {cleared}");
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .open(&id)
+                .unwrap()
+                .attributes
+                .is_empty()
+        );
     }
 
     fn rpc(state: &Arc<Mutex<State>>, method: &str, params: Value) -> Value {

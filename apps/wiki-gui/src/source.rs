@@ -1049,6 +1049,17 @@ pub(crate) trait WikiSource {
     /// Renames a page through `update_meta`, checked against `rev`. The body is
     /// untouched; the returned `Content` carries the new revision.
     fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError>;
+    /// Replaces a page's attributes through `update_meta`, checked against
+    /// `rev`. The body is untouched; the returned `Content` carries the new
+    /// revision. Used by settings and the inspector's `user.*` editor.
+    fn update_attributes(
+        &self,
+        _id: &str,
+        _rev: u64,
+        _attributes: &[Attribute],
+    ) -> Result<Content, SourceError> {
+        Err(SourceError::plain("属性を更新できません"))
+    }
     /// Deletes the page through the `delete` RPC, checked against `rev`. A
     /// 409 carries the structured conflict so the caller can tell it apart
     /// from a transport failure.
@@ -2005,6 +2016,41 @@ impl WikiSource for LocalSource {
         Ok(content)
     }
 
+    fn update_attributes(
+        &self,
+        id: &str,
+        rev: u64,
+        attributes: &[Attribute],
+    ) -> Result<Content, SourceError> {
+        let value = match rpc_detailed_at(
+            &self.socket,
+            "update_meta",
+            json!({ "id": id, "rev": rev, "attributes": attributes }),
+        ) {
+            Ok(value) => value,
+            Err(failure) => {
+                let message = self.note_rpc_failure(&failure, "保存できません");
+                return Err(SourceError {
+                    message,
+                    conflict: failure.conflict,
+                    kind: if failure.affects_status {
+                        WriteFailureKind::Unknown
+                    } else {
+                        WriteFailureKind::Rejected
+                    },
+                });
+            }
+        };
+        self.mark_connected();
+        let content = serde_json::from_value::<Content>(value).map_err(|error| {
+            let message = format!("update_meta の解釈に失敗: {error}");
+            self.note_failure(&message);
+            SourceError::plain(message)
+        })?;
+        self.remember(&content);
+        Ok(content)
+    }
+
     fn delete(&self, id: &str, rev: u64) -> Result<(), SourceError> {
         let value = match rpc_detailed_at(&self.socket, "delete", json!({ "id": id, "rev": rev })) {
             Ok(value) => value,
@@ -2145,13 +2191,14 @@ pub(crate) fn excerpt_of(body: &str) -> String {
     const CARD_EXCERPT_CHARS: usize = 160;
     let text = body
         .lines()
-        .map(str::trim)
+        .map(|line| line.trim_end())
         .filter(|line| {
-            !line.is_empty()
-                && !line.starts_with('#')
-                && !line.starts_with("!```")
-                && !line.starts_with("```")
-                && !line.starts_with("関連:")
+            let trimmed = line.trim_start();
+            !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && !trimmed.starts_with("!```")
+                && !trimmed.starts_with("```")
+                && !trimmed.starts_with("関連:")
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -3045,5 +3092,13 @@ mod tests {
         assert_eq!(cache.workspaces["p1"].page.body, "snapshot\n");
         assert_eq!(cache.summaries.len(), 1);
         assert_eq!(cache.summaries[0].title, "Snapshot");
+    }
+
+    #[test]
+    fn excerpt_of_preserves_nested_bullet_indentation_and_line_breaks() {
+        let excerpt = excerpt_of("- 親\n  - 子\n\t- 孫\n通常の段落\n");
+        assert_eq!(excerpt, "- 親\n  - 子\n\t- 孫\n通常の段落");
+        let long = "あ".repeat(300);
+        assert_eq!(excerpt_of(&long).chars().count(), 160);
     }
 }

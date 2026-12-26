@@ -29,6 +29,7 @@ use crate::folio_theme::{
     SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_CARD_EXCERPT,
     TYPE_CARD_TITLE,
 };
+use harmion_wiki_core::{CardExcerptLine, CardMarker, structured_card_excerpt_with};
 
 /// Card width from design §6 (`220×220`, 16px gaps, 20px sides).
 pub(crate) const CARD_WIDTH: f32 = 220.0;
@@ -436,6 +437,85 @@ fn card_view(card: &Card, on_click: &CardClick) -> Div {
     root
 }
 
+/// The structured excerpt is encoded into a string so `Card` keeps its plain
+/// `excerpt` field for callers while the line structure (depth, marker and
+/// resolved text) survives to the renderer. A leading record separator that
+/// cannot begin normal prose marks the encoded form; plain strings still work
+/// and are parsed with the same structured excerpt parser.
+const EXCERPT_MAGIC: &str = "\u{1e}fx1\u{1f}";
+
+/// Resolve a Summary's raw excerpt through the core structured excerpt parser
+/// and encode the resulting lines for [`Card`].
+pub(crate) fn encode_card_excerpt(raw: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
+    let lines = structured_card_excerpt_with(raw, 6, 160, resolve);
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(EXCERPT_MAGIC);
+    for line in lines {
+        out.push_str(&line.depth.to_string());
+        out.push('\u{1f}');
+        let marker = match line.marker {
+            CardMarker::None => "0".to_owned(),
+            CardMarker::Heading(level) => format!("1:{level}"),
+            CardMarker::Bullet(_) => "2".to_owned(),
+            CardMarker::Ordered { .. } => "3".to_owned(),
+            CardMarker::Quote => "4".to_owned(),
+        };
+        out.push_str(&marker);
+        out.push('\u{1f}');
+        out.push_str(&line.text);
+        out.push('\u{1e}');
+    }
+    out
+}
+
+fn decode_card_excerpt(raw: &str) -> Vec<CardExcerptLine> {
+    let Some(body) = raw.strip_prefix(EXCERPT_MAGIC) else {
+        return structured_card_excerpt_with(raw, 6, usize::MAX, &|_| None);
+    };
+    let mut lines = Vec::new();
+    for record in body.split('\u{1e}') {
+        if record.is_empty() {
+            continue;
+        }
+        let mut parts = record.splitn(3, '\u{1f}');
+        let Some(depth) = parts.next().and_then(|value| value.parse::<usize>().ok()) else {
+            continue;
+        };
+        let Some(marker_code) = parts.next() else {
+            continue;
+        };
+        let Some(text) = parts.next() else {
+            continue;
+        };
+        let marker = if marker_code == "2" {
+            CardMarker::Bullet('-')
+        } else if marker_code == "3" {
+            CardMarker::Ordered {
+                number: 1,
+                delimiter: '.',
+            }
+        } else if marker_code == "4" {
+            CardMarker::Quote
+        } else if let Some(level) = marker_code
+            .strip_prefix("1:")
+            .and_then(|value| value.parse::<u8>().ok())
+        {
+            CardMarker::Heading(level)
+        } else {
+            CardMarker::None
+        };
+        lines.push(CardExcerptLine {
+            depth,
+            marker,
+            text: text.to_owned(),
+        });
+    }
+    lines.truncate(6);
+    lines
+}
+
 /// The excerpt region: it fills the remaining content height, clips, and shows
 /// the fade at its own bottom edge only while the text actually overflows.
 fn excerpt_area(
@@ -444,6 +524,10 @@ fn excerpt_area(
     on_measure: impl Fn(f32, f32) + 'static,
 ) -> Div {
     if excerpt.is_empty() {
+        return div().flex_1().min_h(0.0_f32);
+    }
+    let lines = decode_card_excerpt(excerpt);
+    if lines.is_empty() {
         return div().flex_1().min_h(0.0_f32);
     }
     let text_height = signal(0.0_f32);
@@ -477,7 +561,7 @@ fn excerpt_area(
             div()
                 .w_full()
                 .on_resized(move |_, h| text_refresh(Some(h), None))
-                .child(excerpt_text(excerpt)),
+                .child(excerpt_lines_view(&lines)),
         )
         .child(dyn_view(move || {
             if overflow.get() {
@@ -486,6 +570,50 @@ fn excerpt_area(
                 div().into_view()
             }
         }))
+}
+
+fn excerpt_lines_view(lines: &[CardExcerptLine]) -> Div {
+    let (sans, _) = super::fonts();
+    let mut list = div().w_full().flex().flex_col();
+    for line in lines {
+        let bullet = matches!(line.marker, CardMarker::Bullet(_));
+        let indent = if bullet {
+            line.depth.min(3) as f32 * 9.0
+        } else {
+            0.0
+        };
+        let mut row = div()
+            .w_full()
+            .min_w(0.0_f32)
+            .pl(indent)
+            .flex()
+            .flex_row()
+            .items_start();
+        if bullet {
+            row = row
+                .child(
+                    text("•")
+                        .font_family(sans.as_str())
+                        .text_size(EXCERPT_SIZE)
+                        .line_height(LineHeight::Relative(LINE_EXCERPT))
+                        .text_color(TEXT_FAINT)
+                        .w(8.0_f32)
+                        .flex_none(),
+                )
+                .child(div().w(4.0_f32).flex_none());
+        }
+        row = row.child(
+            text(line.text.clone())
+                .font_family(sans.as_str())
+                .text_size(EXCERPT_SIZE)
+                .line_height(LineHeight::Relative(LINE_EXCERPT))
+                .text_color(TEXT_MUTED)
+                .flex_1()
+                .min_w(0.0_f32),
+        );
+        list = list.child(row);
+    }
+    list
 }
 
 /// The shared card chrome: fixed size, rounded, `SURFACE` that lifts to
@@ -647,12 +775,6 @@ fn image_slot(image: &CardImage) -> Div {
         );
     }
     band.child(icon(icons::PHOTO, IMAGE_ICON).text_color(TEXT_FAINT))
-}
-
-fn excerpt_text(excerpt: &str) -> Text {
-    ui_text(excerpt, EXCERPT_SIZE, TEXT_MUTED)
-        .w_full()
-        .line_height(LineHeight::Relative(LINE_EXCERPT))
 }
 
 /// A transparent-to-surface ramp over the fifth line of the excerpt.
@@ -1364,5 +1486,115 @@ mod tests {
         with_doc(|d| {
             assert_eq!(d.nodes[title].computed.color, MISSING);
         });
+    }
+
+    #[test]
+    fn a_scrapbox_excerpt_keeps_bullets_indent_newlines_and_six_line_cap() {
+        let _ui = mount(vec![card(
+            "スクラップ",
+            "- 親項目\n  - 子項目\n    - 孫項目\n通常段落\n- 二つ目\n- 三つ目\n- 六つ目\n- 七つ目",
+        )]);
+        let texts = texts();
+        for expected in ["親項目", "子項目", "孫項目", "通常段落", "二つ目", "三つ目"]
+        {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected}: {texts:?}"
+            );
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "六つ目" || text == "七つ目"),
+            "the card uses at most six source lines: {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|text| text.as_str() == "•").count(),
+            5,
+            "each bullet line gets one quiet marker"
+        );
+        let x_of = |label: &str| {
+            let node = find_text(label);
+            with_doc(|d| d.window_rect(node).expect("laid out").x)
+        };
+        assert_eq!(x_of("子項目") - x_of("親項目"), 9);
+        assert_eq!(x_of("孫項目") - x_of("子項目"), 9);
+        assert!(
+            x_of("通常段落") < x_of("親項目"),
+            "plain prose has no marker or indentation"
+        );
+        let label_node = find_text("親項目");
+        let bullet = with_doc(|d| {
+            let parent = d.nodes[label_node].parent.expect("row");
+            d.nodes[parent]
+                .children
+                .first()
+                .copied()
+                .expect("bullet glyph")
+        });
+        with_doc(|d| {
+            assert_eq!(
+                d.nodes[bullet].computed.color, TEXT_FAINT,
+                "the bullet uses the quiet text-faint tone"
+            );
+        });
+    }
+
+    #[test]
+    fn a_long_bullet_hangs_under_its_text_column_without_ellipsis() {
+        let long = "長い箇条書きの本文を何度も繰り返して必ず複数行へ折り返させる。".repeat(6);
+        let excerpt = format!("- {long}");
+        let _ui = mount(vec![card("折り返し", &excerpt)]);
+        let node = find_text(&long);
+        let rect = with_doc(|d| d.window_rect(node).expect("laid out"));
+        let root = card_root("折り返し");
+        let card_rect = with_doc(|d| d.window_rect(root).expect("card"));
+        assert!(
+            rect.height > (LINE_EXCERPT * EXCERPT_SIZE).ceil() as i32 + 2,
+            "the long bullet wraps onto several lines: {rect:?}"
+        );
+        assert!(
+            rect.x >= card_rect.x + CARD_PADDING as i32 + 12,
+            "wrapped lines align under the bullet's text column: {rect:?}"
+        );
+        assert!(
+            !texts().iter().any(|text| text.contains('…')),
+            "no ellipsis is appended to a clipped excerpt"
+        );
+    }
+
+    #[test]
+    fn an_image_card_shrinks_the_band_for_long_excerpts_before_fading() {
+        let bytes: Arc<[u8]> = Arc::from(vec![0u8; 1].into_boxed_slice());
+        let excerpt = "- 一行目\n- 二行目\n- 三行目\n- 四行目\n- 五つ目";
+        let _ui = mount(vec![Card {
+            title: "画像付き".to_owned(),
+            excerpt: excerpt.to_owned(),
+            image: Some(CardImage {
+                id: Some("a-1".to_owned()),
+                bytes: Some(bytes),
+            }),
+            anchor: false,
+            missing: false,
+        }]);
+        let root = card_root("画像付き");
+        let slot = children(root)[1];
+        let slot_height = height(slot);
+        assert!(
+            slot_height < IMAGE_HEIGHT as i32 && slot_height >= IMAGE_MIN_HEIGHT as i32,
+            "the image band gives height back to the excerpt: {slot_height}"
+        );
+        for expected in ["一行目", "二行目", "三行目", "四行目", "五つ目"] {
+            assert!(
+                texts().iter().any(|text| text == expected),
+                "missing {expected}"
+            );
+        }
+        let fades = backend_fade_nodes(root);
+        assert_eq!(
+            fades.len(),
+            1,
+            "the remaining excerpt overflow fades at the bottom"
+        );
     }
 }

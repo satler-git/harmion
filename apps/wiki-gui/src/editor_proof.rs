@@ -15,16 +15,16 @@
 //! default since 2026-12-24) shares `editor_view` and this module's widgets.
 
 use crate::folio_theme::{
-    ACCENT, ACCENT_QUIET, BG, BLOCK_RADIUS, CODE_BG, DANGER, ELEVATED, EMBED_BODY_LINE_GAP,
-    EMBED_BODY_PAD_BOTTOM, EMBED_BODY_PAD_TOP, EMBED_BRACKET, EMBED_BRACKET_FOCUS,
-    EMBED_BRACKET_GUTTER, EMBED_BRACKET_PITCH, EMBED_BRACKET_RETURN, EMBED_BRACKET_WIDTH,
-    EMBED_CAP_HEIGHT, EMBED_CAP_HEIGHT_READ_ONLY, EMBED_TITLE_GAP, FIND_ACTIVE, FIND_MATCH,
-    HAIRLINE, HAIRLINE_STRONG, HIT_TARGET, INLINE_CODE_BG, INLINE_CODE_TEXT, LINE_BODY, LINE_CODE,
-    LINE_CODE_EDITOR, LINE_EMBED, LINE_EMBED_BODY, LINE_TITLE, MISSING_BODY, RADIUS_ACTION,
-    RADIUS_CONTROL, RADIUS_ICON, RADIUS_ROUND, RADIUS_TINY, SCRIM_POPOVER, SURFACE, SURFACE_HOVER,
-    SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_BODY, TYPE_CAPTION, TYPE_CODE_EDITOR,
-    TYPE_DETAIL, TYPE_EMBED_BODY, TYPE_EMBED_TITLE, TYPE_H1, TYPE_H2, TYPE_H3, TYPE_INLINE_CODE,
-    TYPE_LABEL, TYPE_SMALL,
+    ACCENT, ACCENT_QUIET, BG, BLOCK_RADIUS, CODE_BG, CONTROL_BORDER, DANGER, ELEVATED,
+    EMBED_BODY_LINE_GAP, EMBED_BODY_PAD_BOTTOM, EMBED_BODY_PAD_TOP, EMBED_BRACKET,
+    EMBED_BRACKET_FOCUS, EMBED_BRACKET_GUTTER, EMBED_BRACKET_PITCH, EMBED_BRACKET_RETURN,
+    EMBED_BRACKET_WIDTH, EMBED_CAP_HEIGHT, EMBED_CAP_HEIGHT_READ_ONLY, EMBED_TITLE_GAP,
+    FIND_ACTIVE, FIND_MATCH, HAIRLINE, HAIRLINE_STRONG, HIT_TARGET, INLINE_CODE_BG,
+    INLINE_CODE_TEXT, LINE_BODY, LINE_CODE, LINE_CODE_EDITOR, LINE_EMBED, LINE_EMBED_BODY,
+    LINE_TITLE, MISSING_BODY, RADIUS_ACTION, RADIUS_CONTROL, RADIUS_ICON, RADIUS_ROUND,
+    RADIUS_TINY, SCRIM_POPOVER, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT,
+    TEXT_MUTED, TYPE_BODY, TYPE_CAPTION, TYPE_CODE_EDITOR, TYPE_DETAIL, TYPE_EMBED_BODY,
+    TYPE_EMBED_TITLE, TYPE_H1, TYPE_H2, TYPE_H3, TYPE_INLINE_CODE, TYPE_LABEL, TYPE_SMALL,
 };
 use crate::icons;
 use crate::source::Conflict;
@@ -32,11 +32,15 @@ use crate::syntax;
 use crate::ui::icon;
 use anti_webui::prelude::*;
 use harmion_wiki_core::{
-    BlockKind, CodeBlock, Embed, FenceSpec, GUIDE_DASH_OFF, GUIDE_DASH_ON, InlineKind, KeyInput,
-    LinkTarget, ListMarker, TableBlock, TableCell, context_for, embed_removal_range,
-    escape_table_cell, evaluate as evaluate_edit_rule, hidden_line_indices, indent_guides,
-    inline_spans, is_rule_key, line_index_of, parse_document, retain_folds, reveal_folds,
-    task_item_at, toggle_fold, toggle_task_at, unescape_table_cell, visible_list_controls,
+    BlockKind, CodeBlock, ColumnPosition, CompletionPart, CompletionTrigger, Embed, FenceSpec,
+    GUIDE_DASH_OFF, GUIDE_DASH_ON, InlineKind, KeyInput, LinkCompletionCandidate, LinkTarget,
+    ListMarker, RowPosition, TableBlock, TableCell, TableCellPos, completion_patch,
+    completion_trigger_at, context_for, delete_table_column, delete_table_row, embed_removal_range,
+    evaluate as evaluate_edit_rule, hidden_line_indices, indent_guides, inline_spans,
+    insert_table_column, insert_table_row, is_rule_key, line_index_of, parse_document,
+    parse_markdown_table, rank_link_candidates, retain_folds, reveal_folds,
+    table_column_width_ratios, task_item_at, toggle_fold, toggle_task_at, unescape_table_cell,
+    update_table_cell, visible_list_controls,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -231,6 +235,10 @@ struct CellKey {
 struct CellFocus {
     refs: Rc<RefCell<HashMap<CellKey, NodeRef>>>,
     restore: Rc<Cell<Option<CellKey>>>,
+    /// View-local table state (source toggle, active cell, scroll offset)
+    /// keyed by the table block's start byte, surviving row rebuilds.
+    tables: Rc<RefCell<HashMap<usize, Rc<TableUiState>>>>,
+    table_owner: Option<Owner>,
     /// The embedded editor subtree's focus signal and host. A table cell is a
     /// separate input below the host, so focus moving to it still counts as
     /// focus in the embedded target.
@@ -246,8 +254,28 @@ impl CellFocus {
         Self {
             refs: Rc::new(RefCell::new(HashMap::new())),
             restore: Rc::new(Cell::new(None)),
+            tables: Rc::new(RefCell::new(HashMap::new())),
+            table_owner: Owner::current(),
             subtree_focus: None,
             direct_focus: None,
+        }
+    }
+
+    fn table_state(&self, key: usize) -> Rc<TableUiState> {
+        if let Some(state) = self.tables.borrow().get(&key) {
+            return state.clone();
+        }
+        let state = TableUiState::new(self.table_owner);
+        let state = Rc::new(state);
+        self.tables.borrow_mut().insert(key, state.clone());
+        state
+    }
+
+    fn focus_key(&self, key: CellKey) {
+        if let Some(reference) = self.refs.borrow().get(&key).copied() {
+            reference.focus();
+        } else {
+            self.restore.set(Some(key));
         }
     }
 
@@ -334,6 +362,7 @@ impl CellFocus {
 /// Matches `wiki_core::replace_table_cells`' escaping, including the space that keeps a
 /// trailing backslash from escaping the next cell's pipe in a compact table. Returns whether
 /// the span was valid and the replacement submitted.
+#[cfg(test)]
 fn replace_table_cell(
     editor: &EditorRef,
     start: usize,
@@ -354,7 +383,7 @@ fn replace_table_cell(
     if &body[start..end] != expected {
         return false;
     }
-    let escaped = escape_table_cell(draft);
+    let escaped = harmion_wiki_core::escape_table_cell(draft);
     let replacement = if escaped.ends_with('\\') && body.as_bytes().get(end) == Some(&b'|') {
         format!("{escaped} ")
     } else {
@@ -522,6 +551,8 @@ pub(crate) struct EditorOptions {
     pub(crate) scroll: Option<NodeRef>,
     /// In-page find highlights, shown on the main body editor only.
     pub(crate) find_highlights: Option<Signal<FindHighlights>>,
+    /// `[[...]]` link completion popup, wired on the main body editor.
+    pub(crate) completion: Option<CompletionBinding>,
 }
 
 impl Default for EditorOptions {
@@ -543,8 +574,606 @@ impl Default for EditorOptions {
             on_focus: None,
             scroll: None,
             find_highlights: None,
+            completion: None,
         }
     }
+}
+
+/// One open `[[...]]` completion popup.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CompletionPopup {
+    pub(crate) editor: EditorRef,
+    pub(crate) trigger: CompletionTrigger,
+    pub(crate) line_start: usize,
+    pub(crate) query: String,
+    pub(crate) candidates: Vec<LinkCompletionCandidate>,
+    pub(crate) create_title: Option<String>,
+    pub(crate) selected: usize,
+    /// Caret rectangle in window logical pixels.
+    pub(crate) caret: RectF,
+}
+
+/// Reactive state of the link completion popup for one window.
+#[derive(Clone)]
+pub(crate) struct CompletionUi {
+    pub(crate) open: Signal<Option<CompletionPopup>>,
+    pub(crate) root: NodeRef,
+    pub(crate) list_viewport: NodeRef,
+    pub(crate) list_scroll: Signal<f32>,
+}
+
+impl CompletionUi {
+    pub(crate) fn new() -> Self {
+        Self {
+            open: signal(None),
+            root: node_ref(),
+            list_viewport: node_ref(),
+            list_scroll: signal(0.0_f32),
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        if self.open.get_untracked().is_some() {
+            self.open.set(None);
+        }
+        if (self.list_scroll.get_untracked()).abs() > 0.01 {
+            self.list_scroll.set(0.0_f32);
+        }
+    }
+}
+
+/// The editor-side handles of the link completion popup.
+#[derive(Clone)]
+pub(crate) struct CompletionBinding {
+    pub(crate) ui: CompletionUi,
+    pub(crate) candidates: Rc<dyn Fn() -> Vec<LinkCompletionCandidate>>,
+    pub(crate) on_create: Rc<dyn Fn(&str)>,
+}
+
+fn focus_is_inside(reference: NodeRef) -> bool {
+    let Some(root) = reference.get() else {
+        return false;
+    };
+    anti_webui::core::tree::with_doc(|document| {
+        let mut current = document.state.focused;
+        while let Some(id) = current {
+            if id == root {
+                return true;
+            }
+            current = document.nodes.get(id).and_then(|node| node.parent);
+        }
+        false
+    })
+}
+
+impl CompletionBinding {
+    /// Recomputes the trigger and candidates from the editor's current text
+    /// and caret. Called after edits, selection moves and focus changes.
+    pub(crate) fn refresh(&self, editor: EditorRef, host: NodeRef) {
+        let Some(host_id) = host.get() else {
+            self.ui.close();
+            return;
+        };
+        let Some((text, caret, preedit, read_only)) = editor.with(|data| {
+            (
+                data.text.to_string(),
+                data.focus,
+                data.preedit.is_some(),
+                data.read_only,
+            )
+        }) else {
+            self.ui.close();
+            return;
+        };
+        let focused =
+            anti_webui::core::tree::with_doc(|document| document.state.focused == Some(host_id));
+        if !focused || preedit || read_only {
+            self.ui.close();
+            return;
+        }
+        let Some(trigger) = completion_trigger_at(&text, caret) else {
+            self.ui.close();
+            return;
+        };
+        if trigger.part != CompletionPart::Target {
+            self.ui.close();
+            return;
+        }
+        let query = trigger.query.trim().to_owned();
+        let all = (self.candidates)();
+        let candidates = rank_link_candidates(&all, &query, 20);
+        let create_title = (!query.is_empty()
+            && !all.iter().any(|candidate| candidate.title == query))
+        .then(|| query.clone());
+        let total = candidates.len() + usize::from(create_title.is_some());
+        if total == 0 {
+            self.ui.close();
+            return;
+        }
+        let line_start = text[..caret].rfind('\n').map_or(0, |at| at + 1);
+        let caret_rect = editor.caret_logical_rect().unwrap_or_default();
+        let previous = self.ui.open.get_untracked();
+        let same = previous.as_ref().is_some_and(|popup| {
+            popup.trigger == trigger
+                && popup.line_start == line_start
+                && popup.query == query
+                && popup.candidates == candidates
+                && popup.create_title == create_title
+        });
+        let selected = if same {
+            previous
+                .as_ref()
+                .map_or(0, |popup| popup.selected.min(total - 1))
+        } else {
+            0
+        };
+        if !same {
+            self.ui.list_scroll.set(0.0_f32);
+        }
+        let popup = CompletionPopup {
+            editor,
+            trigger,
+            line_start,
+            query,
+            candidates,
+            create_title,
+            selected,
+            caret: caret_rect,
+        };
+        if previous.as_ref() != Some(&popup) {
+            self.ui.open.set(Some(popup));
+        }
+        // The row layout from the edit has not been positioned yet when this
+        // runs; refresh the caret rect once layout has placed the new text.
+        let ui = self.ui.clone();
+        after_layout(move || {
+            let Some(mut popup) = ui.open.get_untracked() else {
+                return;
+            };
+            if popup.editor != editor {
+                return;
+            }
+            if let Some(caret) = editor.caret_logical_rect()
+                && popup.caret != caret
+            {
+                popup.caret = caret;
+                ui.open.set(Some(popup));
+            }
+        });
+    }
+
+    /// Called when the editor loses focus: keep the popup only while focus
+    /// moved into the popup itself (for a click on a candidate row).
+    pub(crate) fn editor_blurred(&self) {
+        if !focus_is_inside(self.ui.root) {
+            self.ui.close();
+        }
+    }
+}
+
+fn completion_highlight_range(title: &str, query: &str) -> Option<Range<usize>> {
+    if query.is_empty() {
+        return None;
+    }
+    let wanted: Vec<char> = query
+        .chars()
+        .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let chars: Vec<(usize, char)> = title.char_indices().collect();
+    if wanted.len() > chars.len() {
+        return None;
+    }
+    for start in 0..=chars.len() - wanted.len() {
+        if (0..wanted.len()).all(|offset| {
+            chars[start + offset]
+                .1
+                .to_lowercase()
+                .next()
+                .unwrap_or(chars[start + offset].1)
+                == wanted[offset]
+        }) {
+            let from = chars[start].0;
+            let to = chars
+                .get(start + wanted.len())
+                .map_or(title.len(), |(byte, _)| *byte);
+            return Some(from..to);
+        }
+    }
+    None
+}
+
+fn completion_title_view(title: &str, query: &str) -> View {
+    let (sans, _) = super::fonts();
+    let Some(range) = completion_highlight_range(title, query) else {
+        return text(title.to_owned())
+            .font_family(sans.as_str())
+            .text_size(TYPE_SMALL)
+            .text_color(TEXT)
+            .whitespace_nowrap()
+            .into_view();
+    };
+    let mut runs: Vec<Run> = Vec::with_capacity(3);
+    if range.start > 0 {
+        runs.push(span(&title[..range.start]).text_color(TEXT).into());
+    }
+    runs.push(span(&title[range.clone()]).text_color(ACCENT).into());
+    if range.end < title.len() {
+        runs.push(span(&title[range.end..]).text_color(TEXT).into());
+    }
+    rich_text(runs)
+        .font_family(sans.as_str())
+        .text_size(TYPE_SMALL)
+        .text_color(TEXT)
+        .whitespace_nowrap()
+        .into_view()
+}
+
+pub(crate) fn completion_move(ui: &CompletionUi, delta: isize) {
+    let Some(mut popup) = ui.open.get_untracked() else {
+        return;
+    };
+    let total = popup.candidates.len() + usize::from(popup.create_title.is_some());
+    if total == 0 {
+        return;
+    }
+    let next = (popup.selected as isize + delta).clamp(0, total as isize - 1) as usize;
+    if next == popup.selected {
+        return;
+    }
+    popup.selected = next;
+    ui.open.set(Some(popup.clone()));
+    let visible = 8.0_f32;
+    let row_height = 30.0_f32;
+    let offset = if next < popup.candidates.len() {
+        let current = ui.list_scroll.get_untracked();
+        let row_top = next as f32 * row_height;
+        let view_h = visible * row_height;
+        let max = (popup.candidates.len() as f32 * row_height - view_h).max(0.0);
+        let wanted = if row_top < current {
+            row_top
+        } else if row_top + row_height > current + view_h {
+            row_top + row_height - view_h
+        } else {
+            current
+        };
+        wanted.clamp(0.0, max)
+    } else {
+        (popup.candidates.len() as f32 * row_height - visible * row_height).max(0.0)
+    };
+    if (offset - ui.list_scroll.get_untracked()).abs() > 0.5 {
+        ui.list_scroll.set(offset);
+        ui.list_viewport.scroll_to(0.0, offset);
+    }
+}
+
+pub(crate) fn completion_commit_index(
+    ui: &CompletionUi,
+    popup: &CompletionPopup,
+    index: usize,
+    on_create: &Rc<dyn Fn(&str)>,
+    restore_focus: bool,
+) {
+    let create = popup.create_title.is_some() && index == popup.candidates.len();
+    let title = if create {
+        popup.create_title.clone().unwrap_or_default()
+    } else {
+        let Some(candidate) = popup.candidates.get(index) else {
+            ui.close();
+            return;
+        };
+        candidate.title.clone()
+    };
+    ui.close();
+    let Some((text, caret)) = popup
+        .editor
+        .with(|data| (data.text.to_string(), data.focus))
+    else {
+        return;
+    };
+    let Some(trigger) = completion_trigger_at(&text, caret) else {
+        return;
+    };
+    if trigger.part != CompletionPart::Target {
+        return;
+    }
+    let line_start = text[..caret].rfind('\n').map_or(0, |at| at + 1);
+    let line_end = text[caret..].find('\n').map_or(text.len(), |at| caret + at);
+    let line = &text[line_start..line_end];
+    let patch = completion_patch(line, &trigger, &title);
+    let range = (line_start + patch.range.start)..(line_start + patch.range.end);
+    let caret_at = line_start + patch.caret;
+    popup
+        .editor
+        .replace_and_select(range, &patch.insert, caret_at, caret_at);
+    // A completed target with an alias (`[[title|label]]`) keeps the caret
+    // before `|`, which still looks like a trigger; keep the popup closed.
+    ui.close();
+    if create {
+        on_create(&title);
+    } else if restore_focus {
+        popup.editor.focus();
+    }
+}
+
+fn completion_key(ui: &CompletionUi, on_create: &Rc<dyn Fn(&str)>, event: &KeyboardEvent) -> bool {
+    if ui.open.get_untracked().is_none() {
+        return false;
+    }
+    let handle = |event: &KeyboardEvent| {
+        event.prevent_default();
+        event.stop_propagation();
+    };
+    match &event.key {
+        Key::Named(NamedKey::ArrowDown) => {
+            completion_move(ui, 1);
+            handle(event);
+            true
+        }
+        Key::Named(NamedKey::ArrowUp) => {
+            completion_move(ui, -1);
+            handle(event);
+            true
+        }
+        Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Tab) => {
+            if let Some(popup) = ui.open.get_untracked() {
+                let index = popup.selected;
+                completion_commit_index(ui, &popup, index, on_create, false);
+            }
+            handle(event);
+            true
+        }
+        Key::Named(NamedKey::Escape) => {
+            let editor = ui.open.get_untracked().map(|popup| popup.editor);
+            ui.close();
+            if let Some(editor) = editor {
+                editor.focus();
+            }
+            handle(event);
+            true
+        }
+        key if event.modifiers.ctrl
+            && !event.modifiers.alt
+            && (key.is_char('n') || key.is_char('p')) =>
+        {
+            let delta = if key.is_char('n') { 1 } else { -1 };
+            completion_move(ui, delta);
+            handle(event);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Renders the active link completion popup as a window-level overlay.
+pub(crate) fn completion_popup_view(
+    ui: CompletionUi,
+    window_width: Signal<f32>,
+    window_height: Signal<f32>,
+    on_create: Rc<dyn Fn(&str)>,
+) -> View {
+    let ui_for_view = ui.clone();
+    let create_for_view = on_create.clone();
+    dyn_view(move || {
+        let Some(popup) = ui_for_view.open.get() else {
+            return div().into_view();
+        };
+        let width = window_width.get().max(0.0);
+        let height = window_height.get().max(0.0);
+        let (sans, _) = super::fonts();
+        let candidate_count = popup.candidates.len();
+        let has_list = candidate_count > 0;
+        let list_height = (candidate_count as f32 * 30.0).min(240.0);
+        let has_create = popup.create_title.is_some();
+        let create_height = if has_create {
+            4.0 + (if has_list { 1.0 } else { 0.0 }) + 34.0
+        } else {
+            0.0
+        };
+        let popup_width = 360.0_f32;
+        let popup_height = 2.0 + 8.0 + if has_list { list_height } else { 0.0 } + create_height;
+        let max_x = (width - popup_width - 12.0).max(12.0);
+        let x = popup.caret.x.clamp(12.0, max_x);
+        let below = popup.caret.y + popup.caret.height + 4.0;
+        let y = if height > 0.0 && below + popup_height > height - 12.0 {
+            (popup.caret.y - 4.0 - popup_height).max(12.0)
+        } else {
+            below
+        };
+        let mut popup_view = div()
+            .absolute()
+            .left(x)
+            .top(y)
+            .z_index(60)
+            .w(popup_width)
+            .flex()
+            .flex_col()
+            .bg(ELEVATED)
+            .border(1.0_f32)
+            .border_color(HAIRLINE_STRONG)
+            .rounded(BLOCK_RADIUS)
+            .p(4.0_f32)
+            .overflow_clip()
+            .shadow(BoxShadow {
+                offset_x: 0.0,
+                offset_y: 12.0,
+                blur: 32.0,
+                spread: 0.0,
+                color: rgba(0x000000a0),
+                inset: false,
+            })
+            .focusable()
+            .node_ref(ui_for_view.root)
+            .on_key_down({
+                let ui = ui_for_view.clone();
+                let on_create = create_for_view.clone();
+                move |event| {
+                    completion_key(&ui, &on_create, event);
+                }
+            })
+            .on_focus_change({
+                let ui = ui_for_view.clone();
+                move |focused| {
+                    if !focused {
+                        ui.close();
+                    }
+                }
+            });
+        if has_list {
+            let mut list = div().w_full().flex().flex_col().pb(2.0_f32);
+            for (index, candidate) in popup.candidates.iter().enumerate() {
+                let selected = index == popup.selected;
+                let click_ui = ui_for_view.clone();
+                let click_popup = popup.clone();
+                let click_create = create_for_view.clone();
+                let row = div()
+                    .w_full()
+                    .h(30.0_f32)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .rounded(RADIUS_ICON)
+                    .px(10.0_f32)
+                    .bg(if selected {
+                        SURFACE_HOVER
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(|style| style.bg(SURFACE_HOVER))
+                    .cursor(CursorIcon::Pointer)
+                    .access(|access| access.role(Role::Button))
+                    .on_click(move |event| {
+                        event.stop_propagation();
+                        completion_commit_index(
+                            &click_ui,
+                            &click_popup,
+                            index,
+                            &click_create,
+                            true,
+                        );
+                    })
+                    .child(completion_title_view(&candidate.title, &popup.query));
+                list = list.child(row);
+            }
+            let total_height = candidate_count as f32 * 30.0;
+            let max_scroll = (total_height - list_height).max(0.0);
+            let scroll = ui_for_view.list_scroll.get().clamp(0.0, max_scroll);
+            let scroll_ui = ui_for_view.clone();
+            let restore_scroll = scroll;
+            let restore_viewport = ui_for_view.list_viewport;
+            if scroll > 0.5 {
+                after_layout(move || {
+                    if restore_viewport.get().is_some() {
+                        restore_viewport.scroll_to(0.0, restore_scroll);
+                    }
+                });
+            }
+            let scroll_area = div()
+                .w_full()
+                .h(list_height)
+                .overflow_y_scroll()
+                .scrollbar_color(Color::TRANSPARENT)
+                .node_ref(ui_for_view.list_viewport)
+                .on_scrolled(move |offset| {
+                    scroll_ui.list_scroll.set(offset.y.clamp(0.0, max_scroll));
+                })
+                .child(list);
+            let mut viewport = div()
+                .relative()
+                .w_full()
+                .h(list_height)
+                .flex_none()
+                .child(scroll_area);
+            if total_height > list_height + 0.5 {
+                let track_height = (list_height - 4.0_f32).max(0.0);
+                let thumb_height = (track_height * list_height / total_height)
+                    .max(24.0_f32)
+                    .min(track_height);
+                let thumb_top = if max_scroll > 0.0 {
+                    (track_height - thumb_height) * (scroll / max_scroll)
+                } else {
+                    0.0
+                };
+                viewport = viewport.child(
+                    div()
+                        .absolute()
+                        .right(2.0_f32)
+                        .top(2.0_f32)
+                        .w(4.0_f32)
+                        .h(track_height)
+                        .rounded(2.0_f32)
+                        .bg(HAIRLINE)
+                        .pointer_events_none()
+                        .child(
+                            div()
+                                .absolute()
+                                .left(0.0_f32)
+                                .top(thumb_top)
+                                .w(4.0_f32)
+                                .h(thumb_height)
+                                .rounded(2.0_f32)
+                                .bg(CONTROL_BORDER),
+                        ),
+                );
+            }
+            popup_view = popup_view.child(viewport);
+        }
+        if let Some(title) = &popup.create_title {
+            let mut create_area = div().w_full().flex_none().flex().flex_col().pt(4.0_f32);
+            if has_list {
+                create_area = create_area.child(div().w_full().h(1.0_f32).flex_none().bg(HAIRLINE));
+            }
+            let selected = popup.selected == candidate_count;
+            let click_ui = ui_for_view.clone();
+            let click_popup = popup.clone();
+            let click_create = create_for_view.clone();
+            let create_row = div()
+                .w_full()
+                .h(34.0_f32)
+                .flex_none()
+                .flex()
+                .items_center()
+                .rounded(RADIUS_CONTROL)
+                .px(10.0_f32)
+                .bg(if selected {
+                    SURFACE_HOVER
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .cursor(CursorIcon::Pointer)
+                .access(|access| access.role(Role::Button))
+                .on_click(move |event| {
+                    event.stop_propagation();
+                    completion_commit_index(
+                        &click_ui,
+                        &click_popup,
+                        candidate_count,
+                        &click_create,
+                        true,
+                    );
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(8.0_f32)
+                        .child(icon(icons::ADD, 14.0_f32).text_color(ACCENT))
+                        .child(
+                            text(format!("『{title}』を作成"))
+                                .font_family(sans.as_str())
+                                .text_size(TYPE_SMALL)
+                                .text_color(ACCENT)
+                                .whitespace_nowrap(),
+                        ),
+                );
+            create_area = create_area.child(create_row);
+            popup_view = popup_view.child(create_area);
+        }
+        popup_view.into_view()
+    })
 }
 
 /// The wiki editor shared by the proof and the reworked shell.
@@ -577,6 +1206,7 @@ pub(crate) fn editor_view(
     let on_focus = options.on_focus;
     let scroll = options.scroll;
     let find_highlights = options.find_highlights;
+    let completion = options.completion;
     let last_rows: Rc<RefCell<Option<Vec<Row>>>> = Rc::new(RefCell::new(None));
     // A grammar is compiled off-thread by the highlighter. Re-run the editor's
     // decorations once it arrives so Tree-sitter colours appear without a
@@ -617,15 +1247,23 @@ pub(crate) fn editor_view(
         .line_height(LineHeight::Relative(body_height))
         .select_text()
         .w_full();
-    if focus_signal.is_some() || on_focus.is_some() {
+    if focus_signal.is_some() || on_focus.is_some() || completion.is_some() {
         let focus = focus.clone();
         let has_focus_signal = focus_signal.is_some();
+        let focus_completion = completion.clone();
         editor_widget = editor_widget.on_focus_change(move |focused| {
             if has_focus_signal {
                 focus.sync_subtree_focus();
             }
-            if focused && let Some(callback) = &on_focus {
-                callback();
+            if focused {
+                if let Some(callback) = &on_focus {
+                    callback();
+                }
+                if let Some(binding) = &focus_completion {
+                    binding.refresh(editor, host);
+                }
+            } else if let Some(binding) = &focus_completion {
+                binding.editor_blurred();
             }
         });
     }
@@ -642,29 +1280,48 @@ pub(crate) fn editor_view(
                 fold_signal.set(next);
             }
         });
+    }
+    if folded.is_some() || completion.is_some() {
         let select_editor = editor;
+        let select_folds = folded;
+        let select_completion = completion.clone();
         editor_widget = editor_widget.on_select(move |anchor, focus| {
-            let Some(text) = select_editor.with(|data| data.text.to_string()) else {
-                return;
-            };
-            let current = fold_signal.get_untracked();
-            if current.is_empty() {
-                return;
+            if let Some(fold_signal) = select_folds {
+                let Some(text) = select_editor.with(|data| data.text.to_string()) else {
+                    return;
+                };
+                let current = fold_signal.get_untracked();
+                if !current.is_empty() {
+                    let next = reveal_folds(&text, &current, anchor.min(focus));
+                    if next != current {
+                        fold_signal.set(next);
+                        select_editor.redecorate();
+                    }
+                }
             }
-            let next = reveal_folds(&text, &current, anchor.min(focus));
-            if next != current {
-                fold_signal.set(next);
-                select_editor.redecorate();
+            if let Some(binding) = &select_completion {
+                binding.refresh(select_editor, host);
             }
         });
     }
+    let key_completion = completion.clone();
     if !code {
         let decorate_path = path.clone();
         let decorate_rows_cache = last_rows.clone();
         let list_metrics = ListMetrics::body(super::fonts().0.as_str(), body_size, body_height);
+        let decorate_completion = completion.clone();
         editor_widget = editor_widget
             .decorate(move |cx| {
                 let preedit = editor.with(|data| data.preedit.is_some()).unwrap_or(false);
+                if let Some(binding) = &decorate_completion {
+                    if preedit {
+                        binding.ui.close();
+                    } else if anti_webui::core::tree::with_doc(|document| {
+                        document.state.focused == host.get()
+                    }) {
+                        binding.refresh(editor, host);
+                    }
+                }
                 let folds = folded
                     .map(|signal| signal.get_untracked())
                     .unwrap_or_default();
@@ -718,6 +1375,14 @@ pub(crate) fn editor_view(
         // An active IME composition owns its keys: Escape and the surround
         // markers must not interrupt it or rewrite the text underneath.
         if editor.with(|data| data.preedit.is_some()).unwrap_or(false) {
+            if let Some(binding) = &key_completion {
+                binding.ui.close();
+            }
+            return;
+        }
+        if let Some(binding) = &key_completion
+            && completion_key(&binding.ui, &binding.on_create, event)
+        {
             return;
         }
         if event.key == Key::Named(NamedKey::Escape)
@@ -2170,11 +2835,12 @@ fn decorate_rows(
             let covered = (block.end_line - block.start_line + 1).min(line_count - line);
             let widget = table_widget(
                 block.start,
+                block.end,
                 table.clone(),
                 editor,
                 cells.clone(),
                 focus.clone(),
-                None,
+                titles.clone(),
             );
             rows.push(Row::Block {
                 lines: covered,
@@ -4536,6 +5202,7 @@ fn page_embed_body_view(
                 on_focus,
                 scroll,
                 find_highlights: None,
+                completion: None,
             },
         )
         .read_only(false)
@@ -4700,6 +5367,7 @@ fn embed_body_view(
                 on_focus,
                 scroll,
                 find_highlights: None,
+                completion: None,
             },
         )
         .read_only(false)
@@ -5629,173 +6297,1215 @@ fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) 
     column.into_view()
 }
 
+const TABLE_COL_MIN: f32 = 96.0;
+const TABLE_COL_MAX: f32 = 320.0;
+const TABLE_CELL_PAD_X: f32 = 24.0;
+const TABLE_CELL_LINE: f32 = 1.5;
+const TABLE_SOURCE_LINE: f32 = 1.65;
+const TABLE_SCROLLBAR_HEIGHT: f32 = 8.0;
+
+/// View-local state of one table block, keyed by its start byte and shared
+/// across its widget rebuilds.
+struct TableUiState {
+    owner: Option<Owner>,
+    source_mode: Signal<bool>,
+    source_draft: Signal<String>,
+    source_trailing_newline: Cell<bool>,
+    source_input: NodeRef,
+    root: NodeRef,
+    active: Signal<Option<TableCellPos>>,
+    viewport: NodeRef,
+    viewport_width: Signal<f32>,
+    scroll_x: Signal<f32>,
+    width_total: Signal<f32>,
+    cell_drafts: RefCell<HashMap<usize, Signal<String>>>,
+    cell_focus: RefCell<HashMap<usize, Signal<bool>>>,
+    cell_refs: RefCell<HashMap<usize, NodeRef>>,
+}
+
+fn owned_value<T>(owner: Option<Owner>, f: impl FnOnce() -> T) -> T {
+    match owner {
+        Some(owner) => owner.with(f),
+        None => f(),
+    }
+}
+
+impl TableUiState {
+    fn new(owner: Option<Owner>) -> Self {
+        Self {
+            owner,
+            source_mode: owned_value(owner, || signal(false)),
+            source_draft: owned_value(owner, || signal(String::new())),
+            source_trailing_newline: Cell::new(false),
+            source_input: owned_value(owner, node_ref),
+            root: owned_value(owner, node_ref),
+            active: owned_value(owner, || signal(None)),
+            viewport: owned_value(owner, node_ref),
+            viewport_width: owned_value(owner, || signal(800.0_f32)),
+            scroll_x: owned_value(owner, || signal(0.0_f32)),
+            width_total: owned_value(owner, || signal(800.0_f32)),
+            cell_drafts: RefCell::new(HashMap::new()),
+            cell_focus: RefCell::new(HashMap::new()),
+            cell_refs: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn cell_draft(&self, index: usize, text: &str) -> Signal<String> {
+        if let Some(draft) = self.cell_drafts.borrow().get(&index).copied() {
+            if draft.get_untracked() != text {
+                draft.set(text.to_owned());
+            }
+            return draft;
+        }
+        let draft = owned_value(self.owner, || signal(text.to_owned()));
+        self.cell_drafts.borrow_mut().insert(index, draft);
+        draft
+    }
+
+    fn cell_focus(&self, index: usize) -> Signal<bool> {
+        if let Some(focus) = self.cell_focus.borrow().get(&index).copied() {
+            if focus.get_untracked() {
+                focus.set(false);
+            }
+            return focus;
+        }
+        let focus = owned_value(self.owner, || signal(false));
+        self.cell_focus.borrow_mut().insert(index, focus);
+        focus
+    }
+
+    fn cell_ref(&self, index: usize) -> NodeRef {
+        if let Some(reference) = self.cell_refs.borrow().get(&index).copied() {
+            return reference;
+        }
+        let reference = owned_value(self.owner, node_ref);
+        self.cell_refs.borrow_mut().insert(index, reference);
+        reference
+    }
+
+    /// Whether the keyboard focus is on one of this table's cell inputs.
+    fn cell_focused(&self) -> bool {
+        anti_webui::core::tree::with_doc(|document| {
+            let focused = document.state.focused;
+            focused.is_some()
+                && self
+                    .cell_refs
+                    .borrow()
+                    .values()
+                    .any(|reference| reference.get() == focused)
+        })
+    }
+
+    /// The table block with the active cell's uncommitted draft applied, so a
+    /// toolbar click that blurred the cell can combine both edits.
+    fn block_with_active_draft(&self, block: &str) -> String {
+        let Some(position) = self.active.get_untracked() else {
+            return block.to_owned();
+        };
+        let Some(table) = parse_markdown_table(block) else {
+            return block.to_owned();
+        };
+        let columns = table.column_count().max(1);
+        if position.row >= table.rows.len() || position.col >= columns {
+            return block.to_owned();
+        }
+        let index = position.row * columns + position.col;
+        let Some(draft) = self.cell_drafts.borrow().get(&index).copied() else {
+            return block.to_owned();
+        };
+        let draft = draft.get_untracked();
+        let current = &table.rows[position.row][position.col];
+        if unescape_table_cell(current) == draft {
+            return block.to_owned();
+        }
+        update_table_cell(block, position, &draft)
+            .map_or_else(|| block.to_owned(), |result| result.text)
+    }
+}
+
+#[derive(Clone)]
+struct TableContext {
+    start: usize,
+    block_start: usize,
+    block_end: usize,
+    editor: EditorRef,
+    focus: CellFocus,
+    state: Rc<TableUiState>,
+    cells: Rc<RefCell<Vec<NodeRef>>>,
+    titles: TitleSet,
+}
+
+impl TableContext {
+    fn block_source(&self) -> Option<String> {
+        self.editor.with(|data| {
+            data.text
+                .get(self.block_start..self.block_end)
+                .map(str::to_owned)
+        })?
+    }
+
+    fn apply_block_text(&self, new_block: &str, focus: Option<TableCellPos>) -> bool {
+        let Some(table) = parse_markdown_table(new_block) else {
+            return false;
+        };
+        let columns = table.column_count().max(1);
+        if let Some(position) = focus
+            && position.row < table.rows.len()
+            && position.col < columns
+        {
+            self.focus.restore.set(Some(CellKey {
+                table: self.start,
+                index: position.row * columns + position.col,
+            }));
+        }
+        self.editor
+            .replace(self.block_start..self.block_end, new_block);
+        true
+    }
+
+    fn commit_cell_text(
+        &self,
+        position: TableCellPos,
+        expected: &str,
+        draft: &str,
+        target: Option<TableCellPos>,
+    ) -> bool {
+        let Some(block) = self.block_source() else {
+            return false;
+        };
+        let Some(table) = parse_markdown_table(&block) else {
+            return false;
+        };
+        let Some(current) = table
+            .rows
+            .get(position.row)
+            .and_then(|row| row.get(position.col))
+        else {
+            return false;
+        };
+        if current != expected {
+            return false;
+        }
+        let columns = table.column_count().max(1);
+        let changed = unescape_table_cell(current) != draft;
+        let next_block = if changed {
+            match update_table_cell(&block, position, draft) {
+                Some(result) => result.text,
+                None => return false,
+            }
+        } else {
+            block
+        };
+        match target {
+            Some(target) => {
+                if changed {
+                    self.apply_block_text(&next_block, Some(target));
+                } else {
+                    self.focus.focus_key(CellKey {
+                        table: self.start,
+                        index: target.row * columns + target.col,
+                    });
+                }
+            }
+            None => {
+                if changed {
+                    self.apply_block_text(&next_block, None);
+                }
+            }
+        }
+        true
+    }
+
+    fn tab_from_cell(&self, position: TableCellPos, expected: &str, draft: &str, backwards: bool) {
+        let Some(block) = self.block_source() else {
+            return;
+        };
+        let Some(table) = parse_markdown_table(&block) else {
+            return;
+        };
+        let Some(current) = table
+            .rows
+            .get(position.row)
+            .and_then(|row| row.get(position.col))
+        else {
+            return;
+        };
+        if current != expected {
+            return;
+        }
+        let columns = table.column_count().max(1);
+        let rows = table.rows.len().max(1);
+        let index = position.row * columns + position.col;
+        let last_index = rows * columns - 1;
+        let changed = unescape_table_cell(current) != draft;
+        if backwards {
+            let target_index = if index == 0 { last_index } else { index - 1 };
+            let target = TableCellPos {
+                row: target_index / columns,
+                col: target_index % columns,
+            };
+            if changed {
+                if let Some(result) = update_table_cell(&block, position, draft) {
+                    self.apply_block_text(&result.text, Some(target));
+                }
+            } else {
+                self.focus.focus_key(CellKey {
+                    table: self.start,
+                    index: target_index,
+                });
+            }
+            return;
+        }
+        if index < last_index {
+            let target_index = index + 1;
+            let target = TableCellPos {
+                row: target_index / columns,
+                col: target_index % columns,
+            };
+            if changed {
+                if let Some(result) = update_table_cell(&block, position, draft) {
+                    self.apply_block_text(&result.text, Some(target));
+                }
+            } else {
+                self.focus.focus_key(CellKey {
+                    table: self.start,
+                    index: target_index,
+                });
+            }
+            return;
+        }
+        // The last cell of the last row: commit the edit and append a row,
+        // then focus the new row's first cell (design §5.9).
+        let edited = if changed {
+            match update_table_cell(&block, position, draft) {
+                Some(result) => result.text,
+                None => return,
+            }
+        } else {
+            block
+        };
+        let Some(result) = insert_table_row(&edited, position, RowPosition::Below) else {
+            return;
+        };
+        let target = TableCellPos {
+            row: result.focus.row,
+            col: 0,
+        };
+        self.apply_block_text(&result.text, Some(target));
+    }
+
+    fn table_block_for_toolbar(&self) -> Option<String> {
+        let block = self.block_source()?;
+        Some(self.state.block_with_active_draft(&block))
+    }
+
+    fn insert_row_below(&self, position: TableCellPos) {
+        let Some(block) = self.table_block_for_toolbar() else {
+            return;
+        };
+        if let Some(result) = insert_table_row(&block, position, RowPosition::Below) {
+            self.apply_block_text(&result.text, Some(result.focus));
+        }
+    }
+
+    fn delete_row(&self, position: TableCellPos) {
+        let Some(block) = self.table_block_for_toolbar() else {
+            return;
+        };
+        if let Some(result) = delete_table_row(&block, position) {
+            self.apply_block_text(&result.text, Some(result.focus));
+        }
+    }
+
+    fn insert_column_right(&self, position: TableCellPos) {
+        let Some(block) = self.table_block_for_toolbar() else {
+            return;
+        };
+        if let Some(result) = insert_table_column(&block, position, ColumnPosition::Right) {
+            self.apply_block_text(&result.text, Some(result.focus));
+        }
+    }
+
+    fn delete_column(&self, position: TableCellPos) {
+        let Some(block) = self.table_block_for_toolbar() else {
+            return;
+        };
+        if let Some(result) = delete_table_column(&block, position) {
+            self.apply_block_text(&result.text, Some(result.focus));
+        }
+    }
+
+    fn toggle_source(&self) {
+        if self.state.source_mode.get_untracked() {
+            let draft = self.state.source_draft.get_untracked();
+            let mut replacement = draft;
+            if self.state.source_trailing_newline.get() && !replacement.ends_with('\n') {
+                replacement.push('\n');
+            }
+            if let Some(block) = self.block_source()
+                && block != replacement
+            {
+                self.focus.restore.set(None);
+                self.editor
+                    .replace(self.block_start..self.block_end, &replacement);
+            }
+            self.state.source_mode.set(false);
+            self.editor.focus();
+        } else {
+            let Some(original) = self.block_source() else {
+                return;
+            };
+            let block = self.state.block_with_active_draft(&original);
+            if block != original {
+                self.focus.restore.set(None);
+                self.editor
+                    .replace(self.block_start..self.block_end, &block);
+            }
+            let trailing = block.ends_with('\n');
+            self.state.source_trailing_newline.set(trailing);
+            let shown = if trailing {
+                &block[..block.len() - 1]
+            } else {
+                block.as_str()
+            };
+            self.state.source_draft.set(shown.to_owned());
+            self.state.active.set(None);
+            self.state.source_mode.set(true);
+        }
+    }
+}
+
+fn focused_edit_in_preedit() -> bool {
+    anti_webui::core::tree::with_doc(|document| {
+        document
+            .state
+            .focused
+            .and_then(|id| document.get(id))
+            .is_some_and(|node| {
+                matches!(
+                    &node.kind,
+                    anti_webui::core::tree::NodeKind::Edit(edit) if edit.preedit.is_some()
+                )
+            })
+    })
+}
+
+fn table_column_widths(table: &TableBlock, available: f32, sans: &str) -> Vec<f32> {
+    let rows: Vec<Vec<String>> = table
+        .rows
+        .iter()
+        .map(|row| row.cells.iter().map(|cell| cell.text.clone()).collect())
+        .collect();
+    let ratios = table_column_width_ratios(&rows);
+    let columns = ratios.len().max(1);
+    let mut natural = vec![TABLE_COL_MIN; columns];
+    for (row_index, row) in table.rows.iter().enumerate() {
+        for (column, cell) in row.cells.iter().enumerate() {
+            if column >= columns {
+                continue;
+            }
+            let display = table_cell_display_text(&cell.text);
+            let width = if display.is_empty() {
+                0.0
+            } else {
+                let style = Style::default()
+                    .font_family(sans)
+                    .text_size(TYPE_SMALL)
+                    .font_weight(if row_index == 0 {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    });
+                anti_webui::core::text::shape_glyphs(&display, &style).width
+            };
+            natural[column] = natural[column].max(width + TABLE_CELL_PAD_X);
+        }
+    }
+    for width in &mut natural {
+        *width = width.clamp(TABLE_COL_MIN, TABLE_COL_MAX);
+    }
+    let total: f32 = natural.iter().sum();
+    if total <= 0.0 {
+        return vec![available / columns as f32; columns];
+    }
+    if total < available {
+        let extra = available - total;
+        for (column, width) in natural.iter_mut().enumerate() {
+            let ratio = ratios.get(column).copied().unwrap_or(1.0 / columns as f64);
+            *width += extra * ratio as f32;
+        }
+    }
+    natural
+}
+
+fn table_cell_display_text(text: &str) -> String {
+    let unescaped = unescape_table_cell(text);
+    let mut out = String::new();
+    for span in inline_spans(&unescaped) {
+        if matches!(span.kind, InlineKind::Marker | InlineKind::Hidden) {
+            continue;
+        }
+        out.push_str(&unescaped[span.start..span.end]);
+    }
+    out
+}
+
+fn table_cell_rich(cell_text: &str, header: bool, titles: &TitleSet) -> View {
+    let (sans, _) = super::fonts();
+    let unescaped = unescape_table_cell(cell_text);
+    let title_guard = titles.borrow();
+    let mut runs: Vec<Run> = Vec::new();
+    for piece in inline_spans(&unescaped) {
+        if matches!(piece.kind, InlineKind::Marker | InlineKind::Hidden) {
+            continue;
+        }
+        let slice = &unescaped[piece.start..piece.end];
+        if slice.is_empty() {
+            continue;
+        }
+        let mut style = Style::default();
+        match piece.kind {
+            InlineKind::Code => {
+                style = style
+                    .bg(INLINE_CODE_BG)
+                    .text_color(INLINE_CODE_TEXT)
+                    .text_size(12.0_f32)
+                    .px(1.5_f32)
+                    .rounded(2.0_f32);
+            }
+            InlineKind::Link => {
+                let missing = piece
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| link_is_missing(target, &title_guard));
+                style = if missing {
+                    style.text_color(MISSING_BODY).underline()
+                } else {
+                    style.text_color(ACCENT)
+                };
+            }
+            InlineKind::WebLink => {
+                style = style.text_color(ACCENT);
+            }
+            _ => {}
+        }
+        if piece.bold {
+            style = style.font_weight(FontWeight::BOLD);
+        }
+        if piece.italic {
+            style = style.italic();
+        }
+        runs.push(span(slice.to_owned()).shared_style(Rc::new(style)).into());
+    }
+    if runs.is_empty() {
+        return div().into_view();
+    }
+    rich_text(runs)
+        .font_family(sans.as_str())
+        .text_size(TYPE_SMALL)
+        .line_height(LineHeight::Relative(TABLE_CELL_LINE))
+        .text_color(TEXT_MUTED)
+        .font_weight(if header {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .w_full()
+        .into_view()
+}
+
+fn ensure_cell_visible(state: &TableUiState, reference: NodeRef) {
+    let Some(view) = state.viewport.logical_rect() else {
+        return;
+    };
+    let Some(cell) = reference.logical_rect() else {
+        return;
+    };
+    let border = 1.0_f32;
+    let view_left = view.x + border;
+    let view_right = view.right() - border;
+    let current = state.viewport.scroll_offset().x;
+    let max = (state.width_total.get() - (view.width - border * 2.0)).max(0.0);
+    let mut next = current;
+    if cell.right() > view_right {
+        next += cell.right() - view_right;
+    } else if cell.x < view_left {
+        next -= view_left - cell.x;
+    }
+    next = next.clamp(0.0, max);
+    if (next - current).abs() > 0.5 {
+        state.viewport.scroll_to(next, 0.0);
+        state.scroll_x.set(next);
+    }
+}
+
+fn table_tool_button(
+    symbol: &'static icons::Symbol,
+    label: &'static str,
+    enabled: bool,
+    active: bool,
+    restore: Option<NodeRef>,
+    click: impl Fn() + 'static,
+) -> Div {
+    let hovered = signal(false);
+    let click = Rc::new(click);
+    let click_state = click.clone();
+    let (sans, _) = super::fonts();
+    let mut button = div()
+        .relative()
+        .size(28.0_f32)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(RADIUS_ICON)
+        .border(1.0_f32)
+        .border_color(if active { ACCENT } else { Color::TRANSPARENT })
+        .bg(if active {
+            ACCENT_QUIET
+        } else {
+            Color::TRANSPARENT
+        })
+        .opacity(if enabled { 1.0_f32 } else { 0.45_f32 })
+        .cursor(if enabled {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        })
+        .access(move |access| access.role(Role::Button).label(label))
+        .on_hover(move |inside| hovered.set(inside));
+    if enabled {
+        button = button
+            .focusable()
+            .hover(|style| style.bg(if active { ACCENT_QUIET } else { SURFACE_HOVER }))
+            .on_click(move |event| {
+                event.stop_propagation();
+                click_state();
+            });
+    } else {
+        button = button.focusable().on_focus_change(move |focused| {
+            if focused && let Some(target) = restore {
+                target.focus();
+            }
+        });
+    }
+    let icon_color = if active {
+        ACCENT
+    } else if hovered.get_untracked() && enabled {
+        TEXT
+    } else {
+        TEXT_MUTED
+    };
+    button = button.child(
+        icon(symbol, 14.0_f32)
+            .dyn_style(move |style| {
+                style.text_color(if active {
+                    ACCENT
+                } else if hovered.get() && enabled {
+                    TEXT
+                } else {
+                    TEXT_MUTED
+                })
+            })
+            .text_color(icon_color),
+    );
+    let tooltip = dyn_view(move || {
+        if !hovered.get() {
+            return div().into_view();
+        }
+        div()
+            .absolute()
+            .left(0.0_f32)
+            .top(36.0_f32)
+            .z_index(80)
+            .flex_none()
+            .px(8.0_f32)
+            .py(4.0_f32)
+            .rounded(RADIUS_ICON)
+            .bg(ELEVATED)
+            .border(1.0_f32)
+            .border_color(HAIRLINE)
+            .pointer_events_none()
+            .child(
+                text(label)
+                    .font_family(sans.as_str())
+                    .text_size(TYPE_CAPTION)
+                    .text_color(TEXT)
+                    .whitespace_nowrap(),
+            )
+            .into_view()
+    });
+    button.child(tooltip)
+}
+
+fn table_toolbar_row(ctx: &TableContext, columns: usize) -> View {
+    let ctx = ctx.clone();
+    let state = ctx.state.clone();
+    dyn_view(move || {
+        let visible = state.source_mode.get() || state.active.get().is_some();
+        if !visible {
+            return div().into_view();
+        }
+        let source_mode = state.source_mode.get();
+        let active = state.active.get();
+        let row_enabled = !source_mode && active.is_some();
+        let delete_row_enabled = row_enabled && active.is_some_and(|position| position.row > 0);
+        let delete_column_enabled = row_enabled && active.is_some() && columns > 1;
+        let ctx_add_row = ctx.clone();
+        let ctx_delete_row = ctx.clone();
+        let ctx_add_column = ctx.clone();
+        let ctx_delete_column = ctx.clone();
+        let ctx_source = ctx.clone();
+        let restore_focus = if source_mode {
+            state.source_input
+        } else {
+            active
+                .and_then(|position| {
+                    let index = position.row * columns + position.col;
+                    state.cell_refs.borrow().get(&index).copied()
+                })
+                .unwrap_or(state.source_input)
+        };
+        let toolbar = div()
+            .h(32.0_f32)
+            .flex()
+            .items_center()
+            .gap(2.0_f32)
+            .p(2.0_f32)
+            .bg(ELEVATED)
+            .border(1.0_f32)
+            .border_color(CONTROL_BORDER)
+            .rounded(RADIUS_CONTROL)
+            .child(table_tool_button(
+                icons::ROW_ADD,
+                "行を追加",
+                row_enabled,
+                false,
+                Some(restore_focus),
+                move || {
+                    if let Some(position) = ctx_add_row.state.active.get_untracked() {
+                        ctx_add_row.insert_row_below(position);
+                    }
+                },
+            ))
+            .child(table_tool_button(
+                icons::ROW_DELETE,
+                "行を削除",
+                delete_row_enabled,
+                false,
+                Some(restore_focus),
+                move || {
+                    if let Some(position) = ctx_delete_row.state.active.get_untracked() {
+                        ctx_delete_row.delete_row(position);
+                    }
+                },
+            ))
+            .child(div().w(1.0_f32).h(16.0_f32).flex_none().bg(CONTROL_BORDER))
+            .child(table_tool_button(
+                icons::COLUMN_ADD,
+                "列を追加",
+                row_enabled,
+                false,
+                Some(restore_focus),
+                move || {
+                    if let Some(position) = ctx_add_column.state.active.get_untracked() {
+                        ctx_add_column.insert_column_right(position);
+                    }
+                },
+            ))
+            .child(table_tool_button(
+                icons::COLUMN_DELETE,
+                "列を削除",
+                delete_column_enabled,
+                false,
+                Some(restore_focus),
+                move || {
+                    if let Some(position) = ctx_delete_column.state.active.get_untracked() {
+                        ctx_delete_column.delete_column(position);
+                    }
+                },
+            ))
+            .child(div().w(1.0_f32).h(16.0_f32).flex_none().bg(CONTROL_BORDER))
+            .child(table_tool_button(
+                icons::SOURCE,
+                "Markdown ソース",
+                true,
+                source_mode,
+                None,
+                move || ctx_source.toggle_source(),
+            ));
+        div()
+            .w_full()
+            .h(32.0_f32)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_end()
+            .mb(6.0_f32)
+            .child(toolbar)
+            .into_view()
+    })
+}
+
+fn table_source_view(ctx: &TableContext) -> View {
+    let (_, mono) = super::fonts();
+    let state = ctx.state.clone();
+    let reference = state.source_input;
+    after_layout(move || {
+        if reference.get().is_some() {
+            reference.focus();
+        }
+    });
+    div()
+        .w_full()
+        .bg(CODE_BG)
+        .rounded(BLOCK_RADIUS)
+        .overflow_clip()
+        .px(16.0_f32)
+        .py(12.0_f32)
+        .child(
+            text_editor()
+                .value(state.source_draft)
+                .node_ref(reference)
+                .w_full()
+                .font_family(mono.as_str())
+                .text_size(TYPE_DETAIL)
+                .line_height(LineHeight::Relative(TABLE_SOURCE_LINE))
+                .text_color(TEXT)
+                .select_text(),
+        )
+        .into_view()
+}
+
+fn table_frame_view(ctx: &TableContext, table: &TableBlock) -> View {
+    let (sans, _) = super::fonts();
+    let viewport_width = ctx.state.viewport_width.get();
+    let available = (viewport_width - 2.0_f32).max(1.0_f32);
+    let widths = table_column_widths(table, available, sans.as_str());
+    let columns = widths.len().max(1);
+    let total_width: f32 = widths.iter().sum();
+    ctx.state.width_total.set_if_changed(total_width);
+    let widths = Rc::new(widths);
+    let mut grid = div().flex().flex_col().flex_none().w(total_width);
+    for (row_index, row) in table.rows.iter().enumerate() {
+        let mut row_div = div().flex().flex_row().w_full().flex_none();
+        if row_index > 0 {
+            row_div = row_div.dyn_style(|mut style| {
+                style.border_top_width = Some(1.0);
+                style.border_color = Some(HAIRLINE);
+                style
+            });
+        }
+        for column in 0..columns {
+            let width = widths[column];
+            if let Some(cell) = row.cells.get(column) {
+                let position = TableCellPos {
+                    row: row_index,
+                    col: column,
+                };
+                row_div = row_div.child(cell_field(
+                    ctx,
+                    cell,
+                    row_index == 0,
+                    position,
+                    row_index * columns + column,
+                    width,
+                    column > 0,
+                ));
+            } else {
+                let mut empty = div().w(width).flex_none().bg(if row_index == 0 {
+                    SURFACE_RAISED
+                } else {
+                    Color::TRANSPARENT
+                });
+                if column > 0 {
+                    empty = empty.border_l(1.0_f32).border_color(HAIRLINE);
+                }
+                row_div = row_div.child(empty);
+            }
+        }
+        grid = grid.child(row_div);
+    }
+    let scroll_state = ctx.state.clone();
+    let scroll_x_set = move |offset: PointF| {
+        scroll_state.scroll_x.set(offset.x.max(0.0));
+    };
+    div()
+        .w_full()
+        .rounded(BLOCK_RADIUS)
+        .overflow_x_scroll()
+        .scrollbar_color(Color::TRANSPARENT)
+        .border(1.0_f32)
+        .border_color(HAIRLINE)
+        .bg(BG)
+        .node_ref(ctx.state.viewport)
+        .on_scrolled(scroll_x_set)
+        .child(grid)
+        .into_view()
+}
+
+fn table_scrollbar_view(ctx: &TableContext) -> View {
+    let ctx = ctx.clone();
+    dyn_view(move || {
+        let state = &ctx.state;
+        if state.source_mode.get() {
+            return div().into_view();
+        }
+        let viewport_width = state.viewport_width.get();
+        let content_width = state.width_total.get();
+        let available = (viewport_width - 2.0_f32).max(0.0);
+        if content_width <= available + 0.5 {
+            return div().into_view();
+        }
+        let max_scroll = (content_width - available).max(0.0);
+        let scroll = state.scroll_x.get().clamp(0.0, max_scroll);
+        let thumb_width = (viewport_width * viewport_width / content_width)
+            .max(24.0_f32)
+            .min(viewport_width);
+        let thumb_left = if max_scroll > 0.0 {
+            (viewport_width - thumb_width) * (scroll / max_scroll)
+        } else {
+            0.0
+        };
+        let click_state = state.clone();
+        let viewport = state.viewport;
+        div()
+            .relative()
+            .w_full()
+            .h(TABLE_SCROLLBAR_HEIGHT)
+            .flex_none()
+            .mt(6.0_f32)
+            .rounded(4.0_f32)
+            .bg(HAIRLINE)
+            .on_click(move |event| {
+                let fraction = if event.rect.width > 0 {
+                    (event.local.x / event.rect.width as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let max = (click_state.width_total.get()
+                    - (click_state.viewport_width.get() - 2.0).max(0.0))
+                .max(0.0);
+                let target = (fraction * click_state.width_total.get()
+                    - (click_state.viewport_width.get() - 2.0) / 2.0)
+                    .clamp(0.0, max);
+                viewport.scroll_to(target, 0.0);
+                click_state.scroll_x.set(target);
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(thumb_left)
+                    .top(0.0_f32)
+                    .w(thumb_width)
+                    .h(TABLE_SCROLLBAR_HEIGHT)
+                    .rounded(4.0_f32)
+                    .bg(CONTROL_BORDER)
+                    .pointer_events_none(),
+            )
+            .into_view()
+    })
+}
+
 fn table_widget(
     start: usize,
+    block_end: usize,
     table: TableBlock,
     editor: EditorRef,
     cells: Rc<RefCell<Vec<NodeRef>>>,
     focus: CellFocus,
-    breakout: Option<Signal<f32>>,
+    titles: TitleSet,
 ) -> Widget {
     let key = hash_of(&format!("table {start}"));
     Widget::new(key, move || {
         cells.borrow_mut().clear();
-        let mut grid = breakout_root(
-            div()
-                .flex()
-                .flex_col()
-                .bg(BG)
-                .rounded(BLOCK_RADIUS)
-                .overflow_clip()
-                .border(1.0_f32)
-                .border_color(HAIRLINE),
-            breakout,
-        );
-        let mut index = 0usize;
-        for (row_index, row) in table.rows.iter().enumerate() {
-            let mut row_div = div().flex().flex_row().w_full();
-            if row_index > 0 {
-                row_div = row_div.dyn_style(|mut style| {
-                    style.border_top_width = Some(1.0);
-                    style.border_color = Some(HAIRLINE);
-                    style
-                });
+        let state = focus.table_state(start);
+        let ctx = TableContext {
+            start,
+            block_start: start,
+            block_end,
+            editor,
+            focus: focus.clone(),
+            state: state.clone(),
+            cells: cells.clone(),
+            titles: titles.clone(),
+        };
+        let columns = table
+            .rows
+            .iter()
+            .map(|row| row.cells.len())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let resize_state = state.clone();
+        let toolbar = table_toolbar_row(&ctx, columns);
+        let body_ctx = ctx.clone();
+        let body_table = table.clone();
+        let body = dyn_view(move || {
+            body_ctx.cells.borrow_mut().clear();
+            if body_ctx.state.source_mode.get() {
+                table_source_view(&body_ctx)
+            } else {
+                table_frame_view(&body_ctx, &body_table)
             }
-            let last = row.cells.len().saturating_sub(1);
-            for (cell_index, cell) in row.cells.iter().enumerate() {
-                row_div = row_div.child(cell_field(
-                    cell,
-                    row_index == 0,
-                    start,
-                    index,
-                    editor,
-                    &cells,
-                    &focus,
-                    breakout,
-                    cell_index == 0,
-                    cell_index == last,
-                ));
-                index += 1;
-            }
-            grid = grid.child(row_div);
-        }
-        grid.into_view()
+        });
+        let scrollbar = table_scrollbar_view(&ctx);
+        div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_start()
+            .node_ref(state.root)
+            .on_resized(move |width, _| {
+                resize_state.viewport_width.set_if_changed(width);
+            })
+            .child(toolbar)
+            .child(body)
+            .child(scrollbar)
+            .into_view()
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn cell_field(
+    ctx: &TableContext,
     cell: &TableCell,
     header: bool,
-    table: usize,
+    position: TableCellPos,
     index: usize,
-    editor: EditorRef,
-    cells: &Rc<RefCell<Vec<NodeRef>>>,
-    focus: &CellFocus,
-    breakout: Option<Signal<f32>>,
-    extra_left: bool,
-    extra_right: bool,
+    width: f32,
+    separated_left: bool,
 ) -> View {
-    type Commit = Rc<dyn Fn(&str, bool)>;
-
-    let reference = node_ref();
-    cells.borrow_mut().push(reference);
-    let key = CellKey { table, index };
-    let draft = signal(unescape_table_cell(&cell.text));
-    let last = Rc::new(RefCell::new(unescape_table_cell(&cell.text)));
-    let commit: Commit = {
-        let start = cell.start;
-        let end = cell.end;
-        let expected = cell.text.clone();
-        let focus = focus.clone();
-        Rc::new(move |text: &str, keep_focus: bool| {
-            let unchanged = last.borrow().as_str() == text;
-            if unchanged {
-                return;
-            }
-            if keep_focus {
-                focus.restore.set(Some(key));
-            }
-            let applied = replace_table_cell(&editor, start, end, &expected, text);
-            if keep_focus {
-                focus.restore.set(None);
-            }
-            if applied {
-                *last.borrow_mut() = text.to_owned();
-            }
-        })
+    let reference = ctx.state.cell_ref(index);
+    ctx.cells.borrow_mut().push(reference);
+    let key = CellKey {
+        table: ctx.start,
+        index,
     };
-    let submit = commit.clone();
-    let blur = commit;
-    let field_focus = focus.clone();
-    let mut field = text_input()
+    let draft = ctx
+        .state
+        .cell_draft(index, &unescape_table_cell(&cell.text));
+    let focused = ctx.state.cell_focus(index);
+    let (sans, _) = super::fonts();
+    let expected = cell.text.clone();
+    let key_ctx = ctx.clone();
+    let submit_ctx = ctx.clone();
+    let submit_expected = expected.clone();
+    let field_focus = ctx.focus.clone();
+    let register_focus = ctx.focus.clone();
+    let focus_ctx = ctx.clone();
+    let blur_ctx = ctx.clone();
+    let blur_expected = expected.clone();
+    let blur_draft = draft;
+    let mut field = text_area()
         .value(draft)
+        .rows(1)
         .node_ref(reference)
         .select_text()
         .w_full()
         .px(12.0_f32)
         .py(8.0_f32)
-        .bg(if header {
-            SURFACE_RAISED
-        } else {
-            Color::TRANSPARENT
-        })
-        .text_color(TEXT_MUTED)
+        .bg(Color::TRANSPARENT)
+        .font_family(sans.as_str())
         .text_size(TYPE_SMALL)
-        .focused(|style| style.text_color(TEXT))
-        .on_submit(move |text| submit(text, true))
-        .on_focus_change(move |focused| {
-            if focused {
-                field_focus.focused(key, reference);
-            } else {
-                // A table cell is a text input inside the body editor:
-                // clicking anywhere outside the cell must not leave its text
-                // selection painted behind. Collapse it on blur before the
-                // draft commit can rebuild the row.
-                if let Some(id) = reference.get() {
-                    anti_webui::core::tree::with_doc(|document| {
-                        if let Some(edit) =
-                            document.get_mut(id).and_then(|node| match &mut node.kind {
-                                anti_webui::core::tree::NodeKind::Edit(edit) => Some(edit),
-                                _ => None,
-                            })
-                            && edit.has_selection()
-                        {
-                            edit.focus = edit.anchor;
-                            document.mark_paint();
-                        }
-                    });
-                }
-                blur(&draft.get_untracked(), false);
-            }
-            field_focus.sync_subtree_focus();
+        .line_height(LineHeight::Relative(TABLE_CELL_LINE))
+        .text_color(TEXT_MUTED)
+        .rounded(3.0_f32)
+        .on_submit(move |text| {
+            submit_ctx.commit_cell_text(position, &submit_expected, text, Some(position));
         });
-    if extra_left || extra_right {
-        field = field.dyn_style(move |mut style| {
-            let amount = breakout.map(|signal| signal.get()).unwrap_or(0.0);
-            if extra_left {
-                style.padding_left = Some(12.0 + amount);
-            }
-            if extra_right {
-                style.padding_right = Some(12.0 + amount);
-            }
-            style
-        });
-    }
     if header {
         field = field.font_weight(FontWeight::SEMIBOLD);
     }
-    let mut view = div().flex_1().min_w(0.0_f32).bg(if header {
+    let key_pos = position;
+    let key_expected = cell.text.clone();
+    let key_tab_ctx = key_ctx.clone();
+    field = field
+        .dyn_style(move |style| {
+            if focused.get() {
+                style
+                    .opacity(1.0_f32)
+                    .text_color(TEXT)
+                    .outline(1.5_f32)
+                    .outline_offset(0.0_f32)
+                    .outline_color(ACCENT)
+            } else {
+                style.opacity(0.0_f32)
+            }
+        })
+        .on_key_down(move |event| {
+            if event.is_default_prevented() || focused_edit_in_preedit() {
+                return;
+            }
+            let primary = event.modifiers.primary();
+            if primary && !event.modifiers.alt && event.key.is_char('z') {
+                let draft = draft.get_untracked();
+                let table = key_tab_ctx
+                    .block_source()
+                    .and_then(|block| parse_markdown_table(&block));
+                let current = table
+                    .as_ref()
+                    .and_then(|table| {
+                        let text = table.rows.get(key_pos.row)?.get(key_pos.col)?.clone();
+                        Some(unescape_table_cell(&text))
+                    })
+                    .unwrap_or_default();
+                let table_columns = table.as_ref().map(|table| table.column_count().max(1));
+                let table_rows = table.as_ref().map_or(0, |table| table.rows.len());
+                if draft == current {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    if let Some(columns) = table_columns
+                        && key_pos.row < table_rows
+                        && key_pos.col < columns
+                    {
+                        key_tab_ctx.focus.restore.set(Some(CellKey {
+                            table: key_tab_ctx.start,
+                            index: key_pos.row * columns + key_pos.col,
+                        }));
+                    }
+                    let changed = if event.modifiers.shift {
+                        key_tab_ctx.editor.redo()
+                    } else {
+                        key_tab_ctx.editor.undo()
+                    };
+                    if !changed {
+                        key_tab_ctx.focus.restore.set(None);
+                    }
+                }
+                return;
+            }
+            if primary && !event.modifiers.alt && event.key.is_char('y') {
+                let draft = draft.get_untracked();
+                let table = key_tab_ctx
+                    .block_source()
+                    .and_then(|block| parse_markdown_table(&block));
+                let current = table
+                    .as_ref()
+                    .and_then(|table| {
+                        let text = table.rows.get(key_pos.row)?.get(key_pos.col)?.clone();
+                        Some(unescape_table_cell(&text))
+                    })
+                    .unwrap_or_default();
+                let table_columns = table.as_ref().map(|table| table.column_count().max(1));
+                let table_rows = table.as_ref().map_or(0, |table| table.rows.len());
+                if draft == current {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    if let Some(columns) = table_columns
+                        && key_pos.row < table_rows
+                        && key_pos.col < columns
+                    {
+                        key_tab_ctx.focus.restore.set(Some(CellKey {
+                            table: key_tab_ctx.start,
+                            index: key_pos.row * columns + key_pos.col,
+                        }));
+                    }
+                    if !key_tab_ctx.editor.redo() {
+                        key_tab_ctx.focus.restore.set(None);
+                    }
+                    return;
+                }
+            }
+            match &event.key {
+                Key::Named(NamedKey::Enter) if !event.modifiers.ctrl && !event.modifiers.alt => {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    key_tab_ctx.commit_cell_text(
+                        key_pos,
+                        &key_expected,
+                        &draft.get_untracked(),
+                        Some(key_pos),
+                    );
+                }
+                Key::Named(NamedKey::Tab) if !event.modifiers.ctrl && !event.modifiers.alt => {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    key_tab_ctx.tab_from_cell(
+                        key_pos,
+                        &key_expected,
+                        &draft.get_untracked(),
+                        event.modifiers.shift,
+                    );
+                }
+                _ => {}
+            }
+        })
+        .on_focus_change(move |is_focused| {
+            if is_focused {
+                field_focus.focused(key, reference);
+                focused.set(true);
+                focus_ctx.state.active.set(Some(position));
+                // A focus event from a node replaced by a rebuild still names
+                // this cell's stable NodeRef; move focus to its replacement.
+                if let Some(id) = reference.get() {
+                    let current =
+                        anti_webui::core::tree::with_doc(|document| document.state.focused);
+                    if current != Some(id) {
+                        reference.focus();
+                    }
+                }
+                let state = focus_ctx.state.clone();
+                after_layout(move || ensure_cell_visible(&state, reference));
+            } else {
+                focused.set(false);
+                let inside = focus_is_inside(focus_ctx.state.root);
+                let to_toolbar = inside && !focus_ctx.state.cell_focused();
+                if !to_toolbar {
+                    if focus_ctx.state.active.get_untracked() == Some(position) && !inside {
+                        focus_ctx.state.active.set(None);
+                    }
+                    if let Some(id) = reference.get() {
+                        anti_webui::core::tree::with_doc(|document| {
+                            if let Some(edit) =
+                                document.get_mut(id).and_then(|node| match &mut node.kind {
+                                    anti_webui::core::tree::NodeKind::Edit(edit) => Some(edit),
+                                    _ => None,
+                                })
+                                && edit.has_selection()
+                            {
+                                edit.focus = edit.anchor;
+                                document.mark_paint();
+                            }
+                        });
+                    }
+                    blur_ctx.commit_cell_text(
+                        position,
+                        &blur_expected,
+                        &blur_draft.get_untracked(),
+                        None,
+                    );
+                }
+            }
+            focus_ctx.focus.sync_subtree_focus();
+        });
+    let mut wrapper = div().relative().w(width).flex_none().bg(if header {
         SURFACE_RAISED
     } else {
         Color::TRANSPARENT
     });
-    if !extra_left {
-        view = view.border_l(1.0_f32).border_color(HAIRLINE);
+    if separated_left {
+        wrapper = wrapper.border_l(1.0_f32).border_color(HAIRLINE);
     }
-    let view = view.child(field).into_view();
-    focus.register(key, reference);
-    focus.restore_after_rebuild(key, reference);
+    let rich = table_cell_rich(&cell.text, header, &ctx.titles);
+    let overlay = div()
+        .absolute()
+        .left(12.0_f32)
+        .right(12.0_f32)
+        .top(8.0_f32)
+        .pointer_events_none()
+        .dyn_style(move |style| {
+            if focused.get() {
+                style.opacity(0.0_f32)
+            } else {
+                style.opacity(1.0_f32)
+            }
+        })
+        .child(rich);
+    let view = wrapper.child(field).child(overlay).into_view();
+    register_focus.register(key, reference);
+    register_focus.restore_after_rebuild(key, reference);
     view
 }
 
@@ -6569,7 +8279,7 @@ mod tests {
         typ(&mut ui, "x\\");
         named(&mut ui, NamedKey::Enter, Modifiers::default());
         let after = proof.source.get_untracked();
-        assert!(after.contains("|x\\ |b|"), "{after}");
+        assert!(after.contains("| x\\ | b |"), "{after}");
     }
 
     #[test]

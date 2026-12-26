@@ -15,14 +15,15 @@
 
 use super::*;
 use crate::editor_proof::{
-    AttachmentContent, CollectionContent, CollectionItem, EditorOptions, EmbedContent, EmbedEdit,
-    EmbedRef, EmbedResolver, EmbedState, FindHighlights, LinkActivation, LinkClick, LinkGesture,
-    LinkOpener, TitleSet, contain_size, editor_view, embed_cache_key, embed_has_fragment,
-    embeds_in, hash_of, intrinsic_embed_state, title_set,
+    AttachmentContent, CollectionContent, CollectionItem, CompletionBinding, CompletionUi,
+    EditorOptions, EmbedContent, EmbedEdit, EmbedRef, EmbedResolver, EmbedState, FindHighlights,
+    LinkActivation, LinkClick, LinkGesture, LinkOpener, TitleSet, completion_popup_view,
+    contain_size, editor_view, embed_cache_key, embed_has_fragment, embeds_in, hash_of,
+    intrinsic_embed_state, title_set,
 };
 use crate::folio_cards::{
-    LinkRows, PageCard, TwoHopRow, card_grid_with_gesture, column_count, dedupe_links, grid_width,
-    link_region,
+    LinkRows, PageCard, TwoHopRow, card_grid_with_gesture, column_count, dedupe_links,
+    encode_card_excerpt, grid_width, link_region,
 };
 use crate::folio_theme::*;
 use crate::save_worker::{SaveEvent, SaveRunner};
@@ -39,8 +40,8 @@ use crate::write::{
     WriteStatus,
 };
 use harmion_wiki_core::{
-    SearchOptions, find_matches as find_page_matches, replace_all as replace_page_all,
-    replacement_for as replace_page_match,
+    LinkCompletionCandidate, SearchOptions, find_matches as find_page_matches,
+    replace_all as replace_page_all, replacement_for as replace_page_match,
 };
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -98,12 +99,32 @@ const MAX_CLOSED_TABS: usize = 50;
 
 /// The home's sort mode. The three buttons are icons only (design §6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HomeSort {
+pub(crate) enum HomeSort {
     /// Recent write: the server's newest-first list order.
     Updated,
     Frecency,
     Linked,
     Orphan,
+}
+
+impl HomeSort {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::Frecency => "frecency",
+            Self::Linked => "linked",
+            Self::Orphan => "orphan",
+        }
+    }
+}
+
+fn home_sort_from_value(value: Option<&str>) -> HomeSort {
+    match value.map(str::trim) {
+        Some("frecency") => HomeSort::Frecency,
+        Some("linked") => HomeSort::Linked,
+        Some("orphan") => HomeSort::Orphan,
+        _ => HomeSort::Updated,
+    }
 }
 
 /// Why the last save attempt failed, as far as the status popover reports it.
@@ -1138,6 +1159,17 @@ pub(crate) struct FolioState {
     /// `Ctrl+I`: the page info popover is open and owns the keyboard.
     info_open: Signal<bool>,
     info_overlay: NodeRef,
+    /// `user.*` inline property editing in the inspector.
+    property_edit_key: Signal<Option<String>>,
+    property_edit_draft: Signal<String>,
+    property_edit_input: NodeRef,
+    property_new_key: Signal<String>,
+    property_new_value: Signal<String>,
+    property_new_key_input: NodeRef,
+    property_new_value_input: NodeRef,
+    property_error: Signal<Option<String>>,
+    /// `Ctrl+K` → 「設定」 modal (design.md §4.3).
+    pub(crate) settings: crate::folio_settings::SettingsUi,
     /// The delete confirmation dialog and its target.
     delete_open: Signal<bool>,
     delete_target: Signal<Option<DeleteTarget>>,
@@ -1171,6 +1203,8 @@ pub(crate) struct FolioState {
     status_open: Signal<bool>,
     /// The error detail section inside the status popover is expanded.
     status_detail_open: Signal<bool>,
+    /// The `[[...]]` link completion popup for the body editor.
+    completion: CompletionUi,
     /// The error log was just copied (the copy button shows a check briefly).
     status_copied: Signal<bool>,
     /// `Ctrl+F` in-page find bar. Non-modal; focus returns to the editor on
@@ -1445,6 +1479,15 @@ impl FolioState {
             chooser_always: signal(false),
             info_open: signal(false),
             info_overlay: node_ref(),
+            property_edit_key: signal(None),
+            property_edit_draft: signal(String::new()),
+            property_edit_input: node_ref(),
+            property_new_key: signal(String::new()),
+            property_new_value: signal(String::new()),
+            property_new_key_input: node_ref(),
+            property_new_value_input: node_ref(),
+            property_error: signal(None),
+            settings: crate::folio_settings::SettingsUi::new(),
             delete_open: signal(false),
             delete_target: signal(None),
             delete_error: signal(None),
@@ -1470,6 +1513,7 @@ impl FolioState {
             status_open: signal(false),
             status_detail_open: signal(false),
             status_copied: signal(false),
+            completion: CompletionUi::new(),
             find: FindState::new(),
             menu_generation: signal(0),
             clipboard_image_reader: Rc::new(RefCell::new(Box::new(read_clipboard_image))),
@@ -1561,11 +1605,13 @@ impl FolioState {
     fn restore_window(&self, window: SessionWindow) -> bool {
         let mut tabs: Vec<FolioTab> = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
+        let mut restored_home = false;
         for saved in window.tabs {
             if !seen.insert(saved.id.clone()) {
                 continue;
             }
             if is_home_id(&saved.id) {
+                restored_home = true;
                 tabs.push(home_tab(saved.id, self.next_view_id()));
                 continue;
             }
@@ -1600,6 +1646,9 @@ impl FolioState {
             return false;
         }
         let active = window.active.min(tabs.len() - 1);
+        if restored_home {
+            self.home_sort.set(self.default_home_sort());
+        }
         self.tabs.set(tabs);
         self.active.set(active);
         true
@@ -4609,6 +4658,7 @@ impl FolioState {
         if let Some(active) = self.active_id_untracked() {
             let _ = self.flush_buffer(&active);
         }
+        self.home_sort.set(self.default_home_sort());
         let index = self.tabs.get_untracked().len();
         let view_id = self.next_view_id();
         let has_home = self
@@ -4937,7 +4987,11 @@ impl FolioState {
             // Best effort; the current tab stays open either way.
             let _ = self.flush_buffer(&active);
         }
-        match self.source.create_page("無題のページ", "") {
+        let (body, attributes) = self.new_page_draft("無題のページ");
+        match self
+            .source
+            .create_page_with("無題のページ", &body, &attributes, &[])
+        {
             Ok(content) => {
                 self.new_page_error.set(None);
                 let mut summary = Summary::from(&content);
@@ -5316,18 +5370,8 @@ impl FolioState {
     /// path shares this empty-body start; the title is not duplicated into the
     /// body as a heading.
     fn create_and_open(&self, title: &str, gesture: LinkGesture) {
-        let _ = self.create_page_and_open(title, "", gesture);
-    }
-
-    /// Creates a page with an explicit body and opens it with `gesture`.
-    /// Returns the new ContentId on success.
-    fn create_page_and_open(
-        &self,
-        title: &str,
-        body: &str,
-        gesture: LinkGesture,
-    ) -> Option<String> {
-        self.create_page_and_open_with(title, body, &[], &[], gesture)
+        let (body, attributes) = self.new_page_draft(title);
+        let _ = self.create_page_and_open_with(title, &body, &attributes, &[], gesture);
     }
 
     fn create_page_and_open_with(
@@ -5392,6 +5436,110 @@ impl FolioState {
             template_id,
             harmion_wiki_core::parse_template(&workspace.page.body),
         ))
+    }
+
+    fn settings_summary(&self) -> Option<Summary> {
+        let summaries = self.summaries.get_untracked();
+        summaries
+            .iter()
+            .find(|summary| summary.kinds.iter().any(|kind| kind == "folio-settings"))
+            .or_else(|| {
+                summaries
+                    .iter()
+                    .find(|summary| summary.is_page() && summary.title == "設定")
+            })
+            .cloned()
+    }
+
+    /// The configured new-page default template (`user.new-page-template`).
+    /// A missing setting, missing target or failed read yields `None`.
+    fn new_page_template(&self) -> Option<harmion_wiki_core::TemplateContent> {
+        let settings = self.settings_summary()?;
+        let template_id = attribute_string(&settings.attributes, "user", "new-page-template")?
+            .trim()
+            .to_owned();
+        if template_id.is_empty() {
+            return None;
+        }
+        let summaries = self.summaries.get_untracked();
+        if !summaries.iter().any(|summary| summary.id == template_id) {
+            return None;
+        }
+        let workspace = self.source.workspace(&template_id).ok()?;
+        Some(harmion_wiki_core::parse_template(&workspace.page.body))
+    }
+
+    /// The body and `user.*` attributes for a newly created page. The new-page
+    /// default template expands `{title}` and the date variables; a missing,
+    /// unreadable or invalid template falls back to an empty body. The
+    /// template's leading `user.*` frontmatter is copied onto the new page.
+    fn new_page_draft(&self, title: &str) -> (String, Vec<Attribute>) {
+        let Some(parsed) = self.new_page_template() else {
+            return (String::new(), Vec::new());
+        };
+        let mut attributes = Vec::new();
+        for attribute in parsed.attributes {
+            attributes.push(attribute_string_value(
+                "user",
+                &attribute.key,
+                &attribute.value,
+            ));
+        }
+        let today = iso_date(self.today.get_untracked());
+        let now = self.daily_now_string(&today);
+        let vars = harmion_wiki_core::TemplateVars::for_day(title, &today).with_now(&now);
+        let body =
+            harmion_wiki_core::render_template_checked(&parsed.body, &vars).unwrap_or_default();
+        (body, attributes)
+    }
+
+    /// Applies the `[[...]]` completion's create row: creates a page from the
+    /// new-page default template and opens it in a new tab, leaving the source
+    /// tab open (design.md §5.8).
+    fn completion_create_page(&self, title: &str) {
+        let (body, attributes) = self.new_page_draft(title);
+        match self.source.create_page_with(title, &body, &attributes, &[]) {
+            Ok(content) => {
+                self.new_page_error.set(None);
+                let summary = Summary::from(&content);
+                self.summaries.update(|items| {
+                    items.retain(|item| item.id != summary.id);
+                    items.insert(0, summary);
+                });
+                self.rebuild_titles();
+                let buffers: Vec<Rc<DocumentBuffer>> =
+                    self.buffers.borrow().values().cloned().collect();
+                for buffer in buffers {
+                    buffer.redecorate_all();
+                }
+                if let Some(active) = self.active_id_untracked() {
+                    let _ = self.flush_buffer(&active);
+                }
+                let (title, kind) = self
+                    .ensure_buffer_loaded(&content.id)
+                    .unwrap_or((content.title.clone(), content.content_type.clone()));
+                let tab = FolioTab {
+                    id: content.id.clone(),
+                    title,
+                    kind,
+                    history: vec![content.id.clone()],
+                    history_scroll: vec![0.0],
+                    history_index: 0,
+                    view_id: self.next_view_id(),
+                    folded: signal(Vec::new()),
+                };
+                let index = self.tabs.get_untracked().len();
+                self.tabs.update(|tabs| tabs.push(tab));
+                self.active.set(index);
+                self.status.set(self.source.status());
+                self.persist_session();
+            }
+            Err(error) => {
+                eprintln!("wiki-gui: completion page creation failed for {title}: {error}");
+                self.new_page_error.set(Some("作成できません".to_owned()));
+                self.status.set(self.source.status());
+            }
+        }
     }
 
     /// The body and attributes for a newly created daily page. A valid
@@ -5459,20 +5607,163 @@ impl FolioState {
         }
     }
 
-    /// Opens the settings page, creating it when it does not exist yet. The
-    /// desktop shell has no separate settings screen (the Android app has its
-    /// own `SettingsStore`), so the page is the minimal shared home for it.
-    fn open_settings_page(&self, gesture: LinkGesture) -> Option<String> {
-        if let Some(summary) = self
+    /// The home's default order from `user.home-sort`; unknown or missing
+    /// values fall back to the newest-write order (design §4.3).
+    fn default_home_sort(&self) -> HomeSort {
+        home_sort_from_value(self.settings_value("home-sort").as_deref())
+    }
+
+    /// A trimmed `user.*` string from the settings Content. The legacy
+    /// `wiki.daily-template` remains readable for the daily template.
+    pub(crate) fn settings_value(&self, key: &str) -> Option<String> {
+        let summaries = self.summaries.get();
+        let summary = summaries
+            .iter()
+            .find(|summary| summary.kinds.iter().any(|kind| kind == "folio-settings"))
+            .or_else(|| {
+                summaries
+                    .iter()
+                    .find(|summary| summary.is_page() && summary.title == "設定")
+            })?;
+        let value = attribute_string(&summary.attributes, "user", key).or_else(|| {
+            (key == "daily-template")
+                .then(|| attribute_string(&summary.attributes, "wiki", key))
+                .flatten()
+        })?;
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    /// Template pages (`kind=template`) in title order for the settings picker.
+    pub(crate) fn settings_template_options(&self) -> Vec<(String, String)> {
+        let mut templates: Vec<(String, String)> = self
             .summaries
-            .get_untracked()
+            .get()
             .into_iter()
-            .find(|summary| summary.is_page() && summary.title == "設定")
-        {
-            self.open_with_gesture(&summary.id, &summary.title, &summary.content_type, gesture);
-            return Some(summary.id);
+            .filter(|summary| {
+                summary.is_page() && summary.kinds.iter().any(|kind| kind == "template")
+            })
+            .map(|summary| (summary.id, summary.title))
+            .collect();
+        templates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        templates
+    }
+
+    pub(crate) fn settings_home_sort_value(&self) -> &'static str {
+        self.default_home_sort().key()
+    }
+
+    pub(crate) fn open_settings(&self) {
+        self.settings.close_picker();
+        self.settings.error.set(None);
+        self.settings.open.set(true);
+    }
+
+    pub(crate) fn close_settings(&self) {
+        self.settings.close_picker();
+        self.settings.error.set(None);
+        self.settings.open.set(false);
+        self.focus_active_editor();
+    }
+
+    /// Persist one `user.*` settings key immediately, creating the
+    /// `folio-settings` Content on first use. Non-user attributes are kept.
+    pub(crate) fn set_user_setting(&self, key: &str, value: Option<&str>) -> Result<(), String> {
+        let existing = self.settings_summary();
+        let mut attributes = existing
+            .as_ref()
+            .map(|summary| summary.attributes.clone())
+            .unwrap_or_default();
+        let value = value.map(str::trim).filter(|value| !value.is_empty());
+        if let Some(value) = value {
+            if let Some(attribute) = attributes
+                .iter_mut()
+                .find(|attribute| attribute.namespace == "user" && attribute.key == key)
+            {
+                attribute.value = serde_json::Value::String(value.to_owned());
+            } else {
+                attributes.push(attribute_string_value("user", key, value));
+            }
+        } else {
+            attributes.retain(|attribute| !(attribute.namespace == "user" && attribute.key == key));
         }
-        self.create_page_and_open("設定", "", gesture)
+        if let Some(summary) = existing {
+            if summary.attributes == attributes {
+                if key == "home-sort" {
+                    self.home_sort.set(home_sort_from_value(value));
+                }
+                return Ok(());
+            }
+            self.save_page_attributes(&summary.id, summary.rev, &attributes)?;
+        } else {
+            let content = match self.source.create_page_with(
+                "設定",
+                "",
+                &attributes,
+                &["folio-settings".to_owned()],
+            ) {
+                Ok(content) => content,
+                Err(error) => {
+                    eprintln!("wiki-gui: settings create failed: {error}");
+                    self.status.set(self.source.status());
+                    return Err("保存できません".to_owned());
+                }
+            };
+            self.upsert_summary(Summary::from(&content));
+            self.rebuild_titles();
+            self.status.set(self.source.status());
+        }
+        if key == "home-sort" {
+            self.home_sort.set(home_sort_from_value(value));
+        }
+        Ok(())
+    }
+
+    /// Writes the complete attribute list through `update_meta` at `rev` and
+    /// applies the returned Content to the summary and any open buffer.
+    fn save_page_attributes(
+        &self,
+        id: &str,
+        rev: u64,
+        attributes: &[Attribute],
+    ) -> Result<(), String> {
+        match self.source.update_attributes(id, rev, attributes) {
+            Ok(content) => {
+                self.apply_metadata_content(&content);
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("wiki-gui: attribute update failed for {id}: {error}");
+                self.status.set(self.source.status());
+                Err("保存できません".to_owned())
+            }
+        }
+    }
+
+    fn apply_metadata_content(&self, content: &Content) {
+        if let Some(buffer) = self.buffer(&content.id) {
+            buffer.rev.set(content.rev);
+            *buffer.basis.borrow_mut() = WriteBasis {
+                edit_token: content.edit_token.clone(),
+                update_id: content.update_id.clone(),
+                body_update_id: content.body_update_id.clone(),
+            };
+            buffer
+                .basis_needs_check
+                .set(self.source.status() != Source::Server || content.edit_token.is_empty());
+            buffer.conflict.set(None);
+            buffer.info.update(|info| {
+                info.attributes = content.attributes.clone();
+                if content.updated_at != 0 {
+                    info.updated_at = content.updated_at;
+                }
+                if !content.updated_label.is_empty() {
+                    info.updated = content.updated_label.clone();
+                }
+            });
+        }
+        self.upsert_summary(Summary::from(content));
+        self.status.set(self.source.status());
     }
 
     /// The original bytes for one card thumbnail, fetched through the source
@@ -5982,7 +6273,7 @@ impl FolioState {
             }
             PaletteAction::Settings => {
                 self.close_palette();
-                let _ = self.open_settings_page(gesture);
+                self.open_settings();
             }
             PaletteAction::Home => {
                 self.close_palette();
@@ -6140,12 +6431,181 @@ impl FolioState {
         if is_home_id(&id) {
             return;
         }
+        self.reset_property_forms();
         self.info_open.set(true);
     }
 
     fn close_info(&self) {
+        self.property_edit_key.set(None);
+        self.property_edit_draft.set(String::new());
+        self.property_new_key.set(String::new());
+        self.property_new_value.set(String::new());
+        self.property_error.set(None);
         self.info_open.set(false);
         self.focus_active_editor();
+    }
+
+    fn reset_property_forms(&self) {
+        self.property_edit_key.set(None);
+        self.property_edit_draft.set(String::new());
+        self.property_new_key.set(String::new());
+        self.property_new_value.set(String::new());
+        self.property_error.set(None);
+    }
+
+    fn start_property_edit(&self, key: &str) {
+        let Some((value, _)) = self.inspector_user_property(key) else {
+            return;
+        };
+        self.property_error.set(None);
+        self.property_edit_draft.set(value);
+        self.property_edit_key.set(Some(key.to_owned()));
+    }
+
+    fn cancel_property_edit(&self) {
+        self.property_edit_key.set(None);
+        self.property_edit_draft.set(String::new());
+        self.property_error.set(None);
+        self.info_overlay.focus();
+    }
+
+    fn finish_property_edit(&self, restore_overlay: bool) {
+        self.property_edit_key.set(None);
+        self.property_edit_draft.set(String::new());
+        if restore_overlay {
+            self.info_overlay.focus();
+        }
+    }
+
+    /// The active page's `user.*` property value as editable text.
+    fn inspector_user_property(&self, key: &str) -> Option<(String, String)> {
+        let id = self.active_id_untracked()?;
+        let buffer = self.buffer(&id)?;
+        let info = buffer.info.get_untracked();
+        let attribute = info
+            .attributes
+            .iter()
+            .find(|attribute| attribute.namespace == "user" && attribute.key == key)?;
+        Some((
+            user_attribute_edit_value(&attribute.value),
+            info_attribute_value(&attribute.value),
+        ))
+    }
+
+    fn commit_property_edit(&self, key: &str) {
+        self.commit_property_edit_inner(key, true);
+    }
+
+    fn blur_property_edit(&self, key: &str) {
+        self.commit_property_edit_inner(key, false);
+    }
+
+    fn commit_property_edit_inner(&self, key: &str, restore_overlay: bool) {
+        if self.property_edit_key.get_untracked().as_deref() != Some(key) {
+            return;
+        }
+        let Some(id) = self.active_id_untracked() else {
+            return;
+        };
+        let Some(buffer) = self.buffer(&id) else {
+            return;
+        };
+        let info = buffer.info.get_untracked();
+        let Some(current) = info
+            .attributes
+            .iter()
+            .find(|attribute| attribute.namespace == "user" && attribute.key == key)
+        else {
+            self.finish_property_edit(restore_overlay);
+            return;
+        };
+        let draft = self.property_edit_draft.get_untracked();
+        if draft == user_attribute_edit_value(&current.value) {
+            self.finish_property_edit(restore_overlay);
+            return;
+        }
+        let mut attributes = info.attributes.clone();
+        if let Some(attribute) = attributes
+            .iter_mut()
+            .find(|attribute| attribute.namespace == "user" && attribute.key == key)
+        {
+            attribute.value = serde_json::Value::String(draft);
+        }
+        let rev = buffer.rev.get();
+        match self.save_page_attributes(&id, rev, &attributes) {
+            Ok(()) => {
+                self.property_error.set(None);
+                self.finish_property_edit(restore_overlay);
+            }
+            Err(message) => self.property_error.set(Some(message)),
+        }
+    }
+
+    fn delete_user_property(&self, key: &str) {
+        let Some(id) = self.active_id_untracked() else {
+            return;
+        };
+        let Some(buffer) = self.buffer(&id) else {
+            return;
+        };
+        let info = buffer.info.get_untracked();
+        let mut attributes = info.attributes.clone();
+        let before = attributes.len();
+        attributes.retain(|attribute| !(attribute.namespace == "user" && attribute.key == key));
+        if attributes.len() == before {
+            return;
+        }
+        self.property_error.set(None);
+        if self.property_edit_key.get_untracked().as_deref() == Some(key) {
+            self.property_edit_key.set(None);
+        }
+        let rev = buffer.rev.get();
+        match self.save_page_attributes(&id, rev, &attributes) {
+            Ok(()) => {
+                self.property_error.set(None);
+                self.info_overlay.focus();
+            }
+            Err(message) => self.property_error.set(Some(message)),
+        }
+    }
+
+    fn add_user_property(&self) {
+        let Some(key) = normalize_user_property_key(&self.property_new_key.get_untracked()) else {
+            return;
+        };
+        let value = self.property_new_value.get_untracked();
+        let Some(id) = self.active_id_untracked() else {
+            return;
+        };
+        let Some(buffer) = self.buffer(&id) else {
+            return;
+        };
+        let info = buffer.info.get_untracked();
+        let mut attributes = info.attributes.clone();
+        if let Some(attribute) = attributes
+            .iter_mut()
+            .find(|attribute| attribute.namespace == "user" && attribute.key == key)
+        {
+            attribute.value = serde_json::Value::String(value);
+        } else {
+            attributes.push(Attribute {
+                namespace: "user".to_owned(),
+                key: key.clone(),
+                value: serde_json::Value::String(value),
+                extra: BTreeMap::new(),
+            });
+        }
+        self.property_error.set(None);
+        let rev = buffer.rev.get();
+        match self.save_page_attributes(&id, rev, &attributes) {
+            Ok(()) => {
+                self.property_new_key.set(String::new());
+                self.property_new_value.set(String::new());
+                self.property_error.set(None);
+                self.property_new_key_input.focus();
+            }
+            Err(message) => self.property_error.set(Some(message)),
+        }
     }
 
     /// Opens the delete confirmation for the active page from the info popup.
@@ -6163,6 +6623,7 @@ impl FolioState {
             .find(|tab| tab.id == id)
             .map(|tab| tab.title)
             .unwrap_or_default();
+        self.reset_property_forms();
         self.info_open.set(false);
         self.delete_error.set(None);
         self.delete_target.set(Some(DeleteTarget { id, title }));
@@ -7351,11 +7812,15 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         }
     });
     let window_width = signal(0.0_f32);
+    let window_height = signal(0.0_f32);
     let find_width = window_width;
     let root = div()
         .w_full()
         .h_full()
-        .on_resized(move |width, _| window_width.set_if_changed(width))
+        .on_resized(move |width, height| {
+            window_width.set_if_changed(width);
+            window_height.set_if_changed(height);
+        })
         .relative()
         .overflow_hidden()
         .flex()
@@ -7408,6 +7873,17 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             move || find_bar(&state, find_width)
         }))
         .child(status_trigger(state))
+        .child({
+            let create_state = state.clone();
+            let on_create: Rc<dyn Fn(&str)> =
+                Rc::new(move |title| create_state.completion_create_page(title));
+            completion_popup_view(
+                state.completion.clone(),
+                window_width,
+                window_height,
+                on_create,
+            )
+        })
         .child(dyn_view({
             let state = state.clone();
             move || chooser_view(&state)
@@ -7430,6 +7906,12 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .child(dyn_view({
             let state = state.clone();
             move || delete_view(&state)
+        }))
+        .child(dyn_view({
+            let state = state.clone();
+            let height = window_height;
+            let width = window_width;
+            move || crate::folio_settings::settings_view(&state, height, width)
         }))
         .child(dyn_view({
             let state = state.clone();
@@ -7551,6 +8033,34 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         if delete_focus_state.delete_open.get() && delete_focus_state.delete_overlay.get().is_some()
         {
             delete_focus_state.delete_overlay.focus();
+        }
+    });
+    let settings_focus_state = state.clone();
+    effect(move || {
+        let _ = settings_focus_state.summaries.get();
+        if settings_focus_state.settings.open.get()
+            && settings_focus_state.settings.overlay.get().is_some()
+        {
+            let overlay = settings_focus_state.settings.overlay;
+            let inside = anti_webui::core::tree::with_doc(|document| {
+                let Some(root) = overlay.get() else {
+                    return false;
+                };
+                let Some(focused) = document.state.focused else {
+                    return false;
+                };
+                let mut current = Some(focused);
+                while let Some(node) = current {
+                    if node == root {
+                        return true;
+                    }
+                    current = document.nodes.get(node).and_then(|node| node.parent);
+                }
+                false
+            });
+            if !inside {
+                overlay.focus();
+            }
         }
     });
     // Restore the other saved windows (design §3). Each opens with its own
@@ -8973,7 +9483,7 @@ fn page_card(
     PageCard {
         id: summary.id.clone(),
         title: summary.title.clone(),
-        excerpt: display_excerpt(&summary.excerpt, titles),
+        excerpt: encode_card_excerpt(&summary.excerpt, &|id| titles.get(id).cloned()),
         image: summary
             .thumbnail
             .as_ref()
@@ -9422,6 +9932,34 @@ fn editor_area(
             Some((focus_id.clone(), focus_editor, focus_host));
         focus_state.find.focus_target.set(FindFocus::Editor);
     });
+    let candidate_state = state.clone();
+    let candidates: Rc<dyn Fn() -> Vec<LinkCompletionCandidate>> = Rc::new(move || {
+        candidate_state
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .filter(|summary| {
+                summary.is_page() && !summary.kinds.iter().any(|kind| kind == "folio-settings")
+            })
+            .map(|summary| {
+                let link_count = summary.link_count();
+                LinkCompletionCandidate {
+                    id: summary.id,
+                    title: summary.title,
+                    updated_at: summary.updated_at,
+                    link_count,
+                }
+            })
+            .collect()
+    });
+    let create_state = state.clone();
+    let create_callback: Rc<dyn Fn(&str)> =
+        Rc::new(move |title| create_state.completion_create_page(title));
+    let completion = Some(CompletionBinding {
+        ui: state.completion.clone(),
+        candidates,
+        on_create: create_callback,
+    });
     // The occurrence path starts at this view, not just the ContentId, so two
     // windows showing the same page keep separate embed editor handles.
     let view_path = format!("{id}@{view_id}");
@@ -9452,6 +9990,7 @@ fn editor_area(
             on_focus: Some(on_focus),
             scroll: Some(view.scroll),
             find_highlights: Some(state.find.highlights),
+            completion,
         },
     )
     .read_only(false)
@@ -11573,8 +12112,8 @@ fn find_bar(state: &FolioState, window_width: Signal<f32>) -> View {
         .into_view()
 }
 
-/// The `Ctrl+I` page info popup (design.md §4, requirements §8.1). It is
-/// read-only and shows the workspace metadata plus the `user.*` properties.
+/// The `Ctrl+I` page info popup (design.md §4.2 / inspector.elyx): title,
+/// editable `user.*` properties, add form, metadata footer and delete entry.
 fn info_view(state: &FolioState) -> View {
     if !state.info_open.get() {
         return div().into_view();
@@ -11585,20 +12124,16 @@ fn info_view(state: &FolioState) -> View {
     let overlay = state.info_overlay;
     let content_state = state.clone();
     let id_copied = signal(false);
-    let content = dyn_view(move || {
+    let id_view = dyn_view(move || {
         let Some(id) = content_state.active_id() else {
             return div().into_view();
         };
-        let Some(buffer) = content_state.buffer(&id) else {
+        let Some(_buffer) = content_state.buffer(&id) else {
             return div().into_view();
         };
-        let info = buffer.info.get();
-        let properties: Vec<_> = info
-            .attributes
-            .iter()
-            .filter(|attribute| attribute.namespace == "user")
-            .collect();
-        let id_row = div()
+        let id_copy_label = short_content_id(&id);
+        let copy_button = id_copy_button(id.clone(), id_copied, 28.0_f32);
+        div()
             .w_full()
             .min_h(28.0_f32)
             .flex()
@@ -11613,7 +12148,7 @@ fn info_view(state: &FolioState) -> View {
                     .w(120.0_f32),
             )
             .child(
-                text(short_content_id(&id))
+                text(id_copy_label)
                     .font_family(mono())
                     .text_size(TYPE_DETAIL)
                     .text_color(TEXT)
@@ -11622,33 +12157,315 @@ fn info_view(state: &FolioState) -> View {
                     .flex_1()
                     .min_w(0.0_f32),
             )
-            .child(id_copy_button(id, id_copied, HIT_TARGET));
-        let mut rows = div().w_full().flex().flex_col().gap(6.0_f32).child(id_row);
-        if !properties.is_empty() {
-            rows = rows.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(10.0_f32)
-                    .child(
-                        text("プロパティ")
-                            .font_family(sans())
-                            .text_size(TYPE_CAPTION)
-                            .text_color(TEXT_MUTED),
-                    )
-                    .child(div().w_full().flex().flex_col().gap(8.0_f32).children(
-                        properties.iter().map(|attribute| {
-                            info_property_field(
-                                &attribute.key,
-                                &info_attribute_value(&attribute.value),
-                            )
-                        }),
-                    )),
-            );
-        }
-        rows.into_view()
+            .child(copy_button)
+            .into_view()
     });
+
+    let props_state = state.clone();
+    let props_list = dyn_view(move || {
+        let Some(id) = props_state.active_id() else {
+            return div().into_view();
+        };
+        let Some(buffer) = props_state.buffer(&id) else {
+            return div().into_view();
+        };
+        let info = buffer.info.get();
+        let editing = props_state.property_edit_key.get();
+        let attributes: Vec<Attribute> = info
+            .attributes
+            .iter()
+            .filter(|attribute| attribute.namespace == "user")
+            .cloned()
+            .collect();
+        let mut list = div().w_full().flex().flex_col().gap(2.0_f32);
+        for attribute in attributes {
+            let key = attribute.key.clone();
+            let display_value = info_attribute_value(&attribute.value);
+            let editing_this = editing.as_deref() == Some(key.as_str());
+            let row_state = props_state.clone();
+            let row_key = key.clone();
+            let value_view = if editing_this {
+                let input_state = props_state.clone();
+                let input_key = key.clone();
+                let focus_state = props_state.clone();
+                let focus_key = key.clone();
+                let key_input = text_input()
+                    .value(props_state.property_edit_draft)
+                    .node_ref(props_state.property_edit_input)
+                    .select_text()
+                    .w_full()
+                    .h(28.0_f32)
+                    .px(8.0_f32)
+                    .bg(BG)
+                    .border(1.0_f32)
+                    .border_color(ACCENT)
+                    .rounded(6.0_f32)
+                    .font_family(sans())
+                    .text_size(TYPE_SMALL)
+                    .text_color(TEXT)
+                    .on_key_down(move |event| {
+                        if focused_editor_in_preedit() {
+                            return;
+                        }
+                        match event.key {
+                            Key::Named(NamedKey::Enter) => {
+                                event.prevent_default();
+                                event.stop_propagation();
+                                input_state.commit_property_edit(&input_key);
+                            }
+                            Key::Named(NamedKey::Escape) => {
+                                event.prevent_default();
+                                event.stop_propagation();
+                                input_state.cancel_property_edit();
+                            }
+                            _ => {}
+                        }
+                    })
+                    .on_input({
+                        let error = props_state.property_error;
+                        move |_| {
+                            if error.get_untracked().is_some() {
+                                error.set(None);
+                            }
+                        }
+                    })
+                    .on_focus_change(move |focused| {
+                        if !focused {
+                            focus_state.blur_property_edit(&focus_key);
+                        }
+                    });
+                let input_ref = props_state.property_edit_input;
+                let caret_state = props_state.clone();
+                after_layout(move || {
+                    if let Some(id) = input_ref.get() {
+                        let key = caret_state.property_edit_key.get_untracked();
+                        if key.is_some() {
+                            anti_webui::core::tree::with_doc(|document| {
+                                if let Some(edit) = document
+                                    .get_mut(id)
+                                    .and_then(anti_webui::core::tree::Node::edit_mut)
+                                {
+                                    let end = edit.text.len();
+                                    edit.anchor = end;
+                                    edit.focus = end;
+                                    edit.scroll_to_caret = true;
+                                }
+                            });
+                            input_ref.focus();
+                        }
+                    }
+                });
+                div()
+                    .flex_1()
+                    .min_w(0.0_f32)
+                    .h(32.0_f32)
+                    .p(2.0_f32)
+                    .rounded(8.0_f32)
+                    .bg(ACCENT.with_alpha(0.30_f32))
+                    .child(key_input)
+                    .into_view()
+            } else {
+                let click_state = props_state.clone();
+                let click_key = key.clone();
+                div()
+                    .flex_1()
+                    .min_w(0.0_f32)
+                    .h(32.0_f32)
+                    .flex()
+                    .items_center()
+                    .cursor(CursorIcon::Text)
+                    .on_click(move |event| {
+                        event.stop_propagation();
+                        click_state.start_property_edit(&click_key);
+                    })
+                    .child(
+                        text(display_value)
+                            .font_family(sans())
+                            .text_size(TYPE_SMALL)
+                            .text_color(TEXT)
+                            .select_text()
+                            .w_full()
+                            .overflow_clip(),
+                    )
+                    .into_view()
+            };
+            let delete_button = property_delete_button(&props_state, &key);
+            let row = div()
+                .w_full()
+                .h(32.0_f32)
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(8.0_f32)
+                .rounded(6.0_f32)
+                .focusable()
+                .hover(|style| style.bg(SURFACE_HOVER))
+                .on_key_down(move |event| {
+                    if focused_editor_in_preedit() {
+                        return;
+                    }
+                    if event.key == Key::Named(NamedKey::Enter) {
+                        event.prevent_default();
+                        event.stop_propagation();
+                        row_state.start_property_edit(&row_key);
+                    }
+                })
+                .child(
+                    text(key)
+                        .font_family(mono())
+                        .text_size(TYPE_DETAIL)
+                        .text_color(TEXT_MUTED)
+                        .w(112.0_f32)
+                        .flex_none()
+                        .overflow_clip(),
+                )
+                .child(value_view)
+                .child(delete_button);
+            list = list.child(row);
+        }
+        list.into_view()
+    });
+
+    let key_input_state = state.clone();
+    let key_input_error = state.property_error;
+    let key_input = text_input()
+        .value(state.property_new_key)
+        .node_ref(state.property_new_key_input)
+        .select_text()
+        .w(132.0_f32)
+        .flex_none()
+        .h(28.0_f32)
+        .px(8.0_f32)
+        .bg(BG)
+        .border(1.0_f32)
+        .border_color(CONTROL_BORDER)
+        .rounded(6.0_f32)
+        .font_family(sans())
+        .text_size(TYPE_DETAIL)
+        .text_color(TEXT)
+        .placeholder("名前")
+        .on_input(move |_| {
+            if key_input_error.get_untracked().is_some() {
+                key_input_error.set(None);
+            }
+        })
+        .on_key_down(move |event| {
+            if focused_editor_in_preedit() {
+                return;
+            }
+            if event.key == Key::Named(NamedKey::Enter) {
+                event.prevent_default();
+                event.stop_propagation();
+                key_input_state.property_new_value_input.focus();
+            }
+        });
+    let value_input_state = state.clone();
+    let value_input_error = state.property_error;
+    let value_input = text_input()
+        .value(state.property_new_value)
+        .node_ref(state.property_new_value_input)
+        .select_text()
+        .flex_1()
+        .min_w(0.0_f32)
+        .h(28.0_f32)
+        .px(8.0_f32)
+        .bg(BG)
+        .border(1.0_f32)
+        .border_color(CONTROL_BORDER)
+        .rounded(6.0_f32)
+        .font_family(sans())
+        .text_size(TYPE_DETAIL)
+        .text_color(TEXT)
+        .placeholder("値")
+        .on_input(move |_| {
+            if value_input_error.get_untracked().is_some() {
+                value_input_error.set(None);
+            }
+        })
+        .on_key_down(move |event| {
+            if focused_editor_in_preedit() {
+                return;
+            }
+            if event.key == Key::Named(NamedKey::Enter) {
+                event.prevent_default();
+                event.stop_propagation();
+                value_input_state.add_user_property();
+            }
+        });
+    let add_state = state.clone();
+    let add_enabled = state.property_new_key;
+    let add_button = div()
+        .w(64.0_f32)
+        .h(28.0_f32)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(6.0_f32)
+        .bg(SURFACE_HOVER)
+        .border(1.0_f32)
+        .border_color(CONTROL_BORDER)
+        .cursor(CursorIcon::Pointer)
+        .access(|access| access.role(Role::Button).label("追加"))
+        .dyn_style(move |style| {
+            let enabled = normalize_user_property_key(&add_enabled.get()).is_some();
+            style.opacity(if enabled { 1.0_f32 } else { 0.45_f32 })
+        })
+        .on_click(move |event| {
+            event.stop_propagation();
+            add_state.add_user_property();
+        })
+        .child(
+            text("追加")
+                .font_family(sans())
+                .text_size(TYPE_CAPTION)
+                .text_color(TEXT),
+        );
+    let add_form = div()
+        .w_full()
+        .h(32.0_f32)
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(8.0_f32)
+        .child(key_input)
+        .child(value_input)
+        .child(add_button);
+    let error_state = state.clone();
+    let error = dyn_view(move || match error_state.property_error.get() {
+        Some(message) => text(message)
+            .font_family(sans())
+            .text_size(TYPE_CAPTION)
+            .text_color(DANGER)
+            .w_full()
+            .into_view(),
+        None => div().into_view(),
+    });
+    let props_section = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(8.0_f32)
+        .child(
+            text("プロパティ")
+                .font_family(sans())
+                .text_size(TYPE_SMALL)
+                .text_color(TEXT_MUTED),
+        )
+        .child(props_list)
+        .child(div().w_full().h(1.0_f32).flex_none().bg(HAIRLINE))
+        .child(add_form)
+        .child(error);
+    let content = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(16.0_f32)
+        .child(id_view)
+        .child(props_section);
+
     let close_button = div()
         .size(HIT_TARGET)
         .rounded(RADIUS_ICON)
@@ -11760,7 +12577,14 @@ fn info_view(state: &FolioState) -> View {
         .w(PANEL_WIDTH_INFO)
         .bg(ELEVATED)
         .rounded(RADIUS_PANEL)
-        .shadow_lg()
+        .shadow(BoxShadow {
+            offset_x: 0.0_f32,
+            offset_y: 18.0_f32,
+            blur: 44.0_f32,
+            spread: 0.0_f32,
+            color: Color::from_rgba(0x000000aa),
+            inset: false,
+        })
         .p(PANEL_PADDING)
         .flex()
         .flex_col()
@@ -11787,6 +12611,17 @@ fn info_view(state: &FolioState) -> View {
             dismiss.close_info();
         })
         .on_key_down(move |event| {
+            if focused_editor_in_preedit() {
+                return;
+            }
+            if focused_text_input() {
+                if event.key == Key::Named(NamedKey::Escape) {
+                    event.stop_propagation();
+                    event.prevent_default();
+                    key_state.close_info();
+                }
+                return;
+            }
             // A modal popup owns the keyboard: stop and prevent every key so
             // nothing leaks to the editor, the shell or the host defaults.
             event.stop_propagation();
@@ -11804,6 +12639,52 @@ fn info_view(state: &FolioState) -> View {
     view
 }
 
+fn property_delete_button(state: &FolioState, key: &str) -> Div {
+    let hovered = signal(false);
+    let focused = signal(false);
+    let click_state = state.clone();
+    let click_key = key.to_owned();
+    let hover_state = hovered;
+    let focus_state = focused;
+    div()
+        .size(28.0_f32)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(6.0_f32)
+        .cursor(CursorIcon::Pointer)
+        .focusable()
+        .access({
+            let label = format!("{key} を削除");
+            move |access| access.role(Role::Button).label(label.clone())
+        })
+        .on_hover(move |inside| hover_state.set(inside))
+        .on_focus_change(move |is_focused| focus_state.set(is_focused))
+        .dyn_style(move |style| {
+            if hovered.get() || focused.get() {
+                style.bg(SURFACE_HOVER)
+            } else {
+                style
+            }
+        })
+        .on_click(move |event| {
+            event.stop_propagation();
+            click_state.delete_user_property(&click_key);
+        })
+        .child(
+            icon(icons::DELETE, 13.0_f32)
+                .dyn_style(move |style| {
+                    style.text_color(if hovered.get() || focused.get() {
+                        DANGER
+                    } else {
+                        TEXT_FAINT
+                    })
+                })
+                .text_color(TEXT_FAINT),
+        )
+}
+
 fn info_meta_item(label: &str, value: &str) -> Div {
     div().flex().flex_row().items_center().child(
         text(format!("{label} {value}"))
@@ -11813,40 +12694,34 @@ fn info_meta_item(label: &str, value: &str) -> Div {
     )
 }
 
-/// One read-only `user.*` property row: monospace key and plain value, no
-/// input box while editing is unavailable. The namespace is not shown.
-fn info_property_field(key: &str, value: &str) -> Div {
-    div()
-        .w_full()
-        .min_h(28.0_f32)
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap(12.0_f32)
-        .child(
-            text(key.to_owned())
-                .font_family(mono())
-                .text_size(TYPE_DETAIL)
-                .text_color(TEXT_MUTED)
-                .w(120.0_f32),
-        )
-        .child(
-            text(value.to_owned())
-                .font_family(sans())
-                .text_size(TYPE_DETAIL)
-                .text_color(TEXT)
-                .select_text()
-                .flex_1()
-                .min_w(0.0_f32),
-        )
-}
-
 fn info_attribute_value(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(text) if text.is_empty() => "—".to_owned(),
         serde_json::Value::String(text) => text.clone(),
         serde_json::Value::Null => "—".to_owned(),
         other => other.to_string(),
+    }
+}
+
+/// The editable text form of a `user.*` value. Strings stay verbatim (an
+/// empty string opens an empty field), Null is empty, other JSON is rendered.
+fn user_attribute_edit_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Normalize the add form's name: trim, drop one leading `user.`, trim again.
+/// Returns `None` for an empty or control-character name.
+fn normalize_user_property_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("user.").unwrap_or(trimmed).trim();
+    if stripped.is_empty() || stripped.chars().any(char::is_control) {
+        None
+    } else {
+        Some(stripped.to_owned())
     }
 }
 
@@ -12827,7 +13702,25 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         }
         return;
     }
+    if state.settings.open.get_untracked() {
+        event.prevent_default();
+        event.stop_propagation();
+        if event.key == Key::Named(NamedKey::Escape) || (primary && event.key.is_char(',')) {
+            if state.settings.picker.get_untracked().is_some() {
+                state.settings.close_picker();
+            } else {
+                state.close_settings();
+            }
+        }
+        return;
+    }
     if state.info_open.get_untracked() {
+        // Inline property inputs and the add form are real text fields inside
+        // the modal: their own key handlers edit/commit/cancel, while the modal
+        // still blocks every shell shortcut below.
+        if focused_text_input() {
+            return;
+        }
         event.prevent_default();
         if event.key == Key::Named(NamedKey::Escape) || (primary && event.key.is_char('i')) {
             state.close_info();
@@ -12900,6 +13793,9 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     if primary && event.key.is_char('k') {
         event.prevent_default();
         state.open_palette();
+    } else if primary && event.key.is_char(',') {
+        event.prevent_default();
+        state.open_settings();
     } else if primary && event.modifiers.shift && event.key.is_char('n') {
         event.prevent_default();
         state.open_new_window();
@@ -12991,7 +13887,7 @@ fn focused_text_input() -> bool {
 /// Whether the focused node is an edit/editor with an active IME composition.
 /// Inspecting the focused node itself covers the main body, embeds, table
 /// cells, the title field and the palette input alike.
-fn focused_editor_in_preedit() -> bool {
+pub(crate) fn focused_editor_in_preedit() -> bool {
     anti_webui::core::tree::with_doc(|document| {
         let Some(node) = document.state.focused.and_then(|id| document.nodes.get(id)) else {
             return false;
@@ -13031,6 +13927,7 @@ mod tests {
         workspaces: RefCell<BTreeMap<String, Workspace>>,
         saves: RefCell<Vec<(String, u64, String)>>,
         title_updates: RefCell<Vec<(String, u64, String)>>,
+        attribute_updates: RefCell<Vec<(String, u64, Vec<Attribute>)>>,
         deletes: RefCell<Vec<(String, u64)>>,
         save_attempts: Cell<usize>,
         workspace_calls: Cell<usize>,
@@ -13227,6 +14124,7 @@ mod tests {
                 workspaces: RefCell::new(workspaces),
                 saves: RefCell::new(Vec::new()),
                 title_updates: RefCell::new(Vec::new()),
+                attribute_updates: RefCell::new(Vec::new()),
                 deletes: RefCell::new(Vec::new()),
                 save_attempts: Cell::new(0),
                 workspace_calls: Cell::new(0),
@@ -13934,6 +14832,65 @@ mod tests {
                 let mut updated = Summary::from(&content);
                 updated.outgoing_count = existing.outgoing_count;
                 updated.backlinks_count = existing.backlinks_count;
+                *existing = updated;
+            }
+            Ok(content)
+        }
+
+        fn update_attributes(
+            &self,
+            id: &str,
+            rev: u64,
+            attributes: &[Attribute],
+        ) -> Result<Content, SourceError> {
+            if self.fail_title.get() || self.fail_save.get() {
+                self.status.set(Source::Offline);
+                return Err(SourceError::plain("offline attributes"));
+            }
+            self.status.set(Source::Server);
+            if self.conflict_title.get() {
+                return Err(self.conflict_error(id, &["attributes"]));
+            }
+            if self.conflict_save.get() {
+                return Err(self.conflict_error(id, &["attributes"]));
+            }
+            self.attribute_updates
+                .borrow_mut()
+                .push((id.to_owned(), rev, attributes.to_vec()));
+            let mut workspaces = self.workspaces.borrow_mut();
+            let workspace = workspaces
+                .get_mut(id)
+                .ok_or_else(|| SourceError::plain("missing"))?;
+            if workspace.page.rev != rev {
+                let current_rev = workspace.page.rev;
+                return Err(SourceError::from_rpc_error(&json!({
+                    "code": 409,
+                    "message": "revision conflict",
+                    "data": {
+                        "type": "revision_conflict",
+                        "id": id,
+                        "current_rev": current_rev,
+                        "fields": [{"field": {"type": "attributes"}}],
+                    }
+                })));
+            }
+            workspace.page.rev = rev + 1;
+            workspace.page.attributes = attributes.to_vec();
+            workspace.page.updated_label = "たった今".to_owned();
+            workspace.info.attributes = attributes.to_vec();
+            Self::rotate_fake_identity(&mut workspace.page, false);
+            let content = workspace.page.clone();
+            drop(workspaces);
+            if let Some(existing) = self
+                .summaries
+                .borrow_mut()
+                .iter_mut()
+                .find(|summary| summary.id == id)
+            {
+                let mut updated = Summary::from(&content);
+                updated.outgoing_count = existing.outgoing_count;
+                updated.backlinks_count = existing.backlinks_count;
+                updated.thumbnail = existing.thumbnail.clone();
                 *existing = updated;
             }
             Ok(content)
@@ -18694,8 +19651,30 @@ mod tests {
         ui.update();
         let text = visible_text();
         assert!(
-            !text.contains("プロパティ"),
-            "the section is omitted without user.* properties: {text}"
+            text.contains("プロパティ"),
+            "the editable property section stays available with no user.* rows: {text}"
+        );
+        assert!(text.contains("追加"), "the add button is visible: {text}");
+        let placeholders: Vec<String> = with_doc(|document| {
+            let mut out = Vec::new();
+            let mut stack = vec![document.root.expect("root")];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Edit(edit) = &document.nodes[id].kind
+                    && !edit.placeholder.is_empty()
+                {
+                    out.push(edit.placeholder.clone());
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            out
+        });
+        assert!(
+            placeholders.iter().any(|text| text == "名前"),
+            "{placeholders:?}"
+        );
+        assert!(
+            placeholders.iter().any(|text| text == "値"),
+            "{placeholders:?}"
         );
         assert!(
             !text.contains("deadbeef"),
@@ -20263,19 +21242,23 @@ mod tests {
         ui.update();
 
         assert!(!state.palette_open.get_untracked());
-        let active = state.active_id_untracked().expect("active page");
-        assert_eq!(
-            state.tabs.get_untracked()[state.active_index()].title,
-            "設定"
-        );
-        assert!(source.summaries.borrow().iter().any(|s| s.title == "設定"));
         assert!(
-            source
-                .frecency
-                .borrow()
-                .iter()
-                .any(|entry| entry.id == active && entry.count == 1)
+            state.settings.open.get_untracked(),
+            "the settings command opens the settings modal"
         );
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p1"),
+            "opening settings does not replace the active page"
+        );
+        assert!(
+            !source.summaries.borrow().iter().any(|s| s.title == "設定"),
+            "the modal does not create a settings page until a change is saved"
+        );
+        assert!(visible_text().contains("設定"));
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(!state.settings.open.get_untracked());
 
         shortcut(&mut ui, "k");
         state.set_palette_query("設定");
@@ -20287,16 +21270,10 @@ mod tests {
                 .any(|item| matches!(item.action, PaletteAction::Settings))
         );
         assert!(
-            items.iter().any(
-                |item| matches!(&item.action, PaletteAction::Page { title, .. } if title == "設定")
-            ),
-            "the exact page is listed as well"
-        );
-        assert!(
             items
                 .iter()
-                .all(|item| !matches!(item.action, PaletteAction::Create { .. })),
-            "an existing exact page suppresses only the create row"
+                .any(|item| matches!(item.action, PaletteAction::Create { .. })),
+            "without a settings page the create row remains"
         );
     }
 
@@ -21835,6 +22812,9 @@ mod tests {
         state.set_palette_query("設定");
         ui.update();
         press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert!(state.settings.open.get_untracked());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
         ui.update();
         assert_eq!(
             state.new_page_error.get_untracked().as_deref(),
@@ -28859,6 +29839,1593 @@ mod tests {
             order_of(&text, &["Alpha", "Beta", "Gamma"]),
             vec!["Alpha", "Beta", "Gamma"],
             "saving updates the summary timestamp and re-sorts home: {text}"
+        );
+    }
+    #[test]
+    fn link_completion_shows_candidates_and_commits_without_double_brackets() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "start\n"),
+            ("p2", "Alpha", "alpha body"),
+            ("p3", "Alpine", "alpine body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let end = buffer.text.get_untracked().len();
+        buffer.host.focus();
+        buffer.editor.select(end, end);
+        ui.update();
+        type_text(&mut ui, "[[Al");
+        assert_eq!(buffer.text.get_untracked(), "start\n[[Al]]");
+        let opened = state
+            .completion
+            .open
+            .get_untracked()
+            .expect("completion open");
+        assert_eq!(opened.candidates.len(), 2, "{:?}", opened.candidates);
+        assert_eq!(opened.candidates[0].title, "Alpha");
+        assert_eq!(opened.create_title.as_deref(), Some("Al"));
+        let text = visible_text();
+        assert!(text.contains("Alpha"), "{text}");
+        assert!(text.contains("Alpine"), "{text}");
+        assert!(text.contains("『Al』を作成"), "{text}");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(buffer.text.get_untracked(), "start\n[[Alpha]]");
+        assert!(state.completion.open.get_untracked().is_none());
+        shortcut(&mut ui, "z");
+        assert_eq!(buffer.text.get_untracked(), "start\n[[Al]]");
+    }
+
+    fn focus_body_end(ui: &mut Ui, state: &FolioState, id: &str) {
+        let buffer = buffer_of(state, id);
+        let end = buffer.text.get_untracked().len();
+        buffer.host.focus();
+        buffer.editor.select(end, end);
+        ui.update();
+    }
+
+    #[test]
+    fn link_completion_arrow_keys_escape_ime_and_click() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "start"),
+            ("p2", "Alpha", "alpha body"),
+            ("p3", "Alpine", "alpine body"),
+            ("p4", "Beta", "beta body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        focus_body_end(&mut ui, &state, "p1");
+        type_text(&mut ui, "[[Al");
+        assert!(state.completion.open.get_untracked().is_some());
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(state.completion.open.get_untracked().unwrap().selected, 1);
+        press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(state.completion.open.get_untracked().unwrap().selected, 0);
+
+        // IME preedit closes the popup and leaves the text alone.
+        ime_preedit(&mut ui, Some("にほ"));
+        assert!(state.completion.open.get_untracked().is_none());
+        assert_eq!(buffer.text.get_untracked(), "start[[Al]]");
+        ime_preedit(&mut ui, None);
+
+        // Escape closes without editing; typing the next character reopens.
+        type_text(&mut ui, "p");
+        assert!(state.completion.open.get_untracked().is_some());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(state.completion.open.get_untracked().is_none());
+        assert_eq!(buffer.text.get_untracked(), "start[[Alp]]");
+
+        // Click commits the only candidate and returns focus to the editor.
+        type_text(&mut ui, "i");
+        let popup = state.completion.open.get_untracked().expect("reopened");
+        assert_eq!(popup.candidates[0].title, "Alpine");
+        let text = find_text_node("Alpine").expect("candidate row");
+        click_node(&mut ui, text);
+        assert_eq!(buffer.text.get_untracked(), "start[[Alpine]]");
+        assert!(state.completion.open.get_untracked().is_none());
+        assert_eq!(focused_node(), buffer.host.get());
+
+        // A second completion session closes when focus leaves for the palette.
+        let end = buffer.text.get_untracked().len();
+        buffer.editor.select(end, end);
+        ui.update();
+        type_text(&mut ui, "[[B");
+        assert!(state.completion.open.get_untracked().is_some());
+        shortcut(&mut ui, "k");
+        assert!(state.completion.open.get_untracked().is_none());
+        assert!(state.palette_open.get_untracked());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+    }
+
+    #[test]
+    fn link_completion_exact_match_has_no_create_row_and_scrolls_twenty() {
+        let mut pages: Vec<(String, String, String)> = (0..12)
+            .map(|i| (format!("p{i}"), format!("Page{i:02}"), format!("body {i}")))
+            .collect();
+        pages.insert(
+            0,
+            ("main".to_owned(), "Main".to_owned(), "start".to_owned()),
+        );
+        let refs: Vec<(&str, &str, &str)> = pages
+            .iter()
+            .map(|(id, title, body)| (id.as_str(), title.as_str(), body.as_str()))
+            .collect();
+        let source = FakeSource::new(&refs);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "main");
+        focus_body_end(&mut ui, &state, "main");
+        type_text(&mut ui, "[[Page");
+        let popup = state.completion.open.get_untracked().expect("popup");
+        assert_eq!(popup.candidates.len(), 12);
+        assert_eq!(popup.create_title.as_deref(), Some("Page"));
+        let text = visible_text();
+        assert!(text.contains("『Page』を作成"), "{text}");
+        // The list viewport is capped at 8 rows (240px) and overflows.
+        let viewport_height = with_doc(|document| {
+            let mut stack = vec![state.completion.root.get().expect("popup root")];
+            let mut found = None;
+            while let Some(id) = stack.pop() {
+                let node = &document.nodes[id];
+                if node.computed.overflow_y == Overflow::Scroll {
+                    found = Some(document.scale.to_logical(node.abs.height as f32));
+                }
+                stack.extend(node.children.iter().copied());
+            }
+            found
+        })
+        .expect("scrollable candidate viewport");
+        assert_eq!(viewport_height, 240.0);
+        for _ in 0..9 {
+            press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        }
+        assert_eq!(state.completion.open.get_untracked().unwrap().selected, 9);
+        assert!(state.completion.list_scroll.get_untracked() > 0.0);
+        assert_eq!(buffer.text.get_untracked(), "start[[Page]]");
+
+        // Exact title: no create row.
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        let end = buffer.text.get_untracked().len();
+        buffer.editor.select(end, end);
+        ui.update();
+        buffer.text.set("start[[Page01]]".to_owned());
+        buffer
+            .editor
+            .select("start[[Page01".len(), "start[[Page01".len());
+        ui.update();
+        type_text(&mut ui, "");
+        let popup = state.completion.open.get_untracked().expect("exact popup");
+        assert_eq!(popup.candidates.len(), 1);
+        assert_eq!(popup.candidates[0].title, "Page01");
+        assert_eq!(popup.create_title, None);
+        assert!(!visible_text().contains("を作成"));
+    }
+
+    #[test]
+    fn link_completion_create_row_uses_new_page_template_and_opens_new_tab() {
+        let source = FakeSource::new(&[]);
+        source.seed_page(
+            "tpl",
+            "Template",
+            "---\nuser.status: active\n---\n# {title}\n",
+            &["wiki", "template"],
+            &[],
+        );
+        source.seed_page(
+            "cfg",
+            "設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[("user", "new-page-template", "tpl")],
+        );
+        source.seed_page("p1", "One", "start", &["wiki"], &[]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        focus_body_end(&mut ui, &state, "p1");
+        type_text(&mut ui, "[[BrandNew");
+        let popup = state.completion.open.get_untracked().expect("create popup");
+        assert!(popup.candidates.is_empty());
+        assert_eq!(popup.create_title.as_deref(), Some("BrandNew"));
+        assert!(visible_text().contains("『BrandNew』を作成"));
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+        assert_eq!(p1.text.get_untracked(), "start[[BrandNew]]");
+        let active = state.active_id_untracked().expect("new tab active");
+        assert_ne!(active, "p1");
+        let created = buffer_of(&state, &active);
+        assert_eq!(created.text.get_untracked(), "# BrandNew\n");
+        let workspace = source
+            .workspaces
+            .borrow()
+            .get(&active)
+            .cloned()
+            .expect("created workspace");
+        assert!(
+            workspace.info.attributes.iter().any(|attribute| {
+                attribute.namespace == "user"
+                    && attribute.key == "status"
+                    && attribute.value == serde_json::json!("active")
+            }),
+            "template frontmatter user.* is copied: {:?}",
+            workspace.info.attributes
+        );
+    }
+
+    #[test]
+    fn link_completion_popup_anchors_below_caret_at_360px() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "start"),
+            ("p2", "Alpha", "alpha body"),
+            ("p3", "Alpine", "alpine body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        focus_body_end(&mut ui, &state, "p1");
+        // Use a line long enough to keep the caret away from the window edge.
+        buffer.text.set("intro line\nprefix text ".to_owned());
+        let caret_offset = "intro line\nprefix text ".len();
+        buffer.editor.select(caret_offset, caret_offset);
+        ui.update();
+        type_text(&mut ui, "[[Al");
+        ui.update();
+        let popup = state.completion.open.get_untracked().expect("popup open");
+        let caret = popup.caret;
+        let root = state.completion.root.get().expect("popup mounted");
+        let rect = with_doc(|document| document.window_rect(root).expect("popup laid out"));
+        let (x, y, width) = with_doc(|document| {
+            (
+                document.scale.to_logical(rect.x as f32),
+                document.scale.to_logical(rect.y as f32),
+                document.scale.to_logical(rect.width as f32),
+            )
+        });
+        assert!((width - 360.0).abs() < 1.0, "popup width {width}");
+        assert!(
+            (x - caret.x).abs() < 2.0,
+            "popup left {x} caret {}",
+            caret.x
+        );
+        assert!(
+            (y - (caret.y + caret.height + 4.0)).abs() < 2.0,
+            "popup top {y} caret bottom {}",
+            caret.y + caret.height
+        );
+    }
+
+    fn table_button(glyph: char) -> NodeId {
+        let icon_node = find_text_node(&glyph.to_string()).expect("table control icon drawn");
+        with_doc(|document| {
+            let icon = document.nodes[icon_node].parent.expect("icon wrapper");
+            document.nodes[icon].parent.expect("icon button")
+        })
+    }
+
+    fn click_table_control(ui: &mut Ui, glyph: char) {
+        let button = table_button(glyph);
+        click_node(ui, button);
+    }
+
+    fn logical_rect(node: NodeId) -> (f32, f32, f32, f32) {
+        with_doc(|document| {
+            let rect = document.window_rect(node).expect("node laid out");
+            (
+                document.scale.to_logical(rect.x as f32),
+                document.scale.to_logical(rect.y as f32),
+                document.scale.to_logical(rect.width as f32),
+                document.scale.to_logical(rect.height as f32),
+            )
+        })
+    }
+
+    fn table_viewport_from(cell: NodeId) -> NodeId {
+        with_doc(|document| {
+            let mut id = cell;
+            loop {
+                let node = &document.nodes[id];
+                if node.computed.overflow_x == Overflow::Scroll {
+                    return id;
+                }
+                id = node.parent.expect("table viewport is an ancestor");
+            }
+        })
+    }
+
+    #[test]
+    fn table_cells_wrap_allocate_column_widths_and_scroll_horizontally() {
+        let body = "| 名前 | 説明 | 期日 | 担当 | 状態 | メモ |\n\
+| --- | --- | --- | --- | --- | --- |\n\
+| 通信費の見直し | 現在の契約と乗り換え先を並べ、違約金の有無と切り替え時期を確認する **強調** [[Alpha]] | 2027-01-15 | 佐藤 | 進行中 | 毎月見直す |\n\
+| 保険の更新 | 火災保険と自動車保険の補償範囲を前年と比較する。 | 2027-02-01 | 鈴木 | 待機 | 更新月に確認 |\n";
+        let source = FakeSource::new(&[("p1", "One", body), ("a", "Alpha", "alpha")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let cells: Vec<NodeId> = buffer
+            .cells
+            .borrow()
+            .iter()
+            .map(|cell| cell.get().expect("cell mounted"))
+            .collect();
+        assert_eq!(cells.len(), 18, "3 rows x 6 columns");
+
+        let widths: Vec<f32> = cells[..6]
+            .iter()
+            .map(|&cell| logical_rect(cell).2)
+            .collect();
+        let total: f32 = widths.iter().sum();
+        assert!(total > 800.0, "wide table keeps natural widths: {widths:?}");
+        assert!(
+            widths[1] > widths[0] && widths[1] >= 300.0,
+            "the long description column gets the widest share: {widths:?}"
+        );
+
+        // The description cell wraps onto multiple lines.
+        let description = cells.get(7).copied().expect("description cell");
+        let (_, _, _, height) = logical_rect(description);
+        let (_, _, _, single_height) = logical_rect(cells[6]);
+        assert!(
+            height > single_height + 10.0,
+            "wrapped cell grows: {height} vs single row {single_height}"
+        );
+
+        // Inline decoration is rendered on the non-editing cell overlay.
+        let rich = with_doc(|document| {
+            let mut stack = vec![document.root.expect("root")];
+            let mut found = false;
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && text.text.contains("強調")
+                    && let Some(rich) = &text.rich
+                {
+                    found = rich
+                        .spans
+                        .iter()
+                        .any(|span| span.style.font_weight.is_some());
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            found
+        });
+        assert!(rich, "bold inline decoration is painted in the cell");
+
+        // The viewport clips at the 800px column and shows an 8px scrollbar.
+        let viewport = table_viewport_from(cells[0]);
+        let (vx, _, vw, _) = logical_rect(viewport);
+        assert!((vw - 800.0).abs() < 1.5, "viewport width {vw}");
+        assert!(vx > 0.0);
+        assert!(
+            with_doc(|document| {
+                let mut stack = vec![document.root.expect("root")];
+                while let Some(id) = stack.pop() {
+                    let node = &document.nodes[id];
+                    if node.computed.background == HAIRLINE
+                        && node.abs.height > 0
+                        && let Some(rect) = document.window_rect(id)
+                    {
+                        let height = document.scale.to_logical(rect.height as f32);
+                        let width = document.scale.to_logical(rect.width as f32);
+                        if (height - 8.0).abs() < 0.8
+                            && (width - 800.0).abs() < 1.5
+                            && node.children.iter().any(|&child| {
+                                document.nodes[child].computed.background == CONTROL_BORDER
+                            })
+                        {
+                            return true;
+                        }
+                    }
+                    stack.extend(node.children.iter().copied());
+                }
+                false
+            }),
+            "horizontal scrollbar track and thumb are drawn under the table"
+        );
+
+        // Focusing the rightmost cell scrolls it into view.
+        buffer.cells.borrow()[5].focus();
+        ui.update();
+        ui.update();
+        let scrolled = with_doc(|document| document.nodes[viewport].scroll.x);
+        assert!(scrolled > 0, "focusing the right cell scrolls horizontally");
+        let (cx, _, cw, _) = logical_rect(cells[5]);
+        let vp_scroll = with_doc(|document| {
+            document
+                .scale
+                .to_logical(document.nodes[viewport].scroll.x as f32)
+        });
+        assert!(
+            cx - vp_scroll + cw <= vx + vw + 2.0,
+            "the focused cell is visible after scrolling"
+        );
+    }
+
+    #[test]
+    fn table_toolbar_tooltips_disable_and_row_column_edits_undo() {
+        let body = "| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
+        let source = FakeSource::new(&[("p1", "One", body)]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let cell = buffer.cells.borrow()[2].get().expect("row 1 col 0");
+        click_node(&mut ui, cell);
+        assert!(with_doc(|document| document.nodes[cell]
+            .computed
+            .outline_width
+            > 0.0));
+
+        // Every icon button has a single-line tooltip on hover.
+        for (glyph, label) in [
+            (icons::ROW_ADD.ch, "行を追加"),
+            (icons::ROW_DELETE.ch, "行を削除"),
+            (icons::COLUMN_ADD.ch, "列を追加"),
+            (icons::COLUMN_DELETE.ch, "列を削除"),
+            (icons::SOURCE.ch, "Markdown ソース"),
+        ] {
+            let button = table_button(glyph);
+            hover_node(&mut ui, button);
+            let tip = find_text_node(label).unwrap_or_else(|| panic!("tooltip {label}"));
+            with_doc(|document| {
+                assert_eq!(
+                    document.nodes[tip].computed.white_space,
+                    WhiteSpace::Pre,
+                    "{label} tooltip stays on one line"
+                );
+            });
+        }
+
+        // Add a row below the active data row and focus the new cell.
+        click_table_control(&mut ui, icons::ROW_ADD.ch);
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n|  |  |\n| 3 | 4 |\n"
+        );
+        assert_eq!(
+            focused_node(),
+            buffer.cells.borrow()[4].get(),
+            "focus moves to the inserted row's same column"
+        );
+
+        // Undo via the focused cell delegates to the body editor history.
+        shortcut(&mut ui, "z");
+        assert_eq!(buffer.text.get_untracked(), body);
+
+        // Add then delete a column.
+        let cell = buffer.cells.borrow()[2].get().expect("row 1 col 0");
+        click_node(&mut ui, cell);
+        click_table_control(&mut ui, icons::COLUMN_ADD.ch);
+        let after_add = buffer.text.get_untracked();
+        assert!(after_add.contains("| A |  | B |"), "{after_add}");
+        click_table_control(&mut ui, icons::COLUMN_DELETE.ch);
+        // The inserted column keeps focus, so deleting removes that column again.
+        assert_eq!(buffer.text.get_untracked(), body);
+        shortcut(&mut ui, "z");
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "| A |  | B |\n| --- | --- | --- |\n| 1 |  | 2 |\n| 3 |  | 4 |\n"
+        );
+        shortcut(&mut ui, "z");
+        assert_eq!(buffer.text.get_untracked(), body);
+
+        // Delete a data row; deleting the last data row leaves header only.
+        let cell = buffer.cells.borrow()[2].get().expect("row 1 col 0");
+        click_node(&mut ui, cell);
+        click_table_control(&mut ui, icons::ROW_DELETE.ch);
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "| A | B |\n| --- | --- |\n| 3 | 4 |\n"
+        );
+        let remaining = buffer.cells.borrow()[2].get().expect("last data row");
+        click_node(&mut ui, remaining);
+        let delete_button = table_button(icons::ROW_DELETE.ch);
+        assert!(
+            with_doc(|document| document.nodes[delete_button].computed.opacity) > 0.9,
+            "a data row delete stays enabled even when it is the last data row"
+        );
+        click_table_control(&mut ui, icons::ROW_DELETE.ch);
+        assert_eq!(buffer.text.get_untracked(), "| A | B |\n| --- | --- |\n");
+        assert_eq!(
+            focused_node(),
+            buffer.cells.borrow()[0].get(),
+            "header-only table focuses the previous row (the header)"
+        );
+
+        // Header row delete is disabled.
+        let header = buffer.cells.borrow()[0].get().expect("header");
+        click_node(&mut ui, header);
+        let delete_button = table_button(icons::ROW_DELETE.ch);
+        let opacity = with_doc(|document| document.nodes[delete_button].computed.opacity);
+        assert!(opacity <= 0.46, "header row delete is disabled: {opacity}");
+        click_table_control(&mut ui, icons::ROW_DELETE.ch);
+        assert_eq!(buffer.text.get_untracked(), "| A | B |\n| --- | --- |\n");
+    }
+
+    #[test]
+    fn table_single_column_delete_is_disabled_and_tab_at_last_cell_adds_row() {
+        let body = "| A | B |\n| --- | --- |\n| 1 | 2 |\n";
+        let source = FakeSource::new(&[("p1", "One", body)]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let last = buffer.cells.borrow()[3].get().expect("last cell");
+        click_node(&mut ui, last);
+        type_text(&mut ui, "注");
+        press_named(&mut ui, NamedKey::Tab, Modifiers::default());
+        assert!(
+            buffer.text.get_untracked().contains("| 1 | 2注 |"),
+            "{}",
+            buffer.text.get_untracked()
+        );
+        assert_eq!(buffer.text.get_untracked().lines().count(), 4);
+        assert_eq!(
+            focused_node(),
+            buffer.cells.borrow()[4].get(),
+            "the new row's first cell takes focus"
+        );
+        // One undo reverts both the cell edit and the appended row.
+        shortcut(&mut ui, "z");
+        assert_eq!(buffer.text.get_untracked(), body);
+
+        // Shift+Tab moves back from a cell; the sole column cannot be deleted.
+        buffer.text.set("| A |\n| --- |\n| 1 |\n| 2 |\n".to_owned());
+        state.on_buffer_change("p1", &buffer.text.get_untracked());
+        ui.update();
+        let single = buffer.cells.borrow()[1].get().expect("single column cell");
+        click_node(&mut ui, single);
+        let delete_column = table_button(icons::COLUMN_DELETE.ch);
+        let opacity = with_doc(|document| document.nodes[delete_column].computed.opacity);
+        assert!(opacity <= 0.46, "single column delete disabled: {opacity}");
+        click_table_control(&mut ui, icons::COLUMN_DELETE.ch);
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "| A |\n| --- |\n| 1 |\n| 2 |\n"
+        );
+        let last = buffer.cells.borrow()[2].get().expect("last row");
+        click_node(&mut ui, last);
+        press_named(&mut ui, NamedKey::Tab, Modifiers::default());
+        let after_tab = buffer.text.get_untracked();
+        assert_eq!(after_tab.lines().count(), 5, "{after_tab}");
+        assert_eq!(
+            focused_node(),
+            buffer.cells.borrow()[3].get(),
+            "new row first cell after Tab from last cell"
+        );
+    }
+
+    #[test]
+    fn table_source_toggle_shows_monospace_source_disables_controls_and_applies_edits() {
+        let body = "| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
+        let source = FakeSource::new(&[("p1", "One", body)]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let cell = buffer.cells.borrow()[2].get().expect("data cell");
+        click_node(&mut ui, cell);
+        click_table_control(&mut ui, icons::SOURCE.ch);
+        ui.update();
+
+        // Source editor is a monospace editor on the code background.
+        let (_, mono_family) = crate::fonts();
+        let (source_editor, panel_bg, font) = with_doc(|document| {
+            let mut stack = vec![document.root.expect("root")];
+            let mut editor = None;
+            let mut bg = None;
+            let mut font = None;
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Editor(editor_data) = &document.nodes[id].kind
+                    && editor_data.text.contains("| A | B |")
+                    && document.nodes[id].computed.font_family.0.to_string() == mono_family.as_str()
+                {
+                    editor = Some(id);
+                    let mut ancestor = document.nodes[id].parent;
+                    while let Some(a) = ancestor {
+                        if document.nodes[a].computed.background == CODE_BG {
+                            bg = Some(document.nodes[a].computed.background);
+                            break;
+                        }
+                        ancestor = document.nodes[a].parent;
+                    }
+                    font = Some(document.nodes[id].computed.font_family.0.to_string());
+                    break;
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            (editor, bg, font)
+        });
+        assert!(source_editor.is_some(), "markdown source editor is mounted");
+        assert_eq!(panel_bg, Some(CODE_BG));
+        let (_, mono) = crate::fonts();
+        assert_eq!(font.as_deref(), Some(mono.as_str()));
+
+        // Source button is active; row/column buttons are disabled.
+        let source_button = table_button(icons::SOURCE.ch);
+        with_doc(|document| {
+            assert_eq!(
+                document.nodes[source_button].computed.background,
+                ACCENT_QUIET
+            );
+            assert_eq!(document.nodes[source_button].computed.border_color, ACCENT);
+        });
+        for glyph in [
+            icons::ROW_ADD.ch,
+            icons::ROW_DELETE.ch,
+            icons::COLUMN_ADD.ch,
+            icons::COLUMN_DELETE.ch,
+        ] {
+            let button = table_button(glyph);
+            let opacity = with_doc(|document| document.nodes[button].computed.opacity);
+            assert!(opacity <= 0.46, "source mode disables {glyph}: {opacity}");
+        }
+        // Pressing a disabled control neither edits the source nor keeps focus
+        // away from the source editor.
+        click_table_control(&mut ui, icons::ROW_ADD.ch);
+        assert_eq!(focused_node(), source_editor);
+        assert!(buffer.text.get_untracked().contains("| 3 | 4 |"));
+
+        // Edit the markdown source directly, then toggle off to re-render.
+        shortcut(&mut ui, "a");
+        type_text(&mut ui, "| A | B |");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        type_text(&mut ui, "| --- | --- |");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        type_text(&mut ui, "| X | Y |");
+        click_table_control(&mut ui, icons::SOURCE.ch);
+        ui.update();
+        let after = buffer.text.get_untracked();
+        assert!(after.contains("| X | Y |"), "{after}");
+        assert!(!after.contains("| 3 | 4 |"), "{after}");
+        assert!(
+            buffer.cells.borrow().len() >= 4,
+            "table cells are rendered again after source mode"
+        );
+        // Focus leaves the table with source OFF, so the toolbar hides until a
+        // cell is focused again; then the source toggle is inactive.
+        assert!(find_text_node(&icons::SOURCE.ch.to_string()).is_none());
+        let cell = buffer.cells.borrow()[0].get().expect("table cell");
+        click_node(&mut ui, cell);
+        let source_button_inactive = table_button(icons::SOURCE.ch);
+        with_doc(|document| {
+            assert_eq!(
+                document.nodes[source_button_inactive].computed.background,
+                Color::TRANSPARENT
+            );
+        });
+    }
+
+    #[test]
+    fn link_completion_embed_ctrl_n_p_tab_and_click_create() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "start"),
+            ("p2", "Alpha", "alpha body"),
+            ("p3", "Alpine", "alpine body"),
+            ("p4", "Beta", "beta body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        focus_body_end(&mut ui, &state, "p1");
+        type_text(&mut ui, "![[Al");
+        assert_eq!(buffer.text.get_untracked(), "start![[Al]]");
+        assert_eq!(state.completion.open.get_untracked().unwrap().selected, 0);
+        let tabs_before = state.tabs.get_untracked().len();
+        shortcut(&mut ui, "n");
+        assert_eq!(state.completion.open.get_untracked().unwrap().selected, 1);
+        assert_eq!(state.tabs.get_untracked().len(), tabs_before);
+        shortcut(&mut ui, "p");
+        assert_eq!(state.completion.open.get_untracked().unwrap().selected, 0);
+        press_named(&mut ui, NamedKey::Tab, Modifiers::default());
+        assert_eq!(buffer.text.get_untracked(), "start![[Alpha]]");
+        assert!(state.completion.open.get_untracked().is_none());
+        shortcut(&mut ui, "z");
+        assert_eq!(buffer.text.get_untracked(), "start![[Al]]");
+
+        // Click the create row instead of pressing Enter.
+        buffer.text.set("start![[".to_owned());
+        buffer.editor.select("start![[".len(), "start![[".len());
+        ui.update();
+        type_text(&mut ui, "BrandNew");
+        assert!(visible_text().contains("』を作成"), "{}", visible_text());
+        let create_label = with_doc(|document| {
+            let mut stack = vec![document.root.expect("root")];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && text.text.contains("を作成")
+                {
+                    return Some(id);
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            None
+        })
+        .expect("create row label");
+        click_node(&mut ui, create_label);
+        assert_eq!(buffer.text.get_untracked(), "start![[BrandNew]]");
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+    }
+
+    #[test]
+    fn table_toolbar_button_after_typing_keeps_the_draft_and_undoes_together() {
+        let body = "| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
+        let source = FakeSource::new(&[("p1", "One", body)]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let cell = buffer.cells.borrow()[2].get().expect("cell");
+        click_node(&mut ui, cell);
+        type_text(&mut ui, "改");
+        click_table_control(&mut ui, icons::ROW_ADD.ch);
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "| A | B |\n| --- | --- |\n| 1改 | 2 |\n|  |  |\n| 3 | 4 |\n"
+        );
+        shortcut(&mut ui, "z");
+        assert_eq!(buffer.text.get_untracked(), body);
+    }
+
+    fn settings_workspace_attributes(source: &FakeSource) -> Option<(String, Vec<Attribute>)> {
+        let workspaces = source.workspaces.borrow();
+        workspaces
+            .values()
+            .find(|workspace| {
+                workspace
+                    .page
+                    .kinds
+                    .iter()
+                    .any(|kind| kind == "folio-settings")
+                    || workspace.page.title == "設定"
+            })
+            .map(|workspace| (workspace.page.id.clone(), workspace.page.attributes.clone()))
+    }
+
+    fn click_text_inside(ui: &mut Ui, root: NodeId, label: &str) {
+        let candidates = with_doc(|document| {
+            let mut out = Vec::new();
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && text.text == label
+                {
+                    out.push(id);
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            out
+        });
+        assert!(!candidates.is_empty(), "no text {label:?} under overlay");
+        // Prefer the smallest clickable region (a 30px menu row over a 32px
+        // select field) when the same label appears more than once.
+        let mut best: Option<(NodeId, i64)> = None;
+        for text in candidates {
+            let clickable = with_doc(|document| {
+                let mut at = text;
+                while let Some(parent) = document.nodes[at].parent {
+                    if document.nodes[parent].listeners.click.is_some() {
+                        let rect = document.window_rect(parent).unwrap_or_default();
+                        return Some((text, rect.height as i64));
+                    }
+                    at = parent;
+                }
+                None
+            });
+            if let Some((text, height)) = clickable
+                && best.is_none_or(|(_, best_height)| height < best_height)
+            {
+                best = Some((text, height));
+            }
+        }
+        let (target, _) = best.unwrap_or_else(|| panic!("no clickable {label:?}"));
+        click_node(ui, target);
+        ui.update();
+    }
+
+    fn seed_template(
+        source: &FakeSource,
+        id: &str,
+        title: &str,
+        body: &str,
+        attributes: &[(&str, &str, &str)],
+    ) {
+        source.seed_page(id, title, body, &["wiki", "template"], attributes);
+    }
+
+    #[test]
+    fn settings_modal_edits_templates_saves_immediately_and_applies_to_creation() {
+        let source = FakeSource::new(&[]);
+        seed_template(
+            &source,
+            "tpl-daily",
+            "Daily Tpl",
+            "---\nuser.status: active\n---\n# {today}\n\ndaily {title}\n",
+            &[("user", "status", "active")],
+        );
+        seed_template(
+            &source,
+            "tpl-page",
+            "New Tpl",
+            "---\nuser.status: draft\n---\n# {title}\n\nnew body\n",
+            &[],
+        );
+        source.seed_page("p1", "One", "body", &["wiki"], &[]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
+        ui.update();
+        assert!(state.settings.open.get_untracked(), "Ctrl+, opens settings");
+        assert_eq!(focused_node(), state.settings.overlay.get());
+        let text = visible_text();
+        for expected in [
+            "設定",
+            "テンプレート",
+            "デイリー",
+            "新規ページ",
+            "ホーム",
+            "既定の並び順",
+            "更新の新しい順",
+            "よく開く順",
+            "リンクが多い順",
+            "孤立ページ",
+            "なし",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}: {text}");
+        }
+        assert!(!text.contains("保存"), "settings save immediately: {text}");
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(!state.settings.open.get_untracked());
+        assert_eq!(focused_node(), buffer_of(&state, "p1").host.get());
+
+        // Open from the palette command.
+        shortcut(&mut ui, "k");
+        state.set_palette_query("設定");
+        ui.update();
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert!(!state.palette_open.get_untracked());
+        assert!(state.settings.open.get_untracked());
+        assert_eq!(focused_node(), state.settings.overlay.get());
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+
+        // Select the daily template: the first save creates the settings Content.
+        let daily_select = state.settings.daily_select.get().expect("daily select");
+        click_node(&mut ui, daily_select);
+        ui.update();
+        assert!(state.settings.picker.get_untracked().is_some());
+        let overlay = state.settings.overlay.get().expect("settings overlay");
+        click_text_inside(&mut ui, overlay, "Daily Tpl");
+        assert!(state.settings.picker.get_untracked().is_none());
+        let (_, attrs) = settings_workspace_attributes(&source).expect("settings content");
+        assert_eq!(
+            attribute_string(&attrs, "user", "daily-template").as_deref(),
+            Some("tpl-daily")
+        );
+        assert!(state.settings.open.get_untracked());
+        assert_eq!(state.settings.error.get_untracked(), None);
+
+        // Select the new-page template.
+        let new_page_select = state
+            .settings
+            .new_page_select
+            .get()
+            .expect("new page select");
+        click_node(&mut ui, new_page_select);
+        ui.update();
+        let overlay = state.settings.overlay.get().expect("settings overlay");
+        click_text_inside(&mut ui, overlay, "New Tpl");
+        let (settings_id, attrs) =
+            settings_workspace_attributes(&source).expect("settings content");
+        assert_eq!(
+            attribute_string(&attrs, "user", "new-page-template").as_deref(),
+            Some("tpl-page")
+        );
+        assert!(source.summaries.borrow().iter().any(|summary| {
+            summary.id == settings_id && summary.kinds.iter().any(|kind| kind == "folio-settings")
+        }));
+
+        // Choosing a home sort saves user.home-sort and takes effect at once.
+        click_text_inside(&mut ui, overlay, "孤立ページ");
+        let (_, attrs) = settings_workspace_attributes(&source).expect("settings content");
+        assert_eq!(
+            attribute_string(&attrs, "user", "home-sort").as_deref(),
+            Some("orphan")
+        );
+        assert_eq!(state.settings.error.get_untracked(), None);
+
+        // Close and verify the new-page template is used immediately.
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(!state.settings.open.get_untracked());
+        shortcut(&mut ui, "n");
+        ui.update();
+        let active = state.active_id_untracked().expect("new page");
+        let created = source
+            .workspaces
+            .borrow()
+            .get(&active)
+            .expect("new page workspace")
+            .page
+            .clone();
+        assert_eq!(created.body, "# 無題のページ\n\nnew body\n");
+        assert!(created.attributes.iter().any(|attribute| {
+            attribute.namespace == "user"
+                && attribute.key == "status"
+                && attribute.value == json!("draft")
+        }));
+
+        // Daily creation uses the saved daily template.
+        let today = iso_date(state.today.get_untracked());
+        shortcut(&mut ui, "d");
+        ui.update();
+        let daily_active = state.active_id_untracked().expect("daily page");
+        let daily = source
+            .workspaces
+            .borrow()
+            .get(&daily_active)
+            .expect("daily workspace")
+            .page
+            .clone();
+        assert_eq!(daily.body, format!("# {today}\n\ndaily {today}\n"));
+        assert!(daily.attributes.iter().any(|attribute| {
+            attribute.namespace == "wiki"
+                && attribute.key == "template"
+                && attribute.value == json!("tpl-daily")
+        }));
+        assert!(daily.attributes.iter().any(|attribute| {
+            attribute.namespace == "user"
+                && attribute.key == "status"
+                && attribute.value == json!("active")
+        }));
+    }
+
+    #[test]
+    fn settings_none_removes_attributes_preserves_other_namespaces_and_reports_failure() {
+        let source = FakeSource::new(&[]);
+        seed_template(&source, "tpl-daily", "Daily Tpl", "{title}", &[]);
+        source.seed_page(
+            "set1",
+            "設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[
+                ("wiki", "keep", "yes"),
+                ("user", "daily-template", "tpl-daily"),
+                ("user", "home-sort", "updated"),
+            ],
+        );
+        source.seed_page("p1", "One", "body", &["wiki"], &[]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
+        ui.update();
+        assert!(state.settings.open.get_untracked());
+        assert_eq!(
+            state.settings_value("daily-template").as_deref(),
+            Some("tpl-daily")
+        );
+        assert_eq!(
+            state.settings_value("home-sort").as_deref(),
+            Some("updated")
+        );
+
+        let daily_select = state.settings.daily_select.get().expect("daily select");
+        click_node(&mut ui, daily_select);
+        ui.update();
+        let overlay = state.settings.overlay.get().expect("overlay");
+        click_text_inside(&mut ui, overlay, "なし");
+        let (_, attrs) = settings_workspace_attributes(&source).expect("settings");
+        assert_eq!(attribute_string(&attrs, "user", "daily-template"), None);
+        assert_eq!(
+            attribute_string(&attrs, "user", "home-sort").as_deref(),
+            Some("updated")
+        );
+        assert_eq!(
+            attribute_string(&attrs, "wiki", "keep").as_deref(),
+            Some("yes")
+        );
+
+        // Failure keeps the modal open, leaves the stored attributes untouched,
+        // and shows the error inside the modal.
+        source.fail_save.set(true);
+        click_text_inside(&mut ui, overlay, "リンクが多い順");
+        assert_eq!(
+            state.settings.error.get_untracked().as_deref(),
+            Some("保存できません")
+        );
+        assert!(visible_text().contains("保存できません"));
+        let (_, attrs) = settings_workspace_attributes(&source).expect("settings");
+        assert_eq!(
+            attribute_string(&attrs, "user", "home-sort").as_deref(),
+            Some("updated")
+        );
+        assert!(state.settings.open.get_untracked());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        source.fail_save.set(false);
+    }
+
+    fn property_attributes(source: &FakeSource, id: &str) -> Vec<Attribute> {
+        source
+            .workspaces
+            .borrow()
+            .get(id)
+            .expect("workspace")
+            .page
+            .attributes
+            .clone()
+    }
+
+    fn find_delete_button_for(root: NodeId, key: &str) -> NodeId {
+        with_doc(|document| {
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && text.text == key
+                {
+                    let row = document.nodes[id].parent.expect("row");
+                    let mut descendants = vec![row];
+                    let mut clickable = Vec::new();
+                    while let Some(desc) = descendants.pop() {
+                        if document.nodes[desc].listeners.click.is_some() {
+                            clickable.push(desc);
+                        }
+                        descendants.extend(document.nodes[desc].children.iter().copied());
+                    }
+                    clickable.sort_by_key(|id| std::cmp::Reverse(document.nodes[*id].rect.x));
+                    if let Some(&button) = clickable.first() {
+                        return button;
+                    }
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            panic!("no delete button for {key}");
+        })
+    }
+
+    #[test]
+    fn inspector_edits_adds_deletes_user_properties_and_shows_errors() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let seeded = vec![
+            Attribute {
+                namespace: "user".to_owned(),
+                key: "status".to_owned(),
+                value: json!("進行中"),
+                ..Default::default()
+            },
+            Attribute {
+                namespace: "user".to_owned(),
+                key: "due".to_owned(),
+                value: json!("12/20"),
+                ..Default::default()
+            },
+            Attribute {
+                namespace: "wiki".to_owned(),
+                key: "period".to_owned(),
+                value: json!("daily"),
+                ..Default::default()
+            },
+            Attribute {
+                namespace: "other".to_owned(),
+                key: "hidden".to_owned(),
+                value: json!("nope"),
+                ..Default::default()
+            },
+        ];
+        {
+            let mut summaries = source.summaries.borrow_mut();
+            summaries[0].attributes = seeded.clone();
+            let mut workspaces = source.workspaces.borrow_mut();
+            let workspace = workspaces.get_mut("p1").expect("p1");
+            workspace.page.attributes = seeded.clone();
+            workspace.info.attributes = seeded;
+        }
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "i");
+        ui.update();
+        let text = visible_text();
+        for expected in ["status", "進行中", "due", "12/20", "プロパティ", "追加"] {
+            assert!(text.contains(expected), "missing {expected:?}: {text}");
+        }
+        assert!(!text.contains("period"));
+        assert!(!text.contains("hidden"));
+
+        // Inline edit: Enter saves one attribute and keeps the rest.
+        let value = find_text_node("進行中").expect("status value");
+        click_node(&mut ui, value);
+        ui.update();
+        assert_eq!(
+            state.property_edit_key.get_untracked().as_deref(),
+            Some("status")
+        );
+        assert_eq!(focused_node(), state.property_edit_input.get());
+        shortcut(&mut ui, "a");
+        type_text(&mut ui, "完了");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        let attrs = property_attributes(&source, "p1");
+        assert_eq!(
+            attribute_string(&attrs, "user", "status").as_deref(),
+            Some("完了")
+        );
+        assert_eq!(
+            attribute_string(&attrs, "wiki", "period").as_deref(),
+            Some("daily")
+        );
+        assert_eq!(
+            attribute_string(&attrs, "other", "hidden").as_deref(),
+            Some("nope")
+        );
+        assert_eq!(state.property_edit_key.get_untracked(), None);
+        let buffer = buffer_of(&state, "p1");
+        assert_eq!(
+            attribute_string(&buffer.info.get_untracked().attributes, "user", "status").as_deref(),
+            Some("完了")
+        );
+        assert!(
+            source.summaries.borrow()[0]
+                .attributes
+                .iter()
+                .any(|attribute| {
+                    attribute.namespace == "user"
+                        && attribute.key == "status"
+                        && attribute.value == json!("完了")
+                })
+        );
+
+        // Escape cancels an inline edit without saving.
+        let due = find_text_node("12/20").expect("due value");
+        click_node(&mut ui, due);
+        ui.update();
+        type_text(&mut ui, "XX");
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert_eq!(state.property_edit_key.get_untracked(), None);
+        let attrs = property_attributes(&source, "p1");
+        assert_eq!(
+            attribute_string(&attrs, "user", "due").as_deref(),
+            Some("12/20")
+        );
+        assert!(state.info_open.get_untracked());
+
+        // Add form normalizes a leading user. and an Enter in the value saves.
+        let key_input = state.property_new_key_input.get().expect("key input");
+        click_node(&mut ui, key_input);
+        type_text(&mut ui, " user.new_key ");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(focused_node(), state.property_new_value_input.get());
+        type_text(&mut ui, "値");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        let attrs = property_attributes(&source, "p1");
+        assert_eq!(
+            attribute_string(&attrs, "user", "new_key").as_deref(),
+            Some("値")
+        );
+        assert_eq!(state.property_new_key.get_untracked(), "");
+        assert_eq!(state.property_new_value.get_untracked(), "");
+        assert_eq!(focused_node(), state.property_new_key_input.get());
+
+        // An empty name is rejected (the button is dimmed and does nothing).
+        click_node(
+            &mut ui,
+            state.property_new_key_input.get().expect("key input"),
+        );
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        type_text(&mut ui, "値2");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert_eq!(property_attributes(&source, "p1"), attrs);
+
+        // Delete a row's property.
+        let overlay = state.info_overlay.get().expect("info overlay");
+        let delete_button = find_delete_button_for(overlay, "status");
+        click_node(&mut ui, delete_button);
+        ui.update();
+        let attrs = property_attributes(&source, "p1");
+        assert_eq!(attribute_string(&attrs, "user", "status"), None);
+        assert_eq!(
+            attribute_string(&attrs, "user", "due").as_deref(),
+            Some("12/20")
+        );
+        assert!(state.info_open.get_untracked());
+
+        // A save failure shows a short error inside the inspector and keeps
+        // the previous attributes.
+        source.fail_save.set(true);
+        let due = find_text_node("12/20").expect("due value");
+        click_node(&mut ui, due);
+        ui.update();
+        type_text(&mut ui, "!");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert_eq!(
+            state.property_error.get_untracked().as_deref(),
+            Some("保存できません")
+        );
+        assert!(visible_text().contains("保存できません"));
+        assert_eq!(
+            attribute_string(&property_attributes(&source, "p1"), "user", "due").as_deref(),
+            Some("12/20")
+        );
+        assert!(state.info_open.get_untracked());
+        source.fail_save.set(false);
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert_eq!(state.property_edit_key.get_untracked(), None);
+        assert!(
+            state.info_open.get_untracked(),
+            "Escape first cancels the inline edit"
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(!state.info_open.get_untracked());
+    }
+
+    #[test]
+    fn home_cards_render_scrapbox_bullets_and_resolved_links_from_server_excerpt() {
+        let source = FakeSource::new(&[
+            ("a", "Alpha", "alpha body"),
+            (
+                "p1",
+                "Notes",
+                "- 親\n  - 子\n- [[id:a|表示名]]\n通常の段落\n- [[Alpha]]",
+            ),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "t");
+        ui.update();
+        let text = visible_text();
+        assert!(text.contains("親") && text.contains("子") && text.contains("表示名"));
+        assert!(text.contains("Alpha"));
+        assert!(text.contains("通常の段落"));
+        assert!(!text.contains("id:a"));
+
+        // Nested bullet rows are indented ~9px per depth; plain lines have no
+        // bullet column.
+        let bullet_x = |label: &str| {
+            let label_node = find_text_node(label).expect(label);
+            let bullet = with_doc(|document| {
+                let mut stack = vec![document.root.expect("root")];
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(text) = &document.nodes[id].kind
+                        && text.text == "•"
+                        && let Some(rect) = document.window_rect(id)
+                        && rect.y <= document.window_rect(label_node).unwrap().y
+                    {
+                        return Some(rect);
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                None
+            });
+            (with_doc(|d| d.window_rect(label_node).unwrap().x), bullet)
+        };
+        let (x_top, _) = bullet_x("親");
+        let (x_child, _) = bullet_x("子");
+        let indent = with_doc(|document| document.scale.to_logical((x_child - x_top) as f32));
+        assert!(
+            (indent - 9.0).abs() < 1.0,
+            "nested indent is ~9px: {indent}"
+        );
+        let plain = find_text_node("通常の段落").expect("plain");
+        let plain_x = with_doc(|d| d.window_rect(plain).unwrap().x);
+        assert!(
+            plain_x < x_top,
+            "plain lines are not indented under the bullet column"
+        );
+    }
+
+    #[test]
+    fn settings_home_sort_default_is_read_when_home_opens() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body"), ("p2", "Beta", "body")]);
+        source.seed_page(
+            "set1",
+            "設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[("user", "home-sort", "linked")],
+        );
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        // Make p1 linked and p2 otherwise, with the default updated order
+        // preferring p2 if timestamps tie? Both tie; linked sort must pull p1
+        // ahead via link_count.
+        {
+            let p2 = source
+                .workspaces
+                .borrow()
+                .get("p2")
+                .expect("p2")
+                .page
+                .clone();
+            let mut workspaces = source.workspaces.borrow_mut();
+            workspaces
+                .get_mut("p1")
+                .expect("p1")
+                .links
+                .outgoing
+                .push(Summary::from(&p2));
+        }
+        // Update the cached summaries' counts as the server's list would.
+        {
+            let mut summaries = source.summaries.borrow_mut();
+            for summary in summaries.iter_mut() {
+                if summary.id == "p1" {
+                    summary.outgoing_count = Some(1);
+                } else {
+                    summary.outgoing_count = Some(0);
+                }
+            }
+        }
+        state.summaries.set(source.summaries.borrow().clone());
+        ui.update();
+        shortcut(&mut ui, "t");
+        ui.update();
+        assert_eq!(state.home_sort.get_untracked(), HomeSort::Linked);
+        let text = visible_text();
+        assert_eq!(order_of(&text, &["Alpha", "Beta"]), vec!["Alpha", "Beta"]);
+
+        // Saving a new default while the home tab is open takes effect at once.
+        shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
+        ui.update();
+        let overlay = state.settings.overlay.get().expect("settings overlay");
+        click_text_inside(&mut ui, overlay, "孤立ページ");
+        assert_eq!(state.home_sort.get_untracked(), HomeSort::Orphan);
+        let (_, attrs) = settings_workspace_attributes(&source).expect("settings");
+        assert_eq!(
+            attribute_string(&attrs, "user", "home-sort").as_deref(),
+            Some("orphan")
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(!state.settings.open.get_untracked());
+        assert_eq!(state.home_sort.get_untracked(), HomeSort::Orphan);
+    }
+
+    #[test]
+    fn settings_template_picker_sorts_limits_scrolls_and_modal_respects_window_height() {
+        let source = FakeSource::new(&[]);
+        for index in (1..=10).rev() {
+            seed_template(
+                &source,
+                &format!("tpl-{index:02}"),
+                &format!("T{index:02}"),
+                "{title}",
+                &[],
+            );
+        }
+        source.seed_page("p1", "One", "body", &["wiki"], &[]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        // Shrink the window so the modal's max-height scrollable body is used.
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 520),
+            scale: Scale(100),
+        });
+        ui.update();
+        shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
+        ui.update();
+        assert!(state.settings.open.get_untracked());
+        let overlay = state.settings.overlay.get().expect("overlay");
+        // The panel is centered horizontally with width 640, top 180.
+        let (panel_id, panel_rect) = with_doc(|document| {
+            let node = document
+                .nodes
+                .get(overlay)
+                .and_then(|overlay| overlay.children.first().copied())
+                .expect("panel");
+            (node, document.window_rect(node).expect("panel laid out"))
+        });
+        let (panel_width, panel_height, panel_top) = with_doc(|document| {
+            (
+                document.scale.to_logical(panel_rect.width as f32),
+                document.scale.to_logical(panel_rect.height as f32),
+                document.scale.to_logical(panel_rect.y as f32),
+            )
+        });
+        assert!(
+            (panel_width - 640.0).abs() < 1.5,
+            "panel width {panel_width}"
+        );
+        assert!((panel_top - 180.0).abs() < 2.0, "panel top {panel_top}");
+        let window_height = with_doc(|document| {
+            document.scale.to_logical(
+                document
+                    .window_rect(document.root.expect("root"))
+                    .unwrap()
+                    .height as f32,
+            )
+        });
+        assert!(
+            panel_height <= window_height - 180.0 + 2.0,
+            "panel {panel_height} fits available {window_height} - 180"
+        );
+        let body_scrolls = with_doc(|document| {
+            let mut stack = vec![panel_id];
+            while let Some(id) = stack.pop() {
+                if document.nodes[id].computed.overflow_y == Overflow::Scroll {
+                    return true;
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            false
+        });
+        assert!(
+            body_scrolls,
+            "the modal body has a max-height scroll region"
+        );
+
+        let field = state
+            .settings
+            .new_page_select
+            .get()
+            .expect("new page select");
+        let field_rect = with_doc(|document| {
+            let rect = document.window_rect(field).expect("field laid out");
+            (
+                document.scale.to_logical(rect.x as f32),
+                document.scale.to_logical(rect.y as f32),
+                document.scale.to_logical(rect.width as f32),
+                document.scale.to_logical(rect.height as f32),
+            )
+        });
+        click_node(&mut ui, field);
+        ui.update();
+        // Find the picker menu from the first template's text node.
+        let first_text = with_doc(|document| {
+            let mut stack = vec![overlay];
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && text.text == "T01"
+                {
+                    return Some(id);
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            None
+        })
+        .expect("first template option");
+        let (row, items, scroll, menu) = with_doc(|document| {
+            let row = document.nodes[first_text].parent.expect("row");
+            let items = document.nodes[row].parent.expect("items");
+            let scroll = document.nodes[items].parent.expect("scroll");
+            let menu = document.nodes[scroll].parent.expect("menu");
+            (row, items, scroll, menu)
+        });
+        let _ = row;
+        let check_glyph = icons::CHECK.ch.to_string();
+        let option_labels: Vec<String> = with_doc(|document| {
+            let mut labels = Vec::new();
+            for child in document.nodes[items].children.iter().copied() {
+                let mut stack = vec![child];
+                while let Some(id) = stack.pop() {
+                    if let NodeKind::Text(text) = &document.nodes[id].kind
+                        && text.text != check_glyph
+                    {
+                        labels.push(text.text.clone());
+                    }
+                    stack.extend(document.nodes[id].children.iter().rev().copied());
+                }
+            }
+            labels
+        });
+        let mut expected = vec!["なし".to_owned()];
+        expected.extend((1..=10).map(|index| format!("T{index:02}")));
+        assert_eq!(
+            option_labels, expected,
+            "none first, then templates by title"
+        );
+
+        let menu_rect = with_doc(|document| {
+            let rect = document.window_rect(menu).expect("menu laid out");
+            (
+                document.scale.to_logical(rect.x as f32),
+                document.scale.to_logical(rect.y as f32),
+                document.scale.to_logical(rect.width as f32),
+                document.scale.to_logical(rect.height as f32),
+            )
+        });
+        assert!(
+            (menu_rect.2 - 260.0).abs() < 1.5,
+            "menu width {}",
+            menu_rect.2
+        );
+        assert!(
+            (menu_rect.0 - (field_rect.0 + field_rect.2 - 260.0)).abs() < 2.0,
+            "menu right aligns with field: {menu_rect:?} vs {field_rect:?}"
+        );
+        assert!(
+            (menu_rect.1 - (field_rect.1 + field_rect.3 + 4.0)).abs() < 2.0,
+            "menu sits 4px below field: {menu_rect:?} vs {field_rect:?}"
+        );
+        assert!(
+            menu_rect.3 <= 251.0,
+            "menu height stays bounded by eight rows plus padding: {}",
+            menu_rect.3
+        );
+        let scroll_overflow = with_doc(|document| {
+            let (overflow, height) = (
+                document.nodes[scroll].computed.overflow_y,
+                document.scale.to_logical(
+                    document
+                        .window_rect(scroll)
+                        .expect("scroll laid out")
+                        .height as f32,
+                ),
+            );
+            (overflow, height)
+        });
+        assert_eq!(scroll_overflow.0, Overflow::Scroll);
+        assert!(
+            scroll_overflow.1 <= 240.5,
+            "scroll viewport {scroll_overflow:?}"
+        );
+        // Esc closes the picker first and the modal on the next press.
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(state.settings.picker.get_untracked().is_none());
+        assert!(state.settings.open.get_untracked());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(!state.settings.open.get_untracked());
+    }
+
+    #[test]
+    fn inspector_property_blur_saves_and_keeps_the_next_focus_target() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let seeded = vec![Attribute {
+            namespace: "user".to_owned(),
+            key: "note".to_owned(),
+            value: json!("old"),
+            ..Default::default()
+        }];
+        {
+            let mut summaries = source.summaries.borrow_mut();
+            summaries[0].attributes = seeded.clone();
+            let mut workspaces = source.workspaces.borrow_mut();
+            let workspace = workspaces.get_mut("p1").expect("p1");
+            workspace.page.attributes = seeded.clone();
+            workspace.info.attributes = seeded;
+        }
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "i");
+        ui.update();
+        let value = find_text_node("old").expect("value");
+        click_node(&mut ui, value);
+        ui.update();
+        shortcut(&mut ui, "a");
+        type_text(&mut ui, "new");
+        // Clicking the add form's name field blurs the inline editor: the
+        // value saves and focus stays on the field that was clicked.
+        let key_input = state.property_new_key_input.get().expect("key input");
+        click_node(&mut ui, key_input);
+        ui.update();
+        assert_eq!(
+            attribute_string(&property_attributes(&source, "p1"), "user", "note").as_deref(),
+            Some("new")
+        );
+        assert_eq!(focused_node(), Some(key_input));
+        assert!(state.info_open.get_untracked());
+        assert_eq!(state.property_edit_key.get_untracked(), None);
+
+        // A blur to the scrim also commits before the click closes the modal.
+        let key_input = state.property_new_key_input.get().expect("key input");
+        let _ = key_input;
+        let value = find_text_node("new").expect("new value");
+        click_node(&mut ui, value);
+        ui.update();
+        shortcut(&mut ui, "a");
+        type_text(&mut ui, "closed");
+        click_point(&mut ui, PointF::new(4.0, 4.0));
+        ui.update();
+        assert!(!state.info_open.get_untracked());
+        assert_eq!(
+            attribute_string(&property_attributes(&source, "p1"), "user", "note").as_deref(),
+            Some("closed")
         );
     }
 }

@@ -361,6 +361,8 @@ impl Ui {
             }
             // What depends on the size of a node gets it before anything is painted.
             self.report_resized();
+            // A callback from that may ask for focus; apply it before painting.
+            self.apply_pending_focus();
             if !with_doc(|d| Self::needs_update(d)) {
                 break;
             }
@@ -385,7 +387,7 @@ impl Ui {
 
     /// Brings styles, layout and positions up to date. Returns whether anything moved.
     fn update_once(&mut self) -> bool {
-        with_doc(|doc| {
+        let changed = with_doc(|doc| {
             with_text(|ts| {
                 let mut changed = false;
                 if doc.dirty.style {
@@ -459,7 +461,12 @@ impl Ui {
                 crate::visibility::check(doc);
                 changed
             })
-        })
+        });
+        let callbacks = with_doc(|doc| std::mem::take(&mut doc.after_layout));
+        for callback in callbacks {
+            callback();
+        }
+        changed
     }
 
     /// Tells those who wait for it where things scrolled to, in time to react in this frame.

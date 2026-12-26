@@ -197,9 +197,9 @@ fn parse_alignment(cell: &str) -> Option<TableAlignment> {
 /// Apply one structural operation to a table block.
 ///
 /// Row 0 is the header and cannot be deleted or have a row inserted above it.
-/// A table always keeps at least one data row and one column. Returns `None`
-/// when the input is not a table, the cell is out of range, or the operation
-/// would break those bounds.
+/// Deleting may remove the last data row, leaving a header-only table; a table
+/// always keeps at least one column. Returns `None` when the input is not a
+/// table, the cell is out of range, or the operation would break those bounds.
 pub fn edit_table(
     block: &str,
     cell: TableCellPos,
@@ -232,8 +232,7 @@ pub fn edit_table(
             }
         }
         TableOperation::DeleteRow => {
-            let data_rows = table.rows.len().saturating_sub(1);
-            if cell.row == 0 || data_rows <= 1 {
+            if cell.row == 0 {
                 return None;
             }
             table.rows.remove(cell.row);
@@ -789,7 +788,10 @@ mod tests {
         assert_eq!(last.text, "| a |\n| --- |\n| one |");
 
         let single = "| a |\n| --- |\n| one |";
-        assert!(delete_table_row(single, TableCellPos { row: 1, col: 0 }).is_none());
+        let header_only = delete_table_row(single, TableCellPos { row: 1, col: 0 }).unwrap();
+        assert_eq!(focus(&header_only), (0, 0));
+        assert_eq!(header_only.text, "| a |\n| --- |");
+        assert!(delete_table_row(&header_only.text, TableCellPos { row: 0, col: 0 }).is_none());
     }
 
     #[test]

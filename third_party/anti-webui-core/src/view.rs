@@ -1089,6 +1089,11 @@ pub struct BitmapView {
 
 /// Ends the selection of the text of the application, for what has a selection of its own: there is
 /// one selection to be seen.
+/// Runs `f` after the next layout pass, once nodes have their positions.
+pub fn after_layout(f: impl FnOnce() + 'static) {
+    with_doc(|d| d.after_layout.push(Box::new(f)));
+}
+
 pub fn clear_text_selection() {
     with_doc(|d| {
         if d.state.selection.take().is_some() {
@@ -2227,11 +2232,57 @@ impl EditorRef {
             .unwrap_or_default()
     }
 
+    /// The caret's rectangle in window logical pixels, as of the last layout.
+    pub fn caret_logical_rect(&self) -> Option<RectF> {
+        let id = self.0.get_untracked()?;
+        with_doc(|d| {
+            let caret = crate::text::editor::caret_rect(d, id, crate::paint::caret_width(d))?;
+            let (row, _) = d.get(id)?.editor()?.caret_row?;
+            let r = d.rect_to_window(d.get(row)?, caret);
+            Some(RectF::new(
+                d.scale.to_logical(r.x as f32),
+                d.scale.to_logical(r.y as f32),
+                d.scale.to_logical(r.width as f32),
+                d.scale.to_logical(r.height as f32),
+            ))
+        })
+    }
+
     /// Gives it the keyboard focus.
     pub fn focus(&self) {
         if let Some(id) = self.0.get_untracked() {
             with_doc(|d| d.pending_focus = Some(Some(id)));
         }
+    }
+
+    /// Undoes the last edit of this editor, as `Ctrl+Z` does while focused.
+    /// Returns whether anything was undone.
+    pub fn undo(&self) -> bool {
+        let Some(id) = self.0.get_untracked() else {
+            return false;
+        };
+        let out = with_doc(|d| d.get_mut(id).and_then(Node::editor_mut).map(|e| e.undo()));
+        let Some(out) = out else {
+            return false;
+        };
+        let changed = out.changed;
+        crate::text::editor::after_edit(id, out);
+        changed
+    }
+
+    /// Redoes the last undone edit of this editor. Returns whether anything
+    /// was redone.
+    pub fn redo(&self) -> bool {
+        let Some(id) = self.0.get_untracked() else {
+            return false;
+        };
+        let out = with_doc(|d| d.get_mut(id).and_then(Node::editor_mut).map(|e| e.redo()));
+        let Some(out) = out else {
+            return false;
+        };
+        let changed = out.changed;
+        crate::text::editor::after_edit(id, out);
+        changed
     }
 }
 

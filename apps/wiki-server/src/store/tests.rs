@@ -143,6 +143,110 @@ fn updates_title_and_tags() {
 }
 
 #[test]
+fn update_meta_replaces_attributes_wholesale_and_keeps_title() {
+    let mut state = sample_state();
+    let page = state.open("p-test").unwrap();
+    let updated = state
+        .update_meta_with_attributes(
+            "p-test",
+            Some(page.rev),
+            None,
+            None,
+            None,
+            Some(vec![
+                Attribute::new("user", "status", json!("進行中")),
+                Attribute::new("user", "due", json!({"date": "2026-12-31"})),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(updated.title, page.title);
+    assert_eq!(updated.rev, page.rev + 1);
+    assert_eq!(updated.attributes.len(), 2);
+    assert_eq!(updated.attributes[0].namespace, "user");
+    assert_eq!(updated.attributes[0].key, "status");
+    assert_eq!(updated.attributes[1].value, json!({"date": "2026-12-31"}));
+
+    let replaced = state
+        .update_meta_with_attributes(
+            "p-test",
+            None,
+            None,
+            None,
+            None,
+            Some(vec![Attribute::new("user", "status", json!("完了"))]),
+        )
+        .unwrap();
+    assert_eq!(replaced.title, page.title);
+    assert_eq!(replaced.rev, updated.rev + 1);
+    assert_eq!(
+        replaced.attributes,
+        vec![Attribute::new("user", "status", json!("完了"))]
+    );
+    assert_eq!(
+        state.open("p-test").unwrap().attributes,
+        replaced.attributes
+    );
+}
+
+#[test]
+fn update_meta_attributes_obeys_revision_conflict() {
+    let mut state = sample_state();
+    let page = state.open("p-test").unwrap();
+    let error = state
+        .update_meta_with_attributes(
+            "p-test",
+            Some(page.rev.saturating_sub(1)),
+            None,
+            None,
+            None,
+            Some(vec![Attribute::new("user", "status", json!("blocked"))]),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, 409);
+    let conflict = state.conflicts("p-test").unwrap();
+    let fields = conflict["fields"].as_array().unwrap();
+    let attribute_field = fields
+        .iter()
+        .find(|field| field["field"]["type"] == "attributes")
+        .expect("attributes conflict field");
+    assert_eq!(attribute_field["provided"][0]["key"], "status");
+    assert_eq!(attribute_field["current"], json!([]));
+    assert!(state.open("p-test").unwrap().attributes.is_empty());
+}
+
+#[test]
+fn update_meta_attributes_preserves_existing_metadata() {
+    let mut state = sample_state();
+    let page = state.open("p-test").unwrap();
+    let titled = state
+        .update_meta(
+            "p-test",
+            Some(page.rev),
+            Some("Renamed".to_owned()),
+            Some(vec!["tag".to_owned()]),
+            Some(vec!["alias".to_owned()]),
+        )
+        .unwrap();
+    let updated = state
+        .update_meta_with_attributes(
+            "p-test",
+            Some(titled.rev),
+            None,
+            None,
+            None,
+            Some(vec![Attribute::new("user", "status", json!("進行中"))]),
+        )
+        .unwrap();
+    assert_eq!(updated.title, "Renamed");
+    assert_eq!(updated.tags, ["tag"]);
+    assert_eq!(updated.aliases, ["alias"]);
+    assert_eq!(
+        updated.attributes,
+        vec![Attribute::new("user", "status", json!("進行中"))]
+    );
+}
+
+#[test]
 fn auto_convert_saves_page_and_snippets() {
     let mut state = sample_state();
     let page = state.open("p-test").unwrap();

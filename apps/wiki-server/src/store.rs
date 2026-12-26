@@ -1337,6 +1337,21 @@ impl State {
         tags: Option<Vec<String>>,
         aliases: Option<Vec<String>>,
     ) -> RpcResult<Content> {
+        self.update_meta_with_attributes(id, rev, title, tags, aliases, None)
+    }
+
+    /// Update metadata and optionally replace the Content's attributes in one
+    /// revision-checked mutation. `attributes: None` leaves them untouched;
+    /// `Some(empty)` clears every attribute.
+    pub fn update_meta_with_attributes(
+        &mut self,
+        id: &str,
+        rev: Option<u64>,
+        title: Option<String>,
+        tags: Option<Vec<String>>,
+        aliases: Option<Vec<String>>,
+        attributes: Option<Vec<Attribute>>,
+    ) -> RpcResult<Content> {
         self.ensure_writable("update_meta")?;
         let mut content = self.open(id)?;
         if let Some(rev) = rev
@@ -1364,6 +1379,13 @@ impl State {
                         "provided": provided,
                     })
                 }),
+                attributes.as_ref().map(|provided| {
+                    json!({
+                        "field": {"type": "attributes"},
+                        "current": content.attributes,
+                        "provided": provided,
+                    })
+                }),
             ]
             .into_iter()
             .flatten()
@@ -1381,14 +1403,40 @@ impl State {
             self.set_conflict(id, conflict.clone());
             return Err(RpcError::conflict("revision conflict").with_data(conflict));
         }
+        let attributes = match attributes {
+            Some(attributes) => Some(normalized_attributes(attributes)?),
+            None => None,
+        };
         let node_saved = if let Backend::Node(node) = &mut self.backend {
-            Some(node.lock().expect("node lock").update_meta(
-                id,
-                &content.body,
-                title.as_deref(),
-                tags.as_deref(),
-                aliases.as_deref(),
-            )?)
+            let mut node = node.lock().expect("node lock");
+            match attributes.as_deref() {
+                Some(attributes) => {
+                    let meta_saved = if title.is_some() || tags.is_some() || aliases.is_some() {
+                        Some(node.update_meta(
+                            id,
+                            &content.body,
+                            title.as_deref(),
+                            tags.as_deref(),
+                            aliases.as_deref(),
+                        )?)
+                    } else {
+                        None
+                    };
+                    let attribute_saved = node.update_attributes(id, &content.body, attributes)?;
+                    Some(if attribute_saved.update_id.is_empty() {
+                        meta_saved.unwrap_or(attribute_saved)
+                    } else {
+                        attribute_saved
+                    })
+                }
+                None => Some(node.update_meta(
+                    id,
+                    &content.body,
+                    title.as_deref(),
+                    tags.as_deref(),
+                    aliases.as_deref(),
+                )?),
+            }
         } else {
             None
         };
@@ -1401,6 +1449,9 @@ impl State {
         if let Some(aliases) = aliases {
             content.aliases = normalized_list(aliases);
         }
+        if let Some(attributes) = attributes {
+            content.attributes = attributes;
+        }
         check_size(&content)?;
         content.rev += 1;
         content.updated_at = now_micros();
@@ -1411,7 +1462,9 @@ impl State {
                 content = view;
                 content.rev = rev;
             }
-            content.update_id = saved.update_id;
+            if !saved.update_id.is_empty() {
+                content.update_id = saved.update_id;
+            }
             content.edit_token = saved.edit_token;
             content.body_update_id = saved.body_update_id;
             if saved.updated_at > 0 {

@@ -85,7 +85,7 @@ pub mod prelude {
     pub use crate::view::{
         BitmapView, Div, EditorRef, ForEach, Img, Interaction, IntoImageSource, IntoTextSource,
         IntoVideoSource, IntoView, NodeRef, Popup, Show, Text, TextEditor, TextInput, Video, View,
-        bitmap_view, clear_text_selection, div, dyn_view, editor_ref, exit_fullscreen, for_each,
+        after_layout, bitmap_view, clear_text_selection, div, dyn_view, editor_ref, exit_fullscreen, for_each,
         fragment, img, node_ref, popup, portal, set_clipboard, set_window_fullscreen, shader, show,
         text, text_area, text_editor, text_input, video, window_fullscreen, window_scale,
     };

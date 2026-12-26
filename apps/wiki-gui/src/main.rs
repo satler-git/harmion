@@ -12,6 +12,7 @@ mod editor_proof;
 mod fixtures;
 mod folio;
 mod folio_cards;
+mod folio_settings;
 mod folio_theme;
 mod icons;
 mod neovide;
