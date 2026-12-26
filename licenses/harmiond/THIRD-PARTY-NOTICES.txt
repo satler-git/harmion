@@ -1049,6 +1049,7 @@ Used by:
   - log 0.4.35 <https://github.com/rust-lang/log>
   - regex-automata 0.4.19 <https://github.com/rust-lang/regex>
   - regex-syntax 0.8.12 <https://github.com/rust-lang/regex>
+  - regex 1.13.2 <https://github.com/rust-lang/regex>
 
 Copyright (c) 2014 The Rust Project Developers
 
@@ -4542,6 +4543,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
+  - aho-corasick 1.1.5 <https://github.com/BurntSushi/aho-corasick>
   - memchr 2.8.4 <https://github.com/BurntSushi/memchr>
   - walkdir 2.5.1 <https://github.com/BurntSushi/walkdir>
 
