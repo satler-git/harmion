@@ -778,6 +778,10 @@ enum PaletteAction {
     CopyExpanded,
     /// Copies the active page's `ContentId`.
     CopyId,
+    /// Opens a fresh independent window over the shared core.
+    NewWindow,
+    /// Moves the active tab into a fresh window.
+    DetachTab,
     Heading {
         line: usize,
         level: usize,
@@ -837,6 +841,28 @@ fn is_id_copy_query(query: &str) -> bool {
         query.as_str(),
         "id" | "content id" | "contentid" | "idをコピー" | "コンテンツid" | "コンテンツ id"
     )
+}
+
+/// Palette command triggers for the new-window routes. A bare window query
+/// shows both; a "new window" phrase shows opening one and a "detach tab"
+/// phrase shows moving the current tab.
+fn window_command_queries(query: &str) -> (bool, bool) {
+    let query = query.trim().to_ascii_lowercase();
+    if !(query.contains("ウィンドウ") || query.contains("window") || query.contains("窓")) {
+        return (false, false);
+    }
+    let detach = ["別", "現在", "タブ", "切り出", "detach", "move", "tab"]
+        .iter()
+        .any(|word| query.contains(word));
+    let open_new = ["新", "new", "開", "open", "add"]
+        .iter()
+        .any(|word| query.contains(word));
+    match (open_new, detach) {
+        (true, false) => (true, false),
+        (false, true) => (false, true),
+        (false, false) => (true, true),
+        (true, true) => (true, true),
+    }
 }
 
 /// Rewrites wiki links in expanded copy text into their visible names.
@@ -1135,6 +1161,40 @@ impl FindState {
     }
 }
 
+/// The right-click menu anchored at a tab.
+#[derive(Clone, Debug, PartialEq)]
+struct TabMenu {
+    tab_id: String,
+    x: f32,
+    y: f32,
+}
+
+/// The body link's right-click menu anchored at the pointer.
+#[derive(Clone, Debug, PartialEq)]
+struct LinkMenu {
+    activation: LinkActivation,
+    x: f32,
+    y: f32,
+}
+
+/// The quiet inline prompt shown right of the title after a rename when
+/// other pages still reference the old title as text. `更新` rewrites and
+/// saves those pages; the prompt closes itself on any other interaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RenamePrompt {
+    source_id: String,
+    old_title: String,
+    new_title: String,
+    pages: Vec<String>,
+}
+
+#[derive(Clone)]
+struct RenamePending {
+    prompt: RenamePrompt,
+    remaining: Vec<(String, bool)>,
+    failed: usize,
+}
+
 #[derive(Clone)]
 pub(crate) struct FolioState {
     core: Rc<FolioCore>,
@@ -1183,6 +1243,17 @@ pub(crate) struct FolioState {
     palette_selected: Signal<usize>,
     palette_notice: Signal<Option<String>>,
     palette_input: NodeRef,
+    /// The inline prompt after a rename offering to update other pages that
+    /// still reference the old title as text.
+    rename_prompt: Signal<Option<RenamePrompt>>,
+    /// A short failure notice keyed by the renamed page id.
+    rename_notice: Signal<Option<(String, String)>>,
+    /// Pages whose backlink rewrite is still waiting for its save to settle.
+    rename_pending: RefCell<Option<RenamePending>>,
+    /// The tab right-click menu, anchored at the pointer's window position.
+    tab_menu: Signal<Option<TabMenu>>,
+    /// The body link's right-click menu, anchored at the pointer.
+    link_menu: Signal<Option<LinkMenu>>,
     /// Invalidates an earlier debounced palette search.
     palette_search_token: Rc<Cell<u64>>,
     /// The calendar overlay under the date display.
@@ -1500,6 +1571,11 @@ impl FolioState {
             palette_selected: signal(0),
             palette_notice: signal(None),
             palette_input: node_ref(),
+            rename_prompt: signal(None),
+            rename_notice: signal(None),
+            rename_pending: RefCell::new(None),
+            tab_menu: signal(None),
+            link_menu: signal(None),
             palette_search_token: Rc::new(Cell::new(0)),
             calendar_open: signal(false),
             calendar_month: signal(first_of_month(today)),
@@ -2626,6 +2702,7 @@ impl FolioState {
             self.handle_save_event(event);
         }
         self.save_pump_active.set(false);
+        self.poll_rename_update();
         self.try_complete_pending_close();
         if self.has_active_save_work() {
             self.ensure_save_pump();
@@ -3247,9 +3324,10 @@ impl FolioState {
                     *entry = new.clone();
                 }
             }
-            links.two_hop.retain(|row| {
-                summaries.contains_key(&row.via.id) && summaries.contains_key(&row.target.id)
-            });
+            let known = |id: &str| id.starts_with("missing:") || summaries.contains_key(id);
+            links
+                .two_hop
+                .retain(|row| known(&row.via.id) && known(&row.target.id));
             for row in &mut links.two_hop {
                 if let Some(new) = summaries.get(&row.via.id)
                     && row.via != *new
@@ -4566,6 +4644,24 @@ impl FolioState {
     /// is registered before the source is unregistered).
     fn detach_active_tab(&self) {
         let index = self.active_index();
+        self.detach_tab_at(index);
+    }
+
+    /// Moves the tab named `id` into a new window (the tab context menu can
+    /// target a background tab too).
+    fn detach_tab(&self, id: &str) {
+        let Some(index) = self
+            .tabs
+            .get_untracked()
+            .iter()
+            .position(|tab| tab.id == id)
+        else {
+            return;
+        };
+        self.detach_tab_at(index);
+    }
+
+    fn detach_tab_at(&self, index: usize) {
         let Some(source) = self.tabs.get_untracked().get(index).cloned() else {
             return;
         };
@@ -6055,6 +6151,11 @@ impl FolioState {
             let has_page = self.active_page_content().is_some();
             let copy = is_copy_query(needle) && has_page;
             let copy_id = has_page && (copy || is_id_copy_query(needle));
+            let (new_window, detach_tab) = if needle.is_empty() {
+                (false, false)
+            } else {
+                window_command_queries(needle)
+            };
             if needle.is_empty() {
                 self.refresh_today();
                 for summary in self.frecency_pages().into_iter().take(PALETTE_EMPTY_LIMIT) {
@@ -6163,6 +6264,24 @@ impl FolioState {
                         nested: false,
                     });
                 }
+                if new_window {
+                    items.push(PaletteItem {
+                        title: "新しいウィンドウを開く".to_owned(),
+                        excerpt: String::new(),
+                        action: PaletteAction::NewWindow,
+                        shortcut: Some("Ctrl+Shift+N"),
+                        nested: false,
+                    });
+                }
+                if detach_tab {
+                    items.push(PaletteItem {
+                        title: "現在のタブを別ウィンドウへ".to_owned(),
+                        excerpt: String::new(),
+                        action: PaletteAction::DetachTab,
+                        shortcut: Some("Ctrl+Alt+N"),
+                        nested: false,
+                    });
+                }
                 if search {
                     match self.source.search(needle) {
                         Ok(results) => {
@@ -6172,6 +6291,8 @@ impl FolioState {
                                 && !neovim
                                 && !copy
                                 && !copy_id
+                                && !new_window
+                                && !detach_tab
                                 && exact_page.is_none()
                             {
                                 notice = Some("見つかりません".to_owned());
@@ -6287,6 +6408,14 @@ impl FolioState {
             PaletteAction::CopyPlain => self.copy_active_page_raw(),
             PaletteAction::CopyExpanded => self.copy_active_page_expanded(),
             PaletteAction::CopyId => self.copy_active_page_id(),
+            PaletteAction::NewWindow => {
+                self.close_palette();
+                self.open_new_window();
+            }
+            PaletteAction::DetachTab => {
+                self.close_palette();
+                self.detach_active_tab();
+            }
             PaletteAction::Heading { line, .. } => {
                 self.close_palette();
                 self.jump_to_heading(line);
@@ -6796,6 +6925,157 @@ impl FolioState {
         self.open_daily_page(&date, LinkGesture::Current);
     }
 
+    fn close_rename_prompt(&self) {
+        if self.rename_prompt.get_untracked().is_some() {
+            self.rename_prompt.set(None);
+        }
+    }
+
+    /// Pages (other than `source_id`) whose live or stored body currently
+    /// contains a text reference to `old_title` outside code. Open buffers
+    /// read their live text; closed pages are read from the source.
+    fn title_reference_pages(
+        &self,
+        source_id: &str,
+        old_title: &str,
+        new_title: &str,
+    ) -> Vec<String> {
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        for id in self.buffers.borrow().keys() {
+            if id != source_id {
+                candidates.insert(id.clone());
+            }
+        }
+        if let Some(buffer) = self.buffer(source_id) {
+            for summary in buffer.links.get_untracked().backlinks {
+                if summary.id != source_id {
+                    candidates.insert(summary.id);
+                }
+            }
+        }
+        for summary in self.summaries.get_untracked() {
+            if summary.id != source_id
+                && (summary.excerpt.contains(old_title) || summary.title.contains(old_title))
+            {
+                candidates.insert(summary.id);
+            }
+        }
+        let mut pages = Vec::new();
+        for candidate in candidates {
+            let body = if let Some(buffer) = self.buffer(&candidate) {
+                buffer.text.get_untracked()
+            } else {
+                match self.source.workspace(&candidate) {
+                    Ok(workspace) => workspace.page.body,
+                    Err(_) => continue,
+                }
+            };
+            if harmion_wiki_core::rewrite_title_links(&body, old_title, new_title).is_some() {
+                pages.push(candidate);
+            }
+        }
+        pages
+    }
+
+    /// `更新` in the rename prompt: rewrite and save every referencing page.
+    /// Each page goes through the shared buffer/save pipeline. Async saves
+    /// keep the prompt open until the effect polls their completion; an
+    /// immediate source closes it right away and reports any failures.
+    fn update_rename_backlinks(&self) {
+        let Some(prompt) = self.rename_prompt.get_untracked() else {
+            return;
+        };
+        if self.rename_pending.borrow().is_some() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        for page_id in &prompt.pages {
+            let was_open = self.buffer(page_id).is_some();
+            if !was_open && self.ensure_buffer_loaded(page_id).is_none() {
+                remaining.push((page_id.clone(), false));
+                continue;
+            }
+            let Some(buffer) = self.buffer(page_id) else {
+                remaining.push((page_id.clone(), !was_open));
+                continue;
+            };
+            let text = buffer.text.get_untracked();
+            let Some(rewritten) =
+                harmion_wiki_core::rewrite_title_links(&text, &prompt.old_title, &prompt.new_title)
+            else {
+                // The page changed since the prompt was built; nothing to do.
+                if !was_open {
+                    self.release_buffer_if_unused(page_id);
+                }
+                continue;
+            };
+            buffer.text.set(rewritten.clone());
+            self.on_buffer_change(page_id, &rewritten);
+            self.save_document_inner(page_id, false);
+            remaining.push((page_id.clone(), !was_open));
+        }
+        *self.rename_pending.borrow_mut() = Some(RenamePending {
+            prompt,
+            remaining,
+            failed: 0,
+        });
+        self.poll_rename_update();
+    }
+
+    fn poll_rename_update(&self) {
+        let mut pending = match self.rename_pending.borrow_mut().take() {
+            Some(pending) => pending,
+            None => return,
+        };
+        let mut still = Vec::new();
+        let mut release = Vec::new();
+        for (id, opened) in pending.remaining.drain(..) {
+            let Some(buffer) = self.buffer(&id) else {
+                pending.failed += 1;
+                continue;
+            };
+            let waiting = (buffer.pending_write.borrow().is_some() || self.pending_basis(&id))
+                && buffer.save_error.get_untracked().is_none()
+                && buffer.conflict.get_untracked().is_none()
+                && buffer.load_error.get_untracked().is_none();
+            if waiting {
+                still.push((id, opened));
+                continue;
+            }
+            let failed = buffer.dirty.get()
+                || buffer.save_error.get_untracked().is_some()
+                || buffer.conflict.get_untracked().is_some()
+                || buffer.deleted.get()
+                || buffer.load_error.get_untracked().is_some();
+            if failed {
+                pending.failed += 1;
+            }
+            if opened {
+                release.push(id);
+            }
+        }
+        pending.remaining = still;
+        if !pending.remaining.is_empty() {
+            *self.rename_pending.borrow_mut() = Some(pending);
+            return;
+        }
+        for id in release {
+            self.release_buffer_if_unused(&id);
+        }
+        if self.rename_prompt.get_untracked().is_some_and(|prompt| {
+            prompt.source_id == pending.prompt.source_id
+                && prompt.old_title == pending.prompt.old_title
+        }) {
+            self.rename_prompt.set(None);
+        }
+        if pending.failed > 0 {
+            self.rename_notice.set(Some((
+                pending.prompt.source_id.clone(),
+                format!("{} ページを更新できませんでした", pending.failed),
+            )));
+        }
+    }
+
     /// Commits an in-place title edit (FR-09). An empty title is rejected; a
     /// failure keeps the previous title, the typed value and a short error.
     ///
@@ -6876,6 +7156,11 @@ impl FolioState {
         }
 
         let rev = buffer.rev.get();
+        let reference_pages = if title_changed {
+            self.title_reference_pages(id, &current, title)
+        } else {
+            Vec::new()
+        };
         match self.source.update_title(id, rev, title) {
             Ok(content) => {
                 // update_meta bumps the revision even though the body is unchanged.
@@ -6897,6 +7182,21 @@ impl FolioState {
                     other.redecorate_all();
                 }
                 self.status.set(self.source.status());
+                self.rename_notice.set(None);
+                if !reference_pages.is_empty() {
+                    self.rename_prompt.set(Some(RenamePrompt {
+                        source_id: id.to_owned(),
+                        old_title: current.to_owned(),
+                        new_title: content.title.clone(),
+                        pages: reference_pages,
+                    }));
+                } else if self
+                    .rename_prompt
+                    .get_untracked()
+                    .is_some_and(|prompt| prompt.source_id == id)
+                {
+                    self.rename_prompt.set(None);
+                }
                 self.release_buffer_if_unused(id);
             }
             Err(error) => {
@@ -7292,6 +7592,12 @@ impl FolioState {
     fn dismiss_menus(&self) {
         let next = self.menu_generation.get_untracked().wrapping_add(1);
         self.menu_generation.set(next);
+        if self.tab_menu.get_untracked().is_some() {
+            self.tab_menu.set(None);
+        }
+        if self.link_menu.get_untracked().is_some() {
+            self.link_menu.set(None);
+        }
     }
 
     /// Replaces one summary in place, preserving the list order and the link
@@ -7838,9 +8144,11 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .font_family(sans.as_str())
         .on_key_down(move |event| handle_key(&key_state, event))
         .on_click(move |_event| {
-            // An outside click closes the non-modal status popover without
-            // preventing the click that landed on the page behind it.
+            // An outside click closes the non-modal status popover and the
+            // rename prompt without preventing the click that landed on the
+            // page behind it.
             status_click_state.dismiss_menus();
+            status_click_state.close_rename_prompt();
             if status_click_state.status_open.get_untracked() {
                 status_click_state.close_status();
             }
@@ -7965,6 +8273,16 @@ pub(crate) fn layout(state: &FolioState) -> Div {
                 focus_state.root.focus();
             }
             *focus_state.focused_document.borrow_mut() = None;
+        }
+    });
+    // The rename prompt belongs to one page and closes when its tab is left.
+    let prompt_tab_state = state.clone();
+    effect(move || {
+        let active = prompt_tab_state.active_id();
+        if let Some(prompt) = prompt_tab_state.rename_prompt.get()
+            && active.as_deref() != Some(prompt.source_id.as_str())
+        {
+            prompt_tab_state.rename_prompt.set(None);
         }
     });
     // The palette input is mounted by the palette's own view; wait on its
@@ -8197,24 +8515,65 @@ fn top_bar(state: &FolioState) -> Div {
         }
         row
     });
-    div()
-        .h(TOP_BAR_HEIGHT)
+    let bar_visibility = state.clone();
+    let chrome_visibility = state.clone();
+    let chrome = div()
         .w_full()
-        .flex_none()
         .flex()
         .flex_row()
         .items_center()
         .px(16.0_f32)
         .pt(2.0_f32)
         .gap(8.0_f32)
-        // The tab bar is chrome: its titles, notices and button glyphs must
-        // never start a document text selection while dragging or clicking.
-        // `user_select` inherits, so the whole bar is covered.
-        .select_none()
         .on_hover(move |inside| hover_changed(&hover_state, inside))
+        .dyn_style(move |style| {
+            let tabs = chrome_visibility.tabs.get().len();
+            let notice = chrome_visibility.refresh_error.get().is_some()
+                || chrome_visibility.new_page_error.get().is_some()
+                || chrome_visibility.attachment_error.get().is_some();
+            if tabs > 1 || notice {
+                style
+            } else {
+                let mut hidden = style;
+                hidden.display = Some(Display::None);
+                hidden
+            }
+        })
         .child(nav)
         .child(tabs)
-        .child(notices)
+        .child(notices);
+    div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        // The tab bar is chrome: its titles, notices and button glyphs must
+        // never start a document text selection while dragging or clicking.
+        .select_none()
+        .dyn_style(move |style| {
+            let tabs = bar_visibility.tabs.get().len();
+            let notice = bar_visibility.refresh_error.get().is_some()
+                || bar_visibility.new_page_error.get().is_some()
+                || bar_visibility.attachment_error.get().is_some();
+            let mut style = style;
+            if tabs > 1 || notice {
+                style.height = Some(Length::Px(TOP_BAR_HEIGHT));
+            } else {
+                // With one tab the hidden tab bar leaves no top reservation.
+                style.height = Some(Length::Px(0.0));
+            }
+            style
+        })
+        .child(chrome)
+        .child(dyn_view({
+            let state = state.clone();
+            move || tab_menu_view(&state)
+        }))
+        .child(dyn_view({
+            let state = state.clone();
+            move || link_menu_view(&state)
+        }))
 }
 
 fn tab_entry(state: &FolioState, id: &str) -> Div {
@@ -8287,6 +8646,8 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
         .child(close_inner);
     let click_state = state.clone();
     let click_id = id.to_owned();
+    let menu_state = state.clone();
+    let menu_id = id.to_owned();
     div()
         .h(36.0_f32)
         .min_w(100.0_f32)
@@ -8315,8 +8676,109 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
             }
         })
         .on_click(move |_| click_state.switch_to_id(&click_id))
+        .on_aux_click(move |event| {
+            if matches!(event.button, Some(PointerButton::Secondary)) {
+                event.stop_propagation();
+                menu_state.dismiss_menus();
+                menu_state.tab_menu.set(Some(TabMenu {
+                    tab_id: menu_id.clone(),
+                    x: event.position.x,
+                    y: event.position.y,
+                }));
+            }
+        })
         .child(title)
         .child(close)
+}
+
+/// The body link's right-click menu: open this link in a fresh window.
+fn link_menu_view(state: &FolioState) -> View {
+    let Some(menu) = state.link_menu.get() else {
+        return div().into_view();
+    };
+    let click_state = state.clone();
+    let item = div()
+        .h(30.0_f32)
+        .px(10.0_f32)
+        .flex()
+        .items_center()
+        .rounded(RADIUS_ICON)
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Menu).label("リンクのメニュー"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            let Some(mut menu) = click_state.link_menu.get_untracked() else {
+                return;
+            };
+            click_state.link_menu.set(None);
+            menu.activation.gesture = LinkGesture::NewWindow;
+            click_state.activate_link(&menu.activation);
+        })
+        .child(
+            text("新しいウィンドウで開く")
+                .font_family(sans())
+                .text_size(TYPE_DETAIL)
+                .text_color(TEXT),
+        );
+    div()
+        .absolute()
+        .left(menu.x)
+        .top(menu.y + 2.0_f32)
+        .z_index(50)
+        .p(4.0_f32)
+        .bg(ELEVATED)
+        .border(1.0_f32)
+        .border_color(HAIRLINE)
+        .rounded(RADIUS_CONTROL)
+        .shadow_lg()
+        .on_click(|event| event.stop_propagation())
+        .child(item)
+        .into_view()
+}
+
+/// The tab's right-click menu: one action that moves this tab into a window
+/// of its own.
+fn tab_menu_view(state: &FolioState) -> View {
+    let Some(menu) = state.tab_menu.get() else {
+        return div().into_view();
+    };
+    let click_state = state.clone();
+    let tab_id = menu.tab_id;
+    let item = div()
+        .h(30.0_f32)
+        .px(10.0_f32)
+        .flex()
+        .items_center()
+        .rounded(RADIUS_ICON)
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Menu).label("タブのメニュー"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            click_state.tab_menu.set(None);
+            click_state.detach_tab(&tab_id);
+        })
+        .child(
+            text("別ウィンドウへ切り出す")
+                .font_family(sans())
+                .text_size(TYPE_DETAIL)
+                .text_color(TEXT),
+        );
+    div()
+        .absolute()
+        .left(menu.x)
+        .top(menu.y + 2.0_f32)
+        .z_index(50)
+        .p(4.0_f32)
+        .bg(ELEVATED)
+        .border(1.0_f32)
+        .border_color(HAIRLINE)
+        .rounded(RADIUS_CONTROL)
+        .shadow_lg()
+        .on_click(|event| event.stop_propagation())
+        .child(item)
+        .into_view()
 }
 
 fn icon_button(symbol: &'static icons::Symbol, enabled: bool, click: impl Fn() + 'static) -> Div {
@@ -8919,6 +9381,15 @@ fn status_trigger(state: &FolioState) -> Div {
         .right(15.0_f32)
         .top(8.0_f32)
         .size(HIT_TARGET)
+        .dyn_style(|style| {
+            if window_active() {
+                style
+            } else {
+                let mut hidden = style;
+                hidden.display = Some(Display::None);
+                hidden
+            }
+        })
         .on_click(move |event| {
             event.stop_propagation();
             click_state.toggle_status();
@@ -9480,10 +9951,15 @@ fn page_card(
     titles: &BTreeMap<String, String>,
     thumbnail: Option<Arc<[u8]>>,
 ) -> PageCard {
+    let missing = summary.id.starts_with("missing:");
     PageCard {
         id: summary.id.clone(),
         title: summary.title.clone(),
-        excerpt: encode_card_excerpt(&summary.excerpt, &|id| titles.get(id).cloned()),
+        excerpt: if missing {
+            String::new()
+        } else {
+            encode_card_excerpt(&summary.excerpt, &|id| titles.get(id).cloned())
+        },
         image: summary
             .thumbnail
             .as_ref()
@@ -9491,7 +9967,7 @@ fn page_card(
                 id: Some(id.clone()),
                 bytes: thumbnail,
             }),
-        missing: false,
+        missing,
     }
 }
 
@@ -9963,6 +10439,16 @@ fn editor_area(
     // The occurrence path starts at this view, not just the ContentId, so two
     // windows showing the same page keep separate embed editor handles.
     let view_path = format!("{id}@{view_id}");
+    let link_menu_state = state.clone();
+    let link_context: Rc<dyn Fn(LinkActivation, PointF)> =
+        Rc::new(move |activation: LinkActivation, position: PointF| {
+            link_menu_state.dismiss_menus();
+            link_menu_state.link_menu.set(Some(LinkMenu {
+                activation,
+                x: position.x,
+                y: position.y,
+            }));
+        });
     let editor = editor_view(
         buffer.text,
         view.editor,
@@ -9991,6 +10477,7 @@ fn editor_area(
             scroll: Some(view.scroll),
             find_highlights: Some(state.find.highlights),
             completion,
+            link_context: Some(link_context),
         },
     )
     .read_only(false)
@@ -11061,6 +11548,8 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
         // takes a newline), while blur and Ctrl+Enter keep their old behavior.
         let enter_state = commit_state.clone();
         let enter_id = commit_id.clone();
+        let edit_state = title_state.clone();
+        let edit_id = title_id.clone();
         let input = text_area()
             .value(draft)
             .rows(1)
@@ -11091,6 +11580,21 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
                 if clear_error.get_untracked().is_some() {
                     clear_error.set(None);
                 }
+                if edit_state
+                    .rename_prompt
+                    .get_untracked()
+                    .is_some_and(|prompt| prompt.source_id == edit_id)
+                {
+                    edit_state.rename_prompt.set(None);
+                }
+                if edit_state
+                    .rename_notice
+                    .get_untracked()
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &edit_id)
+                {
+                    edit_state.rename_notice.set(None);
+                }
             })
             .on_submit(move |text| commit_state.commit_title(&commit_id, text))
             .on_focus_change(move |focused| {
@@ -11119,6 +11623,93 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
                     .into_view()
             })
         };
+        let rename_view = {
+            let prompt_state = title_state.clone();
+            let prompt_id = title_id.clone();
+            dyn_view(move || {
+                let Some(prompt) = prompt_state.rename_prompt.get() else {
+                    return div().into_view();
+                };
+                if prompt.source_id != prompt_id {
+                    return div().into_view();
+                }
+                let updating = prompt_state.rename_pending.borrow().is_some();
+                let update_state = prompt_state.clone();
+                let close_state = prompt_state.clone();
+                let update_label = text("更新".to_owned())
+                    .font_family(sans())
+                    .text_size(TYPE_CAPTION)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if updating { TEXT_FAINT } else { ACCENT });
+                div()
+                    .absolute()
+                    .right(0.0_f32)
+                    .top(2.0_f32)
+                    .h(30.0_f32)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(4.0_f32)
+                    .px(8.0_f32)
+                    .rounded(RADIUS_CONTROL)
+                    .bg(ELEVATED)
+                    .border(1.0_f32)
+                    .border_color(HAIRLINE)
+                    .on_click(|event| event.stop_propagation())
+                    .child(
+                        text(format!("他 {} ページの参照も更新", prompt.pages.len()))
+                            .font_family(sans())
+                            .text_size(TYPE_CAPTION)
+                            .text_color(TEXT_MUTED),
+                    )
+                    .child(
+                        div()
+                            .h(24.0_f32)
+                            .px(8.0_f32)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(RADIUS_ICON)
+                            .cursor(if updating {
+                                CursorIcon::Default
+                            } else {
+                                CursorIcon::Pointer
+                            })
+                            .hover(move |style| {
+                                if updating {
+                                    style
+                                } else {
+                                    style.bg(SURFACE_HOVER)
+                                }
+                            })
+                            .access(|access| access.role(Role::Button).label("更新"))
+                            .on_click(move |event| {
+                                event.stop_propagation();
+                                if !updating {
+                                    update_state.update_rename_backlinks();
+                                }
+                            })
+                            .child(update_label),
+                    )
+                    .child(
+                        div()
+                            .size(24.0_f32)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(RADIUS_ICON)
+                            .cursor(CursorIcon::Pointer)
+                            .hover(|style| style.bg(SURFACE_HOVER))
+                            .access(|access| access.role(Role::Button).label("閉じる"))
+                            .on_click(move |event| {
+                                event.stop_propagation();
+                                close_state.rename_prompt.set(None);
+                            })
+                            .child(icon(icons::CLOSE, 13.0_f32).text_color(TEXT_FAINT)),
+                    )
+                    .into_view()
+            })
+        };
         let input_row = div()
             .relative()
             .w_full()
@@ -11135,7 +11726,8 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
                     .w(24.0_f32),
             )
             .child(input)
-            .child(hover_button);
+            .child(hover_button)
+            .child(rename_view);
         // Only the error row is reactive: a title error appearing or clearing
         // must not rebuild the input and steal its focus.
         let error_state = title_state.clone();
@@ -11144,7 +11736,13 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
             let Some(buffer) = error_state.buffer(&error_id) else {
                 return div().into_view();
             };
-            let Some(message) = buffer.title_error.get() else {
+            let message = buffer.title_error.get().or_else(|| {
+                error_state
+                    .rename_notice
+                    .get()
+                    .and_then(|(id, message)| (id == error_id).then_some(message))
+            });
+            let Some(message) = message else {
                 return div().into_view();
             };
             text(message)
@@ -12979,6 +13577,8 @@ fn palette_view(state: &FolioState) -> View {
                     | PaletteAction::CopyPlain
                     | PaletteAction::CopyExpanded
                     | PaletteAction::CopyId
+                    | PaletteAction::NewWindow
+                    | PaletteAction::DetachTab
             );
             let mut row = palette_row(&results_state, index, item, index == selected, highlight);
             if index > 0 && (compact || previous_compact) {
@@ -13152,7 +13752,9 @@ fn palette_row(
         | PaletteAction::Neovim
         | PaletteAction::CopyPlain
         | PaletteAction::CopyExpanded
-        | PaletteAction::CopyId => {
+        | PaletteAction::CopyId
+        | PaletteAction::NewWindow
+        | PaletteAction::DetachTab => {
             let (symbol, icon_color, label_color, label_font) = match &item.action {
                 PaletteAction::Create { .. } => (icons::ADD, ACCENT, ACCENT, sans()),
                 PaletteAction::Daily { .. } => (icons::CALENDAR_TODAY, TEXT_FAINT, TEXT, mono()),
@@ -13160,6 +13762,9 @@ fn palette_row(
                 PaletteAction::Neovim => (icons::OPEN_IN_NEW, TEXT_MUTED, TEXT, sans()),
                 PaletteAction::CopyPlain | PaletteAction::CopyExpanded | PaletteAction::CopyId => {
                     (icons::CONTENT_COPY, TEXT_MUTED, TEXT, sans())
+                }
+                PaletteAction::NewWindow | PaletteAction::DetachTab => {
+                    (icons::OPEN_IN_NEW, TEXT_MUTED, TEXT, sans())
                 }
                 _ => (icons::SETTINGS, TEXT_MUTED, TEXT, sans()),
             };
@@ -13648,6 +14253,12 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
             state.close_lightbox();
         }
         return;
+    }
+    // Any key is an interaction outside the transient rename prompt. Enter is
+    // skipped because it is the key that commits the title and offers the
+    // prompt; that same bubbled event must not close it right away.
+    if event.key != Key::Named(NamedKey::Enter) {
+        state.close_rename_prompt();
     }
     if state.palette_open.get_untracked() {
         // If focus fell outside the modal, keys bring focus back to its input
@@ -18423,6 +19034,162 @@ mod tests {
         assert!(source.title_updates.borrow().is_empty());
         assert_eq!(state.tabs.get_untracked()[0].title, "Old");
         assert_eq!(buffer.title_draft.get_untracked(), "Old");
+    }
+
+    #[test]
+    fn renaming_a_page_offers_and_updates_text_backlinks() {
+        let source = FakeSource::new(&[
+            ("p1", "Old", "body"),
+            ("p2", "Other", "see [[Old]] and [[Old|alias]] and ![[Old]]"),
+            ("p3", "Code", "```\n[[Old]]\n```\n`[[Old]]`"),
+            ("p4", "Id", "[[id:p1]] and ![[id:p1]]"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        submit_title(&mut ui, &state, "p1", "New");
+        ui.update();
+        let text = visible_text();
+        assert!(
+            text.contains("他 1 ページの参照も更新"),
+            "one page references the old title: {text}"
+        );
+        assert!(text.contains("更新"), "{text}");
+        assert!(
+            source.saves.borrow().is_empty(),
+            "the prompt waits for the update button"
+        );
+
+        click_text_with(&mut ui, "更新", Modifiers::default());
+        ui.update();
+
+        assert!(!visible_text().contains("他 1 ページの参照も更新"));
+        let saves: Vec<(String, String)> = source
+            .saves
+            .borrow()
+            .iter()
+            .map(|(id, _, body)| (id.clone(), body.clone()))
+            .collect();
+        assert_eq!(
+            saves,
+            vec![(
+                "p2".to_owned(),
+                "see [[New]] and [[New|alias]] and ![[New]]".to_owned()
+            )],
+            "only the page with a text reference is rewritten and saved"
+        );
+        let p3 = source
+            .workspaces
+            .borrow()
+            .get("p3")
+            .unwrap()
+            .page
+            .body
+            .clone();
+        assert_eq!(p3, "```\n[[Old]]\n```\n`[[Old]]`");
+        let p4 = source
+            .workspaces
+            .borrow()
+            .get("p4")
+            .unwrap()
+            .page
+            .body
+            .clone();
+        assert_eq!(p4, "[[id:p1]] and ![[id:p1]]");
+    }
+
+    #[test]
+    fn a_failed_backlink_update_reports_the_failed_count_and_closes_the_prompt() {
+        let source = FakeSource::new(&[
+            ("p1", "Old", "body"),
+            ("p2", "Two", "[[Old]]"),
+            ("p3", "Three", "[[Old|alias]]"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        submit_title(&mut ui, &state, "p1", "New");
+        ui.update();
+        assert!(visible_text().contains("他 2 ページの参照も更新"));
+        source.fail_save.set(true);
+        click_text_with(&mut ui, "更新", Modifiers::default());
+        ui.update();
+
+        let text = visible_text();
+        assert!(
+            text.contains("2 ページを更新できませんでした"),
+            "partial failures report the count: {text}"
+        );
+        assert!(!text.contains("他 2 ページの参照も更新"));
+        let source = source.clone();
+        assert_eq!(
+            source.workspaces.borrow().get("p2").unwrap().page.body,
+            "[[Old]]",
+            "failed saves leave the stored body untouched"
+        );
+    }
+
+    #[test]
+    fn the_rename_prompt_closes_on_escape_title_edit_and_tab_switch() {
+        let source = FakeSource::new(&[("p1", "Old", "body"), ("p2", "Other", "[[Old]]")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        submit_title(&mut ui, &state, "p1", "New");
+        ui.update();
+        assert!(visible_text().contains("他 1 ページの参照も更新"));
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        ui.update();
+        assert!(state.rename_prompt.get_untracked().is_none());
+
+        // Any other interaction (a click outside) closes it too.
+        state.rename_prompt.set(Some(RenamePrompt {
+            source_id: "p1".to_owned(),
+            old_title: "Old".to_owned(),
+            new_title: "New".to_owned(),
+            pages: vec!["p2".to_owned()],
+        }));
+        ui.update();
+        click_point(&mut ui, PointF::new(4.0, 4.0));
+        assert!(state.rename_prompt.get_untracked().is_none());
+
+        // Editing the title again closes a newly offered prompt.
+        state
+            .buffer("p1")
+            .unwrap()
+            .title_draft
+            .set("Newer".to_owned());
+        state.rename_prompt.set(Some(RenamePrompt {
+            source_id: "p1".to_owned(),
+            old_title: "Old".to_owned(),
+            new_title: "New".to_owned(),
+            pages: vec!["p2".to_owned()],
+        }));
+        ui.update();
+        let input = find_edit_node("Newer").expect("title input");
+        with_doc(|document| document.pending_focus = Some(Some(input)));
+        ui.update();
+        type_text(&mut ui, "!");
+        assert!(
+            state.rename_prompt.get_untracked().is_none(),
+            "typing in the title closes the stale prompt"
+        );
+
+        // Switching tabs also closes it.
+        state.rename_prompt.set(Some(RenamePrompt {
+            source_id: "p1".to_owned(),
+            old_title: "Old".to_owned(),
+            new_title: "New".to_owned(),
+            pages: vec!["p2".to_owned()],
+        }));
+        ui.update();
+        state.open("p2", "Other", "page", true);
+        state.switch_tab(1);
+        ui.update();
+        assert!(
+            state.rename_prompt.get_untracked().is_none(),
+            "leaving the renamed tab closes the prompt"
+        );
     }
 
     #[test]
@@ -31427,5 +32194,257 @@ mod tests {
             attribute_string(&property_attributes(&source, "p1"), "user", "note").as_deref(),
             Some("closed")
         );
+    }
+    #[test]
+    fn the_link_region_shows_missing_two_hop_anchors_and_children() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "body"),
+            ("p2", "Other", "other body"),
+            ("p3", "Third", "third body"),
+        ]);
+        let p2 = source.summary("p2");
+        let missing = |id: &str, title: &str| -> Summary {
+            serde_json::from_value(json!({
+                "id": id,
+                "type": "page",
+                "title": title,
+            }))
+            .expect("virtual summary")
+        };
+        source.set_links(
+            "p1",
+            Links {
+                two_hop: vec![
+                    TwoHop {
+                        via: missing("missing:Ghost", "Ghost"),
+                        target: p2,
+                        reason: String::new(),
+                    },
+                    TwoHop {
+                        via: source.summary("p3"),
+                        target: missing("missing:Fresh", "Fresh"),
+                        reason: String::new(),
+                    },
+                ],
+                ..Links::default()
+            },
+        );
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        let text = visible_text();
+        assert!(text.contains("Ghost"), "{text}");
+        assert!(text.contains("Other"), "{text}");
+        assert!(text.contains("Fresh"), "{text}");
+        let ghost = find_text_node("Ghost").expect("missing anchor card");
+        with_doc(|d| {
+            assert_eq!(
+                d.nodes[ghost].computed.color, MISSING,
+                "a missing two-hop anchor uses the missing title colour"
+            );
+        });
+
+        click_text_with(&mut ui, "Ghost", Modifiers::default());
+        ui.update();
+        let active = state.active_id().expect("active page");
+        assert_ne!(active, "p1");
+        let summary = state
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == active)
+            .expect("created page summary");
+        assert_eq!(summary.title, "Ghost");
+    }
+
+    #[test]
+    fn status_dot_is_hidden_while_the_window_is_not_focused() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let dot = state.status_dot.get().expect("status dot node");
+        assert!(with_doc(|d| d.nodes[dot].visible));
+
+        ui.handle_event(WindowEvent::Focused(false));
+        ui.update();
+        assert!(
+            !with_doc(|d| d.nodes[dot].visible),
+            "an inactive window hides the status dot"
+        );
+
+        ui.handle_event(WindowEvent::Focused(true));
+        ui.update();
+        assert!(with_doc(|d| d.nodes[dot].visible));
+    }
+
+    #[test]
+    fn hiding_the_tab_bar_reclaims_the_top_scroll_space() {
+        let source = FakeSource::new(&[("p1", "One", "body"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let scroll = buffer_of(&state, "p1").scroll;
+        let top = |scroll: NodeRef| {
+            with_doc(|d| {
+                d.window_rect(scroll.get().expect("scroll container"))
+                    .expect("scroll laid out")
+                    .y
+            })
+        };
+        assert_eq!(
+            top(scroll),
+            0,
+            "with one tab the hidden tab bar leaves no top reservation"
+        );
+
+        state.open("p2", "Two", "page", true);
+        ui.update();
+        assert_eq!(
+            top(scroll),
+            Scale(100).px(TOP_BAR_HEIGHT),
+            "multiple tabs restore the tab bar reservation"
+        );
+    }
+
+    #[test]
+    fn palette_offers_new_window_and_detach_tab_commands() {
+        let source = FakeSource::new(&[("p1", "One", "body"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let _ = anti_webui::core::window::take_opens();
+
+        state.open_palette();
+        state.set_palette_query("新しいウィンドウ");
+        state.refresh_palette();
+        ui.update();
+        let items = state.palette_items.get_untracked();
+        assert!(
+            items
+                .iter()
+                .any(|item| item.title == "新しいウィンドウを開く"),
+            "{:?}",
+            items.iter().map(|i| &i.title).collect::<Vec<_>>()
+        );
+        state.palette_execute_selected();
+        ui.update();
+        let opens = anti_webui::core::window::take_opens();
+        assert_eq!(opens.len(), 1, "the palette opens a new window");
+        assert!(opens[0].options.top_level);
+        assert_eq!(
+            state.tabs.get_untracked().len(),
+            1,
+            "the original keeps its tab"
+        );
+
+        let source = FakeSource::new(&[("p1", "One", "body"), ("p2", "Two", "two")]);
+        let second = FolioState::new(source, true);
+        let mut ui = mount(second.clone());
+        second.open("p2", "Two", "page", true);
+        second.switch_tab(1);
+        ui.update();
+        let _ = anti_webui::core::window::take_opens();
+        second.open_palette();
+        second.set_palette_query("現在のタブを別ウィンドウへ");
+        second.refresh_palette();
+        ui.update();
+        let items = second.palette_items.get_untracked();
+        assert!(
+            items
+                .iter()
+                .any(|item| item.title == "現在のタブを別ウィンドウへ"),
+            "{:?}",
+            items.iter().map(|i| &i.title).collect::<Vec<_>>()
+        );
+        second.palette_execute_selected();
+        ui.update();
+        assert_eq!(
+            anti_webui::core::window::take_opens().len(),
+            1,
+            "the palette detaches the active tab into a new window"
+        );
+        assert_eq!(second.tabs.get_untracked().len(), 1);
+        assert_eq!(second.active_id_untracked().as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn tab_right_click_menu_detaches_that_tab_into_a_new_window() {
+        let source = FakeSource::new(&[("p1", "One", "body"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        state.open("p2", "Two", "page", true);
+        ui.update();
+        let _ = anti_webui::core::window::take_opens();
+
+        let beta = find_text_node("Two").expect("background tab title");
+        let rect = with_doc(|d| d.window_rect(beta).expect("tab title laid out"));
+        let point = PointF::new(
+            rect.x as f32 + rect.width as f32 / 2.0,
+            rect.y as f32 + rect.height as f32 / 2.0,
+        );
+        click_other_button(&mut ui, point, PointerButton::Secondary);
+        assert!(
+            visible_text().contains("別ウィンドウへ切り出す"),
+            "the tab context menu opens: {}",
+            visible_text()
+        );
+        click_text_with(&mut ui, "別ウィンドウへ切り出す", Modifiers::default());
+        ui.update();
+
+        assert_eq!(
+            anti_webui::core::window::take_opens().len(),
+            1,
+            "the menu detaches the tab into a new window"
+        );
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+        let all = state.all_tabs();
+        assert_eq!(all.iter().filter(|tab| tab.id == "p2").count(), 1);
+        assert!(state.tab_menu.get_untracked().is_none());
+    }
+
+    #[test]
+    fn link_right_click_menu_opens_in_a_new_window() {
+        let source = FakeSource::new(&[("p1", "One", "[[Two]]"), ("p2", "Two", "two body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let _ = anti_webui::core::window::take_opens();
+        let buffer = buffer_of(&state, "p1");
+        let host = buffer.host.get().expect("editor node");
+        let rect = with_doc(|d| {
+            let row = d.nodes[host].children[0];
+            let text = d.nodes[row].children[0];
+            d.window_rect(text).expect("line text laid out")
+        });
+        let mut point = PointF::new(rect.x as f32, rect.y as f32 + rect.height as f32 * 0.5);
+        for step in 0..=200 {
+            let candidate = PointF::new(
+                rect.x as f32 + rect.width as f32 * (step as f32 / 200.0),
+                rect.y as f32 + rect.height as f32 * 0.5,
+            );
+            if buffer
+                .editor
+                .offset_at(candidate)
+                .is_some_and(|at| (2..5).contains(&at))
+            {
+                point = candidate;
+                break;
+            }
+        }
+        click_other_button(&mut ui, point, PointerButton::Secondary);
+        let text = visible_text();
+        assert!(text.contains("新しいウィンドウで開く"), "{text}");
+        assert!(
+            anti_webui::core::window::take_opens().is_empty(),
+            "opening the menu does not navigate yet"
+        );
+        click_text_with(&mut ui, "新しいウィンドウで開く", Modifiers::default());
+        ui.update();
+        assert_eq!(
+            anti_webui::core::window::take_opens().len(),
+            1,
+            "the menu item opens a new window"
+        );
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+        assert_eq!(state.tabs.get_untracked().len(), 1);
+        assert!(state.link_menu.get_untracked().is_none());
     }
 }

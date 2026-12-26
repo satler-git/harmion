@@ -1371,6 +1371,46 @@ fn list_and_workspace_share_resolved_link_counts() {
 }
 
 #[test]
+fn workspace_two_hop_includes_missing_shared_targets_and_missing_children() {
+    let root = Content::fixture("p1", "page", "Root", "[[Ghost]]\n".to_owned());
+    let other = Content::fixture("p2", "page", "Other", "[[Ghost]]\n".to_owned());
+    let via = Content::fixture("p3", "page", "Via", "[[Root]] [[Fresh]]\n".to_owned());
+    let state = State::from_contents(
+        [
+            (root.id.clone(), root),
+            (other.id.clone(), other),
+            (via.id.clone(), via),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let workspace = state.workspace("p1").unwrap();
+    let shared = workspace
+        .links
+        .two_hop
+        .iter()
+        .find(|hop| hop.via.id == "missing:Ghost")
+        .expect("a shared uncreated title is a 2-hop anchor");
+    assert_eq!(shared.via.title, "Ghost");
+    assert_eq!(shared.target.id, "p2");
+    let fresh = workspace
+        .links
+        .two_hop
+        .iter()
+        .find(|hop| hop.target.id == "missing:Fresh")
+        .expect("a missing target survives through a backlink");
+    assert_eq!(fresh.via.id, "p3");
+    assert_eq!(fresh.target.title, "Fresh");
+    // Lists keep counting only resolved Content.
+    let root_summary = state
+        .list()
+        .into_iter()
+        .find(|summary| summary.id == "p1")
+        .unwrap();
+    assert_eq!(root_summary.outgoing_count, Some(0));
+}
+
+#[test]
 fn list_orders_by_updated_at_newest_first_and_carries_the_timestamp() {
     let mut first = Content::fixture("a", "page", "First", "first\n".to_owned());
     first.updated_at = 100;

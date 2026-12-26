@@ -966,7 +966,9 @@ impl EditorData {
     /// Puts room at the start of the selected lines, or takes it away. With nothing selected it
     /// puts the room at the caret.
     pub fn indent(&mut self, back: bool) -> EditorOutcome {
-        const ROOM: &str = "    ";
+        // Two spaces per level, the shared indent step of lists, rules and
+        // the outliner.
+        const ROOM: &str = "  ";
         if self.read_only {
             return EditorOutcome::default();
         }

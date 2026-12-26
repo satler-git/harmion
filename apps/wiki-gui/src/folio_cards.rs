@@ -123,7 +123,7 @@ impl PageCard {
             excerpt: String::new(),
             image: None,
             anchor: true,
-            missing: false,
+            missing: self.missing,
         }
     }
 }
@@ -295,8 +295,22 @@ pub(crate) fn link_region(
                 groups.push(group);
             }
             for row in &rows.rows {
+                // The anchor and its children share one wrapping grid, in
+                // order, so wrapped lines start at the left edge instead of
+                // leaving the anchor's column empty.
                 let mut group = div().w(grid_width).flex().flex_col().row_gap(ROW_GAP);
-                for line in two_hop_lines(row, columns, &on_open) {
+                let mut cards = vec![(row.anchor.anchor_card(), row.anchor.id.clone())];
+                cards.extend(
+                    row.children
+                        .iter()
+                        .map(|child| (child.card(), child.id.clone())),
+                );
+                for chunk in cards.chunks(columns) {
+                    let mut line = div().w(grid_width).flex().flex_row().column_gap(COLUMN_GAP);
+                    for (card, page_id) in chunk {
+                        let on_click = page_click(&on_open, page_id);
+                        line = line.child(card_view(card, &on_click));
+                    }
                     group = group.child(line);
                 }
                 groups.push(group);
@@ -331,46 +345,6 @@ fn cushion() -> Div {
         .pb(40.0_f32)
         .px(H_PADDING)
         .child(div().w_full().h(1.0_f32).bg(HAIRLINE))
-}
-
-/// One 2-hop row's lines. The first line holds the anchor and up to
-/// `columns - 1` children; later lines leave the first column empty and
-/// continue from the second (mockup `linksOverflow`).
-fn two_hop_lines(row: &TwoHopRow, columns: usize, on_open: &PageOpener) -> Vec<Div> {
-    let mut lines = Vec::new();
-    let width = grid_width(columns);
-    let anchor_click = page_click(on_open, &row.anchor.id);
-    let mut first = div()
-        .w(width)
-        .flex()
-        .flex_row()
-        .column_gap(COLUMN_GAP)
-        .child(card_view(&row.anchor.anchor_card(), &anchor_click));
-    let first_capacity = columns.saturating_sub(1);
-    let rest = if first_capacity == 0 {
-        &row.children[..]
-    } else {
-        let take = row.children.len().min(first_capacity);
-        for child in &row.children[..take] {
-            let on_click = page_click(on_open, &child.id);
-            first = first.child(card_view(&child.card(), &on_click));
-        }
-        &row.children[take..]
-    };
-    lines.push(first);
-    let per_line = if columns > 1 { columns - 1 } else { 1 };
-    for chunk in rest.chunks(per_line) {
-        let mut line = div().w(width).flex().flex_row().column_gap(COLUMN_GAP);
-        if columns > 1 {
-            line = line.pl(CARD_WIDTH + COLUMN_GAP);
-        }
-        for child in chunk {
-            let on_click = page_click(on_open, &child.id);
-            line = line.child(card_view(&child.card(), &on_click));
-        }
-        lines.push(line);
-    }
-    lines
 }
 
 fn page_click(on_open: &PageOpener, id: &str) -> CardClick {
@@ -1330,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn two_hop_children_wrap_below_the_anchor_with_the_first_column_empty() {
+    fn two_hop_anchor_and_children_wrap_as_one_grid_from_the_left_edge() {
         let children: Vec<PageCard> = (0..7)
             .map(|index| page(&format!("c{index}"), &format!("Child {index}")))
             .collect();
@@ -1359,22 +1333,22 @@ mod tests {
         assert!(left(first_child) > left(anchor));
         assert_eq!(
             top(fifth_child),
-            top(first_child),
-            "five children fill line 1"
+            top(anchor),
+            "the anchor and five children fill line 1"
         );
         assert_eq!(
             top(sixth_child),
-            top(first_child) + CARD_HEIGHT as i32 + ROW_GAP as i32,
+            top(anchor) + CARD_HEIGHT as i32 + ROW_GAP as i32,
             "the sixth child starts the wrapped line"
         );
         assert_eq!(
             left(sixth_child),
-            left(first_child),
-            "the wrapped line leaves the anchor's column empty"
+            left(anchor),
+            "the wrapped line starts at the grid's left edge"
         );
         assert_eq!(
             left(seventh_child),
-            left(first_child) + CARD_WIDTH as i32 + COLUMN_GAP as i32
+            left(anchor) + CARD_WIDTH as i32 + COLUMN_GAP as i32
         );
         assert_eq!(top(seventh_child), top(sixth_child));
     }

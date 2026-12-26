@@ -578,16 +578,46 @@ impl State {
             .iter()
             .filter_map(|id| self.contents.get(id).map(with_thumbnail))
             .collect::<Vec<_>>();
+        let summary_of_node = |node_id: &str| -> Option<Summary> {
+            if let Some(content) = self.contents.get(node_id) {
+                return Some(with_thumbnail(content));
+            }
+            let title = node_id.strip_prefix("missing:")?;
+            Some(Summary {
+                id: node_id.to_owned(),
+                content_type: "page".to_owned(),
+                title: title.to_owned(),
+                format: None,
+                language: None,
+                kinds: vec!["wiki".to_owned(), "page".to_owned()],
+                tags: Vec::new(),
+                aliases: Vec::new(),
+                attributes: Vec::new(),
+                rev: 0,
+                created: String::new(),
+                updated_at: 0,
+                updated_label: String::new(),
+                excerpt: String::new(),
+                outgoing_count: None,
+                backlinks_count: None,
+                thumbnail: None,
+            })
+        };
         let two_hop = links
             .two_hop(id)
             .into_iter()
             .filter_map(|hop| {
-                let via = self.contents.get(&hop.via)?;
-                let target = self.contents.get(&hop.target)?;
+                let via = summary_of_node(&hop.via)?;
+                let target = summary_of_node(&hop.target)?;
+                let reason = self
+                    .contents
+                    .get(&hop.target)
+                    .map(|content| excerpt(&content.body))
+                    .unwrap_or_default();
                 Some(TwoHopView {
-                    via: with_thumbnail(via),
-                    target: with_thumbnail(target),
-                    reason: excerpt(&target.body),
+                    via,
+                    target,
+                    reason,
                 })
             })
             .collect::<Vec<_>>();

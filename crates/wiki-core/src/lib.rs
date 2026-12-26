@@ -541,6 +541,73 @@ pub fn parse_links(doc: &str) -> Vec<WikiLink> {
     links
 }
 
+/// Rewrites text wiki links that name `old_title` to `new_title`:
+/// `[[old]]` -> `[[new]]`, `[[old|alias]]` -> `[[new|alias]]`,
+/// `![[old]]` -> `![[new]]` (and preserves a `#fragment`). Canonical
+/// `[[id:...]]` references never change, and `parse_links` already skips
+/// fenced code and inline code. Returns `None` when nothing changed.
+pub fn rewrite_title_links(doc: &str, old_title: &str, new_title: &str) -> Option<String> {
+    let old = old_title.trim();
+    let new = new_title.trim();
+    if old.is_empty() || new.is_empty() || old == new {
+        return None;
+    }
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    for link in parse_links(doc) {
+        let open = if link.embed { 3 } else { 2 };
+        let inner_start = link.start + open;
+        let inner_end = link.end.saturating_sub(2);
+        if inner_start > inner_end || inner_end > doc.len() {
+            continue;
+        }
+        let inner = &doc[inner_start..inner_end];
+        let (target_part, rest) = match inner.split_once('|') {
+            Some((target, label)) => (target, Some(label)),
+            None => (inner, None),
+        };
+        let trimmed = target_part.trim();
+        if trimmed.starts_with("id:") {
+            continue;
+        }
+        let (title, fragment) = match trimmed.split_once('#') {
+            Some((title, fragment)) => (title.trim(), Some(fragment.trim())),
+            None => (trimmed, None),
+        };
+        if title != old {
+            continue;
+        }
+        let new_target = match fragment {
+            Some(fragment) => format!("{new}#{fragment}"),
+            None => new.to_owned(),
+        };
+        let leading = &target_part[..target_part.len() - target_part.trim_start().len()];
+        let trailing_from = target_part.trim_end().len();
+        let trailing = &target_part[trailing_from..];
+        let replaced = match rest {
+            Some(label) => format!("{leading}{new_target}{trailing}|{label}"),
+            None => format!("{leading}{new_target}{trailing}"),
+        };
+        if replaced != inner {
+            replacements.push((inner_start, inner_end, replaced));
+        }
+    }
+    if replacements.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(doc.len() + 32);
+    let mut cursor = 0;
+    for (start, end, replaced) in replacements {
+        if start < cursor || end > doc.len() {
+            continue;
+        }
+        out.push_str(&doc[cursor..start]);
+        out.push_str(&replaced);
+        cursor = end;
+    }
+    out.push_str(&doc[cursor..]);
+    Some(out)
+}
+
 /// Interpreter calls outside fenced and inline code.
 pub fn parse_interpreter_calls(doc: &str) -> Vec<InterpreterCall> {
     let mut calls = Vec::new();
@@ -645,6 +712,9 @@ pub struct TwoHopLink {
 pub struct LinkIndex {
     pub outgoing: std::collections::BTreeMap<String, Vec<String>>,
     pub incoming: std::collections::BTreeMap<String, Vec<String>>,
+    /// The document ids the index was built from, so a target outside this
+    /// set can stand in as an uncreated title node.
+    documents: std::collections::BTreeSet<String>,
 }
 
 /// Normalize a stored link target for indexing: strip the canonical `id:`
@@ -661,6 +731,10 @@ impl LinkIndex {
         I: IntoIterator<Item = (String, String)>,
     {
         let mut index = Self::default();
+        let documents: Vec<(String, String)> = documents.into_iter().collect();
+        for (id, _) in &documents {
+            index.documents.insert(id.clone());
+        }
         for (id, body) in documents {
             let mut seen = std::collections::BTreeSet::new();
             for link in parse_links(&body) {
@@ -710,6 +784,25 @@ impl LinkIndex {
                     out.push(TwoHopLink {
                         via: via.clone(),
                         target: target.clone(),
+                    });
+                }
+            }
+        }
+        // Uncreated titles are shared reference nodes: the other pages
+        // pointing at the same missing title form a 2-hop group under it.
+        for missing in self
+            .outgoing_links(id)
+            .iter()
+            .filter(|target| !self.documents.contains(*target))
+        {
+            for other in self.backlinks(missing) {
+                if other == id || direct.contains(other.as_str()) {
+                    continue;
+                }
+                if seen.insert(other.clone()) {
+                    out.push(TwoHopLink {
+                        via: missing.clone(),
+                        target: other.clone(),
                     });
                 }
             }
@@ -769,6 +862,19 @@ mod link_tests {
     }
 
     #[test]
+    fn rewrites_title_links_only_in_prose_and_keeps_ids_and_code() {
+        let doc = "[[Old]] [[Old|alias]] ![[Old]] [[id:abc|Old]] [[Other]]\n```\n[[Old]]\n```\n`[[Old]]` [[Old#sec]]\n";
+        let rewritten = rewrite_title_links(doc, "Old", "New").expect("references change");
+        assert!(rewritten.contains("[[New]] [[New|alias]] ![[New]]"));
+        assert!(rewritten.contains("[[id:abc|Old]]"));
+        assert!(rewritten.contains("```\n[[Old]]\n```"));
+        assert!(rewritten.contains("`[[Old]]`"));
+        assert!(rewritten.contains("[[New#sec]]"));
+        assert_eq!(rewrite_title_links(&rewritten, "Old", "New"), None);
+        assert_eq!(rewrite_title_links("[[Old]]", "Old", "Old"), None);
+    }
+
+    #[test]
     fn ignores_embedded_fences_inside_plain_code() {
         let doc = "````markdown\n!```rust\nfn main() {}\n```\n````\n";
         assert!(scan_embedded_blocks(doc).unwrap().is_empty());
@@ -801,6 +907,26 @@ mod link_tests {
         assert_eq!(index.outgoing_links("a"), ["b"]);
         assert_eq!(index.backlinks("b"), ["a"]);
         assert!(index.backlinks("c").is_empty());
+    }
+
+    #[test]
+    fn two_hop_groups_pages_sharing_an_uncreated_title_and_keeps_missing_targets() {
+        let index = LinkIndex::from_documents([
+            ("a".to_owned(), "[[Ghost]]".to_owned()),
+            ("b".to_owned(), "[[Ghost]]".to_owned()),
+            ("c".to_owned(), "[[a]] [[Fresh]]".to_owned()),
+        ]);
+        let hops = index.two_hop("a");
+        assert!(
+            hops.iter()
+                .any(|hop| hop.via == "Ghost" && hop.target == "b"),
+            "pages sharing an uncreated title group under it: {hops:?}"
+        );
+        assert!(
+            hops.iter()
+                .any(|hop| hop.via == "c" && hop.target == "Fresh"),
+            "a missing target reached through a backlink stays visible: {hops:?}"
+        );
     }
 
     #[test]

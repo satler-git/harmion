@@ -133,6 +133,39 @@ impl<'a> LinkResolver<'a> {
         }
         None
     }
+
+    /// The title of an authored link that names no existing page and is not
+    /// ambiguous, so it can stand in the link graph as a shared uncreated
+    /// reference. Canonical `id:` links name Content and never become a
+    /// creatable title node.
+    pub fn missing_title(&self, target: &str) -> Option<String> {
+        let raw = target.trim();
+        if raw.starts_with("id:") {
+            return None;
+        }
+        let base = link_target_base(raw);
+        if base.is_empty()
+            || self.contents.contains_key(base)
+            || self.by_title.contains_key(base)
+            || self.by_alias.contains_key(base)
+        {
+            return None;
+        }
+        if base.len() == 64 && base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(base.to_owned())
+    }
+}
+
+/// The graph node for a missing page title. Shared across core and GUI so a
+/// missing reference has one stable identity.
+pub fn missing_node_key(title: &str) -> String {
+    format!("missing:{title}")
+}
+
+fn is_missing_node(id: &str) -> bool {
+    id.starts_with("missing:")
 }
 
 /// The resolved link graph shared by `list`, `workspace` and the providers.
@@ -147,6 +180,11 @@ pub struct LinkView<'a> {
     _resolver: LinkResolver<'a>,
     outgoing: BTreeMap<String, Vec<String>>,
     incoming: BTreeMap<String, Vec<String>>,
+    /// Every outgoing target including uncreated titles (`missing:<title>`),
+    /// used by the 2-hop routes while the public link lists keep existing
+    /// Content only.
+    edges: BTreeMap<String, Vec<String>>,
+    incoming_all: BTreeMap<String, Vec<String>>,
     thumbnails: BTreeMap<String, String>,
 }
 
@@ -155,9 +193,12 @@ impl<'a> LinkView<'a> {
         let resolver = LinkResolver::new(contents);
         let mut outgoing: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut incoming: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut incoming_all: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut thumbnails: BTreeMap<String, String> = BTreeMap::new();
         for (id, content) in contents {
             let mut targets = Vec::new();
+            let mut all = Vec::new();
             for link in parse_links(&content.body) {
                 if link.embed {
                     if !thumbnails.contains_key(id)
@@ -168,28 +209,45 @@ impl<'a> LinkView<'a> {
                     }
                     continue;
                 }
-                let Some(target) = resolver.resolve(&link.target) else {
+                let target = if let Some(target) = resolver.resolve(&link.target) {
+                    target.id.clone()
+                } else if let Some(title) = resolver.missing_title(&link.target) {
+                    missing_node_key(&title)
+                } else {
                     continue;
                 };
-                if !targets.iter().any(|existing| existing == &target.id) {
-                    targets.push(target.id.clone());
+                if !all.iter().any(|existing| existing == &target) {
+                    all.push(target.clone());
+                }
+                if !is_missing_node(&target) && !targets.iter().any(|existing| existing == &target)
+                {
+                    targets.push(target);
                 }
             }
-            for target in &targets {
+            for target in &all {
                 if target == id {
                     continue;
                 }
-                let senders = incoming.entry(target.clone()).or_default();
+                let senders = incoming_all.entry(target.clone()).or_default();
                 if !senders.iter().any(|sender| sender == id) {
                     senders.push(id.clone());
                 }
+                if !is_missing_node(target) {
+                    let senders = incoming.entry(target.clone()).or_default();
+                    if !senders.iter().any(|sender| sender == id) {
+                        senders.push(id.clone());
+                    }
+                }
             }
             outgoing.insert(id.clone(), targets);
+            edges.insert(id.clone(), all);
         }
         Self {
             _resolver: resolver,
             outgoing,
             incoming,
+            edges,
+            incoming_all,
             thumbnails,
         }
     }
@@ -211,14 +269,21 @@ impl<'a> LinkView<'a> {
     }
 
     /// Pages reachable from a backlink, excluding the page itself and its
-    /// direct outgoing links.
+    /// direct outgoing links. Uncreated titles are graph nodes too: a shared
+    /// missing reference is shown as a 2-hop anchor with the other pages that
+    /// refer to it as children, and a missing target through a backlink stays
+    /// visible as an uncreated card.
     pub fn two_hop(&self, id: &str) -> Vec<TwoHopLink> {
-        let direct: std::collections::BTreeSet<&str> =
-            self.outgoing(id).iter().map(String::as_str).collect();
+        let direct: std::collections::BTreeSet<&str> = self
+            .edges
+            .get(id)
+            .map(|targets| targets.iter().map(String::as_str).collect())
+            .unwrap_or_default();
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
         for via in self.backlinks(id) {
-            for target in self.outgoing(via) {
+            let targets = self.edges.get(via).map(Vec::as_slice).unwrap_or(&[]);
+            for target in targets {
                 if target == id || direct.contains(target.as_str()) {
                     continue;
                 }
@@ -227,6 +292,28 @@ impl<'a> LinkView<'a> {
                         via: via.clone(),
                         target: target.clone(),
                     });
+                }
+            }
+        }
+        // Shared uncreated reference: pages that point at the same missing
+        // title are grouped under that missing title as their via.
+        if let Some(targets) = self.edges.get(id) {
+            for missing in targets.iter().filter(|target| is_missing_node(target)) {
+                let referrers = self
+                    .incoming_all
+                    .get(missing)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for other in referrers {
+                    if other == id || direct.contains(other.as_str()) {
+                        continue;
+                    }
+                    if seen.insert(other.clone()) {
+                        out.push(TwoHopLink {
+                            via: missing.clone(),
+                            target: other.clone(),
+                        });
+                    }
                 }
             }
         }

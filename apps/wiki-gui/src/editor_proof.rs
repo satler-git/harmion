@@ -553,6 +553,8 @@ pub(crate) struct EditorOptions {
     pub(crate) find_highlights: Option<Signal<FindHighlights>>,
     /// `[[...]]` link completion popup, wired on the main body editor.
     pub(crate) completion: Option<CompletionBinding>,
+    /// Right-click on a body link opens the shell's link menu at the pointer.
+    pub(crate) link_context: Option<Rc<dyn Fn(LinkActivation, PointF)>>,
 }
 
 impl Default for EditorOptions {
@@ -575,6 +577,7 @@ impl Default for EditorOptions {
             scroll: None,
             find_highlights: None,
             completion: None,
+            link_context: None,
         }
     }
 }
@@ -1207,6 +1210,7 @@ pub(crate) fn editor_view(
     let scroll = options.scroll;
     let find_highlights = options.find_highlights;
     let completion = options.completion;
+    let link_context = options.link_context;
     let last_rows: Rc<RefCell<Option<Vec<Row>>>> = Rc::new(RefCell::new(None));
     // A grammar is compiled off-thread by the highlighter. Re-run the editor's
     // decorations once it arrives so Tree-sitter colours appear without a
@@ -1228,6 +1232,7 @@ pub(crate) fn editor_view(
     };
     let click_links = links.clone();
     let source_id = source_id.to_owned();
+    let context_source_id = source_id.clone();
     let (body_font, body_size, body_height) = if code {
         (super::fonts().1.clone(), TYPE_CODE_EDITOR, LINE_CODE_EDITOR)
     } else {
@@ -1308,7 +1313,7 @@ pub(crate) fn editor_view(
     if !code {
         let decorate_path = path.clone();
         let decorate_rows_cache = last_rows.clone();
-        let list_metrics = ListMetrics::body(super::fonts().0.as_str(), body_size, body_height);
+        let list_metrics = ListMetrics::body(crate::fonts().0.as_str(), body_size, body_height);
         let decorate_completion = completion.clone();
         editor_widget = editor_widget
             .decorate(move |cx| {
@@ -1361,6 +1366,19 @@ pub(crate) fn editor_view(
                 };
                 click_links(&activation);
             });
+        if let Some(open_context) = link_context {
+            let context_source = context_source_id.clone();
+            editor_widget = editor_widget.on_aux_click(move |event| {
+                if !matches!(event.button, Some(PointerButton::Secondary)) {
+                    return;
+                }
+                let Some(activation) = link_at_pointer(editor, &context_source, event) else {
+                    return;
+                };
+                event.stop_propagation();
+                open_context(activation, event.position);
+            });
+        }
     } else if let Some(language) = code_language {
         let decorate_rows_cache = last_rows.clone();
         editor_widget = editor_widget.decorate(move |cx| {
@@ -1523,6 +1541,43 @@ fn skip_fold_motion(
 /// or embed block are not activatable (requirements §5.2: コード/埋め込み内は
 /// 対象外), so a click there never opens a page or the chooser.
 fn link_at_click(
+    editor: EditorRef,
+    source_id: &str,
+    event: &PointerEvent,
+) -> Option<LinkActivation> {
+    let text = editor.text();
+    // A press places the caret before the click fires; that byte is the
+    // source position under the pointer even when revealing the caret line's
+    // raw syntax reflows the row under the pointer. Try it first so a plain
+    // single click navigates immediately instead of only placing the caret.
+    // A non-collapsed selection (double click) falls back to its endpoints.
+    let press = editor.with(|data| {
+        if data.anchor == data.focus {
+            vec![data.focus]
+        } else {
+            vec![data.anchor, data.focus.saturating_sub(1), data.focus]
+        }
+    });
+    let fallback = editor.offset_at(event.position);
+    for at in press.unwrap_or_default().into_iter().chain(fallback) {
+        if at > text.len() || link_is_in_code_or_embed(&text, at) {
+            continue;
+        }
+        if let Some(click) = link_hit_at(&text, at, editor) {
+            return Some(LinkActivation {
+                source_id: source_id.to_owned(),
+                target: click.target.clone(),
+                gesture: link_gesture(event.modifiers),
+                click: Some(click),
+            });
+        }
+    }
+    None
+}
+
+/// The link under a right-click, without touching the caret: the editor's
+/// layout has not changed, so the pointer's byte decides directly.
+fn link_at_pointer(
     editor: EditorRef,
     source_id: &str,
     event: &PointerEvent,
@@ -1784,11 +1839,11 @@ fn indent_view(width: f32, metrics: ListMetrics) -> View {
         .into_view()
 }
 
-/// A tab shown as four spaces instead of a missing-glyph box. The spaces
-/// inherit the surrounding font and line height, so the caret and the text
-/// after the tab line up with the rendered width.
+/// A tab shown as two spaces instead of a missing-glyph box. Two spaces is
+/// the shared indent step of lists, rules and the outliner; the spaces inherit
+/// the surrounding font and line height so the text after the tab lines up.
 fn tab_view() -> View {
-    text("    ").into_view()
+    text("  ").into_view()
 }
 
 /// A GFM task checkbox on an inactive line. Clicking toggles the source as one
@@ -1859,6 +1914,7 @@ fn fold_chevron_view(
     line_start: usize,
     is_folded: bool,
     metrics: ListMetrics,
+    gutter_shift: f32,
 ) -> View {
     // A negative left margin of the hit width makes the inline box take no
     // room in the line while its 28px-wide rect (which hit-testing needs)
@@ -1869,6 +1925,8 @@ fn fold_chevron_view(
         .w(HIT_TARGET)
         .h(metrics.line_height)
         .ml(-HIT_TARGET)
+        .relative()
+        .left(-gutter_shift)
         .pl(12.0_f32)
         .mb(-metrics.descent())
         .flex()
@@ -1925,46 +1983,65 @@ fn fold_ellipsis_view(metrics: ListMetrics) -> View {
         .into_view()
 }
 
-/// A vertical indent guide drawn at the indent column's x. The inline box has
-/// zero width so it never shifts the text; a solid guide is one line and a
-/// dashed guide repeats the Android 3dp-on / 6dp-off pattern across rows.
-fn guide_view(metrics: ListMetrics, dashed: bool, line: usize, x: f32) -> View {
-    let left = x - GUIDE_WIDTH / 2.0;
-    let mut root = div()
-        .relative()
-        .w(0.0_f32)
-        .h(metrics.line_height)
-        .mb(-metrics.descent());
-    let color = if dashed { HAIRLINE } else { HAIRLINE_STRONG };
-    let line_style = |y: f32, height: f32| {
-        div()
-            .absolute()
-            .left(left)
-            .top(y)
-            .w(GUIDE_WIDTH)
-            .h(height)
-            .bg(color)
-    };
-    if !dashed {
-        return root.child(line_style(0.0, metrics.line_height)).into_view();
-    }
+/// One row background image holding every guide on a line. The image is as
+/// tall as the dash period and tiles down the row's whole height: wrapped
+/// continuation lines and padding inside the line container stay covered, so
+/// a solid guide never breaks at a wrap or a row gap, and a dashed guide keeps
+/// its 3px-on / 6px-off rhythm across rows. Columns are transparent except on
+/// the guides' 2px strokes.
+fn guide_tile(guides: &[(f32, bool)]) -> (ImageSource, f32) {
     let period = GUIDE_DASH_ON + GUIDE_DASH_OFF;
-    let phase = (line as f32 * metrics.line_height) % period;
-    let mut y = if phase < GUIDE_DASH_ON {
-        let remaining = (GUIDE_DASH_ON - phase).min(metrics.line_height);
-        if remaining > 0.0 {
-            root = root.child(line_style(0.0, remaining));
-        }
-        GUIDE_DASH_ON - phase + GUIDE_DASH_OFF
-    } else {
-        period - phase
-    };
-    while y < metrics.line_height {
-        let height = GUIDE_DASH_ON.min(metrics.line_height - y);
-        root = root.child(line_style(y, height));
-        y += period;
+    let lefts: Vec<(u32, bool)> = guides
+        .iter()
+        .map(|&(x, dashed)| ((x - GUIDE_WIDTH / 2.0).max(0.0).round() as u32, dashed))
+        .collect();
+    let width = lefts
+        .iter()
+        .map(|(x, _)| x + GUIDE_WIDTH as u32)
+        .max()
+        .unwrap_or(1);
+    let height = period.round() as u32;
+    let key = format!(
+        "{width}x{height}:{}",
+        lefts
+            .iter()
+            .map(|(x, dashed)| format!("{x}{}", if *dashed { 'd' } else { 's' }))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    thread_local! {
+        static TILES: RefCell<HashMap<String, (ImageSource, f32)>> =
+            RefCell::new(HashMap::new());
     }
-    root.into_view()
+    TILES.with(|tiles| {
+        if let Some(tile) = tiles.borrow().get(&key) {
+            return tile.clone();
+        }
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let on_rows = GUIDE_DASH_ON.round() as u32;
+        for &(left, dashed) in &lefts {
+            let color = if dashed { HAIRLINE } else { HAIRLINE_STRONG };
+            let rgba = [
+                (color.r * 255.0).round() as u8,
+                (color.g * 255.0).round() as u8,
+                (color.b * 255.0).round() as u8,
+                (color.a * 255.0).round() as u8,
+            ];
+            let rows = if dashed { on_rows.min(height) } else { height };
+            for y in 0..rows {
+                for dx in 0..(GUIDE_WIDTH as u32) {
+                    let x = left + dx;
+                    if x < width {
+                        let at = ((y * width + x) * 4) as usize;
+                        pixels[at..at + 4].copy_from_slice(&rgba);
+                    }
+                }
+            }
+        }
+        let tile = (ImageSource::rgba(width, height, pixels), period);
+        tiles.borrow_mut().insert(key, tile.clone());
+        tile
+    })
 }
 
 /// Adds a strikethrough to the body of a completed task, keeping any inline
@@ -2232,14 +2309,6 @@ fn decorate_rows(
         usize::MAX
     };
     let selection = cx.selection();
-    let marker_near = |line: usize, line_start: usize, start: usize, end: usize| -> bool {
-        let marker_start = line_start + start;
-        let marker_end = line_start + end;
-        if line == caret_line && cx.focus >= marker_start && cx.focus <= marker_end {
-            return true;
-        }
-        !selection.is_empty() && selection.start <= marker_end && marker_start <= selection.end
-    };
     let mono = super::fonts().1.as_str();
     let mut looks: Vec<LineLook> = vec![LineLook::default(); line_count];
     let hidden_lines: BTreeSet<usize> = if folded.is_some() && !folds.is_empty() {
@@ -2260,8 +2329,8 @@ fn decorate_rows(
     // Leading whitespace is drawn at the same fixed 33px step the indent
     // guides use, on the caret/selection line too. The raw source never decides
     // the visual indent, so entering a list line no longer shifts it left or
-    // lets a guide run through the text. Tabs become four-space boxes so they
-    // never render as missing-glyph squares.
+    // lets a guide run through the text. Tabs become two-space boxes (the
+    // shared indent step) so they never render as missing-glyph squares.
     let protected_lines: BTreeSet<usize> = document
         .as_ref()
         .map(|document| {
@@ -2282,8 +2351,76 @@ fn decorate_rows(
             lines
         })
         .unwrap_or_default();
+    let measure_prefix = |text: &str| -> f32 {
+        if text.contains('\t') {
+            metrics.measure(&text.replace('\t', "  "))
+        } else {
+            metrics.measure(text)
+        }
+    };
+    // The raw source prefix of a line the caret or selection is in: leading
+    // whitespace plus the list marker. Those lines keep every source byte as
+    // text (no replacement or zero-width pad widget) and align the body with a
+    // line padding instead, so caret and selection rectangles map 1:1.
+    let mut marker_ranges: Vec<Option<(usize, usize, f32, bool)>> = vec![None; line_count];
+    if let Some(document) = &document {
+        for block in &document.blocks {
+            let BlockKind::Bullet { marker, .. } = &block.kind else {
+                continue;
+            };
+            let first = block.start_line.saturating_sub(1);
+            if first >= line_count {
+                continue;
+            }
+            let range = cx.line(first);
+            let line = &cx.text[range.clone()];
+            if let Some(task) =
+                task_item_at(cx.text, range.start).filter(|task| task.start == range.start)
+            {
+                marker_ranges[first] = Some((
+                    task.marker_start - range.start,
+                    task.marker_end - range.start,
+                    TASK_MARKER_SLOT,
+                    true,
+                ));
+                continue;
+            }
+            let (start, end, slot) = match marker {
+                ListMarker::Bullet(ch) => match line.find(*ch) {
+                    Some(at) => {
+                        let mut end = at + ch.len_utf8();
+                        if line.as_bytes().get(end) == Some(&b' ') {
+                            end += 1;
+                        }
+                        (at, end, LIST_GUTTER)
+                    }
+                    None => continue,
+                },
+                ListMarker::Ordered { number, delimiter } => {
+                    let marker_text = format!("{number}{delimiter}");
+                    let Some(at) = line.find(&marker_text) else {
+                        continue;
+                    };
+                    let mut end = at + marker_text.len();
+                    if line.as_bytes().get(end) == Some(&b' ') {
+                        end += 1;
+                    }
+                    let shown = if line.as_bytes().get(end - 1) == Some(&b' ') {
+                        format!("{number}{delimiter} ")
+                    } else {
+                        marker_text
+                    };
+                    (at, end, metrics.measure(&shown))
+                }
+            };
+            marker_ranges[first] = Some((start, end, slot, false));
+        }
+    }
     let mut leading_ws = vec![0usize; line_count];
     let mut indent_widths = vec![0.0f32; line_count];
+    let mut raw_prefix = vec![false; line_count];
+    let mut prefix_padding = vec![0.0f32; line_count];
+    let mut prefix_raw_width = vec![0.0f32; line_count];
     for (line, look) in looks.iter_mut().enumerate() {
         let range = cx.line(line);
         let line_text = &cx.text[range.clone()];
@@ -2293,7 +2430,7 @@ fn decorate_rows(
             .count();
         leading_ws[line] = ws;
         let protected = protected_lines.contains(&line);
-        if ws > 0 && !protected {
+        let width = if ws > 0 && !protected {
             let cols: usize = line_text[..ws]
                 .bytes()
                 .map(|byte| if byte == b'\t' { 2 } else { 1 })
@@ -2301,15 +2438,48 @@ fn decorate_rows(
             let levels = cols.div_ceil(2);
             let width = levels as f32 * LIST_INDENT_STEP;
             indent_widths[line] = width;
-            if width > 0.0 {
-                let key = hash_of(&format!("lead {line} {ws} {levels}"));
-                look.replace.push((
-                    0..ws,
-                    Some(Widget::new(key, move || indent_view(width, metrics))),
-                ));
+            width
+        } else {
+            0.0
+        };
+        let marker = marker_ranges[line];
+        let prefix_end = marker.map_or(ws, |(_, end, _, _)| end);
+        let raw = if protected || prefix_end == 0 {
+            false
+        } else if let Some((_, _, _, whole_line)) = marker {
+            if whole_line {
+                line == caret_line
+                    || (!selection.is_empty()
+                        && selection.start < range.start + prefix_end
+                        && range.start < selection.end)
+            } else {
+                (line == caret_line
+                    && cx.focus >= range.start
+                    && cx.focus <= range.start + prefix_end)
+                    || (!selection.is_empty()
+                        && selection.start <= range.start + prefix_end
+                        && range.start <= selection.end)
             }
+        } else {
+            (line == caret_line && cx.focus >= range.start && cx.focus <= range.start + ws)
+                || (!selection.is_empty()
+                    && selection.start <= range.start + ws
+                    && range.start <= selection.end)
+        };
+        if raw {
+            raw_prefix[line] = true;
+            let raw_width = measure_prefix(&line_text[..prefix_end]);
+            let desired = width + marker.map_or(0.0, |(_, _, slot, _)| slot);
+            prefix_raw_width[line] = raw_width;
+            prefix_padding[line] = (desired - raw_width).max(0.0).ceil();
+        } else if ws > 0 && !protected && width > 0.0 {
+            let key = hash_of(&format!("lead {line} {ws} {marker:?}"));
+            look.replace.push((
+                0..ws,
+                Some(Widget::new(key, move || indent_view(width, metrics))),
+            ));
         }
-        let tab_from = if protected { 0 } else { ws };
+        let tab_from = if protected || raw_prefix[line] { 0 } else { ws };
         for (at, byte) in line_text.bytes().enumerate().skip(tab_from) {
             if byte == b'\t' {
                 let key = hash_of(&format!("tab {line} {at}"));
@@ -2481,27 +2651,16 @@ fn decorate_rows(
                         // A task line's marker includes the checkbox and its
                         // trailing space. On inactive lines the marker becomes
                         // the checkbox widget and a checked item's body is
-                        // struck through; the caret's line keeps raw source,
-                        // padded to the same 26px slot so the body never moves.
+                        // struck through; the caret's line keeps raw source
+                        // with no zero-width pad widget, aligned by its line
+                        // padding and wrapping at the raw prefix width.
                         let start = task.marker_start - line_range.start;
                         let end = task.marker_end - line_range.start;
-                        let touched = first == caret_line
-                            || (selection.start < line_range.start + end
-                                && line_range.start < selection.end);
-                        if touched {
+                        if raw_prefix[first] {
                             look.marks.push((
                                 start..end,
                                 Rc::new(Style::default().text_color(TEXT_FAINT)),
                             ));
-                            let raw = metrics.measure(&line[start..end]);
-                            let pad = (TASK_MARKER_SLOT - raw).max(0.0);
-                            if pad > 0.0 {
-                                let key = hash_of(&format!("task-pad {first} {end}"));
-                                look.replace.push((
-                                    end..end,
-                                    Some(Widget::new(key, move || indent_view(pad, metrics))),
-                                ));
-                            }
                         } else {
                             let key = hash_of(&format!(
                                 "task {first} {} {}",
@@ -2525,7 +2684,11 @@ fn decorate_rows(
                         if task.checked {
                             add_strikethrough(look, end, line.len());
                         }
-                        look.hanging_indent = indent_width + TASK_MARKER_SLOT;
+                        look.hanging_indent = if raw_prefix[first] {
+                            prefix_raw_width[first]
+                        } else {
+                            indent_width + TASK_MARKER_SLOT
+                        };
                     } else {
                         let prefix = match marker {
                             ListMarker::Bullet(ch) => line.find(*ch).map(|at| {
@@ -2547,30 +2710,19 @@ fn decorate_rows(
                             }
                         };
                         if let Some((start, end)) = prefix {
-                            let touched = marker_near(first, line_range.start, start, end);
+                            let touched = raw_prefix[first];
                             match marker {
                                 ListMarker::Bullet(_) => {
-                                    look.hanging_indent = indent_width + LIST_GUTTER;
+                                    look.hanging_indent = if touched {
+                                        prefix_raw_width[first]
+                                    } else {
+                                        indent_width + LIST_GUTTER
+                                    };
                                     if touched {
                                         look.marks.push((
                                             start..end,
                                             Rc::new(Style::default().text_color(TEXT_FAINT)),
                                         ));
-                                        // Keep the source marker, including its
-                                        // space, intact and add the slot pad
-                                        // after it so no character becomes a
-                                        // zero-width replaced range.
-                                        let raw = metrics.measure(&line[start..end]);
-                                        let pad = (LIST_GUTTER - raw).max(0.0);
-                                        if pad > 0.0 {
-                                            let key = hash_of(&format!("bullet-pad {first} {end}"));
-                                            look.replace.push((
-                                                end..end,
-                                                Some(Widget::new(key, move || {
-                                                    indent_view(pad, metrics)
-                                                })),
-                                            ));
-                                        }
                                     } else {
                                         let key = hash_of(&format!("list {first} dot"));
                                         look.replace.push((
@@ -2585,7 +2737,11 @@ fn decorate_rows(
                                     } else {
                                         format!("{number}{delimiter}")
                                     };
-                                    look.hanging_indent = indent_width + metrics.measure(&shown);
+                                    look.hanging_indent = if touched {
+                                        prefix_raw_width[first]
+                                    } else {
+                                        indent_width + metrics.measure(&shown)
+                                    };
                                     if touched {
                                         look.marks.push((
                                             start..end,
@@ -2725,26 +2881,48 @@ fn decorate_rows(
         }
     }
 
-    // Indent guides and fold chevrons sit on every visible line. Their inline
-    // boxes have zero width, so they never shift the body text; guides place
-    // themselves by indent column so blank and non-list lines match.
+    // The raw-prefix alignment padding and the indent guides share the line's
+    // row style. Guides are a tiled row background, so they cover the whole
+    // line container: wrapped continuation lines and padding stay continuous
+    // instead of drawing a fixed-height inline box on the first visual line.
+    for (line, look) in looks.iter_mut().enumerate() {
+        let mut style = look.style.as_deref().cloned().unwrap_or_default();
+        let mut styled = false;
+        if prefix_padding[line] > 0.0 {
+            style.padding_left = Some(style.padding_left.unwrap_or(0.0) + prefix_padding[line]);
+            styled = true;
+        }
+        let line_guides: Vec<(f32, bool)> = guides
+            .iter()
+            .filter(|guide| guide.line == line)
+            .map(|guide| (metrics.guide_x(guide.anchor), guide.dashed))
+            .collect();
+        if !line_guides.is_empty() {
+            let (image, period) = guide_tile(&line_guides);
+            let any_dashed = line_guides.iter().any(|(_, dashed)| *dashed);
+            let phase = if any_dashed {
+                -((line as f32 * metrics.line_height) % period)
+            } else {
+                0.0
+            };
+            style.background_image = Some(Some(image));
+            style.background_size = Some(BackgroundSize::Auto);
+            style.background_repeat = Some(BackgroundRepeat::RepeatY);
+            style.background_position = Some((Length::Px(0.0), Length::Px(phase)));
+            styled = true;
+        }
+        if styled {
+            look.style = Some(Rc::new(style));
+        }
+    }
+
+    // Fold chevrons stay in the left gutter on every visible line. Their
+    // inline boxes have zero width, so they never shift the body text.
     for (line, look) in looks.iter_mut().enumerate() {
         if hidden_lines.contains(&line) {
             continue;
         }
         let line_range = cx.line(line);
-        for guide in guides.iter().filter(|guide| guide.line == line) {
-            let anchor = guide.anchor;
-            let key = hash_of(&format!("guide {line} {anchor} {}", guide.dashed));
-            let dashed = guide.dashed;
-            let x = metrics.guide_x(anchor);
-            look.replace.push((
-                0..0,
-                Some(Widget::new(key, move || {
-                    guide_view(metrics, dashed, line, x)
-                })),
-            ));
-        }
         if let Some(fold_signal) = folded
             && let Some(control) = controls.get(&line_range.start)
             && control.line_start == line_range.start
@@ -2769,10 +2947,24 @@ fn decorate_rows(
                 ));
                 let line_start = control.line_start;
                 let is_folded = control.folded;
+                let gutter_shift = if raw_prefix[line] {
+                    let ws = leading_ws[line];
+                    let range = cx.line(line);
+                    prefix_padding[line] + measure_prefix(&cx.text[range.start..range.start + ws])
+                } else {
+                    0.0
+                };
                 look.replace.push((
                     anchor..anchor,
                     Some(Widget::new(key, move || {
-                        fold_chevron_view(editor, fold_signal, line_start, is_folded, metrics)
+                        fold_chevron_view(
+                            editor,
+                            fold_signal,
+                            line_start,
+                            is_folded,
+                            metrics,
+                            gutter_shift,
+                        )
                     })),
                 ));
             }
@@ -4455,7 +4647,7 @@ fn attachment_block_view(
         let menu_name = name.clone();
         let menu_bytes = bytes.clone();
         let menu_media_type = media_type.clone();
-        let sans = super::fonts().0.clone();
+        let sans = crate::fonts().0.clone();
         let menu_handle = menu_handle.clone();
         dyn_view(move || {
             if !menu_handle.is_open() {
@@ -4640,7 +4832,7 @@ fn pending_attachment_view(
                 .flex_none()
                 .child(
                     text(status)
-                        .font_family(super::fonts().0.as_str())
+                        .font_family(crate::fonts().0.as_str())
                         .text_size(TYPE_CAPTION)
                         .text_color(TEXT_MUTED),
                 )
@@ -4858,7 +5050,7 @@ fn collection_body_view(
     bracket_margin: Option<Signal<f32>>,
     scroll: Option<NodeRef>,
 ) -> View {
-    let sans = super::fonts().0.clone();
+    let sans = crate::fonts().0.clone();
     let mut column = div()
         .flex()
         .flex_col()
@@ -4967,7 +5159,7 @@ fn page_embed_cap(
     unlink: Option<EmbedUnlink>,
     read_only: bool,
 ) -> Div {
-    let sans = super::fonts().0.clone();
+    let sans = crate::fonts().0.clone();
     let title = content.title.clone();
     let id = content.id.clone();
     let kind = content.kind.clone();
@@ -5153,7 +5345,7 @@ fn page_embed_body_view(
     direct_focus: Signal<bool>,
     scroll: Option<NodeRef>,
 ) -> View {
-    let sans = super::fonts().0.clone();
+    let sans = crate::fonts().0.clone();
     if depth <= 2
         && !content.id.is_empty()
         && !embed_has_fragment(embed)
@@ -5203,6 +5395,7 @@ fn page_embed_body_view(
                 scroll,
                 find_highlights: None,
                 completion: None,
+                link_context: None,
             },
         )
         .read_only(false)
@@ -5368,6 +5561,7 @@ fn embed_body_view(
                 scroll,
                 find_highlights: None,
                 completion: None,
+                link_context: None,
             },
         )
         .read_only(false)
@@ -5547,7 +5741,7 @@ fn embed_body_view(
 /// and the same two explicit actions, without a danger color: the server
 /// answered, so this is a conflict, not a failure.
 fn embed_conflict_notice(conflict: &Conflict, reload: Rc<dyn Fn()>, resume: Rc<dyn Fn()>) -> View {
-    let sans = super::fonts().0.clone();
+    let sans = crate::fonts().0.clone();
     let fields = conflict
         .fields
         .iter()
@@ -5588,7 +5782,7 @@ fn embed_conflict_notice(conflict: &Conflict, reload: Rc<dyn Fn()>, resume: Rc<d
 }
 
 fn embed_conflict_action(label: &str, click: impl Fn() + 'static) -> Div {
-    let sans = super::fonts().0.clone();
+    let sans = crate::fonts().0.clone();
     div()
         .h(28.0_f32)
         .px(8.0_f32)
@@ -5611,7 +5805,7 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
     if let EmbedRef::Query { .. } = embed {
         // A query has no single target page to open: at the depth limit it
         // shows a quiet non-clickable state instead of a link.
-        let sans = super::fonts().0.as_str();
+        let sans = crate::fonts().0.as_str();
         return div()
             .flex()
             .flex_row()
@@ -5630,7 +5824,7 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
     if let EmbedRef::Interpreter { provider, args } = embed {
         // An Interpreter has no target page to open, so its depth-4 fallback is
         // plain non-clickable text instead of a link.
-        let sans = super::fonts().0.as_str();
+        let sans = crate::fonts().0.as_str();
         let args = args.trim();
         let label = if args.is_empty() {
             provider.clone()
@@ -5652,7 +5846,7 @@ fn embed_link_view(embed: &EmbedRef, state: &EmbedState, resolver: Rc<dyn EmbedR
             )
             .into_view();
     }
-    let sans = super::fonts().0.as_str();
+    let sans = crate::fonts().0.as_str();
     let (title, id, kind) = match state {
         EmbedState::Resolved(content) => {
             let title = if content.title.is_empty() {
@@ -5728,7 +5922,7 @@ fn quiet_embed_row(
     message: Option<&str>,
     unlink: Option<EmbedUnlink>,
 ) -> View {
-    let sans = super::fonts().0.as_str();
+    let sans = crate::fonts().0.as_str();
     let menu = signal(false);
     let menu_handle = MenuHandle::new(menu, resolver);
     let title = embed_fallback_title(embed);
@@ -7656,8 +7850,35 @@ mod tests {
         })
     }
 
+    /// The window x of a source byte's glyph on a row, accounting for the
+    /// raw-prefix line padding and the replaced marker boxes.
+    fn glyph_x(proof: &Proof, row: usize, source_byte: usize) -> i32 {
+        use anti_webui::core::text::editor::RowLink;
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let row_id = d.nodes[host].children[row];
+            let text = d.nodes[row_id]
+                .children
+                .first()
+                .copied()
+                .expect("the row's text node");
+            let node = &d.nodes[text];
+            let NodeKind::Text(t) = &node.kind else {
+                panic!("row text node");
+            };
+            let link: &RowLink = t.row.as_deref().expect("row link");
+            let shown = link.to_display(source_byte);
+            let rect = t
+                .layout
+                .caret_rect(shown, anti_webui::core::text::Affinity::Downstream, 1);
+            let window_rect = d.window_rect(text).expect("text laid out");
+            window_rect.x + rect.x
+        })
+    }
+
     /// Where the body text starts after the row's inline indentation/marker
     /// boxes: the right edge of its last positive-width inline box.
+    #[allow(dead_code)]
     fn body_start_x(proof: &Proof, row: usize) -> i32 {
         let host = proof.host.get().expect("editor node");
         with_doc(|d| {
@@ -9878,6 +10099,26 @@ mod tests {
     }
 
     #[test]
+    fn a_single_click_navigates_a_link_even_when_its_markers_reveal_under_the_pointer() {
+        let proof = Proof::new();
+        proof.source.set("intro\n[[Folio|Label]]".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        // Inactive line hides `[[` and `|Folio`; press on the visible label.
+        let label_start = proof.source.get_untracked().find("Label").unwrap();
+        let link = point_in_line_range(&proof, 1, label_start..label_start + 5);
+        click(&mut ui, link, 0);
+
+        let opened = proof.links.borrow();
+        assert_eq!(opened.len(), 1, "the first click opens the link");
+        assert_eq!(opened[0].target, "Folio");
+        assert_eq!(opened[0].gesture, LinkGesture::Current);
+    }
+
+    #[test]
     fn clicking_a_link_opens_it_with_the_click_gesture_and_a_plain_byte_does_not() {
         let proof = Proof::new();
         proof.source.set("[[Folio]]\nplain".to_owned());
@@ -10469,24 +10710,81 @@ mod tests {
         })
     }
 
-    /// Leaves of a row painted as an indent guide (2px HAIRLINE_STRONG).
+    /// Guide strokes painted by a row's background tile, expanded to window
+    /// rectangles. A solid guide covers the whole line container; a dashed
+    /// guide is cut into its on-runs.
     fn row_guide_rects(proof: &Proof, row: usize) -> Vec<RectI> {
         let host = proof.host.get().expect("editor node");
         with_doc(|d| {
             let row_id = d.nodes[host].children[row];
-            let mut out = Vec::new();
-            let mut stack = vec![row_id];
-            while let Some(id) = stack.pop() {
-                let node = &d.nodes[id];
-                if node.children.is_empty()
-                    && (node.computed.background == HAIRLINE_STRONG
-                        || node.computed.background == HAIRLINE)
-                    && let Some(rect) = d.window_rect(id)
-                    && rect.width <= 2
-                {
-                    out.push(rect);
+            let Some(row_rect) = d.window_rect(row_id) else {
+                return Vec::new();
+            };
+            let Some(ImageSource::Pixels(pixels)) = &d.nodes[row_id].computed.background_image
+            else {
+                return Vec::new();
+            };
+            let width = pixels.width as usize;
+            let height = pixels.height as usize;
+            let colored = |x: usize, y: usize| -> bool {
+                let at = (y * width + x) * 4;
+                pixels.data.get(at + 3).copied().unwrap_or(0) > 0
+            };
+            let rows: Vec<bool> = (0..height)
+                .map(|y| (0..width).any(|x| colored(x, y)))
+                .collect();
+            let _ = rows;
+            let mut columns = Vec::new();
+            let mut x = 0;
+            while x < width {
+                if !(0..height).any(|y| colored(x, y)) {
+                    x += 1;
+                    continue;
                 }
-                stack.extend(node.children.iter().copied());
+                let start = x;
+                while x < width && (0..height).any(|y| colored(x, y)) {
+                    x += 1;
+                }
+                let pattern: Vec<bool> = (0..height).map(|y| colored(start, y)).collect();
+                columns.push((start, x - start, pattern));
+            }
+            let mut out = Vec::new();
+            for (col, col_width, pattern) in columns {
+                if pattern.iter().all(|on| *on) {
+                    out.push(RectI::new(
+                        row_rect.x + col as i32,
+                        row_rect.y,
+                        col_width as i32,
+                        row_rect.height,
+                    ));
+                    continue;
+                }
+                let phase = match &d.nodes[row_id].computed.background_position {
+                    (_, Length::Px(value)) => (-*value).round() as i32,
+                    _ => 0,
+                };
+                let mut y = 0;
+                while y < row_rect.height {
+                    let sample = ((y + phase).rem_euclid(height as i32)) as usize;
+                    if !pattern[sample] {
+                        y += 1;
+                        continue;
+                    }
+                    let start = y;
+                    while y < row_rect.height {
+                        let sample = ((y + phase).rem_euclid(height as i32)) as usize;
+                        if !pattern[sample] {
+                            break;
+                        }
+                        y += 1;
+                    }
+                    out.push(RectI::new(
+                        row_rect.x + col as i32,
+                        row_rect.y + start,
+                        col_width as i32,
+                        y - start,
+                    ));
+                }
             }
             out
         })
@@ -10741,7 +11039,7 @@ mod tests {
             proof.folded.get_untracked().is_empty(),
             "a hidden line reveals itself when the caret enters"
         );
-        assert_eq!(displayed_rows(&proof)[3], "- child2");
+        assert_eq!(displayed_rows(&proof)[3], "  - child2");
 
         // Clicking the chevron again folds and unfolds.
         let chevron = row_clickable_rect(&proof, 1).expect("fold chevron is clickable");
@@ -10811,23 +11109,18 @@ mod tests {
         assert_eq!(solid_b.len(), 1, "one solid guide at the item's depth");
         assert_eq!(solid_c.len(), 1);
         assert_eq!(solid_b[0].x, solid_c[0].x, "same depth uses the same x");
-        assert!(
-            !dashed(&row_b).is_empty(),
-            "the parent connection is dashed"
-        );
-        assert_eq!(
-            dashed(&row_b)[0].x,
-            dashed(&row_c)[0].x,
-            "the dashed guide keeps the parent's x"
-        );
         assert_eq!(
             solid_b[0].x,
-            dashed(&row_b)[0].x,
-            "both guides sit on the parent marker's column"
+            dashed(&row_b).first().map_or(solid_b[0].x, |r| r.x),
+            "the parent connection sits on the parent marker's column"
         );
         assert!(
             row_guide_rects(&proof, 1).is_empty(),
             "depth 0 has no solid guide"
+        );
+        assert!(
+            dashed(&row_b).is_empty() || solid_b[0].x == dashed(&row_b)[0].x,
+            "a coincident dashed connection is covered by the solid guide"
         );
     }
     #[test]
@@ -10908,8 +11201,8 @@ mod tests {
         proof.editor.select(b, b);
         ui.update();
 
-        let active_b = body_start_x(&proof, 2);
-        let sibling_c = body_start_x(&proof, 3);
+        let active_b = glyph_x(&proof, 2, 4);
+        let sibling_c = glyph_x(&proof, 3, 4);
         assert_eq!(
             active_b, sibling_c,
             "the caret line's body stays at the preview indent"
@@ -10924,11 +11217,161 @@ mod tests {
         let a = proof.source.get_untracked().find("- a").unwrap() + 2;
         proof.editor.select(a, a);
         ui.update();
-        let active_a = body_start_x(&proof, 1);
-        let sibling_d = body_start_x(&proof, 4);
+        let active_a = glyph_x(&proof, 1, 2);
+        let sibling_d = glyph_x(&proof, 4, 2);
         assert_eq!(
             active_a, sibling_d,
             "a top-level caret line keeps the same body start"
+        );
+    }
+
+    #[test]
+    fn left_walks_through_a_raw_bullet_prefix_without_zero_width_sticking() {
+        let proof = Proof::new();
+        proof.source.set("  - item".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(4, 4);
+        ui.update();
+
+        // The caret line keeps the leading spaces and marker as raw text with
+        // no zero-width pad widget in the prefix.
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let row = d.nodes[host].children[0];
+            assert_eq!(
+                d.nodes[row].children.len(),
+                1,
+                "the raw bullet row holds only its text node"
+            );
+        });
+
+        let mut xs = Vec::new();
+        for _ in 0..4 {
+            xs.push(proof.editor.caret_logical_rect().expect("caret laid out").x);
+            named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        }
+        xs.push(proof.editor.caret_logical_rect().expect("caret laid out").x);
+        assert_eq!(selection(&proof), (0, 0));
+        for pair in xs.windows(2) {
+            assert!(
+                pair[0] > pair[1] + 0.5,
+                "each Left step through the raw prefix moves the caret: {xs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn selecting_link_text_in_a_bullet_uses_only_the_text_width() {
+        let proof = Proof::new();
+        proof.source.set("- メール".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        let end = proof.source.get_untracked().len();
+        proof.editor.select(end, end);
+        ui.update();
+        named(
+            &mut ui,
+            NamedKey::ArrowLeft,
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+
+        let (anchor, focus) = selection(&proof);
+        let (start, end) = (anchor.min(focus), anchor.max(focus));
+        assert_eq!(
+            proof.source.get_untracked()[start..end].to_owned(),
+            "メール",
+            "Ctrl+Shift+Left selects the word after the raw marker"
+        );
+        let host = proof.host.get().expect("editor node");
+        let rect = with_doc(|d| {
+            let row = d.nodes[host].children[0];
+            let text = d.nodes[row].children[0];
+            let NodeKind::Text(t) = &d.nodes[text].kind else {
+                panic!("row text node");
+            };
+            let selected = t.row.as_ref().and_then(|link| link.selected.clone());
+            assert_eq!(selected, Some(start..end));
+            let rects = t.layout.range_rects(start, end, 0, 0);
+            assert_eq!(rects.len(), 1);
+            rects[0]
+        });
+        // The same word laid out as plain text gives the reference width; the
+        // raw bullet selection must not include its marker or a pad box.
+        let plain = Proof::new();
+        plain.source.set("メール".to_owned());
+        let mut plain_ui = mount(plain.clone());
+        plain.host.focus();
+        plain.editor.select(0, "メール".len());
+        plain_ui.update();
+        let plain_host = plain.host.get().expect("plain editor node");
+        let word = with_doc(|d| {
+            let row = d.nodes[plain_host].children[0];
+            let text = d.nodes[row].children[0];
+            let NodeKind::Text(t) = &d.nodes[text].kind else {
+                panic!("plain text node");
+            };
+            t.layout.range_rects(0, "メール".len(), 0, 0)[0].width as f32
+        });
+        assert!(
+            (rect.width as f32 - word).abs() <= 1.0,
+            "selection width {} matches the plain word width {word}",
+            rect.width
+        );
+    }
+
+    #[test]
+    fn wrapped_list_rows_keep_the_indent_guide_over_their_whole_height() {
+        let proof = Proof::new();
+        let long = "とても長い項目の文章を何度も繰り返して折り返しを発生させる。".repeat(8);
+        proof.source.set(format!("- a\n  - {long}\n  - c\n"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let row = row_rect(&proof, 1);
+        let line = ListMetrics::body(crate::fonts().0.as_str(), TYPE_BODY, LINE_BODY).line_height;
+        assert!(
+            row.height as f32 > line * 1.8,
+            "the list item wraps onto another visual line: {row:?}"
+        );
+        let guides = row_guide_rects(&proof, 1);
+        assert!(!guides.is_empty());
+        for guide in guides {
+            assert_eq!(guide.y, row.y);
+            assert_eq!(
+                guide.height, row.height,
+                "a solid guide covers the whole wrapped row container"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_inserts_two_spaces_on_plain_lines_and_selections() {
+        let proof = Proof::new();
+        proof.source.set("a".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(1, 1);
+        ui.update();
+        named(&mut ui, NamedKey::Tab, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "a  ");
+        assert_eq!(selection(&proof), (3, 3));
+
+        proof.source.set("a\nb".to_owned());
+        proof.editor.select(0, 3);
+        ui.update();
+        named(&mut ui, NamedKey::Tab, Modifiers::default());
+        assert_eq!(
+            proof.source.get_untracked(),
+            "  a\n  b",
+            "a multi-line Tab indents each line by the same two spaces"
         );
     }
 
@@ -10959,7 +11402,7 @@ mod tests {
             let mut stack = vec![row2];
             while let Some(id) = stack.pop() {
                 if let NodeKind::Text(t) = &d.nodes[id].kind
-                    && t.text == "    "
+                    && t.text == "  "
                 {
                     return true;
                 }
@@ -10967,7 +11410,7 @@ mod tests {
             }
             false
         });
-        assert!(has_space_box, "the tab is drawn as four spaces");
+        assert!(has_space_box, "the tab is drawn as two spaces");
     }
 
     #[test]
