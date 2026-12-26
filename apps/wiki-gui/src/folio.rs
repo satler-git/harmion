@@ -16,8 +16,8 @@
 use super::*;
 use crate::editor_proof::{
     AttachmentContent, CollectionContent, CollectionItem, EditorOptions, EmbedContent, EmbedEdit,
-    EmbedRef, EmbedResolver, EmbedState, LinkActivation, LinkClick, LinkGesture, LinkOpener,
-    TitleSet, editor_view, embed_cache_key, embed_has_fragment, embeds_in, hash_of,
+    EmbedRef, EmbedResolver, EmbedState, FindHighlights, LinkActivation, LinkClick, LinkGesture,
+    LinkOpener, TitleSet, editor_view, embed_cache_key, embed_has_fragment, embeds_in, hash_of,
     intrinsic_embed_state, title_set,
 };
 use crate::folio_cards::{
@@ -37,6 +37,10 @@ use crate::write::{
     OperationReceipt, PendingWrite, WriteBasis, WriteLog, WriteOperation, WritePlan, WriteReceipt,
     WriteStatus,
 };
+use harmion_wiki_core::{
+    SearchOptions, find_matches as find_page_matches, replace_all as replace_page_all,
+    replacement_for as replace_page_match,
+};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Deref;
@@ -44,6 +48,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use time::{Date, Month, OffsetDateTime, UtcOffset, Weekday};
 
 const TOP_BAR_HEIGHT: f32 = 42.0;
+/// One `j` / `k` page scroll step in logical pixels.
+const KEY_SCROLL_STEP: f32 = 72.0;
 const BODY_WIDTH: f32 = 800.0;
 const BODY_PADDING: f32 = 24.0;
 /// The widest a breakout block grows past the column on each side. The mockup
@@ -1086,6 +1092,22 @@ pub(crate) struct FolioState {
     status_detail_open: Signal<bool>,
     /// The error log was just copied (the copy button shows a check briefly).
     status_copied: Signal<bool>,
+    /// `Ctrl+F` in-page find bar: open, query/replacement, toggles, matches and
+    /// the active match index. Non-modal; focus returns to the editor on close.
+    find_open: Signal<bool>,
+    find_query: Signal<String>,
+    find_query_input: NodeRef,
+    find_replace: Signal<String>,
+    find_replace_input: NodeRef,
+    find_focus_replace: Signal<bool>,
+    find_case_sensitive: Signal<bool>,
+    find_regex: Signal<bool>,
+    find_index: Signal<usize>,
+    find_error: Signal<Option<String>>,
+    find_matches: Signal<Vec<std::ops::Range<usize>>>,
+    find_highlights: Signal<FindHighlights>,
+    /// Scroll containers of home tabs, keyed by tab id, for `j`/`k` paging.
+    home_scrolls: Rc<RefCell<BTreeMap<String, NodeRef>>>,
     root: NodeRef,
     add_button: NodeRef,
     /// The active document whose editor already received focus from the
@@ -1370,6 +1392,19 @@ impl FolioState {
             status_open: signal(false),
             status_detail_open: signal(false),
             status_copied: signal(false),
+            find_open: signal(false),
+            find_query: signal(String::new()),
+            find_query_input: node_ref(),
+            find_replace: signal(String::new()),
+            find_replace_input: node_ref(),
+            find_focus_replace: signal(false),
+            find_case_sensitive: signal(false),
+            find_regex: signal(false),
+            find_index: signal(0),
+            find_error: signal(None),
+            find_matches: signal(Vec::new()),
+            find_highlights: signal(FindHighlights::default()),
+            home_scrolls: Rc::new(RefCell::new(BTreeMap::new())),
             root: node_ref(),
             add_button: node_ref(),
             focused_document: Rc::new(RefCell::new(None)),
@@ -4052,6 +4087,7 @@ impl FolioState {
             });
         }
         self.discard_view(&closed.view_id);
+        self.home_scrolls.borrow_mut().remove(&closed.id);
         self.tabs.set(tabs);
         self.active.set(new_active);
         self.release_buffer_if_unused(&id);
@@ -4419,6 +4455,9 @@ impl FolioState {
             .ensure_buffer_loaded(id)
             .unwrap_or((fallback_title, fallback_kind));
         let from_home = current_id.as_deref().is_some_and(is_home_id);
+        if from_home && let Some(current) = current_id.as_deref() {
+            self.home_scrolls.borrow_mut().remove(current);
+        }
         let current_scroll = current_id
             .as_deref()
             .map(|current| self.current_scroll_for(current))
@@ -4610,10 +4649,7 @@ impl FolioState {
             // Best effort; the current tab stays open either way.
             let _ = self.flush_buffer(&active);
         }
-        match self
-            .source
-            .create_page("無題のページ", "# 無題のページ\n\n")
-        {
+        match self.source.create_page("無題のページ", "") {
             Ok(content) => {
                 self.new_page_error.set(None);
                 let mut summary = Summary::from(&content);
@@ -6098,6 +6134,215 @@ impl FolioState {
         }
     }
 
+    /// Scrolls the active page (or home tab) by `delta` logical pixels for
+    /// `j`/`k` while no text input or editor owns the keyboard.
+    fn scroll_active_by(&self, delta: f32) {
+        let Some(id) = self.active_id_untracked() else {
+            return;
+        };
+        let scroll = if is_home_id(&id) {
+            match self.home_scrolls.borrow().get(&id).copied() {
+                Some(scroll) => scroll,
+                None => return,
+            }
+        } else {
+            match self.view_for_id(&id) {
+                Some((_, view)) => view.scroll,
+                None => return,
+            }
+        };
+        let offset = scroll.scroll_offset();
+        scroll.scroll_to(offset.x, (offset.y + delta).max(0.0));
+    }
+
+    fn find_options(&self) -> SearchOptions {
+        SearchOptions {
+            case_sensitive: self.find_case_sensitive.get_untracked(),
+            regex: self.find_regex.get_untracked(),
+        }
+    }
+
+    /// Opens the in-page find bar and focuses the search input (or the
+    /// replacement input with `Ctrl+H`). Does nothing on the home tab.
+    fn open_find(&self, replace_focus: bool) {
+        let Some(id) = self.active_id_untracked() else {
+            return;
+        };
+        if is_home_id(&id) {
+            return;
+        }
+        self.find_focus_replace.set(replace_focus);
+        self.find_open.set(true);
+        self.recompute_find();
+        let node = if replace_focus {
+            self.find_replace_input
+        } else {
+            self.find_query_input
+        };
+        if node.get().is_some() {
+            node.focus();
+        }
+    }
+
+    /// Closes the find bar, clears its highlights and returns focus to the
+    /// editor so typing and undo work again immediately.
+    fn close_find(&self) {
+        self.find_open.set(false);
+        self.find_error.set(None);
+        self.find_matches.set_if_changed(Vec::new());
+        self.find_highlights
+            .set_if_changed(FindHighlights::default());
+        self.focus_active_editor();
+    }
+
+    fn set_find_query(&self, query: String) {
+        self.find_query.set(query);
+        self.find_index.set(0);
+        self.recompute_find();
+        self.scroll_to_active_find_match();
+    }
+
+    fn set_find_replace(&self, text: String) {
+        self.find_replace.set(text);
+    }
+
+    fn toggle_find_case(&self) {
+        self.find_case_sensitive.update(|on| *on = !*on);
+        self.find_index.set(0);
+        self.recompute_find();
+        self.scroll_to_active_find_match();
+    }
+
+    fn toggle_find_regex(&self) {
+        self.find_regex.update(|on| *on = !*on);
+        self.find_index.set(0);
+        self.recompute_find();
+        self.scroll_to_active_find_match();
+    }
+
+    /// Recomputes the matches for the active page and publishes highlights.
+    /// An invalid regex becomes an error string, never a panic.
+    fn recompute_find(&self) {
+        if !self.find_open.get_untracked() {
+            self.find_error.set_if_changed(None);
+            self.find_matches.set_if_changed(Vec::new());
+            self.find_highlights
+                .set_if_changed(FindHighlights::default());
+            return;
+        }
+        let query = self.find_query.get_untracked();
+        let options = self.find_options();
+        let text = self
+            .active_id_untracked()
+            .and_then(|id| self.buffer(&id))
+            .map(|buffer| buffer.text.get_untracked())
+            .unwrap_or_default();
+        let (matches, error) = match find_page_matches(&text, &query, options) {
+            Ok(matches) => (matches, None),
+            Err(message) => (Vec::new(), Some(message)),
+        };
+        let len = matches.len();
+        let index = if len == 0 {
+            0
+        } else {
+            self.find_index.get_untracked().min(len - 1)
+        };
+        self.find_index.set_if_changed(index);
+        self.find_error.set_if_changed(error);
+        let active = matches.get(index).cloned();
+        let highlights = FindHighlights {
+            matches: matches.clone(),
+            active,
+        };
+        self.find_matches.set_if_changed(matches);
+        self.find_highlights.set_if_changed(highlights);
+    }
+
+    /// Steps to the next (or previous) match, wrapping around, and scrolls
+    /// the active page to it.
+    fn find_step(&self, forward: bool) {
+        self.recompute_find();
+        let len = self.find_matches.get_untracked().len();
+        if len == 0 {
+            return;
+        }
+        let current = self.find_index.get_untracked().min(len - 1);
+        let next = if forward {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        };
+        self.find_index.set(next);
+        let matches = self.find_matches.get_untracked();
+        let active = matches.get(next).cloned();
+        self.find_highlights
+            .set_if_changed(FindHighlights { matches, active });
+        self.scroll_to_active_find_match();
+    }
+
+    fn scroll_to_active_find_match(&self) {
+        let Some((_, _, view)) = self.active_view() else {
+            return;
+        };
+        let matches = self.find_matches.get_untracked();
+        let Some(range) = matches.get(self.find_index.get_untracked()) else {
+            return;
+        };
+        // Selecting the active match moves the editor caret to it, and the
+        // text editor scrolls its scrolling ancestor (the page row in Folio)
+        // to keep the caret visible.
+        view.editor.select(range.start, range.end);
+    }
+
+    /// Replaces the active match as one undoable edit, keeping the find bar
+    /// open so the next match can be reviewed.
+    fn find_replace_one(&self) {
+        self.recompute_find();
+        let Some((_, buffer, view)) = self.active_view() else {
+            return;
+        };
+        let matches = self.find_matches.get_untracked();
+        let Some(range) = matches.get(self.find_index.get_untracked()).cloned() else {
+            return;
+        };
+        let text = buffer.text.get_untracked();
+        let query = self.find_query.get_untracked();
+        let options = self.find_options();
+        let replacement = self.find_replace.get_untracked();
+        match replace_page_match(&text, range.clone(), &query, options, &replacement) {
+            Ok(inserted) => {
+                if inserted != text[range.clone()] {
+                    view.editor.replace(range, &inserted);
+                    self.recompute_find();
+                    self.scroll_to_active_find_match();
+                }
+            }
+            Err(message) => self.find_error.set(Some(message)),
+        }
+    }
+
+    /// Replaces every match as one undoable edit.
+    fn find_replace_all(&self) {
+        self.recompute_find();
+        let Some((_, buffer, view)) = self.active_view() else {
+            return;
+        };
+        let text = buffer.text.get_untracked();
+        let query = self.find_query.get_untracked();
+        let options = self.find_options();
+        let replacement = self.find_replace.get_untracked();
+        match replace_page_all(&text, &query, options, &replacement) {
+            Ok(Some(next)) => {
+                view.editor.replace(0..text.len(), &next);
+                self.find_index.set(0);
+                self.recompute_find();
+                self.scroll_to_active_find_match();
+            }
+            Ok(None) => {}
+            Err(message) => self.find_error.set(Some(message)),
+        }
+    }
+
     /// Returns keyboard focus after a modal closes. The modal stack is checked
     /// first so closing one surface never focuses an editor behind another
     /// still-open modal; otherwise focus returns to the last editor handle
@@ -6141,10 +6386,11 @@ impl FolioState {
             return;
         };
         let Some((buffer, view)) = self.view_for_id(&id) else {
-            // A home tab has no editor of its own. Focus must land on the
-            // shell root (not a removed modal input), or Ctrl+K and the other
-            // shell shortcuts stop reaching `handle_key` after a modal closes.
-            if is_home_id(&id) && self.root.get().is_some() {
+            // A home tab (or a page without a view) has no editor of its own.
+            // Focus must land on the shell root (not a removed modal input),
+            // or Ctrl+K and the other shell shortcuts stop reaching
+            // `handle_key` after a modal closes.
+            if self.root.get().is_some() {
                 self.root.focus();
                 *self.focused_document.borrow_mut() = None;
             }
@@ -6739,6 +6985,10 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         })
         .child(top_bar(state))
         .child(body_area(state))
+        .child(dyn_view({
+            let state = state.clone();
+            move || find_bar(&state)
+        }))
         .child(status_trigger(state))
         .child(dyn_view({
             let state = state.clone();
@@ -6775,6 +7025,12 @@ pub(crate) fn layout(state: &FolioState) -> Div {
     let focus_state = state.clone();
     effect(move || {
         let Some(id) = focus_state.active_id() else {
+            // No tab owns focus. Keep the shell root focused so `Ctrl+K` and
+            // the other shell shortcuts still reach `handle_key`; leaving
+            // focus on `None` would route keys to the unhandled Ui wrapper.
+            if focus_state.root.get().is_some() {
+                focus_state.root.focus();
+            }
             return;
         };
         if focus_state.focused_document.borrow().as_deref() == Some(id.as_str()) {
@@ -6782,18 +7038,14 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         }
         let Some((buffer, view)) = focus_state.view_for_id(&id) else {
             if focus_state.root.get().is_some() {
-                if is_home_id(&id) {
-                    focus_state.root.focus();
-                } else {
-                    focus_state.root.blur();
-                }
+                focus_state.root.focus();
             }
             *focus_state.focused_document.borrow_mut() = None;
             return;
         };
         if buffer.load_error.get().is_some() {
             if focus_state.root.get().is_some() {
-                focus_state.root.blur();
+                focus_state.root.focus();
             }
             *focus_state.focused_document.borrow_mut() = None;
             return;
@@ -6804,10 +7056,10 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             focus_state.apply_pending_scroll(&id);
             *focus_state.focused_document.borrow_mut() = Some(id);
         } else {
-            // The row is not mounted yet; clear the previous hidden editor's
-            // focus and wait for the host signal to bring this effect back.
+            // The row is not mounted yet; move focus to the shell root while
+            // waiting for the host signal, so shortcuts keep working.
             if focus_state.root.get().is_some() {
-                focus_state.root.blur();
+                focus_state.root.focus();
             }
             *focus_state.focused_document.borrow_mut() = None;
         }
@@ -6821,6 +7073,32 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         {
             palette_focus_state.palette_input.focus();
         }
+    });
+    let find_focus_state = state.clone();
+    effect(move || {
+        if !find_focus_state.find_open.get() {
+            return;
+        }
+        let replace = find_focus_state.find_focus_replace.get();
+        let node = if replace {
+            find_focus_state.find_replace_input
+        } else {
+            find_focus_state.find_query_input
+        };
+        if node.get().is_some() {
+            node.focus();
+        }
+    });
+    let find_refresh_state = state.clone();
+    effect(move || {
+        let _ = find_refresh_state.find_open.get();
+        let _ = find_refresh_state.active_index();
+        if let Some(id) = find_refresh_state.active_id_untracked()
+            && let Some(buffer) = find_refresh_state.buffer(&id)
+        {
+            let _ = buffer.text.get();
+        }
+        find_refresh_state.recompute_find();
     });
     let calendar_focus_state = state.clone();
     effect(move || {
@@ -7119,6 +7397,18 @@ fn icon_button(symbol: &'static icons::Symbol, enabled: bool, click: impl Fn() +
         })
         .on_click(move |_| click())
         .child(icon(symbol, 18.0_f32).text_color(if enabled { TEXT_MUTED } else { TEXT_FAINT }))
+}
+
+/// Git-style short display for a ContentId: keep a recognizable head and tail
+/// and elide the middle. The copy button still copies the full id.
+fn short_content_id(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() <= 16 {
+        return id.to_owned();
+    }
+    let head: String = chars[..8].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 /// Copies a page's full ContentId and briefly shows a check mark. The caller
@@ -8018,7 +8308,15 @@ fn link_rows(
 fn home_row(state: &FolioState, id: &str) -> Div {
     let active_state = state.clone();
     let active_id = id.to_owned();
+    // A fresh ref each build belongs to this row's owner, so a home tab that
+    // was overwritten by a page can never leave a disposed ref in the map.
+    let scroll = node_ref();
+    state
+        .home_scrolls
+        .borrow_mut()
+        .insert(id.to_owned(), scroll);
     let row = div()
+        .node_ref(scroll)
         .w_full()
         .flex_1()
         .min_h(0.0_f32)
@@ -8363,6 +8661,7 @@ fn editor_area(
             folded: Some(folded),
             on_focus: Some(on_focus),
             scroll: Some(view.scroll),
+            find_highlights: Some(state.find_highlights),
         },
     )
     .read_only(false)
@@ -9436,6 +9735,17 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
             .relative()
             .w_full()
             .on_hover(move |inside| title_hover.set(inside))
+            // The copy affordance sits in the 24px left gutter. This
+            // transparent strip extends the row's hover band over that gutter
+            // so entering from the left shows the button as well.
+            .child(
+                div()
+                    .absolute()
+                    .left(-24.0_f32)
+                    .top(0.0_f32)
+                    .bottom(0.0_f32)
+                    .w(24.0_f32),
+            )
             .child(input)
             .child(hover_button);
         // Only the error row is reactive: a title error appearing or clearing
@@ -9915,6 +10225,253 @@ fn lightbox_view(state: &FolioState) -> View {
     view
 }
 
+/// Handles Escape / Enter / arrows for one find-bar input without stopping
+/// ordinary typing, which still reaches the input's own editor.
+fn find_input_key(state: &FolioState, event: &KeyboardEvent, replace_field: bool) {
+    match &event.key {
+        Key::Named(NamedKey::Escape) => {
+            event.prevent_default();
+            event.stop_propagation();
+            state.close_find();
+        }
+        Key::Named(NamedKey::Enter) => {
+            event.prevent_default();
+            event.stop_propagation();
+            if replace_field {
+                state.find_replace_one();
+            } else if event.modifiers.shift {
+                state.find_step(false);
+            } else {
+                state.find_step(true);
+            }
+        }
+        Key::Named(NamedKey::ArrowDown) if !replace_field => {
+            event.prevent_default();
+            event.stop_propagation();
+            state.find_step(true);
+        }
+        Key::Named(NamedKey::ArrowUp) if !replace_field => {
+            event.prevent_default();
+            event.stop_propagation();
+            state.find_step(false);
+        }
+        _ => {}
+    }
+}
+
+fn find_icon_action(
+    symbol: &'static icons::Symbol,
+    label: &'static str,
+    click: impl Fn() + 'static,
+) -> Div {
+    div()
+        .size(26.0_f32)
+        .rounded(RADIUS_ACTION)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(move |access| access.role(Role::Button).label(label))
+        .on_click(move |event| {
+            event.stop_propagation();
+            click();
+        })
+        .child(icon(symbol, 14.0_f32).text_color(TEXT_MUTED))
+}
+
+fn find_text_action(label: &'static str, click: impl Fn() + 'static) -> Div {
+    div()
+        .h(26.0_f32)
+        .px(8.0_f32)
+        .rounded(RADIUS_ACTION)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(move |access| access.role(Role::Button).label(label))
+        .on_click(move |event| {
+            event.stop_propagation();
+            click();
+        })
+        .child(
+            text(label)
+                .font_family(sans())
+                .text_size(TYPE_CAPTION)
+                .text_color(TEXT_MUTED),
+        )
+}
+
+fn find_toggle(label: &'static str, active: Signal<bool>, click: impl Fn() + 'static) -> Div {
+    div()
+        .h(24.0_f32)
+        .px(6.0_f32)
+        .rounded(RADIUS_ACTION)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorIcon::Pointer)
+        .dyn_style(move |style| {
+            if active.get() {
+                style.bg(ACCENT_QUIET)
+            } else {
+                style
+            }
+        })
+        .access(move |access| access.role(Role::Button).label(label))
+        .on_click(move |event| {
+            event.stop_propagation();
+            click();
+        })
+        .child(dyn_view(move || {
+            text(label)
+                .font_family(sans())
+                .text_size(TYPE_CAPTION)
+                .text_color(if active.get() { ACCENT } else { TEXT_MUTED })
+                .into_view()
+        }))
+}
+
+/// The `Ctrl+F` in-page find/replace bar: a compact two-row floating panel at
+/// the editor's top right. Escape or the close button dismisses it and returns
+/// focus to the editor.
+fn find_bar(state: &FolioState) -> View {
+    if !state.find_open.get() {
+        return div().into_view();
+    }
+    let close_state = state.clone();
+    let query_state = state.clone();
+    let search_key_state = state.clone();
+    let search_input = text_input()
+        .value(state.find_query)
+        .node_ref(state.find_query_input)
+        .select_text()
+        .w_full()
+        .h(28.0_f32)
+        .px(0.0_f32)
+        .bg(ELEVATED)
+        .font_family(sans())
+        .text_size(TYPE_SMALL)
+        .text_color(TEXT)
+        .on_input(move |text| query_state.set_find_query(text.to_owned()))
+        .on_key_down(move |event| find_input_key(&search_key_state, event, false));
+    let replace_state = state.clone();
+    let replace_key_state = state.clone();
+    let replace_input = text_input()
+        .value(state.find_replace)
+        .node_ref(state.find_replace_input)
+        .select_text()
+        .w_full()
+        .h(28.0_f32)
+        .px(0.0_f32)
+        .bg(ELEVATED)
+        .font_family(sans())
+        .text_size(TYPE_SMALL)
+        .text_color(TEXT)
+        .on_input(move |text| replace_state.set_find_replace(text.to_owned()))
+        .on_key_down(move |event| find_input_key(&replace_key_state, event, true));
+    let count_state = state.clone();
+    let count = dyn_view(move || {
+        let total = count_state.find_matches.get().len();
+        let index = count_state.find_index.get();
+        let label = if total == 0 {
+            "0/0".to_owned()
+        } else {
+            format!("{}/{}", index + 1, total)
+        };
+        text(label)
+            .font_family(mono())
+            .text_size(TYPE_CAPTION)
+            .text_color(TEXT_MUTED)
+            .into_view()
+    });
+    let next_state = state.clone();
+    let prev_state = state.clone();
+    let case_state = state.clone();
+    let regex_state = state.clone();
+    let top = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(4.0_f32)
+        .child(icon(icons::SEARCH, 14.0_f32).text_color(TEXT_FAINT))
+        .child(div().flex_1().min_w(0.0_f32).child(search_input))
+        .child(count)
+        .child(find_icon_action(icons::CHEVRON_UP, "前へ", move || {
+            prev_state.find_step(false)
+        }))
+        .child(find_icon_action(icons::EXPAND_MORE, "次へ", move || {
+            next_state.find_step(true)
+        }))
+        .child(find_toggle("Aa", state.find_case_sensitive, move || {
+            case_state.toggle_find_case()
+        }))
+        .child(find_toggle(".*", state.find_regex, move || {
+            regex_state.toggle_find_regex()
+        }))
+        .child(find_icon_action(icons::CLOSE, "閉じる", move || {
+            close_state.close_find()
+        }));
+    let replace_one_state = state.clone();
+    let replace_all_state = state.clone();
+    let bottom = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(4.0_f32)
+        .child(div().flex_1().min_w(0.0_f32).child(replace_input))
+        .child(find_text_action("1件置換", move || {
+            replace_one_state.find_replace_one()
+        }))
+        .child(find_text_action("一括置換", move || {
+            replace_all_state.find_replace_all()
+        }));
+    let retain_state = state.clone();
+    let error_state = state.clone();
+    let error = dyn_view(move || match error_state.find_error.get() {
+        Some(message) => text(message)
+            .font_family(sans())
+            .text_size(TYPE_LABEL)
+            .text_color(DANGER)
+            .overflow_clip()
+            .w_full()
+            .into_view(),
+        None => div().into_view(),
+    });
+    div()
+        .absolute()
+        .top(TOP_BAR_HEIGHT + 12.0_f32)
+        .right(24.0_f32)
+        .w(460.0_f32)
+        .bg(ELEVATED)
+        .rounded(RADIUS_CONTROL)
+        .border(1.0_f32)
+        .border_color(HAIRLINE_STRONG)
+        .shadow_lg()
+        .p(8.0_f32)
+        .flex()
+        .flex_col()
+        .gap(6.0_f32)
+        .on_click(move |event| {
+            event.stop_propagation();
+            // Buttons in the bar are not focusable, so a click would leave
+            // focus on the shell root. Keep the find inputs as the key target.
+            let focused = anti_webui::core::tree::with_doc(|document| document.state.focused);
+            let query = retain_state.find_query_input.get();
+            let replace = retain_state.find_replace_input.get();
+            if focused != query && focused != replace && query.is_some() {
+                retain_state.find_query_input.focus();
+            }
+        })
+        .child(top)
+        .child(bottom)
+        .child(error)
+        .into_view()
+}
+
 /// The `Ctrl+I` page info popup (design.md §4, requirements §8.1). It is
 /// read-only and shows the workspace metadata plus the `user.*` properties.
 fn info_view(state: &FolioState) -> View {
@@ -9955,11 +10512,12 @@ fn info_view(state: &FolioState) -> View {
                     .w(120.0_f32),
             )
             .child(
-                text(id.clone())
+                text(short_content_id(&id))
                     .font_family(mono())
                     .text_size(TYPE_DETAIL)
                     .text_color(TEXT)
                     .select_text()
+                    .overflow_clip()
                     .flex_1()
                     .min_w(0.0_f32),
             )
@@ -11183,6 +11741,36 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         state.close_status();
         return;
     }
+    if !primary
+        && !event.modifiers.alt
+        && !focused_text_input()
+        && let Key::Character(text) = &event.key
+        && (text == "j" || text == "k")
+    {
+        event.prevent_default();
+        let delta = if text == "j" {
+            KEY_SCROLL_STEP
+        } else {
+            -KEY_SCROLL_STEP
+        };
+        state.scroll_active_by(delta);
+        return;
+    }
+    if state.find_open.get_untracked() && event.key == Key::Named(NamedKey::Escape) {
+        event.prevent_default();
+        state.close_find();
+        return;
+    }
+    if primary && event.key.is_char('f') {
+        event.prevent_default();
+        state.open_find(false);
+        return;
+    }
+    if primary && event.key.is_char('h') {
+        event.prevent_default();
+        state.open_find(true);
+        return;
+    }
     if primary && event.key.is_char('k') {
         event.prevent_default();
         state.open_palette();
@@ -11254,6 +11842,18 @@ fn shortcut_digit(key: &Key) -> Option<usize> {
     };
     let digit = text.as_bytes().first().copied()?.checked_sub(b'0')? as usize;
     ((1..=9).contains(&digit) && text.len() == 1).then_some(digit)
+}
+
+/// Whether the keyboard belongs to a text input or editor right now, so
+/// single-letter shortcuts such as `j`/`k` must leave them to typing.
+fn focused_text_input() -> bool {
+    anti_webui::core::tree::with_doc(|document| {
+        document
+            .state
+            .focused
+            .and_then(|id| document.nodes.get(id))
+            .is_some_and(|node| node.is_edit() || node.is_editor())
+    })
 }
 
 /// Whether the focused node is an edit/editor with an active IME composition.
@@ -15712,12 +16312,16 @@ mod tests {
         ui.update();
         let id = state.active_id().expect("the new page is active");
         let buffer = buffer_of(&state, &id);
-        assert_eq!(buffer.text.get_untracked(), "# 無題のページ\n\n");
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "",
+            "a new page starts with an empty body, not an auto heading"
+        );
 
         submit_title(&mut ui, &state, &id, "Renamed");
 
         assert_eq!(state.tabs.get_untracked()[0].title, "Renamed");
-        assert_eq!(buffer.text.get_untracked(), "# Renamed\n\n");
+        assert_eq!(buffer.text.get_untracked(), "");
         assert!(
             state
                 .summaries
@@ -25080,6 +25684,20 @@ mod tests {
             "the gutter copy control is hidden before the title row is hovered"
         );
 
+        // Entering the row from its 24px left gutter also shows the control.
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: PointF::new(
+                before.x as f32 - 12.0,
+                before.y as f32 + before.height as f32 / 2.0,
+            ),
+            modifiers: Modifiers::default(),
+        });
+        ui.update();
+        assert!(
+            find_text_node(&copy_glyph).is_some(),
+            "hovering the left gutter shows the copy control"
+        );
+
         hover_node(&mut ui, title);
         let hovered = with_doc(|document| document.window_rect(title).expect("laid out"));
         assert_eq!(
@@ -25125,8 +25743,17 @@ mod tests {
 
         let text = visible_text();
         assert!(text.contains("ID"), "{text}");
-        assert!(text.contains(id), "the full ContentId is shown: {text}");
-        let value = find_text_node(id).expect("the ContentId value is drawn");
+        let short = short_content_id(id);
+        assert_eq!(short, "01234567…cdef");
+        assert!(
+            text.contains(&short),
+            "the inspector shows the shortened ContentId: {text}"
+        );
+        assert!(
+            !text.contains(id),
+            "the full 64-character id is elided in the inspector: {text}"
+        );
+        let value = find_text_node(&short).expect("the shortened ContentId value is drawn");
         assert_eq!(
             with_doc(|document| document.nodes[value].computed.user_select),
             UserSelect::Text,
@@ -25577,6 +26204,326 @@ mod tests {
             state.active_id().as_deref(),
             Some("p2"),
             "the forward side button uses the same history"
+        );
+    }
+    #[test]
+    fn table_cell_selection_clears_when_clicking_outside_the_table() {
+        let source = FakeSource::new(&[(
+            "p1",
+            "One",
+            "alpha\n\n| A | B |\n| --- | --- |\n| one | two |\n",
+        )]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        ui.update();
+        let cell = buffer.cells.borrow()[2].get().expect("table cell mounted");
+        click_node(&mut ui, cell);
+        ui.update();
+        assert_eq!(focused_node(), Some(cell));
+        with_doc(|document| {
+            if let NodeKind::Edit(edit) = &mut document.nodes[cell].kind {
+                edit.anchor = 0;
+                edit.focus = 3;
+            }
+        });
+        ui.update();
+        let has_selection = || {
+            with_doc(|document| match &document.nodes[cell].kind {
+                NodeKind::Edit(edit) => edit.has_selection(),
+                _ => false,
+            })
+        };
+        assert!(has_selection(), "the cell text is selected");
+
+        click_editor_text(&mut ui, &state, "p1", 0, "alpha", Modifiers::default());
+        ui.update();
+        assert_eq!(focused_node(), buffer.host.get());
+        assert!(
+            !has_selection(),
+            "clicking outside the table clears the cell selection"
+        );
+    }
+
+    #[test]
+    fn ctrl_f_opens_the_find_bar_and_enter_cycles_matches() {
+        let source = FakeSource::new(&[("p1", "One", "alpha beta alpha gamma alpha")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        ui.update();
+
+        shortcut(&mut ui, "f");
+        ui.update();
+        assert!(state.find_open.get_untracked());
+        assert_eq!(focused_node(), state.find_query_input.get());
+        let bar = visible_text();
+        assert!(bar.contains("1件置換"), "{bar}");
+        assert!(bar.contains("一括置換"), "{bar}");
+        assert!(bar.contains("Aa"), "{bar}");
+        assert!(bar.contains(".*"), "{bar}");
+
+        type_text(&mut ui, "alpha");
+        ui.update();
+        assert_eq!(state.find_matches.get_untracked().len(), 3);
+        assert_eq!(state.find_index.get_untracked(), 0);
+        assert!(visible_text().contains("1/3"), "{}", visible_text());
+        let highlighted = with_doc(|document| {
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && let Some(rich) = text.rich.as_ref()
+                    && rich.spans.iter().any(|span| {
+                        span.style.background == Some(FIND_MATCH)
+                            || span.style.background == Some(FIND_ACTIVE)
+                    })
+                {
+                    return true;
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            false
+        });
+        assert!(highlighted, "the matches are highlighted in the editor");
+
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(state.find_index.get_untracked(), 1);
+        assert!(visible_text().contains("2/3"));
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(state.find_index.get_untracked(), 2);
+        press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(state.find_index.get_untracked(), 1);
+        press_named(
+            &mut ui,
+            NamedKey::Enter,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(state.find_index.get_untracked(), 0);
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(!state.find_open.get_untracked());
+        assert_eq!(focused_node(), buffer.host.get());
+    }
+
+    #[test]
+    fn find_toggles_handle_case_regex_and_invalid_patterns_safely() {
+        let source = FakeSource::new(&[("p1", "One", "Foo foo FOO a1 b22 c333")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "f");
+        ui.update();
+        type_text(&mut ui, "foo");
+        assert_eq!(state.find_matches.get_untracked().len(), 3);
+
+        click_text_action(&mut ui, "Aa");
+        ui.update();
+        assert_eq!(state.find_matches.get_untracked().len(), 1);
+        click_text_action(&mut ui, "Aa");
+        ui.update();
+        assert_eq!(state.find_matches.get_untracked().len(), 3);
+
+        state.set_find_query(r"\d+".to_owned());
+        ui.update();
+        click_text_action(&mut ui, ".*");
+        ui.update();
+        assert_eq!(state.find_matches.get_untracked().len(), 3);
+        assert_eq!(state.find_error.get_untracked(), None);
+
+        state.set_find_query("(".to_owned());
+        ui.update();
+        assert!(
+            state.find_error.get_untracked().is_some(),
+            "an invalid regex is shown as an error"
+        );
+        assert!(state.find_matches.get_untracked().is_empty());
+        assert!(
+            visible_text().contains("unclosed"),
+            "the error text is displayed safely: {}",
+            visible_text()
+        );
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(!state.find_open.get_untracked());
+    }
+
+    #[test]
+    fn find_replace_one_and_all_are_one_undo_step_each() {
+        let source = FakeSource::new(&[("p1", "One", "foo bar foo baz foo")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        shortcut(&mut ui, "h");
+        ui.update();
+        assert!(state.find_open.get_untracked());
+        assert_eq!(focused_node(), state.find_replace_input.get());
+        state.set_find_query("foo".to_owned());
+        state.set_find_replace("X".to_owned());
+        ui.update();
+        assert_eq!(state.find_matches.get_untracked().len(), 3);
+
+        click_text_action(&mut ui, "1件置換");
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "X bar foo baz foo");
+        assert_eq!(state.find_matches.get_untracked().len(), 2);
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert_eq!(focused_node(), buffer.host.get());
+        shortcut(&mut ui, "z");
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "foo bar foo baz foo",
+            "one undo restores the single replacement"
+        );
+
+        shortcut(&mut ui, "f");
+        ui.update();
+        state.set_find_query("foo".to_owned());
+        state.set_find_replace("X".to_owned());
+        ui.update();
+        click_text_action(&mut ui, "一括置換");
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "X bar X baz X");
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        shortcut(&mut ui, "z");
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "foo bar foo baz foo",
+            "one undo restores the bulk replacement"
+        );
+    }
+
+    #[test]
+    fn j_and_k_scroll_the_unfocused_page_without_stealing_typing() {
+        let body: String = (0..60)
+            .map(|index| format!("paragraph {index} text\n\n"))
+            .collect();
+        let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let scroll = state.view_for_id("p1").expect("view").1.scroll;
+
+        buffer.host.focus();
+        buffer.editor.select(0, 0);
+        ui.update();
+        type_text(&mut ui, "j");
+        assert!(
+            buffer.text.get_untracked().starts_with("jparagraph 0"),
+            "typing in the editor still inserts j"
+        );
+        assert_eq!(
+            scroll.scroll_offset().y,
+            0.0,
+            "the focused editor does not page-scroll on j"
+        );
+
+        state.root.focus();
+        ui.update();
+        type_text(&mut ui, "j");
+        assert!(
+            scroll.scroll_offset().y > 0.0,
+            "j scrolls the unfocused page"
+        );
+        let down = scroll.scroll_offset().y;
+        type_text(&mut ui, "k");
+        assert!(
+            scroll.scroll_offset().y < down,
+            "k scrolls the page back up"
+        );
+    }
+
+    #[test]
+    fn j_and_k_scroll_the_home_tab() {
+        let ids: Vec<String> = (0..80).map(|index| format!("p{index}")).collect();
+        let titles: Vec<String> = (0..80).map(|index| format!("Page {index}")).collect();
+        let pages: Vec<(&str, &str, &str)> = ids
+            .iter()
+            .zip(titles.iter())
+            .map(|(id, title)| (id.as_str(), title.as_str(), "body"))
+            .collect();
+        let source = FakeSource::new(&pages);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        state.open_home();
+        ui.update();
+        state.root.focus();
+        ui.update();
+        type_text(&mut ui, "j");
+        let home_id = state.active_id().expect("home active");
+        let scroll = state
+            .home_scrolls
+            .borrow()
+            .get(&home_id)
+            .copied()
+            .expect("home scroll node");
+        assert!(
+            scroll.scroll_offset().y > 0.0,
+            "j scrolls the home tab when it has no focused input"
+        );
+    }
+
+    #[test]
+    fn ctrl_k_reaches_the_palette_after_tab_switches_closes_and_clicks() {
+        let source = FakeSource::new(&[("p1", "One", "one"), ("p2", "Two", "two")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        state.open("p2", "Two", "page", true);
+        ui.update();
+        state.switch_tab(1);
+        ui.update();
+        assert!(focused_node().is_some(), "tab switch leaves focus mounted");
+        shortcut(&mut ui, "k");
+        ui.update();
+        assert!(state.palette_open.get_untracked());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+
+        state.close_tab(1);
+        ui.update();
+        ui.update();
+        assert!(
+            focused_node().is_some(),
+            "closing a tab leaves focus mounted"
+        );
+        shortcut(&mut ui, "k");
+        ui.update();
+        assert!(state.palette_open.get_untracked());
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+
+        shortcut(&mut ui, "t");
+        ui.update();
+        assert!(focused_node().is_some(), "home tab leaves focus mounted");
+        shortcut(&mut ui, "k");
+        ui.update();
+        assert!(state.palette_open.get_untracked());
+    }
+    #[test]
+    fn find_scrolls_to_the_active_match() {
+        let mut body = String::from("first\n");
+        for index in 0..80 {
+            body.push_str(&format!("line {index}\n"));
+        }
+        body.push_str("target line\n");
+        let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        ui.update();
+        shortcut(&mut ui, "f");
+        ui.update();
+        state.set_find_query("target".to_owned());
+        ui.update();
+        ui.update();
+        assert_eq!(state.find_matches.get_untracked().len(), 1);
+        let scroll = state.view_for_id("p1").expect("view").1.scroll;
+        assert!(
+            scroll.scroll_offset().y > 0.0,
+            "the page follows the active match near the end: {}",
+            scroll.scroll_offset().y
         );
     }
 }

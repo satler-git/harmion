@@ -9,5 +9,6 @@ publish = false
 workspace = true
 
 [dependencies]
+regex.workspace = true
 unicode-normalization.workspace = true
 url.workspace = true

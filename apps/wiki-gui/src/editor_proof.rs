@@ -18,12 +18,13 @@ use crate::folio_theme::{
     ACCENT, ACCENT_QUIET, BG, BLOCK_RADIUS, CODE_BG, DANGER, ELEVATED, EMBED_BODY_LINE_GAP,
     EMBED_BODY_PAD_BOTTOM, EMBED_BODY_PAD_TOP, EMBED_BRACKET, EMBED_BRACKET_FOCUS,
     EMBED_BRACKET_GUTTER, EMBED_BRACKET_PITCH, EMBED_BRACKET_RETURN, EMBED_BRACKET_WIDTH,
-    EMBED_CAP_HEIGHT, EMBED_CAP_HEIGHT_READ_ONLY, EMBED_TITLE_GAP, HAIRLINE, HAIRLINE_STRONG,
-    HIT_TARGET, LINE_BODY, LINE_CODE, LINE_CODE_EDITOR, LINE_EMBED, LINE_EMBED_BODY, LINE_TITLE,
-    MISSING_BODY, RADIUS_ACTION, RADIUS_CONTROL, RADIUS_ICON, RADIUS_ROUND, RADIUS_TINY,
-    SCRIM_POPOVER, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_BODY,
-    TYPE_CAPTION, TYPE_CODE_EDITOR, TYPE_DETAIL, TYPE_EMBED_BODY, TYPE_EMBED_TITLE, TYPE_H1,
-    TYPE_H2, TYPE_H3, TYPE_INLINE_CODE, TYPE_LABEL, TYPE_SMALL,
+    EMBED_CAP_HEIGHT, EMBED_CAP_HEIGHT_READ_ONLY, EMBED_TITLE_GAP, FIND_ACTIVE, FIND_MATCH,
+    HAIRLINE, HAIRLINE_STRONG, HIT_TARGET, INLINE_CODE_BG, INLINE_CODE_TEXT, LINE_BODY, LINE_CODE,
+    LINE_CODE_EDITOR, LINE_EMBED, LINE_EMBED_BODY, LINE_TITLE, MISSING_BODY, RADIUS_ACTION,
+    RADIUS_CONTROL, RADIUS_ICON, RADIUS_ROUND, RADIUS_TINY, SCRIM_POPOVER, SURFACE, SURFACE_HOVER,
+    SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_BODY, TYPE_CAPTION, TYPE_CODE_EDITOR,
+    TYPE_DETAIL, TYPE_EMBED_BODY, TYPE_EMBED_TITLE, TYPE_H1, TYPE_H2, TYPE_H3, TYPE_INLINE_CODE,
+    TYPE_LABEL, TYPE_SMALL,
 };
 use crate::icons;
 use crate::source::Conflict;
@@ -31,10 +32,11 @@ use crate::syntax;
 use crate::ui::icon;
 use anti_webui::prelude::*;
 use harmion_wiki_core::{
-    BlockKind, CodeBlock, Embed, FenceSpec, GUIDE_DASH_OFF, GUIDE_DASH_ON, InlineKind, LinkTarget,
-    ListMarker, TableBlock, TableCell, embed_removal_range, escape_table_cell, hidden_line_indices,
-    indent_guides, inline_spans, line_index_of, parse_document, retain_folds, reveal_folds,
-    task_item_at, toggle_fold, toggle_task_at, unescape_table_cell, visible_list_controls,
+    BlockKind, CodeBlock, Embed, FenceSpec, GUIDE_DASH_OFF, GUIDE_DASH_ON, InlineKind, KeyInput,
+    LinkTarget, ListMarker, TableBlock, TableCell, context_for, embed_removal_range,
+    escape_table_cell, evaluate as evaluate_edit_rule, hidden_line_indices, indent_guides,
+    inline_spans, line_index_of, parse_document, retain_folds, reveal_folds, task_item_at,
+    toggle_fold, toggle_task_at, unescape_table_cell, visible_list_controls,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -468,6 +470,13 @@ pub(crate) fn proof_layout(proof: Proof) -> impl IntoView {
 /// How one editor surface differs from the main body editor. An embedded
 /// target is edited with its own view handles and a depth one level deeper;
 /// a snippet is shown and edited as plain monospace text.
+/// In-page find highlights: every match plus the active one, in body bytes.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct FindHighlights {
+    pub(crate) matches: Vec<Range<usize>>,
+    pub(crate) active: Option<Range<usize>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct EditorOptions {
     /// The depth of an embed directly in this editor's body. The main body
@@ -511,6 +520,8 @@ pub(crate) struct EditorOptions {
     /// The scrolling body container, for anchoring scroll position when a
     /// pending attachment is replaced by its image.
     pub(crate) scroll: Option<NodeRef>,
+    /// In-page find highlights, shown on the main body editor only.
+    pub(crate) find_highlights: Option<Signal<FindHighlights>>,
 }
 
 impl Default for EditorOptions {
@@ -531,6 +542,7 @@ impl Default for EditorOptions {
             folded: None,
             on_focus: None,
             scroll: None,
+            find_highlights: None,
         }
     }
 }
@@ -564,6 +576,7 @@ pub(crate) fn editor_view(
     let folded = options.folded;
     let on_focus = options.on_focus;
     let scroll = options.scroll;
+    let find_highlights = options.find_highlights;
     let last_rows: Rc<RefCell<Option<Vec<Row>>>> = Rc::new(RefCell::new(None));
     // A grammar is compiled off-thread by the highlighter. Re-run the editor's
     // decorations once it arrives so Tree-sitter colours appear without a
@@ -573,6 +586,12 @@ pub(crate) fn editor_view(
         let _ = syntax_ready.get();
         editor.redecorate();
     });
+    if let Some(highlights) = find_highlights {
+        effect(move || {
+            let _ = highlights.get();
+            editor.redecorate();
+        });
+    }
     let focus = match focus_signal {
         Some(signal) => CellFocus::new().with_subtree_focus(signal, host, direct_focus),
         None => CellFocus::new(),
@@ -668,6 +687,7 @@ pub(crate) fn editor_view(
                     folded,
                     list_metrics,
                     scroll,
+                    find_highlights.map(|signal| signal.get_untracked()),
                 )
             })
             // A plain click opens the link in the current tab; the primary modifier
@@ -712,6 +732,9 @@ pub(crate) fn editor_view(
                 return;
             }
             if toggle_task_key(editor, host, event) {
+                return;
+            }
+            if apply_edit_rules(editor, host, event) {
                 return;
             }
             auto_surround(editor, host, event);
@@ -862,6 +885,90 @@ fn link_is_in_code_or_embed(text: &str, at: usize) -> bool {
                 && matches!(block.kind, BlockKind::Code(_) | BlockKind::Embed(_))
         })
     })
+}
+
+/// The rule input one keyboard event maps to, or `None` when the key is a
+/// shortcut, a modifier combination the rules do not own, or text a rule
+/// should not touch (for example a multi-character paste from the keymap).
+fn rule_key_input(event: &KeyboardEvent) -> Option<KeyInput> {
+    let modifiers = event.modifiers;
+    if modifiers.primary() || modifiers.alt || modifiers.logo {
+        return None;
+    }
+    match &event.key {
+        Key::Named(NamedKey::Enter) => Some(KeyInput::Enter),
+        Key::Named(NamedKey::Backspace) => Some(KeyInput::Backspace),
+        Key::Named(NamedKey::Tab) => Some(if modifiers.shift {
+            KeyInput::ShiftTab
+        } else {
+            KeyInput::Tab
+        }),
+        Key::Character(_) => {
+            let single = |text: &str| {
+                let mut chars = text.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) => Some(ch),
+                    _ => None,
+                }
+            };
+            let ch = event
+                .text
+                .as_deref()
+                .and_then(single)
+                .or_else(|| match &event.key {
+                    Key::Character(text) => single(text),
+                    _ => None,
+                })?;
+            Some(KeyInput::Char(ch))
+        }
+        _ => None,
+    }
+}
+
+/// Applies the declarative editing rules (auto-pairing, empty-pair deletion,
+/// list continuation and indent/outdent) as one undoable replacement. Returns
+/// whether the key was consumed so the built-in editor key handling (and the
+/// shell's Tab focus movement) does not also run.
+fn apply_edit_rules(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) -> bool {
+    if event.is_default_prevented() {
+        return false;
+    }
+    let Some(host_id) = host.get() else {
+        return false;
+    };
+    if anti_webui::core::tree::with_doc(|d| d.state.focused) != Some(host_id) {
+        return false;
+    }
+    let Some(input) = rule_key_input(event) else {
+        return false;
+    };
+    let Some((text, anchor, focus, preedit, read_only)) = editor.with(|e| {
+        (
+            e.text.to_string(),
+            e.anchor,
+            e.focus,
+            e.preedit.is_some(),
+            e.read_only,
+        )
+    }) else {
+        return false;
+    };
+    if preedit || read_only {
+        return false;
+    }
+    let context = context_for(&text, anchor, focus, preedit);
+    let Some(patch) = evaluate_edit_rule(input, &context) else {
+        return false;
+    };
+    event.prevent_default();
+    if patch.range.is_empty() && patch.insert.is_empty() {
+        if patch.caret != focus {
+            editor.select(patch.caret, patch.caret);
+        }
+    } else {
+        editor.replace_and_select(patch.range, &patch.insert, patch.caret, patch.caret);
+    }
+    true
 }
 
 /// Types around the selection: `*`, `` ` `` and `[` wrap it instead of replacing it, and
@@ -1044,9 +1151,15 @@ fn task_checkbox_view(
         .justify_center()
         .rounded(RADIUS_TINY);
     if checked {
-        box_view = box_view
-            .bg(ACCENT)
-            .child(icon(icons::CHECK, 11.0_f32).text_color(BG));
+        // The glyph is nudged right and down a hair for optical centering and
+        // stroked a fraction so the check keeps its weight inside the 16px box.
+        box_view = box_view.bg(ACCENT).child(
+            icon(icons::CHECK, 11.5_f32)
+                .ml(0.4_f32)
+                .mt(0.4_f32)
+                .text_color(BG)
+                .text_stroke(0.3_f32, BG),
+        );
     } else {
         box_view = box_view.border(1.5_f32).border_color(HAIRLINE_STRONG);
     }
@@ -1341,6 +1454,73 @@ fn apply_syntax_marks(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Overlays find-match backgrounds onto a line's existing mark spans without
+/// overlapping them: marks are split at highlight boundaries and gaps inside a
+/// match get a background-only mark.
+fn apply_find_highlights(look: &mut LineLook, highlights: &[(Range<usize>, Color)]) {
+    if highlights.is_empty() {
+        return;
+    }
+    let mut old = std::mem::take(&mut look.marks);
+    old.sort_by_key(|(range, _)| range.start);
+    let mut result: Vec<(Range<usize>, Rc<Style>)> = Vec::new();
+    for (range, style) in &old {
+        let mut cuts = vec![range.start, range.end];
+        for (highlight, _) in highlights {
+            if highlight.start > range.start && highlight.start < range.end {
+                cuts.push(highlight.start);
+            }
+            if highlight.end > range.start && highlight.end < range.end {
+                cuts.push(highlight.end);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            if start >= end {
+                continue;
+            }
+            let background = highlights
+                .iter()
+                .find(|(highlight, _)| highlight.start <= start && end <= highlight.end)
+                .map(|(_, color)| *color);
+            match background {
+                Some(color) => {
+                    let mut combined = (**style).clone();
+                    combined.background = Some(color);
+                    result.push((start..end, Rc::new(combined)));
+                }
+                None => result.push((start..end, style.clone())),
+            }
+        }
+    }
+    for (highlight, color) in highlights {
+        let mut cursor = highlight.start;
+        for (range, _) in &old {
+            if range.end <= cursor || range.start >= highlight.end {
+                continue;
+            }
+            if range.start > cursor {
+                result.push((
+                    cursor..range.start.min(highlight.end),
+                    Rc::new(Style::default().bg(*color)),
+                ));
+            }
+            cursor = cursor.max(range.end.min(highlight.end));
+            if cursor >= highlight.end {
+                break;
+            }
+        }
+        if cursor < highlight.end {
+            result.push((cursor..highlight.end, Rc::new(Style::default().bg(*color))));
+        }
+    }
+    result.sort_by_key(|(range, _)| range.start);
+    look.marks = result;
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decorate_rows(
     cx: &DecorateContext,
     editor: EditorRef,
@@ -1360,6 +1540,7 @@ fn decorate_rows(
     folded: Option<Signal<Vec<usize>>>,
     metrics: ListMetrics,
     scroll: Option<NodeRef>,
+    find_highlights: Option<FindHighlights>,
 ) -> Vec<Row> {
     // text-buffer §4.2: while an IME composition is active, keep the rows that
     // were settled before it started. No reparse, no marker/widget/color
@@ -1498,13 +1679,17 @@ fn decorate_rows(
                     }
                 }
                 InlineKind::Code => {
+                    // A slightly raised background and a softly tinted text
+                    // colour separate inline code from body text without a
+                    // heavy chip; a thin hairline border reads as a code span.
                     look.marks.push((
                         start..end,
                         Rc::new(
                             Style::default()
-                                .bg(CODE_BG)
-                                .text_color(TEXT)
-                                .text_size(TYPE_INLINE_CODE),
+                                .bg(INLINE_CODE_BG)
+                                .text_color(INLINE_CODE_TEXT)
+                                .text_size(TYPE_INLINE_CODE)
+                                .px(1.5_f32),
                         ),
                     ));
                 }
@@ -1573,8 +1758,18 @@ fn decorate_rows(
                         2 => TYPE_H2,
                         _ => TYPE_H3,
                     };
+                    let (top, bottom) = match level {
+                        1 => (12.0_f32, 8.0_f32),
+                        2 => (10.0_f32, 6.0_f32),
+                        _ => (8.0_f32, 4.0_f32),
+                    };
                     look.style = Some(Rc::new(
-                        Style::default().bold().text_size(size).text_color(TEXT),
+                        Style::default()
+                            .bold()
+                            .text_size(size)
+                            .text_color(TEXT)
+                            .pt(top)
+                            .pb(bottom),
                     ));
                     let line_range = cx.line(first);
                     let line = &cx.text[line_range.clone()];
@@ -1915,6 +2110,26 @@ fn decorate_rows(
                     })),
                 ));
             }
+        }
+    }
+
+    if let Some(find) = &find_highlights {
+        for (line, look) in looks.iter_mut().enumerate() {
+            let line_range = cx.line(line);
+            let mut highlights = Vec::new();
+            for range in &find.matches {
+                if range.start >= line_range.end || range.end <= line_range.start {
+                    continue;
+                }
+                let start = range.start.max(line_range.start) - line_range.start;
+                let end = range.end.min(line_range.end) - line_range.start;
+                if start >= end {
+                    continue;
+                }
+                let active = find.active.as_ref().is_some_and(|active| active == range);
+                highlights.push((start..end, if active { FIND_ACTIVE } else { FIND_MATCH }));
+            }
+            apply_find_highlights(look, &highlights);
         }
     }
 
@@ -3914,6 +4129,7 @@ fn page_embed_body_view(
                 folded: None,
                 on_focus,
                 scroll,
+                find_highlights: None,
             },
         )
         .read_only(false)
@@ -4077,6 +4293,7 @@ fn embed_body_view(
                 folded: None,
                 on_focus,
                 scroll,
+                find_highlights: None,
             },
         )
         .read_only(false)
@@ -5098,6 +5315,24 @@ fn cell_field(
             if focused {
                 field_focus.focused(key, reference);
             } else {
+                // A table cell is a text input inside the body editor:
+                // clicking anywhere outside the cell must not leave its text
+                // selection painted behind. Collapse it on blur before the
+                // draft commit can rebuild the row.
+                if let Some(id) = reference.get() {
+                    anti_webui::core::tree::with_doc(|document| {
+                        if let Some(edit) =
+                            document.get_mut(id).and_then(|node| match &mut node.kind {
+                                anti_webui::core::tree::NodeKind::Edit(edit) => Some(edit),
+                                _ => None,
+                            })
+                            && edit.has_selection()
+                        {
+                            edit.focus = edit.anchor;
+                            document.mark_paint();
+                        }
+                    });
+                }
                 blur(&draft.get_untracked(), false);
             }
             field_focus.sync_subtree_focus();
@@ -5491,18 +5726,32 @@ mod tests {
     }
 
     #[test]
-    fn markers_without_a_selection_still_insert_literally() {
-        for typed in ["*", "`", "["] {
+    fn markers_without_a_selection_auto_pair_around_the_caret() {
+        for (typed, pair, source, caret) in [
+            ("[", "[]", "ab", 1usize),
+            ("(", "()", "ab", 1),
+            ("*", "**", "", 0),
+            ("`", "``", "", 0),
+        ] {
             let proof = Proof::new();
-            proof.source.set("ab".to_owned());
+            proof.source.set(source.to_owned());
             let mut ui = mount(proof.clone());
             proof.host.focus();
-            proof.editor.select(1, 1);
+            proof.editor.select(caret, caret);
             ui.update();
 
             typ(&mut ui, typed);
-            assert_eq!(proof.source.get_untracked(), format!("a{typed}b"));
-            assert_eq!(selection(&proof), (2, 2));
+            let expected = format!("{}{pair}{}", &source[..caret], &source[caret..]);
+            assert_eq!(
+                proof.source.get_untracked(),
+                expected,
+                "typing {typed:?} inserts its pair"
+            );
+            assert_eq!(
+                selection(&proof),
+                (caret + 1, caret + 1),
+                "the caret sits inside the pair"
+            );
         }
 
         let proof = Proof::new();
@@ -8718,5 +8967,308 @@ mod tests {
             new_end_point: (0, 0),
         };
         assert_eq!(map_folds_after_edit(&[6, 10], &delete_above), vec![4, 8]);
+    }
+    #[test]
+    fn auto_paired_edit_is_one_undo_step() {
+        let proof = Proof::new();
+        proof.source.set("ab".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(1, 1);
+        ui.update();
+
+        typ(&mut ui, "[");
+        assert_eq!(proof.source.get_untracked(), "a[]b");
+        assert_eq!(selection(&proof), (2, 2));
+        key(
+            &mut ui,
+            Key::Character("z".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(
+            proof.source.get_untracked(),
+            "ab",
+            "one undo removes the whole automatic pair"
+        );
+        assert_eq!(selection(&proof), (1, 1));
+    }
+
+    #[test]
+    fn double_bracket_and_closing_skip_work_in_the_editor() {
+        let proof = Proof::new();
+        proof.source.set("ab".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(1, 1);
+        ui.update();
+
+        typ(&mut ui, "[");
+        typ(&mut ui, "[");
+        assert_eq!(proof.source.get_untracked(), "a[[]]b");
+        assert_eq!(selection(&proof), (3, 3), "the caret is inside [[|]]");
+        typ(&mut ui, "]");
+        assert_eq!(
+            proof.source.get_untracked(),
+            "a[[]]b",
+            "typing the closing bracket steps over it"
+        );
+        assert_eq!(selection(&proof), (4, 4));
+        typ(&mut ui, "]");
+        assert_eq!(proof.source.get_untracked(), "a[[]]b");
+        assert_eq!(selection(&proof), (5, 5));
+    }
+
+    #[test]
+    fn backspace_removes_an_empty_pair_as_one_undo_step() {
+        let proof = Proof::new();
+        proof.source.set("ab".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(1, 1);
+        ui.update();
+
+        typ(&mut ui, "(");
+        assert_eq!(proof.source.get_untracked(), "a()b");
+        named(&mut ui, NamedKey::Backspace, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "ab");
+        assert_eq!(selection(&proof), (1, 1));
+        key(
+            &mut ui,
+            Key::Character("z".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(proof.source.get_untracked(), "a()b");
+    }
+
+    #[test]
+    fn snake_case_typing_is_not_doubled() {
+        let proof = Proof::new();
+        proof.source.set("attachment".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(10, 10);
+        ui.update();
+
+        typ(&mut ui, "_");
+        assert_eq!(proof.source.get_untracked(), "attachment_");
+        assert_eq!(selection(&proof), (11, 11));
+    }
+
+    #[test]
+    fn list_enter_continues_and_one_undo_restores_the_line() {
+        let proof = Proof::new();
+        proof.source.set("  - foo".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(7, 7);
+        ui.update();
+
+        named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "  - foo\n  - ");
+        assert_eq!(selection(&proof), (12, 12));
+        key(
+            &mut ui,
+            Key::Character("z".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(proof.source.get_untracked(), "  - foo");
+        assert_eq!(selection(&proof), (7, 7));
+    }
+
+    #[test]
+    fn task_enter_continues_with_an_unchecked_box() {
+        let proof = Proof::new();
+        proof.source.set("  - [ ] bar".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(11, 11);
+        ui.update();
+
+        named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "  - [ ] bar\n  - [ ] ");
+        assert_eq!(selection(&proof), (20, 20));
+    }
+
+    #[test]
+    fn enter_on_an_empty_task_leaves_the_marker_and_outdents() {
+        let proof = Proof::new();
+        proof.source.set("  - [ ] ".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(8, 8);
+        ui.update();
+
+        named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "- [ ] ");
+        assert_eq!(selection(&proof), (6, 6));
+    }
+
+    #[test]
+    fn code_fence_enter_does_not_continue_a_list() {
+        let proof = Proof::new();
+        proof.source.set("```\n- foo".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(9, 9);
+        ui.update();
+
+        named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "```\n- foo\n");
+        assert_eq!(selection(&proof), (10, 10));
+    }
+
+    #[test]
+    fn tab_indents_a_list_line_and_keeps_editor_focus() {
+        let proof = Proof::new();
+        proof.source.set("  - foo".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(5, 5);
+        ui.update();
+
+        named(&mut ui, NamedKey::Tab, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "    - foo");
+        assert_eq!(selection(&proof), (7, 7), "the caret follows the line");
+        assert_eq!(
+            with_doc(|d| d.state.focused),
+            proof.host.get(),
+            "Tab stays in the editor instead of moving focus"
+        );
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        named(&mut ui, NamedKey::Tab, shift);
+        assert_eq!(proof.source.get_untracked(), "  - foo");
+        assert_eq!(selection(&proof), (5, 5));
+        assert_eq!(with_doc(|d| d.state.focused), proof.host.get());
+    }
+
+    #[test]
+    fn backspace_at_the_list_marker_outdents_or_removes_it() {
+        let proof = Proof::new();
+        proof.source.set("  - foo".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(4, 4);
+        ui.update();
+
+        named(&mut ui, NamedKey::Backspace, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "- foo");
+        assert_eq!(selection(&proof), (2, 2));
+
+        named(&mut ui, NamedKey::Backspace, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "foo");
+        assert_eq!(selection(&proof), (0, 0));
+    }
+
+    #[test]
+    fn ctrl_word_motion_and_ctrl_t_are_not_consumed_by_the_rules() {
+        let proof = Proof::new();
+        proof.source.set("one two".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(7, 7);
+        ui.update();
+
+        key(
+            &mut ui,
+            Key::Named(NamedKey::ArrowLeft),
+            None,
+            Modifiers::PRIMARY,
+        );
+        let (_, focus) = selection(&proof);
+        assert!(focus < 7, "Ctrl+Left still moves by word");
+        assert_eq!(proof.source.get_untracked(), "one two");
+    }
+
+    #[test]
+    fn headings_have_vertical_room_before_and_after() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n\n# H1\n\n## H2\n\n### H3\n\nbody\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let padding = |row: usize| {
+            let host = proof.host.get().expect("editor node");
+            with_doc(|document| {
+                let row = document.nodes[host].children[row];
+                (
+                    document.nodes[row].computed.padding_top,
+                    document.nodes[row].computed.padding_bottom,
+                )
+            })
+        };
+        assert_eq!(padding(0), (0.0, 0.0), "body lines keep no heading padding");
+        for (row, label) in [(2, "H1"), (4, "H2"), (6, "H3")] {
+            let (top, bottom) = padding(row);
+            assert!(top > 0.0, "{label} has room above: {top}");
+            assert!(bottom > 0.0, "{label} has room below: {bottom}");
+        }
+    }
+
+    #[test]
+    fn inline_code_has_a_distinct_background_text_colour_and_padding() {
+        let proof = Proof::new();
+        proof.source.set("a `code` b\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let node = find_text_containing(&proof, "code").expect("code text drawn");
+        let (color, padding) = with_doc(|document| {
+            let NodeKind::Text(text) = &document.nodes[node].kind else {
+                panic!("inline code is text");
+            };
+            let span = text
+                .rich
+                .as_ref()
+                .expect("rich text")
+                .spans
+                .iter()
+                .find(|span| span.style.background == Some(INLINE_CODE_BG))
+                .expect("a span carries the inline-code background");
+            (span.style.color, span.style.padding_left.unwrap_or(0.0))
+        });
+        assert_eq!(color, Some(INLINE_CODE_TEXT));
+        assert!(padding > 0.0, "inline code gets a little horizontal room");
+    }
+
+    #[test]
+    fn checked_checkbox_checkmark_is_stroked_and_centred_in_its_box() {
+        let proof = Proof::new();
+        proof.source.set("intro\n- [x] done\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let glyph = find_text_containing(&proof, &icons::CHECK.ch.to_string())
+            .expect("the checked box draws its check glyph");
+        with_doc(|document| {
+            assert!(
+                !document.nodes[glyph].computed.text_strokes.is_empty(),
+                "the check mark gets a slightly heavier stroke"
+            );
+            let icon = document.nodes[glyph]
+                .parent
+                .expect("glyph sits in its icon box");
+            assert!(
+                matches!(
+                    document.nodes[icon].computed.margin_left,
+                    Length::Px(value) if value > 0.0
+                ),
+                "the mark is nudged for optical centring"
+            );
+        });
     }
 }

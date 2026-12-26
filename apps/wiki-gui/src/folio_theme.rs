@@ -7,6 +7,10 @@ use anti_webui::prelude::{Color, Theme, rgba};
 
 pub(crate) const BG: Color = Color::from_rgb(0x0c0c0f);
 pub(crate) const CODE_BG: Color = Color::from_rgb(0x141419);
+/// Inline code sits a touch lighter than a code block so it separates from
+/// body text without becoming a loud chip.
+pub(crate) const INLINE_CODE_BG: Color = Color::from_rgb(0x22232c);
+pub(crate) const INLINE_CODE_TEXT: Color = Color::from_rgb(0xd0d2de);
 pub(crate) const SURFACE: Color = Color::from_rgb(0x18191f);
 pub(crate) const SURFACE_RAISED: Color = Color::from_rgb(0x1f2027);
 /// Palettes, dialogs and popovers. One lightness step above `SURFACE_RAISED`
@@ -48,6 +52,10 @@ pub(crate) const SCRIM_THEME: Color = rgba(0x08080aa6);
 pub(crate) const FOCUS_RING: Color = rgba(0xa3a6dab3);
 pub(crate) const FIELD_FOCUS_RING: Color = rgba(0xa3a6da59);
 pub(crate) const TEXT_SELECTION_SOFT: Color = rgba(0x34354ccc);
+/// In-page find: quiet marks for every match and a stronger tint for the
+/// active one, both over body text.
+pub(crate) const FIND_MATCH: Color = rgba(0xa3a6da38);
+pub(crate) const FIND_ACTIVE: Color = rgba(0xa3a6daa0);
 pub(crate) const SCROLLBAR: Color = rgba(0x70717766);
 /// Nested page-embed bracket (`[`) at rest and while its own editor is focused.
 pub(crate) const EMBED_BRACKET: Color = rgba(0x707177b3);
