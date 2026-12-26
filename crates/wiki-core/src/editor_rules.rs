@@ -111,6 +111,11 @@ pub const RULES: &[Rule] = &[
         apply: rule_pair_skip,
     },
     Rule {
+        name: "code_fence_backspace",
+        priority: 5,
+        apply: rule_code_fence_backspace,
+    },
+    Rule {
         name: "empty_pair_delete",
         priority: 10,
         apply: rule_empty_pair_delete,
@@ -131,9 +136,19 @@ pub const RULES: &[Rule] = &[
         apply: rule_double_bracket,
     },
     Rule {
+        name: "code_fence_enter",
+        priority: 37,
+        apply: rule_code_fence_enter,
+    },
+    Rule {
         name: "list_enter",
         priority: 40,
         apply: rule_list_enter,
+    },
+    Rule {
+        name: "code_fence_auto_close",
+        priority: 45,
+        apply: rule_code_fence_auto_close,
     },
     Rule {
         name: "auto_pair",
@@ -427,6 +442,81 @@ fn rule_double_bracket(event: KeyInput, ctx: &EditContext) -> Option<EditPatch> 
     None
 }
 
+/// Splits leading indentation and an optional `!` fence marker off `line`,
+/// returning `(indent, bang, rest)`.
+fn fence_lead(line: &str) -> (&str, &str, &str) {
+    let indent_len = line
+        .bytes()
+        .take_while(|byte| *byte == b' ' || *byte == b'\t')
+        .count();
+    let (indent, rest) = line.split_at(indent_len);
+    match rest.strip_prefix('!') {
+        Some(rest) => (indent, "!", rest),
+        None => (indent, "", rest),
+    }
+}
+
+/// Typing the third backtick on a bare line closes an empty fenced block.
+fn rule_code_fence_auto_close(event: KeyInput, ctx: &EditContext) -> Option<EditPatch> {
+    if event != KeyInput::Char('`') || ctx.in_code_fence {
+        return None;
+    }
+    let (_, _, rest) = fence_lead(ctx.before());
+    if rest != "``" || !ctx.after().trim().is_empty() {
+        return None;
+    }
+    let cursor = ctx.cursor();
+    Some(EditPatch {
+        range: cursor..cursor,
+        insert: "````".to_owned(),
+        caret: cursor + 1,
+    })
+}
+
+/// Enter on ` ```lang|``` ` opens an indented body between the fences.
+fn rule_code_fence_enter(event: KeyInput, ctx: &EditContext) -> Option<EditPatch> {
+    if event != KeyInput::Enter {
+        return None;
+    }
+    let (indent, _, rest) = fence_lead(ctx.before());
+    let lang = rest.strip_prefix("```")?;
+    if lang.chars().any(|ch| ch == '`' || ch.is_whitespace()) {
+        return None;
+    }
+    let trailing = ctx.after().strip_prefix("```")?;
+    if !trailing.trim().is_empty() {
+        return None;
+    }
+    let cursor = ctx.cursor();
+    Some(EditPatch {
+        range: cursor..cursor,
+        insert: format!("\n{indent}\n{indent}"),
+        caret: cursor + 1 + indent.len(),
+    })
+}
+
+/// Backspace on an auto-closed fence removes the closing backticks and the
+/// opening backtick that was typed last, leaving the original `` `` `` pair.
+fn rule_code_fence_backspace(event: KeyInput, ctx: &EditContext) -> Option<EditPatch> {
+    if event != KeyInput::Backspace {
+        return None;
+    }
+    let (_, _, rest) = fence_lead(ctx.before());
+    if rest != "```" {
+        return None;
+    }
+    let trailing = ctx.after().strip_prefix("```")?;
+    if !trailing.trim().is_empty() {
+        return None;
+    }
+    let cursor = ctx.cursor();
+    Some(EditPatch {
+        range: cursor - 1..cursor + 3,
+        insert: String::new(),
+        caret: cursor - 1,
+    })
+}
+
 /// Enter on a list/task line continues the marker; Enter on an empty item
 /// outdents one level or leaves the list at the root.
 fn rule_list_enter(event: KeyInput, ctx: &EditContext) -> Option<EditPatch> {
@@ -616,6 +706,26 @@ mod tests {
         }
     }
 
+    fn type_keys(marked: &str, events: &[KeyInput]) -> String {
+        let (mut text, mut caret) = split_marked(marked);
+        for &event in events {
+            let ctx = context_for(&text, caret, caret, false);
+            let (next_text, next_caret) = match evaluate(event, &ctx) {
+                Some(patch) => {
+                    let mut out = String::new();
+                    out.push_str(&text[..patch.range.start]);
+                    out.push_str(&patch.insert);
+                    out.push_str(&text[patch.range.end..]);
+                    (out, patch.caret)
+                }
+                None => default_edit(&text, caret, event),
+            };
+            text = next_text;
+            caret = next_caret;
+        }
+        render(&text, caret)
+    }
+
     fn assert_rule(marked: &str, event: KeyInput, expected: &str) {
         assert_eq!(
             run(marked, event),
@@ -646,6 +756,63 @@ mod tests {
         assert_rule("|", KeyInput::Char('`'), "`|`");
         assert_rule("|", KeyInput::Char('~'), "~|~");
         assert_rule("a | b", KeyInput::Char('('), "a (|) b");
+    }
+
+    #[test]
+    fn three_backticks_auto_close_an_empty_code_fence() {
+        let ticks = [
+            KeyInput::Char('`'),
+            KeyInput::Char('`'),
+            KeyInput::Char('`'),
+        ];
+        assert_eq!(type_keys("|", &ticks), "```|```");
+        assert_eq!(type_keys("  |", &ticks), "  ```|```");
+        assert_eq!(type_keys("  !|", &ticks), "  !```|```");
+        // The first two presses keep the inline pair and jump-over behavior.
+        assert_rule("|", KeyInput::Char('`'), "`|`");
+        assert_rule("`|`", KeyInput::Char('`'), "``|");
+    }
+
+    #[test]
+    fn enter_expands_an_auto_closed_code_fence() {
+        assert_rule("```|```", KeyInput::Enter, "```\n|\n```");
+        assert_rule("  ```|```", KeyInput::Enter, "  ```\n  |\n  ```");
+        assert_rule("!```|```", KeyInput::Enter, "!```\n|\n```");
+        assert_rule(
+            "   ```rust|```",
+            KeyInput::Enter,
+            "   ```rust\n   |\n   ```",
+        );
+        assert_rule("```c++|```", KeyInput::Enter, "```c++\n|\n```");
+        assert_rule("```rust|```  ", KeyInput::Enter, "```rust\n|\n```  ");
+        // Mid-line fences and info strings with whitespace are not expanded.
+        assert_rule("x```|```", KeyInput::Enter, "x```\n|```");
+        assert_rule("```rust x|```", KeyInput::Enter, "```rust x\n|```");
+    }
+
+    #[test]
+    fn backspace_undoes_an_auto_closed_code_fence() {
+        assert_rule("```|```", KeyInput::Backspace, "``|");
+        assert_rule("  ```|```", KeyInput::Backspace, "  ``|");
+        assert_rule("  !```|```", KeyInput::Backspace, "  !``|");
+        assert_rule("```|```  ", KeyInput::Backspace, "``|  ");
+    }
+
+    #[test]
+    fn closing_fence_typed_inside_a_fence_does_not_auto_close() {
+        let ticks = [
+            KeyInput::Char('`'),
+            KeyInput::Char('`'),
+            KeyInput::Char('`'),
+        ];
+        assert_eq!(type_keys("```\n|", &ticks), "```\n```|");
+        assert_eq!(type_keys("```\n  |", &ticks), "```\n  ```|");
+    }
+
+    #[test]
+    fn mid_line_backticks_keep_inline_code_behavior() {
+        assert_rule("text | text", KeyInput::Char('`'), "text `|` text");
+        assert_rule("x``|", KeyInput::Char('`'), "x```|`");
     }
 
     #[test]

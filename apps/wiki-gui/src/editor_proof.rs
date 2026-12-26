@@ -7869,6 +7869,26 @@ mod tests {
         proof.editor.with(|e| (e.anchor, e.focus)).expect("editor")
     }
 
+    fn caret_marked(marked: &str) -> (String, usize) {
+        let caret = marked.find('|').expect("caret marker");
+        let mut source = marked.to_owned();
+        source.remove(caret);
+        (source, caret)
+    }
+
+    fn press_undo(ui: &mut Ui) {
+        key(ui, Key::Character("z".into()), None, Modifiers::PRIMARY);
+    }
+
+    fn start_preedit(ui: &mut Ui) {
+        ui.handle_event(WindowEvent::Ime(ImeUpdate {
+            preedit: Some(("にほ".into(), None)),
+            commit: None,
+            delete_surrounding: None,
+        }));
+        ui.update();
+    }
+
     fn row_rect(proof: &Proof, index: usize) -> RectI {
         let host = proof.host.get().expect("editor node");
         with_doc(|d| {
@@ -12026,6 +12046,245 @@ mod tests {
         named(&mut ui, NamedKey::Enter, Modifiers::default());
         assert_eq!(proof.source.get_untracked(), "```\n- foo\n");
         assert_eq!(selection(&proof), (10, 10));
+    }
+
+    #[test]
+    fn three_backticks_auto_close_a_code_fence_in_the_editor() {
+        for (marked, expected) in [
+            ("|", "```|```"),
+            ("  |", "  ```|```"),
+            ("  !|", "  !```|```"),
+        ] {
+            let (source, caret) = caret_marked(marked);
+            let proof = Proof::new();
+            proof.source.set(source);
+            let mut ui = mount(proof.clone());
+            proof.host.focus();
+            proof.editor.select(caret, caret);
+            ui.update();
+
+            typ(&mut ui, "```");
+            let (expected_source, expected_caret) = caret_marked(expected);
+            assert_eq!(proof.source.get_untracked(), expected_source, "{marked}");
+            assert_eq!(
+                selection(&proof),
+                (expected_caret, expected_caret),
+                "{marked}"
+            );
+        }
+    }
+
+    #[test]
+    fn enter_expands_an_auto_closed_code_fence_in_the_editor() {
+        for (marked, expected) in [
+            ("```|```", "```\n|\n```"),
+            ("  ```|```", "  ```\n  |\n  ```"),
+            ("  !```|```", "  !```\n  |\n  ```"),
+            ("```rust|```", "```rust\n|\n```"),
+            ("  ```rust|```", "  ```rust\n  |\n  ```"),
+            ("```c++|```", "```c++\n|\n```"),
+        ] {
+            let (source, caret) = caret_marked(marked);
+            let proof = Proof::new();
+            proof.source.set(source);
+            let mut ui = mount(proof.clone());
+            proof.host.focus();
+            proof.editor.select(caret, caret);
+            ui.update();
+
+            named(&mut ui, NamedKey::Enter, Modifiers::default());
+            let (expected_source, expected_caret) = caret_marked(expected);
+            assert_eq!(proof.source.get_untracked(), expected_source, "{marked}");
+            assert_eq!(
+                selection(&proof),
+                (expected_caret, expected_caret),
+                "{marked}"
+            );
+        }
+
+        // A language typed after auto-closing the fence stays on the opening line.
+        let (source, caret) = caret_marked("|");
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(caret, caret);
+        ui.update();
+
+        typ(&mut ui, "```");
+        typ(&mut ui, "rust");
+        assert_eq!(proof.source.get_untracked(), "```rust```");
+        assert_eq!(selection(&proof), (7, 7));
+        named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "```rust\n\n```");
+        assert_eq!(selection(&proof), (8, 8));
+    }
+
+    #[test]
+    fn backspace_deletes_an_auto_closed_code_fence_pair_in_the_editor() {
+        for (marked, expected) in [
+            ("```|```", "``|"),
+            ("  ```|```", "  ``|"),
+            ("  !```|```", "  !``|"),
+            ("```|```  ", "``|  "),
+        ] {
+            let (source, caret) = caret_marked(marked);
+            let proof = Proof::new();
+            proof.source.set(source);
+            let mut ui = mount(proof.clone());
+            proof.host.focus();
+            proof.editor.select(caret, caret);
+            ui.update();
+
+            named(&mut ui, NamedKey::Backspace, Modifiers::default());
+            let (expected_source, expected_caret) = caret_marked(expected);
+            assert_eq!(proof.source.get_untracked(), expected_source, "{marked}");
+            assert_eq!(
+                selection(&proof),
+                (expected_caret, expected_caret),
+                "{marked}"
+            );
+        }
+    }
+
+    #[test]
+    fn closing_fence_typed_inside_a_fence_does_not_auto_close_in_the_editor() {
+        for (marked, expected) in [("```\n|", "```\n```|"), ("```\n  |", "```\n  ```|")] {
+            let (source, caret) = caret_marked(marked);
+            let proof = Proof::new();
+            proof.source.set(source);
+            let mut ui = mount(proof.clone());
+            proof.host.focus();
+            proof.editor.select(caret, caret);
+            ui.update();
+
+            typ(&mut ui, "```");
+            let (expected_source, expected_caret) = caret_marked(expected);
+            assert_eq!(proof.source.get_untracked(), expected_source, "{marked}");
+            assert_eq!(
+                selection(&proof),
+                (expected_caret, expected_caret),
+                "{marked}"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_line_backticks_keep_inline_code_behavior_in_the_editor() {
+        for (marked, expected) in [("text | text", "text `|` text"), ("x``|", "x```|`")] {
+            let (source, caret) = caret_marked(marked);
+            let proof = Proof::new();
+            proof.source.set(source);
+            let mut ui = mount(proof.clone());
+            proof.host.focus();
+            proof.editor.select(caret, caret);
+            ui.update();
+
+            typ(&mut ui, "`");
+            let (expected_source, expected_caret) = caret_marked(expected);
+            assert_eq!(proof.source.get_untracked(), expected_source, "{marked}");
+            assert_eq!(
+                selection(&proof),
+                (expected_caret, expected_caret),
+                "{marked}"
+            );
+        }
+    }
+
+    #[test]
+    fn ime_preedit_never_runs_code_fence_rules_in_the_editor() {
+        let (source, caret) = caret_marked("``|");
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(caret, caret);
+        ui.update();
+        start_preedit(&mut ui);
+        typ(&mut ui, "`");
+        assert_eq!(
+            proof.source.get_untracked(),
+            "```",
+            "the third backtick does not auto-close during preedit"
+        );
+        assert_eq!(selection(&proof), (3, 3));
+
+        let (source, caret) = caret_marked("```|```");
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(caret, caret);
+        ui.update();
+        start_preedit(&mut ui);
+        named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(
+            proof.source.get_untracked(),
+            "```\n```",
+            "Enter does not expand a closed fence during preedit"
+        );
+        assert_eq!(selection(&proof), (4, 4));
+
+        let (source, caret) = caret_marked("```|```");
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(caret, caret);
+        ui.update();
+        start_preedit(&mut ui);
+        named(&mut ui, NamedKey::Backspace, Modifiers::default());
+        assert_eq!(
+            proof.source.get_untracked(),
+            "`````",
+            "Backspace does not pair-delete a fence during preedit"
+        );
+        assert_eq!(selection(&proof), (2, 2));
+    }
+
+    #[test]
+    fn code_fence_edits_are_single_undo_steps_in_the_editor() {
+        let (source, caret) = caret_marked("``|");
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(caret, caret);
+        ui.update();
+        typ(&mut ui, "`");
+        assert_eq!(proof.source.get_untracked(), "``````");
+        assert_eq!(selection(&proof), (3, 3));
+        press_undo(&mut ui);
+        assert_eq!(proof.source.get_untracked(), "``");
+        assert_eq!(selection(&proof), (2, 2));
+
+        let (source, caret) = caret_marked("```rust|```");
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(caret, caret);
+        ui.update();
+        named(&mut ui, NamedKey::Enter, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "```rust\n\n```");
+        assert_eq!(selection(&proof), (8, 8));
+        press_undo(&mut ui);
+        assert_eq!(proof.source.get_untracked(), "```rust```");
+        assert_eq!(selection(&proof), (7, 7));
+
+        let (source, caret) = caret_marked("```|```");
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(caret, caret);
+        ui.update();
+        named(&mut ui, NamedKey::Backspace, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), "``");
+        assert_eq!(selection(&proof), (2, 2));
+        press_undo(&mut ui);
+        assert_eq!(proof.source.get_untracked(), "``````");
+        assert_eq!(selection(&proof), (3, 3));
     }
 
     #[test]
