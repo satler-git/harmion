@@ -164,6 +164,146 @@ pub fn card_excerpt(body: &str, max_chars: usize) -> String {
     out
 }
 
+/// What a structured card line represents in the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardMarker {
+    None,
+    Heading(u8),
+    Bullet(char),
+    Ordered { number: u32, delimiter: char },
+    Quote,
+}
+
+/// One line of a Scrapbox-style structured card excerpt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardExcerptLine {
+    /// Bullet/indent depth in two-space levels.
+    pub depth: usize,
+    /// The list, heading or quote marker the source line had.
+    pub marker: CardMarker,
+    /// Resolved plain text with markers and link syntax removed.
+    pub text: String,
+}
+
+/// A structured card excerpt without a wiki-link resolver.
+pub fn structured_card_excerpt(
+    body: &str,
+    max_lines: usize,
+    max_chars: usize,
+) -> Vec<CardExcerptLine> {
+    structured_card_excerpt_with(body, max_lines, max_chars, &|_| None)
+}
+
+/// A Scrapbox-style card excerpt that keeps newlines and bullet hierarchy.
+///
+/// Empty lines and fence frames are dropped; fence bodies become plain lines.
+/// Heading, bullet, ordered-list and quote markers are recorded in
+/// [`CardExcerptLine::marker`] and removed from the resolved plain text, which
+/// also resolves `[[id:...]]` through `resolve`. At most `max_lines` non-empty
+/// lines are returned and each line is cut at `max_chars` characters without
+/// splitting a character.
+pub fn structured_card_excerpt_with(
+    body: &str,
+    max_lines: usize,
+    max_chars: usize,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> Vec<CardExcerptLine> {
+    let mut lines = Vec::new();
+    if max_lines == 0 || max_chars == 0 {
+        return lines;
+    }
+    let mut fence: Option<(char, usize)> = None;
+    for raw in body.lines() {
+        if lines.len() >= max_lines {
+            break;
+        }
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some((ch, len)) = fence {
+            if is_card_fence_close(line, ch, len) {
+                fence = None;
+                continue;
+            }
+            if let Some(text) = finish_card_line(clean_card_text(line, resolve), max_chars) {
+                lines.push(CardExcerptLine {
+                    depth: 0,
+                    marker: CardMarker::None,
+                    text,
+                });
+            }
+            continue;
+        }
+        if let Some((ch, len)) = card_fence_open(line) {
+            fence = Some((ch, len));
+            continue;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent_bytes = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let indent = crate::document::indent_columns(&line[..indent_bytes]) / 2;
+        let (marker, content, depth) =
+            if let Some((level, heading)) = crate::document::heading(line) {
+                (CardMarker::Heading(level), heading, 0)
+            } else if let Some(item) = crate::parse_list_item(line) {
+                let marker = if item.ordered {
+                    CardMarker::Ordered {
+                        number: item.number.unwrap_or(1),
+                        delimiter: item.delimiter,
+                    }
+                } else {
+                    CardMarker::Bullet(item.marker.chars().next().unwrap_or('-'))
+                };
+                let depth = crate::document::indent_columns(&item.indent) / 2;
+                (marker, item.content, depth)
+            } else if let Some(rest) = line.trim_start().strip_prefix('>') {
+                let content = rest.strip_prefix(' ').unwrap_or(rest).to_owned();
+                (CardMarker::Quote, content, indent)
+            } else {
+                (CardMarker::None, line.to_owned(), indent)
+            };
+        if let Some(text) = finish_card_line(clean_card_text(&content, resolve), max_chars) {
+            lines.push(CardExcerptLine {
+                depth,
+                marker,
+                text,
+            });
+        }
+    }
+    lines
+}
+
+fn clean_card_text(text: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
+    let text = strip_links(text, resolve);
+    let text = strip_inline_code(&text);
+    let text = strip_emphasis(&text);
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn finish_card_line(text: String, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
+    let trimmed = truncated.trim_end();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn card_fence_open(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let rest = trimmed.strip_prefix('!').unwrap_or(trimmed);
+    let ch = rest.chars().next().filter(|ch| *ch == '`' || *ch == '~')?;
+    let run = rest.chars().take_while(|c| *c == ch).count();
+    (run >= 3).then_some((ch, run))
+}
+
+fn is_card_fence_close(line: &str, ch: char, len: usize) -> bool {
+    let trimmed = line
+        .trim_start_matches([' ', '\t'])
+        .trim_end_matches(['\r', '\n']);
+    let run = trimmed.chars().take_while(|c| *c == ch).count();
+    run >= len && trimmed[run..].trim().is_empty()
+}
+
 /// One stretch of normalized text and the original characters it came from.
 struct NormalizedSegment {
     normalized_start: usize,
@@ -443,5 +583,146 @@ mod tests {
         assert_eq!(search_highlight("abc㈱", "株"), vec![(3, 6)]);
         assert_eq!(search_highlight("ＡＢＣ", "abc"), vec![(0, 9)]);
         assert_eq!(search_highlight("ＡＢＣ stock", "stock"), vec![(10, 15)]);
+    }
+
+    #[test]
+    fn structured_excerpt_keeps_nested_bullets_and_marker_kinds() {
+        let body = "# 見出し\n\n- 親\n  - 子\n    - 孫\n      1. 順序付き\n      2) 二番目\n> 引用\n通常の行";
+        let lines = structured_card_excerpt(body, 20, 80);
+        let expected = vec![
+            CardExcerptLine {
+                depth: 0,
+                marker: CardMarker::Heading(1),
+                text: "見出し".to_owned(),
+            },
+            CardExcerptLine {
+                depth: 0,
+                marker: CardMarker::Bullet('-'),
+                text: "親".to_owned(),
+            },
+            CardExcerptLine {
+                depth: 1,
+                marker: CardMarker::Bullet('-'),
+                text: "子".to_owned(),
+            },
+            CardExcerptLine {
+                depth: 2,
+                marker: CardMarker::Bullet('-'),
+                text: "孫".to_owned(),
+            },
+            CardExcerptLine {
+                depth: 3,
+                marker: CardMarker::Ordered {
+                    number: 1,
+                    delimiter: '.',
+                },
+                text: "順序付き".to_owned(),
+            },
+            CardExcerptLine {
+                depth: 3,
+                marker: CardMarker::Ordered {
+                    number: 2,
+                    delimiter: ')',
+                },
+                text: "二番目".to_owned(),
+            },
+            CardExcerptLine {
+                depth: 0,
+                marker: CardMarker::Quote,
+                text: "引用".to_owned(),
+            },
+            CardExcerptLine {
+                depth: 0,
+                marker: CardMarker::None,
+                text: "通常の行".to_owned(),
+            },
+        ];
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn structured_excerpt_cleans_fences_headings_and_links() {
+        let body = "# [[id:a]] 見出し\n\n```rust\n# code heading\n- code bullet\n[[id:a]]\n```\n\
+                    ~~~\nignored\n~~~\n- [[id:a|表示]] と [[Page|ラベル]]";
+        let resolve = |id: &str| (id == "a").then(|| "タイトル".to_owned());
+        let lines = structured_card_excerpt_with(body, 20, 80, &resolve);
+        assert_eq!(
+            lines,
+            vec![
+                CardExcerptLine {
+                    depth: 0,
+                    marker: CardMarker::Heading(1),
+                    text: "タイトル 見出し".to_owned(),
+                },
+                CardExcerptLine {
+                    depth: 0,
+                    marker: CardMarker::None,
+                    text: "# code heading".to_owned(),
+                },
+                CardExcerptLine {
+                    depth: 0,
+                    marker: CardMarker::None,
+                    text: "- code bullet".to_owned(),
+                },
+                CardExcerptLine {
+                    depth: 0,
+                    marker: CardMarker::None,
+                    text: "タイトル".to_owned(),
+                },
+                CardExcerptLine {
+                    depth: 0,
+                    marker: CardMarker::None,
+                    text: "ignored".to_owned(),
+                },
+                CardExcerptLine {
+                    depth: 0,
+                    marker: CardMarker::Bullet('-'),
+                    text: "表示 と ラベル".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn structured_excerpt_skips_tilde_and_embedded_fence_frames() {
+        let body = "!```rust\nfn x() {}\n```\nafter";
+        let lines = structured_card_excerpt(body, 10, 80);
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["fn x() {}", "after"]);
+        assert!(lines.iter().all(|line| line.marker == CardMarker::None));
+    }
+
+    #[test]
+    fn structured_excerpt_resolves_ids_and_drops_unresolved_raw_ids() {
+        let body = "[[id:abc|表示名]] [[id:abc]] ![[id:abc]]\n[[id:missing]] 残り";
+        let resolve = |id: &str| (id == "abc").then(|| "ページ".to_owned());
+        let lines = structured_card_excerpt_with(body, 10, 80, &resolve);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "表示名 ページ ページ");
+        assert_eq!(lines[1].text, "残り");
+        assert!(lines.iter().all(|line| !line.text.contains("id:")));
+    }
+
+    #[test]
+    fn structured_excerpt_truncates_lines_and_characters() {
+        let body = "- 一行目\n- 二行目はとても長い日本語の文章\n- 三行目";
+        let lines = structured_card_excerpt(body, 2, 5);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "一行目");
+        assert_eq!(lines[1].text, "二行目はと");
+
+        let lines = structured_card_excerpt(body, 10, 3);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "一行目");
+        assert_eq!(lines[1].text, "二行目");
+
+        let emoji = structured_card_excerpt("📘メモ", 1, 1);
+        assert_eq!(emoji.len(), 1);
+        assert_eq!(emoji[0].text, "📘");
+        assert_eq!(emoji[0].text.chars().count(), 1);
+
+        assert!(structured_card_excerpt(body, 0, 10).is_empty());
+        assert!(structured_card_excerpt(body, 10, 0).is_empty());
+        assert!(structured_card_excerpt("\n\n  \n", 10, 10).is_empty());
     }
 }
