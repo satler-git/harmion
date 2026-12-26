@@ -532,6 +532,45 @@ fn socket_attachment_put_get_round_trip_and_large_payload() {
     let error = rpc(&socket, "attachment_get", json!({ "id": "missing" }));
     assert_eq!(error["error"]["code"], 404);
 
+    // Deleting a Content leaves its original until an explicit GC. GC removes
+    // only the unreferenced original and keeps the live attachment readable.
+    let deleted = ok(&socket, "delete", json!({ "id": big_id }));
+    assert_eq!(deleted["deleted"], true);
+    let hash_hex = |bytes: &[u8]| {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let big_hash = hash_hex(&big);
+    let pixel_hash = hash_hex(&png);
+    let gc = ok(&socket, "attachment_gc", json!({}));
+    assert!(
+        gc["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hash| hash == &json!(big_hash)),
+        "unreferenced original is collected: {gc}"
+    );
+    assert!(
+        gc["referenced"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hash| hash == &json!(pixel_hash)),
+        "the live original stays referenced: {gc}"
+    );
+    assert_eq!(
+        ok(&socket, "attachment_get", json!({ "id": id }))["data"],
+        encoded
+    );
+    assert_eq!(
+        rpc(&socket, "attachment_get", json!({ "id": big_id }))["error"]["code"],
+        404
+    );
+
     drop(server);
     let _ = std::fs::remove_dir_all(root);
 }

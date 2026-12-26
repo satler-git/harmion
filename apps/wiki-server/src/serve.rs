@@ -650,9 +650,31 @@ pub(super) fn dispatch_result(
             // Hash, validation and CAS I/O happen outside the store lock so a
             // 10 MiB attachment does not block watch/list/save.
             let prepared = crate::store::prepare_attachment(&name, &media_type, &bytes)?;
-            let cas = {
+            let node = {
                 let state = state.lock().expect("state lock");
                 state.ensure_writable("attachment_put")?;
+                state.node_handle()
+            };
+            if let Some(node) = node {
+                let gate = {
+                    let state = state.lock().expect("state lock");
+                    state.node_gate()
+                };
+                let _gate = gate.lock().expect("node gate");
+                let id = {
+                    let state = state.lock().expect("state lock");
+                    state.fresh_id()
+                };
+                let content = node
+                    .lock()
+                    .expect("node lock")
+                    .attachment_put(&id, &prepared, &bytes)?;
+                let mut state = state.lock().expect("state lock");
+                let content = state.remember_node_content(content)?;
+                return Ok(serde_json::to_value(content).expect("content serializes"));
+            }
+            let cas = {
+                let state = state.lock().expect("state lock");
                 state.cas_handle()
             };
             cas.write(&prepared.hash, &bytes)
@@ -665,13 +687,23 @@ pub(super) fn dispatch_result(
         }
         "attachment_get" => {
             let id = required_str(params, "id")?;
-            let (cas, content) = {
+            let source = {
                 let state = state.lock().expect("state lock");
                 state.attachment_source(&id)?
             };
-            // CAS read, hash/binding verification and base64 run without the
-            // store lock.
-            let bytes = crate::store::attachment_bytes(&cas, &content)?;
+            // CAS/node read, hash/binding verification and base64 run without
+            // the store lock.
+            let (content, bytes) = match source {
+                crate::store::AttachmentSource::Local { cas, content } => {
+                    let bytes = crate::store::attachment_bytes(&cas, &content)?;
+                    (content, bytes)
+                }
+                crate::store::AttachmentSource::Node { node, content } => {
+                    let bytes = node.lock().expect("node lock").attachment_get(&id)?;
+                    crate::store::verify_attachment_bytes(&content, &bytes)?;
+                    (content, bytes)
+                }
+            };
             let attr = |key: &str| {
                 content
                     .attributes
@@ -689,11 +721,18 @@ pub(super) fn dispatch_result(
             }))
         }
         "attachment_gc" => {
-            let (cas, referenced) = {
+            let source = {
                 let state = state.lock().expect("state lock");
-                state.attachment_gc_inputs()?
+                state.attachment_gc_source()?
             };
-            crate::store::gc_cas(&cas, &referenced)
+            match source {
+                crate::store::AttachmentGcSource::Local { cas, referenced } => {
+                    crate::store::gc_cas(&cas, &referenced)
+                }
+                crate::store::AttachmentGcSource::Node { node, referenced } => {
+                    node.lock().expect("node lock").attachment_gc(&referenced)
+                }
+            }
         }
         "transclude" => {
             let id = required_str(params, "id")?;

@@ -77,6 +77,25 @@ struct StoreFile {
 #[allow(clippy::large_enum_variant)]
 pub(crate) type NodeHandle = Arc<Mutex<Box<dyn NodeBackend>>>;
 
+/// Where an attachment original lives, plus the Content metadata that verifies
+/// its hash and binding.
+pub(crate) enum AttachmentSource {
+    Local { cas: Cas, content: Content },
+    Node { node: NodeHandle, content: Content },
+}
+
+/// Where `attachment_gc` should collect unreferenced originals.
+pub(crate) enum AttachmentGcSource {
+    Local {
+        cas: Cas,
+        referenced: BTreeSet<String>,
+    },
+    Node {
+        node: NodeHandle,
+        referenced: BTreeSet<String>,
+    },
+}
+
 enum Backend {
     Memory,
     Json {
@@ -327,10 +346,46 @@ impl State {
     ) -> RpcResult<Content> {
         self.ensure_writable("attachment_put")?;
         let prepared = prepare_attachment(name, media_type, bytes)?;
+        self.attachment_put_prepared(prepared, bytes)
+    }
+
+    /// Store a validated attachment on the active backend. Local stores write
+    /// the CAS first; the node backend uploads the original and creates the
+    /// Content through the App API, then mirrors the Content into the snapshot.
+    #[cfg(test)]
+    pub(crate) fn attachment_put_prepared(
+        &mut self,
+        prepared: PreparedAttachment,
+        bytes: &[u8],
+    ) -> RpcResult<Content> {
+        self.ensure_writable("attachment_put")?;
+        let node = match &self.backend {
+            Backend::Node(node) => Some(Arc::clone(node)),
+            _ => None,
+        };
+        if let Some(node) = node {
+            let id = self.fresh_id();
+            let content = node
+                .lock()
+                .expect("node lock")
+                .attachment_put(&id, &prepared, bytes)?;
+            return self.remember_node_content(content);
+        }
         self.cas
             .write(&prepared.hash, bytes)
             .map_err(RpcError::internal)?;
         self.attachment_create(prepared, bytes)
+    }
+
+    /// Mirror a node-created Content into the local snapshot and notify
+    /// watchers/subscriptions as with any other local commit.
+    pub(crate) fn remember_node_content(&mut self, content: Content) -> RpcResult<Content> {
+        let id = content.id.clone();
+        self.mutate(|contents| {
+            contents.insert(id, content.clone());
+            Ok(())
+        })?;
+        Ok(content)
     }
 
     /// The CAS handle, cloned so I/O can run outside the store lock.
@@ -405,46 +460,70 @@ impl State {
         Ok(content)
     }
 
-    /// The CAS handle and Content metadata needed to read an attachment. The
-    /// caller can drop the store lock before doing CAS I/O and verification.
-    pub fn attachment_source(&self, id: &str) -> RpcResult<(Cas, Content)> {
-        if let Backend::Node(node) = &self.backend {
-            return Err(node
-                .lock()
-                .expect("node lock")
-                .write_unsupported("attachment_get"));
+    /// Locate the attachment source and Content metadata needed to read an
+    /// original. The caller can drop the store lock before CAS/node I/O and
+    /// verification. Attachments created after the startup snapshot are
+    /// fetched from the node.
+    pub fn attachment_source(&self, id: &str) -> RpcResult<AttachmentSource> {
+        let content = match self.contents.get(id) {
+            Some(content) => content.clone(),
+            None => match &self.backend {
+                Backend::Node(node) => node.lock().expect("node lock").fetch_content(id)?,
+                _ => return Err(RpcError::not_found(format!("content {id:?} not found"))),
+            },
+        };
+        match &self.backend {
+            Backend::Node(node) => Ok(AttachmentSource::Node {
+                node: Arc::clone(node),
+                content,
+            }),
+            _ => Ok(AttachmentSource::Local {
+                cas: self.cas.clone(),
+                content,
+            }),
         }
-        let content = self.open(id)?;
-        Ok((self.cas.clone(), content))
     }
 
     /// Read and verify the original bytes for an attachment Content.
     #[cfg(test)]
     pub fn attachment_get(&self, id: &str) -> RpcResult<Vec<u8>> {
-        if let Backend::Node(node) = &self.backend {
-            return Err(node
-                .lock()
-                .expect("node lock")
-                .write_unsupported("attachment_get"));
+        match self.attachment_source(id)? {
+            AttachmentSource::Local { cas, content } => attachment_bytes(&cas, &content),
+            AttachmentSource::Node { node, content } => {
+                let bytes = node.lock().expect("node lock").attachment_get(id)?;
+                verify_attachment_bytes(&content, &bytes)?;
+                Ok(bytes)
+            }
         }
-        let content = self.open(id)?;
-        attachment_bytes(&self.cas, &content)
     }
 
-    /// CAS handle plus the referenced hash set, so GC I/O can run outside the
+    /// GC target plus the referenced hash set, so GC I/O can run outside the
     /// store lock.
-    pub fn attachment_gc_inputs(&self) -> RpcResult<(Cas, BTreeSet<String>)> {
+    pub fn attachment_gc_source(&self) -> RpcResult<AttachmentGcSource> {
         self.ensure_writable("attachment_gc")?;
-        Ok((self.cas.clone(), referenced_hashes(&self.contents)))
+        let referenced = referenced_hashes(&self.contents);
+        match &self.backend {
+            Backend::Node(node) => Ok(AttachmentGcSource::Node {
+                node: Arc::clone(node),
+                referenced,
+            }),
+            _ => Ok(AttachmentGcSource::Local {
+                cas: self.cas.clone(),
+                referenced,
+            }),
+        }
     }
 
     /// Delete CAS originals that no Content references. This is an explicit
     /// operation (attachments.md §5 Should); deletion never triggers it.
     #[cfg(test)]
     pub fn attachment_gc(&self) -> RpcResult<Value> {
-        self.ensure_writable("attachment_gc")?;
-        let referenced = referenced_hashes(&self.contents);
-        gc_cas(&self.cas, &referenced)
+        match self.attachment_gc_source()? {
+            AttachmentGcSource::Local { cas, referenced } => gc_cas(&cas, &referenced),
+            AttachmentGcSource::Node { node, referenced } => {
+                node.lock().expect("node lock").attachment_gc(&referenced)
+            }
+        }
     }
 
     pub fn workspace(&self, id: &str) -> RpcResult<Workspace> {
@@ -1606,6 +1685,8 @@ impl State {
                         | "convert_fence"
                         | "delete"
                         | "update_meta"
+                        | "attachment_put"
+                        | "attachment_gc"
                 ) =>
             {
                 Ok(())
@@ -1671,7 +1752,7 @@ impl State {
         self.transact(|contents, _, _| operation(contents))
     }
 
-    fn fresh_id(&self) -> String {
+    pub(crate) fn fresh_id(&self) -> String {
         loop {
             let id = new_content_id();
             if !self.contents.contains_key(&id) {
@@ -1732,6 +1813,44 @@ pub fn prepare_attachment(
 /// Read and verify one Content's original from the CAS. The caller must hold
 /// the Content metadata (or a snapshot of it) but need not hold the store lock.
 pub fn attachment_bytes(cas: &Cas, content: &Content) -> RpcResult<Vec<u8>> {
+    let hash = attachment_hash(content)?;
+    let bytes = cas
+        .read(&hash)
+        .map_err(RpcError::internal)?
+        .ok_or_else(|| {
+            RpcError::not_found(format!(
+                "attachment original {hash} is not available on this server"
+            ))
+        })?;
+    verify_attachment_bytes(content, &bytes)?;
+    Ok(bytes)
+}
+
+/// Verify bytes fetched from any backend against the Content's
+/// `attachment.hash` and `attachment.binding`.
+pub fn verify_attachment_bytes(content: &Content, bytes: &[u8]) -> RpcResult<()> {
+    let hash = attachment_hash(content)?;
+    if attachments::sha256_hex(bytes) != hash {
+        return Err(RpcError::internal(format!(
+            "attachment original {hash} failed hash verification"
+        )));
+    }
+    let binding = content
+        .attributes
+        .iter()
+        .find(|attribute| attribute.namespace == "attachment" && attribute.key == "binding")
+        .and_then(|attribute| attribute.value.as_str());
+    let expected = attachments::binding(&content.id, bytes);
+    if binding != Some(expected.as_str()) {
+        return Err(RpcError::internal(format!(
+            "attachment {:?} failed binding verification",
+            content.id
+        )));
+    }
+    Ok(())
+}
+
+fn attachment_hash(content: &Content) -> RpcResult<String> {
     let hash = content
         .attributes
         .iter()
@@ -1749,33 +1868,7 @@ pub fn attachment_bytes(cas: &Cas, content: &Content) -> RpcResult<Vec<u8>> {
             content.id
         )));
     }
-    let hash = hash.to_ascii_lowercase();
-    let bytes = cas
-        .read(&hash)
-        .map_err(RpcError::internal)?
-        .ok_or_else(|| {
-            RpcError::not_found(format!(
-                "attachment original {hash} is not available on this server"
-            ))
-        })?;
-    if attachments::sha256_hex(&bytes) != hash {
-        return Err(RpcError::internal(format!(
-            "attachment original {hash} failed hash verification"
-        )));
-    }
-    let binding = content
-        .attributes
-        .iter()
-        .find(|attribute| attribute.namespace == "attachment" && attribute.key == "binding")
-        .and_then(|attribute| attribute.value.as_str());
-    let expected = attachments::binding(&content.id, &bytes);
-    if binding != Some(expected.as_str()) {
-        return Err(RpcError::internal(format!(
-            "attachment {:?} failed binding verification",
-            content.id
-        )));
-    }
-    Ok(bytes)
+    Ok(hash.to_ascii_lowercase())
 }
 
 /// Every hash referenced by an `attachment.hash` attribute, lowercased.

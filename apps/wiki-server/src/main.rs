@@ -86,11 +86,11 @@ enum Command {
         node: PathBuf,
         #[arg(long, default_value = "Harmion Wiki")]
         name: String,
-        /// Read kind grants; defaults to `wiki`.
+        /// Read kind grants; defaults to `wiki,attachment`.
         #[arg(long = "read-kind", value_delimiter = ',')]
         read_kind: Vec<String>,
-        /// Write kind grants; defaults to `wiki,snippet`. Snippet conversion
-        /// kinds from `!` fences must be included here.
+        /// Write kind grants; defaults to `wiki,snippet,attachment`. Snippet
+        /// conversion kinds from `!` fences must be included here.
         #[arg(long = "write-kind", value_delimiter = ',')]
         write_kind: Vec<String>,
         #[arg(long)]

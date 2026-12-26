@@ -5,12 +5,16 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
     let client = Client::anonymous(info.clone())?;
 
     let read_kind = if options.read_kind.is_empty() {
-        vec!["wiki".to_owned()]
+        vec!["wiki".to_owned(), "attachment".to_owned()]
     } else {
         options.read_kind
     };
     let write_kind = if options.write_kind.is_empty() {
-        vec!["wiki".to_owned(), "snippet".to_owned()]
+        vec![
+            "wiki".to_owned(),
+            "snippet".to_owned(),
+            "attachment".to_owned(),
+        ]
     } else {
         options.write_kind
     };

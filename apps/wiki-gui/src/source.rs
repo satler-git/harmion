@@ -467,6 +467,44 @@ const MAX_ATTACHMENT_CACHE_ENTRIES: usize = 8;
 /// One verified original keyed by `(ContentId, SHA-256)` with its LRU stamp.
 type AttachmentCache = BTreeMap<(String, String), (u64, Vec<u8>)>;
 
+/// Why an attachment original could not be fetched.
+///
+/// The distinction is what lets callers stop treating a permanently missing
+/// or unsupported attachment as "still loading": a missing original is settled
+/// until it is fetched successfully again, while a transport failure can clear
+/// on the next successful request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AttachmentFailure {
+    /// The Content or its `attachment.hash`/original does not exist (400/404).
+    Missing(String),
+    /// The connected server has no attachment read (501).
+    Unsupported(String),
+    /// The node could not provide the original right now (transport/503).
+    Unavailable(String),
+    /// The server answered with another error or malformed data.
+    Rejected(String),
+}
+
+impl AttachmentFailure {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Missing(message)
+            | Self::Unsupported(message)
+            | Self::Unavailable(message)
+            | Self::Rejected(message) => message,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing(_))
+    }
+
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
+}
+
 /// One field a revision conflict covers, in the server's vocabulary
 /// (`body` | `title` | `tags` | `aliases`). A field this build does not know is
 /// dropped here so a raw payload never reaches the UI.
@@ -976,6 +1014,12 @@ pub(crate) trait WikiSource {
     /// Reads the original bytes for an attachment Content and verifies them
     /// against the Content's `attachment.hash`.
     fn attachment_get(&self, id: &str, hash: &str) -> Result<Vec<u8>, String>;
+    /// The latest failure for this attachment, when the source has attempted
+    /// to fetch it. A missing/unsupported/rejected state is not "loading"; it
+    /// is cleared by a later successful fetch.
+    fn attachment_failure(&self, _id: &str, _hash: &str) -> Option<AttachmentFailure> {
+        None
+    }
     /// Renames a page through `update_meta`, checked against `rev`. The body is
     /// untouched; the returned `Content` carries the new revision.
     fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError>;
@@ -1062,6 +1106,9 @@ pub(crate) struct LocalSource {
     /// before caching them.
     attachment_cache: RefCell<AttachmentCache>,
     attachment_clock: Cell<u64>,
+    /// Latest failed fetch per `(ContentId, hash)`. Bounded like the success
+    /// cache so a missing attachment does not remain in loading forever.
+    attachment_failures: RefCell<BTreeMap<(String, String), AttachmentFailure>>,
     socket: String,
     status: Cell<Source>,
 }
@@ -1196,6 +1243,7 @@ impl LocalSource {
             cache: RefCell::new(cached),
             attachment_cache: RefCell::new(BTreeMap::new()),
             attachment_clock: Cell::new(0),
+            attachment_failures: RefCell::new(BTreeMap::new()),
             socket,
             status: Cell::new(status),
         }
@@ -1223,6 +1271,80 @@ impl LocalSource {
                     cache.remove(&key);
                 }
                 None => break,
+            }
+        }
+    }
+
+    /// Records the latest attachment fetch failure so callers can render a
+    /// missing/error state instead of an indefinite loading row.
+    fn record_attachment_failure(&self, id: &str, hash: &str, failure: AttachmentFailure) {
+        let mut failures = self.attachment_failures.borrow_mut();
+        failures.insert((id.to_owned(), hash.to_owned()), failure);
+        while failures.len() > MAX_ATTACHMENT_CACHE_ENTRIES {
+            let Some(key) = failures.keys().next().cloned() else {
+                break;
+            };
+            failures.remove(&key);
+        }
+    }
+
+    fn clear_attachment_failure(&self, id: &str, hash: &str) {
+        self.attachment_failures
+            .borrow_mut()
+            .remove(&(id.to_owned(), hash.to_owned()));
+    }
+
+    /// Turn one failed attachment RPC into a user-facing message and a stable
+    /// state. A server-declared missing original and an unsupported endpoint
+    /// do not flip the whole connection offline.
+    fn note_attachment_failure(&self, failure: &RpcFailure) -> AttachmentFailure {
+        let detail = &failure.message;
+        if failure.affects_status {
+            let message = format!("添付を取得できません: {detail}");
+            self.note_failure(&message);
+            return AttachmentFailure::Unavailable(message);
+        }
+        self.mark_connected();
+        let failure = match failure.code {
+            Some(404) => AttachmentFailure::Missing(format!(
+                "添付の原本が見つかりません（欠損または未同期）: {detail}"
+            )),
+            Some(400) => AttachmentFailure::Missing(format!("添付の参照がありません: {detail}")),
+            Some(501) => AttachmentFailure::Unsupported(format!(
+                "このサーバーは添付取得に対応していません: {detail}"
+            )),
+            Some(503) => AttachmentFailure::Unavailable(format!(
+                "添付を取得できません（ノードが一時的に利用できません）: {detail}"
+            )),
+            _ => AttachmentFailure::Rejected(format!("添付を取得できません: {detail}")),
+        };
+        eprintln!("wiki-gui: {}", failure.message());
+        failure
+    }
+
+    /// A workspace read for an attachment is followed by the renderer's
+    /// attachment fetch. Verify the original here so a permanently missing or
+    /// unsupported original becomes an unresolved (missing) embed instead of a
+    /// loading row that never completes. Transient failures keep the workspace
+    /// so the embed can retry when the connection recovers. A successful
+    /// preflight fills the attachment cache for the renderer's next call.
+    fn verify_attachment_workspace(&self, workspace: &Workspace) -> Result<(), String> {
+        let page = &workspace.page;
+        let is_attachment =
+            page.kinds.iter().any(|kind| kind == "attachment") || page.content_type == "attachment";
+        if !is_attachment {
+            return Ok(());
+        }
+        let Some(hash) = attribute_string(&page.attributes, "attachment", "hash") else {
+            return Err("添付の参照がありません（attachment.hash がありません）".to_owned());
+        };
+        match self.attachment_get(&page.id, &hash) {
+            Ok(_) => Ok(()),
+            Err(message) => {
+                let transient = self
+                    .attachment_failure(&page.id, &hash)
+                    .is_some_and(|failure| failure.is_transient());
+                if transient { Ok(()) } else { Err(message) }
             }
         }
     }
@@ -1523,14 +1645,15 @@ impl WikiSource for LocalSource {
     }
 
     fn workspace(&self, id: &str) -> Result<Workspace, String> {
-        match self.status.get() {
+        let workspace = match self.status.get() {
             Source::Server => self.workspace_rpc(id),
             Source::Offline => {
                 if let Some(workspace) = self.cache.borrow().workspaces.get(id).cloned() {
-                    return Ok(workspace);
+                    Ok(workspace)
+                } else {
+                    // Nothing cached: a load retry may reconnect to the server.
+                    self.workspace_rpc(id)
                 }
-                // Nothing cached: a load retry may reconnect to the server.
-                self.workspace_rpc(id)
             }
             Source::Fallback => {
                 let title = self.title_of(id);
@@ -1538,7 +1661,9 @@ impl WikiSource for LocalSource {
                     .ok_or_else(|| "フォールバックにこのページのデータがありません。".to_owned())
             }
             Source::Empty => Err("ページがありません。".to_owned()),
-        }
+        }?;
+        self.verify_attachment_workspace(&workspace)?;
+        Ok(workspace)
     }
 
     fn search(&self, query: &str) -> Result<Vec<Summary>, String> {
@@ -1750,38 +1875,57 @@ impl WikiSource for LocalSource {
 
     fn attachment_get(&self, id: &str, hash: &str) -> Result<Vec<u8>, String> {
         let key = (id.to_owned(), hash.to_owned());
-        let tick = self.attachment_clock_tick();
-        let hit = self
-            .attachment_cache
-            .borrow_mut()
-            .get_mut(&key)
-            .map(|(stamp, bytes)| {
-                *stamp = tick;
-                bytes.clone()
-            });
+        let hit = {
+            let tick = self.attachment_clock_tick();
+            self.attachment_cache
+                .borrow_mut()
+                .get_mut(&key)
+                .map(|(stamp, bytes)| {
+                    *stamp = tick;
+                    bytes.clone()
+                })
+        };
         if let Some(bytes) = hit {
+            self.clear_attachment_failure(id, hash);
             return Ok(bytes);
         }
         let value = match rpc_detailed_at(&self.socket, "attachment_get", json!({ "id": id })) {
             Ok(value) => value,
             Err(failure) => {
-                return Err(self.note_rpc_failure(&failure, "添付を取得できません"));
+                let classified = self.note_attachment_failure(&failure);
+                let message = classified.message().to_owned();
+                self.record_attachment_failure(id, hash, classified);
+                return Err(message);
             }
         };
         self.mark_connected();
+        let rejected = |message: String| {
+            self.record_attachment_failure(id, hash, AttachmentFailure::Rejected(message.clone()));
+            Err(message)
+        };
         use base64::Engine as _;
-        let data = value
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "添付の応答に data がありません。".to_owned())?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data.as_bytes())
-            .map_err(|error| format!("添付の base64 を解釈できません: {error}"))?;
+        let Some(data) = value.get("data").and_then(Value::as_str) else {
+            return rejected("添付の応答に data がありません。".to_owned());
+        };
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return rejected(format!("添付の base64 を解釈できません: {error}"));
+            }
+        };
         if sha256_hex(&bytes) != hash {
-            return Err("添付の hash が一致しません".to_owned());
+            return rejected("添付の hash が一致しません".to_owned());
         }
+        self.clear_attachment_failure(id, hash);
         self.cache_attachment(id, hash, &bytes);
         Ok(bytes)
+    }
+
+    fn attachment_failure(&self, id: &str, hash: &str) -> Option<AttachmentFailure> {
+        self.attachment_failures
+            .borrow()
+            .get(&(id.to_owned(), hash.to_owned()))
+            .cloned()
     }
 
     fn update_title(&self, id: &str, rev: u64, title: &str) -> Result<Content, SourceError> {
@@ -2159,12 +2303,148 @@ mod tests {
         (socket, handle)
     }
 
+    fn mock_sequence_server(
+        name: &str,
+        responses: Vec<Value>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!(
+            "wiki-gui-sequence-{}-{name}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        let socket = path.to_string_lossy().into_owned();
+        let handle = std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().expect("clone stream"))
+                    .read_line(&mut line)
+                    .expect("read request");
+                let mut bytes = serde_json::to_vec(&response).expect("response serializes");
+                bytes.push(b'\n');
+                stream.write_all(&bytes).expect("write response");
+            }
+        });
+        (socket, handle)
+    }
+
+    fn attachment_workspace_value(id: &str, hash: Option<&str>) -> Value {
+        let attributes = hash
+            .map(|hash| {
+                vec![json!({
+                    "namespace": "attachment",
+                    "key": "hash",
+                    "value": hash,
+                })]
+            })
+            .unwrap_or_default();
+        json!({
+            "page": {
+                "id": id,
+                "type": "attachment",
+                "title": "receipt.png",
+                "body": "",
+                "kinds": ["wiki", "attachment"],
+                "attributes": attributes,
+                "rev": 1
+            }
+        })
+    }
+
+    #[test]
+    fn workspace_of_a_missing_attachment_transitions_to_a_missing_state() {
+        let hash = "ab".repeat(32);
+        let (socket, handle) = mock_sequence_server(
+            "attachment-workspace-missing",
+            vec![
+                json!({"id": 1, "result": attachment_workspace_value("att-1", Some(&hash))}),
+                json!({"id": 1, "error": {"code": 404, "message": "not found"}}),
+            ],
+        );
+        let source = test_local_source(&socket);
+        let error = source.workspace("att-1").expect_err("missing original");
+        assert!(error.contains("見つかりません"), "{error}");
+        let failure = source
+            .attachment_failure("att-1", &hash)
+            .expect("missing state recorded");
+        assert!(failure.is_missing(), "{failure:?}");
+        assert_eq!(source.status.get(), Source::Server);
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn workspace_keeps_a_transient_attachment_failure_retryable() {
+        let hash = "cd".repeat(32);
+        let (socket, handle) = mock_sequence_server(
+            "attachment-workspace-transient",
+            vec![
+                json!({"id": 1, "result": attachment_workspace_value("att-1", Some(&hash))}),
+                json!({"id": 1, "error": {"code": 503, "message": "node unreachable"}}),
+            ],
+        );
+        let source = test_local_source(&socket);
+        let workspace = source
+            .workspace("att-1")
+            .expect("transient failure retries");
+        assert_eq!(workspace.page.id, "att-1");
+        let failure = source
+            .attachment_failure("att-1", &hash)
+            .expect("transient state recorded");
+        assert!(failure.is_transient(), "{failure:?}");
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn workspace_prefetches_a_present_attachment_and_uses_the_cache() {
+        use base64::Engine as _;
+
+        let data = b"present attachment".to_vec();
+        let hash = sha256_hex(&data);
+        let (socket, handle) = mock_sequence_server(
+            "attachment-workspace-present",
+            vec![
+                json!({"id": 1, "result": attachment_workspace_value("att-1", Some(&hash))}),
+                json!({"id": 1, "result": {
+                    "id": "att-1",
+                    "data": base64::engine::general_purpose::STANDARD.encode(&data),
+                }}),
+            ],
+        );
+        let source = test_local_source(&socket);
+        let workspace = source.workspace("att-1").expect("workspace loads");
+        assert_eq!(workspace.page.id, "att-1");
+        assert_eq!(source.attachment_get("att-1", &hash).unwrap(), data);
+        assert!(source.attachment_failure("att-1", &hash).is_none());
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn workspace_attachment_without_a_reference_is_missing() {
+        let (socket, handle) = mock_sequence_server(
+            "attachment-workspace-no-hash",
+            vec![json!({"id": 1, "result": attachment_workspace_value("att-1", None)})],
+        );
+        let source = test_local_source(&socket);
+        let error = source.workspace("att-1").expect_err("no attachment.hash");
+        assert!(error.contains("attachment.hash"), "{error}");
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+    }
+
     fn test_local_source(socket: &str) -> LocalSource {
         LocalSource {
             snapshot: false,
             cache: RefCell::new(CacheFile::default()),
             attachment_cache: RefCell::new(BTreeMap::new()),
             attachment_clock: Cell::new(0),
+            attachment_failures: RefCell::new(BTreeMap::new()),
             socket: socket.to_owned(),
             status: Cell::new(Source::Server),
         }
@@ -2336,6 +2616,71 @@ mod tests {
         assert_eq!(source.attachment_cache.borrow().len(), 1);
         handle.join().expect("mock server");
         let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn attachment_get_records_missing_and_unsupported_failures_without_going_offline() {
+        let hash = "11".repeat(32);
+        let (socket, handle) = mock_error_server("attachment-missing", 404, "not found");
+        let source = test_local_source(&socket);
+        let error = source
+            .attachment_get("att-1", &hash)
+            .expect_err("404 original");
+        assert!(error.contains("見つかりません"), "{error}");
+        let failure = source
+            .attachment_failure("att-1", &hash)
+            .expect("missing state recorded");
+        assert!(failure.is_missing(), "{failure:?}");
+        assert!(!failure.is_transient(), "{failure:?}");
+        assert_eq!(source.status.get(), Source::Server);
+        assert!(source.attachment_cache.borrow().is_empty());
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+
+        let (socket, handle) = mock_error_server("attachment-unsupported", 501, "not implemented");
+        let source = test_local_source(&socket);
+        let error = source
+            .attachment_get("att-1", &hash)
+            .expect_err("501 attachment");
+        assert!(error.contains("対応していません"), "{error}");
+        assert!(matches!(
+            source.attachment_failure("att-1", &hash),
+            Some(AttachmentFailure::Unsupported(_))
+        ));
+        assert_eq!(source.status.get(), Source::Server);
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn attachment_transport_failure_is_distinct_from_a_missing_original() {
+        let source = test_local_source("/nonexistent/wiki-attachment-source.sock");
+        let error = source
+            .attachment_get("att-1", &"22".repeat(32))
+            .expect_err("transport failure");
+        assert!(error.contains("添付を取得できません"), "{error}");
+        let failure = source
+            .attachment_failure("att-1", &"22".repeat(32))
+            .expect("transport state recorded");
+        assert!(failure.is_transient(), "{failure:?}");
+        assert!(!failure.is_missing(), "{failure:?}");
+        assert_ne!(source.status.get(), Source::Server);
+    }
+
+    #[test]
+    fn a_successful_attachment_read_clears_the_missing_state() {
+        let data = b"arrived bytes".to_vec();
+        let hash = sha256_hex(&data);
+        let source = test_local_source("/nonexistent/wiki-attachment-retry.sock");
+        source.record_attachment_failure(
+            "att-1",
+            &hash,
+            AttachmentFailure::Missing("添付の原本が見つかりません".to_owned()),
+        );
+        assert!(source.attachment_failure("att-1", &hash).is_some());
+        source.cache_attachment("att-1", &hash, &data);
+        assert_eq!(source.attachment_get("att-1", &hash).unwrap(), data);
+        assert!(source.attachment_failure("att-1", &hash).is_none());
     }
 
     #[test]

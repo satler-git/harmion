@@ -16,7 +16,7 @@
 //! to server Content changes. Not implemented: `update_meta` (the Wiki RPC has
 //! no node-backed metadata editor yet) and conflict resolution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -99,6 +99,26 @@ pub(crate) trait NodeBackend: Send {
     ) -> RpcResult<NodeSavedOperation>;
     fn search(&mut self, query: &str) -> RpcResult<Vec<String>>;
     fn fetch_content(&mut self, id: &str) -> RpcResult<Content>;
+    /// Store one attachment original and create its Content on the node.
+    fn attachment_put(
+        &mut self,
+        id: &str,
+        prepared: &crate::store::PreparedAttachment,
+        bytes: &[u8],
+    ) -> RpcResult<Content> {
+        let _ = (id, prepared, bytes);
+        Err(self.write_unsupported("attachment_put"))
+    }
+    /// Fetch the verified original bytes for an attachment Content.
+    fn attachment_get(&mut self, id: &str) -> RpcResult<Vec<u8>> {
+        let _ = id;
+        Err(self.write_unsupported("attachment_get"))
+    }
+    /// Report (or perform) collection of unreferenced originals.
+    fn attachment_gc(&mut self, referenced: &BTreeSet<String>) -> RpcResult<Json> {
+        let _ = referenced;
+        Err(self.write_unsupported("attachment_gc"))
+    }
     fn write_unsupported(&self, method: &str) -> RpcError;
 }
 
@@ -300,21 +320,7 @@ impl NodeAdapter {
     /// a missing kind fails without creating any Content (§5.4, S29).
     pub fn create_content(&mut self, content: &Content) -> RpcResult<Content> {
         let content_id = parse_content_id(&content.id)?;
-        let missing = self.credentials.missing_write_kinds(content.kinds.iter());
-        if !missing.is_empty() {
-            return Err(RpcError::new(
-                403,
-                format!(
-                    "the node Write grant does not allow kind(s): {}",
-                    missing.join(", ")
-                ),
-            )
-            .with_data(json!({
-                "type": "kind_write_denied",
-                "missing_kinds": missing,
-                "resolution": "re-run `wiki-server connect` with the required --write-kind values",
-            })));
-        }
+        self.ensure_write_kinds(content.kinds.iter())?;
         let fields = create_fields(content)?;
         let request = SaveRequest {
             request_id: RequestId(random_id().map_err(|error| {
@@ -335,6 +341,183 @@ impl NodeAdapter {
             })
             .unwrap_or_else(|| content.clone());
         Ok(with_saved_identity(installed, &saved))
+    }
+
+    fn ensure_write_kinds<'a>(&self, kinds: impl IntoIterator<Item = &'a String>) -> RpcResult<()> {
+        let missing = self.credentials.missing_write_kinds(kinds);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(RpcError::new(
+            403,
+            format!(
+                "the node Write grant does not allow kind(s): {}",
+                missing.join(", ")
+            ),
+        )
+        .with_data(json!({
+            "type": "kind_write_denied",
+            "missing_kinds": missing,
+            "resolution": "re-run `wiki-server connect` with the required --write-kind values",
+        })))
+    }
+
+    /// The node's Write filter allows a Content when any of its kinds is
+    /// granted. Attachment Contents carry both `attachment` and `wiki`, so an
+    /// existing connection granted `wiki` can still create them.
+    fn ensure_any_write_kind(&self, kinds: &[String]) -> RpcResult<()> {
+        let allowed = match self.credentials.write_access() {
+            auth::WriteAccess::All => true,
+            auth::WriteAccess::Kinds(granted) => kinds.iter().any(|kind| granted.contains(kind)),
+            auth::WriteAccess::None => false,
+        };
+        if allowed {
+            return Ok(());
+        }
+        let missing = self.credentials.missing_write_kinds(kinds.iter());
+        Err(RpcError::new(
+            403,
+            format!(
+                "the node Write grant does not allow kind(s): {}",
+                missing.join(", ")
+            ),
+        )
+        .with_data(json!({
+            "type": "kind_write_denied",
+            "missing_kinds": missing,
+            "resolution": "re-run `wiki-server connect` with the required --write-kind values",
+        })))
+    }
+
+    /// Store an image original through `original-prepare` and create its
+    /// Content. The node's `original-commit` requires a page save in the same
+    /// batch, so a standalone attachment uses the node-issued Create descriptor
+    /// with a normal save. The descriptor already carries the verified
+    /// `attachment.hash`/`binding`; the local store's derived dimensions are
+    /// added before saving so both backends return the same metadata.
+    pub fn attachment_put(
+        &mut self,
+        id: &str,
+        prepared: &crate::store::PreparedAttachment,
+        bytes: &[u8],
+    ) -> RpcResult<Content> {
+        let content_id = parse_content_id(id)?;
+        if !prepared.media_type.starts_with("image/") {
+            return Err(RpcError::new(
+                415,
+                format!(
+                    "the node backend stores image attachments only (media_type {:?})",
+                    prepared.media_type
+                ),
+            )
+            .with_data(json!({
+                "type": "attachment_media_type_unsupported",
+                "media_type": prepared.media_type,
+                "resolution": "use a local wiki-server backend for non-image attachments",
+            })));
+        }
+        let kinds = ["attachment".to_owned(), "wiki".to_owned()];
+        self.ensure_any_write_kind(&kinds)?;
+        if prepared.size != bytes.len() || crate::attachments::sha256_hex(bytes) != prepared.hash {
+            return Err(RpcError::internal(
+                "prepared attachment does not match the supplied bytes",
+            ));
+        }
+        let name_len = u16::try_from(prepared.name.len())
+            .map_err(|_| RpcError::bad_request("attachment name is too long"))?;
+        let media_len = u16::try_from(prepared.media_type.len())
+            .map_err(|_| RpcError::bad_request("attachment media_type is too long"))?;
+        let mut upload =
+            Vec::with_capacity(36 + prepared.name.len() + prepared.media_type.len() + bytes.len());
+        upload.extend(content_id);
+        upload.extend(name_len.to_be_bytes());
+        upload.extend(media_len.to_be_bytes());
+        upload.extend(prepared.name.as_bytes());
+        upload.extend(prepared.media_type.as_bytes());
+        upload.extend(bytes);
+        let runtime = self.runtime.clone();
+        let descriptor =
+            self.call(move |client| runtime.block_on(client.call("original-prepare", &upload)))?;
+        let descriptor = descriptor
+            .get("descriptor")
+            .and_then(Json::as_str)
+            .ok_or_else(|| {
+                RpcError::new(502, "the node original-prepare returned no descriptor")
+            })?;
+        let descriptor = unhex_bytes(descriptor, 8192).map_err(|_| {
+            RpcError::new(
+                502,
+                "the node original-prepare returned an invalid descriptor",
+            )
+        })?;
+        let mut request =
+            harmion_client::protocol::decode_save_request(&descriptor).map_err(|_| {
+                RpcError::new(
+                    502,
+                    "the node original-prepare returned an invalid save request",
+                )
+            })?;
+        if let (Command::Create { fields }, Some((width, height))) =
+            (&mut request.command, prepared.dimensions)
+        {
+            for (key, value) in [("width", width), ("height", height)] {
+                fields.insert(
+                    Field::Attribute {
+                        namespace: "attachment".to_owned(),
+                        key: key.to_owned(),
+                    },
+                    Value::Attribute(AttributeValue::Number(Number::from(value))),
+                );
+            }
+        }
+        let receipt = self.save_request(&request)?;
+        let saved = saved_operation(&receipt)?;
+        let installed = saved
+            .view
+            .clone()
+            .or_else(|| {
+                self.get_view(content_id)
+                    .ok()
+                    .and_then(|view| content_from_view(&view))
+            })
+            .ok_or_else(|| {
+                RpcError::new(
+                    502,
+                    "the node did not return the created attachment Content",
+                )
+            })?;
+        Ok(with_saved_identity(installed, &saved))
+    }
+
+    /// Read the attachment original from the node. The node verifies its own
+    /// reference and read grant; the caller verifies the bytes against the
+    /// Content metadata as the local backend does.
+    pub fn attachment_get(&mut self, id: &str) -> RpcResult<Vec<u8>> {
+        let content = parse_content_id(id)?;
+        let runtime = self.runtime.clone();
+        match self.call(move |client| runtime.block_on(client.open_original(ContentId(content)))) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.code == 404 => Err(RpcError::not_found(format!(
+                "attachment original for {id} is not available on the node"
+            ))
+            .with_data(json!({
+                "type": "attachment_original_missing",
+                "reason": "the node has no readable original bytes for this Content (not arrived, not visible, or missing)",
+            }))),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Node originals are owned by the node and the App API has no operation
+    /// that deletes them. Report the referenced set without claiming a removal.
+    pub fn attachment_gc(&self, referenced: &BTreeSet<String>) -> RpcResult<Json> {
+        Ok(json!({
+            "removed": [],
+            "kept": referenced.len(),
+            "referenced": referenced.iter().cloned().collect::<Vec<_>>(),
+            "backend": "node",
+            "note": "node originals are owned by the node; the App API cannot delete them, so nothing was removed",
+        }))
     }
 
     /// Delete with the current edit token. The expected body is checked first so
@@ -498,7 +681,7 @@ impl NodeAdapter {
                     "reads are a startup snapshot; no subscribe/resume catch-up",
                     "update_meta has no node-backed metadata editor",
                     "conflict resolution is not exposed to apps",
-                    "attachment originals have no node-backed byte transfer; attachment_put/get/gc are local only",
+                    "node attachment originals accept image/* media types and are collected by the node, not the Wiki server",
                 ],
             }),
         )
@@ -980,8 +1163,28 @@ fn content_from_view(view: &Json) -> Option<Content> {
             })
             .unwrap_or_default()
     };
-    let content_type = attr_string("type").unwrap_or_else(|| "page".to_owned());
-    let title = attr_string("title").unwrap_or_else(|| id.clone());
+    let is_attachment = kinds.iter().any(|kind| kind == "attachment");
+    let attachment_name = attributes.iter().find_map(|entry| {
+        (entry.get("namespace").and_then(Json::as_str) == Some("attachment")
+            && entry.get("key").and_then(Json::as_str) == Some("name"))
+        .then(|| entry.get("value").and_then(Json::as_str))
+        .flatten()
+        .map(str::to_owned)
+    });
+    let content_type = attr_string("type").unwrap_or_else(|| {
+        if is_attachment {
+            "attachment".to_owned()
+        } else {
+            "page".to_owned()
+        }
+    });
+    let title = attr_string("title").unwrap_or_else(|| {
+        if is_attachment {
+            attachment_name.unwrap_or_else(|| id.clone())
+        } else {
+            id.clone()
+        }
+    });
     // Keep every attribute without a dedicated Content field. Besides non-wiki
     // namespaces (`attachment.*`, `user.*`), this preserves wiki attributes
     // added for daily notes and templates (`wiki.period`, `wiki.date`,
@@ -1199,6 +1402,23 @@ impl NodeBackend for NodeAdapter {
         NodeAdapter::fetch_content(self, id)
     }
 
+    fn attachment_put(
+        &mut self,
+        id: &str,
+        prepared: &crate::store::PreparedAttachment,
+        bytes: &[u8],
+    ) -> RpcResult<Content> {
+        NodeAdapter::attachment_put(self, id, prepared, bytes)
+    }
+
+    fn attachment_get(&mut self, id: &str) -> RpcResult<Vec<u8>> {
+        NodeAdapter::attachment_get(self, id)
+    }
+
+    fn attachment_gc(&mut self, referenced: &BTreeSet<String>) -> RpcResult<Json> {
+        NodeAdapter::attachment_gc(self, referenced)
+    }
+
     fn write_unsupported(&self, method: &str) -> RpcError {
         NodeAdapter::write_unsupported(self, method)
     }
@@ -1244,6 +1464,41 @@ mod tests {
         assert_eq!(other.key, "title");
         assert_eq!(other.value, json!("kept"));
         assert_eq!(other.extra["future"], json!(7));
+    }
+
+    #[test]
+    fn maps_an_imported_attachment_without_wiki_type_or_title() {
+        // notes-import writes image Contents with kind=attachment/wiki and only
+        // attachment.* attributes; the node view has no wiki.type or wiki.title.
+        let view = json!({
+            "content": {
+                "id": "22".repeat(32),
+                "body": "",
+                "kinds": ["wiki", "attachment"],
+                "attributes": [
+                    {"namespace": "attachment", "key": "hash", "value": "ab".repeat(32)},
+                    {"namespace": "attachment", "key": "binding", "value": "cd".repeat(32)},
+                    {"namespace": "attachment", "key": "name", "value": "photo.png"},
+                    {"namespace": "attachment", "key": "media_type", "value": "image/png"},
+                    {"namespace": "attachment", "key": "size", "value": 123}
+                ]
+            },
+            "edit_token": "11",
+            "conflicts": [],
+            "deletion_conflict": false
+        });
+        let content = content_from_view(&view).unwrap();
+        assert_eq!(content.content_type, "attachment");
+        assert_eq!(content.title, "photo.png");
+        let attribute = |key: &str| {
+            content
+                .attributes
+                .iter()
+                .find(|attribute| attribute.namespace == "attachment" && attribute.key == key)
+                .map(|attribute| attribute.value.clone())
+        };
+        assert_eq!(attribute("media_type"), Some(json!("image/png")));
+        assert_eq!(attribute("binding"), Some(json!("cd".repeat(32))));
     }
 
     #[test]

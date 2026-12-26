@@ -1500,6 +1500,231 @@ fn request_hex(byte: u8) -> String {
     format!("{byte:02x}").repeat(32)
 }
 
+#[derive(Default)]
+struct FakeAttachmentNodeState {
+    contents: BTreeMap<String, Content>,
+    originals: BTreeMap<String, Vec<u8>>,
+    put_error: Option<RpcError>,
+    get_error: Option<RpcError>,
+    gc_error: Option<RpcError>,
+    last_gc: Option<BTreeSet<String>>,
+}
+
+struct AttachmentNode {
+    state: Arc<Mutex<FakeAttachmentNodeState>>,
+}
+
+impl AttachmentNode {
+    fn new(state: Arc<Mutex<FakeAttachmentNodeState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl crate::backend::NodeBackend for AttachmentNode {
+    fn dir(&self) -> &Path {
+        Path::new("/tmp/attachment-node")
+    }
+
+    fn save_body(
+        &mut self,
+        _id: &str,
+        _body: &str,
+        _expected_body: &str,
+    ) -> RpcResult<NodeSavedOperation> {
+        Err(RpcError::unsupported("attachment-node"))
+    }
+
+    fn save_edits(
+        &mut self,
+        _request_id: &str,
+        _operations: &[crate::write::SaveOperation],
+    ) -> RpcResult<Vec<NodeSavedOperation>> {
+        Err(RpcError::unsupported("attachment-node"))
+    }
+
+    fn create_content(&mut self, _content: &Content) -> RpcResult<Content> {
+        Err(RpcError::unsupported("attachment-node"))
+    }
+
+    fn delete_content(&mut self, _id: &str, _expected_body: &str) -> RpcResult<()> {
+        Err(RpcError::unsupported("attachment-node"))
+    }
+
+    fn update_meta(
+        &mut self,
+        _id: &str,
+        _expected_body: &str,
+        _title: Option<&str>,
+        _tags: Option<&[String]>,
+        _aliases: Option<&[String]>,
+    ) -> RpcResult<NodeSavedOperation> {
+        Err(RpcError::unsupported("attachment-node"))
+    }
+
+    fn search(&mut self, _query: &str) -> RpcResult<Vec<String>> {
+        Err(RpcError::unsupported("attachment-node"))
+    }
+
+    fn fetch_content(&mut self, id: &str) -> RpcResult<Content> {
+        self.state
+            .lock()
+            .expect("fake node lock")
+            .contents
+            .get(id)
+            .cloned()
+            .ok_or_else(|| RpcError::not_found(format!("node content {id:?} not found")))
+    }
+
+    fn attachment_put(
+        &mut self,
+        id: &str,
+        prepared: &crate::store::PreparedAttachment,
+        bytes: &[u8],
+    ) -> RpcResult<Content> {
+        let mut node = self.state.lock().expect("fake node lock");
+        if let Some(error) = &node.put_error {
+            return Err(error.clone());
+        }
+        let mut content = Content::fixture(id, "attachment", &prepared.name, String::new());
+        content.kinds = vec!["wiki".to_owned(), "attachment".to_owned()];
+        content.edit_token = request_hex(0x91);
+        content.update_id = request_hex(0x90);
+        content.body_update_id = Some(content.update_id.clone());
+        content.attributes = vec![
+            Attribute::new("attachment", "hash", json!(prepared.hash)),
+            Attribute::new(
+                "attachment",
+                "binding",
+                json!(crate::attachments::binding(id, bytes)),
+            ),
+            Attribute::new("attachment", "name", json!(prepared.name)),
+            Attribute::new("attachment", "media_type", json!(prepared.media_type)),
+            Attribute::new("attachment", "size", json!(bytes.len())),
+        ];
+        if let Some((width, height)) = prepared.dimensions {
+            content
+                .attributes
+                .push(Attribute::new("attachment", "width", json!(width)));
+            content
+                .attributes
+                .push(Attribute::new("attachment", "height", json!(height)));
+        }
+        node.originals.insert(id.to_owned(), bytes.to_vec());
+        node.contents.insert(id.to_owned(), content.clone());
+        Ok(content)
+    }
+
+    fn attachment_get(&mut self, id: &str) -> RpcResult<Vec<u8>> {
+        let node = self.state.lock().expect("fake node lock");
+        if let Some(error) = &node.get_error {
+            return Err(error.clone());
+        }
+        node.originals.get(id).cloned().ok_or_else(|| {
+            RpcError::not_found(format!(
+                "attachment original for {id:?} not available on node"
+            ))
+        })
+    }
+
+    fn attachment_gc(&mut self, referenced: &BTreeSet<String>) -> RpcResult<Value> {
+        let mut node = self.state.lock().expect("fake node lock");
+        if let Some(error) = &node.gc_error {
+            return Err(error.clone());
+        }
+        node.last_gc = Some(referenced.clone());
+        Ok(json!({
+            "removed": [],
+            "kept": referenced.len(),
+            "referenced": referenced.iter().cloned().collect::<Vec<_>>(),
+        }))
+    }
+
+    fn write_unsupported(&self, method: &str) -> RpcError {
+        RpcError::unsupported(method)
+    }
+}
+
+#[test]
+fn node_attachment_put_get_and_gc_round_trip() {
+    let node = Arc::new(Mutex::new(FakeAttachmentNodeState::default()));
+    let mut state = State::with_node_for_test(
+        BTreeMap::new(),
+        Box::new(AttachmentNode::new(Arc::clone(&node))),
+    );
+    let png = tiny_png(12, 5);
+    let hash = crate::attachments::sha256_hex(&png);
+    let created = state
+        .attachment_put("photo.png", "image/png", &png, None, None)
+        .unwrap();
+    assert_eq!(created.content_type, "attachment");
+    assert_eq!(created.title, "photo.png");
+    assert!(created.kinds.iter().any(|kind| kind == "attachment"));
+    assert_eq!(created.edit_token, request_hex(0x91));
+    assert!(state.list().iter().any(|item| item.id == created.id));
+    assert_eq!(
+        node.lock().unwrap().originals.get(&created.id).unwrap(),
+        &png
+    );
+    assert_eq!(state.attachment_get(&created.id).unwrap(), png);
+
+    let report = state.attachment_gc().unwrap();
+    assert_eq!(report["removed"], json!([]));
+    let referenced = node
+        .lock()
+        .unwrap()
+        .last_gc
+        .clone()
+        .expect("gc asked the node for the referenced set");
+    assert!(referenced.contains(&hash));
+}
+
+#[test]
+fn node_attachment_errors_transition_to_explicit_rpc_errors() {
+    let node = Arc::new(Mutex::new(FakeAttachmentNodeState::default()));
+    let mut state = State::with_node_for_test(
+        BTreeMap::new(),
+        Box::new(AttachmentNode::new(Arc::clone(&node))),
+    );
+    let png = tiny_png(3, 2);
+
+    node.lock().unwrap().put_error = Some(RpcError::new(403, "write kind denied"));
+    let error = state
+        .attachment_put("denied.png", "image/png", &png, None, None)
+        .unwrap_err();
+    assert_eq!(error.code, 403);
+    assert!(state.list().is_empty(), "a failed node put adds no Content");
+
+    node.lock().unwrap().put_error = None;
+    let created = state
+        .attachment_put("photo.png", "image/png", &png, None, None)
+        .unwrap();
+    // A missing original is a 404; corrupt node bytes fail verification (500).
+    node.lock().unwrap().get_error = Some(RpcError::not_found("not available on the node"));
+    let error = state.attachment_get(&created.id).unwrap_err();
+    assert_eq!(error.code, 404);
+    assert!(error.message.contains("not available"), "{}", error.message);
+
+    node.lock().unwrap().get_error = None;
+    node.lock()
+        .unwrap()
+        .originals
+        .insert(created.id.clone(), b"corrupt".to_vec());
+    let error = state.attachment_get(&created.id).unwrap_err();
+    assert_eq!(error.code, 500);
+    assert!(
+        error.message.contains("hash verification"),
+        "{}",
+        error.message
+    );
+
+    let error = state.attachment_get("missing").unwrap_err();
+    assert_eq!(error.code, 404);
+
+    node.lock().unwrap().gc_error = Some(RpcError::new(503, "node unreachable"));
+    let error = state.attachment_gc().unwrap_err();
+    assert_eq!(error.code, 503);
+}
+
 fn body_batch(state: &State, request_id: String, bodies: &[(&str, &str)]) -> BatchSaveRequest {
     BatchSaveRequest {
         request_id,
