@@ -695,7 +695,7 @@ MIT License (MIT)
 
 Used by:
   - either 1.19.0 <https://github.com/rayon-rs/either>
-  - itertools 0.13.0 <https://github.com/rust-itertools/itertools>
+  - itertools 0.14.0 <https://github.com/rust-itertools/itertools>
 
 Copyright (c) 2015
 
@@ -730,7 +730,6 @@ MIT License (MIT)
 Used by:
   - heck 0.5.0 <https://github.com/withoutboats/heck>
   - unicode-segmentation 1.14.0 <https://github.com/unicode-rs/unicode-segmentation>
-  - unicode-width 0.1.14 <https://github.com/unicode-rs/unicode-width>
   - unicode-width 0.2.0 <https://github.com/unicode-rs/unicode-width>
 
 Copyright (c) 2015 The Rust Project Developers
@@ -826,7 +825,6 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - hashbrown 0.15.5 <https://github.com/rust-lang/hashbrown>
   - hashbrown 0.17.2 <https://github.com/rust-lang/hashbrown>
 
 Copyright (c) 2016 Amanieu d'Antras
@@ -929,6 +927,7 @@ Used by:
   - lock_api 0.4.14 <https://github.com/Amanieu/parking_lot>
   - parking_lot 0.12.5 <https://github.com/Amanieu/parking_lot>
   - parking_lot_core 0.9.12 <https://github.com/Amanieu/parking_lot>
+  - rustc_version 0.4.1 <https://github.com/djc/rustc-version-rs>
 
 Copyright (c) 2016 The Rust Project Developers
 
@@ -1488,7 +1487,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - unicode-truncate 1.1.0 <https://github.com/Aetf/unicode-truncate>
+  - unicode-truncate 2.0.1 <https://github.com/Aetf/unicode-truncate>
 
 Copyright (c) 2019 Aetf <aetf at unlimitedcodeworks dot xyz>
 
@@ -1525,6 +1524,66 @@ Used by:
   - http-body 1.1.0 <https://github.com/hyperium/http-body>
 
 Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - document-features 0.2.12 <https://github.com/slint-ui/document-features>
+
+Copyright (c) 2020 Olivier Goffart <ogoffart@sixtyfps.io>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - litrs 1.1.0 <https://github.com/LukasKalbertodt/litrs>
+
+Copyright (c) 2020 Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -1751,7 +1810,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - libc 0.2.191 <https://github.com/rust-lang/libc>
+  - libc 0.2.192 <https://github.com/rust-lang/libc>
 
 Copyright (c) The Rust Project Developers
 
@@ -1866,7 +1925,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - lru 0.12.5 <https://github.com/jeromefroe/lru-rs.git>
+  - lru 0.18.5 <https://github.com/jeromefroe/lru-rs.git>
 
 MIT License
 
@@ -1983,8 +2042,8 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - strum 0.26.3 <https://github.com/Peternator7/strum>
-  - strum_macros 0.26.4 <https://github.com/Peternator7/strum>
+  - strum 0.28.0 <https://github.com/Peternator7/strum>
+  - strum_macros 0.28.0 <https://github.com/Peternator7/strum>
 
 MIT License
 
@@ -2043,7 +2102,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - compact_str 0.8.1 <https://github.com/ParkMyCar/compact_str>
+  - compact_str 0.9.1 <https://github.com/ParkMyCar/compact_str>
 
 MIT License
 
@@ -2101,7 +2160,64 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - tokio 1.54.2 <https://github.com/tokio-rs/tokio>
+  - line-clipping 0.3.9 <https://github.com/ratatui/line-clipping>
+
+MIT License
+
+Copyright (c) 2024 Josh McKinney
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - convert_case 0.10.0 <https://github.com/rutrum/convert-case>
+
+MIT License
+
+Copyright (c) 2025 rutrum
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - tokio 1.55.0 <https://github.com/tokio-rs/tokio>
 
 MIT License
 
@@ -2219,7 +2335,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - crossterm 0.28.1 <https://github.com/crossterm-rs/crossterm>
+  - crossterm 0.29.0 <https://github.com/crossterm-rs/crossterm>
 
 MIT License
 
@@ -2255,23 +2371,21 @@ Used by:
   - indoc 2.0.8 <https://github.com/dtolnay/indoc>
   - itoa 1.0.19 <https://github.com/dtolnay/itoa>
   - linux-raw-sys 0.12.1 <https://github.com/sunfishcode/linux-raw-sys>
-  - linux-raw-sys 0.4.15 <https://github.com/sunfishcode/linux-raw-sys>
   - once_cell 1.21.4 <https://github.com/matklad/once_cell>
-  - paste 1.0.15 <https://github.com/dtolnay/paste>
   - pin-project-lite 0.2.19 <https://github.com/taiki-e/pin-project-lite>
   - proc-macro2 1.0.107 <https://github.com/dtolnay/proc-macro2>
   - quote 1.0.47 <https://github.com/dtolnay/quote>
-  - rustix 0.38.44 <https://github.com/bytecodealliance/rustix>
-  - rustix 1.1.6 <https://github.com/bytecodealliance/rustix>
+  - rustix 1.1.7 <https://github.com/bytecodealliance/rustix>
   - rustversion 1.0.23 <https://github.com/dtolnay/rustversion>
+  - semver 1.0.28 <https://github.com/dtolnay/semver>
   - serde 1.0.230 <https://github.com/serde-rs/serde>
   - serde_core 1.0.230 <https://github.com/serde-rs/serde>
   - serde_derive 1.0.230 <https://github.com/serde-rs/serde>
   - serde_json 1.0.157 <https://github.com/serde-rs/json>
   - syn 2.0.119 <https://github.com/dtolnay/syn>
   - syn 3.0.10 <https://github.com/dtolnay/syn>
-  - thiserror-impl 2.0.21 <https://github.com/dtolnay/thiserror>
-  - thiserror 2.0.21 <https://github.com/dtolnay/thiserror>
+  - thiserror-impl 2.0.24 <https://github.com/dtolnay/thiserror>
+  - thiserror 2.0.24 <https://github.com/dtolnay/thiserror>
   - unicode-ident 1.0.27 <https://github.com/dtolnay/unicode-ident>
   - zmij 1.0.23 <https://github.com/dtolnay/zmij>
 
@@ -2358,35 +2472,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-
-MIT License (MIT)
---------------------------------------------------------------------------------
-
-Used by:
-  - base64 0.22.1 <https://github.com/marshallpierce/rust-base64>
-
-The MIT License (MIT)
-
-Copyright (c) 2015 Alice Maz
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
 
 
 MIT License (MIT)
@@ -2482,12 +2567,12 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - ratatui 0.29.0 <https://github.com/ratatui/ratatui>
+  - kasuari 0.4.14 <https://github.com/ratatui/kasuari>
 
 The MIT License (MIT)
 
-Copyright (c) 2016-2022 Florian Dehau
-Copyright (c) 2023-2024 The Ratatui Developers
+Copyright (c) 2016 Dylan Ede
+Copyright (c) 2024 Josh McKinney
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2512,11 +2597,12 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - cassowary 0.3.0 <https://github.com/dylanede/cassowary-rs>
+  - derive_more-impl 2.1.1 <https://github.com/JelteF/derive_more>
+  - derive_more 2.1.1 <https://github.com/JelteF/derive_more>
 
 The MIT License (MIT)
 
-Copyright (c) 2016 Dylan Ede
+Copyright (c) 2016 Jelte Fennema
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2535,6 +2621,68 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - ratatui-core 0.1.2 <https://github.com/ratatui/ratatui>
+  - ratatui-crossterm 0.1.2 <https://github.com/ratatui/ratatui>
+  - ratatui-widgets 0.3.2 <https://github.com/ratatui/ratatui>
+  - ratatui 0.30.2 <https://github.com/ratatui/ratatui>
+
+The MIT License (MIT)
+
+Copyright (c) 2016-2022 Florian Dehau
+Copyright (c) 2023-2025 The Ratatui Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+MIT License (MIT)
+--------------------------------------------------------------------------------
+
+Used by:
+  - base64 0.23.1 <https://github.com/marshallpierce/rust-base64>
+
+The MIT License (MIT)
+
+Copyright (c) 2025 Alice Maz, Marshall Pierce
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 
 Unicode License v3 (Unicode-3.0)
@@ -2659,7 +2807,6 @@ zlib License (Zlib)
 --------------------------------------------------------------------------------
 
 Used by:
-  - foldhash 0.1.5 <https://github.com/orlp/foldhash>
   - foldhash 0.2.0 <https://github.com/orlp/foldhash>
 
 Copyright (c) 2024 Orson Peters

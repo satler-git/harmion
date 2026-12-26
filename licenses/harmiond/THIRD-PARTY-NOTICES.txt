@@ -3383,7 +3383,7 @@ MIT License (MIT)
 --------------------------------------------------------------------------------
 
 Used by:
-  - libc 0.2.191 <https://github.com/rust-lang/libc>
+  - libc 0.2.192 <https://github.com/rust-lang/libc>
 
 Copyright (c) The Rust Project Developers
 
@@ -4186,7 +4186,7 @@ MIT License (MIT)
 Used by:
   - tokio-stream 0.1.19 <https://github.com/tokio-rs/tokio>
   - tokio-util 0.7.20 <https://github.com/tokio-rs/tokio>
-  - tokio 1.54.2 <https://github.com/tokio-rs/tokio>
+  - tokio 1.55.0 <https://github.com/tokio-rs/tokio>
 
 MIT License
 
@@ -4318,7 +4318,7 @@ Used by:
   - proc-macro-crate 3.5.0 <https://github.com/bkchr/proc-macro-crate>
   - proc-macro2 1.0.107 <https://github.com/dtolnay/proc-macro2>
   - quote 1.0.47 <https://github.com/dtolnay/quote>
-  - rustix 1.1.6 <https://github.com/bytecodealliance/rustix>
+  - rustix 1.1.7 <https://github.com/bytecodealliance/rustix>
   - rustversion 1.0.23 <https://github.com/dtolnay/rustversion>
   - semver 1.0.28 <https://github.com/dtolnay/semver>
   - serde 1.0.230 <https://github.com/serde-rs/serde>
@@ -4330,9 +4330,9 @@ Used by:
   - syn 2.0.119 <https://github.com/dtolnay/syn>
   - syn 3.0.10 <https://github.com/dtolnay/syn>
   - thiserror-impl 1.0.69 <https://github.com/dtolnay/thiserror>
-  - thiserror-impl 2.0.21 <https://github.com/dtolnay/thiserror>
+  - thiserror-impl 2.0.24 <https://github.com/dtolnay/thiserror>
   - thiserror 1.0.69 <https://github.com/dtolnay/thiserror>
-  - thiserror 2.0.21 <https://github.com/dtolnay/thiserror>
+  - thiserror 2.0.24 <https://github.com/dtolnay/thiserror>
   - unicode-ident 1.0.27 <https://github.com/dtolnay/unicode-ident>
   - zmij 1.0.23 <https://github.com/dtolnay/zmij>
 
