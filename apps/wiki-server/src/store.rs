@@ -80,8 +80,20 @@ pub(crate) type NodeHandle = Arc<Mutex<Box<dyn NodeBackend>>>;
 /// Where an attachment original lives, plus the Content metadata that verifies
 /// its hash and binding.
 pub(crate) enum AttachmentSource {
-    Local { cas: Cas, content: Content },
-    Node { node: NodeHandle, content: Content },
+    Local {
+        cas: Cas,
+        content: Content,
+    },
+    Node {
+        node: NodeHandle,
+        content: Content,
+    },
+    /// The Content is absent from the startup snapshot. The caller must fetch
+    /// it from the node outside the store lock (and verify it) before reading
+    /// the original bytes.
+    NodeMissing {
+        node: NodeHandle,
+    },
 }
 
 /// Where `attachment_gc` should collect unreferenced originals.
@@ -462,25 +474,23 @@ impl State {
 
     /// Locate the attachment source and Content metadata needed to read an
     /// original. The caller can drop the store lock before CAS/node I/O and
-    /// verification. Attachments created after the startup snapshot are
-    /// fetched from the node.
+    /// verification. This only reads the snapshot: a Content created after the
+    /// startup snapshot is reported as `NodeMissing` so the caller can perform
+    /// the node lookup without holding the store lock.
     pub fn attachment_source(&self, id: &str) -> RpcResult<AttachmentSource> {
-        let content = match self.contents.get(id) {
-            Some(content) => content.clone(),
-            None => match &self.backend {
-                Backend::Node(node) => node.lock().expect("node lock").fetch_content(id)?,
-                _ => return Err(RpcError::not_found(format!("content {id:?} not found"))),
-            },
-        };
-        match &self.backend {
-            Backend::Node(node) => Ok(AttachmentSource::Node {
+        match (self.contents.get(id), &self.backend) {
+            (Some(content), Backend::Node(node)) => Ok(AttachmentSource::Node {
                 node: Arc::clone(node),
-                content,
+                content: content.clone(),
             }),
-            _ => Ok(AttachmentSource::Local {
+            (Some(content), _) => Ok(AttachmentSource::Local {
                 cas: self.cas.clone(),
-                content,
+                content: content.clone(),
             }),
+            (None, Backend::Node(node)) => Ok(AttachmentSource::NodeMissing {
+                node: Arc::clone(node),
+            }),
+            (None, _) => Err(RpcError::not_found(format!("content {id:?} not found"))),
         }
     }
 
@@ -491,6 +501,11 @@ impl State {
             AttachmentSource::Local { cas, content } => attachment_bytes(&cas, &content),
             AttachmentSource::Node { node, content } => {
                 let bytes = node.lock().expect("node lock").attachment_get(id)?;
+                verify_attachment_bytes(&content, &bytes)?;
+                Ok(bytes)
+            }
+            AttachmentSource::NodeMissing { node } => {
+                let (content, bytes) = node_attachment(&node, id)?;
                 verify_attachment_bytes(&content, &bytes)?;
                 Ok(bytes)
             }
@@ -1760,6 +1775,15 @@ impl State {
             }
         }
     }
+}
+
+/// Fetch a Content that is absent from the snapshot together with its original
+/// bytes. The caller must not hold the global store lock while this runs.
+pub(crate) fn node_attachment(node: &NodeHandle, id: &str) -> RpcResult<(Content, Vec<u8>)> {
+    let mut node = node.lock().expect("node lock");
+    let content = node.fetch_content(id)?;
+    let bytes = node.attachment_get(id)?;
+    Ok((content, bytes))
 }
 
 /// Validated attachment metadata derived before touching the CAS or the store.

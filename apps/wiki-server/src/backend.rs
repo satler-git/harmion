@@ -272,10 +272,9 @@ impl NodeAdapter {
         let items = receipt
             .get("results")
             .and_then(Json::as_array)
-            .ok_or_else(|| RpcError::new(502, "node batch receipt has no results"))?;
+            .ok_or_else(|| node_protocol_error("node batch receipt has no results"))?;
         if items.len() != operations.len() {
-            return Err(RpcError::new(
-                502,
+            return Err(node_protocol_error(
                 "node batch receipt has a different operation count",
             ));
         }
@@ -358,6 +357,8 @@ impl NodeAdapter {
         .with_data(json!({
             "type": "kind_write_denied",
             "missing_kinds": missing,
+            "retryable": false,
+            "transient": false,
             "resolution": "re-run `wiki-server connect` with the required --write-kind values",
         })))
     }
@@ -385,6 +386,8 @@ impl NodeAdapter {
         .with_data(json!({
             "type": "kind_write_denied",
             "missing_kinds": missing,
+            "retryable": false,
+            "transient": false,
             "resolution": "re-run `wiki-server connect` with the required --write-kind values",
         })))
     }
@@ -412,6 +415,8 @@ impl NodeAdapter {
             )
             .with_data(json!({
                 "type": "attachment_media_type_unsupported",
+                "retryable": false,
+                "transient": false,
                 "media_type": prepared.media_type,
                 "resolution": "use a local wiki-server backend for non-image attachments",
             })));
@@ -419,8 +424,9 @@ impl NodeAdapter {
         let kinds = ["attachment".to_owned(), "wiki".to_owned()];
         self.ensure_any_write_kind(&kinds)?;
         if prepared.size != bytes.len() || crate::attachments::sha256_hex(bytes) != prepared.hash {
-            return Err(RpcError::internal(
+            return Err(node_validation_error(
                 "prepared attachment does not match the supplied bytes",
+                "prepared_bytes",
             ));
         }
         let name_len = u16::try_from(prepared.name.len())
@@ -442,51 +448,101 @@ impl NodeAdapter {
             .get("descriptor")
             .and_then(Json::as_str)
             .ok_or_else(|| {
-                RpcError::new(502, "the node original-prepare returned no descriptor")
+                node_validation_error(
+                    "the node original-prepare returned no descriptor",
+                    "descriptor_missing",
+                )
             })?;
         let descriptor = unhex_bytes(descriptor, 8192).map_err(|_| {
-            RpcError::new(
-                502,
+            node_validation_error(
                 "the node original-prepare returned an invalid descriptor",
+                "descriptor_decode",
             )
         })?;
         let mut request =
             harmion_client::protocol::decode_save_request(&descriptor).map_err(|_| {
-                RpcError::new(
-                    502,
+                node_validation_error(
                     "the node original-prepare returned an invalid save request",
+                    "descriptor_decode",
                 )
             })?;
-        if let (Command::Create { fields }, Some((width, height))) =
-            (&mut request.command, prepared.dimensions)
+        validate_attachment_descriptor(content_id, id, prepared, bytes, &request)?;
         {
-            for (key, value) in [("width", width), ("height", height)] {
-                fields.insert(
-                    Field::Attribute {
-                        namespace: "attachment".to_owned(),
-                        key: key.to_owned(),
-                    },
-                    Value::Attribute(AttributeValue::Number(Number::from(value))),
-                );
+            let Command::Create { fields } = &mut request.command else {
+                unreachable!("the descriptor was validated as a Create request");
+            };
+            if let Some((width, height)) = prepared.dimensions {
+                for (key, value) in [("width", width), ("height", height)] {
+                    fields.insert(
+                        Field::Attribute {
+                            namespace: "attachment".to_owned(),
+                            key: key.to_owned(),
+                        },
+                        Value::Attribute(AttributeValue::Number(Number::from(value))),
+                    );
+                }
             }
         }
-        let receipt = self.save_request(&request)?;
-        let saved = saved_operation(&receipt)?;
-        let installed = saved
-            .view
-            .clone()
-            .or_else(|| {
-                self.get_view(content_id)
-                    .ok()
-                    .and_then(|view| content_from_view(&view))
-            })
-            .ok_or_else(|| {
-                RpcError::new(
-                    502,
-                    "the node did not return the created attachment Content",
-                )
-            })?;
-        Ok(with_saved_identity(installed, &saved))
+        match self.save_request(&request) {
+            Ok(receipt) => {
+                let view_present = receipt.get("view").is_some_and(|view| !view.is_null());
+                let saved = saved_operation(&receipt)?;
+                let installed = match saved.view.clone() {
+                    Some(view) => {
+                        validate_attachment_view_id(&view, id)?;
+                        view
+                    }
+                    None if view_present => {
+                        return Err(node_validation_error(
+                            format!("the node returned an unreadable view for attachment {id}"),
+                            "view_content_id",
+                        ));
+                    }
+                    None => {
+                        // The receipt may omit the view when it is too large.
+                        // Rebuild the same Content from the validated Create
+                        // descriptor and the prepared metadata instead of
+                        // swallowing a second view-read failure.
+                        let Command::Create { fields } = &request.command else {
+                            unreachable!("the descriptor was validated as a Create request");
+                        };
+                        content_from_create_fields(id, fields, &saved.edit_token)?
+                    }
+                };
+                Ok(with_saved_identity(installed, &saved))
+            }
+            Err(save_error) => {
+                self.recover_attachment_put(id, content_id, prepared, bytes, save_error)
+            }
+        }
+    }
+
+    /// A create whose response was lost may still have committed on the node.
+    /// Look the Content up and recover the success only when the stored
+    /// attachment matches the upload; a preparation placeholder is not a commit.
+    fn recover_attachment_put(
+        &mut self,
+        id: &str,
+        content_id: [u8; 32],
+        prepared: &crate::store::PreparedAttachment,
+        bytes: &[u8],
+        save_error: RpcError,
+    ) -> RpcResult<Content> {
+        let view = match self.get_view(content_id) {
+            Ok(view) => view,
+            Err(_) => return Err(save_error),
+        };
+        let content = content_from_view(&view).ok_or_else(|| {
+            node_validation_error(
+                format!("the node returned a malformed view for attachment {id}"),
+                "view_content_id",
+            )
+        })?;
+        validate_attachment_view_id(&content, id)?;
+        if !attachment_content_matches_prepared(&content, prepared, bytes) {
+            return Err(save_error);
+        }
+        Ok(content)
     }
 
     /// Read the attachment original from the node. The node verifies its own
@@ -502,6 +558,8 @@ impl NodeAdapter {
             ))
             .with_data(json!({
                 "type": "attachment_original_missing",
+                "retryable": false,
+                "transient": false,
                 "reason": "the node has no readable original bytes for this Content (not arrived, not visible, or missing)",
             }))),
             Err(error) => Err(error),
@@ -667,7 +725,7 @@ impl NodeAdapter {
         let content = parse_content_id(id)?;
         let view = self.get_view(content)?;
         content_from_view(&view)
-            .ok_or_else(|| RpcError::new(502, "node returned a malformed content view"))
+            .ok_or_else(|| node_protocol_error("node returned a malformed content view"))
     }
 
     pub fn write_unsupported(&self, method: &str) -> RpcError {
@@ -887,18 +945,267 @@ fn parse_content_id(id: &str) -> RpcResult<[u8; 32]> {
         .map_err(|_| RpcError::bad_request(format!("content id must be 64 hex characters: {id:?}")))
 }
 
+/// A permanent failure while verifying node-issued data or a node view. The
+/// caller must not retry the same payload, but a fresh upload may succeed.
+fn node_validation_error(message: impl Into<String>, check: impl Into<String>) -> RpcError {
+    RpcError::new(502, message).with_data(json!({
+        "type": "node_validation_failed",
+        "check": check.into(),
+        "retryable": false,
+        "transient": false,
+    }))
+}
+
+/// A malformed or incomplete response from the node App API. This is a
+/// permanent protocol failure for the current request, not a transient outage.
+fn node_protocol_error(message: impl Into<String>) -> RpcError {
+    RpcError::new(502, message).with_data(json!({
+        "type": "node_protocol_error",
+        "retryable": false,
+        "transient": false,
+    }))
+}
+
+/// A temporary node-side failure (capacity limit or upstream 5xx) that the
+/// GUI may retry after a short backoff.
+fn node_transient_error(
+    code: u16,
+    message: impl Into<String>,
+    kind: &str,
+    node_status: Option<u16>,
+) -> RpcError {
+    let mut data = json!({
+        "type": kind,
+        "retryable": true,
+        "transient": true,
+        "resolution": "retry the operation shortly",
+    });
+    if let Some(status) = node_status {
+        data["node_status"] = json!(status);
+    }
+    RpcError::new(code, message).with_data(data)
+}
+
+/// Why a failed node write was rejected, beyond its HTTP status.
+fn node_rejection_error(
+    code: u16,
+    message: impl Into<String>,
+    kind: &str,
+    status: u16,
+) -> RpcError {
+    RpcError::new(code, message).with_data(json!({
+        "type": kind,
+        "node_status": status,
+        "retryable": false,
+        "transient": false,
+    }))
+}
+
+fn validate_attachment_descriptor(
+    content_id: [u8; 32],
+    id: &str,
+    prepared: &crate::store::PreparedAttachment,
+    bytes: &[u8],
+    request: &SaveRequest,
+) -> RpcResult<()> {
+    if request.content_id.0 != content_id {
+        return Err(node_validation_error(
+            format!(
+                "the node original-prepare descriptor is for Content {}, not {id}",
+                hex(&request.content_id.0)
+            ),
+            "descriptor_content_id",
+        ));
+    }
+    let Command::Create { fields } = &request.command else {
+        return Err(node_validation_error(
+            "the node original-prepare descriptor is not a Create request",
+            "descriptor_command",
+        ));
+    };
+    let binding = crate::attachments::binding(id, bytes);
+    for (key, expected) in [
+        ("hash", prepared.hash.as_str()),
+        ("binding", binding.as_str()),
+        ("name", prepared.name.as_str()),
+        ("media_type", prepared.media_type.as_str()),
+    ] {
+        match attachment_descriptor_field(fields, key) {
+            Some(AttributeValue::String(actual)) if actual == expected => {}
+            _ => {
+                return Err(node_validation_error(
+                    format!(
+                        "the node original-prepare descriptor has a mismatched attachment.{key}"
+                    ),
+                    format!("descriptor_{key}"),
+                ));
+            }
+        }
+    }
+    match attachment_descriptor_field(fields, "size") {
+        Some(AttributeValue::Number(number))
+            if *number == Number::from(u64::try_from(bytes.len()).unwrap_or(u64::MAX)) => {}
+        _ => {
+            return Err(node_validation_error(
+                "the node original-prepare descriptor has a mismatched attachment.size",
+                "descriptor_size",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn attachment_descriptor_field<'a>(
+    fields: &'a BTreeMap<Field, Value>,
+    key: &str,
+) -> Option<&'a AttributeValue> {
+    match fields.get(&Field::Attribute {
+        namespace: "attachment".to_owned(),
+        key: key.to_owned(),
+    }) {
+        Some(Value::Attribute(value)) => Some(value),
+        _ => None,
+    }
+}
+
+fn validate_attachment_view_id(content: &Content, id: &str) -> RpcResult<()> {
+    if content.id != id {
+        return Err(node_validation_error(
+            format!(
+                "the node returned a view for Content {:?} instead of the requested attachment {id:?}",
+                content.id
+            ),
+            "view_content_id",
+        ));
+    }
+    Ok(())
+}
+
+fn attachment_attribute<'a>(content: &'a Content, key: &str) -> Option<&'a Json> {
+    content
+        .attributes
+        .iter()
+        .find(|attribute| attribute.namespace == "attachment" && attribute.key == key)
+        .map(|attribute| &attribute.value)
+}
+
+fn attachment_content_matches_prepared(
+    content: &Content,
+    prepared: &crate::store::PreparedAttachment,
+    bytes: &[u8],
+) -> bool {
+    let binding = crate::attachments::binding(&content.id, bytes);
+    attachment_attribute(content, "hash").and_then(Json::as_str) == Some(prepared.hash.as_str())
+        && attachment_attribute(content, "binding").and_then(Json::as_str) == Some(binding.as_str())
+        && attachment_attribute(content, "name").and_then(Json::as_str)
+            == Some(prepared.name.as_str())
+        && attachment_attribute(content, "media_type").and_then(Json::as_str)
+            == Some(prepared.media_type.as_str())
+        && attachment_attribute(content, "size").and_then(Json::as_u64)
+            == u64::try_from(bytes.len()).ok()
+}
+
+fn number_to_json(number: &Number) -> Json {
+    let (negative, coefficient, exponent) = number.decimal_parts();
+    if exponent >= 0
+        && !coefficient.contains('.')
+        && let Ok(zeros) = usize::try_from(exponent)
+        && zeros <= 20
+    {
+        let mut digits = coefficient.to_owned();
+        digits.extend(std::iter::repeat_n('0', zeros));
+        if negative {
+            digits.insert(0, '-');
+        }
+        if let Ok(value) = digits.parse::<i64>() {
+            return json!(value);
+        }
+        if let Ok(value) = digits.parse::<u64>() {
+            return json!(value);
+        }
+    }
+    if let Ok(value) = number.to_string().parse::<f64>()
+        && let Some(number) = serde_json::Number::from_f64(value)
+    {
+        return Json::Number(number);
+    }
+    Json::String(number.to_string())
+}
+
+fn attribute_value_to_json(value: &AttributeValue) -> Json {
+    match value {
+        AttributeValue::Null => Json::Null,
+        AttributeValue::Bool(flag) => json!(flag),
+        AttributeValue::Number(number) => number_to_json(number),
+        AttributeValue::String(text) => Json::String(text.clone()),
+        AttributeValue::Array(items) => {
+            Json::Array(items.iter().map(attribute_value_to_json).collect())
+        }
+        AttributeValue::Object(map) => Json::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), attribute_value_to_json(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// Rebuild the created attachment Content from the node-issued Create fields so
+/// a receipt without a view still returns the same metadata as a read view.
+fn content_from_create_fields(
+    id: &str,
+    fields: &BTreeMap<Field, Value>,
+    edit_token: &str,
+) -> RpcResult<Content> {
+    let mut body = String::new();
+    let mut kinds = Vec::new();
+    let mut attributes = Vec::new();
+    for (field, value) in fields {
+        match (field, value) {
+            (Field::Body, Value::Body(text)) => body = text.clone(),
+            (Field::Kind(kind), Value::Kind(true)) => kinds.push(json!(kind)),
+            (Field::Attribute { namespace, key }, Value::Attribute(value)) => {
+                attributes.push(json!({
+                    "namespace": namespace,
+                    "key": key,
+                    "value": attribute_value_to_json(value),
+                }))
+            }
+            _ => {}
+        }
+    }
+    let view = json!({
+        "content": {
+            "id": id,
+            "body": body,
+            "kinds": kinds,
+            "attributes": attributes,
+        },
+        "edit_token": edit_token,
+    });
+    content_from_view(&view).ok_or_else(|| {
+        node_validation_error(
+            "the node original-prepare descriptor could not be converted to a Content",
+            "descriptor_fields",
+        )
+    })
+}
+
 fn map_client_error(error: ClientError, dir: &Path) -> RpcError {
     match error {
-        ClientError::Api(api) if api.status == 401 => RpcError::new(
+        ClientError::Api(api) if api.status == 401 => node_rejection_error(
             401,
             format!(
                 "node credentials expired or were revoked; run `wiki-server connect --node {}` again",
                 dir.display()
             ),
+            "node_auth_required",
+            401,
         ),
-        ClientError::Api(api) if api.status == 403 => RpcError::new(
+        ClientError::Api(api) if api.status == 403 => node_rejection_error(
             403,
             "the node denied this write; the app grant or kind Write permission is missing",
+            "node_forbidden",
+            403,
         ),
         ClientError::Api(api) if api.status == 409 => {
             let kind = match api.code {
@@ -914,6 +1221,9 @@ fn map_client_error(error: ClientError, dir: &Path) -> RpcError {
             RpcError::conflict("the node rejected the save").with_data(json!({
                 "type": kind,
                 "node_code": api.code.map(|code| format!("{code:?}")),
+                "node_status": 409,
+                "retryable": false,
+                "transient": false,
                 "resolution": resolution,
             }))
         }
@@ -924,23 +1234,57 @@ fn map_client_error(error: ClientError, dir: &Path) -> RpcError {
         .with_data(json!({
             "type": "token_expired",
             "accepted": false,
+            "node_status": 410,
+            "retryable": false,
+            "transient": false,
             "resolution": "read the current Content and start a new logical write with its edit_token",
         })),
-        ClientError::Api(api) if api.status == 413 => RpcError::new(
+        ClientError::Api(api) if api.status == 413 => node_rejection_error(
             413,
             "the node rejected the Content: it exceeds the 1 MiB record limit",
+            "node_payload_too_large",
+            413,
         ),
         ClientError::Api(api) if api.status == 429 => {
-            RpcError::new(429, "the node is at capacity; retry the operation shortly")
+            node_transient_error(
+                429,
+                "the node is at capacity; retry the operation shortly",
+                "node_rate_limited",
+                Some(429),
+            )
         }
         ClientError::Api(api) if api.status == 404 => {
-            RpcError::new(404, "the node Content was not found")
+            node_rejection_error(404, "the node Content was not found", "node_not_found", 404)
+        }
+        ClientError::Api(api) if api.status == 400 => node_rejection_error(
+            400,
+            "the node rejected the request as invalid",
+            "node_request_invalid",
+            400,
+        ),
+        ClientError::Api(api) if matches!(api.status, 500 | 502 | 503 | 504) => {
+            node_transient_error(
+                503,
+                format!("node App API returned HTTP {}", api.status),
+                "node_unavailable",
+                Some(api.status),
+            )
         }
         ClientError::Api(api) => {
-            RpcError::new(502, format!("node App API returned HTTP {}", api.status))
+            node_rejection_error(
+                502,
+                format!("node App API returned HTTP {}", api.status),
+                "node_request_rejected",
+                api.status,
+            )
         }
         ClientError::Timeout | ClientError::Transport => {
-            RpcError::new(503, "the node is unreachable")
+            node_transient_error(
+                503,
+                "the node is unreachable",
+                "node_unavailable",
+                None,
+            )
         }
         ClientError::OAuth(code) if code == "invalid_grant" => RpcError::new(
             401,
@@ -948,8 +1292,13 @@ fn map_client_error(error: ClientError, dir: &Path) -> RpcError {
                 "node credentials expired or were revoked; run `wiki-server connect --node {}` again",
                 dir.display()
             ),
-        ),
-        other => RpcError::new(502, format!("node App API call failed: {other}")),
+        )
+        .with_data(json!({
+            "type": "node_auth_required",
+            "retryable": false,
+            "transient": false,
+        })),
+        other => node_protocol_error(format!("node App API call failed: {other}")),
     }
 }
 
@@ -959,8 +1308,7 @@ pub(crate) fn batch_saved_operations(
     views: &[Option<Content>],
 ) -> RpcResult<Vec<NodeSavedOperation>> {
     if items.len() != operations.len() || views.len() != operations.len() {
-        return Err(RpcError::new(
-            502,
+        return Err(node_protocol_error(
             "node batch receipt has a different operation count",
         ));
     }
@@ -969,14 +1317,14 @@ pub(crate) fn batch_saved_operations(
         let update_id = item
             .get("update_id")
             .and_then(Json::as_str)
-            .ok_or_else(|| RpcError::new(502, "node batch item has no update_id"))?
+            .ok_or_else(|| node_protocol_error("node batch item has no update_id"))?
             .to_owned();
         unhex::<32>(&update_id)
-            .map_err(|_| RpcError::new(502, "node batch item has an invalid update_id"))?;
+            .map_err(|_| node_protocol_error("node batch item has an invalid update_id"))?;
         let edit_token = item
             .get("edit_token")
             .and_then(Json::as_str)
-            .ok_or_else(|| RpcError::new(502, "node batch item has no edit_token"))?
+            .ok_or_else(|| node_protocol_error("node batch item has no edit_token"))?
             .to_owned();
         parse_edit_token(&edit_token)?;
         let body_update_id = view
@@ -1026,16 +1374,16 @@ fn read_edit_token(view: &Json) -> RpcResult<Vec<u8>> {
     let token = view
         .get("edit_token")
         .and_then(Json::as_str)
-        .ok_or_else(|| RpcError::new(502, "node view has no edit_token"))?;
+        .ok_or_else(|| node_protocol_error("node view has no edit_token"))?;
     parse_edit_token(token)
 }
 
 fn parse_edit_token(token: &str) -> RpcResult<Vec<u8>> {
     if token.is_empty() {
-        return Err(RpcError::new(502, "node returned an empty edit_token"));
+        return Err(node_protocol_error("node returned an empty edit_token"));
     }
     unhex_bytes(token, harmion_client::protocol::MAX_EDIT_TOKEN_BYTES)
-        .map_err(|_| RpcError::new(502, "node returned an invalid edit_token"))
+        .map_err(|_| node_protocol_error("node returned an invalid edit_token"))
 }
 
 fn with_saved_identity(mut content: Content, saved: &NodeSavedOperation) -> Content {
@@ -1052,19 +1400,19 @@ fn with_saved_identity(mut content: Content, saved: &NodeSavedOperation) -> Cont
 /// selected body version even when the Content view was omitted.
 fn saved_operation(value: &Json) -> RpcResult<NodeSavedOperation> {
     if value.get("saved").and_then(Json::as_bool) != Some(true) {
-        return Err(RpcError::new(502, "node save receipt is not saved"));
+        return Err(node_protocol_error("node save receipt is not saved"));
     }
     let update_id = value
         .get("update_id")
         .and_then(Json::as_str)
-        .ok_or_else(|| RpcError::new(502, "node save receipt has no update_id"))?
+        .ok_or_else(|| node_protocol_error("node save receipt has no update_id"))?
         .to_owned();
     unhex::<32>(&update_id)
-        .map_err(|_| RpcError::new(502, "node save receipt has an invalid update_id"))?;
+        .map_err(|_| node_protocol_error("node save receipt has an invalid update_id"))?;
     let edit_token = value
         .get("edit_token")
         .and_then(Json::as_str)
-        .ok_or_else(|| RpcError::new(502, "node save receipt has no edit_token"))?
+        .ok_or_else(|| node_protocol_error("node save receipt has no edit_token"))?
         .to_owned();
     parse_edit_token(&edit_token)?;
     let conflicts = value
@@ -1923,5 +2271,241 @@ mod contract_tests {
 
         let short = batch_saved_operations(&operations, &items[..1], &[None, None]).unwrap_err();
         assert_eq!(short.code, 502);
+    }
+
+    fn attachment_descriptor_request(
+        id: &str,
+        prepared: &crate::store::PreparedAttachment,
+        bytes: &[u8],
+    ) -> SaveRequest {
+        let content_id = parse_content_id(id).unwrap();
+        let mut fields = BTreeMap::new();
+        fields.insert(Field::Body, Value::Body(String::new()));
+        fields.insert(Field::Kind("attachment".to_owned()), Value::Kind(true));
+        fields.insert(Field::Kind("wiki".to_owned()), Value::Kind(true));
+        let attr = |key: &str, value: AttributeValue| {
+            (
+                Field::Attribute {
+                    namespace: "attachment".to_owned(),
+                    key: key.to_owned(),
+                },
+                Value::Attribute(value),
+            )
+        };
+        for (key, value) in [
+            ("hash", prepared.hash.clone()),
+            ("binding", crate::attachments::binding(id, bytes)),
+            ("name", prepared.name.clone()),
+            ("media_type", prepared.media_type.clone()),
+        ] {
+            let (field, value) = attr(key, AttributeValue::String(value));
+            fields.insert(field, value);
+        }
+        let (field, value) = attr(
+            "size",
+            AttributeValue::Number(Number::from(bytes.len() as u64)),
+        );
+        fields.insert(field, value);
+        SaveRequest {
+            request_id: RequestId([1; 32]),
+            content_id: ContentId(content_id),
+            command: Command::Create { fields },
+        }
+    }
+
+    fn set_attachment_field(request: &mut SaveRequest, key: &str, value: AttributeValue) {
+        let Command::Create { fields } = &mut request.command else {
+            panic!("test descriptor is Create");
+        };
+        fields.insert(
+            Field::Attribute {
+                namespace: "attachment".to_owned(),
+                key: key.to_owned(),
+            },
+            Value::Attribute(value),
+        );
+    }
+
+    #[test]
+    fn an_attachment_descriptor_must_match_the_upload_and_stay_a_create() {
+        let bytes = b"original image bytes";
+        let prepared = crate::store::prepare_attachment("photo.png", "image/png", bytes).unwrap();
+        let id = "ab".repeat(32);
+        let content_id = parse_content_id(&id).unwrap();
+        let valid = attachment_descriptor_request(&id, &prepared, bytes);
+        validate_attachment_descriptor(content_id, &id, &prepared, bytes, &valid).unwrap();
+
+        let check = |request: SaveRequest, expected: &str| {
+            let error = validate_attachment_descriptor(content_id, &id, &prepared, bytes, &request)
+                .unwrap_err();
+            let data = error.data.expect("validation error carries data");
+            assert_eq!(error.code, 502);
+            assert_eq!(data["type"], "node_validation_failed");
+            assert_eq!(data["check"], expected);
+            assert_eq!(data["retryable"], false);
+            assert_eq!(data["transient"], false);
+        };
+
+        let mut wrong_id = valid.clone();
+        wrong_id.content_id = ContentId([0; 32]);
+        check(wrong_id, "descriptor_content_id");
+
+        let mut edit = valid.clone();
+        edit.command = Command::Edit {
+            token: EditToken(vec![1; 32]),
+            fields: BTreeMap::new(),
+        };
+        check(edit, "descriptor_command");
+
+        let mut wrong_hash = valid.clone();
+        set_attachment_field(
+            &mut wrong_hash,
+            "hash",
+            AttributeValue::String("00".repeat(32)),
+        );
+        check(wrong_hash, "descriptor_hash");
+
+        let mut wrong_binding = valid.clone();
+        set_attachment_field(
+            &mut wrong_binding,
+            "binding",
+            AttributeValue::String("00".repeat(32)),
+        );
+        check(wrong_binding, "descriptor_binding");
+
+        let mut wrong_size = valid.clone();
+        set_attachment_field(
+            &mut wrong_size,
+            "size",
+            AttributeValue::Number(Number::from(1u64)),
+        );
+        check(wrong_size, "descriptor_size");
+
+        let mut wrong_name = valid.clone();
+        set_attachment_field(
+            &mut wrong_name,
+            "name",
+            AttributeValue::String("other.png".to_owned()),
+        );
+        check(wrong_name, "descriptor_name");
+
+        let mut wrong_media = valid.clone();
+        set_attachment_field(
+            &mut wrong_media,
+            "media_type",
+            AttributeValue::String("image/jpeg".to_owned()),
+        );
+        check(wrong_media, "descriptor_media_type");
+    }
+
+    #[test]
+    fn a_receipt_without_a_view_rebuilds_the_attachment_from_the_descriptor() {
+        let bytes = b"original image bytes";
+        let prepared = crate::store::prepare_attachment("photo.png", "image/png", bytes).unwrap();
+        let id = "ab".repeat(32);
+        let mut request = attachment_descriptor_request(&id, &prepared, bytes);
+        {
+            let Command::Create { fields } = &mut request.command else {
+                panic!("test descriptor is Create");
+            };
+            fields.insert(
+                Field::Attribute {
+                    namespace: "attachment".to_owned(),
+                    key: "width".to_owned(),
+                },
+                Value::Attribute(AttributeValue::Number(Number::from(6u64))),
+            );
+            fields.insert(
+                Field::Attribute {
+                    namespace: "attachment".to_owned(),
+                    key: "height".to_owned(),
+                },
+                Value::Attribute(AttributeValue::Number(Number::from(4u64))),
+            );
+        }
+        let Command::Create { fields } = &request.command else {
+            panic!("test descriptor is Create");
+        };
+        let token = "33".repeat(32);
+        let content = content_from_create_fields(&id, fields, &token).unwrap();
+        assert_eq!(content.id, id);
+        assert_eq!(content.content_type, "attachment");
+        assert_eq!(content.title, "photo.png");
+        assert!(content.kinds.contains(&"attachment".to_owned()));
+        assert!(content.kinds.contains(&"wiki".to_owned()));
+        assert_eq!(content.edit_token, token);
+        assert!(attachment_content_matches_prepared(
+            &content, &prepared, bytes
+        ));
+        assert_eq!(
+            attachment_attribute(&content, "width").and_then(Json::as_u64),
+            Some(6)
+        );
+        assert_eq!(
+            attachment_attribute(&content, "height").and_then(Json::as_u64),
+            Some(4)
+        );
+
+        validate_attachment_view_id(&content, &id).unwrap();
+        let mismatch = validate_attachment_view_id(&content, &"cd".repeat(32)).unwrap_err();
+        let data = mismatch.data.expect("view mismatch carries data");
+        assert_eq!(mismatch.code, 502);
+        assert_eq!(data["type"], "node_validation_failed");
+        assert_eq!(data["check"], "view_content_id");
+        assert_eq!(data["retryable"], false);
+    }
+
+    #[test]
+    fn transient_node_failures_and_permanent_rejections_are_distinguishable() {
+        let dir = Path::new("/tmp/node");
+        for status in [500, 502, 503, 504] {
+            let error = map_client_error(ClientError::api_status(status), dir);
+            assert_eq!(error.code, 503);
+            let data = error.data.expect("transient error carries data");
+            assert_eq!(data["type"], "node_unavailable");
+            assert_eq!(data["node_status"], status);
+            assert_eq!(data["retryable"], true);
+            assert_eq!(data["transient"], true);
+        }
+        let rate_limited = map_client_error(ClientError::api_status(429), dir);
+        assert_eq!(rate_limited.code, 429);
+        let data = rate_limited.data.expect("rate limit carries data");
+        assert_eq!(data["type"], "node_rate_limited");
+        assert_eq!(data["node_status"], 429);
+        assert_eq!(data["retryable"], true);
+        assert_eq!(data["transient"], true);
+
+        for (status, code, kind) in [
+            (400, 400, "node_request_invalid"),
+            (403, 403, "node_forbidden"),
+            (404, 404, "node_not_found"),
+            (413, 413, "node_payload_too_large"),
+        ] {
+            let error = map_client_error(ClientError::api_status(status), dir);
+            assert_eq!(error.code, code);
+            let data = error.data.expect("rejection carries data");
+            assert_eq!(data["type"], kind);
+            assert_eq!(data["node_status"], status);
+            assert_eq!(data["retryable"], false);
+            assert_eq!(data["transient"], false);
+        }
+        let rejected = map_client_error(ClientError::api_status(501), dir);
+        assert_eq!(rejected.code, 502);
+        let data = rejected.data.expect("rejection carries data");
+        assert_eq!(data["type"], "node_request_rejected");
+        assert_eq!(data["node_status"], 501);
+        assert_eq!(data["retryable"], false);
+
+        let transport = map_client_error(ClientError::Transport, dir);
+        assert_eq!(transport.code, 503);
+        let data = transport.data.expect("transport carries data");
+        assert_eq!(data["type"], "node_unavailable");
+        assert_eq!(data["retryable"], true);
+
+        let validation = node_validation_error("bad view", "view_content_id");
+        let data = validation.data.expect("validation carries data");
+        assert_eq!(validation.code, 502);
+        assert_eq!(data["type"], "node_validation_failed");
+        assert_eq!(data["retryable"], false);
     }
 }

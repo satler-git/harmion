@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use harmion_client::protocol::domain::{AttributeValue, ContentId, Field, Value};
 use harmion_client::protocol::{
-    Command as SaveCommand, RequestId, SaveRequest, decode_save_request, encode_save_request, hex,
+    Command as SaveCommand, EditToken, RequestId, SaveRequest, decode_save_request,
+    encode_save_request, hex,
 };
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
@@ -106,6 +107,27 @@ struct FakeNodeState {
     prepare_calls: usize,
     save_calls: usize,
     open_calls: usize,
+    prepare_behavior: PrepareBehavior,
+    save_behavior: SaveBehavior,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PrepareBehavior {
+    #[default]
+    Normal,
+    WrongContentId,
+    WrongBinding,
+    EditCommand,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SaveBehavior {
+    #[default]
+    Normal,
+    LoseResponseAfterCommit,
+    FailBeforeCommit,
+    ViewMissing,
+    ViewWrongId,
 }
 
 impl FakeNode {
@@ -322,11 +344,37 @@ fn handle_request(mut stream: UnixStream, state: &Arc<Mutex<FakeNodeState>>) -> 
                 attr("size", AttributeValue::Number((data.len() as u64).into())),
                 attr("binding", AttributeValue::String(binding(&id_hex, data))),
             ]);
-            let request = SaveRequest {
-                request_id: RequestId(id.try_into().map_err(|_| "bad id")?),
+            let (prepare_behavior, request_id) = {
+                let state = state.lock().unwrap();
+                (
+                    state.prepare_behavior,
+                    RequestId(id.try_into().map_err(|_| "bad id")?),
+                )
+            };
+            let mut request = SaveRequest {
+                request_id,
                 content_id,
                 command: SaveCommand::Create { fields },
             };
+            match prepare_behavior {
+                PrepareBehavior::Normal => {}
+                PrepareBehavior::WrongContentId => {
+                    request.content_id = ContentId([0xee; 32]);
+                }
+                PrepareBehavior::WrongBinding => {
+                    if let SaveCommand::Create { fields } = &mut request.command {
+                        let (field, value) =
+                            attr("binding", AttributeValue::String("00".repeat(32)));
+                        fields.insert(field, value);
+                    }
+                }
+                PrepareBehavior::EditCommand => {
+                    request.command = SaveCommand::Edit {
+                        token: EditToken(vec![0x11; 32]),
+                        fields: BTreeMap::new(),
+                    };
+                }
+            }
             let descriptor = encode_save_request(&request).map_err(|error| error.to_string())?;
             {
                 let mut state = state.lock().unwrap();
@@ -379,12 +427,21 @@ fn handle_request(mut stream: UnixStream, state: &Arc<Mutex<FakeNodeState>>) -> 
                     return Ok(());
                 }
             };
+            let behavior = state.lock().unwrap().save_behavior;
+            if behavior == SaveBehavior::FailBeforeCommit {
+                write_json(&mut stream, 400, &json!({ "error": "invalid_request" }));
+                return Ok(());
+            }
             {
                 let mut state = state.lock().unwrap();
                 state.save_calls += 1;
-                state.contents.insert(id, content.clone());
+                state.contents.insert(id.clone(), content.clone());
             }
-            let reply = json!({
+            if behavior == SaveBehavior::LoseResponseAfterCommit {
+                write_json(&mut stream, 500, &json!({ "error": "temporary" }));
+                return Ok(());
+            }
+            let mut reply = json!({
                 "saved": true,
                 "update_id": update_id,
                 "edit_token": edit_token,
@@ -394,6 +451,15 @@ fn handle_request(mut stream: UnixStream, state: &Arc<Mutex<FakeNodeState>>) -> 
                 "updated_at": 1,
                 "view": view(&content, &edit_token),
             });
+            match behavior {
+                SaveBehavior::ViewMissing => {
+                    reply.as_object_mut().unwrap().remove("view");
+                }
+                SaveBehavior::ViewWrongId => {
+                    reply["view"]["content"]["id"] = json!("dd".repeat(32));
+                }
+                _ => {}
+            }
             write_json(&mut stream, 200, &reply);
         }
         "original-open" => {
@@ -512,14 +578,19 @@ fn ok(socket: &Path, method: &str, params: Json) -> Json {
 }
 
 fn error_code(socket: &Path, method: &str, params: Json) -> (u16, String) {
-    let response = rpc(socket, method, params);
-    let error = response
-        .get("error")
-        .unwrap_or_else(|| panic!("{method} unexpectedly succeeded: {response}"));
+    let error = rpc_error(socket, method, params);
     (
         error["code"].as_u64().unwrap() as u16,
         error["message"].as_str().unwrap_or_default().to_owned(),
     )
+}
+
+fn rpc_error(socket: &Path, method: &str, params: Json) -> Json {
+    let response = rpc(socket, method, params);
+    response
+        .get("error")
+        .cloned()
+        .unwrap_or_else(|| panic!("{method} unexpectedly succeeded: {response}"))
 }
 
 #[test]
@@ -621,6 +692,126 @@ fn node_backend_round_trips_imported_and_new_attachments_and_reports_errors() {
         assert!(state.save_calls >= 1);
         assert!(state.open_calls >= 2);
     }
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn node_attachment_put_rejects_bad_descriptors_and_views_and_recovers_committed_saves() {
+    let root = temp_root("recovery");
+    let node_dir = root.join("node");
+    let fake = FakeNode::start("recovery-node");
+    write_node_credentials(&node_dir, &fake.socket);
+    let server = start_server(&root, &node_dir);
+    let socket = server.socket.clone();
+
+    let png = tiny_png(8, 5);
+    let data = base64::engine::general_purpose::STANDARD.encode(&png);
+    let upload = |name: &str| {
+        json!({
+            "name": name,
+            "media_type": "image/png",
+            "data": data,
+        })
+    };
+    let attribute = |content: &Json, key: &str| {
+        content["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|attribute| attribute["namespace"] == "attachment" && attribute["key"] == key)
+            .map(|attribute| attribute["value"].clone())
+            .unwrap_or_else(|| panic!("missing attachment.{key}"))
+    };
+
+    // A descriptor that names a different Content, alters the metadata, or is
+    // not a Create is rejected and never saved.
+    for (behavior, check) in [
+        (PrepareBehavior::WrongContentId, "descriptor_content_id"),
+        (PrepareBehavior::WrongBinding, "descriptor_binding"),
+        (PrepareBehavior::EditCommand, "descriptor_command"),
+    ] {
+        fake.state.lock().unwrap().prepare_behavior = behavior;
+        let error = rpc_error(&socket, "attachment_put", upload("bad-descriptor.png"));
+        assert_eq!(error["code"], 502, "{error}");
+        assert_eq!(error["data"]["type"], "node_validation_failed", "{error}");
+        assert_eq!(error["data"]["check"], check, "{error}");
+        assert_eq!(error["data"]["retryable"], false, "{error}");
+    }
+    {
+        let state = fake.state.lock().unwrap();
+        assert_eq!(state.save_calls, 0, "no descriptor mismatch may reach save");
+    }
+
+    // A rejected save leaves only the node's preparation placeholder; the
+    // recovery lookup must not adopt it as a committed attachment.
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.prepare_behavior = PrepareBehavior::Normal;
+        state.save_behavior = SaveBehavior::FailBeforeCommit;
+    }
+    let before = ok(&socket, "list", json!({}))["items"]
+        .as_array()
+        .unwrap()
+        .len();
+    let error = rpc_error(&socket, "attachment_put", upload("rejected.png"));
+    assert_eq!(error["code"], 400, "{error}");
+    assert_eq!(error["data"]["type"], "node_request_invalid", "{error}");
+    assert_eq!(error["data"]["retryable"], false, "{error}");
+    assert_eq!(
+        ok(&socket, "list", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        before,
+        "a rejected save must not enter the snapshot"
+    );
+
+    // A lost save response is recovered through get_view when the node stored
+    // the attachment matching the upload.
+    fake.state.lock().unwrap().save_behavior = SaveBehavior::LoseResponseAfterCommit;
+    let recovered = ok(&socket, "attachment_put", upload("recovered.png"));
+    assert_eq!(recovered["type"], "attachment");
+    assert_eq!(recovered["title"], "recovered.png");
+    assert_eq!(attribute(&recovered, "hash"), json!(sha256_hex(&png)));
+    assert_eq!(attribute(&recovered, "width"), json!(8));
+    assert_eq!(attribute(&recovered, "height"), json!(5));
+    let fetched = ok(&socket, "attachment_get", json!({ "id": recovered["id"] }));
+    assert_eq!(
+        fetched["data"].as_str().unwrap(),
+        base64::engine::general_purpose::STANDARD.encode(&png)
+    );
+
+    // A receipt without a view rebuilds the same Content from the descriptor.
+    fake.state.lock().unwrap().save_behavior = SaveBehavior::ViewMissing;
+    let rebuilt = ok(&socket, "attachment_put", upload("rebuilt.png"));
+    assert_eq!(rebuilt["type"], "attachment");
+    assert_eq!(rebuilt["title"], "rebuilt.png");
+    assert_eq!(attribute(&rebuilt, "hash"), json!(sha256_hex(&png)));
+    assert_eq!(attribute(&rebuilt, "name"), json!("rebuilt.png"));
+    assert_eq!(attribute(&rebuilt, "width"), json!(8));
+    assert_eq!(attribute(&rebuilt, "height"), json!(5));
+
+    // A view for another Content is rejected and not installed.
+    fake.state.lock().unwrap().save_behavior = SaveBehavior::ViewWrongId;
+    let before = ok(&socket, "list", json!({}))["items"]
+        .as_array()
+        .unwrap()
+        .len();
+    let error = rpc_error(&socket, "attachment_put", upload("wrong-view.png"));
+    assert_eq!(error["code"], 502, "{error}");
+    assert_eq!(error["data"]["type"], "node_validation_failed", "{error}");
+    assert_eq!(error["data"]["check"], "view_content_id", "{error}");
+    assert_eq!(error["data"]["retryable"], false, "{error}");
+    assert_eq!(
+        ok(&socket, "list", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        before,
+        "a mismatched view must not enter the snapshot"
+    );
+
     drop(server);
     let _ = std::fs::remove_dir_all(root);
 }

@@ -703,6 +703,11 @@ pub(super) fn dispatch_result(
                     crate::store::verify_attachment_bytes(&content, &bytes)?;
                     (content, bytes)
                 }
+                crate::store::AttachmentSource::NodeMissing { node } => {
+                    let (content, bytes) = crate::store::node_attachment(&node, &id)?;
+                    crate::store::verify_attachment_bytes(&content, &bytes)?;
+                    (content, bytes)
+                }
             };
             let attr = |key: &str| {
                 content
@@ -1686,6 +1691,155 @@ mod tests {
         fn write_unsupported(&self, method: &str) -> RpcError {
             RpcError::unsupported(method)
         }
+    }
+
+    struct DelayedAttachmentNode {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        content: crate::model::Content,
+        bytes: Vec<u8>,
+    }
+
+    impl crate::backend::NodeBackend for DelayedAttachmentNode {
+        fn dir(&self) -> &Path {
+            Path::new("/tmp/delayed-attachment-node")
+        }
+
+        fn save_body(
+            &mut self,
+            _id: &str,
+            _body: &str,
+            _expected_body: &str,
+        ) -> RpcResult<crate::backend::NodeSavedOperation> {
+            Err(RpcError::unsupported("delayed-attachment-node"))
+        }
+
+        fn save_edits(
+            &mut self,
+            _request_id: &str,
+            _operations: &[SaveOperation],
+        ) -> RpcResult<Vec<crate::backend::NodeSavedOperation>> {
+            Err(RpcError::unsupported("delayed-attachment-node"))
+        }
+
+        fn create_content(
+            &mut self,
+            _content: &crate::model::Content,
+        ) -> RpcResult<crate::model::Content> {
+            Err(RpcError::unsupported("delayed-attachment-node"))
+        }
+
+        fn delete_content(&mut self, _id: &str, _expected_body: &str) -> RpcResult<()> {
+            Err(RpcError::unsupported("delayed-attachment-node"))
+        }
+
+        fn update_meta(
+            &mut self,
+            _id: &str,
+            _expected_body: &str,
+            _title: Option<&str>,
+            _tags: Option<&[String]>,
+            _aliases: Option<&[String]>,
+        ) -> RpcResult<crate::backend::NodeSavedOperation> {
+            Err(RpcError::unsupported("delayed-attachment-node"))
+        }
+
+        fn search(&mut self, _query: &str) -> RpcResult<Vec<String>> {
+            Err(RpcError::unsupported("delayed-attachment-node"))
+        }
+
+        fn fetch_content(&mut self, _id: &str) -> RpcResult<crate::model::Content> {
+            let _ = self.entered.send(());
+            self.release.recv().expect("release delayed node");
+            Ok(self.content.clone())
+        }
+
+        fn attachment_get(&mut self, _id: &str) -> RpcResult<Vec<u8>> {
+            Ok(self.bytes.clone())
+        }
+
+        fn write_unsupported(&self, method: &str) -> RpcError {
+            RpcError::unsupported(method)
+        }
+    }
+
+    #[test]
+    fn attachment_get_node_lookup_does_not_block_other_rpcs() {
+        use crate::model::{Attribute, Content};
+
+        let id = "ab".repeat(32);
+        let bytes = b"delayed attachment original".to_vec();
+        let hash = crate::attachments::sha256_hex(&bytes);
+        let binding = crate::attachments::binding(&id, &bytes);
+        let mut content = Content::fixture(&id, "attachment", "photo.png", String::new());
+        content.kinds = vec!["wiki".to_owned(), "attachment".to_owned()];
+        content.attributes = vec![
+            Attribute::new("attachment", "hash", json!(hash)),
+            Attribute::new("attachment", "binding", json!(binding)),
+            Attribute::new("attachment", "name", json!("photo.png")),
+            Attribute::new("attachment", "media_type", json!("image/png")),
+            Attribute::new("attachment", "size", json!(bytes.len())),
+        ];
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let state = Arc::new(Mutex::new(State::with_node_for_test(
+            std::collections::BTreeMap::new(),
+            Box::new(DelayedAttachmentNode {
+                entered: entered_tx,
+                release: release_rx,
+                content,
+                bytes,
+            }),
+        )));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let getter_state = Arc::clone(&state);
+        let getter_stop = Arc::clone(&stop);
+        let getter_id = id.clone();
+        let getter = thread::spawn(move || {
+            dispatch(
+                &getter_state,
+                Request {
+                    id: 1,
+                    method: "attachment_get".to_owned(),
+                    params: json!({ "id": getter_id }),
+                },
+                &getter_stop,
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the delayed node lookup started");
+
+        // The node lookup is blocked inside fetch_content. Another RPC must
+        // still be able to take the state mutex and answer.
+        assert!(
+            state.try_lock().is_ok(),
+            "state mutex was held across node I/O"
+        );
+        let list_state = Arc::clone(&state);
+        let list_stop = Arc::clone(&stop);
+        let (list_tx, list_rx) = std::sync::mpsc::channel();
+        let lister = thread::spawn(move || {
+            let value = dispatch(
+                &list_state,
+                Request {
+                    id: 2,
+                    method: "list".to_owned(),
+                    params: json!({}),
+                },
+                &list_stop,
+            );
+            let _ = list_tx.send(value);
+        });
+        let listed = list_rx.recv_timeout(Duration::from_secs(1));
+        release_tx.send(()).expect("release delayed node");
+        let got = getter.join().expect("attachment_get thread");
+        lister.join().expect("list thread");
+        let listed = listed.expect("list RPC was blocked by the node lookup");
+        assert!(listed.get("result").is_some(), "{listed}");
+        assert_eq!(got["result"]["name"], json!("photo.png"));
+        assert!(got.get("error").is_none(), "{got}");
     }
 
     #[test]
