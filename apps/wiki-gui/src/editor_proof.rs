@@ -36,9 +36,9 @@ use harmion_wiki_core::{
     GUIDE_DASH_OFF, GUIDE_DASH_ON, InlineKind, KeyInput, LinkCompletionCandidate, LinkTarget,
     ListMarker, RowPosition, TableBlock, TableCell, TableCellPos, completion_patch,
     completion_trigger_at, context_for, delete_table_column, delete_table_row, embed_removal_range,
-    evaluate as evaluate_edit_rule, hidden_line_indices, indent_guides, inline_spans,
-    insert_table_column, insert_table_row, is_rule_key, line_index_of, parse_document,
-    parse_markdown_table, rank_link_candidates, retain_folds, reveal_folds,
+    evaluate as evaluate_edit_rule, hidden_line_indices, indent_guides, inline_elements,
+    inline_spans, insert_table_column, insert_table_row, is_rule_key, line_index_of,
+    parse_document, parse_markdown_table, rank_link_candidates, retain_folds, reveal_folds,
     table_column_width_ratios, task_item_at, toggle_fold, toggle_task_at, unescape_table_cell,
     update_table_cell, visible_list_controls,
 };
@@ -2489,6 +2489,7 @@ fn decorate_rows(
         }
     }
     let spans = inline_spans(cx.text);
+    let elements = inline_elements(cx.text);
     let mut spans_on_line: Vec<Vec<usize>> = vec![Vec::new(); line_count];
     if line_count > 0 {
         for (index, span) in spans.iter().enumerate() {
@@ -2516,8 +2517,19 @@ fn decorate_rows(
             if start >= end {
                 continue;
             }
-            let touched =
-                line == caret_line || (selection.start < span.end && span.start < selection.end);
+            // Only the element the caret or selection touches/enters expands
+            // to its raw source. Other elements on the same line stay rich so
+            // the row does not reflow while editing elsewhere.
+            let touched = elements
+                .iter()
+                .find(|element| element.start <= span.start && span.end <= element.end)
+                .is_some_and(|element| {
+                    if selection.start == selection.end {
+                        focused && cx.focus >= element.start && cx.focus <= element.end
+                    } else {
+                        selection.start <= element.end && element.start <= selection.end
+                    }
+                });
             match span.kind {
                 InlineKind::Marker | InlineKind::Hidden => {
                     if touched {
@@ -2528,19 +2540,31 @@ fn decorate_rows(
                     }
                 }
                 InlineKind::Code => {
-                    // A slightly raised background and a softly tinted text
-                    // colour separate inline code from body text without a
-                    // heavy chip; a thin hairline border reads as a code span.
-                    look.marks.push((
-                        start..end,
-                        Rc::new(
-                            Style::default()
-                                .bg(INLINE_CODE_BG)
-                                .text_color(INLINE_CODE_TEXT)
-                                .text_size(TYPE_INLINE_CODE)
-                                .px(1.5_f32),
-                        ),
-                    ));
+                    if touched {
+                        // The caret is in the span: keep the source bytes as
+                        // plain body text with no chip padding so the caret
+                        // and selection map 1:1 to the source string.
+                        if span.strike {
+                            let style = Style {
+                                strikethrough: Some(true),
+                                ..Default::default()
+                            };
+                            look.marks.push((start..end, Rc::new(style)));
+                        }
+                    } else {
+                        // A slightly raised background and a softly tinted text
+                        // colour separate inline code from body text without a
+                        // heavy chip; a thin hairline border reads as a code span.
+                        let mut style = Style::default()
+                            .bg(INLINE_CODE_BG)
+                            .text_color(INLINE_CODE_TEXT)
+                            .text_size(TYPE_INLINE_CODE)
+                            .px(1.5_f32);
+                        if span.strike {
+                            style.strikethrough = Some(true);
+                        }
+                        look.marks.push((start..end, Rc::new(style)));
+                    }
                 }
                 InlineKind::Link | InlineKind::WebLink => {
                     let missing = matches!(span.kind, InlineKind::Link)
@@ -2563,16 +2587,24 @@ fn decorate_rows(
                     };
                     let style = if span.bold { style.bold() } else { style };
                     let style = if span.italic { style.italic() } else { style };
+                    let mut style = style;
+                    if span.strike {
+                        style.strikethrough = Some(true);
+                    }
                     look.marks.push((start..end, Rc::new(style)));
                     if missing {
                         look.dashed.push(start..end);
                     }
                 }
                 InlineKind::Text => {
-                    if span.bold || span.italic {
+                    if span.bold || span.italic || span.strike {
                         let style = Style::default();
                         let style = if span.bold { style.bold() } else { style };
                         let style = if span.italic { style.italic() } else { style };
+                        let mut style = style;
+                        if span.strike {
+                            style.strikethrough = Some(true);
+                        }
                         look.marks.push((start..end, Rc::new(style)));
                     }
                 }
@@ -6989,6 +7021,9 @@ fn table_cell_rich(cell_text: &str, header: bool, titles: &TitleSet) -> View {
         if piece.italic {
             style = style.italic();
         }
+        if piece.strike {
+            style.strikethrough = Some(true);
+        }
         runs.push(span(slice.to_owned()).shared_style(Rc::new(style)).into());
     }
     if runs.is_empty() {
@@ -8246,7 +8281,7 @@ mod tests {
     }
 
     #[test]
-    fn wiki_markers_hide_away_from_the_caret_and_show_on_its_line() {
+    fn wiki_markers_hide_away_from_the_caret_and_expand_only_the_touched_element() {
         let proof = Proof::new();
         let mut ui = mount(proof.clone());
         proof.host.focus();
@@ -8263,15 +8298,178 @@ mod tests {
         );
 
         let source = proof.source.get_untracked();
-        let at = source.find("強調").unwrap();
-        proof.editor.select(at, at);
+        let bold = source.find("強調").unwrap();
+        proof.editor.select(bold, bold);
         ui.update();
         let rows = displayed_rows(&proof);
         assert_eq!(
-            rows[2], "**強調** と *斜体* と `code`、[[Folio]] と [[未作成]]。",
-            "the caret's line shows the wiki source markers"
+            rows[2], "**強調** と 斜体 と code、Folio と 未作成。",
+            "only the element under the caret reveals its source"
+        );
+
+        let italic = source.find("斜体").unwrap();
+        proof.editor.select(italic, italic);
+        ui.update();
+        let rows = displayed_rows(&proof);
+        assert_eq!(
+            rows[2], "強調 と *斜体* と code、Folio と 未作成。",
+            "the previous element collapses again and the new one expands"
+        );
+
+        let code = source.find("code").unwrap();
+        proof.editor.select(code, code);
+        ui.update();
+        let rows = displayed_rows(&proof);
+        assert_eq!(
+            rows[2], "強調 と 斜体 と `code`、Folio と 未作成。",
+            "inline code reveals its backticks only while touched"
+        );
+
+        let folio = source.find("[[Folio]]").unwrap() + 2;
+        proof.editor.select(folio, folio + "Folio".len());
+        ui.update();
+        let rows = displayed_rows(&proof);
+        assert_eq!(
+            rows[2], "強調 と 斜体 と code、[[Folio]] と 未作成。",
+            "a selection expands the selected link and leaves its neighbours rich"
         );
         assert_eq!(rows[7], "<block>", "the table is one block row");
+    }
+
+    #[test]
+    fn id_links_and_all_inline_kinds_stay_rich_away_from_the_caret() {
+        let proof = Proof::new();
+        let source = "前  **強調** と *斜体* と `code` と [[id:abc|表示名]] と ~~古い~~ 末尾\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+
+        let tail = source.find("末尾").unwrap();
+        proof.editor.select(tail, tail);
+        ui.update();
+        let rich = displayed_rows(&proof)[0].clone();
+        assert_eq!(
+            rich, "前  強調 と 斜体 と code と 表示名 と 古い 末尾",
+            "editing another position keeps every inline element rich"
+        );
+        let row_struck = || {
+            let host = proof.host.get().expect("editor node");
+            with_doc(|d| {
+                let row = d.nodes[host].children[0];
+                let text = d.nodes[row].children[0];
+                let NodeKind::Text(t) = &d.nodes[text].kind else {
+                    panic!("row text node");
+                };
+                t.rich.as_ref().is_some_and(|rich| {
+                    rich.spans
+                        .iter()
+                        .any(|span| span.style.strikethrough == Some(true))
+                })
+            })
+        };
+        assert!(row_struck(), "strike stays styled");
+
+        let link_start = source.find("[[id:abc|表示名]]").unwrap();
+        let link_end = link_start + "[[id:abc|表示名]]".len();
+        let label = source.find("表示名").unwrap();
+        proof.editor.select(label, label);
+        ui.update();
+        let rows = displayed_rows(&proof);
+        assert_eq!(
+            rows[0], "前  強調 と 斜体 と code と [[id:abc|表示名]] と 古い 末尾",
+            "entering the id link reveals its raw source with no omission"
+        );
+
+        // While the link is expanded all of its source bytes map 1:1 onto the
+        // display string, so the caret and selection stay on source offsets.
+        proof.editor.select(link_start, link_end);
+        ui.update();
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let row = d.nodes[host].children[0];
+            let text = d.nodes[row].children[0];
+            let NodeKind::Text(t) = &d.nodes[text].kind else {
+                panic!("row text node");
+            };
+            let link = t.row.as_ref().expect("row link");
+            let base = link.to_display(link_start);
+            for offset in link_start..=link_end {
+                assert_eq!(
+                    link.to_display(offset) - base,
+                    offset - link_start,
+                    "byte {offset} maps 1:1 to the displayed source"
+                );
+            }
+            let selected = link.selected.clone().expect("selection laid out");
+            assert_eq!(link.to_source(selected.start), link_start);
+            assert_eq!(link.to_source(selected.end), link_end);
+        });
+        assert!(
+            row_struck(),
+            "the untouched strikethrough keeps its style on its content"
+        );
+
+        let strike = source.find("古い").unwrap();
+        proof.editor.select(strike, strike);
+        ui.update();
+        let rows = displayed_rows(&proof);
+        assert_eq!(
+            rows[0], "前  強調 と 斜体 と code と 表示名 と ~~古い~~ 末尾",
+            "the strikethrough element expands only itself"
+        );
+
+        let bold = source.find("強調").unwrap();
+        proof.editor.select(bold, bold);
+        ui.update();
+        let rows = displayed_rows(&proof);
+        assert_eq!(
+            rows[0], "前  **強調** と 斜体 と code と 表示名 と 古い 末尾",
+            "the id link collapses back to its resolved title"
+        );
+
+        let italic = source.find("斜体").unwrap();
+        proof.editor.select(italic, italic);
+        ui.update();
+        let rows = displayed_rows(&proof);
+        assert_eq!(
+            rows[0], "前  強調 と *斜体* と code と 表示名 と 古い 末尾",
+            "emphasis reveals its own markers"
+        );
+
+        let code = source.find("code").unwrap();
+        proof.editor.select(code, code);
+        ui.update();
+        let rows = displayed_rows(&proof);
+        assert_eq!(
+            rows[0], "前  強調 と 斜体 と `code` と 表示名 と 古い 末尾",
+            "inline code reveals its backticks"
+        );
+    }
+
+    #[test]
+    fn a_single_click_navigates_an_untouched_id_link_on_the_edited_line() {
+        let proof = Proof::new();
+        let source = "前  **太字** と [[id:abc|表示名]] 末尾\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        let tail = source.find("末尾").unwrap();
+        proof.editor.select(tail, tail);
+        ui.update();
+        assert!(
+            displayed_rows(&proof)[0].contains("表示名")
+                && !displayed_rows(&proof)[0].contains("id:abc"),
+            "the link is rich before the click"
+        );
+
+        let label_start = source.find("表示名").unwrap();
+        let point = point_in_line_range(&proof, 0, label_start..label_start + "表示名".len());
+        click(&mut ui, point, 0);
+
+        let opened = proof.links.borrow();
+        assert_eq!(opened.len(), 1, "the first click opens the link");
+        assert_eq!(opened[0].target, "id:abc");
+        assert_eq!(opened[0].gesture, LinkGesture::Current);
     }
 
     #[test]
